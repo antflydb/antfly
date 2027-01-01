@@ -2980,6 +2980,11 @@ fn towerPlans() *plan_mod.Cache {
 fn plannedTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: TowerInput, deepstack: bool) !?CT {
     var options = plan_mod.optionsFor(cb);
     options.adopt_foreign = true;
+    // The positioned embeddings (and the rows the tower makes from them on
+    // the wrapped backend) are new tensors every request: named by the order
+    // the forward reads them, a later page of the same geometry follows the
+    // recorded schedule instead of diverging at its first entry.
+    options.foreign_by_order = true;
     options.regions = .hidden;
     // CUDA's fused encoder-block entries, as the block loop called them.
     // Their segments run unrecorded: a tower segment is a few dozen long

@@ -3431,6 +3431,13 @@ pub const CudaCompute = struct {
     /// generative rerankers): one weight copy, and no projection left on the
     /// SIMT kernel for want of a packed copy.
     q8_packed_projections: bool = false,
+    /// Those projections are held as BF16 instead (dequantized once at
+    /// load, still one copy) and run through the vendor BF16 GEMM. On the
+    /// GB10 the vendor GEMM is 1.9-2.9x faster than the int8 activation tiles
+    /// at a reranker's shapes (1,728 rows of 1,024 -> 3,072: 152 against
+    /// 250 us; 633 rows of 2,048 -> 6,144: 173 against 369 us) and needs no
+    /// quantize pass; the activations keep BF16 rather than int8 precision.
+    q8_bf16_projections: bool = false,
     /// Several-row projections over those weights take the int8 activation
     /// tiles; false keeps the F16 tensor-core kernel (the dev CLI's
     /// `--q8-tc` arm).
@@ -3500,12 +3507,6 @@ pub const CudaCompute = struct {
     /// pack. `ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0` restores both copies
     /// and the vendor GEMM.
     q4_0_i8_tiles: bool = true,
-    /// A4B packets below this many rows keep the Q4_0 tensor-core kernel
-    /// and its pack (787 MiB): on 16 short prompts it follows llama.cpp for
-    /// 64 tokens on 10 where the tiles do on 6, at 87 against 75 ms for 35
-    /// tokens. `ANTFLY_INFERENCE_CUDA_A4B_Q4_0_I8_TILES_MIN_ROWS=2` takes the
-    /// tiles everywhere and builds no pack.
-    q4_0_i8_tiles_a4b_min_rows: usize = 128,
     /// Short Q4_0 tensor-core packets decode the GGUF blocks in registers
     /// (`tryQ4_0K16Tiles`) instead of staging them a tile at a time.
     q4_0_k16_tiles: bool = true,
@@ -5488,13 +5489,13 @@ pub const CudaCompute = struct {
         return result;
     }
 
-    fn embeddingGemma2Device(self: *const CudaCompute) embedding_gemma2_policy_mod.Device {
-        return .{ .name = self.ctx.info.nameSlice(), .major = self.ctx.info.compute_major, .minor = self.ctx.info.compute_minor, .has_wmma = cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor), .has_blas = self.cublaslt != null };
-    }
-
+    /// The resident encoder's policy for a run: its explicit settings (no
+    /// device-dependent promotion).
     pub fn embeddingGemma2Policy(self: *const CudaCompute, stage: embedding_gemma2_policy_mod.Stage, batch: usize, sequence: usize) embedding_gemma2_policy_mod.Policy {
-        if (self.embedding_gemma2.policy.automatic_bits == 0) return self.embedding_gemma2.policy;
-        return self.embedding_gemma2.policy.resolve(self.embeddingGemma2Device(), stage, batch, sequence);
+        _ = stage;
+        _ = batch;
+        _ = sequence;
+        return self.embedding_gemma2.policy.explicit();
     }
 
     pub fn initWithDeviceMemoryLimit(allocator: std.mem.Allocator, limit: usize) !CudaCompute {
@@ -5752,7 +5753,6 @@ pub const CudaCompute = struct {
             .bf16_mirror_row_selector = Bf16MirrorRowSelector.resolve(),
             .q4_0_k16_tiles = true,
             .q4_0_i8_tiles = true,
-            .q4_0_i8_tiles_a4b_min_rows = @max(@as(usize, 2), platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_Q4_0_I8_TILES_MIN_ROWS") orelse 128),
             .ple_gate_tensor_core_min_rows = 128,
             .cublaslt_bf16_tuning_profile = cublaslt_bf16_tuning_profile,
             .tuned_route_gates = tuned_route_gates,
@@ -7115,7 +7115,7 @@ pub const CudaCompute = struct {
                 return;
             }
             if (self.q8_packed_projections and q8PackedProjectionWeight(owned_key, storage) and cudaTensorCoreQuantAvailable(self))
-                return self.insertQ8PackedProjection(owned_key, storage);
+                return if (self.q8_bf16_projections) self.insertBf16WeightFromQuantizedStorage(owned_key, storage) else self.insertQ8PackedProjection(owned_key, storage);
             const elem_count = try elementCountFromShape(storage.shape);
             const shape = try self.allocator.dupe(i64, storage.shape);
             errdefer self.allocator.free(shape);
@@ -7329,7 +7329,7 @@ pub const CudaCompute = struct {
             if (!isQ4_0TcHmmaShape(in_dim, out_dim)) return null;
             // The int8 activation tiles take every multi-row packet of a
             // weight in their contract, from the same resident bytes.
-            if (q4_0I8TilesModel(self) and q4_0I8TilesMinRows(self) == 2 and dense_q4_0_i8_tiles_mod.accepts(2, in_dim, out_dim, raw_device)) return null;
+            if (q4_0I8TilesModel(self) and dense_q4_0_i8_tiles_mod.accepts(2, in_dim, out_dim, raw_device)) return null;
             // The raw-layout kernel consumes the original resident bytes.
             // Keep the packed compatibility route when its optional symbol is absent.
             if (self.gemma4.raw_q4_prefill) return null;
@@ -10140,6 +10140,160 @@ test "Q8_0 packed-only uploads take decoder layer projections and keep tables ra
     try std.testing.expect(!q8PackedProjectionWeight("model.layers.0.self_attn.q_proj.weight", storage));
 }
 
+test "CUDA prefill-only Q8_0 projections held as BF16 are one dequantized copy on the vendor GEMM" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    if (!cudaTensorCoreQuantAvailable(&compute)) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    const in_dim = 256;
+    const out_dim = 128;
+    const rows = 40;
+    const blocks = in_dim / 32;
+    var raw: [out_dim * blocks * 34]u8 = undefined;
+    for (0..out_dim * blocks) |block| {
+        const scale: f16 = @floatCast(0.01 + 0.001 * @as(f32, @floatFromInt(block % 7)));
+        std.mem.writeInt(u16, raw[block * 34 ..][0..2], @bitCast(scale), .little);
+        for (raw[block * 34 + 2 ..][0..32], 0..) |*q, i| q.* = @bitCast(@as(i8, @intCast(@as(i32, @intCast((block * 31 + i * 17) % 255)) - 127)));
+    }
+    const name = "model.layers.0.mlp.down_proj.weight";
+    compute.q8_packed_projections = true;
+    compute.q8_bf16_projections = true;
+    const loaded = weight_source_mod.LoadedWeight{
+        .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "", .allocator = a, .owns_data = false, .owns_shape = false },
+        .quantized = true,
+        .quantized_storage = .{ .tensor_type = .{ .known = .Q8_0 }, .raw_bytes = &raw, .shape = &.{ out_dim, in_dim }, .allocator = a },
+    };
+    try compute.insertWeightFromLoaded(try a.dupe(u8, name), &loaded);
+    compute.q8_packed_projections = false;
+    compute.q8_bf16_projections = false;
+    const entry = compute.resident_weights.getPtr(name).?;
+    try std.testing.expect(isBf16Weight(entry) and entry.quant_type == null and entry.tc_quant == null);
+    try std.testing.expectEqual(@as(usize, out_dim * in_dim * 2), entry.buffer.len);
+
+    var dequantized: [out_dim * in_dim]f32 = undefined;
+    try quant_codec.dequantizeToFloat32(.{ .known = .Q8_0 }, &raw, &dequantized);
+    var input_values: [rows * in_dim]f32 = undefined;
+    for (&input_values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 37) % 101)) - 50)) / 64.0;
+    const input = try cb.fromFloat32Shape(&input_values, &.{ rows, in_dim });
+    defer cb.free(input);
+    const weight = try cb.getWeight(name);
+    defer cb.free(weight);
+    const output = try cb.linearNoBias(input, weight, rows, in_dim, out_dim);
+    defer cb.free(output);
+    const got = try cb.toFloat32(output, a);
+    defer a.free(got);
+    // The input values are exact in BF16; the weights are rounded to BF16
+    // once, so the vendor GEMM is within a BF16-sized tolerance of the F64
+    // sum over the dequantized Q8_0 weights.
+    for (0..rows) |r| for (0..out_dim) |c| {
+        var want: f64 = 0;
+        for (0..in_dim) |k| want += @as(f64, input_values[r * in_dim + k]) * dequantized[c * in_dim + k];
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(want)), got[r * out_dim + c], 0.02 * (1 + @abs(@as(f32, @floatCast(want)))));
+    };
+}
+
+test "CUDA BF16-projection gated FFN rounds its SiLU product to BF16 once, and its pre-norm form adds the norm and residual" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    if (!cudaTensorCoreQuantAvailable(&compute) or compute.cublaslt == null) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    const hidden = 256;
+    const inter = 512;
+    const rows = 24;
+    const names = [_][]const u8{ "model.layers.0.mlp.gate_proj.weight", "model.layers.0.mlp.up_proj.weight", "model.layers.0.mlp.down_proj.weight" };
+    var dequantized: [3][]f32 = undefined;
+    compute.q8_packed_projections = true;
+    compute.q8_bf16_projections = true;
+    for (names, 0..) |name, which| {
+        const out_dim: usize = if (which == 2) hidden else inter;
+        const in_dim: usize = if (which == 2) inter else hidden;
+        const raw = try a.alloc(u8, out_dim * in_dim / 32 * 34);
+        defer a.free(raw);
+        for (0..out_dim * in_dim / 32) |block| {
+            const scale: f16 = @floatCast(0.004 + 0.0005 * @as(f32, @floatFromInt((block + which) % 5)));
+            std.mem.writeInt(u16, raw[block * 34 ..][0..2], @bitCast(scale), .little);
+            for (raw[block * 34 + 2 ..][0..32], 0..) |*q, i| q.* = @bitCast(@as(i8, @intCast(@as(i32, @intCast((block * 29 + i * 13 + which * 7) % 255)) - 127)));
+        }
+        dequantized[which] = try a.alloc(f32, out_dim * in_dim);
+        try quant_codec.dequantizeToFloat32(.{ .known = .Q8_0 }, raw, dequantized[which]);
+        const loaded = weight_source_mod.LoadedWeight{
+            .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "", .allocator = a, .owns_data = false, .owns_shape = false },
+            .quantized = true,
+            .quantized_storage = .{ .tensor_type = .{ .known = .Q8_0 }, .raw_bytes = raw, .shape = &.{ @intCast(out_dim), @intCast(in_dim) }, .allocator = a },
+        };
+        try compute.insertWeightFromLoaded(try a.dupe(u8, name), &loaded);
+    }
+    defer for (dequantized) |values| a.free(values);
+    compute.q8_packed_projections = false;
+    const gate = try cb.getWeight(names[0]);
+    defer cb.free(gate);
+    const up = try cb.getWeight(names[1]);
+    defer cb.free(up);
+    const down = try cb.getWeight(names[2]);
+    defer cb.free(down);
+    var x: [rows * hidden]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 41) % 97)) - 48)) / 32.0;
+    var norm_values: [hidden]f32 = undefined;
+    for (&norm_values, 0..) |*v, i| v.* = 0.75 + 0.002 * @as(f32, @floatFromInt(i % 50));
+    const input = try cb.fromFloat32Shape(&x, &.{ rows, hidden });
+    defer cb.free(input);
+    const norm = try cb.fromFloat32Shape(&norm_values, &.{hidden});
+    defer cb.free(norm);
+    const request: ops.GatedFfnNoBiasRequest = .{ .input = input, .gate_weight = gate, .up_weight = up, .down_weight = down, .rows = rows, .hidden_size = hidden, .intermediate_size = inter, .activation = .silu };
+    const plain = (try cb.gatedFfnNoBias(&request)).?;
+    defer cb.free(plain);
+    const got = try cb.toFloat32(plain, a);
+    defer a.free(got);
+    // F64 over the BF16 copies of the weights and the BF16 activation, the
+    // SiLU product rounded to BF16 as the kernel does.
+    const bf16 = struct {
+        fn round(value: f64) f64 {
+            return @as(f32, @bitCast(@as(u32, f32ToBf16BitsRoundNearestEven(@floatCast(value))) << 16));
+        }
+    }.round;
+    var product: [inter]f64 = undefined;
+    for (0..rows) |r| {
+        for (0..inter) |c| {
+            var g: f64 = 0;
+            var u: f64 = 0;
+            for (0..hidden) |k| {
+                const xv = bf16(x[r * hidden + k]);
+                g += xv * bf16(dequantized[0][c * hidden + k]);
+                u += xv * bf16(dequantized[1][c * hidden + k]);
+            }
+            product[c] = bf16(g / (1 + @exp(-g)) * u);
+        }
+        for (0..hidden) |c| {
+            var want: f64 = 0;
+            for (0..inter) |k| want += product[k] * bf16(dequantized[2][c * inter + k]);
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(want)), got[r * hidden + c], 0.02 * (1 + @abs(@as(f32, @floatCast(want)))));
+        }
+    }
+    // The pre-norm form is RMSNorm, the same FFN and the input added back.
+    var pre = request;
+    pre.setPreNormResidual(.{ .weight = norm, .eps = 1e-6 });
+    const fused = (try cb.gatedFfnNoBias(&pre)).?;
+    defer cb.free(fused);
+    const normed = try cb.rmsNorm(input, norm, hidden, 1e-6);
+    defer cb.free(normed);
+    var separate_request = request;
+    separate_request.input = normed;
+    const separate_ffn = (try cb.gatedFfnNoBias(&separate_request)).?;
+    defer cb.free(separate_ffn);
+    const separate = try cb.add(separate_ffn, input);
+    defer cb.free(separate);
+    const fused_values = try cb.toFloat32(fused, a);
+    defer a.free(fused_values);
+    const separate_values = try cb.toFloat32(separate, a);
+    defer a.free(separate_values);
+    for (fused_values, separate_values) |f, s| try std.testing.expectApproxEqAbs(s, f, 1e-3 * (1 + @abs(s)));
+    compute.q8_bf16_projections = false;
+}
+
 test "CUDA packed-only Q8_0 projections take tensor cores at one row and the int8 tiles bit for bit at several" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -12424,7 +12578,7 @@ fn packedNamedProjection(self: *CudaCompute, input: CT, names: []const []const u
     return result;
 }
 
-fn preparePackedNamedWeights(self: *CudaCompute, names: []const []const u8, widths: []const usize, in_dim: usize, width: usize) !?buffer_mod.DeviceBuffer {
+pub fn preparePackedNamedWeights(self: *CudaCompute, names: []const []const u8, widths: []const usize, in_dim: usize, width: usize) !?buffer_mod.DeviceBuffer {
     const cache_request: ?@import("prepared_cache.zig").Request = @import("prepared_cache.zig").Request.joinedPackedSpan(names, widths, in_dim) catch |err| switch (err) {
         error.InvalidPreparedCacheName, error.NoSpaceLeft => null,
         else => return err,
@@ -12566,7 +12720,7 @@ fn loraUpAdd(ctx: *anyopaque, base: CT, down: CT, up: CT, rows: usize, rank: usi
 /// with F32 output. Returns null (caller keeps the F32 pair path) for decode
 /// rows, non-SiLU activations, non-BF16 weights or without cuBLASLt.
 fn memorillaResearchGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBiasRequest) !?CT {
-    if (request.rows <= 1 or request.activation != .silu) return null;
+    if (request.rows <= 1 or request.activation != .silu or request.pre_norm_weight != null) return null;
     if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
     if (!cudaCublasLtEnabled() or self.cublaslt == null or self.ctx.info.compute_major < 8) return null;
     const rows = request.rows;
@@ -12629,7 +12783,99 @@ fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequ
         if (try tryQ4_0I8TilesGatedFfn(self, tensorFromCt(request.input), tensorFromCt(request.gate_weight), tensorFromCt(request.up_weight), tensorFromCt(request.down_weight), request.rows, request.hidden_size, request.intermediate_size, request.activation)) |fused| return fused;
     }
     if (self.memorilla_research_bf16_mirror) return memorillaResearchGatedFfn(self, request);
+    if (self.q8_bf16_projections) return bf16ProjectionGatedFfn(self, request);
     return lightonocr_family.lightOnGatedFfnNoBias(ctx, request);
+}
+
+/// A several-row gated SiLU FFN over BF16 projections held for a
+/// prefill-only session (`q8_bf16_projections`): the gate and up GEMMs read
+/// one BF16 activation (the input's BF16 mirror, or one staging) and write
+/// F32, the SiLU product reads them and writes BF16 (rounded once, as the
+/// staging of an F32 product would), and the down GEMM reads that product
+/// directly with F32 output. The separate route writes an F32 product and
+/// then stages it to BF16 again: 14 bytes a row x intermediate value held
+/// against 10 here, and one pass fewer. F32 gate and up keep the product the
+/// separate route's staging gives, bit for bit; BF16 gate and up outputs
+/// (6 bytes) would round twice more. Plans every GEMM before any launch, so a decline runs nothing; every
+/// buffer comes from the ordinary allocator (the plan arena in a planned
+/// forward) in a fixed order. With a pre-norm (`preNormResidual`, the whole
+/// FFN sublayer) the RMS norm's rows are narrowed once into the BF16
+/// activation and the down GEMM adds the input in its epilogue: no separate
+/// residual pass.
+fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBiasRequest) !?CT {
+    if (request.rows <= 1 or request.activation != .silu) return null;
+    if (!cudaCublasLtEnabled() or self.cublaslt == null or self.ctx.info.compute_major < 8) return null;
+    const pre_norm = request.preNormResidual();
+    if (pre_norm) |norm| {
+        if (norm.offset != 0) return null;
+        const norm_weight = tensorFromCt(norm.weight);
+        if (norm_weight.dtype != .f32 or norm_weight.elem_count != request.hidden_size) return null;
+    }
+    const rows = request.rows;
+    const hidden = request.hidden_size;
+    const intermediate = request.intermediate_size;
+    const input = tensorFromCt(request.input);
+    const narrow_count = try checkedMul(rows, hidden);
+    const wide_count = try checkedMul(rows, intermediate);
+    if (input.dtype != .f32 or input.quant_type != null or input.elem_count != narrow_count or wide_count > std.math.maxInt(u32)) return null;
+    const gate = tensorFromCt(request.gate_weight);
+    const up = tensorFromCt(request.up_weight);
+    const down = tensorFromCt(request.down_weight);
+    const weight_count = try checkedMul(hidden, intermediate);
+    for ([_]*const CudaTensor{ gate, up, down }) |weight| {
+        if (!isBf16Weight(weight) or weight.quant_type != null or weight.elem_count != weight_count or weight.buffer.len < try checkedMul(weight_count, 2)) return null;
+    }
+    try self.lighton.activation.init(&self.ctx);
+    // The pre-norm writes its F32 rows beside the BF16 ones the GEMMs read
+    // (the kernel's contract); both are this call's temporaries.
+    var normed = if (pre_norm != null) try allocDeviceBuffer(self, try checkedMul(narrow_count, @sizeOf(f32))) else buffer_mod.DeviceBuffer{};
+    defer releaseDeviceBuffer(self, &normed);
+    var normed_bf16 = if (pre_norm != null) try allocDeviceBuffer(self, try checkedMul(narrow_count, 2)) else buffer_mod.DeviceBuffer{};
+    defer releaseDeviceBuffer(self, &normed_bf16);
+    const activation: Bf16Activation = if (pre_norm != null)
+        .{ .buffer = normed_bf16, .cast = false, .count = narrow_count }
+    else
+        try acquireBf16ActivationForCublasLt(self, input, rows, hidden, rows) orelse return null;
+    var gate_values = try allocDeviceBuffer(self, try checkedMul(wide_count, @sizeOf(f32)));
+    defer releaseDeviceBuffer(self, &gate_values);
+    var up_values = try allocDeviceBuffer(self, try checkedMul(wide_count, @sizeOf(f32)));
+    defer releaseDeviceBuffer(self, &up_values);
+    var product = try allocDeviceBuffer(self, try checkedMul(wide_count, 2));
+    defer releaseDeviceBuffer(self, &product);
+    var output = try allocDeviceBuffer(self, try checkedMul(narrow_count, @sizeOf(f32)));
+    var published = false;
+    defer if (!published) releaseDeviceBuffer(self, &output);
+    const blas = &self.cublaslt.?;
+    const workspace = cublasLtWorkspace(self);
+    var gate_plan = try prepareBf16Projection(self, gate_values, activation.buffer, gate.buffer, workspace, rows, hidden, intermediate, false) orelse return null;
+    defer gate_plan.deinit();
+    var up_plan = try prepareBf16Projection(self, up_values, activation.buffer, up.buffer, workspace, rows, hidden, intermediate, false) orelse return null;
+    defer up_plan.deinit();
+    var down_plan: ?Bf16Projection = if (pre_norm == null) try prepareBf16Projection(self, output, product, down.buffer, workspace, rows, intermediate, hidden, false) orelse return null else null;
+    defer if (down_plan) |*plan| plan.deinit();
+    const shape = try allocShape2(self.allocator, rows, hidden);
+    errdefer self.allocator.free(shape);
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    var operation_profile = beginOperationProfile(self, .bf16_projection, .bf16_projection, rows);
+    defer if (operation_profile) |*scope| scope.end();
+    if (pre_norm) |norm| {
+        // The ordinary F32 norm narrowed once, so the GEMMs read exactly what
+        // staging the separate norm's output would give them.
+        try self.kernels.launchRmsNormF32(&self.ctx, normed, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps);
+        try self.kernels.launchF32ToBf16(&self.ctx, normed_bf16, normed, narrow_count);
+        self.stats.launch_norm += 1;
+        self.stats.launch_norm_rms += 1;
+        self.stats.bf16_cublaslt_activation_staging_calls += 1;
+    } else try convertBf16ActivationForCublasLt(self, input, activation, rows);
+    try gate_plan.submit(self);
+    try up_plan.submit(self);
+    try self.lighton.activation.runSeparate(&self.ctx, .{ product.ptr, gate_values.ptr, up_values.ptr }, @intCast(wide_count));
+    if (down_plan) |*plan| try plan.submit(self) else try blas.matmulBf16WeightResidualF32Out(&self.ctx, output, product, down.buffer, input.buffer, workspace, rows, intermediate, hidden);
+    self.stats.launch_elementwise += 1;
+    self.stats.bf16_cublaslt_linear_calls += 3;
+    const result = try createTensor(self, output, shape, narrow_count);
+    published = true;
+    return result;
 }
 
 /// Preserve the F32 activation arithmetic and the existing BF16 down-GEMM
@@ -12756,14 +13002,14 @@ pub fn packedBf16GateUpWeight(self: *CudaCompute, gate: *const CudaTensor, up: *
 /// One synchronous numerical choice whose vendor metadata precedes staging.
 /// Returned values own only exact library descriptor leases; buffers stay with
 /// their original compute/output owners and never acquire a second custodian.
-const Bf16Projection = struct {
+pub const Bf16Projection = struct {
     vendor: cublaslt_mod.CublasLt.DenseDispatch,
     widen_to: ?buffer_mod.DeviceBuffer = null,
     count: usize = 0,
-    fn deinit(self: *@This()) void {
+    pub fn deinit(self: *@This()) void {
         self.vendor.deinit();
     }
-    fn submit(self: *@This(), compute: *CudaCompute) !void {
+    pub fn submit(self: *@This(), compute: *CudaCompute) !void {
         errdefer compute.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
         const selection = try self.vendor.submitSelection(&compute.ctx);
         if (self.widen_to) |destination| {
@@ -12812,7 +13058,7 @@ fn prepareRoundedBf16Projection(self: *CudaCompute, dst: buffer_mod.DeviceBuffer
     };
     return .{ .vendor = vendor, .widen_to = dst, .count = count };
 }
-fn prepareBf16Projection(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize, input_gradient: bool) !?Bf16Projection {
+pub fn prepareBf16Projection(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize, input_gradient: bool) !?Bf16Projection {
     if (!input_gradient) if (try prepareRoundedBf16Projection(self, dst, input, weight, workspace, rows, in_dim, out_dim)) |projection| return projection;
     const blas = &(self.cublaslt orelse return null);
     const tuning = self.cublaslt_bf16_tuning_profile.tuningForRows(rows);
@@ -12882,6 +13128,21 @@ fn lightOnGemmPhysicalRows(self: *const CudaCompute, rows: usize) usize {
 fn lightOnLinearOutputBytes(self: *const CudaCompute, weight: *const CudaTensor, rows: usize, out_dim: usize) !usize {
     const physical_rows = if (isBf16Weight(weight)) lightOnGemmPhysicalRows(self, rows) else rows;
     return checkedMul(try checkedMul(physical_rows, out_dim), @sizeOf(f32));
+}
+
+/// Whether a biased projection over a BF16 weight adds its bias in the
+/// vendor GEMM's epilogue (`matmulBf16WeightBiasF32Out`) instead of a
+/// separate F32 pass over the output. LightOnOCR-3 keeps its qualified
+/// shapes; the Qwen3-VL vision tower takes it at every shape (its 96 biased
+/// projections spent 12.6 ms of a 2,204-patch page in the separate pass on
+/// the GB10).
+fn bf16BiasEpilogue(self: *const CudaCompute, rows: usize, in_dim: usize, out_dim: usize) bool {
+    if (rows < 256 or rows > 65536 or self.cublaslt_bf16_tuning_profile != .off) return false;
+    return switch (self.capability_profile orelse return false) {
+        .lightonocr3 => self.lighton.fused_vision_qkv_enabled and (in_dim == 768 or in_dim == 1024) and (out_dim == in_dim or out_dim == 3 * in_dim),
+        .qwen3_vl_generation => true,
+        else => false,
+    };
 }
 
 fn tryCublasLtBf16Linear(
@@ -13751,7 +14012,7 @@ const CudaPrefillProfileScope = struct {
     category: CudaPrefillProfileCategory,
     slot: u32,
 
-    fn end(self: *CudaPrefillProfileScope) void {
+    pub fn end(self: *CudaPrefillProfileScope) void {
         finishProfileSlot(self.compute, self.slot, .{ .prefill = self.category });
     }
 };
@@ -13771,7 +14032,7 @@ fn beginDecodeProfile(self: *CudaCompute, category: CudaDecodeProfileCategory, r
     return .{ .compute = self, .category = category, .slot = slot };
 }
 
-fn beginPrefillProfile(self: *CudaCompute, category: ?CudaPrefillProfileCategory, rows: usize) ?CudaPrefillProfileScope {
+pub fn beginPrefillProfile(self: *CudaCompute, category: ?CudaPrefillProfileCategory, rows: usize) ?CudaPrefillProfileScope {
     const resolved_category = category orelse return null;
     if (rows <= 1) return null;
     if (!self.runtime_policy.prefill_profile) return null;
@@ -19587,7 +19848,7 @@ fn createI32ScalarTensorFromLease(self: *CudaCompute, lease: *DeviceBufferLease)
     return tensor;
 }
 
-fn createTensorWithDTypeAndBf16Mirror(
+pub fn createTensorWithDTypeAndBf16Mirror(
     self: *CudaCompute,
     device: buffer_mod.DeviceBuffer,
     bf16_mirror: buffer_mod.DeviceBuffer,
@@ -23605,15 +23866,11 @@ fn q4_0I8TilesModel(self: *const CudaCompute) bool {
         (self.gemma4.native_plan != null or self.gemma4.a4b_inference != null);
 }
 
-fn q4_0I8TilesMinRows(self: *const CudaCompute) usize {
-    return if (self.gemma4.a4b_inference != null) self.q4_0_i8_tiles_a4b_min_rows else 2;
-}
-
 /// A decode cohort keeps its singleton quantized kernels; every other
 /// packet of two or more rows over a Q4_0 weight in the tiles' contract
 /// takes them.
 fn q4_0I8TilesEligible(self: *const CudaCompute, weight: *const CudaTensor, rows: usize, in_dim: usize, out_dim: usize) bool {
-    if (!q4_0I8TilesModel(self) or rows < q4_0I8TilesMinRows(self) or self.decodeProjectionRows() != 0 or self.kernels.attention_match_repeat) return false;
+    if (!q4_0I8TilesModel(self) or rows < 2 or self.decodeProjectionRows() != 0 or self.kernels.attention_match_repeat) return false;
     if (!isKnownQuant(weight, .Q4_0) or weight.elem_count != (std.math.mul(usize, in_dim, out_dim) catch return false)) return false;
     return dense_q4_0_i8_tiles_mod.accepts(rows, in_dim, out_dim, weight.buffer);
 }
@@ -24084,9 +24341,7 @@ fn linearBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_ten
     if (isBf16Weight(weight_tensor)) {
         // Preserve main's qualified BF16 vision epilogue, writing directly
         // into the caller-owned output used by ordinary and prepared requests.
-        if (self.capability_profile == .lightonocr3 and self.lighton.fused_vision_qkv_enabled and
-            (in_dim == 768 or in_dim == 1024) and (out_dim == in_dim or out_dim == 3 * in_dim) and
-            rows >= 256 and rows <= 65536 and self.cublaslt_bf16_tuning_profile == .off and
+        if (bf16BiasEpilogue(self, rows, in_dim, out_dim) and
             !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active)
         {
             if (try stageBf16ActivationForCublasLt(self, input_tensor, rows, in_dim)) |staged| {
@@ -27576,6 +27831,22 @@ fn rmsNormWithDestination(ctx: *anyopaque, input: CT, weight: CT, dim: usize, ep
     try self.kernels.launchRmsNormF32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, geometry.rows, geometry.width, eps);
     self.stats.launch_norm += 1;
     self.stats.launch_norm_rms += 1;
+    // BF16-projection sessions narrow a several-row norm once, beside its
+    // F32 rows, for the projections that read it (Q, K and V each staged it
+    // again). The copy is the F32 rows rounded as the staging rounds them,
+    // so the projections read the same values. The fused `rms_norm_f32_bf16`
+    // reduces in another order and moved the 0.6B reranker's scores.
+    if (self.q8_bf16_projections and mirror_destination == null and geometry.rows > 1 and geometry.width >= 1024 and
+        cudaCublasLtEnabled() and self.ctx.info.compute_major >= 8 and self.cublaslt != null)
+    {
+        var bf16_mirror = try allocDeviceBuffer(self, try checkedMul(input_tensor.elem_count, @sizeOf(u16)));
+        errdefer discardUnpublishedDeviceBuffer(self, &bf16_mirror);
+        try self.kernels.launchF32ToBf16(&self.ctx, bf16_mirror, device, input_tensor.elem_count);
+        self.stats.bf16_cublaslt_activation_staging_calls += 1;
+        const result = try createTensorWithDTypeAndBf16Mirror(self, device, bf16_mirror, shape, input_tensor.elem_count, .f32);
+        tensorFromCt(result).owns_buffer = destination == null;
+        return result;
+    }
     const result = try createTensor(self, device, shape, input_tensor.elem_count);
     tensorFromCt(result).owns_buffer = destination == null;
     return result;
@@ -32003,7 +32274,7 @@ fn launchDenseGqaRequest(self: *CudaCompute, request: *const kernels_mod.GqaAtte
 /// Every dense causal prefill (each sequence's keys are its own rows from
 /// position zero; no mask, bias or window) at head width 128 or 256 takes the `lib/tile`
 /// tensor-core tiles (`prefill_attention.PagedCausal`) over token-major F16
-/// copies of K and V, one launch per sequence. The scalar kernel walks every
+/// copies of K and V, one launch for the batch. The scalar kernel walks every
 /// key serially per query row.
 fn tryDenseCausalTiles(
     self: *CudaCompute,
@@ -32035,28 +32306,25 @@ fn tryDenseCausalTiles(
     const values = buffer_mod.DeviceBuffer{ .ptr = staged.ptr + half_bytes, .len = half_bytes };
     try self.kernels.launchF32ToF16(&self.ctx, keys, k, kv_values);
     try self.kernels.launchF32ToF16(&self.ctx, values, v, kv_values);
-    const sequence_q_bytes = try checkedMul(try checkedMul(seq_len, q_row), @sizeOf(f32));
-    const sequence_kv_bytes = try checkedMul(try checkedMul(seq_len, kv_row), @sizeOf(u16));
-    for (0..batch) |item| {
-        const request: tiles_mod.Request = .{
-            .output = .{ .ptr = dst.ptr + item * sequence_q_bytes, .len = sequence_q_bytes },
-            .query = .{ .ptr = q.ptr + item * sequence_q_bytes, .len = sequence_q_bytes },
-            .keys = .{ .ptr = keys.ptr + item * sequence_kv_bytes, .len = sequence_kv_bytes },
-            .values = .{ .ptr = values.ptr + item * sequence_kv_bytes, .len = sequence_kv_bytes },
-            .rows = seq_len,
-            .heads = heads,
-            .kv_heads = kv_heads,
-            .head_dim = head_dim,
-            .capacity = seq_len,
-            .query_start = 0,
-        };
-        // Offsets keep 16-byte alignment only for whole 8-value rows.
-        if (!tiles_mod.eligible(&request)) {
-            if (item == 0) return false;
-            return error.InvalidCudaState;
-        }
-        try self.kernels.paged_causal_tiles.launch(&self.ctx, &request);
-    }
+    // Every sequence of the right-padded batch in one launch (grid z): the
+    // per-sequence launches left most of the GPU idle at short sequences
+    // (8 x 216 tokens: 32 blocks a launch on 48 SMs).
+    const q_bytes = try checkedMul(try checkedMul(try checkedMul(batch, seq_len), q_row), @sizeOf(f32));
+    const request: tiles_mod.Request = .{
+        .output = .{ .ptr = dst.ptr, .len = q_bytes },
+        .query = .{ .ptr = q.ptr, .len = q_bytes },
+        .keys = keys,
+        .values = values,
+        .rows = seq_len,
+        .heads = heads,
+        .kv_heads = kv_heads,
+        .head_dim = head_dim,
+        .capacity = seq_len,
+        .query_start = 0,
+        .batch = batch,
+    };
+    if (!tiles_mod.eligible(&request)) return false;
+    try self.kernels.paged_causal_tiles.launch(&self.ctx, &request);
     if (!self.dense_causal_tiles_logged) {
         self.dense_causal_tiles_logged = true;
         std.log.info("cuda_dense_causal_tiles: status=active batch={d} seq_len={d} heads={d} kv_heads={d} head_dim={d}", .{ batch, seq_len, heads, kv_heads, head_dim });
@@ -36030,6 +36298,9 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .packedGeluMultiply = &packedGeluMultiply,
     .embeddingWorkspaceNorm = &embeddingWorkspaceNorm,
     .embeddingStreamedFFN = &embeddingStreamedFFN,
+    .embeddingCompactAttention = &@import("families/embedding_gemma2/compute.zig").embeddingCompactAttention,
+    .embeddingFeedForwardBlock = &@import("families/embedding_gemma2/compute.zig").embeddingFeedForwardBlock,
+    .embeddingPerLayerInput = &@import("families/embedding_gemma2/compute.zig").embeddingPerLayerInput,
     .linearNoBiasActivationSliceLastDim = &linearNoBiasActivationSliceLastDim,
     .addMultiplyScalarTensor = &addMultiplyScalarTensor,
     .addWeightedScalars = &addWeightedScalars,
@@ -46487,7 +46758,7 @@ const PreparedCudaProjection = struct {
                     p.physical_rows = @import("recurrent_device_policy.zig").EagerGemmRows.physical(g.rows);
                 }
                 p.tuning = self.cublaslt_bf16_tuning_profile.tuningForRows(p.physical_rows);
-                p.fused_bias = g.bias and isBf16Weight(weight) and self.capability_profile == .lightonocr3 and self.lighton.fused_vision_qkv_enabled and (g.width == 768 or g.width == 1024) and (g.columns == g.width or g.columns == 3 * g.width) and g.rows >= 256 and g.rows <= 65536 and self.cublaslt_bf16_tuning_profile == .off;
+                p.fused_bias = g.bias and isBf16Weight(weight) and bf16BiasEpilogue(self, g.rows, g.width, g.columns);
                 if (p.physical_rows == g.rows) {
                     p.activation_mirror = mirror(bindings[0], descriptor.input_shapes[0]);
                     if (tensorFact(self, bindings[0])) |input| p.activation_mirror = input.bf16_mirror.ptr != 0 and input.bf16_mirror.len >= try checkedMul(input.elem_count, 2);

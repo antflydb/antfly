@@ -496,6 +496,9 @@ pub fn sgemmTransBPrepacked(io: ?Io, encoding: PanelEncoding, m: usize, n: usize
 fn SgemmTransBF16ColsCtx(comptime observing: bool) type {
     return TransBColsCtx(observing, f16);
 }
+fn SgemmTransBBf16ColsCtx(comptime observing: bool) type {
+    return TransBColsCtx(observing, gemm.Bf16);
+}
 fn SgemmTransBColsCtx(comptime observing: bool) type {
     return TransBColsCtx(observing, f32);
 }
@@ -508,6 +511,10 @@ fn SgemmTransBCtx(comptime observing: bool) type {
 fn SgemmTransBF16Ctx(comptime observing: bool) type {
     return SgemmDispatchCtx(observing, f16, sgemmTransBF16AddSlice, gemm.sgemmTransBF16AddSliceSelected);
 }
+fn SgemmTransBBf16Ctx(comptime observing: bool) type {
+    return SgemmDispatchCtx(observing, gemm.Bf16, gemm.sgemmTransBBf16AddSlice, gemm.sgemmTransBBf16AddSliceSelected);
+}
+pub const Bf16 = gemm.Bf16;
 
 // --- sgemm: C = alpha * A @ B + beta * C ---
 
@@ -594,7 +601,7 @@ pub fn sgemmTransBF16WeightsSync(
     beta: f32,
     c_out: []f32,
 ) void {
-    return sgemmTransBF16WeightsSyncPolicy(false, m, n, k, alpha, a, b, beta, c_out, {});
+    return sgemmTransBTypedSyncPolicy(f16, false, m, n, k, alpha, a, b, beta, c_out, {});
 }
 pub fn sgemmTransBF16WeightsSyncObserved(
     m: usize,
@@ -607,23 +614,24 @@ pub fn sgemmTransBF16WeightsSyncObserved(
     c_out: []f32,
     out: ?*GemmObservation,
 ) void {
-    if (out) |value| return sgemmTransBF16WeightsSyncPolicy(true, m, n, k, alpha, a, b, beta, c_out, value);
-    return sgemmTransBF16WeightsSyncPolicy(false, m, n, k, alpha, a, b, beta, c_out, {});
+    if (out) |value| return sgemmTransBTypedSyncPolicy(f16, true, m, n, k, alpha, a, b, beta, c_out, value);
+    return sgemmTransBTypedSyncPolicy(f16, false, m, n, k, alpha, a, b, beta, c_out, {});
 }
-fn sgemmTransBF16WeightsSyncPolicy(
+fn sgemmTransBTypedSyncPolicy(
+    comptime BT: type,
     comptime observing: bool,
     m: usize,
     n: usize,
     k: usize,
     alpha: f32,
     a: []const f32,
-    b: []const f16,
+    b: []const BT,
     beta: f32,
     c_out: []f32,
     out: if (observing) *GemmObservation else void,
 ) void {
     if (m == 0 or n == 0) return;
-    if (k != 0 and transBPanelsPreferred(m, n, k)) {
+    if (BT == f16 and k != 0 and transBPanelsPreferred(m, n, k)) {
         var template = panelsTemplate(observing, .f16, .n_by_k, m, n, k, alpha, a, std.mem.sliceAsBytes(b), c_out, out);
         template.beta = beta;
         return dispatchPanels(null, observing, template) catch unreachable;
@@ -631,7 +639,7 @@ fn sgemmTransBF16WeightsSyncPolicy(
     applyBeta(c_out[0 .. m * n], beta);
     if (k == 0) return;
     const work = @as(u64, m) * @as(u64, n) * @as(u64, k);
-    if (dispatchColsTransB(null, SgemmTransBF16ColsCtx(observing), .{
+    if (dispatchColsTransB(null, if (BT == f16) SgemmTransBF16ColsCtx(observing) else SgemmTransBBf16ColsCtx(observing), .{
         .n_start = 0,
         .n_end = 0,
         .m = m,
@@ -643,7 +651,7 @@ fn sgemmTransBF16WeightsSyncPolicy(
         .c_out = c_out,
         .measurement = if (observing) .{ .out = out } else {},
     }, m, n, work) catch unreachable) return;
-    dispatchRows(null, SgemmTransBF16Ctx(observing), .{
+    dispatchRows(null, if (BT == f16) SgemmTransBF16Ctx(observing) else SgemmTransBBf16Ctx(observing), .{
         .m_start = 0,
         .m_end = 0,
         .n = n,
@@ -975,7 +983,7 @@ pub fn sgemmTransBF16Weights(
     beta: f32,
     c_out: []f32,
 ) Cancelable!void {
-    return sgemmTransBF16WeightsPolicy(false, io, m, n, k, alpha, a, b, beta, c_out, {});
+    return sgemmTransBTypedPolicy(f16, false, io, m, n, k, alpha, a, b, beta, c_out, {});
 }
 pub fn sgemmTransBF16WeightsObserved(
     io: Io,
@@ -989,10 +997,11 @@ pub fn sgemmTransBF16WeightsObserved(
     c_out: []f32,
     out: ?*GemmObservation,
 ) Cancelable!void {
-    if (out) |value| return sgemmTransBF16WeightsPolicy(true, io, m, n, k, alpha, a, b, beta, c_out, value);
-    return sgemmTransBF16WeightsPolicy(false, io, m, n, k, alpha, a, b, beta, c_out, {});
+    if (out) |value| return sgemmTransBTypedPolicy(f16, true, io, m, n, k, alpha, a, b, beta, c_out, value);
+    return sgemmTransBTypedPolicy(f16, false, io, m, n, k, alpha, a, b, beta, c_out, {});
 }
-fn sgemmTransBF16WeightsPolicy(
+fn sgemmTransBTypedPolicy(
+    comptime BT: type,
     comptime observing: bool,
     io: Io,
     m: usize,
@@ -1000,13 +1009,13 @@ fn sgemmTransBF16WeightsPolicy(
     k: usize,
     alpha: f32,
     a: []const f32,
-    b: []const f16,
+    b: []const BT,
     beta: f32,
     c_out: []f32,
     out: if (observing) *GemmObservation else void,
 ) Cancelable!void {
     if (m == 0 or n == 0) return;
-    if (k != 0 and transBPanelsPreferred(m, n, k)) {
+    if (BT == f16 and k != 0 and transBPanelsPreferred(m, n, k)) {
         var template = panelsTemplate(observing, .f16, .n_by_k, m, n, k, alpha, a, std.mem.sliceAsBytes(b), c_out, out);
         template.beta = beta;
         return dispatchPanels(io, observing, template);
@@ -1014,7 +1023,7 @@ fn sgemmTransBF16WeightsPolicy(
     applyBeta(c_out[0 .. m * n], beta);
     if (k == 0) return;
     const work = @as(u64, m) * @as(u64, n) * @as(u64, k);
-    if (try dispatchColsTransB(io, SgemmTransBF16ColsCtx(observing), .{
+    if (try dispatchColsTransB(io, if (BT == f16) SgemmTransBF16ColsCtx(observing) else SgemmTransBBf16ColsCtx(observing), .{
         .n_start = 0,
         .n_end = 0,
         .m = m,
@@ -1026,7 +1035,7 @@ fn sgemmTransBF16WeightsPolicy(
         .c_out = c_out,
         .measurement = if (observing) .{ .out = out } else {},
     }, m, n, work)) return;
-    return dispatchRows(io, SgemmTransBF16Ctx(observing), .{
+    return dispatchRows(io, if (BT == f16) SgemmTransBF16Ctx(observing) else SgemmTransBBf16Ctx(observing), .{
         .m_start = 0,
         .m_end = 0,
         .n = n,
@@ -1037,6 +1046,57 @@ fn sgemmTransBF16WeightsPolicy(
         .c_out = c_out,
         .measurement = if (observing) .{ .out = out } else {},
     }, m, work);
+}
+
+/// SGEMM with BF16 weights (each word the upper half of an F32), widened on
+/// chip; A and C are f32, accumulation in f32. Rows of A below a register
+/// tile split B by columns, and each row's sums are the same whichever rows
+/// share its call.
+pub fn sgemmTransBBf16Weights(io: Io, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const Bf16, beta: f32, c_out: []f32) Cancelable!void {
+    return sgemmTransBTypedPolicy(Bf16, false, io, m, n, k, alpha, a, b, beta, c_out, {});
+}
+pub fn sgemmTransBBf16WeightsObserved(io: Io, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const Bf16, beta: f32, c_out: []f32, out: ?*GemmObservation) Cancelable!void {
+    if (out) |value| return sgemmTransBTypedPolicy(Bf16, true, io, m, n, k, alpha, a, b, beta, c_out, value);
+    return sgemmTransBTypedPolicy(Bf16, false, io, m, n, k, alpha, a, b, beta, c_out, {});
+}
+pub fn sgemmTransBBf16WeightsSync(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const Bf16, beta: f32, c_out: []f32) void {
+    return sgemmTransBTypedSyncPolicy(Bf16, false, m, n, k, alpha, a, b, beta, c_out, {});
+}
+pub fn sgemmTransBBf16WeightsSyncObserved(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const Bf16, beta: f32, c_out: []f32, out: ?*GemmObservation) void {
+    if (out) |value| return sgemmTransBTypedSyncPolicy(Bf16, true, m, n, k, alpha, a, b, beta, c_out, value);
+    return sgemmTransBTypedSyncPolicy(Bf16, false, m, n, k, alpha, a, b, beta, c_out, {});
+}
+
+test "sgemmTransBBf16Weights matches sgemmTransB on widened weights, and a row's sums do not depend on its neighbours" {
+    const m = 5;
+    const n = 300;
+    const k = 133;
+    var prng = std.Random.DefaultPrng.init(0xbf16);
+    const random = prng.random();
+    const a = try std.testing.allocator.alloc(f32, m * k);
+    defer std.testing.allocator.free(a);
+    const words = try std.testing.allocator.alloc(Bf16, n * k);
+    defer std.testing.allocator.free(words);
+    const wide = try std.testing.allocator.alloc(f32, n * k);
+    defer std.testing.allocator.free(wide);
+    for (a) |*value| value.* = random.float(f32) - 0.5;
+    for (words, wide) |*word, *value| {
+        word.* = @truncate(@as(u32, @bitCast(random.float(f32) - 0.5)) >> 16);
+        value.* = @bitCast(@as(u32, word.*) << 16);
+    }
+    const want = try std.testing.allocator.alloc(f32, m * n);
+    defer std.testing.allocator.free(want);
+    const got = try std.testing.allocator.alloc(f32, m * n);
+    defer std.testing.allocator.free(got);
+    sgemmTransBSync(m, n, k, 1.0, a, wide, 0.0, want);
+    sgemmTransBBf16WeightsSync(m, n, k, 1.0, a, words, 0.0, got);
+    for (want, got) |expected, actual| try std.testing.expectApproxEqAbs(expected, actual, 1e-4);
+    // Each row alone gives the bits it gets among the others.
+    for (0..m) |row| {
+        var one: [n]f32 = undefined;
+        sgemmTransBBf16WeightsSync(1, n, k, 1.0, a[row * k ..][0..k], words, 0.0, &one);
+        try std.testing.expectEqualSlices(f32, got[row * n ..][0..n], &one);
+    }
 }
 
 // Pull in tests defined in our submodules so `zig build test-linalg` runs

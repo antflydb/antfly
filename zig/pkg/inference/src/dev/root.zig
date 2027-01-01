@@ -82,7 +82,7 @@ fn subcommands(comptime family: Family) []const Subcommand {
             .{ .name = "eval-gemmarilla-span", .summary = "<train.jsonl> <calibration.jsonl> <heldout.jsonl> --encoder DIR [--verified] [--top-k K] [--warmup N]: CUDA extraction, oracle recall and abstention (--model HEAD)", .run = @import("gemmarilla_span.zig").evaluate },
             .{ .name = "eval-gemmarilla", .summary = "<train.jsonl> <heldout.jsonl> [--projection FILE] [--full-reader FILE] [--control-reader FILE] [--decoder DIR] [--max-tokens N] [--counterfactuals] [--span-head DIR --encoder DIR --prompts FILE --task NAME]: paired CUDA reader evaluation (--model reader.safetensors)", .run = @import("gemmarilla_eval.zig").evaluate },
             .{ .name = "train-gemmarilla", .summary = "<examples.jsonl> <output> [--epochs N] [--lr F] [--decoder DIR] [--resume FILE] [--full-reader] [--counterfactual-weight F]: CUDA reader tuning (--model reader.safetensors)", .run = @import("gemmarilla.zig").train },
-            .{ .name = "generate", .summary = "<prompt> | --prompt-file PATH [--image|--audio|--video PATH]... [--backend native|metal|cuda] [--max-tokens N] [--raw] [--repeat N] [--ignore-eos] [--print-token-ids] [--draft-model DIR [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-plain-first] [--speculation-unpipelined]]: decode through antfly inference generate in this process", .run = @import("gpt.zig").generate },
+            .{ .name = "generate", .summary = "<prompt> | --prompt-file PATH [--image|--audio|--video PATH]... [--backend native|metal|cuda] [--max-tokens N] [--raw] [--raw-prompt] [--repeat N] [--ignore-eos] [--print-token-ids] [--print-prompt-token-ids] [--prefill-logits-f32le PATH] [--draft-model DIR [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-plain-first] [--speculation-unpipelined]]: decode through antfly inference generate in this process", .run = @import("gpt.zig").generate },
             .{ .name = "rerank", .summary = "--input <file.json> [--batch B] [--repeat N] [--vary] [--eager|--compare] [--backend native|metal|cuda]: one query (--input repeats) against N documents through a Qwen3 generative reranker", .run = @import("gpt_rerank.zig").rerank },
             .{ .name = "pack", .summary = "[--output DIR] [--shards 1..8] [--verify]: create or verify a pre-sharded Gemma 4 A4B CUDA expert pack", .run = forward(@import("../native_a4b_pack.zig"), &.{}) },
             .{ .name = "mtp-pair", .summary = "<draft-model-dir>: GGUF coverage of both models and the Gemma 4 MTP target/assistant compatibility verdict", .run = mtpPair },
@@ -93,13 +93,14 @@ fn subcommands(comptime family: Family) []const Subcommand {
             .{ .name = "extract", .summary = "<text> <label>... | --request <file.json> [--unqualified] [--backend native|metal|cuda] [--repeat N]: span extraction, or one extraction v2 request on a GLiNER2.5 boundary model", .run = @import("gliner.zig").extract },
         },
         .embedding_gemma2 => &.{
-            .{ .name = "embed", .summary = "[<text>] [--tokens N] [--batch B] [--uniform] [--dimensions D] [--eager] [--compare] [--image PATH] [--repeat N] [--backend native|metal|cuda]: pooled text embeddings, planned or eager (CUDA: resident), or one image's", .run = @import("embedding_gemma2.zig").embed },
+            .{ .name = "embed", .summary = "[<text>] [--tokens N] [--batch B] [--uniform] [--dimensions D] [--eager] [--compare] [--image PATH] [--repeat N] [--backend native|metal|cuda]: pooled text embeddings, planned or eager, or one image's", .run = @import("embedding_gemma2.zig").embed },
         },
         .whisper => &.{
             .{ .name = "transcribe", .summary = "<audio> [--backend native|metal|cuda] [--language CODE] [--repeat N]: transcription through the architecture session", .run = @import("whisper.zig").transcribe },
         },
         .parakeet => &.{
             .{ .name = "transcribe", .summary = "<audio> [flags]: Parakeet transcription", .run = parakeetTranscribe },
+            .{ .name = "diarize", .summary = "<audio>... [--backend native|metal|cuda] [--profile NAME] [--format rttm|json|probs] [--output PATH]: Nemotron 3 or Sortformer speaker diarization", .run = parakeetDiarize },
         },
         else => &.{},
     };
@@ -119,6 +120,16 @@ fn parakeetTranscribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Arg
     try argv.append(allocator, args.model);
     try argv.appendSlice(allocator, args.rest);
     try @import("../native_parakeet.zig").transcribeMain(allocator, io, argv.items);
+}
+
+/// The diarizers share the FastConformer and its front end, so they build
+/// with this family.
+fn parakeetDiarize(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{ "--model", args.model });
+    try argv.appendSlice(allocator, args.rest);
+    try @import("../native_nemotron3_diarization.zig").diarizeMain(allocator, io, argv.items);
 }
 
 fn usageError(message: []const u8) error{InvalidArguments} {

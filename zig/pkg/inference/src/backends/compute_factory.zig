@@ -37,6 +37,9 @@ pub const NativePolicy = struct {
     decoder_weight_prefix: []const u8 = "model",
     cache_bf16_weight_mirrors: bool = false,
     prepare_native_weight_matrices: bool = true,
+    /// Rank-two F16 and BF16 tensors stay in the checkpoint's type: linears
+    /// read their rows in place instead of an F32 copy of the model.
+    borrow_typed_matrix_weights: bool = false,
 };
 
 pub fn createNative(allocator: std.mem.Allocator, weights: *native.WeightStore, budget: ?*memory.RunBudget, io: ?std.Io, policy: NativePolicy) !ops.ComputeBackend {
@@ -81,6 +84,7 @@ pub fn createNative(allocator: std.mem.Allocator, weights: *native.WeightStore, 
     compute.bf16_decoder_prefill = policy.bf16_decoder_prefill;
     compute.decoder_weight_prefix = policy.decoder_weight_prefix;
     compute.cache_embeddinggemma2_bf16_weights = policy.cache_bf16_weight_mirrors;
+    compute.borrow_typed_matrix_weights = policy.borrow_typed_matrix_weights;
     return compute.computeBackend();
 }
 

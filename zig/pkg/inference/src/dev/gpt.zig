@@ -22,7 +22,7 @@
 //! Speculative decoding takes `--draft-model <dir>` (`--speculative-k N`,
 //! `--speculation-policy auto|force|off`, and the measurement flags
 //! `--speculation-plain-first`, `--speculation-unpipelined` and
-//! `--planned-rounds`).
+//! `--planned-rounds`), prompt-lookup speculation `--prompt-lookup`.
 
 const std = @import("std");
 const direct = @import("direct.zig");
@@ -39,6 +39,10 @@ const Options = struct {
     speculation_plain_first: bool = false,
     speculation_unpipelined: bool = false,
     planned_rounds: bool = false,
+    /// `--prompt-lookup`: prompt-lookup speculation (drafts from the
+    /// prompt and output so far), with `--speculative-k` and
+    /// `--speculation-policy`.
+    prompt_lookup: bool = false,
     ignore_eos: bool = false,
     /// `--prefill-chunk-size N`: prompt chunks of at most N rows.
     prefill_chunk_size: ?[]const u8 = null,
@@ -46,6 +50,9 @@ const Options = struct {
     prefill_logits_path: ?[]const u8 = null,
     print_token_ids: bool = false,
     print_prompt_token_ids: bool = false,
+    /// `--raw-prompt`: the prompt is the model's input text as given, with
+    /// no chat template or message formatting.
+    raw_prompt: bool = false,
     /// `--f32-activations`: native quantized projections keep F32
     /// activation rows (the reference arm for activation quantization).
     f32_activations: bool = false,
@@ -71,6 +78,8 @@ const Options = struct {
                 result.planned_rounds = true;
             } else if (std.mem.eql(u8, arg, "--ignore-eos")) {
                 result.ignore_eos = true;
+            } else if (std.mem.eql(u8, arg, "--prompt-lookup")) {
+                result.prompt_lookup = true;
             } else if (std.mem.eql(u8, arg, "--print-token-ids")) {
                 result.print_token_ids = true;
             } else if (std.mem.eql(u8, arg, "--f32-activations")) {
@@ -81,6 +90,8 @@ const Options = struct {
                 result.cache_dtype = args[i];
             } else if (std.mem.eql(u8, arg, "--print-prompt-token-ids")) {
                 result.print_prompt_token_ids = true;
+            } else if (std.mem.eql(u8, arg, "--raw-prompt")) {
+                result.raw_prompt = true;
             } else if (std.mem.eql(u8, arg, "--image") or std.mem.eql(u8, arg, "--audio") or std.mem.eql(u8, arg, "--video")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgument;
@@ -164,6 +175,7 @@ fn servedArguments(
     try argv.appendSlice(allocator, opts.media[0..opts.media_count]);
     try argv.appendSlice(allocator, &.{ "--print-timing", "--print-finish-reason", "--print-token-count" });
     if (common.raw) try argv.append(allocator, "--no-chat-template");
+    if (opts.raw_prompt) try argv.append(allocator, "--raw-prompt");
     if (opts.ignore_eos) try argv.append(allocator, "--ignore-eos");
     if (opts.prefill_chunk_size) |rows| try argv.appendSlice(allocator, &.{ "--prefill-chunk-size", rows });
     if (opts.prefill_logits_path) |path| try argv.appendSlice(allocator, &.{ "--prefill-logits-f32le", path });
@@ -171,6 +183,11 @@ fn servedArguments(
     if (opts.print_prompt_token_ids) try argv.append(allocator, "--print-prompt-token-ids");
     if (opts.f32_activations) try argv.append(allocator, "--native-f32-activations");
     if (opts.cache_dtype) |name| try argv.appendSlice(allocator, &.{ "--cache-dtype", name });
+    if (opts.prompt_lookup) {
+        try argv.append(allocator, "--prompt-lookup");
+        try argv.appendSlice(allocator, &.{ "--speculative-k", try std.fmt.bufPrint(&number_buffers[1], "{d}", .{opts.speculative_k}) });
+        try argv.appendSlice(allocator, &.{ "--speculation-policy", @tagName(opts.speculation_policy) });
+    }
     if (opts.draft_model) |draft| {
         try argv.appendSlice(allocator, &.{ "--draft-model", draft });
         try argv.appendSlice(allocator, &.{ "--speculative-k", try std.fmt.bufPrint(&number_buffers[1], "{d}", .{opts.speculative_k}) });

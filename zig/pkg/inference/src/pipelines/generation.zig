@@ -5921,7 +5921,16 @@ pub const NativeGenerationPipeline = struct {
         if (state.total_tokens != start or state.kvView() == null) return error.InvalidSpeculativeState;
         errdefer decoder.abortSuffix(state, start) catch platform.inference_process_supervisor.restartWorker();
         @memcpy(tokens[start..][0..proposal.len], proposal);
-        const verification = try decoder.verifyTarget(tokens, start + proposal.len, proposal.len, state, true);
+        // A sequence on planned steps verifies its drafts as one planned
+        // forward of one-row steps (`planned_speculation.verifyHostDrafts`):
+        // each row's logits are the planned step's.
+        const verification: decoder_forward.Runtime.Verification = if (self.lookupVerifiesPlanned(state)) planned: {
+            try decoder.appendGenerated(state, proposal.len);
+            const plain = try self.plainKvState(state, start);
+            plain.drain(&self.cb);
+            const values = try planned_speculation.verifyHostDrafts(plain.plan, self.allocator, &self.gpt_config, &plain.cache, tokens[start - 1 .. start + proposal.len], start - 1, plain_kv_assumed_retries);
+            break :planned .{ .logits = .{ .allocator = self.allocator, .values = values, .query_rows = proposal.len + 1, .vocabulary_size = self.gpt_config.vocab_size } };
+        } else try decoder.verifyTarget(tokens, start + proposal.len, proposal.len, state, true);
         stats.rounds += 1;
         var penalties = SamplingPenaltyState.init(false);
         const bonus = shouldAcceptSpeculativeBonus(true, proposal.len, remaining);
@@ -5947,6 +5956,13 @@ pub const NativeGenerationPipeline = struct {
             stats.adaptive_fallbacks += 1;
         }
         return .{ .end = start + result.accepted, .matched_end = start + result.matched_drafts, .eos = result.hit_eos, .bonus = result.had_bonus };
+    }
+
+    /// Whether a prompt-lookup round verifies through planned steps: a
+    /// native sequence whose ordinary steps are planned.
+    fn lookupVerifiesPlanned(self: *const NativeGenerationPipeline, state: *const NativeDecodeState) bool {
+        return self.cb.kind() == .native and self.plainKvEnabled() and !self.compiledWholeModel() and state.kv_manager != null and
+            state.sequence_id != null and state.pool_id != null and self.gpt_config.family != .qwen3_5;
     }
 
     /// Standard autoregressive decode loop: generate one token at a time
@@ -5989,7 +6005,9 @@ pub const NativeGenerationPipeline = struct {
         // whole-model prefill does not fill (that runtime keeps its own).
         // Planned steps can leave a successor in flight. A lookup round
         // must own the next write and any rollback of its pages exclusively.
-        const plain_kv = lookup_stats == null and self.plainKvEnabled() and !self.compiledWholeModel() and decode_state.kv_manager != null and
+        // A native prompt-lookup request takes planned steps between its
+        // rounds, which verify through them too (`lookupVerifiesPlanned`).
+        const plain_kv = (lookup_stats == null or self.lookupVerifiesPlanned(decode_state)) and self.plainKvEnabled() and !self.compiledWholeModel() and decode_state.kv_manager != null and
             decode_state.sequence_id != null and decode_state.pool_id != null;
         if (plan_mod.stats_requested()) std.log.info("plain kv: decode {s} (serves={} enabled={} whole_model={} paged={} lock={} scheduler={} lease={} io={})", .{
             if (plain_kv) "planned" else "unplanned",                                                              self.plannedStepServes(),    self.plainKvEnabled(),  self.compiledWholeModel(),
@@ -7375,7 +7393,11 @@ pub const NativeGenerationPipeline = struct {
         // planned steps on Metal (LightOnOCR-3: 13 against 157 tok/s), so it
         // takes those there. On CUDA a step relaunches one graph, and the next
         // one is launched behind it rather than after its token is read.
-        if (greedy and (plain.recurrent == null or self.cb.kind() == .cuda) and !plain.pipeline_declined and
+        // Cache rows trail the sequence's positions by the rows a trim or
+        // compaction dropped: the step writes row `ids.len - 1 - trimmed` and
+        // rotates it at its position.
+        const trimmed: usize = if (decode_state.kvView()) |view| view.position_offset else 0;
+        if (trimmed == 0 and greedy and (plain.recurrent == null or self.cb.kind() == .cuda) and !plain.pipeline_declined and
             PlainKvDecode.pipelines(&self.cb, self.plannedStepFusedHead() or self.plannedStepDeviceToken()))
         {
             if (try self.plainKvPipelinedStep(plain, allocator, ids, decode_state)) |token| {
@@ -7396,9 +7418,12 @@ pub const NativeGenerationPipeline = struct {
         // An unpipelined step waits for its frame; one in flight finishes first.
         plain.drain(&self.cb);
         try plain.plan.setPipelined(false);
-        const start = ids.len - 1;
+        const position = ids.len - 1;
+        const rows = ids.len - trimmed;
+        const start = rows - 1;
+        const shift = plain.position_delta + @as(i64, @intCast(trimmed));
         plain.cache.positions = start;
-        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = ids.len, .query_sequence_len = 1, .kv_sequence_len = ids.len, .plain_kv = &plain.cache, .plain_recurrent = if (plain.recurrent) |*state| state else null, .position_delta = plain.position_delta };
+        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = rows, .query_sequence_len = 1, .kv_sequence_len = rows, .plain_kv = &plain.cache, .plain_recurrent = if (plain.recurrent) |*state| state else null, .position_delta = shift };
         const plan = plain.plan;
         const logits = planned: {
             var forward = plan.backend();
@@ -7406,9 +7431,9 @@ pub const NativeGenerationPipeline = struct {
             // declined, runs again: it writes the same cache rows.
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                plan.beginStepShifted(plan_mod.key("gpt-plain-step", &.{ @intFromBool(greedy), plain.recurrentParity(start) }), start, ids.len, plain.position_delta);
+                plan.beginStepShifted(plan_mod.key("gpt-plain-step", &.{ @intFromBool(greedy), plain.recurrentParity(position) }), start, rows, shift);
                 const failure: anyerror = blk: {
-                    const out = self.plainKvForward(&forward, allocator, ids[start..], &ctx, greedy) catch |err| break :blk err;
+                    const out = self.plainKvForward(&forward, allocator, ids[position..], &ctx, greedy) catch |err| break :blk err;
                     plan.end() catch |err| {
                         if (out == .logits) allocator.free(out.logits);
                         break :blk err;
@@ -7422,7 +7447,7 @@ pub const NativeGenerationPipeline = struct {
                 return failure;
             }
         };
-        plain.cache.positions = ids.len;
+        plain.cache.positions = rows;
         if (plain.recurrent) |*state| state.commit(ids.len - 1, ids.len);
         return logits;
     }
@@ -9384,11 +9409,12 @@ pub const NativeGenerationPipeline = struct {
     /// and write `PlainRecurrentState`'s slot pair. They do so whether or
     /// not the sequence's steps are planned; eager steps read the state the
     /// last chunk wrote back. A backend opts in through
-    /// `BackendTraits.planned_recurrent_prefill` (Metal and CUDA);
-    /// `ANTFLY_GPT_PLAIN_KV=1` turns them on and `=0` off.
+    /// `BackendTraits.planned_recurrent_prefill` (Metal, CUDA and native);
+    /// off native, `ANTFLY_GPT_PLAIN_KV=1` turns them on and `=0` off.
     fn plannedRecurrentPrefillEnabled(self: *const NativeGenerationPipeline) bool {
         if (!self.cb.traits().planned_prefill or !gpt_arch.qwen35PlainStepServes(&self.gpt_config)) return false;
         if (!gpt_arch.PlainRecurrentState.backendSupported(&self.cb)) return false;
+        if (self.cb.kind() == .native) return self.takesStepTurns();
         const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "";
         if (std.mem.eql(u8, choice, "0")) return false;
         if (!self.cb.traits().planned_recurrent_prefill and !std.mem.eql(u8, choice, "1")) return false;
@@ -9429,6 +9455,11 @@ pub const NativeGenerationPipeline = struct {
         // Qwen3-VL's planned steps are qualified on Metal only.
         if (self.gpt_config.family == .qwen3_vl and self.cb.kind() != .metal) return false;
         if (gpt_arch.qwen35PlainStepServes(&self.gpt_config)) {
+            // Native decodes Qwen 3.5 only through planned steps
+            // (`plannedStepsFixed`): the same tokens as its eager decode at
+            // its speed (LightOnOCR-3 0.8B, M4 Max CPU; plan-execution.md,
+            // "Native CPU kernels, round 8").
+            if (self.cb.kind() == .native) return true;
             const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV_QWEN35") orelse
                 return self.cb.kind() == .metal or (self.cb.kind() == .cuda and self.gpt_config.hasQwen35VisionArchitectureContract());
             return std.mem.eql(u8, choice, "1");
@@ -9436,15 +9467,15 @@ pub const NativeGenerationPipeline = struct {
         return gpt_arch.plainKvServes(&self.gpt_config) and gemma_requested;
     }
 
-    /// Paged views read cache row `r` as position `r`: a sequence whose
-    /// stored rows were trimmed or selected decodes through its own
-    /// attention.
+    /// Paged views read cache row `r` as position `r` plus the rows a trim
+    /// or compaction dropped (`plainKvStepWith` takes them as its shift; an
+    /// M-RoPE text position after an image runs ahead by the sequence's
+    /// delta as well). A step that captures its queries for KV selection
+    /// decodes through its own attention.
     fn plainKvStepServes(decode_state: *const NativeDecodeState, seq_len: usize) bool {
         const view = decode_state.kvView() orelse return false;
-        // An M-RoPE text position after an image runs ahead of its row by
-        // the sequence's delta, which the planned step takes as its shift.
-        return view.position_offset == 0 and !decode_state.selection_capture_enabled and
-            view.token_count <= seq_len and view.token_count + 1 >= seq_len;
+        const end = view.token_count + view.position_offset;
+        return !decode_state.selection_capture_enabled and end <= seq_len and end + 1 >= seq_len;
     }
 
     fn releasePlainKv(self: *NativeGenerationPipeline) void {
@@ -9883,10 +9914,12 @@ pub const NativeGenerationPipeline = struct {
             }
         };
         // An image's soft tokens see each other on the sliding layers of the
-        // checkpoints whose reference does so. Metal and CUDA apply the runs
-        // in their prefill attention; other backends keep the causal mask
-        // until they are qualified with it.
-        if (image_rows != null and prepared.attn_or_mask == null and (self.cb.kind() == .metal or self.cb.kind() == .cuda) and
+        // checkpoints whose reference does so, on every backend: Metal and
+        // CUDA apply the runs in their prefill attention, and the prefill
+        // runtime turns them into a sliding-layer mask for a backend that
+        // takes no spans (`spansVisibilityMask`). Against the BF16 oracle the
+        // causal mask is 1.5 times as far off (image TVD 0.100 against 0.067).
+        if (image_rows != null and prepared.attn_or_mask == null and
             gemma4_mm.imageVisibilityOnSlidingLayers(self.gpt_config))
         {
             const image_id = try gemma4_mm.singleTokenId(allocator, self.tokenizer, "<|image|>");
@@ -17791,6 +17824,9 @@ test "prompt lookup and model verification errors restore the exact entry pages"
     const pool = try manager.addPool(.{ .backend = .native, .dtype = .f32, .page_size_tokens = 2, .num_kv_heads = 1, .head_dim = 4 });
     var target = NativeDecodeState.initPaged(a, &manager, pool, null);
     defer target.deinit();
+    // A native round verifies through planned steps, whose state the
+    // pipeline keeps until it ends.
+    defer pipeline.deinit();
     target.cuda_request_replay_capacity = 8;
     try std.testing.expectEqualStrings("cuda_graph_replay", pipeline.promptLookupFallback(.{ .temperature = 0 }, &target, 8, false, false).?);
     target.cuda_request_replay_capacity = null;

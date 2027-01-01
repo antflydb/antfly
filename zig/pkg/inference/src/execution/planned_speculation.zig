@@ -80,6 +80,49 @@ test "a round's verify never takes more rows than its products are row-invariant
 const newest_role: u64 = 1;
 const activation_role: u64 = 2;
 
+/// Host drafts (prompt lookup) verified as one planned forward: `ids` are
+/// the newest token, at `start` (its row not yet written), and the drafts
+/// after it; row `i` is a one-row decode step at `start + i`
+/// (`plain_kv_batch` over copies of the views, as the scheduler's planned
+/// batch runs its sequences), so on a backend whose wide rows compute what
+/// its single rows do, each row's logits are the planned step's. The
+/// forward writes every row's keys and values. Returns the rows' logits
+/// (`ids.len * vocab_size`), the caller's to free. A forward that diverged
+/// from the plan reruns up to `diverged_retries` times: it writes the same
+/// rows (a plan whose steps assume optional answers can diverge once per
+/// entry it guessed).
+pub fn verifyHostDrafts(plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, config: *const gpt_mod.Config, cache: *const gpt_arch.PlainKvCache, ids: []const i64, start: usize, diverged_retries: usize) ![]f32 {
+    const rows = ids.len;
+    if (rows == 0 or rows > max_rows) return error.InvalidSpeculativeK;
+    var positions: [max_rows]u64 = undefined;
+    var copies: [max_rows]gpt_arch.PlainKvCache = undefined;
+    var views: [max_rows]*const gpt_arch.PlainKvCache = undefined;
+    for (0..rows) |i| {
+        positions[i] = start + i;
+        copies[i] = cache.*;
+        copies[i].positions = start + i;
+        views[i] = &copies[i];
+    }
+    const ctx = gpt_arch.DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = views[0..rows] };
+    var backend = plan.backend();
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        plan.beginDynamic(plan_mod.key("host-drafts-verify", &.{rows}), positions[0..rows]);
+        const failure: anyerror = blk: {
+            const out = gpt_arch.forward(&backend, allocator, config.*, ids, rows, 1, &ctx) catch |err| break :blk err;
+            plan.end() catch |err| {
+                allocator.free(out);
+                break :blk err;
+            };
+            return out;
+        };
+        plan.abandon();
+        if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+        if (failure == error.PlanDiverged and attempt < diverged_retries) continue;
+        return failure;
+    }
+}
+
 /// The name prefix the drafter's weights are served under.
 pub const companion_prefix = "mtp.";
 

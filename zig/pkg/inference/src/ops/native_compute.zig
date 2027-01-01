@@ -4115,8 +4115,12 @@ fn tensorF32View(self: *NativeCompute, tensor: *const tensor_mod.Tensor) !Weight
 /// Row count from which f16 source-tensor linears convert weight blocks to
 /// f32 and use system BLAS instead of the direct f16 kernel.
 const f16_direct_gemm_max_rows_with_blas: usize = 32;
+/// BF16 rows below this many read the BF16 words directly; from it, with
+/// system BLAS, the blocked F32 conversion and BLAS are faster (LightOnOCR-3
+/// 0.8B, a 23-row prompt chunk: 473 against 374 ms prefill, M4 Max CPU).
+const bf16_direct_gemm_max_rows_with_blas: usize = 8;
 
-const SourceLinearFamily = enum { aligned_f16, borrowed_f32, converted_f32, packed_bf16 };
+const SourceLinearFamily = enum { aligned_f16, direct_bf16, borrowed_f32, converted_f32, packed_bf16 };
 const SourceLinearGeometry = struct { rows: usize, in_dim: usize, out_dim: usize };
 const SourceLinearWorkspacePlan = struct {
     family: SourceLinearFamily,
@@ -4130,7 +4134,7 @@ const SourceLinearWorkspacePlan = struct {
 
     pub fn init(family: SourceLinearFamily, geometry: SourceLinearGeometry, use_blas: bool) !SourceLinearWorkspacePlan {
         var plan = SourceLinearWorkspacePlan{ .family = family, .geometry = geometry, .use_blas = use_blas };
-        if (geometry.rows == 0 or geometry.out_dim == 0 or family == .aligned_f16) return plan;
+        if (geometry.rows == 0 or geometry.out_dim == 0 or family == .aligned_f16 or family == .direct_bf16) return plan;
         // Preserve the original 8 MiB-derived geometry even when borrowed
         // weights eliminate the allocation/copy. SourceLinearGeometry is a performance
         // policy; actual owned bytes are a separate accounting quantity.
@@ -4152,6 +4156,8 @@ const SourceLinearWorkspacePlan = struct {
         };
         const family: SourceLinearFamily = if (tensor.dtype == .f16 and (geometry.rows < f16_direct_gemm_max_rows_with_blas or !use_blas) and tensor.asFloat16IfAligned() != null)
             .aligned_f16
+        else if (tensor.dtype == .bf16 and (geometry.rows < bf16_direct_gemm_max_rows_with_blas or !use_blas) and bf16WordsIfAligned(tensor) != null)
+            .direct_bf16
         else if (borrowTensorF32IfAligned(tensor) != null)
             .borrowed_f32
         else
@@ -4166,6 +4172,13 @@ const SourceLinearWorkspacePlan = struct {
         return .{ .weights = floats[0..self.weight_elements], .output = floats[self.weight_elements..][0..self.output_elements] };
     }
 };
+
+/// A BF16 matrix's words, where they are two-byte aligned.
+fn bf16WordsIfAligned(tensor: *const tensor_mod.Tensor) ?[]const linalg.Bf16 {
+    if (tensor.dtype != .bf16 or !tensor.isAlignedFor(u16)) return null;
+    const aligned: []align(@alignOf(u16)) const u8 = @alignCast(tensor.data);
+    return std.mem.bytesAsSlice(linalg.Bf16, aligned);
+}
 
 fn useStoredBf16Prefill(compute: *const NativeCompute, tensor: *const tensor_mod.Tensor, geometry: SourceLinearGeometry) bool {
     return tensor.dtype == .bf16 and compute.bf16_decoder_prefill and compute.quantized_activation_policy != .strict_f32 and
@@ -4262,6 +4275,17 @@ fn linearNoBiasSourceTensorWithWorkspace(
         }
     }
 
+    // BF16 weights below the BLAS row bound widen on chip, as F16 weights
+    // do: a decode step read every BF16 matrix through a per-call F32
+    // conversion slab (LightOnOCR-3 0.8B: 4.5 tok/s on an M4 Max CPU).
+    if (tensor.dtype == .bf16 and (rows < bf16_direct_gemm_max_rows_with_blas or !native.useBlas())) {
+        if (bf16WordsIfAligned(tensor)) |words| {
+            if (prepared) |plan| if (plan.family != .direct_bf16) return error.PreparedKernelBindingChanged;
+            try self.dispatchSgemmTransBBf16Weights(rows, out_dim, in_dim, 1.0, input, words, 0.0, output);
+            return;
+        }
+    }
+
     // Stable contiguous F32 source rows need no conversion buffer. Preserve
     // the existing block geometry and GEMM calls; borrowing changes only the
     // source address. Overlapping output keeps the historical staging path.
@@ -4278,7 +4302,7 @@ fn linearNoBiasSourceTensorWithWorkspace(
         return;
     };
     const scratch_plan = if (prepared) |selected| selected.* else try SourceLinearWorkspacePlan.init(if (borrowed_weight != null) .borrowed_f32 else .converted_f32, .{ .rows = rows, .in_dim = in_dim, .out_dim = out_dim }, native.useBlas());
-    if (scratch_plan.use_blas != native.useBlas() or scratch_plan.geometry.rows != rows or scratch_plan.geometry.in_dim != in_dim or scratch_plan.geometry.out_dim != out_dim or scratch_plan.family == .aligned_f16 or scratch_plan.family == .packed_bf16 or (scratch_plan.family == .borrowed_f32 and borrowed_weight == null)) return error.PreparedKernelBindingChanged;
+    if (scratch_plan.use_blas != native.useBlas() or scratch_plan.geometry.rows != rows or scratch_plan.geometry.in_dim != in_dim or scratch_plan.geometry.out_dim != out_dim or scratch_plan.family == .aligned_f16 or scratch_plan.family == .direct_bf16 or scratch_plan.family == .packed_bf16 or (scratch_plan.family == .borrowed_f32 and borrowed_weight == null)) return error.PreparedKernelBindingChanged;
     const block_rows = scratch_plan.block_rows;
     const scratch_bytes = scratch_plan.byte_size;
     var legacy_scratch: ?NativeCompute.LinearScratch = null;
@@ -5127,6 +5151,23 @@ pub const NativeCompute = struct {
             return native.sgemmTransBF16Weights(io, m, n, k, alpha, a, b, beta, c_out);
         }
         native.sgemmTransBF16WeightsSync(m, n, k, alpha, a, b, beta, c_out);
+    }
+
+    inline fn dispatchSgemmTransBBf16Weights(
+        self: *const NativeCompute,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: []const f32,
+        b: []const linalg.Bf16,
+        beta: f32,
+        c_out: []f32,
+    ) error{Canceled}!void {
+        if (self.io) |io| {
+            return native.sgemmTransBBf16Weights(io, m, n, k, alpha, a, b, beta, c_out);
+        }
+        native.sgemmTransBBf16WeightsSync(m, n, k, alpha, a, b, beta, c_out);
     }
 
     /// Backend deinit also destroys self and requires an allocator-created
@@ -27224,14 +27265,17 @@ fn Q4Q5KRawFormat(comptime high_bit: bool) type {
 
         inline fn fold(acc: f32, block: *const [block_bytes]u8, x: *const [292]u8) f32 {
             const sm = scaleMins(block[4..16]);
-            var sumi: i32 = 0;
+            // Scaled sub-block dots stay in lanes and reduce once per block:
+            // integer sums, so the same value as a reduction per sub-block.
+            var scaled: I32x4 = @splat(0);
             var summ: i32 = 0;
             inline for (0..8) |s| {
                 var dot: I32x4 = @splat(0);
                 inline for (0..2) |half| dot = kRawDot16(dot, x[4 + s * 32 + half * 16 ..][0..16].*, values(block, s, half));
-                sumi += sm.sc[s] * @reduce(.Add, dot);
+                scaled += dot * @as(I32x4, @splat(sm.sc[s]));
                 summ += sm.m[s] * bsum32(x, s);
             }
+            const sumi = @reduce(.Add, scaled);
             const dx = readF32Le(x[0..4]);
             const folded = @mulAdd(f32, -(dx * decodeFp16Le(block[2], block[3])), @floatFromInt(summ), acc);
             return @mulAdd(f32, dx * decodeFp16Le(block[0], block[1]), @floatFromInt(sumi), folded);
@@ -27322,11 +27366,14 @@ const Q6KRawFormat = struct {
     }
 
     inline fn fold(acc: f32, block: *const [210]u8, x: *const [292]u8) f32 {
-        var sumi: i32 = 0;
+        // Scaled sub-block dots stay in lanes and reduce once per block
+        // (integer sums: the same value as a reduction per sub-block).
+        var scaled: I32x4 = @splat(0);
         inline for (0..16) |j| {
             const dot = kRawDot16(@splat(0), x[4 + j * 16 ..][0..16].*, values(block, j));
-            sumi += scale(block, j) * @reduce(.Add, dot);
+            scaled += dot * @as(I32x4, @splat(scale(block, j)));
         }
+        const sumi = @reduce(.Add, scaled);
         const dx = readF32Le(x[0..4]);
         return @mulAdd(f32, dx * decodeFp16Le(block[208], block[209]), @floatFromInt(sumi), acc);
     }
@@ -27377,7 +27424,23 @@ fn KRawQ8K(comptime F: type) type {
             const x_bytes = row_blocks * k_raw_q8_block_bytes;
             for (0..rows) |r| {
                 const x_row = q_input[r * x_bytes ..][0..x_bytes];
-                for (first..end) |o| {
+                var o = first;
+                // Two columns at once: independent chains in flight, each
+                // column's arithmetic unchanged.
+                while (o + 2 <= end) : (o += 2) {
+                    const w0 = raw[o * row_bytes ..][0..row_bytes];
+                    const w1 = raw[(o + 1) * row_bytes ..][0..row_bytes];
+                    var acc0: f32 = 0;
+                    var acc1: f32 = 0;
+                    for (0..row_blocks) |b| {
+                        const xb = x_row[b * k_raw_q8_block_bytes ..][0..k_raw_q8_block_bytes];
+                        acc0 = F.fold(acc0, w0[b * bb ..][0..bb], xb);
+                        acc1 = F.fold(acc1, w1[b * bb ..][0..bb], xb);
+                    }
+                    output[r * out_dim + o] = acc0;
+                    output[r * out_dim + o + 1] = acc1;
+                }
+                while (o < end) : (o += 1) {
                     const w_row = raw[o * row_bytes ..][0..row_bytes];
                     var acc: f32 = 0;
                     for (0..row_blocks) |b| acc = F.fold(acc, w_row[b * bb ..][0..bb], x_row[b * k_raw_q8_block_bytes ..][0..k_raw_q8_block_bytes]);
@@ -39111,7 +39174,9 @@ fn gqaPagedAttentionDirect(
     // the gathered pages: the per-key online softmax below reads every key
     // once per query row (Qwen3 0.6B Q4_K_M prefill spent 35% of its
     // main-thread time there at 1k tokens, M4 Max).
-    const prefer_tiled = self.data.prefer_tiled_paged_prefill or q_seq_len >= 64 or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
+    // Every prompt chunk of two rows or more takes it, so a prompt row's
+    // attention does not depend on its chunk (`tryGqaTiledPagedPrefill`).
+    const prefer_tiled = self.data.prefer_tiled_paged_prefill or q_seq_len >= 2 or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
     const tiled = bias == null and sink_scores == null and prefer_tiled and
         try tryGqaTiledPagedPrefill(self, pool, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, output);
     if (!tiled and pagedDecodeSplitAdmits(pool, attention, bias, sink_scores, num_heads, num_kv_heads, head_dim)) {
@@ -39134,16 +39199,34 @@ fn tryGqaTiledPagedPrefill(
     head_dim: usize,
     output: []f32,
 ) !bool {
-    const queries = attention.query_sequence_len;
+    const live_queries = attention.query_sequence_len;
     const live_keys = attention.kv_sequence_len;
-    if (attention.mode != .paged_prefill or queries < 16 or queries > attention.total_sequence_len or live_keys == 0 or
+    if (attention.mode != .paged_prefill or live_queries < 2 or live_queries > attention.total_sequence_len or live_keys == 0 or
         attention.kv_position_offset > attention.total_sequence_len or live_keys > attention.total_sequence_len - attention.kv_position_offset or
         (pool.config.dtype != .f16 and pool.config.dtype != .f32)) return false;
-    const query_offset = attention.total_sequence_len - queries;
-    const span = CausalWindow.keySpan(query_offset, attention.total_sequence_len - 1, attention.kv_position_offset, live_keys, attention.sliding_window, attention.attn_or_mask != null);
+    const live_query_offset = attention.total_sequence_len - live_queries;
+    const span = CausalWindow.keySpan(live_query_offset, attention.total_sequence_len - 1, attention.kv_position_offset, live_keys, attention.sliding_window, attention.attn_or_mask != null);
     if (span.begin == span.end) return false;
-    const keys = span.end - span.begin;
-    const key_offset = attention.kv_position_offset + span.begin;
+    // Fixed tiles at fixed positions: a prompt row's attention is the same
+    // whichever chunk computes it. Its query block starts at a multiple of
+    // the flash query block and holds that many rows (rows of the block
+    // outside this chunk run on zero queries), its key blocks start
+    // at multiples of the key block, and the last one ends at the query
+    // block's last position (zero rows past the cache, which causality
+    // masks), so every GEMM of the row has one shape and the row one place
+    // in it; nothing is written for the outside rows. A 1,080-row
+    // prompt otherwise took one schedule cold and another as a 24-row
+    // suffix after a prompt-cache hit, or as 64- or 128-row chunks beside
+    // other requests, and the text changed (plan-execution.md, "Native CPU
+    // kernels, round 8"). A visibility override keeps its live extents.
+    const aligned = attention.attn_or_mask == null;
+    const query_offset = if (aligned) live_query_offset - live_query_offset % linalg.attention.flash_block_queries else live_query_offset;
+    const queries = if (aligned) std.mem.alignForward(usize, attention.total_sequence_len, linalg.attention.flash_block_queries) - query_offset else live_queries;
+    const lead_rows = live_query_offset - query_offset;
+    const key_begin = if (aligned) span.begin - span.begin % linalg.attention.flash_block_keys else span.begin;
+    const key_end = if (aligned) std.mem.alignForward(usize, @max(span.end, attention.total_sequence_len -| attention.kv_position_offset), linalg.attention.flash_block_queries) else span.end;
+    const keys = key_end - key_begin;
+    const key_offset = attention.kv_position_offset + key_begin;
 
     const width = try std.math.mul(usize, kv_heads, head_dim);
     const key_values = try std.math.mul(usize, keys, width);
@@ -39156,7 +39239,7 @@ fn tryGqaTiledPagedPrefill(
     const workspace_offset = std.mem.alignForward(usize, packed_elements, 64 / @sizeOf(f32));
     // The BF16 schedule admits only the full causal prefix. Offsets,
     // visibility overrides and clipped windows retain their F32 semantics.
-    const bf16_elements = if (self.bf16_decoder_prefill and queries >= 512 and heads == 8 and kv_heads == 2 and head_dim == 256 and
+    const bf16_elements = if (!aligned and self.bf16_decoder_prefill and queries >= 512 and heads == 8 and kv_heads == 2 and head_dim == 256 and
         queries == keys and query_offset == 0 and key_offset == 0 and attention.attn_or_mask == null and
         (attention.sliding_window == 0 or attention.sliding_window >= keys) and
         self.quantized_activation_policy != .strict_f32 and linalg.attention_bf16.supported())
@@ -39194,8 +39277,12 @@ fn tryGqaTiledPagedPrefill(
 
     // Read each compressed KV row once. The storage view is valid only
     // until the next read, so copy both slices before advancing the page.
-    for (0..keys) |index| {
-        const source_index = span.begin + index;
+    // Key rows past the cache stay zero.
+    const stored_keys = @min(keys, live_keys - key_begin);
+    @memset(k[stored_keys * width ..], 0);
+    @memset(v[stored_keys * width ..], 0);
+    for (0..stored_keys) |index| {
+        const source_index = key_begin + index;
         const page = source_index / pool.config.page_size_tokens;
         if (page >= block_ids.len) return error.InvalidPagedKvState;
         const row = try pool.readToken(block_ids[page], layer_index, source_index % pool.config.page_size_tokens);
@@ -39211,7 +39298,11 @@ fn tryGqaTiledPagedPrefill(
     }
     var workspaces: [linalg.attention.flash_causal_max_lanes][]align(64) f32 = undefined;
     for (workspaces[0..lanes], 0..) |*workspace, lane| workspace.* = @alignCast(scratch[workspace_offset + lane * lane_stride ..][0..lane_plan.floats]);
-    try linalg.attention.flashCausalAttentionHostIntoParallelWithGemm(native.SegmentAttentionGemm, self.io, query, k, v, null, attention.attn_or_mask, attention.sliding_window, 1, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, workspaces[0..lanes]);
+    if (!aligned) {
+        try linalg.attention.flashCausalAttentionHostIntoParallelWithGemm(native.SegmentAttentionGemm, self.io, query, k, v, null, attention.attn_or_mask, attention.sliding_window, 1, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, workspaces[0..lanes]);
+        return true;
+    }
+    try linalg.attention.flashCausalAttentionAlignedRowsParallelWithGemm(native.SegmentAttentionGemm, self.io, query, k, v, attention.sliding_window, queries, lead_rows, live_queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, workspaces[0..lanes]);
     return true;
 }
 
@@ -39387,10 +39478,16 @@ const paged_decode_max_head_dim = 512;
 
 fn pagedDecodeSplitAdmits(pool: *runtime.kv.storage.KvStorage, attention: AttentionContext, bias: ?[]const f32, sink_scores: ?[]const f32, num_heads: usize, num_kv_heads: usize, head_dim: usize) bool {
     if (attention.query_sequence_len != 1 or attention.total_sequence_len == 0 or bias != null or sink_scores != null or attention.attn_or_mask != null) return false;
-    if (num_kv_heads == 0 or num_heads % num_kv_heads != 0 or num_heads / num_kv_heads > paged_decode_max_group or head_dim == 0 or head_dim > paged_decode_max_head_dim) return false;
+    if (num_kv_heads == 0 or num_heads % num_kv_heads != 0 or num_heads / num_kv_heads > paged_decode_max_group or head_dim == 0 or head_dim % 4 != 0 or head_dim > paged_decode_max_head_dim) return false;
     if (num_heads * (head_dim + 2) > paged_decode_record_floats) return false;
-    return (pool.config.dtype == .f16 or pool.config.dtype == .f32) and pool.config.num_kv_heads == num_kv_heads and pool.config.head_dim == head_dim and
-        pool.config.usesDefaultValueWidths() and pool.config.store_cpu_bytes and pool.hasCanonicalHostBlockOwnership() and pool.hostPool() != null;
+    // A pool whose rows are wider than this layer's heads (Gemma 4's local
+    // layers in a pool sized for its global ones) keeps the layer's heads at
+    // the front of each row: the split reads them with the row's stride.
+    const layer_width = num_kv_heads * head_dim;
+    return (pool.config.dtype == .f16 or pool.config.dtype == .f32) and pool.config.num_kv_heads == num_kv_heads and
+        layer_width <= pool.config.keyValuesPerToken() and layer_width <= pool.config.valueValuesPerToken() and
+        (pool.config.usesDefaultValueWidths() or pool.config.head_dim == head_dim or pool.config.num_kv_heads == 1) and
+        pool.config.store_cpu_bytes and pool.hasCanonicalHostBlockOwnership() and pool.hostPool() != null;
 }
 
 const PagedDecodeSplit = struct {
@@ -39400,6 +39497,9 @@ const PagedDecodeSplit = struct {
     query: []const f32,
     kv_heads: usize,
     head_dim: usize,
+    /// Values per token row of the key and value planes.
+    key_stride: usize,
+    value_stride: usize,
     group: usize,
     scale: f32,
     first: usize,
@@ -39434,11 +39534,11 @@ const PagedDecodeSplit = struct {
         return self.partials[(head * self.chunks + chunk) * (self.head_dim + 2) ..][0 .. self.head_dim + 2];
     }
 
-    /// Key rows `begin..stop` of KV head `kv_head`, widened to F32.
-    fn forRows(self: *const PagedDecodeSplit, comptime Element: type, comptime plane: enum { keys, values }, kv_head: usize, begin: usize, stop: usize, context: anytype) !void {
-        const dim = self.head_dim;
+    /// The cache rows of tokens `begin..stop` of one plane, a page segment
+    /// at a time: `segment(first_token, rows, count)`, where `rows` holds
+    /// `count` token rows of every KV head.
+    fn forSegments(self: *const PagedDecodeSplit, comptime Element: type, comptime plane: enum { keys, values }, begin: usize, stop: usize, context: anytype) !void {
         const page_size = self.pool.config.page_size_tokens;
-        var widened: [paged_decode_max_head_dim]f32 = undefined;
         var token = begin;
         while (token < stop) {
             const page = token / page_size;
@@ -39449,15 +39549,61 @@ const PagedDecodeSplit = struct {
             const bytes = if (plane == .keys) span.k_bytes else span.v_bytes;
             // The host pool allocates both byte planes with four-byte alignment.
             const rows = std.mem.bytesAsSlice(Element, @as([]align(@alignOf(Element)) const u8, @alignCast(bytes)));
-            for (0..count) |row| {
-                const start = (row * self.kv_heads + kv_head) * dim;
-                const values: []const f32 = if (Element == f32) rows[start..][0..dim] else blk: {
-                    for (0..dim) |i| widened[i] = rows[start + i];
-                    break :blk widened[0..dim];
-                };
-                context.row(token + row - begin, values);
-            }
+            context.segment(token - begin, rows, count);
             token += count;
+        }
+    }
+
+    const lanes = 4;
+    const Lanes = @Vector(lanes, f32);
+
+    inline fn loadLanes(comptime Element: type, values: []const Element, at: usize) Lanes {
+        if (Element == f32) return values[at..][0..lanes].*;
+        const half: @Vector(lanes, f16) = values[at..][0..lanes].*;
+        return @floatCast(half);
+    }
+
+    /// Scores of `H` query heads against `K` key rows: each sum over the
+    /// head dimension runs in four lanes, then across them.
+    inline fn scoreTile(comptime Element: type, comptime H: usize, comptime K: usize, queries: [H][]const f32, rows: []const Element, first_row: usize, stride: usize, dim: usize) [H][K]f32 {
+        var sums: [H][K]Lanes = @splat(@splat(@splat(0)));
+        var d: usize = 0;
+        while (d < dim) : (d += lanes) {
+            var q: [H]Lanes = undefined;
+            inline for (0..H) |h| q[h] = queries[h][d..][0..lanes].*;
+            inline for (0..K) |k| {
+                const key = loadLanes(Element, rows, (first_row + k) * stride + d);
+                inline for (0..H) |h| sums[h][k] = @mulAdd(Lanes, q[h], key, sums[h][k]);
+            }
+        }
+        var out: [H][K]f32 = undefined;
+        inline for (0..H) |h| inline for (0..K) |k| {
+            out[h][k] = @reduce(.Add, sums[h][k]);
+        };
+        return out;
+    }
+
+    /// `H` heads' probability-weighted sums of `count` value rows, sixteen
+    /// dimensions at a time, added to their records.
+    inline fn valueTile(comptime Element: type, comptime H: usize, records: [H][]f32, weights: [H][]const f32, rows: []const Element, count: usize, stride: usize, dim: usize) void {
+        const width = 4;
+        var d: usize = 0;
+        while (d < dim) : (d += width * lanes) {
+            const parts = @min(width, (dim - d) / lanes);
+            var sums: [H][width]Lanes = @splat(@splat(@splat(0)));
+            for (0..count) |t| {
+                var value: [width]Lanes = undefined;
+                inline for (0..width) |w| value[w] = if (w < parts) loadLanes(Element, rows, t * stride + d + w * lanes) else @splat(0);
+                inline for (0..H) |h| {
+                    const weight: Lanes = @splat(weights[h][t]);
+                    inline for (0..width) |w| sums[h][w] = @mulAdd(Lanes, weight, value[w], sums[h][w]);
+                }
+            }
+            inline for (0..H) |h| inline for (0..width) |w| if (w < parts) {
+                const at = d + w * lanes;
+                const current: Lanes = records[h][at..][0..lanes].*;
+                records[h][at..][0..lanes].* = current + sums[h][w];
+            };
         }
     }
 
@@ -39483,21 +39629,42 @@ const PagedDecodeSplit = struct {
             const Scores = struct {
                 split: *const PagedDecodeSplit,
                 scores: *[paged_decode_max_group][paged_decode_block_tokens]f32,
-                first_head: usize,
-                fn row(context: @This(), t: usize, key: []const f32) void {
+                kv_head: usize,
+                fn segment(context: @This(), first: usize, rows: []const Element, count: usize) void {
                     const split = context.split;
-                    for (0..split.group) |h| {
-                        const q = split.query[(context.first_head + h) * split.head_dim ..][0..split.head_dim];
-                        context.scores[h][t] = linalg.dot(q, key) * split.scale;
+                    const stride = split.key_stride;
+                    const base = context.kv_head * split.head_dim;
+                    const keys = rows[base..];
+                    var h: usize = 0;
+                    while (h < split.group) {
+                        const heads = @min(2, split.group - h);
+                        inline for (1..3) |H| if (heads == H) {
+                            var queries: [H][]const f32 = undefined;
+                            inline for (0..H) |i| queries[i] = split.query[(context.kv_head * split.group + h + i) * split.head_dim ..][0..split.head_dim];
+                            var t: usize = 0;
+                            while (t + 4 <= count) : (t += 4) {
+                                const tile = scoreTile(Element, H, 4, queries, keys, t, stride, split.head_dim);
+                                inline for (0..H) |i| inline for (0..4) |k| {
+                                    context.scores[h + i][first + t + k] = tile[i][k] * split.scale;
+                                };
+                            }
+                            while (t < count) : (t += 1) {
+                                const tile = scoreTile(Element, H, 1, queries, keys, t, stride, split.head_dim);
+                                inline for (0..H) |i| {
+                                    context.scores[h + i][first + t] = tile[i][0] * split.scale;
+                                }
+                            }
+                        };
+                        h += heads;
                     }
                 }
             };
-            try self.forRows(Element, .keys, kv_head, begin, stop, Scores{ .split = self, .scores = &scores, .first_head = kv_head * group });
-            const count = stop - begin;
+            try self.forSegments(Element, .keys, begin, stop, Scores{ .split = self, .scores = &scores, .kv_head = kv_head });
+            const block_keys = stop - begin;
             for (0..group) |h| {
                 const out = self.record(kv_head * group + h, chunk);
                 var block_max: f32 = -std.math.inf(f32);
-                for (scores[h][0..count]) |score| block_max = @max(block_max, score);
+                for (scores[h][0..block_keys]) |score| block_max = @max(block_max, score);
                 const maximum = @max(out[0], block_max);
                 if (out[0] != maximum and out[1] != 0) {
                     const rescale = @exp(out[0] - maximum);
@@ -39506,7 +39673,7 @@ const PagedDecodeSplit = struct {
                 }
                 out[0] = maximum;
                 var sum: f32 = 0;
-                for (scores[h][0..count]) |*score| {
+                for (scores[h][0..block_keys]) |*score| {
                     score.* = @exp(score.* - maximum);
                     sum += score.*;
                 }
@@ -39517,12 +39684,27 @@ const PagedDecodeSplit = struct {
                 scores: *const [paged_decode_max_group][paged_decode_block_tokens]f32,
                 kv_head: usize,
                 chunk: usize,
-                fn row(context: @This(), t: usize, value: []const f32) void {
+                fn segment(context: @This(), first: usize, rows: []const Element, count: usize) void {
                     const split = context.split;
-                    for (0..split.group) |h| linalg.axpy(context.scores[h][t], value, split.record(context.kv_head * split.group + h, context.chunk)[2..][0..split.head_dim]);
+                    const stride = split.value_stride;
+                    const values = rows[context.kv_head * split.head_dim ..];
+                    var h: usize = 0;
+                    while (h < split.group) {
+                        const heads = @min(2, split.group - h);
+                        inline for (1..3) |H| if (heads == H) {
+                            var records: [H][]f32 = undefined;
+                            var weights: [H][]const f32 = undefined;
+                            inline for (0..H) |i| {
+                                records[i] = split.record(context.kv_head * split.group + h + i, context.chunk)[2..][0..split.head_dim];
+                                weights[i] = context.scores[h + i][first..][0..count];
+                            }
+                            valueTile(Element, H, records, weights, values, count, stride, split.head_dim);
+                        };
+                        h += heads;
+                    }
                 }
             };
-            try self.forRows(Element, .values, kv_head, begin, stop, Values{ .split = self, .scores = &scores, .kv_head = kv_head, .chunk = chunk });
+            try self.forSegments(Element, .values, begin, stop, Values{ .split = self, .scores = &scores, .kv_head = kv_head, .chunk = chunk });
             begin = stop;
         }
     }
@@ -39571,6 +39753,8 @@ fn gqaPagedDecodeSplit(io: ?std.Io, pool: *const runtime.kv.pool.KvPool, blocks:
         .query = query,
         .kv_heads = num_kv_heads,
         .head_dim = head_dim,
+        .key_stride = pool.config.keyValuesPerToken(),
+        .value_stride = pool.config.valueValuesPerToken(),
         .group = num_heads / num_kv_heads,
         .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
         .first = span.begin,
@@ -39639,12 +39823,65 @@ fn gqaPagedDecodeReuseRows(
     for (accumulators[0..num_heads], 0..) |accumulator, head| accumulator.normalize(output[head * head_dim ..][0..head_dim]);
 }
 
+test "Native chunked paged decode reads a layer's heads from rows wider than the layer" {
+    const a = std.testing.allocator;
+    const heads = 8;
+    const dim = 64;
+    const width = 128;
+    const keys = 300;
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    // One KV head of 64 values in rows of 128 (a pool sized for wider layers).
+    const pool_id = try manager.addPool(.{ .backend = .native, .dtype = .f16, .page_size_tokens = 16, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = dim, .key_values_per_token = width, .value_values_per_token = width });
+    const sequence = try manager.attachSequence(pool_id);
+    try manager.appendTokens(sequence, keys);
+    const k = try a.alloc(f32, keys * width);
+    defer a.free(k);
+    const v = try a.alloc(f32, k.len);
+    defer a.free(v);
+    var query: [heads * dim]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(0x71de);
+    for ([_][]f32{ k, v, &query }) |values| for (values) |*x| {
+        x.* = rng.random().float(f32) * 2 - 1;
+    };
+    try manager.writeFullLayerKv(sequence, 0, keys, k, v);
+    const pool = manager.getPoolMut(pool_id).?;
+    const ids = manager.blockTable(sequence).?.blocks.items;
+    const attention: AttentionContext = .{ .mode = .paged_decode, .total_sequence_len = keys, .query_sequence_len = 1, .kv_sequence_len = keys, .layer_index = 0 };
+    try std.testing.expect(pagedDecodeSplitAdmits(pool, attention, null, null, heads, 1, dim));
+    var split: [query.len]f32 = undefined;
+    try gqaPagedDecodeSplit(null, pool.hostPool().?, ids, 0, &query, attention, heads, 1, dim, &split, linalg.pool.max_workers);
+    // Against an F64 softmax over the first 64 values of each stored row.
+    for (0..heads) |h| {
+        var scores: [keys]f64 = undefined;
+        var maximum: f64 = -std.math.inf(f64);
+        for (0..keys) |t| {
+            var dot: f64 = 0;
+            for (0..dim) |d| dot += @as(f64, query[h * dim + d]) * @as(f64, @as(f16, @floatCast(k[t * width + d])));
+            scores[t] = dot / @sqrt(@as(f64, dim));
+            maximum = @max(maximum, scores[t]);
+        }
+        var total: f64 = 0;
+        for (&scores) |*score| {
+            score.* = @exp(score.* - maximum);
+            total += score.*;
+        }
+        for (0..dim) |d| {
+            var want: f64 = 0;
+            for (0..keys) |t| want += scores[t] / total * @as(f64, @as(f16, @floatCast(v[t * width + d])));
+            try std.testing.expectApproxEqAbs(want, split[h * dim + d], 2e-5);
+        }
+    }
+}
+
 test "Native chunked paged decode matches the serial softmax and any worker count" {
     for ([_]runtime.kv.pool.KvDType{ .f16, .f32 }) |dtype| {
         try checkPagedDecodeSplit(dtype, 8, 2, 256, 273);
         try checkPagedDecodeSplit(dtype, 16, 8, 128, 700);
         // Records for three chunks only: 256-key chunks of two blocks.
         try checkPagedDecodeSplit(dtype, 16, 8, 512, 700);
+        // An odd head group and a head size off the sixteen-lane value tile.
+        try checkPagedDecodeSplit(dtype, 12, 4, 72, 333);
     }
 }
 
@@ -39775,6 +40012,58 @@ test "Native tiled paged prefill preserves grouped F16 rows and mask positions" 
     try gqaPagedAttentionDirectInto(pool, block_ids, 0, query[0..width], null, single_query, heads, 1, head_dim, &invisible_sink, want[0..width]);
     try gqaPagedAttentionDirectInto(pool, block_ids, 0, query[0..width], null, single_query, heads, 1, head_dim, null, got[0..width]);
     try std.testing.expectEqualSlices(f32, want[0..width], got[0..width]);
+}
+
+test "Native paged prefill gives a prompt row the same bits whichever chunk computes it" {
+    const a = std.testing.allocator;
+    const total = 300;
+    const heads = 4;
+    const kv_heads = 2;
+    const head_dim = 32;
+    const width = heads * head_dim;
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    const pool_id = try manager.addPool(.{ .backend = .native, .dtype = .f16, .page_size_tokens = 16, .num_layers_packed = 1, .num_kv_heads = kv_heads, .head_dim = head_dim });
+    const sequence = try manager.attachSequence(pool_id);
+    try manager.appendTokens(sequence, total);
+    const k = try a.alloc(f32, total * kv_heads * head_dim);
+    defer a.free(k);
+    const v = try a.alloc(f32, k.len);
+    defer a.free(v);
+    const query = try a.alloc(f32, total * width);
+    defer a.free(query);
+    var rng = std.Random.DefaultPrng.init(0x5eed);
+    for ([_][]f32{ k, v, query }) |values| for (values) |*x| {
+        x.* = rng.random().float(f32) * 2 - 1;
+    };
+    try manager.writeFullLayerKv(sequence, 0, total, k, v);
+    const pool = manager.getPoolMut(pool_id).?;
+    const block_ids = manager.blockTable(sequence).?.blocks.items;
+    var weights = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &weights, null);
+    defer compute.deinit();
+    const whole = try a.alloc(f32, total * width);
+    defer a.free(whole);
+    const chunked = try a.alloc(f32, total * width);
+    defer a.free(chunked);
+    // One chunk of every row, against chunks a prompt cache hit or a shared
+    // schedule would cut (2 rows included).
+    const one = [_]usize{total};
+    const splits = [_][]const usize{ &.{ 64, 64, 64, 64, 44 }, &.{ 24, 2, 128, 146 }, &.{ 37, 101, 162 }, &.{ 256, 44 } };
+    for ([_]usize{ 0, 48 }) |window| {
+        for ([_][]const usize{&one} ++ splits, 0..) |sizes, arm| {
+            const out = if (arm == 0) whole else chunked;
+            var start: usize = 0;
+            for (sizes) |rows| {
+                const end = start + rows;
+                const attention: AttentionContext = .{ .mode = .paged_prefill, .total_sequence_len = end, .query_sequence_len = rows, .kv_sequence_len = end, .sliding_window = window, .layer_index = 0 };
+                try std.testing.expect(try tryGqaTiledPagedPrefill(&compute, pool, block_ids, 0, query[start * width .. end * width], attention, heads, kv_heads, head_dim, out[start * width .. end * width]));
+                start = end;
+            }
+            try std.testing.expectEqual(@as(usize, total), start);
+            if (arm != 0) try std.testing.expectEqualSlices(f32, whole, chunked);
+        }
+    }
 }
 
 test "Native tiled paged prefill selects strict F32 or a smaller workspace when required" {

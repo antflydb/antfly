@@ -483,11 +483,14 @@ fn loadGlinerModernBertEncoderConfigVerified(allocator: std.mem.Allocator, model
 }
 
 // Sidecars supply multimodal token IDs and preprocessing. Verify that the
-// decoder uses the matching hybrid geometry and Q4_K_M serialization.
+// decoder uses the matching hybrid geometry and a Q4_K_M (file type 15: Q4_K
+// and Q6_K matrices) or Q8_0 (file type 7) serialization.
 fn validateLightOnGguf(file: *const gguf_mod.format.File, cfg: gpt_mod.Config) !void {
     const view = gguf_mod.metadata.View.init(file);
+    const file_type = view.getU64("general.file_type");
+    const q8_0 = file_type == 7;
     if (!std.mem.eql(u8, view.getString("general.architecture") orelse "", "qwen35") or
-        view.getU64("general.file_type") != 15 or
+        (file_type != 15 and !q8_0) or
         view.getU64("qwen35.block_count") != cfg.num_hidden_layers or
         view.getU64("qwen35.embedding_length") != cfg.hidden_size or
         view.getU64("qwen35.feed_forward_length") != cfg.intermediate_size or
@@ -514,8 +517,8 @@ fn validateLightOnGguf(file: *const gguf_mod.format.File, cfg: gpt_mod.Config) !
     const kv = @as(u64, cfg.num_key_value_heads) * cfg.headDim();
     const k = @as(u64, cfg.qwen35_linear_num_key_heads) * cfg.qwen35_linear_key_head_dim;
     const v = @as(u64, cfg.qwen35_linear_num_value_heads) * cfg.qwen35_linear_value_head_dim;
-    try requireLightOnTensor(catalog, "token_embd.weight", &.{ h, cfg.vocab_size }, true);
-    try requireLightOnTensor(catalog, "output_norm.weight", &.{h}, false);
+    try requireLightOnTensor(catalog, "token_embd.weight", &.{ h, cfg.vocab_size }, true, q8_0);
+    try requireLightOnTensor(catalog, "output_norm.weight", &.{h}, false, q8_0);
     const Spec = struct { []const u8, []const u64, bool };
     const shared = [_]Spec{
         .{ "attn_norm.weight", &.{h}, false },
@@ -549,17 +552,22 @@ fn validateLightOnGguf(file: *const gguf_mod.format.File, cfg: gpt_mod.Config) !
         for ([_][]const Spec{ &shared, layer }) |group| {
             for (group) |spec| {
                 const suffix, const dims, const quantized = spec;
-                try requireLightOnTensor(catalog, try std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ i, suffix }), dims, quantized);
+                try requireLightOnTensor(catalog, try std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ i, suffix }), dims, quantized, q8_0);
             }
         }
     }
 }
 
-fn requireLightOnTensor(catalog: gguf_mod.tensor_catalog.Catalog, name: []const u8, dims: []const u64, quantized: bool) !void {
+fn requireLightOnTensor(catalog: gguf_mod.tensor_catalog.Catalog, name: []const u8, dims: []const u64, quantized: bool, q8_0: bool) !void {
     const tensor = catalog.find(name) orelse return error.MissingWeight;
     if (!std.mem.eql(u64, tensor.dimensions, dims)) return error.InvalidTensorShape;
     if (tensor.tensor_type != .known) return error.UnsupportedTensorType;
-    const supported = if (quantized) tensor.tensor_type.known == .Q4_K or tensor.tensor_type.known == .Q6_K else tensor.tensor_type.known == .F32;
+    const supported = if (!quantized)
+        tensor.tensor_type.known == .F32
+    else if (q8_0)
+        tensor.tensor_type.known == .Q8_0
+    else
+        tensor.tensor_type.known == .Q4_K or tensor.tensor_type.known == .Q6_K;
     if (!supported) return error.UnsupportedTensorType;
 }
 

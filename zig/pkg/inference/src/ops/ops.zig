@@ -263,9 +263,10 @@ pub const BackendTraits = struct {
     /// no slower than eager chunks: Metal (LightOnOCR-3 0.8B and 4B pages
     /// and 3k-token text, same text, 0 to 3% faster) and CUDA (LightOnOCR-3
     /// 0.8B and 4B pages up to 16,398 rows, same text; the 4B full-size page
-    /// 107.4 against 112.5 s to its first token, GB10). Native stays eager
-    /// (a page prefilled 934-955 ms planned against 902-956 eager).
-    /// `ANTFLY_GPT_PLAIN_KV=1` turns them on for a measurement arm.
+    /// 107.4 against 112.5 s to its first token, GB10) and native
+    /// (LightOnOCR-3 0.8B text, same ids, 460 against 458 ms short and 1,292
+    /// against 1,301 ms at 1k tokens, M4 Max CPU; plan-execution.md, "Native
+    /// CPU kernels, round 8"). Native takes them with no process switch.
     planned_recurrent_prefill: bool = false,
     /// A planned decode reserves paged KV ahead of the live length, to the
     /// next multiple of this many tokens: device KV then grows once per
@@ -289,7 +290,7 @@ pub const BackendTraits = struct {
 
     pub fn forKind(backend_kind: BackendKind) BackendTraits {
         return switch (backend_kind) {
-            .native => .{ .planned_decode = true, .planned_prefill = true },
+            .native => .{ .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true },
             .metal => .{ .prefers_resident_inputs = true, .cache_attention_visible_spans = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
             .cuda => .{ .attention_visible_spans = true, .cache_attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256 },
             .wasm => .{ .command_frames = true, .cache_warm_rows = true },
@@ -2072,6 +2073,38 @@ pub const EmbeddingHeadParams = extern struct {
     pub fn validate(self: EmbeddingHeadParams) !void {
         if (self.source_rows == 0 or self.rows == 0 or self.source_heads == 0 or self.heads == 0 or self.heads % self.source_heads != 0 or self.dim == 0 or self.dim > 512 or self.dim % 2 != 0 or self.sequence == 0 or self.rotate > 1 or self.gather > 2 or self.weighted > 1 or !std.math.isFinite(self.scale) or !std.math.isFinite(self.theta) or self.theta <= 0 or !std.math.isFinite(self.eps) or self.eps <= 0 or @as(usize, self.start) + @as(usize, self.source_heads) * self.dim > self.stride or (self.gather != 1 and self.rows > self.source_rows)) return error.InvalidTensorShape;
     }
+};
+
+/// `ComputeBackend.embeddingCompactAttention`.
+pub const EmbeddingAttentionParams = extern struct {
+    rows: u32,
+    hidden: u32,
+    heads: u32,
+    kv_heads: u32,
+    dim: u32,
+    /// Positions repeat every `sequence` rows when no positions are given.
+    sequence: u32,
+    eps: f32,
+    theta: f32,
+    score_scale: f32,
+};
+
+/// `ComputeBackend.embeddingFeedForwardBlock`.
+pub const EmbeddingFeedForwardParams = extern struct {
+    rows: u32,
+    hidden: u32,
+    intermediate: u32,
+    eps: f32,
+};
+
+/// `ComputeBackend.embeddingPerLayerInput`.
+pub const EmbeddingPerLayerParams = extern struct {
+    rows: u32,
+    hidden: u32,
+    width: u32,
+    eps: f32,
+    /// Applied to the projected embeddings before the norm.
+    scale: f32,
 };
 
 pub const VisionNormRopeParams = extern struct {
@@ -4365,6 +4398,28 @@ pub const ComputeBackend = struct {
         /// Optional bounded projection/GELU pipeline; avoids full packed FFN output.
         embeddingStreamedFFN: ?*const fn (ctx: *anyopaque, layer: usize, input: CT, rows: usize, hidden: usize, intermediate: usize) anyerror!?CT = null,
         embeddingGatedFFN: ?*const fn (ctx: *anyopaque, layer: usize, input: CT, rows: usize, hidden: usize, intermediate: usize) anyerror!?CT = null,
+        /// One compact encoder layer's self-attention from its input rows:
+        /// the layer's input norm, the packed Q/K/V projection, per-head RMS norm and rotary
+        /// (query and key weighted, value unweighted), grouped attention over
+        /// each row's device key range (`metadata`, the ranges of
+        /// `SegmentAttentionGrouped`) and the output projection, with two-byte
+        /// rows between them. `positions` holds one i32 position per row, or
+        /// is null for row `r` at `r % sequence`. F32 rows in and out; null
+        /// where the backend has no such route.
+        embeddingCompactAttention: ?*const fn (ctx: *anyopaque, layer: usize, input: CT, positions: ?CT, metadata: CT, params: EmbeddingAttentionParams) anyerror!?CT = null,
+        /// A layer's per-layer input block: `project(gelu(gate(hidden)) *
+        /// norm(scale * slice(embeddings)))`, where `slice` is the layer's
+        /// rows of the per-layer model projection and `norm` the per-layer
+        /// projection norm. F32 rows in and out, the gated product in BF16;
+        /// null where the backend has no such route.
+        /// A compact encoder layer's feed-forward half from its input rows
+        /// and its attention output: `r = input + norm(attention)` (the
+        /// post-attention norm), then `r + norm(down(gelu(gate(n)) * up(n)))`
+        /// with `n` the pre-feed-forward norm of `r` (the post-feed-forward
+        /// norm outside). F32 rows in and out; null where the backend has no
+        /// such route.
+        embeddingFeedForwardBlock: ?*const fn (ctx: *anyopaque, layer: usize, input: CT, attention: CT, params: EmbeddingFeedForwardParams) anyerror!?CT = null,
+        embeddingPerLayerInput: ?*const fn (ctx: *anyopaque, layer: usize, hidden: CT, embeddings: CT, params: EmbeddingPerLayerParams) anyerror!?CT = null,
         packedGeluMultiply: ?*const fn (ctx: *anyopaque, input: CT, rows: usize, width: usize) anyerror!?CT = null,
         activationMultiply: ?*const fn (ctx: *anyopaque, gate: CT, up: CT, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
 
