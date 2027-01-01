@@ -8234,6 +8234,12 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .segmentAttention = &segmentAttentionOp,
     .segmentAttentionGrouped = &segmentAttentionGroupedOp,
     .toFloat32 = &toFloat32Op,
+    .trainingFreshF32 = &trainingFreshF32Op,
+    .trainingAccumulateF32 = &trainingAccumulateF32Op,
+    .trainingAdamWManyF32 = &trainingAdamWManyF32Op,
+    .trainingAccumulateIntoManyF32 = &trainingAccumulateIntoManyF32Op,
+    .trainingAdamWIntoManyF32 = &trainingAdamWIntoManyF32Op,
+    .trainingSumSquaresManyF32 = &trainingSumSquaresManyF32Op,
     .exportTensorData = &exportTensorDataOp,
     .tensorDType = &tensorDTypeOp,
     .tensorShape = &tensorShapeOp,
@@ -43278,6 +43284,141 @@ fn hostFloat32WriteOp(ctx: *anyopaque, tensor: CT) !?[]f32 {
 fn fromFloat32ShapeOp(ctx: *anyopaque, data: []const f32, shape: []const i32) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     return takeFloat32Shape(self, try self.allocator.dupe(f32, data), shape);
+}
+
+// ── Training state updates ──────────────────────────────────────────
+//
+// The host reference for the device optimizer entries, with the same
+// arithmetic (`antfly_tile.native_math.AdamW`) and the same contracts:
+// AdamW and accumulation write their operands in place; the Into forms
+// write the caller's fresh outputs. Without trainingOverwriteF32 and
+// trainingZeroF32 this backend still reports no device training, so the
+// trainers keep their host optimizer here.
+
+fn trainingFreshF32Op(ctx: *anyopaque, shape: []const i32) anyerror!CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    var count: usize = 1;
+    for (shape) |dim| {
+        if (dim < 0) return error.InvalidShape;
+        count = try std.math.mul(usize, count, @intCast(dim));
+    }
+    const data = try self.allocator.alloc(f32, count);
+    @memset(data, 0);
+    return takeFloat32Shape(self, data, shape);
+}
+
+/// The f32 payload of an owned, unshared, writable tensor.
+fn trainingWritable(value: CT, elem_count: usize) ![]f32 {
+    const buf = toBuf(value);
+    if (!buf.owned or buf.source_tensor != null or buf.view_strides != null or buf.weight_handle != null or
+        buf.quantized_storage != null or nativeTensorReadOnly(buf) or
+        (buf.dense_storage != null and buf.dense_storage.?.references.load(.acquire) != 1)) return error.ReadOnlyPhysicalStorage;
+    if (buf.data.len != elem_count) return error.InvalidShape;
+    return buf.data;
+}
+
+fn trainingReadable(value: CT, elem_count: usize) ![]const f32 {
+    const data = try getDataChecked(value);
+    if (data.len != elem_count) return error.InvalidShape;
+    return data;
+}
+
+fn trainingAccumulateF32Op(_: *anyopaque, accum: CT, grad: CT, elem_count: usize, scale: f32, first: bool) anyerror!void {
+    const gradient = try trainingReadable(grad, elem_count);
+    const target = try trainingWritable(accum, elem_count);
+    for (target, gradient) |*out, g| {
+        const value = g * scale;
+        out.* = if (first) value else out.* + value;
+    }
+}
+
+const AdamWMath = @import("antfly_tile").native_math.AdamW;
+
+/// One element of the device AdamW kernel: returns the new weight, m, v.
+inline fn adamWElement(w: f32, g_raw: f32, m: f32, v: f32, options: ops.TrainingAdamWBatchOptions, bias_correction1: f32, bias_correction2: f32) [3]f32 {
+    const g = g_raw * options.grad_scale;
+    const next_m = AdamWMath.first.evaluate(struct {}, .{ .value = g, .beta1 = options.beta1, .m = m, .g = g });
+    const next_v = AdamWMath.second.evaluate(struct {}, .{ .value = g, .beta2 = options.beta2, .v = v, .g = g });
+    const m_hat = next_m / bias_correction1;
+    const v_hat = next_v / bias_correction2;
+    const update = AdamWMath.update.evaluate(struct {}, .{ .value = g, .m_hat = m_hat, .root_v = @sqrt(v_hat), .eps = options.eps, .decay = options.weight_decay, .w = w });
+    return .{ w - options.lr * update, next_m, next_v };
+}
+
+fn trainingAdamWManyF32Op(_: *anyopaque, request: *const ops.TrainingAdamWManyRequest) anyerror!void {
+    try request.validate();
+    if (request.options.pytorch_fused != null) return error.DeviceTrainingUnavailable;
+    // Check the whole batch before the first update.
+    for (0..request.len()) |i| {
+        const input = request.item(i);
+        if (input.bias_correction1 <= 0 or input.bias_correction2 <= 0) return error.InvalidOptimizerState;
+        _ = try trainingReadable(input.grad, input.elem_count);
+        for ([_]CT{ input.weight, input.m, input.v }) |value| _ = try trainingWritable(value, input.elem_count);
+    }
+    for (0..request.len()) |i| {
+        const input = request.item(i);
+        const grad = try trainingReadable(input.grad, input.elem_count);
+        const weight = try trainingWritable(input.weight, input.elem_count);
+        const m = try trainingWritable(input.m, input.elem_count);
+        const v = try trainingWritable(input.v, input.elem_count);
+        for (weight, grad, m, v) |*w, g, *first, *second| {
+            const next = adamWElement(w.*, g, first.*, second.*, request.options, input.bias_correction1, input.bias_correction2);
+            w.* = next[0];
+            first.* = next[1];
+            second.* = next[2];
+        }
+    }
+}
+
+fn trainingAccumulateIntoManyF32Op(_: *anyopaque, request: *const ops.TrainingAccumulateIntoManyRequest) anyerror!void {
+    try request.validate();
+    for (request.previous, request.grads, request.outputs, request.elem_counts) |previous, grad, output, count| {
+        const target = try trainingWritable(output, count);
+        const prior = if (previous) |tensor| try trainingReadable(tensor, count) else null;
+        const gradient = if (grad) |tensor| try trainingReadable(tensor, count) else null;
+        for (target, 0..) |*out, i| {
+            var value: f32 = if (prior) |values| values[i] else 0;
+            if (gradient) |values| value = if (prior != null) value + values[i] / request.divisor else values[i] / request.divisor;
+            out.* = value * request.renormalize;
+        }
+    }
+}
+
+fn trainingAdamWIntoManyF32Op(_: *anyopaque, request: *const ops.TrainingAdamWIntoManyRequest) anyerror!void {
+    try request.validate();
+    if (request.options.pytorch_fused != null) return error.DeviceTrainingUnavailable;
+    const flag = try trainingWritable(request.flag, 1);
+    for (0..request.weights.len) |i| {
+        const count = request.elem_counts[i];
+        if (request.bias_correction1[i] <= 0 or request.bias_correction2[i] <= 0) return error.InvalidOptimizerState;
+        const weight = try trainingReadable(request.weights[i], count);
+        const m = try trainingReadable(request.m[i], count);
+        const v = try trainingReadable(request.v[i], count);
+        const grad = try trainingWritable(request.grads[i], count);
+        const weight_out = try trainingWritable(request.weight_out[i], count);
+        const m_out = try trainingWritable(request.m_out[i], count);
+        const v_out = try trainingWritable(request.v_out[i], count);
+        for (weight, grad, m, v, weight_out, m_out, v_out) |w, *g, first, second, *w_out, *first_out, *second_out| {
+            const next = adamWElement(w, g.*, first, second, request.options, request.bias_correction1[i], request.bias_correction2[i]);
+            w_out.* = next[0];
+            first_out.* = next[1];
+            second_out.* = next[2];
+            g.* = 0;
+            if (!std.math.isFinite(next[0]) or !std.math.isFinite(next[1]) or !std.math.isFinite(next[2])) flag[0] = 1;
+        }
+    }
+}
+
+fn trainingSumSquaresManyF32Op(_: *anyopaque, request: *const ops.TrainingSumSquaresManyRequest) anyerror!f32 {
+    try request.validate();
+    var total: f64 = 0;
+    for (request.tensors, request.elem_counts) |tensor, count| {
+        const data = try trainingReadable(tensor, count);
+        var sum: f32 = 0;
+        for (data) |x| sum += x * x;
+        total += sum;
+    }
+    return @floatCast(total);
 }
 
 fn receiveFloat32Op(receiver: *const ComputeBackend, source: *const ComputeBackend, value: CT, shape: []const i32, count: usize) !?CT {

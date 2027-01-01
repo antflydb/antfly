@@ -26552,3 +26552,73 @@ length. Decode and texts are the same.
 
 All planned. Decode remains 2 to 4% behind llama.cpp this session. Per-kernel
 attribution is left to the successor.
+## Training on plans, S0: the optimizer entries as plan operations, 2027-01-01
+
+Training moves onto plans (`PlanCompute` over `ComputeBackend`) like
+inference. The first step makes the optimizer representable in a plan, so a
+training step can be recorded, deferred and later relaunched as frames.
+
+### What was unsupported and why
+
+Four optimizer entries took slices of structs holding tensors
+(`[]const TrainingAdamWBatchInput`, `[]const TrainingAccumulateIntoInput`,
+`[]const NormInput`) or wrote a mutable `[]CT` of outputs. The plan wrapper
+classifies such a parameter as hidden, so `trainingAdamWManyF32`,
+`trainingAccumulateIntoManyF32`, `trainingAdamWIntoManyF32` and
+`trainingSumSquaresManyF32` were absent from every plan vtable
+(`compute.unsupported_entries`). `trainingAccumulateF32` was representable,
+but with no trait it fell to an ordinary eager call.
+
+### Change
+
+- Each entry takes a `*const` request whose tensors are `[]const CT` (or
+  `[]const ?CT`) and whose other fields are plain values or plain slices:
+  `TrainingAdamWManyRequest`, `TrainingAccumulateIntoManyRequest`,
+  `TrainingAdamWIntoManyRequest` and `TrainingSumSquaresManyRequest` in
+  `ops.zig`. `TrainingAdamWColumns` and the `trainingAdamWManyInputsF32` /
+  `trainingSumSquaresInputsF32` wrappers build them from the old rows.
+- The out-of-place forms write caller-allocated outputs. A new entry,
+  `trainingFreshF32`, allocates a fresh mutable F32 tensor (Metal's
+  `residentFreshF32`, a CUDA device buffer, a native owned buffer). The
+  seeded device transaction allocates its replacements with it and owns them
+  from the moment they exist, so a failed step frees them as before.
+- `plan/traits.zig` marks accumulation, in-place AdamW and both out-of-place
+  forms `.write`: a plan defers them as ordered effects. The sum of squares
+  returns a host scalar and runs eagerly.
+- `graph/tracing_compute.zig` lowers each write by rebinding the written
+  handle to the node computing its new value (the AdamW recipe of
+  `antfly_tile.native_math.AdamW`, the accumulation, and the non-finite flag),
+  so later reads in program order see the update.
+- Native implements every entry except `trainingOverwriteF32`/
+  `trainingZeroF32` as the host reference with the shared AdamW description,
+  so it still reports no device training and the trainers keep their host
+  optimizer there.
+- CUDA, Metal and every caller (seeded device transaction, real-autodiff
+  trainer, Gemmarilla, tests) moved to the requests. No kernel changed.
+
+### Verification
+
+| Check | Backend | Path | Result |
+|---|---|---|---|
+| Entries absent from `unsupported_entries`, writes are `.write` | all | plan | pass (comptime) |
+| Accumulate ×2, AdamW over two parameters, sum of squares; planned vs direct | native | plan vs direct | bit-identical |
+| Same plus `trainingAccumulateIntoManyF32` and `trainingAdamWIntoManyF32` | native | plan vs direct | bit-identical |
+| Same step (CUDA has no out-of-place forms) | CUDA (glowworm GB10) | plan vs direct | bit-identical; writes recorded as segment nodes |
+| Same step | Metal | plan vs direct | not run: the Mac hosts are out of disk |
+| Traced step interpreted on native vs native direct | native | graph lowering | within 1e-6 relative |
+| Filtered CUDA Debug suite: training, optimizer, seeded, AdamW, Gemmarilla, gliner2 | CUDA | both | 418 passed, 88 skipped (Metal and pruned families), 0 failed |
+| `test-gliner2-backend-grad-parity` (device primitives, compiled-device LoRA trainer, AdamW resume) | CUDA | direct | 7 passed, 3 skipped (Metal) |
+| `zig build check -Dstrip=true`, with and without `-Dcuda=true` | Linux | | pass |
+| `scripts/check_pruned_builds.sh --jobs 2` | Linux | | 68 builds, 0 failed |
+
+Step time: S0 changes no kernel and no launch count. The only added work is
+building the request columns on the host (a few small allocations per AdamW
+batch), so no trainer should be slower; it was not timed.
+
+### Not done
+
+- Metal: the planned-vs-direct test and `zig build check` on macOS wait for
+  disk on stinkbug.
+- S1 (persistent trainable state pinned across keyed forwards, sticky device
+  loss, finite and clip-norm status) and S2 (the differentiated graph over
+  `PlanCompute`) are next.

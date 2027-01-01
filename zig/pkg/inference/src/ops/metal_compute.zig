@@ -7230,11 +7230,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     pub fn trainingAdamWManyF32(
         self: *MetalCompute,
-        inputs: []const TrainingAdamWBatchInput,
-        opts: TrainingAdamWBatchOptions,
+        request: *const ops.TrainingAdamWManyRequest,
     ) !void {
-        if (inputs.len == 0) return;
-        var batch = try self.allocator.alloc(metal_runtime.TrainingAdamWBatch, inputs.len);
+        try request.validate();
+        const opts = request.options;
+        if (request.len() == 0) return;
+        var batch = try self.allocator.alloc(metal_runtime.TrainingAdamWBatch, request.len());
         defer self.allocator.free(batch);
         var initialized: usize = 0;
         defer {
@@ -7245,7 +7246,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 item.v.deinit();
             }
         }
-        for (inputs, 0..) |input, idx| {
+        for (0..request.len()) |idx| {
+            const input = request.item(idx);
             var weight = try self.ownedDeviceMetalTensorFromCt(input.weight);
             errdefer self.retireTemporaryWorkspaceValue(&weight);
             var grad = try self.ownedDeviceMetalTensorFromCt(input.grad);
@@ -7306,7 +7308,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     pub const TrainingSumSquaresInput = ops.TrainingSumSquaresInput;
 
-    pub fn trainingSumSquaresManyF32(
+    fn trainingSumSquaresRowsF32(
         self: *MetalCompute,
         inputs: []const TrainingSumSquaresInput,
     ) !f32 {
@@ -7390,9 +7392,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.trainingAccumulateF32(accum, grad, elem_count, scale, first);
     }
 
-    fn trainingAdamWManyF32Op(ctx: *anyopaque, inputs: []const ops.TrainingAdamWBatchInput, opts: ops.TrainingAdamWBatchOptions) anyerror!void {
+    fn trainingAdamWManyF32Op(ctx: *anyopaque, request: *const ops.TrainingAdamWManyRequest) anyerror!void {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        return self.trainingAdamWManyF32(inputs, opts);
+        return self.trainingAdamWManyF32(request);
+    }
+
+    fn trainingFreshF32Op(ctx: *anyopaque, shape: []const i32) anyerror!CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        return self.residentFreshF32(shape);
     }
 
     /// A fresh, mutable resident f32 tensor, as a snapshot would produce.
@@ -7406,66 +7413,57 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return result;
     }
 
-    fn trainingAccumulateIntoManyF32Op(ctx: *anyopaque, inputs: []const ops.TrainingAccumulateIntoInput, divisor: f32, renormalize: f32, outputs: []CT) anyerror!void {
+    fn trainingAccumulateIntoManyF32Op(ctx: *anyopaque, request: *const ops.TrainingAccumulateIntoManyRequest) anyerror!void {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        try request.validate();
         if (self.residentExternalFrame()) return error.ResidentTrainingExternalFrame;
-        if (inputs.len == 0) return;
-        const batch = try self.allocator.alloc(metal_runtime.TrainingAccumulateInto, inputs.len);
+        if (request.outputs.len == 0) return;
+        const batch = try self.allocator.alloc(metal_runtime.TrainingAccumulateInto, request.outputs.len);
         defer self.allocator.free(batch);
-        var made: usize = 0;
-        errdefer for (outputs[0..made]) |output| self.computeBackend().free(output);
-        for (inputs, 0..) |input, i| {
-            outputs[i] = try self.residentFreshF32(input.shape);
-            made += 1;
-            const output = try self.residentTrainingTensor(outputs[i], .f32, .{});
-            if (output.elemCount() != input.elem_count) return error.InvalidResidentTrainingShape;
-            batch[i] = .{
-                .previous = if (input.previous) |tensor| try self.residentTrainingTensor(tensor, .f32, .{}) else null,
-                .grad = if (input.grad) |tensor| try self.residentTrainingTensor(tensor, .f32, .{}) else null,
+        for (request.previous, request.grads, request.outputs, request.elem_counts, batch) |previous, grad, output_ct, count, *item| {
+            const output = try self.residentTrainingTensor(output_ct, .f32, .{});
+            if (output.elemCount() != count) return error.InvalidResidentTrainingShape;
+            item.* = .{
+                .previous = if (previous) |tensor| try self.residentTrainingTensor(tensor, .f32, .{}) else null,
+                .grad = if (grad) |tensor| try self.residentTrainingTensor(tensor, .f32, .{}) else null,
                 .output = output,
-                .elem_count = input.elem_count,
+                .elem_count = count,
             };
         }
-        if (!try metal_runtime.decoderRuntimeTrainingAccumulateIntoManyF32(self.provider_impl, batch, divisor, renormalize))
+        if (!try metal_runtime.decoderRuntimeTrainingAccumulateIntoManyF32(self.provider_impl, batch, request.divisor, request.renormalize))
             return error.UnsupportedResidentTrainingPrimitive;
     }
 
-    fn trainingAdamWIntoManyF32Op(ctx: *anyopaque, inputs: []const ops.TrainingAdamWBatchInput, shapes: []const []const i32, opts: ops.TrainingAdamWBatchOptions, outputs: []ops.TrainingAdamWOutputs, flag: CT) anyerror!void {
+    fn trainingAdamWIntoManyF32Op(ctx: *anyopaque, request: *const ops.TrainingAdamWIntoManyRequest) anyerror!void {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        try request.validate();
+        const opts = request.options;
         if (opts.pytorch_fused != null) return error.DeviceTrainingUnavailable;
         if (self.residentExternalFrame()) return error.ResidentTrainingExternalFrame;
-        if (inputs.len == 0) return;
-        const batch = try self.allocator.alloc(metal_runtime.TrainingAdamWInto, inputs.len);
+        const n = request.weights.len;
+        if (n == 0) return;
+        const batch = try self.allocator.alloc(metal_runtime.TrainingAdamWInto, n);
         defer self.allocator.free(batch);
-        const cb = self.computeBackend();
-        var made: usize = 0;
-        errdefer for (outputs[0..made]) |output| {
-            cb.free(output.weight);
-            cb.free(output.m);
-            cb.free(output.v);
-        };
-        for (inputs, shapes, 0..) |input, shape, i| {
-            const weight = try self.residentFreshF32(shape);
-            errdefer cb.free(weight);
-            const m = try self.residentFreshF32(shape);
-            errdefer cb.free(m);
-            const v = try self.residentFreshF32(shape);
-            outputs[i] = .{ .weight = weight, .m = m, .v = v };
-            made += 1;
-            batch[i] = .{
-                .weight = try self.residentTrainingTensor(input.weight, .f32, .{}),
-                .grad = try self.residentTrainingTensor(input.grad, .f32, .{}),
-                .m = try self.residentTrainingTensor(input.m, .f32, .{}),
-                .v = try self.residentTrainingTensor(input.v, .f32, .{}),
-                .weight_out = try self.residentTrainingTensor(weight, .f32, .{}),
-                .m_out = try self.residentTrainingTensor(m, .f32, .{}),
-                .v_out = try self.residentTrainingTensor(v, .f32, .{}),
-                .elem_count = input.elem_count,
-                .bias_correction1 = input.bias_correction1,
-                .bias_correction2 = input.bias_correction2,
+        for (batch, 0..) |*item, i| {
+            const weight_out = try self.residentTrainingTensor(request.weight_out[i], .f32, .{});
+            const m_out = try self.residentTrainingTensor(request.m_out[i], .f32, .{});
+            const v_out = try self.residentTrainingTensor(request.v_out[i], .f32, .{});
+            const count = request.elem_counts[i];
+            if (weight_out.elemCount() != count or m_out.elemCount() != count or v_out.elemCount() != count) return error.InvalidResidentTrainingShape;
+            item.* = .{
+                .weight = try self.residentTrainingTensor(request.weights[i], .f32, .{}),
+                .grad = try self.residentTrainingTensor(request.grads[i], .f32, .{}),
+                .m = try self.residentTrainingTensor(request.m[i], .f32, .{}),
+                .v = try self.residentTrainingTensor(request.v[i], .f32, .{}),
+                .weight_out = weight_out,
+                .m_out = m_out,
+                .v_out = v_out,
+                .elem_count = count,
+                .bias_correction1 = request.bias_correction1[i],
+                .bias_correction2 = request.bias_correction2[i],
             };
         }
-        const flag_tensor = try self.residentTrainingTensor(flag, .f32, .{});
+        const flag_tensor = try self.residentTrainingTensor(request.flag, .f32, .{});
         if (!try metal_runtime.decoderRuntimeTrainingAdamWIntoManyF32(self.provider_impl, batch, flag_tensor, .{
             .lr = opts.lr,
             .beta1 = opts.beta1,
@@ -7476,9 +7474,19 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         })) return error.MetalTrainingAdamWUnavailable;
     }
 
-    fn trainingSumSquaresManyF32Op(ctx: *anyopaque, inputs: []const ops.TrainingSumSquaresInput) anyerror!f32 {
+    fn trainingSumSquaresManyF32Op(ctx: *anyopaque, request: *const ops.TrainingSumSquaresManyRequest) anyerror!f32 {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        return self.trainingSumSquaresManyF32(inputs);
+        try request.validate();
+        if (request.tensors.len > 4096) return error.ResourceLimitExceeded;
+        var rows: [256]TrainingSumSquaresInput = undefined;
+        if (request.tensors.len <= rows.len) {
+            for (request.tensors, request.elem_counts, rows[0..request.tensors.len]) |tensor, count, *row| row.* = .{ .tensor = tensor, .elem_count = count };
+            return self.trainingSumSquaresRowsF32(rows[0..request.tensors.len]);
+        }
+        const heap = try self.allocator.alloc(TrainingSumSquaresInput, request.tensors.len);
+        defer self.allocator.free(heap);
+        for (request.tensors, request.elem_counts, heap) |tensor, count, *row| row.* = .{ .tensor = tensor, .elem_count = count };
+        return self.trainingSumSquaresRowsF32(heap);
     }
 
     fn nextPow2AtLeast(value: usize) usize {
@@ -42704,6 +42712,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.trainingOverwriteF32 = trainingOverwriteF32Op;
         vt.trainingZeroF32 = trainingZeroF32Op;
         vt.trainingAccumulateF32 = trainingAccumulateF32Op;
+        vt.trainingFreshF32 = trainingFreshF32Op;
         vt.trainingAdamWManyF32 = trainingAdamWManyF32Op;
         vt.trainingAccumulateIntoManyF32 = trainingAccumulateIntoManyF32Op;
         vt.trainingAdamWIntoManyF32 = trainingAdamWIntoManyF32Op;
@@ -52163,7 +52172,7 @@ test "metal_compute: training AdamW updates device-resident weights" {
     try metal_compute.trainingAccumulateF32(grad_accum, grad_a_ct, initial.len, 0.5, true);
     try metal_compute.trainingAccumulateF32(grad_accum, grad_b_ct, initial.len, 0.5, false);
     const sumsq = try metal_compute.trainingSumSquaresF32(grad_accum, initial.len);
-    const batched_sumsq = try metal_compute.trainingSumSquaresManyF32(&.{
+    const batched_sumsq = try metal_compute.trainingSumSquaresRowsF32(&.{
         .{ .tensor = grad_accum, .elem_count = initial.len },
         .{ .tensor = grad_b_ct, .elem_count = initial.len },
     });
@@ -52251,14 +52260,16 @@ test "metal_compute: batched training AdamW applies per-item bias correction" {
         item.bias_correction1 = 1.0 - std.math.pow(f32, cfg.beta1, t);
         item.bias_correction2 = 1.0 - std.math.pow(f32, cfg.beta2, t);
     }
-    try metal_compute.trainingAdamWManyF32(&batch, .{
+    var columns = try ops.TrainingAdamWColumns.init(allocator, &batch);
+    defer columns.deinit();
+    try metal_compute.trainingAdamWManyF32(&columns.request(.{
         .lr = 0.001,
         .beta1 = cfg.beta1,
         .beta2 = cfg.beta2,
         .eps = cfg.eps,
         .weight_decay = cfg.weight_decay,
         .grad_scale = 1.0,
-    });
+    }));
 
     for ([_]CT{ weight_a, weight_b }, [_]CT{ grad_a, grad_b }, [_][4]f32{ grad_values_a, grad_values_b }, steps) |weight, grad, grad_values, step| {
         var expected = initial;
