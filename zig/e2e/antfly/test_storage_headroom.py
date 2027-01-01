@@ -31,3 +31,22 @@ def test_standalone_storage_headroom_boundaries(monkeypatch, capacity_gib, floor
     usage.free -= 1
     with pytest.raises(RuntimeError, match=f"required_bytes={required}"):
         conftest.require_standalone_storage_headroom(Path("/fixture"))
+
+
+@pytest.mark.parametrize("mode", ["encrypted-cache", "raft-cache", "quepaxa-cache"])
+def test_lake_cache_checks_its_own_disk_before_provisioning(
+    monkeypatch, tmp_path, mode
+):
+    from test_lake_sql import _exercise_lake_recovery
+
+    checked = []
+
+    def full_disk(path):
+        checked.append(path)
+        return SimpleNamespace(total=1000 * 1024**3, free=16 * 1024**3)
+
+    monkeypatch.setattr(conftest.shutil, "disk_usage", full_disk)
+    with pytest.raises(RuntimeError, match="Insufficient E2E storage headroom"):
+        _exercise_lake_recovery(tmp_path, mode)
+    assert checked == [tmp_path]
+    assert not list(tmp_path.iterdir())

@@ -36,6 +36,7 @@ from conftest import (
     AUTH_BOOTSTRAP_PASSWORD,
     DEFAULT_ANTFLY_BIN,
     StandaloneAntflyServer,
+    require_standalone_storage_headroom,
     resolve_binary_path,
 )
 from lake_encoded_fixtures import write_compact_parquet, write_null_compact_parquet
@@ -7621,6 +7622,11 @@ def _exercise_lake_recovery(
 ):
     from retained_root import check_retained_root
 
+    # A cache root can be on a different filesystem from the server.
+    # Its disk owner reserves capacity even for the first warm write.
+    # Check the root before provisioning keys or writing any objects.
+    if mode.endswith("-cache"):
+        require_standalone_storage_headroom(tmp_path)
     plaintext_upgrade = mode in ("released-upgrade", "plaintext-upgrade")
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
@@ -7828,11 +7834,19 @@ def _exercise_lake_recovery(
                             ), stats
                             pending.remove(index)
                             continue
-                        assert time.monotonic() < deadline, (
-                            index,
-                            json.dumps(stats),
-                            server.debug_logs(),
-                        )
+                        if time.monotonic() >= deadline:
+                            # Preserve the failed counter and disk pressure
+                            # evidence even when pytest truncates long logs.
+                            summary = {
+                                key.removeprefix("antfly_lake_"): value
+                                for key, value in stats.items()
+                                if value
+                            }
+                            pytest.fail(
+                                f"lake reader {index} never observed {metric}, "
+                                f"free bytes {shutil.disk_usage(tmp_path).free}, "
+                                f"active counters {summary}"
+                            )
                         # Startup is asynchronous. Warm until writes are visible,
                         # then require cold hits without issuing another query.
                         if not cold:
