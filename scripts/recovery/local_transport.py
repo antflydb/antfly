@@ -651,8 +651,17 @@ def released_transfer_profile(
     # protection also verifies the root projection and each shard's WAL and apply.
     stores = 3 * (1 + 2 * shards)
     rolling = order != "direct"
-    # Rolling retains two seeds, six distinct writes, one overwritten progress
-    # row and a final write per shard. Each restore adds one more before restart.
+    # Only the rolling document source owns an additional control table
+    # on each voter. Only the requested table is restored.
+    document_control = rolling and kind == "document"
+    source_tables = 2 if document_control else 1
+    # Each shard retains two control seeds, six distinct writes, one
+    # overwritten progress row and a final write. The document archive
+    # contributes two original rows, exactly one of which the control
+    # upserts. Every destination gets one more write before cold restart.
+    rows_per_shard = 10 if rolling else 1
+    if document_control:
+        rows_per_shard += 1
     return {
         "roll_order": order,
         "backend": backend,
@@ -660,10 +669,10 @@ def released_transfer_profile(
         "backup_format": archive,
         "protection": protection,
         "shards": shards,
-        "plaintext_primaries": 3 * shards,
+        "plaintext_primaries": 3 * shards * source_tables,
         "verified_data_stores": stores if protection == "primary" else 2 * stores,
         "restarted_processes": 6,
-        "cold_rows_per_voter": (10 if rolling else 1) * shards + 1,
+        "cold_rows_per_voter": rows_per_shard * shards + 1,
         # All three data voters must reject precommit while every metadata
         # voter is still on the release. Otherwise only the first two do.
         "rejected_rows_per_voter": shards * (3 if order == "data-first" else 2)
@@ -1883,6 +1892,14 @@ def query_revocation_steps(test):
                 # Old continuation denied, sibling captures and resumes,
                 # retired key denied on both sibling cut and a new query.
                 steps[f"{role}-retained-{mode}"] = ("401:200:200:401:401",)
+                # The still-authorized reader proves a different obligation
+                # from a denied credential. The old page survives replay,
+                # then both listeners fence it. Fresh pages must still work.
+                steps[f"{role}-authorized-page-{mode}"] = {
+                    "primary": ("200",),
+                    "promoted": ("503:409:200:200",),
+                    "cold-promoted": ("409:200:200",),
+                }[role]
                 steps[f"{role}-{mode}-projection"] = ("200:401",)
                 steps[f"{role}-sql-guard-{mode}"] = ("503:503",)
             steps[f"{role}-digest-index"] = ("200:200:403:403",)
@@ -2112,13 +2129,18 @@ def released_transfer(case, name, unmatched):
     expected = RELEASE_TRANSFER_CASES[name]
     # Includes any additional catalog or index envelopes on the exact cold cut.
     envelopes = row.get("unchanged_envelopes")
-    if (
-        type(envelopes) is not int
-        or envelopes < expected["verified_data_stores"]
-        or row != dict(expected, unchanged_envelopes=envelopes)
-        or any(type(row[key]) is not type(value) for key, value in expected.items())
-    ):
-        raise ValueError(error)
+    if set(row) != {*expected, "unchanged_envelopes"}:
+        raise ValueError(f"{error} (fields)")
+    if type(envelopes) is not int or envelopes < expected["verified_data_stores"]:
+        raise ValueError(f"{error} (unchanged_envelopes)")
+    # Identify contract drift without echoing untrusted report contents.
+    for field, wanted in expected.items():
+        actual = row[field]
+        if type(actual) is not type(wanted) or actual != wanted:
+            detail = field
+            if type(actual) is int and type(wanted) is int and 0 <= actual < 2**64:
+                detail = f"{field} expected {wanted}, observed {actual}"
+            raise ValueError(f"{error} ({detail})")
     return row
 
 
@@ -2410,8 +2432,24 @@ def statement_pages(case, name, unmatched):
         row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
     except (ValueError, RecursionError) as exc:
         raise ValueError(message) from exc
+    unmatched.remove(props[0])
+    return row
+
+
+def validate_statement_pages(records, cases):
+    """Validate the same physical page boundary during collection and offline audit."""
+    if not isinstance(records, dict) or records.keys() != set(cases):
+        raise ValueError("incomplete statement page evidence")
+    stores = set()
+    for name, row in records.items():
+        _check_statement_page(name, row, stores)
+
+
+def _check_statement_page(name, row, stores):
+    message = f"invalid statement page evidence for {name}"
     if (
-        not isinstance(row, dict)
+        name not in PAGE_CASES
+        or not isinstance(row, dict)
         or row.keys() != {"backend", "table", "instant", "groups", "boundary"}
         or row["backend"] != PAGE_CASES[name]
         or type(row["instant"]) is not int
@@ -2427,7 +2465,6 @@ def statement_pages(case, name, unmatched):
     ):
         raise ValueError(message)
     expected = [(node, group) for node in (4, 5, 6) for group in groups[-2:]]
-    stores = set()
     for item, pair in zip(boundary, expected, strict=True):
         if (
             not isinstance(item, list)
@@ -2440,8 +2477,6 @@ def statement_pages(case, name, unmatched):
         ):
             raise ValueError(message)
         stores.add(item[2])
-    unmatched.remove(props[0])
-    return row
 
 
 def _checkpoint_record(case, catalog, family, positions, vectors):
@@ -3133,6 +3168,8 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             raise ValueError(f"duplicate or misplaced {CASE_EVIDENCE[prefix]} evidence")
     if missing := expected - seen:
         raise ValueError(f"missing required tests: {sorted(missing)}")
+    if pages := expected & PAGE_CASES.keys():
+        validate_statement_pages(timings.get("statement_pages"), pages)
     if migrations := expected & migration.NODES.keys():
         migration.validate_migrations(
             timings.get("encryption_migrations"), selection=migrations

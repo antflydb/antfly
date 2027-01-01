@@ -89,9 +89,9 @@ the same filesystem profile, kernel and architecture.
 
 ### Verify statement proof paging
 
-Run the [page boundary fixture](e2e/antfly/test_encrypted_statement_pages.py)
-separately against a packaged CLI. It starts disposable Raft and QuePaxa
-clusters, one backend per case.
+The release gate runs the [page boundary fixture](e2e/antfly/test_encrypted_statement_pages.py)
+against a packaged CLI. To run just this drill, use the command below.
+It starts disposable Raft and QuePaxa clusters, one backend per case.
 
 ```sh
 zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
@@ -128,11 +128,16 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.encryption_rel
 ```
 
 The auditor checks the original input digests, reparses the component
-log, and verifies eight drills in order. The first five cover migration,
+log, and verifies ten drills in order. The first five cover migration,
 controller takeover, rolling QuePaxa enrollment, remote reads and
 standby promotion.
 
-The sixth drill covers two compacted catalog recovery cases in QuePaxa.
+The sixth drill runs all 19 [checkpoint verifier archive cases](e2e/antfly/test_checkpoint_verifier_archive.py).
+The seventh runs the [two paging cases](#verify-statement-proof-paging).
+The auditor checks both range rosters and rejects any store identity
+shared by the two clusters.
+
+The eighth drill covers two compacted catalog recovery cases in QuePaxa.
 Rolling rotation requires distinct journals and snapshot envelopes on three voters, with one matching
 cold receipt per voter. [Voter replacement](e2e/antfly/test_catalog_rebuild_recovery.py)
 replays an interrupted selector publication and changes the replacement

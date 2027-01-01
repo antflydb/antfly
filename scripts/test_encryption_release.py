@@ -19,13 +19,16 @@ import hashlib
 import json
 import shlex
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from recovery import encryption_qualification as migration
 from recovery import encryption_release as gate
+from recovery import evidence, operation_control
 from recovery.zig_evidence import require_passes
 from test_local_transport import (
     _ACTIVATION_SCALE,
@@ -371,6 +374,11 @@ def test_migration_receipt_rejects_learner_reuse_across_workloads(copied):
         (STANDBY, "independent_keys", "standby_scope_id", "standby envelope"),
         (STANDBY, "reader_replay", "page_sha256", "reader token"),
         (STANDBY, "reader_replay", "expected_sha256", "reader image"),
+        (STANDBY, "reader_replay", "fresh_tail_sha256", "reader image"),
+        (STANDBY, "reader_replay", "fresh_page_sha256", "reader token"),
+        (STANDBY, "reader_rewrap", "fresh_page_sha256", "reader token"),
+        (STANDBY, "reader_fencing", "fresh_page_sha256", "reader token"),
+        (STANDBY, "reader_fencing", "cold_fresh_page_sha256", "reader token"),
         (STANDBY, "post_recovery", "inventory_sha256", "standby recovery inventory"),
     ],
 )
@@ -778,6 +786,45 @@ def test_standby_page_token_does_not_prove_the_resumed_rows(node):
 
 
 @pytest.mark.parametrize("node", STANDBY)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "rewrap_replay",
+        "cold_replay",
+        "stale_control",
+        "cold_divergence",
+        "cold_omitted",
+        "cold_unavailable",
+        "raw_token",
+    ],
+)
+def test_standby_requires_distinct_fresh_controls_through_cold_promotion(node, fault):
+    report = migration_evidence(node)
+    facts = report["observations"]
+    replay = facts["reader_replay"]
+    rewrap = facts["reader_rewrap"]
+    fenced = facts["reader_fencing"]
+    if fault == "rewrap_replay":
+        rewrap["fresh_page_sha256"] = replay["fresh_page_sha256"]
+    elif fault == "cold_replay":
+        fenced["cold_fresh_page_sha256"] = fenced["fresh_page_sha256"]
+    elif fault == "stale_control":
+        for receipt in (replay, rewrap, fenced):
+            receipt["fresh_tail_sha256"] = replay["resumed_sha256"]
+        fenced["cold_fresh_tail_sha256"] = replay["resumed_sha256"]
+    elif fault == "cold_divergence":
+        fenced["cold_fresh_tail_sha256"] = "f" * 64
+    elif fault == "cold_omitted":
+        del fenced["cold_promoted_status"]
+    elif fault == "cold_unavailable":
+        fenced["cold_promoted_status"] = 503
+    else:
+        fenced["cold_fresh_page_sha256"] = "native2:private"
+    with pytest.raises(ValueError, match="standby reader|reader_fencing"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", STANDBY)
 def test_standby_receipts_follow_one_promotion_with_a_representable_lsn(node):
     report = migration_evidence(node)
     facts = report["observations"]
@@ -857,6 +904,58 @@ def test_release_admits_only_bound_nonoverlapping_drills(
         assert list(completed) == [migration.FOCUS, migration.TAKEOVER_FOCUS]
 
 
+@pytest.mark.parametrize(
+    "change",
+    ["binary", "components", "driver", "cancelled", "expired", "extra-fields"],
+)
+def test_release_rechecks_original_authority_before_next_drill(
+    tmp_path, monkeypatch, change
+):
+    binary, log = _release_drills(tmp_path, monkeypatch)
+    files = {"binary": binary, "components": log, "driver": gate.rolling.DRIVER}
+    run = gate.local.qualify_focused
+    completed = []
+    deadline = time.monotonic() + 60
+
+    def focused(candidate, focus):
+        if focus == gate.local.QUEPAXA_DERIVED_FOCUS:
+            pytest.fail("started another drill after losing release authority")
+        result = run(candidate, focus)
+        completed.append(focus)
+        if focus == gate.local.RAFT_DERIVED_FOCUS:
+            if change in files:
+                target = files[change]
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(target.read_bytes())
+                replacement.replace(target)
+            elif change == "expired":
+                # Advance only the deadline clock, never the receipt timestamps.
+                monkeypatch.setattr(
+                    evidence, "time", SimpleNamespace(monotonic=lambda: deadline)
+                )
+            elif change == "extra-fields":
+                result["complete"] = False
+        return result
+
+    def cancelled():
+        return change == "cancelled" and gate.local.RAFT_DERIVED_FOCUS in completed
+
+    monkeypatch.setattr(gate.local, "qualify_focused", focused)
+    fault, reason = {
+        "cancelled": (InterruptedError, "operation withdrawn"),
+        "expired": (evidence.RecoveryDeadlineExceeded, "deadline exceeded"),
+        "extra-fields": (ValueError, "unexpected release evidence fields"),
+    }.get(change, (ValueError, "inputs changed during verification"))
+    limits = dict(max_rows=1, max_bytes=16 << 20, memory_bytes=64 << 20, concurrency=1)
+    with (
+        pytest.raises(fault, match=reason),
+        operation_control.admitted(deadline, limits, cancelled=cancelled),
+    ):
+        gate.qualify(binary, log)
+        pytest.fail("returned evidence for a withdrawn or mismatched release")
+    assert completed[-1] == gate.local.RAFT_DERIVED_FOCUS
+
+
 @pytest.fixture
 def release(tmp_path, monkeypatch):
     binary, log = _release_drills(tmp_path, monkeypatch)
@@ -875,6 +974,15 @@ def _save_report(path, report):
     # Pin the exact bytes independently, including non-canonical whitespace.
     path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("name", [name for name, _, _ in gate._DRILLS])
+def test_release_audit_rejects_unknown_evidence_in_every_drill(release, name):
+    binary, log, path, report = release
+    report[name]["status"] = "failed"
+    digest = _save_report(path, report)
+    with pytest.raises(ValueError, match="unexpected release evidence fields"):
+        gate.audit(binary, log, path, digest, 3600)
 
 
 def test_release_audit_reconciles_report_and_all_inputs_without_dispatch(
@@ -995,6 +1103,12 @@ def test_release_audit_rechecks_identical_byte_replacements(
         ("reused-enrollment", "reused QuePaxa enrollment inventory"),
         ("replayed-catalog", "invalid QuePaxa catalog snapshot rotation receipt"),
         ("missing-catalog", "incomplete QuePaxa catalog snapshot rotation"),
+        ("missing-archive", "inconsistent release inputs"),
+        ("partial-archive", "mismatched package evidence"),
+        ("missing-page", "incomplete statement page evidence"),
+        ("wrong-page-backend", "invalid statement page evidence"),
+        ("wrong-page-group", "invalid statement page evidence"),
+        ("reused-page-store", "invalid statement page evidence"),
         ("float-version", "inconsistent release inputs"),
     ],
 )
@@ -1043,6 +1157,26 @@ def test_release_audit_revalidates_pinned_evidence(release, change, reason):
         receipts[0]["cold_receipt_sha256"] = receipts[1]["receipt_sha256"]
     elif change == "missing-catalog":
         del report["catalog_rotation"][gate.local.CATALOG_SNAPSHOTS]
+    elif change == "missing-archive":
+        del report["verifier_archive"]
+    elif change == "partial-archive":
+        report["verifier_archive"]["passed"].pop()
+    elif change in (
+        "missing-page",
+        "wrong-page-backend",
+        "wrong-page-group",
+        "reused-page-store",
+    ):
+        pages = report["statement_paging"]["statement_pages"]
+        first, second = pages
+        if change == "missing-page":
+            del pages[first]
+        elif change == "wrong-page-backend":
+            pages[first]["backend"] = pages[second]["backend"]
+        elif change == "wrong-page-group":
+            pages[first]["boundary"][0][1] = pages[first]["groups"][0]
+        else:
+            pages[first]["boundary"][0][2] = pages[second]["boundary"][0][2]
     elif change == "float-version":
         report["version"] = 1.0
     # Re-pin after mutation so the digest gate cannot hide semantic failures.

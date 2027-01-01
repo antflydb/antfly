@@ -931,6 +931,27 @@ def test_receipt_rechecks_invocation_across_both_syncs(case, monkeypatch, fault)
         assert owner.started[-1] == ("validate", True)
 
 
+def test_receipt_inventory_cannot_outlive_its_admission(case):
+    owner, _, _, turn = case
+
+    def check_inventory():
+        # Inventory completed, but a new term started during the scan.
+        owner.term += 1
+
+    def validate(ctx, data):
+        return replace(owner._step(ctx, data), check_receipt=check_inventory)
+
+    owner.validate = validate
+    with pytest.raises(ops.OperationFailed) as rejected:
+        turn()
+    report = rejected.value.report
+    assert report["error"] == "busy" and report["claimed"]
+    assert report["phase"] == "validate" and not report["evidence"]
+    owner.validate = owner._step
+    assert turn()["phase"] == "prepare"
+    assert owner.started == [("validate", False), ("validate", True)]
+
+
 def test_lost_authority_during_receipt_sync_preserves_writer_intent(case, monkeypatch):
     owner, _, pin, turn = case
     while turn()["phase"] != "publish":

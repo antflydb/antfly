@@ -639,12 +639,22 @@ def migration_evidence(name):
                 resumed_rows=2,
                 expected_sha256=pin("tail"),
                 resumed_sha256=pin("tail"),
+                fresh_page_sha256=pin(step),
+                fresh_tail_rows=3,
+                fresh_tail_sha256=pin("fresh-tail"),
             )
         reader(
             "reader_fencing",
             page_sha256=pin("token"),
             former_status=503,
             promoted_status=409,
+            cold_promoted_status=409,
+            fresh_page_sha256=pin("promoted"),
+            fresh_tail_rows=3,
+            fresh_tail_sha256=pin("fresh-tail"),
+            cold_fresh_page_sha256=pin("cold-promoted"),
+            cold_fresh_tail_rows=3,
+            cold_fresh_tail_sha256=pin("fresh-tail"),
             switch_lsn=6,
             fence_sha256="b" * 64,
         )
@@ -674,7 +684,7 @@ def migration_evidence(name):
             released_sha256=pin("rejoined"),
             baseline_sha256=pin("rewrapped"),
         )
-    return dict(version=5, backend=backend, mode=mode, observations=steps)
+    return dict(version=6, backend=backend, mode=mode, observations=steps)
 
 
 def takeover_evidence(name):
@@ -945,6 +955,7 @@ def results(path, names, *, volume=False):
             )
         if name in local.PAGE_CASES:
             groups = list(range(local.PAGE_WIDTH + 1, 0, -1))
+            domain = 1000 if local.PAGE_CASES[name] == "raft" else 2000
             ET.SubElement(
                 ET.SubElement(case, "properties"),
                 "property",
@@ -956,7 +967,7 @@ def results(path, names, *, volume=False):
                         instant=1 << 64,
                         groups=groups,
                         boundary=[
-                            [node, group, f"{node * 100 + group:032x}"]
+                            [node, group, f"{domain + node * 100 + group:032x}"]
                             for node in (4, 5, 6)
                             for group in groups[-2:]
                         ],
@@ -5612,8 +5623,9 @@ def test_encryption_contract_binds_every_public_reader_transition(node):
     observations = report["observations"]
     assert steps == {key for key in observations if key.startswith("reader_")}
     assert local.migration.validate(node, report) == report
-    with pytest.raises(ValueError):
-        local.migration.validate(node, report | {"version": 2})
+    for version in (2, 5):
+        with pytest.raises(ValueError):
+            local.migration.validate(node, report | {"version": version})
 
     def reject(step, fields):
         altered = report | {"observations": observations | {step: fields}}
@@ -5634,7 +5646,12 @@ def test_encryption_contract_binds_every_public_reader_transition(node):
                 reject(step, valid | {name: value + 1})
             elif name.endswith("_sha256"):
                 reject(step, valid | {name: "0" * 64})
-                reject(step, valid | {name: "e" * 64})
+                if name.endswith("fresh_page_sha256"):
+                    # Fresh controls have independent nonces. None can be
+                    # the old page, even if its rows would otherwise match.
+                    reject(step, valid | {name: valid["page_sha256"]})
+                else:
+                    reject(step, valid | {name: "e" * 64})
         for other in local.migration.NODES:
             if other != node:
                 source = migration_evidence(other)["observations"]
@@ -5914,8 +5931,14 @@ def test_released_transfer_reconciles_cold_roster_and_rows(tmp_path):
     assert set(receipts) == cases
     rolling = [r for r in receipts.values() if r["roll_order"] != "direct"]
     assert len(rolling) == 8
-    assert {r["cold_rows_per_voter"] for r in rolling} == {31}
-    assert {r["plaintext_primaries"] for r in rolling} == {9}
+    for row in rolling:
+        assert (row["plaintext_primaries"], row["cold_rows_per_voter"]) == {
+            "document": (18, 34),
+            "relational": (9, 31),
+        }[row["storage_mode"]]
+    for row in receipts.values():
+        if row["roll_order"] == "direct":
+            assert row["plaintext_primaries"] == 3 * row["shards"]
     assert {r["verified_data_stores"] for r in rolling} == {42}
     for row in rolling:
         assert row["rejected_rows_per_voter"] == (
@@ -5949,10 +5972,16 @@ def test_released_transfer_reconciles_cold_roster_and_rows(tmp_path):
         {"protection": "primary"},
         {"backup_format": "native"},
         {"plaintext_primaries": 3},
+        {"plaintext_primaries": 9},  # Omits every control-table replica.
+        {"cold_rows_per_voter": "private sentinel"},
+        {"cold_rows_per_voter": 2**64},
+        {"unexpected": "private sentinel"},
         {"verified_data_stores": 21},
         {"unchanged_envelopes": 41},
         {"restarted_processes": 3},
         {"cold_rows_per_voter": 30},
+        {"cold_rows_per_voter": 31},  # Drops the untouched v0.3.12 rows.
+        {"cold_rows_per_voter": 37},  # Counts both originals despite the upsert.
         {"rejected_rows_per_voter": 6},
         {"shards": 3.0},
     ],
@@ -5978,8 +6007,12 @@ def test_released_transfer_subset_requires_exact_evidence(tmp_path, fault):
     else:
         prop.set("value", json.dumps(json.loads(prop.get("value")) | fault))
     ET.ElementTree(suite).write(path)
-    with pytest.raises(ValueError, match="released transfer evidence"):
+    with pytest.raises(ValueError, match="released transfer evidence") as error:
         local.verify_results(path, matrix, selection=[name])
+    assert "private sentinel" not in str(error.value)
+    assert str(2**64) not in str(error.value)
+    if fault == {"plaintext_primaries": 9}:
+        assert "plaintext_primaries expected 18, observed 9" in str(error.value)
 
 
 @pytest.mark.parametrize(
@@ -6513,6 +6546,20 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
                 (f"cold-promoted-sql-guard-{mode}", [503, 503]),
             )
         ),
+        *(
+            (
+                local.STANDBY_FOCUS,
+                "standby_promotion_preserves_statement_grants",
+                f"{role}-authorized-page-{mode}",
+                codes,
+            )
+            for mode in ("document", "relational")
+            for role, codes in (
+                ("primary", [200]),
+                ("promoted", [503, 409, 200, 200]),
+                ("cold-promoted", [409, 200, 200]),
+            )
+        ),
         (
             local.STANDBY_FOCUS,
             "standby_promotion_preserves_statement_grants",
@@ -6973,7 +7020,53 @@ def test_encryption_release_executes_every_shared_engine_case():
     ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
     missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
     assert not missing
-    assert len(_engine_results()) == 227
+    assert len(_engine_results()) == 252
+
+
+def test_encryption_release_requires_replication_evidence_from_both_ladder_stages():
+    import shlex
+
+    from recovery import encryption_release as gate
+
+    # Check the reverse direction too. These families run in both the
+    # ordinary component suite and the additional release-only suite.
+    ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
+    release = ladder.split("release_checks+=(", 1)[1].split("\n    )", 1)[0]
+    command = 'require_tests_passed "$reports/component.log" '
+    component = ladder.replace("\\\n", " ").split(command, 1)[1].splitlines()[0]
+    checks = _engine_results()
+    summary = "Build Summary: 367/367 steps succeeded\n"
+    # The scale counters alone cannot attest historical verification,
+    # enrolled voter approvals or resumed activation after a cold open.
+    proof_families = (
+        "detached proof families ",
+        "initial FK retirement ACK signature verifies frozen ",
+        "initial child physical attestation verifies frozen ",
+        "initial child ML-DSA policy ",
+        "store root PQ migration ",
+        "managed checkpoint proof ",
+        "managed cohort membership barriers ",
+        "managed checkpoint activation requires fresh approvals ",
+        "metadata raft apply store statement frontier resumes a ",
+        "statement recovery fences every staged hybrid page ",
+    )
+    for stage in (release, component):
+        required = {
+            name
+            for name in shlex.split(stage)
+            if "storage.hot_standby " in name
+            or name.startswith("opaque protected ")
+            or name.startswith(proof_families)
+            or (
+                name.startswith("retained read client search cohort ")
+                and "standby" in name
+            )
+        }
+        assert required and required <= checks.keys()
+        for name in sorted(required):
+            incomplete = "".join(row for key, row in checks.items() if key != name)
+            with pytest.raises(ValueError, match=re.escape(name)):
+                gate.engine_checks((incomplete + summary).splitlines())
 
 
 @pytest.mark.parametrize(
@@ -7195,6 +7288,10 @@ def test_encryption_release_requires_executed_readers_and_scale():
         None,
         "wrong-binary",
         "absent-migration",
+        "pages-binary",
+        "proofs-binary",
+        "selected-proofs",
+        "selected-pages",
         "duplicate-case",
         "absent-reader",
         "replayed-evidence",
@@ -7245,6 +7342,10 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "cold-warm-page-disclosed",
         "cold-denied-control",
         "cold-reused-credential",
+        "missing-authorized-page",
+        "former-served-stale",
+        "promotion-reused-page",
+        "cold-missing-control",
         "cold-missing-projection",
         "cold-sql-enabled",
         "cold-digest-restored",
@@ -7284,6 +7385,8 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         *gate.rolling.CASES,
         *remote["passed"],
         *standby["passed"],
+        *sorted(local.expected_cases(local.VERIFIER_ARCHIVE)),
+        *sorted(local.PAGE_CASES),
         *sorted([local.COMPACTED_CATALOG_CASE, quepaxa_qualification.REBUILD_CASE]),
     ]
     for backend, focus in (
@@ -7435,6 +7538,8 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
             local.REMOTE_DOCUMENT_FOCUS: "remote",
             local.STANDBY_FOCUS: "standby",
             local.migration.TAKEOVER_FOCUS: "takeover",
+            local.VERIFIER_FOCUS: "proofs",
+            local.PAGE_FOCUS: "pages",
             local.COMPACTED_CATALOG_FOCUS: "catalog",
             local.RAFT_DERIVED_FOCUS: "raft-derived",
             local.QUEPAXA_DERIVED_FOCUS: "quepaxa-derived",
@@ -7456,7 +7561,7 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
         if fault == "selected-" + suite:
             package["selection"] = {"requested": passed}
 
-        if suite in ("raft-derived", "quepaxa-derived"):
+        if suite in ("pages", "proofs", "raft-derived", "quepaxa-derived"):
             return package
         if suite == "catalog":
             package["volume_recovery"] = {
@@ -7529,6 +7634,14 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
                 revocations[statement]["cold-promoted-retained-document"][2] = 401
             elif fault == "cold-reused-credential":
                 revocations[statement]["cold-promoted-retained-relational"][-1] = 200
+            elif fault == "missing-authorized-page":
+                del revocations[statement]["primary-authorized-page-document"]
+            elif fault == "former-served-stale":
+                revocations[statement]["promoted-authorized-page-document"][0] = 200
+            elif fault == "promotion-reused-page":
+                revocations[statement]["promoted-authorized-page-relational"][1] = 200
+            elif fault == "cold-missing-control":
+                revocations[statement]["cold-promoted-authorized-page-document"].pop()
             elif fault == "cold-missing-projection":
                 del revocations[statement]["cold-promoted-document-projection"]
             elif fault == "cold-sql-enabled":

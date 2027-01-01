@@ -75,6 +75,7 @@ from e2e_scheduler import e2e_resource
 from encryption_qualification import (
     VOTER_TEXT_INDEX,
     VoterAdapter,
+    document_index_ids,
     indexed_body_schema as _indexed_body_schema,
 )
 from store_root_fixture import (
@@ -2762,7 +2763,7 @@ class ThreeByThreeBackupCluster:
         backend="raft",
         data_backend: str | None = None,
         automatic_split_bytes: int | None = None,
-        shard_limits: tuple[int, int] = (1, 2),
+        shard_limits: tuple[int, int | None] | None = None,
         automatic_merge_age_ms: int | None = None,
         metadata_binary: str | None = None,
         data_binary: str | None = None,
@@ -2981,12 +2982,17 @@ class ThreeByThreeBackupCluster:
                 "default_shards_per_table": 1,
                 "disable_shard_alloc": False,
                 "max_shard_size_bytes": self.automatic_split_bytes,
-                "min_shards_per_table": self.shard_limits[0],
-                "max_shards_per_table": self.shard_limits[1],
             }
             if self.automatic_split_bytes is not None
             else {}
         )
+        limits = self.shard_limits
+        if limits is None and self.automatic_split_bytes is not None:
+            limits = (1, 2)
+        if limits is not None:
+            shard_allocation["min_shards_per_table"] = limits[0]
+            if limits[1] is not None:
+                shard_allocation["max_shards_per_table"] = limits[1]
         if self.automatic_merge_age_ms is not None:
             shard_allocation["min_shard_merge_age_millis"] = self.automatic_merge_age_ms
         config = {
@@ -11738,6 +11744,11 @@ def _membership_observation(snapshots, group, voters):
         "doc_count",
         "empty",
         "updated_at_millis",
+        "created_at_millis",
+        "disk_bytes_known",
+        "disk_bytes",
+        "cutover_ready",
+        "reads_ready_after_cutover",
         "relocation_generation",
         "local_leader",
         "raft_term",
@@ -11756,13 +11767,17 @@ def _membership_observation(snapshots, group, voters):
                 continue
             for row in store.get("group_statuses", []):
                 if row.get("group_id") == group:
-                    reports[node].append(
-                        {
-                            key: row[key]
-                            for key in fields
-                            if type(row.get(key)) in (int, bool)
-                        }
-                    )
+                    observed = {
+                        key: row[key]
+                        for key in fields
+                        if type(row.get(key)) in (int, bool)
+                    }
+                    request = snapshot.get("reallocation_request")
+                    if request and request.get("request_id") is not None:
+                        observed["observed_current_request"] = str(
+                            row.get("observed_reallocation_request_id")
+                        ) == str(request["request_id"])
+                    reports[node].append(observed)
         observations.append(reports)
     return observations
 
@@ -11865,6 +11880,19 @@ def test_membership_observation_keeps_endpoint_and_voter_gaps_separate():
         {4: [{"local_voter": True, "raft_applied_index": 23}], 5: []},
         "unavailable",
     ]
+    snapshot["reallocation_request"] = {"request_id": 2**100 + 7}
+    report.update(disk_bytes_known=True, disk_bytes=1728)
+    for echo, current in ((0, False), (2**100 + 8, False), (str(2**100 + 7), True)):
+        report["observed_reallocation_request_id"] = echo
+        assert _membership_observation([snapshot], 17, {4})[0][4] == [
+            {
+                "local_voter": True,
+                "raft_applied_index": 23,
+                "disk_bytes_known": True,
+                "disk_bytes": 1728,
+                "observed_current_request": current,
+            }
+        ]
 
 
 @pytest.mark.parametrize(
@@ -24606,7 +24634,13 @@ def _three_by_three_cluster_backup_restore(
     "three_by_three_backup_cluster",
     # Restored generations require protected application snapshot transfer
     # on a retained quorum before a predecessor may seal.
-    [_quepaxa_backend(repair_placements=True, protect_quepaxa_replica=True)],
+    [
+        _quepaxa_backend(
+            repair_placements=True,
+            protect_quepaxa_replica=True,
+            shard_limits=(3, None),
+        )
+    ],
     indirect=True,
 )
 def test_quepaxa_drain_relocates_published_restore(three_by_three_backup_cluster):
@@ -24629,7 +24663,10 @@ def test_quepaxa_drain_relocates_published_restore(three_by_three_backup_cluster
     "three_by_three_backup_cluster",
     [
         _quepaxa_backend(
-            repair_placements=True, protect_quepaxa_replica=True, owner_volume=True
+            repair_placements=True,
+            protect_quepaxa_replica=True,
+            owner_volume=True,
+            shard_limits=(3, None),
         )
     ],
     indirect=True,
@@ -24666,7 +24703,13 @@ def test_quepaxa_drain_after_encrypted_restore_takeover(
 
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
-    [_quepaxa_backend(repair_placements=True, automatic_split_bytes=32 * 1024)],
+    [
+        _quepaxa_backend(
+            repair_placements=True,
+            automatic_split_bytes=32 * 1024,
+            shard_limits=(2, 2),
+        )
+    ],
     indirect=True,
 )
 def test_quepaxa_drain_relocates_published_split(three_by_three_backup_cluster):
@@ -24697,7 +24740,7 @@ def test_quepaxa_drain_relocates_published_split(three_by_three_backup_cluster):
             repair_placements=True,
             protect_quepaxa_replica=True,
             automatic_split_bytes=32 * 1024,
-            shard_limits=(3, 4),
+            shard_limits=(4, 4),
         )
     ],
     indirect=True,
@@ -24767,6 +24810,11 @@ class _VoterDrain:
         snapshots = [None] * len(cluster.metadata_admin_urls)
 
         def drained():
+            # A shutdown receipt covers the departing node's local debt.
+            # The metadata reconciler can clear the replicated placement
+            # request in a later round. Do not combine partial observations
+            # from different polls, even if the replacement is serving.
+            confirmed = []
             for peer, admin in enumerate(cluster.metadata_admin_urls):
                 try:
                     progress = requests.get(
@@ -24787,22 +24835,24 @@ class _VoterDrain:
                     group = int(record["group_id"])
                     if group in groups and intent["serving_state"] == "serving":
                         rosters[group].add(int(record["local_node_id"]))
-                observations[peer] = (shutdown_status, rosters)
-                if shutdown_status["safe_to_terminate"] and all(
-                    nodes == survivors for nodes in rosters.values()
+                pending = snapshot.get("reallocation_request")
+                observations[peer] = (shutdown_status, rosters, pending)
+                if (
+                    shutdown_status["safe_to_terminate"] is True
+                    and pending is None
+                    and all(nodes == survivors for nodes in rosters.values())
                 ):
-                    assert not snapshot.get("reallocation_request"), snapshot.get(
-                        "reallocation_request"
-                    )
-                    self.placements.append(
-                        sorted(
-                            [group, node]
-                            for group, nodes in rosters.items()
-                            for node in nodes
-                        )
-                    )
-                    return True
-            return False
+                    confirmed.append(rosters)
+            if not confirmed or len(confirmed) != len(snapshots):
+                return False
+            self.placements.append(
+                sorted(
+                    [group, node]
+                    for group, nodes in confirmed[0].items()
+                    for node in nodes
+                )
+            )
+            return True
 
         if not wait_until(drained, timeout_s=120, interval_s=0.5):
             membership = {
@@ -28481,6 +28531,11 @@ def _same_backend_table_recovery(
             root_parent=work,
             protect_primary=raft_recipient,
             repair_placements=qualification is not None and backend == "quepaxa",
+            # This drill replaces voters of the restored ranges. A forced
+            # reallocation also evaluates adjacent ranges for merging, and
+            # must defer that decision for five minutes on a new restore.
+            # Preserve the source count as a floor and keep the split scan.
+            shard_limits=(shard_count, None) if qualification is not None else None,
             protect_raft_transfer=protect_raft_replica,
             protect_raft_wal=protect_raft_replica,
         )
@@ -28665,12 +28720,10 @@ def _same_backend_table_recovery(
                     return False
                 if response.status_code in (404, 409, 503):
                     return False
-                return any(
-                    hit["_id"] == key
-                    for result in _check_response(response)["responses"]
-                    if index is None or index in result.get("resolved_indexes", ())
-                    for hit in result.get("hits", {}).get("hits", [])
-                )
+                response.raise_for_status()
+                return response.status_code == 200 and document_index_ids(
+                    response.json(), index
+                ) == [key]
 
             if post_restore_index is not None:
                 assert wait_until(

@@ -168,6 +168,27 @@ pub fn postFusionRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchReq
     return copy;
 }
 
+/// A model can score the final page of a primary text list and one
+/// explicitly named vector list. The statement reducer fuses these on
+/// the retained owners. This is not an outer union or a list retriever.
+pub fn statementModelVector(req: db_mod.types.SearchRequest) bool {
+    if (req.recorded_context_audience == null or req.fusion_union or req.graph_retrievers.len != 0 or
+        req.full_text == null or req.full_text.? == .match_all or req.full_text_queries.len != 0 or req.query != .match_all or
+        req.dense != null or req.sparse != null or req.merge_config != null or req.highlight != null or
+        req.list_filters.len != 0 or req.doc_filter_bindings.len != 0 or req.filter_text != null or req.exclusion_text != null or
+        req.distributed_text_stats.len != 0 or req.captured_relations.len != 0 or req.relation_aggregation_sources.fused or
+        search_exec.composedListCount(req) != 2) return false;
+    const primary = req.primary_text_index_name orelse return false;
+    if (primary.len == 0 or !std.mem.eql(u8, req.index_name orelse primary, primary)) return false;
+    const vector = if (req.dense_queries.len == 1 and req.dense_queries[0].name.len != 0 and req.sparse_queries.len == 0)
+        req.dense_queries[0].index_name
+    else if (req.dense_queries.len == 0 and req.sparse_queries.len == 1 and control_contract.statementSparseComponent(req) != null)
+        req.sparse_queries[0].index_name
+    else
+        return false;
+    return vector.len != 0 and !std.mem.eql(u8, primary, vector);
+}
+
 /// Rank text and dense arms or a single named sparse seed on pinned readers. Keep each
 /// arm's candidate window until traversal and global fusion. The page
 /// offset and graph weights apply only to the final list.

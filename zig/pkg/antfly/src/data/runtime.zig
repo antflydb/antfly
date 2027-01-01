@@ -46146,6 +46146,26 @@ pub const DataServer = struct {
         }, .cached);
     }
 
+    fn splitDestinationRoute(
+        req: *const antfly.db.types.BatchRequest,
+        discovery: DataRaftMutationDiscovery,
+        shutdown: *const antfly.raft.transport.http_common.RequestCancellation,
+        now_ns: u64,
+    ) DataRaftBatchRoute {
+        // The deadline covers journal persistence and apply as well as
+        // discovery. A copy page (including attached vectors) or delta
+        // needs the normal write budget. Keep empty checkpoints short.
+        const payload = req.writes.len != 0 or req.deletes.len != 0;
+        const budget_ns = if (payload) data_raft_batch_leader_wait_ns else split_transition_batch_leader_wait_ns;
+        return .{
+            .discovery = discovery,
+            .admission_deadline_ns = now_ns +| budget_ns,
+            .cancellation = shutdown,
+            .interruptible_apply_wait = true,
+            .visibility_cancellation = shutdown.token(),
+        };
+    }
+
     fn replicateSplitDestinationBatch(
         self: *DataServer,
         destination_group_id: u64,
@@ -46157,13 +46177,13 @@ pub const DataServer = struct {
         if (replication.destination_group_id != destination_group_id) return error.InvalidBatchRequest;
         var replicated_req = req;
         replicated_req.split_replication = replication;
-        try self.proposeRaftBatchGroupWithLeaderWait(
+        const shutdown: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.replicated_transition_action_shutdown };
+        try self.proposeRaftBatchGroup(
             self.alloc,
             destination_group_id,
             table_name,
             replicated_req,
-            .{ .discovery = discovery },
-            split_transition_batch_leader_wait_ns,
+            splitDestinationRoute(&replicated_req, discovery, &shutdown, self.dataRaftMonotonicNs()),
         );
     }
 
@@ -93678,6 +93698,26 @@ fn consumerTests() type {
                 @as(u64, 500 * std.time.ns_per_ms),
                 DataServer.dataRaftLocalCampaignGraceNs(data_raft_batch_leader_wait_ns),
             );
+
+            {
+                var stopping = std.atomic.Value(bool).init(false);
+                const shutdown: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &stopping };
+                const start: u64 = 42;
+                const marker = DataServer.splitDestinationRoute(&.{}, .catalog, &shutdown, start);
+                try std.testing.expectEqual(start + split_transition_batch_leader_wait_ns, marker.admission_deadline_ns.?);
+                try std.testing.expectEqual(DataRaftMutationDiscovery.catalog, marker.discovery);
+                const copy = DataServer.splitDestinationRoute(&.{ .writes = &.{.{ .key = "m", .value = "{}" }} }, .cached, &shutdown, start);
+                const delta = DataServer.splitDestinationRoute(&.{ .deletes = &.{"m"} }, .cached, &shutdown, start);
+                try std.testing.expectEqual(start + data_raft_batch_leader_wait_ns, copy.admission_deadline_ns.?);
+                try std.testing.expectEqual(copy.admission_deadline_ns, delta.admission_deadline_ns);
+                try std.testing.expect(!copy.applyWaitSignal(false).?.isCancelled());
+                stopping.store(true, .release);
+                for ([_]DataRaftBatchRoute{ marker, copy, delta }) |route| {
+                    try std.testing.expect(route.cancellation.?.isCancelled());
+                    try std.testing.expect(route.applyWaitSignal(false).?.isCancelled());
+                    try std.testing.expect(route.visibility_cancellation.isCancelled());
+                }
+            }
 
             const now_ns = std.time.ns_per_s;
             const deadline_ns = now_ns + 500 * std.time.ns_per_ms;

@@ -31,6 +31,7 @@ func TestSyncGateAcceptsOnlyAnExplicitReadSource(t *testing.T) {
 	}{
 		"retained snapshot": {`{"responses":[{"status":200,"remote_snapshot":"token",` + hits + `}]}`, true},
 		"live read":         {`{"responses":[{"status":200,"live_read":true,` + hits + `}]}`, true},
+		"ambiguous":         {`{"responses":[{"status":200,"remote_snapshot":"token","live_read":true,` + hits + `}]}`, false},
 		"neither":           {`{"responses":[{"status":200,` + hits + `}]}`, false},
 		"live read denied":  {`{"responses":[{"status":200,"live_read":false,` + hits + `}]}`, false},
 		"failed live read":  {`{"responses":[{"status":500,"live_read":true,` + hits + `}]}`, false},

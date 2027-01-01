@@ -118,10 +118,22 @@ STORAGE_TESTS = (
     "SQL relation boot proof binds actual process action reporter root and clean proof",
     "SQL relation lifetime native restore acceptance binds actual image position attempt and current initialized Boot",
     "QuePaxa voter WAL publication pins protected enrollment and the verified snapshot until selection",
+    "opaque protected QuePaxa enrollment verifies the cut and publishes independent directory keys",
     *CATALOG_RECOVERY_TESTS,
     "QuePaxa data voter resumes selected snapshot after interrupted native install",
     "QuePaxa data voter resumes selected snapshot after interrupted protected staging",
+    "detached proof families preserve wire domains and reject substitution",
+    "initial FK retirement ACK signature verifies frozen v0.3.12 receipt only for retained work",
+    "initial child physical attestation verifies frozen v0.3.12 receipt only under historical policy",
+    "initial child ML-DSA policy survives Raft snapshots and refuses rollback",
+    "store root PQ migration pins authority across a released cancellation and its committed ACK",
+    "store root PQ migration pins authority across released FK archive repair and fresh hybrid admission",
     "store root PQ migration pins authority for a released FK receipt across committed replay and cold reopen",
+    "store root PQ migration pins authority across snapshot restore and refuses downgrade",
+    "managed checkpoint proof floor survives standby replay and seed recovery",
+    "managed cohort membership barriers bind the exact owner cut and both enrolled peers on a fresh private route",
+    "managed checkpoint activation requires fresh approvals from every voter",
+    "managed checkpoint proof rejects malformed and downgraded suites",
     "relational index publication authenticated owner ACKs persist both positions and reject stale authority without namespace churn",
     "relational index publication claim delivery splits actual target bytes and proves exact coverage",
     "relational index publication snapshot key registry requires the QuePaxa delivery decoder",
@@ -129,6 +141,11 @@ STORAGE_TESTS = (
     "storage.hot_standby adopted primary rejects a substituted slot store and restarts after rewrap",
     "storage.hot_standby adopted primary rejects an unbound or nonterminal transfer",
     "storage.hot_standby lost switch receipt fences adoption until progress recovers",
+    "storage.hot_standby seed verification retains the parent identity after a durable timeline switch",
+    "storage.hot_standby materialized activation gc deletes raw and live generations as one lifecycle pair",
+    "storage.hot_standby local generation gc crash between paired and raw deletion resumes without live orphan",
+    "storage.hot_standby client marker binds both outbox identities and rejects damaged links",
+    "storage.hot_standby a later pending apply cannot revoke an acknowledged client receipt on reopen",
     "raft model encrypted statement replacement requires the original applied cut through compacted replay and promotion",
     "raft model encrypted statement replacement probes every reader and limits loss to the confirmed drain",
     "raft model encrypted statement replacement validates missed writes against the original mounted route",
@@ -154,6 +171,9 @@ STORAGE_TESTS = (
     "catalog maintenance bounds reconciliation to committed initial placements under one assignment and deadline",
     "db dense index can reference existing whole-doc embedding enrichment",
     "metadata raft apply store statement frontier bounds mounted split receipts at 4096 ranges",
+    "metadata raft apply store statement frontier resumes a paged hybrid activation after a cold checkpoint",
+    "metadata raft apply store statement frontier resumes a QuePaxa prefix cover after a cold checkpoint",
+    "statement recovery fences every staged hybrid page on term, request and decoder",
     "file snapshot admission preserves unowned staging files and their quota on failed opens",
     "file snapshot store rejects replaced protected artifacts through chunk commit and retry",
     "active chunked fetch lease fences committed artifact expiry",
@@ -225,10 +245,14 @@ AUTHORIZATION_TESTS = (
     "statement repair pins exact graph MATCH anchors and their row grant on the primary cut",
     "retained read client search cohort preserves filtered sparse graph seed grants on the owner wire",
     "retained read client search cohort requires a bound ordered statement envelope",
+    "retained read client search cohort keeps graph model inputs on the pinned text page",
+    "retained read client search cohort keeps graph model inputs across a physical replacement",
+    "retained read client search cohort keeps graph model inputs on one primary and one named vector",
     "retained read client search cohort only certifies exhausted single vector windows",
     "retained read client search cohort reserves one unambiguous text source beside a sparse list",
     "storage.db snapshot admission binds dense members and aggregation inputs to source grants",
     "storage.db snapshot admission binds named passage highlights and ancestors to one granted cut",
+    "storage.db snapshot admission highlights only a pinned scalar member behind a partial projection",
     "storage.db snapshot admission binds primary graph membership before ordered paging",
     "storage.db snapshot admission binds sparse document embeddings to one producer and projection",
     "storage.db snapshot admission filters a named context ranking on the same primary cut",
@@ -239,6 +263,7 @@ AUTHORIZATION_TESTS = (
     "storage.db snapshot admission rechecks sparse source grants in mixed statement windows",
     "retained read client search cohort keeps one pin when its completed prefix advances",
     "retained read client search cohort rechecks cancellation and standby tenure before native row and graph callbacks",
+    "retained read client search cohort verifies the hot standby primary at delivery",
     "retained read client search cohort spends a distributed release once at synchronous delivery",
     "retained read client search cohort stops wire delivery after a blocked start or first write",
     "typed internal query workers preserve identity generation validation and discard canceled unfenced replies",
@@ -374,7 +399,7 @@ class Evidence:
             raise ValueError(f"missing encryption observations {missing}")
         _validate(self.backend, self.mode, self.observations)
         return {
-            "version": 5,
+            "version": 6,
             "backend": self.backend,
             "mode": self.mode,
             "observations": self.observations,
@@ -394,6 +419,13 @@ def validate(node, report):
     return report
 
 
+def _standby_reader_tokens(row):
+    yield row["reader_replay"]["page_sha256"]
+    for step in ("reader_replay", "reader_rewrap", "reader_fencing"):
+        yield row[step]["fresh_page_sha256"]
+    yield row["reader_fencing"]["cold_fresh_page_sha256"]
+
+
 def _migration_pins(row):
     """Emit each independently produced identity once, after checking continuity."""
     # The workload draws fresh keys and bodies, directory enrollment creates
@@ -408,8 +440,10 @@ def _migration_pins(row):
         # resumes also have to match the original token and its expected rows.
         yield "standby envelope", row["independent_keys"]["primary_scope_id"]
         yield "standby envelope", row["independent_keys"]["standby_scope_id"]
-        yield "reader token", row["reader_replay"]["page_sha256"]
+        for token in _standby_reader_tokens(row):
+            yield "reader token", token
         yield "reader image", row["reader_replay"]["expected_sha256"]
+        yield "reader image", row["reader_replay"]["fresh_tail_sha256"]
         yield "standby recovery inventory", row["post_recovery"]["inventory_sha256"]
         return
 
@@ -637,6 +671,11 @@ def _validate_readers(expect, row, backend, mode):
 
     if CAPABILITIES[backend] == STANDBY:
         first = row["reader_replay"]
+        control = dict(
+            fresh_page_sha256=valid_nonempty_pin,
+            fresh_tail_rows=row["replay"]["rows"] - 1,
+            fresh_tail_sha256=valid_nonempty_pin,
+        )
         for step in ("reader_replay", "reader_rewrap"):
             reader(
                 step,
@@ -645,6 +684,7 @@ def _validate_readers(expect, row, backend, mode):
                 page_sha256=valid_nonempty_pin,
                 expected_sha256=valid_nonempty_pin,
                 resumed_sha256=valid_nonempty_pin,
+                **control,
             )
             if (
                 row[step]["page_sha256"] != first["page_sha256"]
@@ -653,14 +693,24 @@ def _validate_readers(expect, row, backend, mode):
                 or row[step]["resumed_sha256"] != first["expected_sha256"]
             ):
                 raise ValueError("standby reader resumed a different page")
+            # The post-replay rows never change. Each fresh query must still
+            # issue its own continuation, including on the cold promoted host.
+            control["fresh_tail_sha256"] = first["fresh_tail_sha256"]
         reader(
             "reader_fencing",
             page_sha256=first["page_sha256"],
             former_status=503,
             promoted_status=409,
+            cold_promoted_status=409,
             switch_lsn=row["promotion"]["switch_lsn"],
             fence_sha256=row["fencing"]["fence_sha256"],
+            **control,
+            **{f"cold_{name}": value for name, value in control.items()},
         )
+        tokens = set(_standby_reader_tokens(row))
+        images = {first["expected_sha256"], first["fresh_tail_sha256"]}
+        if len(tokens) != 5 or len(images) != 2 or not images.isdisjoint(tokens):
+            raise ValueError("standby reader reused a control page or image")
         return
 
     original = row["restart"]["rows"]

@@ -1022,12 +1022,9 @@ class _Turn:
         self.budget.managed(key, pin)
         self.check()
 
-    def finish(self, field):
-        complete = len(self.data[field]) == len(self.fleet.order)
-        if not complete:
-            return Step(self.data, done=False)
-        receipts = self.data.pop(field)
-        if self.fleet.restoring and field in ("retired", "cancelled"):
+    def _restore_staging(self, receipts, complete):
+        unclaimed = {}
+        if complete:
             unclaimed = {
                 key: member.has_unclaimed_stage(
                     self.context(key, self.ctx.phase),
@@ -1036,15 +1033,37 @@ class _Turn:
                 )
                 for key, member in self.fleet.adapters.items()
             }
-            # A sibling inventory may block. Recheck every claimed stage
-            # after the last scan, including those released in prior turns.
-            for key, member in self.fleet.adapters.items():
-                member.check_cleanup(
-                    self.context(key, self.ctx.phase),
-                    self.data["states"][key],
-                    receipts[key],
+        # A sibling inventory may block. Recheck every claimed stage
+        # after the last scan, including those released in prior turns.
+        for key, receipt in receipts.items():
+            self.fleet.adapters[key].check_cleanup(
+                self.context(key, self.ctx.phase), self.data["states"][key], receipt
+            )
+        self.check()
+        return unclaimed
+
+    def finish(self, field):
+        receipts = self.data[field]
+        complete = len(receipts) == len(self.fleet.order)
+        check_receipt = None
+        if self.fleet.restoring and field in ("retired", "cancelled"):
+            claimed = receipts
+            unclaimed = self._restore_staging(claimed, complete) if complete else {}
+
+            def check_receipt():
+                require(
+                    self._restore_staging(claimed, complete) == unclaimed,
+                    "unclaimed fleet restore staging changed",
                 )
-                receipts[key]["unclaimed_staging_present"] = unclaimed[key]
+
+            if complete:
+                receipts = {
+                    key: dict(receipt, unclaimed_staging_present=unclaimed[key])
+                    for key, receipt in claimed.items()
+                }
+        if not complete:
+            return Step(self.data, done=False, check_receipt=check_receipt)
+        self.data.pop(field)
         proof = self.fleet._receipt(self.ctx.phase, receipts)
         self.check()
-        return Step(self.data, evidence=proof)
+        return Step(self.data, evidence=proof, check_receipt=check_receipt)

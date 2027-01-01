@@ -62,6 +62,81 @@ def test_protected_voter_fixture_cannot_substitute_for_standby():
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_voter_restart_rejection_reports_only_changed_control_roles(
+    tmp_path, monkeypatch, backend
+):
+    import voter_qualification as voter
+
+    root = tmp_path.resolve()
+    name = "group-112233/table-db"
+    table = root / name
+    journal = table / "change_journal"
+    journal.mkdir(parents=True)
+    content = b"private-key-control"
+    receipt = {"sha256": hashlib.sha256(content).hexdigest()}
+    stores = {name: receipt, name + "/change_journal": receipt}
+    for member in stores:
+        for file in ("directory.key", "wal.protection"):
+            (root / member / file).write_bytes(content)
+    plan = root / "stopped-plan"
+    plan.write_text(json.dumps({"storage_modes": stores}))
+    target = SimpleNamespace(backend=backend)
+    controller = voter._RollingRewrap(target, 6, {}, None)
+    controller.operation = dict(
+        spec=dict(
+            root=str(root),
+            plan=str(plan),
+            plan_sha256=hashlib.sha256(plan.read_bytes()).hexdigest(),
+        ),
+        limits={"max_bytes": 4096},
+    )
+    assert controller._changed_controls(stores) == {}
+    (table / "directory.key").write_bytes(b"different-key-control")
+    (journal / "wal.protection").unlink()
+    (journal / "wal.protection").symlink_to(table / "wal.protection")
+    changed = {"directory.key": {"table": 1}, "wal.protection": {"journal": 1}}
+    assert controller._changed_controls(stores) == changed
+    calls = []
+
+    def reopen(action):
+        calls.append(action)
+        if action == "advance":
+            controller.failure = [["ValueError", [["operation_voter.py", 1204]]]]
+            return None
+        assert action == "status"
+        return {"error": "rejected"}
+
+    controller.reopen = reopen
+    monkeypatch.setattr(voter, "serve_voter_observer", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(voter.backup, "wait_until", lambda poll, **kw: poll())
+    with pytest.raises(AssertionError) as failure:
+        controller.finish(stores)
+    assert calls == ["advance", "status"]
+    message = str(failure.value)
+    assert "unverified voter restart" in message and "rejected" in message
+    assert "operation_voter.py" in message and "journal" in message
+    for private in (str(root), "112233", receipt["sha256"], "key-control"):
+        assert private not in message
+    plan.write_text("changed")
+    assert controller._changed_controls(stores) == {"plan": "changed"}
+
+
+def test_voter_observer_redacts_unavailable_capture(monkeypatch):
+    import voter_qualification as voter
+
+    def capture(*args, **kwargs):
+        raise ValueError("private capture value")
+
+    monkeypatch.setattr(voter, "capture_voters", capture)
+    monkeypatch.setattr(voter.backup, "wait_until", lambda poll, **kw: poll())
+    controller = voter._RollingRewrap(None, 6, {}, None)
+    with pytest.raises(AssertionError) as failure:
+        controller.observe()
+    assert "ValueError" in str(failure.value)
+    assert "private capture value" not in str(failure.value)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
 def test_post_rejoin_primary_inventory_keeps_identity_and_refreshes_controls(
     tmp_path, monkeypatch, backend
 ):
@@ -487,8 +562,44 @@ encryption_operation.run = observe
     assert (tmp_path / "published").exists() == (mode in {"submit", "retry"})
 
 
+@pytest.mark.parametrize(
+    "partial",
+    [
+        {},
+        {"error": "partial"},
+        {"status": None},
+        {"status": "200"},
+        {"status": 200.0},
+        {"status": 403},
+        {"status": 503},
+        {"status": 200, "error": "unavailable"},
+        {"status": 200, "resolved_indexes": "prefix-index"},
+        {"status": 200, "hits": {"hits": {}}},
+        {"status": 200, "hits": {"hits": [{}]}},
+    ],
+)
+def test_incomplete_index_response_cannot_prove_presence_or_absence(partial):
+    page = {"resolved_indexes": ["index"], "hits": {"hits": []}}
+    valid = dict(page, status=200)
+    assert migration.document_index_ids({"responses": [valid]}, "index") == []
+    for hits in ([], [{"_id": "new"}]):
+        valid = dict(valid, hits={"hits": hits})
+        incomplete = {"responses": [valid, page | partial]}
+        assert migration.document_index_ids(incomplete, "index") is None
+        if "resolved_indexes" not in partial:
+            assert migration.document_index_ids(incomplete, None) is None
+
+
+def test_index_probe_requires_a_successful_envelope_and_at_least_one_page():
+    empty = {"status": 200, "resolved_indexes": ["index"], "hits": {"hits": []}}
+    for payload in ({}, {"responses": []}, {"responses": [empty], "error": "partial"}):
+        assert migration.document_index_ids(payload, "index") is None
+
+
 @pytest.mark.parametrize("mode", migration.MODES)
-@pytest.mark.parametrize("fault", [None, "missing", "duplicate", "stale", "wrong"])
+@pytest.mark.parametrize(
+    "fault", [None, "missing", "duplicate", "stale", "wrong", "no-content", "partial"]
+)
 def test_migration_index_probes_check_the_served_cut(monkeypatch, mode, fault):
     # No database is needed to check how a serving endpoint's exact lookup
     # is interpreted. A stale hit must not count as a successful rejoin.
@@ -518,7 +629,13 @@ def test_migration_index_probes_check_the_served_cut(monkeypatch, mode, fault):
             found *= 2
         if body == "old" and fault == "stale":
             found = ["a"]
-        response = SimpleNamespace(status_code=200, raise_for_status=lambda: None)
+        status = 200
+        if body == "old":
+            if fault == "no-content":
+                status = 204
+            if fault == "partial":
+                status = 206
+        response = SimpleNamespace(status_code=status, raise_for_status=lambda: None)
         if relational:
             value = "wrong" if fault == "wrong" else body
             response.text = "\n".join(
@@ -528,6 +645,7 @@ def test_migration_index_probes_check_the_served_cut(monkeypatch, mode, fault):
             response.json = lambda: {
                 "responses": [
                     {
+                        "status": 200,
                         "resolved_indexes": []
                         if fault == "wrong" and body == "old"
                         else [migration.VOTER_TEXT_INDEX],
@@ -675,6 +793,7 @@ def test_incoming_document_index_requires_all_local_groups(monkeypatch, fault):
                     if fault == "unresolved":
                         indexes = []
         page = {
+            "status": 200,
             "resolved_indexes": indexes,
             "hits": {"hits": [{"_id": key} for key in found]},
         }
@@ -1603,6 +1722,153 @@ def _reader_reply(status=200, **body):
     )
 
 
+@pytest.mark.parametrize("backend", ("raft", "quepaxa"))
+def test_replacement_requires_clear_matching_metadata_in_one_poll(backend, monkeypatch):
+    from contextlib import ExitStack
+
+    import test_backup_restore as backup
+    import test_scaling
+
+    pending, unsafe, removed, unavailable = set(), set(), set(), set()
+    admins = ["first", "second", "third"]
+    groups = {31, 32}
+
+    def snapshot(peer, **_):
+        return {
+            "stores": [{"node_id": 7}],
+            "reallocation_request": {"request_id": 9} if peer in pending else None,
+            "placement_intents": [
+                {
+                    "record": {"group_id": group, "local_node_id": node},
+                    "serving_state": "serving",
+                }
+                for group in groups
+                for node in (4, 5, 7)
+                if not (peer in removed and group == 32 and node == 7)
+            ],
+        }
+
+    def progress(url, **_):
+        peer = admins.index(url.split("/", 1)[0])
+        if peer in unavailable:
+            raise backup.requests.Timeout()
+        return SimpleNamespace(
+            ok=True, json=lambda: {"safe_to_terminate": peer not in unsafe}
+        )
+
+    frontend = ("replacement", None, object())
+    cluster = SimpleNamespace(
+        backend=backend,
+        data_node_ids=range(4, 7),
+        metadata_admin_urls=admins,
+        metadata_snapshot=snapshot,
+        additional_data_frontend=lambda **_: nullcontext(frontend),
+        _enroll_store_roots=lambda nodes: None,
+        debug_logs=lambda: "",
+    )
+    drain = backup._VoterDrain(cluster, groups)
+
+    def poll(predicate, *, timeout_s, **_):
+        if timeout_s == 30:
+            return predicate()
+        assert timeout_s == 120
+        # Serving replacement and zero shutdown debt can precede the
+        # replicated clear. Rotating the lagging peer must not combine
+        # receipts from different polls into one successful handoff.
+        for delayed, peer in (
+            (pending, 0),
+            (pending, 1),
+            (unavailable, 2),
+            (removed, 1),
+            (unsafe, 0),
+        ):
+            delayed.add(peer)
+            assert not predicate()
+            assert not drain.placements
+            delayed.clear()
+        return predicate()
+
+    monkeypatch.setattr(backup, "wait_until", poll)
+    monkeypatch.setattr(backup.requests, "get", progress)
+    monkeypatch.setattr(backup, "internal_service_headers", lambda: {})
+    monkeypatch.setattr(test_scaling, "_metadata_mutation_once", lambda *a, **kw: None)
+    with ExitStack() as stack:
+        assert drain.replace_voter(stack, 0, 6) == frontend
+    assert drain.placements == [
+        [[group, node] for group in sorted(groups) for node in (4, 5, 7)]
+    ]
+
+
+@pytest.mark.parametrize("mode", migration.MODES)
+@pytest.mark.parametrize("backend", ("raft", "quepaxa"))
+@pytest.mark.parametrize("fault", ("capture", "rewrap"))
+def test_surviving_reader_precedes_peer_rewrap_and_unwinds_on_failure(
+    tmp_path, monkeypatch, mode, backend, fault
+):
+    import voter_qualification as voter
+
+    workload = migration.Workload(mode)
+    rows = workload.rows | {"new": workload.later}
+    evidence = migration.Evidence(backend, mode)
+    case = voter.Migration(workload, evidence, controller=tmp_path)
+    case.cancelled_groups = {}
+    root = tmp_path / "cluster"
+    (root / "data-4-replicas").mkdir(parents=True)
+    target = SimpleNamespace(
+        backend=backend,
+        root=root,
+        _data_volume=lambda node: root,
+        process_env={f"ANTFLY_{backend.upper()}_PRIMARY_KEYRING": root / "before"},
+        data_node_ids=range(4, 7),
+        data_api_urls=["stopped", "survivor", "other"],
+        data_log_paths=(),
+    )
+    calls = []
+
+    def post(url, *, json, **_):
+        if url == "survivor/sql/connections":
+            calls.append("open")
+            return _reader_reply(connection_id="held")
+        assert url == "survivor/sql" and json["connection_id"] == "held"
+        phase = json["statement"].split()[0]
+        calls.append(phase)
+        if phase == "SELECT" and fault == "capture":
+            return _reader_reply(403, code="42501")
+        if phase == "ROLLBACK":
+            return _reader_reply(command_tag=phase, transaction_status="idle")
+        return _reader_reply(
+            transaction_status="in_transaction",
+            session_id="pinned",
+            rows=[[key, rows[key]["body"]] for key in sorted(rows)],
+        )
+
+    def close(url, **_):
+        assert url == "survivor/sql/connections/held"
+        calls.append("close")
+        return _reader_reply(204)
+
+    def rewrap(cluster, replica, *args, **kwargs):
+        assert cluster is target and replica == root / "data-4-replicas"
+        calls.append("rewrap")
+        raise RuntimeError("interrupted peer rewrap")
+
+    monkeypatch.setattr(case, "_stop_for_rewrap", lambda *a: calls.append("stop"))
+    monkeypatch.setattr(voter, "keyring", lambda path, key_id: path)
+    monkeypatch.setattr(voter.backup, "assert_voter_no_cleartext", lambda *a: None)
+    monkeypatch.setattr(voter.backup, "_rewrap_stopped_groups", rewrap)
+    session = SimpleNamespace(post=post, delete=close)
+    expected = ["stop", "open", "BEGIN", "SET", "SELECT"]
+    if fault == "capture":
+        failure = pytest.raises(AssertionError, match="capture HTTP 403")
+    else:
+        expected.append("rewrap")
+        failure = pytest.raises(RuntimeError, match="interrupted peer rewrap")
+    with failure:
+        case._roll(target, session, (1, {42}), rows, [], None, set(), {})
+    assert calls == [*expected, "ROLLBACK", "close"]
+    assert not evidence.observations
+
+
 def test_remote_raft_readers_require_consistent_leadership_before_dispatch():
     from retained_statement_qualification import raft_reader_authority
 
@@ -2403,6 +2669,7 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
             )
         else:
             page = {
+                "status": 200,
                 "resolved_indexes": [name],
                 "hits": {"hits": [{"_id": k} for k in found]},
             }
@@ -2477,18 +2744,41 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
             for phase in ("replay", "rewrap", "promoted", "cold")
             for step in ("capture", "resume")
         ]
-        for step in ("reader_replay", "reader_rewrap", "reader_fencing"):
+        fresh_tail = [[k, records[k][0]] for k in sorted(records)[1:]]
+        for step, phase in (
+            ("reader_replay", "replay"),
+            ("reader_rewrap", "rewrap"),
+            ("reader_fencing", "promoted"),
+        ):
             report = evidence.observations[step]
             assert report["page_sha256"] == canonical_json_sha256(cut)
             assert report["scope"] == f"hot_standby-{mode}/{step}"
+            assert report["fresh_page_sha256"] == canonical_json_sha256(
+                "native2:" + phase
+            )
+            assert report["fresh_tail_rows"] == len(fresh_tail) == 3
+            assert report["fresh_tail_sha256"] == canonical_json_sha256(fresh_tail)
             if step != "reader_fencing":
                 assert report["resumed_rows"] == 2
                 assert report["expected_sha256"] == report["resumed_sha256"]
+                assert report["resumed_sha256"] != report["fresh_tail_sha256"]
             else:
                 assert report["former_status"] == 503
                 assert report["promoted_status"] == 409
+                assert report["cold_promoted_status"] == 409
+                assert report["cold_fresh_page_sha256"] == canonical_json_sha256(
+                    "native2:cold"
+                )
+                assert report["cold_fresh_tail_rows"] == len(fresh_tail)
+                assert report["cold_fresh_tail_sha256"] == canonical_json_sha256(
+                    fresh_tail
+                )
             encoded = json.dumps(report)
-            assert cut not in encoded and old not in encoded and key not in encoded
+            assert "native2:" not in encoded and old not in encoded
+            assert all(
+                k not in encoded and row["body"] not in encoded
+                for k, (row, _) in records.items()
+            )
 
 
 @pytest.mark.parametrize(

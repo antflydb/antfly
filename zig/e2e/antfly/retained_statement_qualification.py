@@ -728,8 +728,14 @@ class StandbyPage:
             == self.continuation["remote_snapshot"]
         ):
             raise AssertionError("new reader reused the pre-write cut")
-        fresh.resume(reader, responses=responses)
-        return fresh
+        observed = fresh.resume(reader, responses=responses)
+        # The continuation stays with the caller. Only the digest of its
+        # token and the verified tail returned by this listener are public.
+        return fresh, dict(
+            fresh_page_sha256=observed["page_sha256"],
+            fresh_tail_rows=observed["resumed_rows"],
+            fresh_tail_sha256=observed["resumed_sha256"],
+        )
 
     def _assert_withheld(self, response, status, current):
         _assert_query_withheld(
@@ -751,7 +757,7 @@ class StandbyPage:
         ):
             raise AssertionError("denied standby reader disclosed retained data")
 
-    def assert_promoted_unavailable(self, backend, current):
+    def assert_promoted_unavailable(self, backend, current, *, responses=None):
         # The promoted host has the same data, but never owned this cut.
         assert backend.api_url != self.origin
         promoted = self._post(
@@ -760,8 +766,10 @@ class StandbyPage:
         self._assert_withheld(promoted, 409, current)
         assert promoted.json() == {"error": "retained_query_snapshot_unavailable"}
         # A listener rejecting every continuation cannot prove fencing.
-        self.assert_current(backend, current)
-        return promoted.status_code
+        if responses is not None:
+            responses.append(promoted)
+        _, control = self.assert_current(backend, current, responses=responses)
+        return dict(promoted_status=promoted.status_code, **control)
 
     def _binding(self, credential, control):
         # Private to the fixture. Bind the exact request, expected image and
@@ -795,7 +803,7 @@ class StandbyPage:
 
             deny(self.continuation, self.case)
             with bearer_reader(client, control) as reader:
-                fresh = self.assert_current(reader, self.case, responses=responses)
+                fresh, _ = self.assert_current(reader, self.case, responses=responses)
             # The sibling key just resumed this valid cut on this listener.
             # Its warmed account must not restore authority to the retired key.
             deny(fresh.continuation, fresh.case)
@@ -831,15 +839,17 @@ class StandbyPage:
             deny()
         return responses
 
-    def assert_fenced(self, backend, current):
+    def assert_fenced(self, backend, current, *, responses=None):
         assert backend.api_url != self.origin
         former = self._post(backend.session, self.origin, self.case, self.continuation)
         self._assert_withheld(former, 503, current)
         assert former.json()["code"] == "read_requires_primary"
+        if responses is not None:
+            responses.append(former)
         return dict(
             page_sha256=canonical_json_sha256(self.continuation["remote_snapshot"]),
             former_status=former.status_code,
-            promoted_status=self.assert_promoted_unavailable(backend, current),
+            **self.assert_promoted_unavailable(backend, current, responses=responses),
         )
 
 

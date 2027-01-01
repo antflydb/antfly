@@ -6254,6 +6254,22 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     ranked_manual = {**search, **manual_public}
     count = {**search, "count": True, "limit": 0}
 
+    def assert_manual_projection(result):
+        # The generated hit has kind and statement, but no body. Highlighting
+        # the statement must leave the body-only projection empty.
+        (hit,) = result["hits"]["hits"]
+        assert hit["_source"] == {}
+        assert set(hit["_highlights"]) == {"statement"}
+        outside = {key: value for key, value in hit.items() if key != "_highlights"}
+        assert "classified" not in json.dumps(outside).lower()
+        graphs = result["graph_results"]
+        assert set(graphs) == {"walk"}
+        (target,) = graphs["walk"]["nodes"]
+        assert target["document"] == {"body": "public target"}
+        graph_json = json.dumps(graphs).lower()
+        for marker in ("classified", '"statement"', '"_artifacts"'):
+            assert marker not in graph_json
+
     reachable = {
         "query": {
             "bool": {
@@ -6398,6 +6414,8 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         for query in (ranked_walk, ranked_manual):
             combined = api.post(query_path, query)
             _assert_artifact_highlight(combined, "origin", "brief", "classified")
+            if query is ranked_manual:
+                assert_manual_projection(combined["responses"][0])
             walk = combined["responses"][0]["graph_results"]["walk"]
             assert {node["key"] for node in walk["nodes"]} == {"fact"}, walk
         result = api.post(query_path, fused)["responses"][0]
@@ -6638,6 +6656,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             _assert_artifact_highlight(
                 {"responses": [fresh]}, "origin", "brief", "classified"
             )
+            assert_manual_projection(fresh)
         else:
             assert [hit["_id"] for hit in fresh["hits"]["hits"]] == ["origin"]
         assert [n["key"] for n in fresh["graph_results"]["walk"]["nodes"]] == ["fact"]

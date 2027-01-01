@@ -21,6 +21,30 @@ import pytest
 import test_standby as standby_tests
 
 
+def test_promoted_writer_position_is_bound_to_the_new_timeline(monkeypatch):
+    receipt = {"identity": {"timeline_id": 8, "epoch": 3}, "required_lsn": 15}
+    snapshot = {"identity": receipt["identity"].copy(), "current_lsn": 16}
+    node = object()
+
+    def read(target):
+        assert target is node
+        return snapshot
+
+    monkeypatch.setattr(standby_tests, "_wait_for_promoted_primary_snapshot", read)
+    observe = standby_tests._promoted_writer_lsn
+    assert observe(node, receipt) == 16
+    snapshot["current_lsn"] = 17
+    assert observe(node, receipt) == 17
+    for invalid in (15, 17.0, True):
+        snapshot["current_lsn"] = invalid
+        with pytest.raises(AssertionError):
+            observe(node, receipt)
+    snapshot["current_lsn"] = 17
+    snapshot["identity"]["epoch"] = 2
+    with pytest.raises(AssertionError):
+        observe(node, receipt)
+
+
 @pytest.fixture
 def readiness_cluster(monkeypatch):
     clock = [0.0]

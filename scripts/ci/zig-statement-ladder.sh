@@ -112,6 +112,7 @@ if [[ "$stage" == release ]]; then
         "retained read client search cohort reserves one unambiguous text source beside a sparse list"
         "storage.db snapshot admission binds dense members and aggregation inputs to source grants"
         "storage.db snapshot admission binds named passage highlights and ancestors to one granted cut"
+        "storage.db snapshot admission highlights only a pinned scalar member behind a partial projection"
         "storage.db snapshot admission binds primary graph membership before ordered paging"
         "storage.db snapshot admission binds sparse document embeddings to one producer and projection"
         "storage.db snapshot admission filters a named context ranking on the same primary cut"
@@ -147,7 +148,18 @@ if [[ "$stage" == release ]]; then
         "QuePaxa data voter resumes selected snapshot after interrupted protected staging"
         "managed relational range stream budgets predicate bytes and the complete encoded open"
         "owner descriptor admission blocks same-root publication until encrypted cursors close"
+        "detached proof families preserve wire domains and reject substitution"
+        "initial FK retirement ACK signature verifies frozen v0.3.12 receipt only for retained work"
+        "initial child physical attestation verifies frozen v0.3.12 receipt only under historical policy"
+        "initial child ML-DSA policy survives Raft snapshots and refuses rollback"
+        "store root PQ migration pins authority across a released cancellation and its committed ACK"
+        "store root PQ migration pins authority across released FK archive repair and fresh hybrid admission"
         "store root PQ migration pins authority for a released FK receipt across committed replay and cold reopen"
+        "store root PQ migration pins authority across snapshot restore and refuses downgrade"
+        "managed checkpoint proof floor survives standby replay and seed recovery"
+        "managed cohort membership barriers bind the exact owner cut and both enrolled peers on a fresh private route"
+        "managed checkpoint activation requires fresh approvals from every voter"
+        "managed checkpoint proof rejects malformed and downgraded suites"
         "relational index publication authenticated owner ACKs persist both positions and reject stale authority without namespace churn"
         "relational index publication claim delivery splits actual target bytes and proves exact coverage"
         "relational index publication snapshot key registry requires the QuePaxa delivery decoder"
@@ -258,6 +270,9 @@ if [[ "$stage" == release ]]; then
         "hot-standby public non-GET route matrix has an explicit durability disposition"
         "hot-standby mutation inventory JSON exactly covers runtime surfaces and dispositions"
         "retained read client search cohort requires a bound ordered statement envelope"
+        "retained read client search cohort keeps graph model inputs on the pinned text page"
+        "retained read client search cohort keeps graph model inputs across a physical replacement"
+        "retained read client search cohort keeps graph model inputs on one primary and one named vector"
         "QuePaxa policy installs reject ordinary ingress and mismatched or mixed controls"
         "httpx SQL read release fences encoded pages and materialized results after regrant"
         "SQL relation access authorizes each alias before projecting live managed fields"
@@ -1151,13 +1166,14 @@ if [[ "$stage" == release ]]; then
     # Go's test runner exits successfully when a filter matches no
     # tests or an opt-in case skips. Require the actual public reads.
     for observed in \
-        SourceKnowledgeCardinality SourceKnowledgeContributionACL \
-        SourceKnowledgeAfterRestart SourceKnowledgeSharedAfterRestart \
-        SourceSearchStreams/published_text_preserves_scope_and_reports_freshness \
-        SourceSearchStreams/published_vector_uses_the_same_source_scope \
-        SourceSearchStreams/published_vector_rejects_a_removed_recipe_receipt \
-        SourceSearchStreams/published_vector_selects_top_k_after_resolving_the_full_scope; do
-        grep -Fq -- "--- PASS: TestNative$observed (" "$reports/sources.log" || {
+        TestLocalAntflyCheckpointRead \
+        TestNativeSourceKnowledgeCardinality TestNativeSourceKnowledgeContributionACL \
+        TestNativeSourceKnowledgeAfterRestart TestNativeSourceKnowledgeSharedAfterRestart \
+        TestNativeSourceSearchStreams/published_text_preserves_scope_and_reports_freshness \
+        TestNativeSourceSearchStreams/published_vector_uses_the_same_source_scope \
+        TestNativeSourceSearchStreams/published_vector_rejects_a_removed_recipe_receipt \
+        TestNativeSourceSearchStreams/published_vector_selects_top_k_after_resolving_the_full_scope; do
+        grep -Eq "^[[:space:]]*--- PASS: $observed \([0-9]+[.][0-9]+s\)$" "$reports/sources.log" || {
             echo "Missing native Sources evidence for $observed" >&2
             exit 1
         }

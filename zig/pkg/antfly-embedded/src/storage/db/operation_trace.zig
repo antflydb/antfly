@@ -14,10 +14,18 @@
 // limitations under the License.
 
 const std = @import("std");
-const time = @import("antfly_platform").time;
+const builtin = @import("builtin");
+const platform = @import("antfly_platform");
+const time = platform.time;
 const metrics = @import("operation_metrics.zig");
 pub const CaptureConflict = metrics.CaptureConflict;
 pub const flight = @import("flight.zig");
+
+inline fn currentThreadId() std.Thread.Id {
+    // The serialized freestanding host has one worker and no OS thread ID.
+    if (comptime builtin.os.tag == .freestanding and builtin.single_threaded) return 0;
+    return std.Thread.getCurrentId();
+}
 
 // Counter differences are sampled on the same worker only. No request
 // pointers survive a yield or migrate between executors.
@@ -282,7 +290,7 @@ pub const TemporalCoverage = struct {
 /// Detailed RPC attribution is opt-in with full slow-operation recording.
 /// Ordinary bindings still report their aggregate catalog duration.
 pub fn measureCatalogReads() bool {
-    return @import("builtin").is_test or threshold() == 0;
+    return builtin.is_test or threshold() == 0;
 }
 
 /// Coordinator-local durations before statement acquisition. The sums
@@ -409,7 +417,7 @@ pub const Execution = struct {
 };
 
 // Cache this process setting without serializing concurrent first callers.
-var log_threshold: std.atomic.Value(u64) = .init(std.math.maxInt(u64));
+var log_threshold: platform.atomic.Value(u64) = .init(std.math.maxInt(u64));
 fn threshold() u64 {
     const known = log_threshold.load(.monotonic);
     if (known != std.math.maxInt(u64)) return known;
@@ -419,7 +427,7 @@ fn threshold() u64 {
 }
 
 fn configuredThreshold() u64 {
-    if (comptime @import("builtin").link_libc) {
+    if (comptime builtin.link_libc) {
         if (std.c.getenv("ANTFLY_SLOW_OPERATION_MS")) |raw| {
             const ms = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch return std.time.ns_per_s;
             return ms *| std.time.ns_per_ms;
@@ -481,12 +489,12 @@ pub const Inline = struct {
     thread: std.Thread.Id,
 
     pub fn begin() Inline {
-        return .{ .start = time.monotonicNs(), .backend = lockWaitTotal(), .cpu = time.threadCpuNs(), .thread = std.Thread.getCurrentId() };
+        return .{ .start = time.monotonicNs(), .backend = lockWaitTotal(), .cpu = time.threadCpuNs(), .thread = currentThreadId() };
     }
     pub fn finish(self: Inline, stats: *Execution, shard: u64, failed: bool) void {
         const end = time.monotonicNs();
         const wall = end -| self.start;
-        const same = self.thread == std.Thread.getCurrentId();
+        const same = self.thread == currentThreadId();
         const cpu = cpuElapsed(same, self.cpu);
         stats.observe(shard, 0, wall, cpu, true, if (same) lockWaitTotal() -% self.backend else 0);
         metrics.record(.shard_execution, wall, cpu, failed);
@@ -561,7 +569,7 @@ pub const HistoryPreflight = struct {
         before: Local,
 
         pub fn begin() Watch {
-            return .{ .start = time.monotonicNs(), .thread = std.Thread.getCurrentId(), .before = Worker.get().* };
+            return .{ .start = time.monotonicNs(), .thread = currentThreadId(), .before = Worker.get().* };
         }
 
         pub fn finish(self: Watch, wave_start: u64, group: u64) Sample {
@@ -570,7 +578,7 @@ pub const HistoryPreflight = struct {
 
         fn finishAt(self: Watch, wave_start: u64, group: u64, end: u64) Sample {
             var sample = Sample{ .shard = group, .start_delay_ns = self.start -| wave_start, .wall_ns = end -| self.start };
-            if (self.thread != std.Thread.getCurrentId()) return sample;
+            if (self.thread != currentThreadId()) return sample;
             const after = Worker.get().*;
             var delta: Local = .{};
             inline for (@typeInfo(Local).@"struct".field_names) |field|
@@ -901,11 +909,11 @@ pub const Span = struct {
     }
 
     pub fn begin(op: metrics.Operation) Span {
-        return .{ .op = op, .start_ns = time.monotonicNs(), .thread = std.Thread.getCurrentId(), .cpu = time.threadCpuNs(), .io_start = WorkerIo.get().*, .backend_start = lockWaitTotal() };
+        return .{ .op = op, .start_ns = time.monotonicNs(), .thread = currentThreadId(), .cpu = time.threadCpuNs(), .io_start = WorkerIo.get().*, .backend_start = lockWaitTotal() };
     }
 
     pub fn delivery(self: Span, group: u64, submitted: u64, end: u64) Delivery {
-        const same = self.thread == std.Thread.getCurrentId();
+        const same = self.thread == currentThreadId();
         const cpu = cpuElapsed(same, self.cpu);
         const io = if (same) WorkerIo.get() else null;
         var sample: Delivery = .{
@@ -944,7 +952,7 @@ pub const Span = struct {
     fn emit(self: Span, execution: ?Execution, admission: ?Admission, comptime allow_log: bool) void {
         const end = time.monotonicNs();
         const elapsed = end -| self.start_ns;
-        const same = self.thread == std.Thread.getCurrentId();
+        const same = self.thread == currentThreadId();
         const cpu = cpuElapsed(same, self.cpu);
         metrics.record(self.op, elapsed, cpu, self.failure != null);
         if (self.rows) |n| metrics.scanned(n);

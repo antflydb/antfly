@@ -14618,11 +14618,39 @@ class StorageKeyPolicy(unittest.TestCase):
         ranked = db.split("pub const RankedStatement = struct", 1)[1]
         capture = function_flow(db, "captureRankedStatement")
         self.assertEqual(2, capture.count(".retention=.capture(self)"))
-        cleanup = function_flow(ranked, "deinit")
-        self.assertLess(
-            cleanup.index("statement.reader.release()"),
-            cleanup.index("statement.retention.deinit()"),
-        )
+        # Namespace descriptors borrow catalog data. Release each child
+        # (including unused reservations) before its parent lease, then
+        # drop the statement's storage retention after all reader cleanup.
+        sparse = db.split("const SparsePin = struct", 1)[1]
+        reservations = function_flow(ranked, "discardReservations")
+        self.assertIn("for(statement.reserved_vectors)|*pin|pin.deinit()", reservations)
+        for owner, method, releases in (
+            (sparse, "deinit", ("pin.txn.abort()", "pin.lease.release()")),
+            (
+                ranked,
+                "releaseVector",
+                (
+                    "statement.discardReservations()",
+                    "for(statement.vectors)|*pin|pin.deinit()",
+                    "statement.reader.db.endPublishedDenseSearch()",
+                ),
+            ),
+            (
+                ranked,
+                "deinit",
+                (
+                    "statement.releaseVector()",
+                    "if(statement.sparse_pin)|*pin|pin.deinit()",
+                    "statement.reader.release()",
+                    "statement.arena.deinit()",
+                    "statement.retention.deinit()",
+                ),
+            ),
+        ):
+            with self.subTest(method=method, releases=releases):
+                cleanup = function_flow(owner, method)
+                positions = [cleanup.index(step) for step in releases]
+                self.assertEqual(positions, sorted(positions))
         lease = (
             (api / "kernel_owner_source.zig")
             .read_text()

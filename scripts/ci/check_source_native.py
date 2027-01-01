@@ -152,6 +152,9 @@ def main():
                 env = {
                     **os.environ,
                     "GOWORK": "off",
+                    # This owner must exercise retained checkpoint pages even
+                    # if the invoking shell last ran the Lite smoke fixture.
+                    "ANTFLY_SOURCE_SMOKE_ENGINE": "local",
                     "ANTFLY_SOURCES_E2E_URL": f"http://127.0.0.1:{api_port}/db/v1",
                     "ANTFLY_SOURCES_KNOWLEDGE_RESTART_STATE": str(
                         state / "knowledge-restart.json"
@@ -170,7 +173,11 @@ def main():
                         "-count=1",
                         "-v",
                         "-run",
-                        "^TestNative(SourceSearchStreams|TranscriptSearchEvidence|PDFInputAdmission|SourceKnowledge|SourceKnowledgePrivateDomains|SourceKnowledgeSharedDomains|SourceKnowledgeContributionACL|SourceKnowledgeCardinality|SourceKnowledgePrefixResolution|SourceKnowledgeRecipeMigration)$",
+                        "^Test(LocalAntflyCheckpointRead|Native("
+                        "SourceSearchStreams|TranscriptSearchEvidence|PDFInputAdmission|"
+                        "SourceKnowledge|SourceKnowledgePrivateDomains|SourceKnowledgeSharedDomains|"
+                        "SourceKnowledgeContributionACL|SourceKnowledgeCardinality|"
+                        "SourceKnowledgePrefixResolution|SourceKnowledgeRecipeMigration))$",
                         "-timeout",
                         "26m" if env.get("ANTFLY_SOURCES_KNOWLEDGE_SCALE") else "4m",
                     ],

@@ -20,6 +20,7 @@
 /// Each handler method extracts wire parameters from the httpx Context, calls
 /// a typed operation, and adapts its owned result to an httpx.Response.
 const std = @import("std");
+const agent_errors = @import("agent_errors.zig");
 const record_reader = @import("antfly-json").records;
 const record_json = @import("antfly-json").internal;
 const index_metadata = @import("antfly_local_sources").api_index_metadata;
@@ -933,7 +934,7 @@ const RetrievalSseSink = struct {
         // the same public denial as a revoked credential.
         if (retrieval_agent.isReadPolicyError(err))
             return emitJson(self, self.context.allocator, "error", denied_event);
-        if (@import("agent_context.zig").failure(err)) |detail| {
+        if (agent_errors.failure(err)) |detail| {
             const json = try std.json.Stringify.valueAlloc(self.context.allocator, detail.payload(err), .{});
             defer self.context.allocator.free(json);
             return emitJson(self, self.context.allocator, "error", json);
@@ -6622,7 +6623,7 @@ pub const AntflyApiHandler = struct {
     fn internalQueryPlanningErrorResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
         if (err == error.InvalidQueryRequest or err == error.UnsupportedQueryRequest)
             return textResponse(ctx, 400, @errorName(err));
-        const normalized = internal_query_operations.normalizeQueryEmbeddingOperationalError(err) orelse return err;
+        const normalized = internal_query_operations.queryEmbeddingOperationalError(err) orelse return err;
         return switch (normalized) {
             error.QueryEmbeddingInputTooLarge => textResponse(ctx, 413, "query embedding input too large"),
             error.InferenceAttributionDenied => textResponse(ctx, 403, "inference attribution denied"),
@@ -12495,9 +12496,6 @@ pub const AntflyApiHandler = struct {
     }
 
     fn respondGenerationOutputError(ctx: *httpx.Context, err: anyerror) !?httpx.Response {
-        if (@import("agent_context.zig").failure(err)) |detail| {
-            return try ctx.status(detail.status).json(detail.payload(err));
-        }
         var response = (try http_server_mod.generationOutputErrorResponse(ctx.allocator, err)) orelse return null;
         return try respondOwnedContextualResponse(ctx, &response, ctx.allocator);
     }
@@ -29927,6 +29925,99 @@ test "httpx agent generation remote inference retains request deadlines and canc
     }
 }
 
+test "httpx agent generation reports refused and dropped generator connections as terminal upstream failures" {
+    const a = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    const Upstream = struct {
+        fn serve(server: *httpx.TestServer, failure: *?anyerror) std.Io.Cancelable!void {
+            server.handleOne() catch |err| {
+                failure.* = err;
+            };
+        }
+    };
+    // Close a dynamically assigned listener before the first model round.
+    const refused = blk: {
+        var upstream = try httpx.TestServer.start(a, io, &.{});
+        defer upstream.deinit();
+        break :blk try a.dupe(u8, upstream.baseUrl());
+    };
+    defer a.free(refused);
+    try expectRetrievalGeneratorFailure(io, refused);
+
+    // Once a POST has been received, losing its response is ambiguous.
+    for ([_]httpx.testing_mod.ResponseSpec{
+        .{ .disconnect_before_response = true },
+        .{ .body = "{\"choices\":[]}", .truncate_body_at = 5 },
+    }) |spec| {
+        var upstream = try httpx.TestServer.start(a, io, &.{.{ .method = .POST, .path = "/v1/chat/completions", .respond = spec }});
+        defer upstream.deinit();
+        var failure: ?anyerror = null;
+        var group = std.Io.Group.init;
+        try group.concurrent(io, Upstream.serve, .{ &upstream, &failure });
+        defer group.cancel(io);
+        try expectRetrievalGeneratorFailure(io, upstream.baseUrl());
+        try group.await(io);
+        if (failure) |err| return err;
+        try std.testing.expectEqual(@as(usize, 1), upstream.routeHitCount(0));
+    }
+}
+
+fn expectRetrievalGeneratorFailure(io: std.Io, url: []const u8) !void {
+    const a = std.testing.allocator;
+    var request = try httpx.Request.init(a, .POST, "http://localhost/db/v1/agents/retrieval");
+    defer request.deinit();
+    const body = try std.fmt.allocPrint(a,
+        \\{{"query":"hello?","queries":[{{"table":"docs"}}],"stream":false,"max_internal_iterations":2,"steps":{{"generation":{{}}}},"generator":{{"provider":"openai","model":"fixture","api_key":"unused","url":"{s}/v1"}}}}
+    , .{url});
+    defer a.free(body);
+    request.body = body;
+    var status = AuthStatusSource{};
+    // The generator must plan a query before any table read can run.
+    const reads = table_reads.TableReadSource{ .ptr = undefined, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined } };
+    var server = ApiHttpServer.init(a, .{ .imported_runtime_io = .{ .api = io, .api_network = io } }, status.iface(), reads, null);
+    defer server.deinit();
+    var handler = AntflyApiHandler{ .api_server = &server };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var ctx = httpx.Context.init(arena.allocator(), io, &request);
+    defer ctx.deinit();
+    var response = try handler.retrievalAgent(&ctx);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 502), response.status.code);
+    try std.testing.expect(response.header("Retry-After") == null);
+    const payload = try std.json.parseFromSlice(metadata_openapi.QueryDependencyError, a, response.body.?, .{});
+    defer payload.deinit();
+    try std.testing.expectEqualStrings("generator_transport_failure", payload.value.code);
+    try std.testing.expect(!payload.value.retryable);
+}
+
+test "httpx agent generation leaves raw errors unclaimed and preserves classified query outages" {
+    const a = std.testing.allocator;
+    var request = try httpx.Request.init(a, .POST, "http://localhost/db/v1/agents/retrieval");
+    defer request.deinit();
+    const cause = error.ConnectionRefused;
+    const cases = .{
+        .{ internal_query_operations.embeddingProviderError(cause), "query_embedding_temporarily_unavailable" },
+        .{ @import("../reranking/mod.zig").normalizeOperationalError(cause), "reranker_temporarily_unavailable" },
+    };
+    inline for (cases) |case| {
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        try std.testing.expect(try AntflyApiHandler.respondQueryOperationalError(&ctx, cause) == null);
+        try std.testing.expect(try AntflyApiHandler.respondGenerationOutputError(&ctx, cause) == null);
+        var response = (try AntflyApiHandler.respondQueryOperationalError(&ctx, case[0])).?;
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expectEqualStrings("1", response.header("Retry-After").?);
+        const payload = try std.json.parseFromSlice(metadata_openapi.QueryTemporarilyUnavailableError, a, response.body.?, .{});
+        defer payload.deinit();
+        try std.testing.expectEqualStrings(case[1], payload.value.code);
+        try std.testing.expect(payload.value.retryable);
+    }
+}
+
 test "httpx agent generation output failures preserve terminal upstream status and guidance" {
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |research| {
@@ -29989,7 +30080,7 @@ test "httpx agent generation output failures preserve context errors across stre
             err == error.CatalogGenerationChanged or err == error.TableGenerationChanged or err == error.InferenceAttributionDenied)
         {
             try std.testing.expect(std.mem.endsWith(u8, transport.bytes.items, "event: error\ndata: {\"error\":\"Forbidden\"}\n\n"));
-        } else if (@import("agent_context.zig").failure(err)) |detail| {
+        } else if (agent_errors.failure(err)) |detail| {
             try std.testing.expect(std.mem.indexOf(u8, transport.bytes.items, @errorName(err)) != null);
             var json_ctx = httpx.Context.init(a, std.testing.io, &request);
             defer json_ctx.deinit();

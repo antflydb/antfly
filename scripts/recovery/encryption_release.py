@@ -27,6 +27,7 @@ from pathlib import Path
 
 from . import encryption_qualification as contract
 from . import local_transport as local
+from . import operation_control
 from . import quepaxa_enrollment as rolling
 from . import quepaxa_qualification
 from .authority import PinnedInventory, open_pinned
@@ -176,6 +177,14 @@ def require_matrix(report, scope, pins, cases, key=None):
         raise ValueError(f"incomplete or mismatched package evidence for {scope}")
 
 
+def _require_drill_fields(report, *fields):
+    # The runner's envelope is common to every drill. Only the evidence
+    # actually checked for this scope may be copied into the release report.
+    envelope = {"version", "scope", "started_at", "finished_at", "sha256", "passed"}
+    if report.keys() - envelope != set(fields):
+        raise ValueError(f"unexpected release evidence fields for {report['scope']}")
+
+
 def _matches_receipt(row, expected):
     # JSON floats and booleans can compare equal to integer counts or statuses.
     return (
@@ -235,6 +244,7 @@ def _controller_takeover(report, pins):
     )
     _require_volumes(report, contract.TAKEOVER_NODES)
     contract.validate_takeovers(report["replica_takeovers"])
+    _require_drill_fields(report, "replica_takeovers", "volume_recovery")
 
 
 def _remote_reads(report, pins):
@@ -277,6 +287,7 @@ def _remote_reads(report, pins):
     }
     if not all(required <= checked.get(case, {}).keys() for case in cases):
         raise ValueError("incomplete packaged retained SQL reads")
+    _require_drill_fields(report, "query_revocation", "remote_document_grants")
 
 
 def _standby_promotion(report, pins):
@@ -306,11 +317,13 @@ def _standby_promotion(report, pins):
                 (
                     f"{role}-{mode}-projection",
                     f"{role}-retained-{mode}",
+                    f"{role}-authorized-page-{mode}",
                     f"{role}-sql-guard-{mode}",
                 )
             )
     if not required <= checked.get(statement, {}).keys():
         raise ValueError("incomplete standby projection or SQL fence evidence")
+    _require_drill_fields(report, "query_revocation", "volume_recovery")
 
 
 def _migration(report, pins):
@@ -323,6 +336,7 @@ def _migration(report, pins):
     )
     _require_volumes(report, contract.NODES)
     contract.validate_migrations(report["encryption_migrations"])
+    _require_drill_fields(report, "encryption_migrations", "volume_recovery")
 
 
 def _enrollment(report, pins):
@@ -330,6 +344,19 @@ def _enrollment(report, pins):
     if report.get("complete") is not True:
         raise ValueError("incomplete rolling enrollment")
     rolling.validate_enrollments(report["quepaxa_enrollment"])
+    _require_drill_fields(report, "complete", "quepaxa_enrollment")
+
+
+def _verifier_archive(report, pins):
+    cases = local.expected_cases(local.VERIFIER_ARCHIVE)
+    require_matrix(report, f"local-loopback/{local.VERIFIER_FOCUS}", pins, cases)
+    _require_drill_fields(report)
+
+
+def _statement_pages(report, pins):
+    require_matrix(report, f"local-loopback/{local.PAGE_FOCUS}", pins, local.PAGE_CASES)
+    local.validate_statement_pages(report.get("statement_pages"), local.PAGE_CASES)
+    _require_drill_fields(report, "statement_pages")
 
 
 def _catalog_rotation(report, pins):
@@ -340,6 +367,13 @@ def _catalog_rotation(report, pins):
     _require_volumes(report, cases, remounts=1)
     local.validate_catalog_snapshots(report)
     quepaxa_qualification.validate_catalog_rebuild(report)
+    _require_drill_fields(
+        report,
+        local.CATALOG_CASES[local.COMPACTED_CATALOG_CASE],
+        local.CATALOG_SNAPSHOTS,
+        quepaxa_qualification.CATALOG_REBUILD,
+        "volume_recovery",
+    )
 
 
 def _derived_drill(focus, consensus):
@@ -347,16 +381,7 @@ def _derived_drill(focus, consensus):
     # submitted case names. A focused subset can still run independently.
     backend = consensus.lower()
     cases = local.expected_cases(local.derived_matrix(f"encrypted-{backend}"))
-    fields = {
-        "version",
-        "scope",
-        "started_at",
-        "finished_at",
-        "sha256",
-        "passed",
-        "derived_storage",
-        "query_revocation",
-    }
+    fields = {"derived_storage", "query_revocation"}
     statements = {}
     if consensus == "QuePaxa":
         fields.add("quepaxa_statement_grants")
@@ -372,11 +397,9 @@ def _derived_drill(focus, consensus):
         if any(receipt != expected for receipt in report["derived_storage"].values()):
             raise ValueError(f"invalid packaged {consensus} derived storage evidence")
         _require_revocations(report, cases)
-        if (
-            report.keys() != fields
-            or report.get("quepaxa_statement_grants", {}) != statements
-        ):
+        if report.get("quepaxa_statement_grants", {}) != statements:
             raise ValueError(f"invalid packaged {consensus} derived grant evidence")
+        _require_drill_fields(report, *fields)
 
     return f"{backend}_derived_grants", focus, verify
 
@@ -389,6 +412,8 @@ _DRILLS = (
     ("rolling_enrollment", rolling.FOCUS, _enrollment),
     ("remote_reads", local.REMOTE_DOCUMENT_FOCUS, _remote_reads),
     ("standby_promotion", local.STANDBY_FOCUS, _standby_promotion),
+    ("verifier_archive", local.VERIFIER_FOCUS, _verifier_archive),
+    ("statement_paging", local.PAGE_FOCUS, _statement_pages),
     ("catalog_rotation", local.COMPACTED_CATALOG_FOCUS, _catalog_rotation),
     _derived_drill(local.RAFT_DERIVED_FOCUS, "Raft"),
     _derived_drill(local.QUEPAXA_DERIVED_FOCUS, "QuePaxa"),
@@ -420,12 +445,26 @@ def _run_time(value):
     return observed
 
 
-def _review(pins, started, collect):
+def _input_generations(inputs, pins):
+    return tuple((path, pins[name][0]) for name, path in inputs.items())
+
+
+def _check_inputs(generations):
+    if not current_generations(generations, check=operation_control.check):
+        raise ValueError("release inputs changed during verification")
+    operation_control.check()
+
+
+def _review(pins, started, collect, generations):
     cursor = started
     reports = {}
     passed = []
     for name, focus, verify in _DRILLS:
+        # Preserve the caller's original deadline and cancellation. Check
+        # the same file generations even when two builds have identical bytes.
+        _check_inputs(generations)
         report = collect(name, focus)
+        _check_inputs(generations)
         verify(report, pins)
         start = _run_time(report.get("started_at"))
         finish = _run_time(report.get("finished_at"))
@@ -439,6 +478,7 @@ def _review(pins, started, collect):
 
 def qualify(binary, component_log):
     inputs, pins, engine = _components(binary, component_log)
+    generations = _input_generations(inputs, pins)
 
     def run(_name, focus):
         if focus == rolling.FOCUS:
@@ -446,12 +486,13 @@ def qualify(binary, component_log):
         return local.qualify_focused(inputs["antfly"], focus)
 
     started = datetime.now(UTC)
-    passed, reports, finished = _review(pins, started, run)
+    passed, reports, finished = _review(pins, started, run, generations)
     result = local.report_run(
         _SCOPE, inputs, pins, started, passed, {**engine, **reports}
     )
     if finished > _run_time(result["finished_at"]):
         raise ValueError("release drill finished outside qualification interval")
+    _check_inputs(generations)
     return result
 
 
@@ -486,12 +527,11 @@ def audit(binary, component_log, path, sha256, max_age_seconds):
         raise ValueError("inconsistent release inputs or component results")
     start = _run_time(report["started_at"])
     finish = _run_time(report["finished_at"])
-    passed, _, cursor = _review(pins, start, lambda name, _: report[name])
+    generations = (*source.pins, *_input_generations(inputs, pins))
+    passed, _, cursor = _review(pins, start, lambda name, _: report[name], generations)
     if report["passed"] != passed or finish < cursor:
         raise ValueError("release report does not cover the completed drills")
-    files = [(path, pins[name][0]) for name, path in inputs.items()]
-    if not current_generations((*source.pins, *files)):
-        raise ValueError("release inputs changed during verification")
+    _check_inputs(generations)
     now = datetime.now(UTC)
     if finish > now or not fresh_observation(start, now, max_age_seconds):
         raise ValueError("release evidence outside the accepted time window")
