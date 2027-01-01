@@ -144,7 +144,7 @@ def measure(root, args, label, report):
         }
         row.update(flags=flags, units={})
         for unit in [API] + ([RESTORE] if owner else []):
-            state = compile_state(log.read_text(), "lib", unit)
+            state = compile_state(log.read_text(), "lib", unit, args.optimize)
             expected = (
                 "cached" if owner and phase == "edit" and unit == API else "success"
             )

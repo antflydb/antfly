@@ -52,10 +52,13 @@ def own(root, relative):
     return path
 
 
-def compile_state(output, kind, name):
+def compile_state(output, kind, name, optimize="debug"):
     match = re.search(
-        rf"compile {kind} {re.escape(name)} debug \S+ (cached|success)\b", output
+        rf"compile {kind} {re.escape(name)} {re.escape(optimize)} \S+ (cached|success)\b",
+        output,
     )
     if not match:
-        raise RuntimeError(f"missing compiler result for {name}; inspect retained log")
+        raise RuntimeError(
+            f"missing {optimize} compiler result for {name}; inspect retained log"
+        )
     return match[1]

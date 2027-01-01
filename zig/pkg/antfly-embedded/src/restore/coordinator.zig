@@ -97,8 +97,9 @@ fn run(req: *const Request) callconv(.c) Outcome {
                     continue;
                 },
                 .unavailable => {},
-                // Reconcile an unknown outcome before attempting any write.
-                .failed => return checkpoint(req, cursor, .failed),
+                // The catalog is already published. Even when a delivery
+                // reply is lost, keep the prefix verified before this window.
+                .failed, .unknown => |reply| return checkpoint(req, cursor, failure(reply)),
                 else => |reply| return failure(reply),
             }
         }

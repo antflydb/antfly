@@ -12,6 +12,10 @@ on:
         type: choice
         default: debug
         options: [debug, fast, safe]
+      restore_baseline:
+        description: Baseline revision for restore-costs within the last 16 commits
+        type: string
+        default: HEAD^
       test_filter:
         description: Optional literal test filter for capi-test or antfly-storage-owner-source-test
         type: string
@@ -87,7 +91,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: ${{ inputs.step == 'restore-costs' && 2 || 1 }}
+          fetch-depth: ${{ inputs.step == 'restore-costs' && 16 || 1 }}
           submodules: true
       - uses: ./.github/actions/load-toolchain-policy
         id: toolchain
@@ -178,9 +182,10 @@ jobs:
           fi
           python3 zig/tools/check_query_owner_cache.py --operations --linux-baseline \
             --report .benchmark-results/compile-costs/operation-cache.json
-      - name: Compare stripped restore units with the parent commit
+      - name: Compare stripped restore units with the selected baseline
         if: ${{ inputs.step == 'restore-costs' }}
         env:
+          RESTORE_BASELINE: ${{ inputs.restore_baseline }}
           BUILD_OPTIMIZE: ${{ inputs.optimize }}
           SUPPORTED: ${{ inputs.target == 'x86_64-linux-gnu' && inputs.strip && inputs.optimize != 'safe' && !inputs.time_report && inputs.cli_optimize == 'inherit' && inputs.shared_pdf_templates && !inputs.shared_pdf_sessions && !inputs.shared_image_operations && !inputs.shared_lake_execution }}
         run: |
@@ -189,6 +194,7 @@ jobs:
             exit 1
           fi
           python3 zig/tools/measure_restore_units.py --linux-baseline --optimize "$BUILD_OPTIMIZE" \
+            --baseline="$RESTORE_BASELINE" \
             --report .benchmark-results/compile-costs/restore-costs.json
       - name: Measure selected build without changing concurrency
         if: ${{ inputs.step != 'operation-cache' && inputs.step != 'restore-costs' }}

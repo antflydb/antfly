@@ -881,7 +881,9 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .strip = strip,
         .imports = &.{.{ .name = "antfly_restore", .module = restore_contract }},
     }) });
-    b.step("restore-coordinator-test", "Check staged restore transitions without protocol or storage imports").dependOn(&b.addRunArtifact(coordinator_tests).step);
+    const restore_check = b.step("restore-coordinator-test", "Check staged restore transitions without protocol or storage imports");
+    restore_check.dependOn(&@import("../embedded/embedded_boundary.zig").add(b, restore_owner).step);
+    restore_check.dependOn(&b.addRunArtifact(coordinator_tests).step);
     const runtime_tables = b.addModule("antfly_runtime_tables", .{
         .root_source_file = b.path("lib/runtime_tables.zig"),
         .target = target,

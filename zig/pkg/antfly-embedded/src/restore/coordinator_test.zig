@@ -42,6 +42,7 @@ const Store = struct {
     owners: usize = 1,
     published: usize = 0,
     fail_window_at: ?usize = null,
+    window_error: runtime.Reply = .failed,
     checkpoints: usize = 0,
     first_owner: ?usize = null,
 
@@ -105,7 +106,7 @@ const Store = struct {
                 response = .published_request;
             },
             .publish_window => {
-                if (self.fail_window_at == cursor.owner) return .failed;
+                if (self.fail_window_at == cursor.owner) return self.window_error;
                 if (cursor.owner == self.owners) return .unavailable;
                 self.published += 1;
                 cursor.owner += 1;
@@ -189,6 +190,18 @@ test "a failed publication window checkpoints only earlier receipts" {
     try equal(2, db.progress.?.owner);
     db.fail_window_at = null;
     try equal(runtime.Outcome.published, db.run());
+    try equal(3, db.published);
+}
+
+test "an unknown delivery after publication retries only the unconfirmed window" {
+    var db: Store = .{ .phase = .published, .owners = 3, .fail_window_at = 2, .window_error = .unknown };
+    try equal(runtime.Outcome.unknown, db.run());
+    try db.trace(&.{ .publish_window, .publish_window, .publish_window, .checkpoint });
+    try equal(2, db.progress.?.owner);
+    db.fail_window_at = null;
+    db.lease = .cancelled;
+    try equal(runtime.Outcome.published, db.run());
+    try db.trace(&.{ .publish_window, .publish_window, .owner, .acknowledge_parents, .resolve_published });
     try equal(3, db.published);
 }
 
