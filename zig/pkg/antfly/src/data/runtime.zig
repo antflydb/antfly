@@ -8752,13 +8752,27 @@ pub const ManagedRaftRanges = struct {
         };
     }
 
-    fn pollPointWrite(self: *ManagedRaftRanges, pending: PendingWrite) !?@import("managed_row_log.zig").Outcome {
+    const PointWriteObservation = union(enum) {
+        waiting,
+        superseded,
+        applied: @import("managed_row_log.zig").Outcome,
+    };
+
+    fn pollPointWrite(self: *ManagedRaftRanges, pending: PendingWrite) !PointWriteObservation {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(pending.group) orelse return error.ManagedWriteOutcomeUnknown;
         if (mount.owner_epoch != pending.serial) return error.ManagedWriteOutcomeUnknown;
-        if (mount.host.replica.wal.completedAppliedIndex() < pending.index) return null;
-        return try mount.host.replica.verifyCommittedRow(self.alloc, pending.term, pending.index, pending.digest, pending.conditional);
+        if (mount.host.replica.wal.completedAppliedIndex() < pending.index) return .waiting;
+        const outcome = mount.host.replica.verifyCommittedRow(self.alloc, pending.term, pending.index, pending.digest, pending.conditional) catch |err| {
+            // A projection conflict by itself can also be a damaged receipt.
+            // Check the log before releasing the mount's incarnation lock.
+            if (err == error.ConflictingDataApplyBatch and
+                mount.host.replica.wal.confirmsProposalSuperseded(pending.index, pending.term))
+                return .superseded;
+            return err;
+        };
+        return .{ .applied = outcome };
     }
 
     var observation_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
@@ -8911,13 +8925,21 @@ pub const ManagedRaftRanges = struct {
         while (std.Io.Clock.awake.now(self.io).nanoseconds < observation_deadline) {
             control.observation.ensureActive() catch |err| return self.observationFailed(pending, observation_ms, err);
             const observed = self.pollPointWrite(pending) catch |err| return self.observationFailed(pending, observation_ms, err);
-            if (observed) |outcome| return ops.WriteReceipt.fromApplied(
-                pending.term,
-                pending.index,
-                outcome,
-                if (operation != null) .identified else .batch,
-            );
-            self.io.sleep(.fromMilliseconds(2), .awake) catch |err| return self.observationFailed(pending, observation_ms, err);
+            switch (observed) {
+                .applied => |outcome| return ops.WriteReceipt.fromApplied(
+                    pending.term,
+                    pending.index,
+                    outcome,
+                    if (operation != null) .identified else .batch,
+                ),
+                .superseded => {
+                    // Excluding this position says nothing about earlier attempts
+                    // under an operation ID. Keep those on receipt reconciliation.
+                    if (operation != null) return self.observationFailed(pending, observation_ms, error.ManagedWriteSuperseded);
+                    return error.ManagedWriteSuperseded;
+                },
+                .waiting => self.io.sleep(.fromMilliseconds(2), .awake) catch |err| return self.observationFailed(pending, observation_ms, err),
+            }
         }
         return self.observationFailed(pending, observation_ms, error.DeadlineExceeded);
     }
