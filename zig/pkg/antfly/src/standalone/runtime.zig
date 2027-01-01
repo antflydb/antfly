@@ -975,7 +975,7 @@ const LocalStandaloneMetadata = struct {
                 if (!std.mem.eql(u8, prior.indexes_json, table.indexes_json)) {
                     var arena = std.heap.ArenaAllocator.init(metadata.alloc);
                     defer arena.deinit();
-                    try @import("antfly_local_sources").api_index_metadata.aliases.validateDefaultTextMutation(metadata.alloc, prior.indexes_json, table.indexes_json);
+                    try @import("antfly_local_sources").api_index_metadata.aliases.validateSourceMutation(metadata.alloc, prior.indexes_json, table.indexes_json);
                     if (metadata.system_catalog_state) |*catalog| try @import("../system_catalog/graph_bindings.zig").validateTableMutations(arena.allocator(), catalog.index.graphsForTable(table.table_id), table.table_id, table.indexes_json);
                 }
             }
@@ -22432,6 +22432,39 @@ test "index alias standalone snapshot install preserves swaps receipts and stale
     const after = (try restored.tableByName(a, group, "docs")).?;
     defer antfly.metadata.table_manager.freeTable(a, after);
     try std.testing.expectEqualStrings(second.indexes_json, after.indexes_json);
+}
+
+test "index alias standalone rejects live graph group replacement before publication" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const path = try std.fmt.allocPrint(a, "{s}/catalog.json", .{root});
+    var backend = try antfly.db.background_runtime.BackendRuntimeHandle.init(alloc, .{});
+    defer backend.deinit();
+    var metadata = try LocalStandaloneMetadata.init(alloc, 1, 1, "http://localhost", root, path, backend.ptr(), null, .local);
+    defer metadata.deinit();
+    try LocalStandaloneMetadata.createTable(&metadata, alloc, "docs", .{});
+    const before = try antfly.metadata.table_manager.cloneTable(a, metadata.findTableByNameLocked("docs").?.*);
+    var installed = before;
+    installed.indexes_json =
+        \\{"facts":{"type":"graph","source":{"artifact":"edges","path":"$"}},"enrichments":[
+        \\{"name":"threads","kind":"group","source":{"group_by":"thread","order_by":"seq","field":"body"}},
+        \\{"name":"topics","kind":"group","source":{"group_by":"topic","order_by":"seq","field":"body"}},
+        \\{"name":"edges","kind":"asset","source_artifact_name":"threads","producer":{"type":"copy"}}]}
+    ;
+    try LocalStandaloneMetadata.replaceTableDefinition(&metadata, before, installed);
+    const revision = metadata.durable_revision;
+    const epoch = metadata.epoch;
+    try std.testing.expectError(error.EnrichmentInUse, LocalStandaloneMetadata.putArtifactEnrichment(&metadata, alloc, "docs", "edges",
+        \\{"name":"edges","kind":"asset","source_artifact_name":"topics","producer":{"type":"copy"}}
+    ));
+    try std.testing.expectEqual(revision, metadata.durable_revision);
+    try std.testing.expectEqual(epoch, metadata.epoch);
+    try std.testing.expectEqualStrings(installed.indexes_json, metadata.findTableByNameLocked("docs").?.indexes_json);
 }
 
 test "index alias standalone graph CAS rejects convergence before durable publication" {
