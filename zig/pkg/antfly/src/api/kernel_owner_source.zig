@@ -2706,10 +2706,10 @@ test "ordered history routed read rejects unsupported barriers and leader loss b
             if (self.frozen != null) return;
             return error.NotLeader;
         }
-        fn capture(ptr: *anyopaque, _: u64) !read_gate.ReadSafetyBarrier.FrozenProof {
+        fn capture(ptr: *anyopaque, _: u64) !?read_gate.ReadSafetyBarrier.FrozenProof {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.captures += 1;
-            return self.frozen orelse error.UnexpectedCapture;
+            return self.frozen orelse return error.UnexpectedCapture;
         }
         fn validate(ptr: *anyopaque, group: u64, proof: read_gate.ReadSafetyBarrier.FrozenProof, _: ?u64, _: @import("antfly_cancellation").CancellationToken) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -2731,7 +2731,7 @@ test "ordered history routed read rejects unsupported barriers and leader loss b
     std.mem.writeInt(u64, namespace[16..24], 7, .big);
     var request: history.history_page.Request = .{ .reference = .{ .namespace = namespace, .authority = @splat(1), .consumer = @splat(2), .epoch = 1, .grant = 1, .definition = @splat(3) }, .after = .{}, .now_seconds = 100 };
     try std.testing.expectError(error.ChangefeedCapabilityUnsupported, source.orderedHistoryPageRouted(a, fence, "docs", request));
-    source.read_safety_barrier = .{ .ptr = &fixture, .vtable = &.{ .wait_read_safe = Fixture.wait, .capture_frozen = Fixture.capture, .validate_frozen = Fixture.validate } };
+    source.read_safety_barrier = .{ .ptr = &fixture, .vtable = &.{ .wait_read_safe = Fixture.wait, .try_capture_frozen = Fixture.capture, .validate_frozen = Fixture.validate } };
     request.reference.namespace[0] ^= 1;
     try std.testing.expectError(error.HistoryResynchronizationRequired, source.orderedHistoryPageRouted(a, fence, "docs", request));
     request.reference.namespace[0] ^= 1;
@@ -2809,6 +2809,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     entity_sink: ?runtime_callbacks.EntitySink = null,
     runtime_status_cache: ?*runtime_status.TableRuntimeSnapshotCache = null,
     runtime_status_change_hook: ?table_writes.ProvisionedTableWriteSource.LocalChangeHook = null,
+    local_index_repair_debt_hook: ?table_writes.ProvisionedTableWriteSource.LocalIndexRepairDebtHook = null,
     native_migration_policy: ?runtime_callbacks.DenseNativeMigrationPolicySource = null,
     promotion_leadership_source: ?table_writes.PromotionLeadershipSource = null,
     /// Context-source host (#1634); outlives every opened owner.
@@ -3954,7 +3955,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .strict_read_index_absence = true,
             .standalone_statement_owner = self.standalone_snapshot_owner,
             .remote_published_prefix = self.read_safety_barrier.vtable.published_prefix != null,
-            .remote_statement_fences_safe = self.read_safety_barrier.vtable.capture_frozen != null and self.read_safety_barrier.vtable.validate_frozen != null,
+            .remote_statement_fences_safe = self.read_safety_barrier.vtable.try_capture_frozen != null and self.read_safety_barrier.vtable.validate_frozen != null,
             .supports_sql_range_guards = true,
             .vtable = &.{
                 .lookup = unsupportedTopLevelLookup,
@@ -6018,11 +6019,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer descriptor.deinit(a);
         try @import("completion_owner_admission.zig").require(a, self.catalog, table, fence, descriptor.view(), expected, context);
         const barrier = self.read_safety_barrier;
-        const capture = barrier.vtable.capture_frozen orelse return error.ChangefeedCapabilityUnsupported;
+        if (barrier.vtable.try_capture_frozen == null) return error.ChangefeedCapabilityUnsupported;
         const validate = barrier.vtable.validate_frozen orelse return error.ChangefeedCapabilityUnsupported;
         const opts: db_types.ScanOptions = .{ .execution_deadline_ns = context.deadline_ns, .cancellation = fence.admission_cancellation };
         try self.prepareRetainedScanRead(group, "", "", opts, .read_index);
-        const proof = try capture(barrier.ptr, group);
+        const proof = try barrier.captureFrozen(group);
         if (proof.applied_index == 0) return error.ReadUnavailable;
         if (proof.quepaxa == null and (proof.incarnation == 0 or proof.term == 0)) return error.ReadUnavailable;
         const minimum = switch (kind) {
@@ -6185,7 +6186,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // In that case always qualify the owner authoritatively here. An
         // unsupported result is an input to the coordinator's grant policy.
         const proof = self.read_safety_barrier.vtable;
-        const observation_token = if (self.online_source_authority == .raft and proof.capture_frozen != null and proof.validate_frozen != null)
+        const observation_token = if (self.online_source_authority == .raft and proof.try_capture_frozen != null and proof.validate_frozen != null)
             descriptor.catalog_observation
         else
             null;
@@ -6250,7 +6251,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         timing: *@import("antfly_local_sources").api_query_contract.operation_trace.HistoryPreflight.Timer,
     ) !read_gate.ReadSafetyBarrier.FrozenProof {
         const barrier = self.read_safety_barrier;
-        const capture = barrier.vtable.capture_frozen orelse return error.ChangefeedCapabilityUnsupported;
+        if (barrier.vtable.try_capture_frozen == null) return error.ChangefeedCapabilityUnsupported;
         if (minimum) |required| {
             if (barrier.vtable.try_capture_raft) |observe| {
                 timing.enter(.proof_ns);
@@ -6268,13 +6269,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         try self.prepareRetainedScanRead(group, "", "", opts, .read_index);
         if (minimum != null) timing.enter(.proof_ns);
-        return capture(barrier.ptr, group);
+        return barrier.captureFrozen(group);
     }
 
     fn historyReadRouted(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, table_name: []const u8, comptime kind: HistoryReadKind, input: HistoryReadInput(kind)) !HistoryReadResult(kind) {
         if (self.online_source_authority != .raft) return error.ChangefeedCapabilityUnsupported;
         const barrier = self.read_safety_barrier;
-        if (barrier.vtable.capture_frozen == null) return error.ChangefeedCapabilityUnsupported;
+        if (barrier.vtable.try_capture_frozen == null) return error.ChangefeedCapabilityUnsupported;
         const validate = barrier.vtable.validate_frozen orelse return error.ChangefeedCapabilityUnsupported;
         const group = fence.route.group_id;
         // Admission has validated the route and bound its probe to this
@@ -8541,6 +8542,22 @@ pub const ProvisionedKernelOwnerSource = struct {
         cache.markIndexTargetsObservationPending(table_name.slice(), group_id, identities.value, sequence);
     }
 
+    fn targetObserver(self: *ProvisionedKernelOwnerSource) abi.TargetObserver {
+        var observer: abi.TargetObserver = .{
+            .notify = if (self.runtime_status_cache != null or self.runtime_status_change_hook != null) targetAdvanced else null,
+            .status_changed = if (self.runtime_status_change_hook != null) statusChanged else null,
+            .repair_debt = if (self.local_index_repair_debt_hook != null) repairDebt else null,
+        };
+        if (observer.active()) observer.ctx = self;
+        return observer;
+    }
+
+    fn repairDebt(ptr: ?*anyopaque, table_name: abi.BorrowedBytes, group_id: u64, created: u8) callconv(.c) void {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return));
+        const hook = self.local_index_repair_debt_hook orelse return;
+        hook.on_change(hook.ptr, table_name.slice(), group_id, if (created != 0) .enqueue_intent else .observe_debt);
+    }
+
     fn statusChanged(ptr: ?*anyopaque, table_name: abi.BorrowedBytes) callconv(.c) void {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return));
         if (self.runtime_status_change_hook) |hook|
@@ -9561,11 +9578,17 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn contextCall(ptr: ?*anyopaque, op: u32, group_id: u64, table_name: abi.BorrowedBytes, request: abi.BorrowedBytes, consume_ctx: ?*anyopaque, consume: abi.ContextConsumeFn) callconv(.c) abi.Status {
-        const callback: *ContextCallback = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const callback = ContextCallback.fromContext(ptr) orelse return .invalid_argument;
+        // A context proposal can re-enter this registry to prepare a
+        // statement. Replacing its own descriptor must defer retirement
+        // until the kernel worker returns, including its result callback.
+        if (!callback.beginProposal()) return kernel_error_identity.statusFromError(error.Canceled);
+        defer callback.endProposal();
         const self = callback.source;
         const host = self.context_host orelse return .invalid_argument;
         const out = host.callWithCancellation(self.alloc, op, group_id, table_name.slice(), request.slice(), .fromAtomic(&callback.proposals_paused)) catch |err| {
-            std.log.debug("context host call deferred op={d} group_id={d} error={s}", .{ op, group_id, @errorName(err) });
+            const operation = std.enums.fromInt(ContextOperation, op) orelse return .invalid_argument;
+            std.log.debug("context host call deferred op={s} group_id={d} error={s}", .{ @tagName(operation), group_id, @errorName(err) });
             return workerCallbackStatus(op, err);
         };
         defer self.alloc.free(out);
@@ -10223,8 +10246,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // The immutable captured cut remains valid while concurrent rows advance.
         const completed: ?@import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof = if (cut.value.binding.authority == .raft) prefix: {
             const barrier = self.read_safety_barrier;
-            const capture = barrier.vtable.capture_frozen orelse return error.ReadSafetyBarrierUnavailable;
-            const captured = try capture(barrier.ptr, group);
+            const captured = try barrier.captureFrozen(group);
             const actual_index = if (cut.value.position) |position| actual: {
                 if (position != .raft) return error.InvalidControlReceiptPosition;
                 break :actual position.raft.index;
@@ -10893,11 +10915,11 @@ pub const ProvisionedKernelOwnerSource = struct {
             // non-data entries needs a separately quorum-validated prefix.
             if (!require_completed) if (observed.observation.applied) |applied| if (applied.index < expected.reported_applied_index) {
                 const barrier = source.read_safety_barrier;
-                const capture = barrier.vtable.capture_frozen;
+                const capture = barrier.vtable.try_capture_frozen;
                 const validate = barrier.vtable.validate_frozen;
                 if ((capture == null) != (validate == null)) return error.ReadSafetyBarrierUnavailable;
-                if (capture) |capture_fn| {
-                    const proof = try capture_fn(barrier.ptr, self.binding.fence.owner_group_id);
+                if (capture != null) {
+                    const proof = try barrier.captureFrozen(self.binding.fence.owner_group_id);
                     observed = try self.observe();
                     const normalized = try platformDeadlineContext(self.context);
                     try validate.?(barrier.ptr, self.binding.fence.owner_group_id, proof, normalized.deadline_ns, normalized.cancellation);
@@ -11078,8 +11100,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             break :snapshot session.initial;
         };
         const barrier = self.read_safety_barrier;
-        const capture = barrier.vtable.capture_frozen orelse return error.ReadSafetyBarrierUnavailable;
-        const completed = try capture(barrier.ptr, group);
+        const completed = try barrier.captureFrozen(group);
         if (completed.quepaxa == null) return error.ReadUnavailable;
         const normalized = try platformDeadlineContext(context);
         try barrier.validateRetainedProof(group, completed, normalized.deadline_ns, normalized.cancellation);
@@ -13374,6 +13395,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     // result will also supply a local projection barrier.
     pub const StatementEvidence = union(enum) {
         decision,
+        ordinary_begin,
         history,
         client: [32]u8,
         projection,
@@ -13382,6 +13404,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn read(self: @This(), timeline: anytype, lineage: [16]u8, id: [16]u8, sequence: *u64) !abi.StatementParticipantResult {
             if (self == .external or self == .client or self == .history) return error.InvalidTimelineOwner;
             sequence.* = 0;
+            if (self == .ordinary_begin) return timeline.ordinaryBegin(lineage, id);
             return timeline.participantWithReplay(lineage, id, if (self == .projection) sequence else null);
         }
     };
@@ -14824,11 +14847,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .primary_lsm => .primary_lsm,
                 .vector_store => .vector_store,
             } else .persisted,
-            .target_observer = .{
-                .ctx = if (self.runtime_status_cache != null or self.runtime_status_change_hook != null) self else null,
-                .notify = if (self.runtime_status_cache != null or self.runtime_status_change_hook != null) targetAdvanced else null,
-                .status_changed = if (self.runtime_status_change_hook != null) statusChanged else null,
-            },
+            .target_observer = self.targetObserver(),
             .transaction_recovery = self.transactionRecoveryConfig(controls),
             .runtime_hooks = blk: {
                 var hooks = self.runtimeHooksConfig(&entry.context_callback);
@@ -16365,12 +16384,12 @@ pub const ProvisionedKernelOwnerSource = struct {
                         candidate.deinit();
                         return initialPublishedPrefixError(err);
                     };
-                } else if (barrier.vtable.capture_frozen) |certify| {
+                } else if (barrier.vtable.try_capture_frozen) |certify| {
                     if (trace) |*t| t.enter(.proof);
-                    proof = certify(barrier.ptr, group) catch |err| {
+                    proof = (certify(barrier.ptr, group) catch |err| {
                         candidate.deinit();
-                        // The driver can be busy even for a fully applied
-                        // shard. Reuse only its admitted shared lease, once.
+                        // A reported apply gap may already have closed.
+                        // Reuse only its admitted shared lease, once.
                         // Drop all storage fences before rechecking identity.
                         if (recaptured or err != error.ReadUnavailable) return err;
                         const observe = progress orelse return err;
@@ -16388,6 +16407,14 @@ pub const ProvisionedKernelOwnerSource = struct {
                         }
                         if (trace) |*t| t.enter(.native);
                         continue :capture;
+                    }) orelse {
+                        // A busy driver has not examined the prefix. Drop both
+                        // leases before backing off, without asking the cohort
+                        // to repair a prefix that may already be current.
+                        candidate.deinit();
+                        owner.deinit();
+                        if (trace) |*t| t.outcome = .busy;
+                        return null;
                     };
                 }
             }
@@ -19827,12 +19854,65 @@ test "enrichment callback handoff issues neither a context plan nor an artifact 
     var callback = Source.ContextCallback{ .source = &source, .proposals_paused = .init(false) };
     const status = Source.contextCall(&callback, @backingInt(ContextOperation.begin_work), 7, .fromSlice("docs"), .fromSlice(""), null, Harness.unexpected);
     try std.testing.expectError(error.ContextDependencyNotOwner, kernel_error_identity.statusToError(status));
+    try std.testing.expectEqual(0, callback.in_flight.load(.acquire));
 
     source.artifact_publications = .{ .ptr = &source, .enqueue_fn = undefined, .acquire_work_fn = Harness.acquire };
     const sentinel: abi.ArtifactWorkToken = @splat(17);
     var out = sentinel;
     try std.testing.expectError(error.NotLeader, kernel_error_identity.statusToError(Source.acquireArtifactWork(&callback, 7, &out)));
     try std.testing.expectEqualSlices(u8, &sentinel, &out);
+}
+
+test "enrichment callback defers storage retirement across context submission and delivery" {
+    const Source = ProvisionedKernelOwnerSource;
+    const Host = @import("context_host.zig").Host;
+    const Command = @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command;
+    const Harness = struct {
+        callback: *Source.ContextCallback,
+        submitted: usize = 0,
+        consumed: usize = 0,
+
+        fn submit(ptr: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, scope: []const u8, _: Command, cancellation: db_types.CancellationToken) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(7, group);
+            try std.testing.expectEqualStrings("scope", scope);
+            try cancellation.check();
+            self.submitted += 1;
+            // Simulate an ordered statement discovering a new descriptor
+            // during the call. Closing inline would join this very worker.
+            try std.testing.expect(!self.callback.pauseAndDrain());
+            try std.testing.expect(cancellation.isCancelled());
+            try std.testing.expect(!self.callback.beginProposal());
+        }
+
+        fn consume(ptr: ?*anyopaque, result: abi.BorrowedBytes) callconv(.c) abi.Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            if (result.len != 0 or self.callback.pauseAndDrain()) return .internal;
+            self.consumed += 1;
+            return .ok;
+        }
+    };
+
+    var source = Source.init(std.testing.allocator, "", undefined, undefined);
+    var callback = Source.ContextCallback{ .source = &source, .proposals_paused = .init(false) };
+    var harness = Harness{ .callback = &callback };
+    var host = Host{ .primitives = undefined };
+    host.primitives.ptr = &harness;
+    host.primitives.propose_work_fn = Harness.submit;
+    source.context_host = &host;
+    const hooks = source.runtimeHooksConfig(&callback).context;
+    const request =
+        \\{"scope":"scope","command":{}}
+    ;
+    // Report a successful submission even when retirement started before
+    // returning the reply. A second call must never reach the host.
+    for ([_]abi.Status{ .ok, .canceled }) |expected| {
+        const status = hooks.call_fn.?(hooks.callback_ctx, @backingInt(ContextOperation.propose_work), 7, .fromSlice("docs"), .fromSlice(request), &harness, Harness.consume);
+        try std.testing.expectEqual(expected, status);
+        try std.testing.expect(callback.pauseAndDrain());
+        try std.testing.expectEqual(1, harness.submitted);
+        try std.testing.expectEqual(1, harness.consumed);
+    }
 }
 
 test "enrichment callback cancels owner waits and discards late artifact tokens" {
@@ -21919,6 +21999,9 @@ test "owner descriptor admission reads journal proof only for a projection barri
     const Timeline = struct {
         broken: bool = true,
         journal_reads: usize = 0,
+        pub fn ordinaryBegin(_: *@This(), _: [16]u8, _: [16]u8) !abi.StatementParticipantResult {
+            return error.DecisionConflict;
+        }
 
         pub fn participantWithReplay(self: *@This(), _: [16]u8, _: [16]u8, out: ?*u64) !abi.StatementParticipantResult {
             if (out) |target| {
@@ -21932,6 +22015,7 @@ test "owner descriptor admission reads journal proof only for a projection barri
     const Evidence = ProvisionedKernelOwnerSource.StatementEvidence;
     var timeline = Timeline{};
     var sequence: u64 = 97;
+    try std.testing.expectError(error.DecisionConflict, @as(Evidence, .ordinary_begin).read(&timeline, @splat(1), @splat(2), &sequence));
     const participant = try @as(Evidence, .decision).read(&timeline, @splat(1), @splat(2), &sequence);
     try std.testing.expect(participant.phase == .committed);
     try std.testing.expectEqual(0, sequence);
@@ -23285,6 +23369,49 @@ test "source owner retains producer completion debt after replay catches up" {
     try std.testing.expect(ProvisionedKernelOwnerSource.runtimeStatusNeedsResidentOwner(status));
     status.stats.resolution.applied_sequence = 2;
     try std.testing.expect(!ProvisionedKernelOwnerSource.runtimeStatusNeedsResidentOwner(status));
+}
+
+test "source owner queues the exact group for a durable repair without reentering storage" {
+    const Probe = struct {
+        intents: usize = 0,
+        observations: usize = 0,
+        statuses: usize = 0,
+
+        fn debt(ptr: *anyopaque, table: []const u8, group: u64, action: table_writes.ProvisionedTableWriteSource.LocalIndexRepairDebtAction) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(std.mem.eql(u8, table, "docs") and group == 7001);
+            switch (action) {
+                .enqueue_intent => self.intents += 1,
+                .observe_debt => self.observations += 1,
+                else => unreachable,
+            }
+        }
+
+        fn status(ptr: *anyopaque, table: []const u8, kind: table_writes.ProvisionedTableWriteSource.LocalChangeKind) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(std.mem.eql(u8, table, "docs") and kind == .runtime_status);
+            self.statuses += 1;
+        }
+    };
+
+    var source = ProvisionedKernelOwnerSource.init(std.testing.allocator, "unused", undefined, read_gate.alreadyReadSafeBarrier());
+    const inactive = source.targetObserver();
+    try std.testing.expect(!inactive.active() and inactive.ctx == null);
+    var probe: Probe = .{};
+    source.local_index_repair_debt_hook = .{ .ptr = &probe, .on_change = Probe.debt };
+    const repair_only = source.targetObserver();
+    try std.testing.expect(repair_only.active() and repair_only.ctx != null);
+    try std.testing.expect(repair_only.status_changed == null and repair_only.notify == null);
+    repair_only.repair_debt.?(repair_only.ctx, .fromSlice("docs"), 7001, 1);
+    try std.testing.expectEqual(@as(usize, 1), probe.intents);
+
+    source.runtime_status_change_hook = .{ .ptr = &probe, .on_change = Probe.status };
+    const both = source.targetObserver();
+    both.repair_debt.?(both.ctx, .fromSlice("docs"), 7001, 0);
+    both.status_changed.?(both.ctx, .fromSlice("docs"));
+    try std.testing.expectEqual(@as(usize, 1), probe.observations);
+    try std.testing.expectEqual(@as(usize, 1), probe.intents);
+    try std.testing.expectEqual(@as(usize, 1), probe.statuses);
 }
 
 test "source owner target fence always schedules a status observation" {

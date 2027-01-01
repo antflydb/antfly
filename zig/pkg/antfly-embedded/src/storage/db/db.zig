@@ -24561,9 +24561,7 @@ pub const DB = struct {
         // this turn, even when the snapshot contains every vector.
         if (counts.artifact_count == null) return .bootstrap;
         const total = counts.source_total orelse return .defer_work;
-        const produced = counts.produced orelse return .defer_work;
-        const skipped = counts.skipped orelse return .defer_work;
-        return if (counts.terminal_failed == 0 and produced <= total and skipped == total - produced) .complete else .defer_work;
+        return if (counts.coversSources(total)) .complete else .defer_work;
     }
 
     // A follower can replace a stale parent HBC graph from committed
@@ -51350,8 +51348,23 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("runDerivedUntil", .{ self, sequence });
         // A public barrier must account for every relevant record through
         // its requested cut. Recovery and maintenance use explicit options.
-        if (!self.executor.hasWorkers()) return self.runDerivedUntilWithVisibilityWait(sequence, .{});
-        try self.runDerivedUntilWithOptions(sequence, .{});
+        if (self.executor.hasWorkers()) {
+            try self.runDerivedUntilWithOptions(sequence, .{});
+        } else {
+            try self.runDerivedUntilWithVisibilityWait(sequence, .{});
+        }
+        // A hidden import may replay every journal entry before it has
+        // source evidence for every generated vector. A public waiter must
+        // not treat that cursor as an indexed result.
+        if (sequence != 0 and self.local_execution.restore_staging_required.load(.acquire)) {
+            try self.lockApplySharedForPortableRuntime();
+            defer self.core.unlockApplyShared();
+            if (self.local_execution.restore_staging_required.load(.acquire)) {
+                var read = try self.core.store.beginReadTxn();
+                defer read.abort();
+                if (!try self.restoreDenseSourcesReadyAssumeApply(&read)) return error.EnrichmentRetryInProgress;
+            }
+        }
     }
 
     const PublicationWaitProbe = struct { last_target: u64 = 0, merge_drains: usize = 0 };
@@ -58466,8 +58479,9 @@ pub const DB = struct {
                 self.core.unlockApplyShared();
                 if (trace) |t| t.report(lock_id, end);
             }
+            if (self.deferStatusPoll()) return null;
             const stats_value = (try self.tryStatsLocked(alloc, trace)) orelse return null;
-            if (self.core.apply_mutex.exclusiveAdmissionClosed()) {
+            if (self.deferStatusPoll()) {
                 types.freeDBStats(alloc, stats_value);
                 return null;
             }
@@ -59177,7 +59191,11 @@ pub const DB = struct {
                 }
             };
         }
-        if (!(try self.restoreStagingProjectionsReadyAssumeApply(alloc))) return false;
+        {
+            var read = try self.core.store.beginReadTxn();
+            defer read.abort();
+            if (!try self.restoreStagingProjectionsReadyAssumeApply(alloc, &read)) return false;
+        }
         // Replay debt covers postings but the exact-vector WAL can still
         // trail a source-only window. Claim publication outside apply, then
         // revalidate the complete local read boundary before sealing it.
@@ -59218,18 +59236,43 @@ pub const DB = struct {
         return null;
     }
 
-    fn restoreStagingIndexesReadyAssumeApply(self: *DB, alloc: Allocator) !bool {
-        return try self.restoreStagingProjectionsReadyAssumeApply(alloc) and self.pendingRestoreVectorAssumeApply() == null;
+    fn restoreStagingIndexesReadyAssumeApply(self: *DB, alloc: Allocator, txn: *docstore_mod.DocStore.Txn) !bool {
+        return try self.restoreStagingProjectionsReadyAssumeApply(alloc, txn) and self.pendingRestoreVectorAssumeApply() == null;
     }
 
-    fn restoreStagingProjectionsReadyAssumeApply(self: *DB, alloc: Allocator) !bool {
+    /// Journal replay proves that available vectors reached the index. A
+    /// native import also owes a producer outcome for every source row.
+    /// Check that evidence at preparation and again under the finish fence,
+    /// even after a restart or a previously completed replay window.
+    fn restoreDenseSourcesReadyAssumeApply(self: *DB, read: *docstore_mod.DocStore.Txn) !bool {
+        for (self.core.index_manager.dense_indexes.items) |*entry| {
+            if (entry.external or entry.managed_direct_field) continue;
+            const cfg = entry.config;
+            const generation = internal_keys.derivedCoverageGenerationForConfig(cfg.coverage_generation, cfg.config_json);
+            // Read the producer outcomes, member count and source cardinality
+            // at one revision. A fresh empty owner needs only a key seek.
+            const counts = try DerivedCoverageCounters.load(self.alloc, read, cfg.name, generation);
+            const total = counts.source_total orelse (try range_cardinality.loadOrProveEmptyFromTxn(read)) orelse return false;
+            const empty = total == 0 and counts.produced == null and counts.skipped == null and counts.terminal_failed == null;
+            if (!empty and !counts.coversSources(total)) return false;
+            // A produced document may supply multiple physical members.
+            const produced = counts.produced orelse 0;
+            const expected = if (densePublicationTargetUsesArtifactCounter(entry)) physical: {
+                const members = try counts.artifactCount();
+                if (members == null and produced != 0) return false;
+                break :physical members orelse 0;
+            } else produced;
+            if (!denseCoverageMatchesTarget(try denseReplaySourceCount(entry), expected)) return false;
+        }
+        return true;
+    }
+
+    fn restoreStagingProjectionsReadyAssumeApply(self: *DB, alloc: Allocator, read: *docstore_mod.DocStore.Txn) !bool {
         if (self.core.relational_indexes.acquire()) |index_snapshot| {
             var pinned = index_snapshot;
             defer pinned.deinit();
-            var read = try self.core.store.beginReadTxn();
-            defer read.abort();
             for (pinned.plan.boundIndexes()) |index| {
-                switch ((try relational_index_jobs.status(&read, index)).state) {
+                switch ((try relational_index_jobs.status(read, index)).state) {
                     .ready => {},
                     .building => return false,
                     .failed => return error.RestoreProjectionCorrupt,
@@ -59242,6 +59285,7 @@ pub const DB = struct {
             alloc.free(debt);
         }
         for (debt) |entry| if (entry.catch_up_required) return false;
+        if (!try self.restoreDenseSourcesReadyAssumeApply(read)) return false;
         return !self.core.index_manager.hasRepairUnavailableIndexes() and !(try self.hasPendingIndexRepairIntents(alloc));
     }
 
@@ -60458,7 +60502,7 @@ pub const DB = struct {
         }
         if ((phase == .validated or phase == .published) and
             (next.phase == .imported or next.phase == .validated or next.phase == .published) and
-            !try self.restoreStagingIndexesReadyAssumeApply(alloc))
+            !try self.restoreStagingIndexesReadyAssumeApply(alloc, &txn))
             return if (marker != null or replication_lsn != null) error.RestoreProjectionCatchUpPending else error.IndexRebuilding;
         if (phase == .published) {
             const bootstrap_raw = txn.get(staging.bootstrap_key) catch |err| switch (err) {
@@ -60517,7 +60561,7 @@ pub const DB = struct {
                     .invalid => return if (marker != null or replication_lsn != null) error.RestoreProjectionCorrupt else error.RelationalCheckViolation,
                 };
             }
-            if (!try self.restoreStagingIndexesReadyAssumeApply(alloc)) return if (marker != null or replication_lsn != null) error.RestoreProjectionCatchUpPending else error.IndexRebuilding;
+            if (!try self.restoreStagingIndexesReadyAssumeApply(alloc, &txn)) return if (marker != null or replication_lsn != null) error.RestoreProjectionCatchUpPending else error.IndexRebuilding;
             // Hidden physical indexes were created empty before import and
             // receive the same PreparedRow writes. Seal their durable state
             // before acknowledging this owner's completion receipt.
@@ -60988,8 +61032,15 @@ pub const DB = struct {
     };
     threadlocal var status_test_pause: if (builtin.is_test) ?*StatusTestPause else void = if (builtin.is_test) null else {};
 
+    // A projection can publish independently of ordered apply. Avoid
+    // starting a backend probe behind that writer while retaining shared
+    // apply admission. Required observations still take a complete cut.
+    fn deferStatusPoll(self: *DB) bool {
+        return self.core.apply_mutex.exclusiveAdmissionClosed() or self.core.store.runtime_store.writeLeaseHeld();
+    }
+
     fn checkStatusAdmission(self: *DB, comptime optional: bool) !void {
-        if (optional and self.core.apply_mutex.exclusiveAdmissionClosed()) return error.StatusObservationDeferred;
+        if (optional and self.deferStatusPoll()) return error.StatusObservationDeferred;
     }
 
     fn captureStatsLocked(self: *DB, alloc: Allocator, configs: []const types.IndexConfig, comptime optional: bool, trace: ?*StatusPollProfile) !types.DBStats {
@@ -89485,6 +89536,12 @@ const DerivedCoverageCounters = struct {
             .artifact_invalid = false,
             .ordered = authority != null,
         };
+    }
+
+    fn coversSources(self: @This(), total: u64) bool {
+        const produced = self.produced orelse return false;
+        const skipped = self.skipped orelse return false;
+        return self.terminal_failed == 0 and produced <= total and skipped == total - produced;
     }
 
     fn artifactCount(self: @This()) !?u64 {
@@ -201718,6 +201775,35 @@ test "independent maintenance status observation skips a busy publisher without 
     try std.testing.expect(admitted);
     const fresh = (try db.runtimeStatusStatsConsistentIfAvailable(a)) orelse return error.MissingStatus;
     defer types.freeDBStats(a, fresh);
+}
+
+test "independent maintenance status poll defers during primary and projection publication" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("status-write-lease");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const store = &db.core.store.runtime_store;
+    const primary = store.write_gate orelse return error.MissingPrimaryGate;
+    const projection = store.projection_gate orelse return error.MissingProjectionGate;
+    try std.testing.expect(primary != projection);
+    for ([_]*std.atomic.Mutex{ primary, projection }) |gate| {
+        const before = db.status_publication_revision;
+        {
+            try std.testing.expect(gate.tryLock());
+            defer gate.unlock();
+            if (try db.runtimeStatusStatsConsistentIfAvailable(a)) |stats| {
+                types.freeDBStats(a, stats);
+                return error.CapturedDuringWriteLease;
+            }
+            try std.testing.expectEqual(before, db.status_publication_revision);
+            try std.testing.expect(db.core.apply_mutex.tryLockExclusive());
+            db.core.apply_mutex.unlockExclusive();
+        }
+        const fresh = (try db.runtimeStatusStatsConsistentIfAvailable(a)) orelse return error.MissingStatus;
+        defer types.freeDBStats(a, fresh);
+        try std.testing.expect(db.status_publication_revision > before);
+    }
 }
 
 test "independent maintenance status poll discards partial index stats for an arriving writer" {

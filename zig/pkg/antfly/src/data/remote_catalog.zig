@@ -17,6 +17,7 @@
 //! capabilities and cache ownership stay with the runtime. All system
 //! commands use the same request envelope and policy, including new tags.
 const std = @import("std");
+const delivery = @import("remote_catalog_delivery.zig");
 const record_reader = @import("antfly-json").records;
 const antfly = @import("runtime_root.zig");
 const platform_time = @import("antfly_platform").time;
@@ -156,15 +157,23 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             };
             const cancellation_poll_ns = 10 * std.time.ns_per_ms;
             var retry_delay_ns: u64 = cancellation_poll_ns;
-            var attempt_limit_ms: u32 = if (probe and self.base_uris.len > 1) @min(500, wire_limit_ms) else wire_limit_ms;
+            var attempt_limit_ms: u32 = if (probe and self.base_uris.len > 1) @min(delivery.initial_read_probe_ms, wire_limit_ms) else wire_limit_ms;
             while (true) {
                 const endpoints = self.metadataAuthorityOrder();
                 var terminal_error: ?anyerror = null;
                 var unsupported_peer = false;
                 for (0..self.base_uris.len) |attempt| {
                     try request.ensureActive();
-                    const remaining_ns = deadline -| self.awakeNs();
-                    if (remaining_ns == 0) return error.DeadlineExceeded;
+                    const now_ns = self.awakeNs();
+                    if (now_ns >= deadline) return error.DeadlineExceeded;
+                    // The caller may already have spent most of its budget.
+                    // Reserve a share for each untried voter on the initial
+                    // probe pass, even when less than 500 ms remains.
+                    const attempt_end = if (probe and attempts < self.base_uris.len)
+                        delivery.attemptDeadline(now_ns, deadline, self.base_uris.len - attempt)
+                    else
+                        deadline;
+                    const remaining_ns = attempt_end - now_ns;
                     const index = endpoints.index(attempt);
                     var client = self.metadataClient(alloc);
                     var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(request.cancellation);

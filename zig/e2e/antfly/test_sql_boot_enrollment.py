@@ -91,6 +91,10 @@ def _single_range_enforced(api, table):
         )
     except requests.Timeout:
         return False
+    except requests.ConnectionError as err:
+        if not local_address_unavailable(err):
+            raise
+        return False
     if not response.ok:
         return False
     status = response.json()
@@ -112,12 +116,18 @@ def test_enforcement_poll_needs_positive_evidence_after_timeout(monkeypatch):
         def json(self):
             return {"state": "enforced", "ranges": [{"state": self.state}]}
 
+    no_address = requests.ConnectionError()
+    no_address.__cause__ = OSError(errno.EADDRNOTAVAIL, "local port unavailable")
+    refused = requests.ConnectionError()
+    refused.__cause__ = OSError(errno.ECONNREFUSED, "voter unavailable")
     replies = iter(
         [
             requests.ReadTimeout(),
+            no_address,
             Status("installing"),
             Status("enforced"),
             requests.ConnectionError(),
+            refused,
         ]
     )
 
@@ -130,9 +140,11 @@ def test_enforcement_poll_needs_positive_evidence_after_timeout(monkeypatch):
     monkeypatch.setattr(requests, "get", read)
     assert not _single_range_enforced("http://unused.invalid", "child")
     assert not _single_range_enforced("http://unused.invalid", "child")
+    assert not _single_range_enforced("http://unused.invalid", "child")
     assert _single_range_enforced("http://unused.invalid", "child")
-    with pytest.raises(requests.ConnectionError):
-        _single_range_enforced("http://unused.invalid", "child")
+    for _ in range(2):
+        with pytest.raises(requests.ConnectionError):
+            _single_range_enforced("http://unused.invalid", "child")
 
 
 def _sql(server, statement, *, api_url=None, recovery_probe=False):
@@ -2658,8 +2670,8 @@ def _recover_private_parent(cluster, job, metadata, old_boot, healthy, gate, sta
     after = _restart_private_fk_owner(cluster, 1, metadata, old_boot, gate)
     published = job["phase"] == "publishing_child"
 
-    def terminal():
-        state = _catalog_read(metadata, query)
+    def terminal(budget):
+        state = _catalog_read(metadata, query, timeout_s=budget)
         if not state:
             return None
         assert state["plan_digest"] == job["plan_digest"]
@@ -2668,7 +2680,7 @@ def _recover_private_parent(cluster, job, metadata, old_boot, healthy, gate, sta
             return state
         return None
 
-    settled = wait_until(terminal, timeout_s=90)
+    settled = _wait_for_fk_read(terminal, timeout_s=90, request_limit=4)
     assert settled, cluster.debug_logs()
     assert settled["phase"] == ("published" if published else "canceled")
     assert not settled.get("native_initialized")

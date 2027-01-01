@@ -3583,7 +3583,10 @@ fn admitRoutedStatementGroupWithRequest(
     try fence.validate();
     if (fence.route.group_id != group_id) return error.TopologyChanged;
     try fence.admission_cancellation.check();
+    var trace = read_admission_mod.AdmissionTrace.start("route_before");
+    defer trace.finish();
     try table_catalog.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, catalog.routeFenceDeadline(fence));
+    trace.enter("prove");
     if (fence.route.execution == .native_local) {
         // A native owner has no Raft leader/read-index. Rejoin the current
         // metadata Boot + signed initialized image; the following native
@@ -3602,6 +3605,7 @@ fn admitRoutedStatementGroupWithRequest(
     } else {
         try prepareProvisionedGroupConsistency(barrier, group_id, request, .read_index, false);
     }
+    trace.enter("route_after");
     try table_catalog.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, catalog.routeFenceDeadline(fence));
     try fence.admission_cancellation.check();
 }
@@ -3959,8 +3963,11 @@ pub const ProvisionedTableReadSource = struct {
                     // Published pins admit their own prefix. For a stronger
                     // request, reject a stale route before allocating a remote
                     // preparation or sending the query body to that owner.
+                    var trace = read_admission_mod.AdmissionTrace.start("remote_admit");
+                    defer trace.finish();
                     if (mode != .published and self.consistency != .stale)
                         Client.admitInPhase(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, self.telemetry_statement_id, .ranked_admission) catch |err| return self.remoteAdmissionFailure(err);
+                    trace.enter("remote_prepare");
                     self.prepared_remote = Client.Ranked.prepare(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation, mode, self.telemetry_statement_id) catch |err| return self.remoteAdmissionFailure(err);
                 },
             }
@@ -4058,6 +4065,42 @@ pub const ProvisionedTableReadSource = struct {
         }
     };
 
+    fn statementSortSchema(
+        a: std.mem.Allocator,
+        catalog: table_catalog.CatalogSource,
+        table: []const u8,
+        prepared: *const PreparedSpanRead,
+        budget: table_catalog.RoutingBudget,
+    ) !storage_schema.TableSchema {
+        // The compact routing generation omits schemas. A separate cached
+        // admin snapshot may still predate a table visible on this gateway.
+        // Bind the sort mapping to the full point descriptor before pinning
+        // any readers. Never switch to a replacement with the same name.
+        const origin = table_catalog.decisionCatalog(catalog);
+        if (origin.vtable.table_routing_snapshot_with_budget != null or origin.vtable.linearizable_table_routing_snapshot != null) {
+            var cut = (try table_catalog.captureTableRouting(a, origin, table, budget, true)) orelse return error.CatalogGenerationChanged;
+            defer cut.deinit(a);
+            const snapshot = &cut.snapshot.value;
+            if (snapshot.metadata_group_id != prepared.metadata_group_id or
+                !std.meta.eql(snapshot.metadata_incarnation, prepared.metadata_incarnation) or
+                cut.table_id != prepared.table_id or
+                !std.meta.eql(cut.statement_timeline, prepared.statement_timeline) or
+                cut.topology_epoch != prepared.topology_epoch)
+                return error.CatalogGenerationChanged;
+            const definition = table_catalog.findTableByName(snapshot.tables, table) orelse return error.CatalogGenerationChanged;
+            return try tableMergeRuntimeSchemaAlloc(a, definition) orelse error.UnsupportedQueryRequest;
+        }
+
+        var snapshot = try catalog.adminSnapshotWithBudget(budget);
+        defer catalog.freeAdminSnapshot(&snapshot);
+        const definition = tables_api.findTableByName(&snapshot, table) orelse return error.CatalogGenerationChanged;
+        if (snapshot.status.metadata_group_id != prepared.metadata_group_id or
+            !std.meta.eql(snapshot.status.metadata_incarnation, prepared.metadata_incarnation) or
+            definition.table_id != prepared.table_id or !std.meta.eql(definition.statement_timeline, prepared.statement_timeline))
+            return error.CatalogGenerationChanged;
+        return try tableMergeRuntimeSchemaAlloc(a, definition) orelse error.UnsupportedQueryRequest;
+    }
+
     // Reacquire the whole vector only during admission. Each attempt
     // has unwound all fences, prepared tokens and readers before waiting.
     // Never retry scoring, projection or delivery.
@@ -4074,14 +4117,11 @@ pub const ProvisionedTableReadSource = struct {
         const sort_schema = if (local_query_contract.statementSortNeedsSchema(req)) schema: {
             var budget = self.catalog.budget(queryRoutingDeadline(self.catalog, req));
             budget.cancellation = req.cancellation orelse .none;
-            var snapshot = try self.catalog.adminSnapshotWithBudget(budget);
-            defer self.catalog.freeAdminSnapshot(&snapshot);
-            const definition = tables_api.findTableByName(&snapshot, table) orelse return error.CatalogGenerationChanged;
-            if (snapshot.status.metadata_group_id != prepared.metadata_group_id or
-                !std.meta.eql(snapshot.status.metadata_incarnation, prepared.metadata_incarnation) or
-                definition.table_id != prepared.table_id or !std.meta.eql(definition.statement_timeline, prepared.statement_timeline))
-                return error.CatalogGenerationChanged;
-            break :schema try tableMergeRuntimeSchemaAlloc(a, definition) orelse return error.UnsupportedQueryRequest;
+            break :schema statementSortSchema(a, self.catalog, table, prepared, budget) catch |failure| {
+                span.failure = failure;
+                statementFailure("sort_schema", failure);
+                return failure;
+            };
         } else null;
         errdefer if (sort_schema) |schema| storage_schema.freeSchema(a, schema);
         var cohort = self.acquireStatementInner(local, ranges, a, table, prepared, req, minimum, logical_floor, consistency, &observation) catch |failure| {
@@ -4433,7 +4473,7 @@ pub const ProvisionedTableReadSource = struct {
             const redirect = if (prepared.redirects) |*seen| seen.rejected.contains(StatementRedirects.key(f)) else false;
             var route: table_router.GroupRoute = if (redirect) blk: {
                 const r = router orelse return error.GroupLeaderUnavailable;
-                break :blk try prepared.redirects.?.resolve(a, self.catalog, r, f);
+                break :blk try prepared.redirects.?.resolveRanked(a, self.catalog, r, f);
             } else if (batch_routes) |routes| blk: {
                 const owned = routes[i];
                 routes[i] = .local; // The group now owns any remote URI.
@@ -4690,6 +4730,7 @@ pub const ProvisionedTableReadSource = struct {
             if (node == 0) return error.CatalogGenerationChanged;
             if (self.redirects == null) self.redirects = .{ .alloc = a };
             const rejected = try self.redirects.?.reject(group.catalog_fence, node);
+            if (reason == .projection) try rejected.rebuilding.append(self.redirects.?.alloc, node);
             // Ask for the projection worker once after a local miss. A
             // worker can itself be replaying after voter replacement.
             rejected.prefer_projection = reason == .projection and group.route == .local and
@@ -5273,6 +5314,7 @@ pub const ProvisionedTableReadSource = struct {
         const Displaced = struct {
             route: metadata_api.CatalogRouteFence,
             nodes: std.ArrayList(u64) = .empty,
+            rebuilding: std.ArrayList(u64) = .empty,
             prefer_projection: bool = false,
         };
         alloc: std.mem.Allocator,
@@ -5287,7 +5329,10 @@ pub const ProvisionedTableReadSource = struct {
 
         fn deinit(self: *@This()) void {
             var it = self.rejected.valueIterator();
-            while (it.next()) |entry| entry.nodes.deinit(self.alloc);
+            while (it.next()) |entry| {
+                entry.nodes.deinit(self.alloc);
+                entry.rebuilding.deinit(self.alloc);
+            }
             self.rejected.deinit(self.alloc);
         }
 
@@ -5327,6 +5372,26 @@ pub const ProvisionedTableReadSource = struct {
             try entry.nodes.append(self.alloc, node);
             self.rejected_count += 1;
             return entry;
+        }
+
+        /// The only leader able to prove the published prefix can still be
+        /// rebuilding its projection. Once every alternative has refused,
+        /// release only the rebuilding exclusions. Returning IndexRebuilding
+        /// unwinds the whole capture and uses its existing wait and deadline.
+        /// A connection refusal or a displaced owner remains excluded.
+        fn resolveRanked(self: *@This(), a: std.mem.Allocator, catalog: table_catalog.CatalogSource, router: table_router.HostedGroupRouter, fence: metadata_api.CatalogRouteFence) !table_router.GroupRoute {
+            return self.resolve(a, catalog, router, fence) catch |err| {
+                if (err != error.StatementPlacementExhausted) return err;
+                const entry = self.rejected.getPtr(key(fence)) orelse return err;
+                if (entry.rebuilding.items.len == 0) return err;
+                for (entry.rebuilding.items) |node| {
+                    const index = std.mem.indexOfScalar(u64, entry.nodes.items, node) orelse unreachable;
+                    _ = entry.nodes.orderedRemove(index);
+                }
+                entry.rebuilding.clearRetainingCapacity();
+                entry.prefer_projection = false;
+                return error.IndexRebuilding;
+            };
         }
 
         fn resolve(self: *const @This(), a: std.mem.Allocator, catalog: table_catalog.CatalogSource, router: table_router.HostedGroupRouter, fence: metadata_api.CatalogRouteFence) !table_router.GroupRoute {
@@ -10161,6 +10226,13 @@ pub const HostedProvisionedTableReadSource = struct {
     fn retryReadIndexLookup(opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency, err: anyerror) !void {
         if (!opts.retry_remote_read_index or consistency != .read_index) return err;
         switch (err) {
+            // A local owner may exhaust its half of a captured read's
+            // budget while revalidating the catalog. The next voter still
+            // has to check the same fence and complete its own ReadIndex.
+            error.CatalogRoutingSnapshotTimeout => {
+                if (!opts.route_captured_group or opts.execution_deadline_ns == null) return err;
+                try checkLookupOptionsActive(opts);
+            },
             error.Timeout,
             // The catalog already selected this group. A voter that has
             // unmounted it cannot establish either a result or absence.
@@ -10332,8 +10404,8 @@ pub const HostedProvisionedTableReadSource = struct {
     fn destinationLookupOptions(self: *HostedProvisionedTableReadSource, opts: db_mod.types.LookupOptions, remote: bool) !db_mod.types.LookupOptions {
         if (!opts.route_captured_group) return opts;
         if (remote) {
-            const secret = self.internal_service_secret orelse return error.StorageReadTemporarilyUnavailable;
-            if (secret.len == 0) return error.StorageReadTemporarilyUnavailable;
+            const secret = self.internal_service_secret orelse return error.InternalServiceSecretMissing;
+            if (secret.len == 0) return error.InternalServiceSecretMissing;
         }
         var forwarded = opts;
         forwarded.route_captured_group = false;
@@ -17336,6 +17408,75 @@ fn queryRoutingSession(
     if (req.minimum_statement) |floor|
         return table_catalog.RoutingSession.initForStatementWithBudget(alloc, catalog, table_name, floor.table_id, floor.lineage, budget);
     return table_catalog.RoutingSession.initForRouteWithBudget(alloc, catalog, table_name, .all_ranges, budget);
+}
+
+test "retained read client search cohort binds sorted reads to a point newer than cached administration" {
+    const Fixture = struct {
+        snapshot: metadata_api.CatalogRoutingSnapshot,
+        frees: usize = 0,
+
+        fn point(raw: *anyopaque, name: []const u8, budget: table_catalog.RoutingBudget, linearizable: bool) !metadata_api.CatalogRoutingSnapshot {
+            try budget.checkpoint();
+            if (!linearizable or !std.mem.eql(u8, name, "docs")) return error.StaleRoutingRead;
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.snapshot;
+        }
+
+        fn release(raw: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.frees += 1;
+        }
+    };
+
+    const a = std.testing.allocator;
+    const incarnation: [32]u8 = @splat('a');
+    const timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(incarnation, 7, 1);
+    var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .requires_statement_timeline = true, .statement_timeline = timeline }};
+    var ranges = [_]metadata_table_manager.RangeRecord{.{ .table_id = 7, .group_id = 11, .range_id = 11, .start_key = "" }};
+    var fixture: Fixture = .{ .snapshot = .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 16, .tables = &tables, .ranges = &ranges } };
+    const generation = try table_catalog.RoutingGeneration.create(a, fixture.snapshot, .{});
+    // The administrative callback still returns the empty pre-create view.
+    var callbacks = table_catalog.emptyCatalogSource().vtable.*;
+    callbacks.table_routing_snapshot_with_budget = Fixture.point;
+    callbacks.free_routing_snapshot = Fixture.release;
+    var pinned = generation.session(a, .{ .ptr = &fixture, .vtable = &callbacks }, false);
+    defer pinned.deinit();
+    const view = try pinned.tableRoutingView("docs", .{});
+    const prepared: ProvisionedTableReadSource.PreparedSpanRead = .{
+        .alloc = a,
+        .routes = &.{},
+        .group_ids = &.{},
+        .metadata_group_id = 1,
+        .metadata_incarnation = incarnation,
+        .statement_timeline = timeline,
+        .requires_statement_timeline = true,
+        .table_id = view.table_id,
+        .catalog_revision = 16,
+        .topology_epoch = view.topology_epoch,
+        .activity = null,
+    };
+    fixture.snapshot.catalog_revision += 1;
+    tables[0].read_schema_json =
+        \\{"version":1,"default_type":"doc","dynamic_templates":[{"name":"rank","path_match":"rank","mapping":{"type":"numeric","sortable":true}}],"document_schemas":{"doc":{"schema":{"type":"object","properties":{"rank":{"type":"number"}}}}}}
+    ;
+    const bind = ProvisionedTableReadSource.statementSortSchema;
+    const schema = try bind(a, pinned.catalog(), "docs", &prepared, .{});
+    defer storage_schema.freeSchema(a, schema);
+    try std.testing.expectEqual(@as(usize, 1), fixture.frees);
+
+    fixture.snapshot.metadata_incarnation = @as([32]u8, @splat('b'));
+    try std.testing.expectError(error.CatalogGenerationChanged, bind(a, pinned.catalog(), "docs", &prepared, .{}));
+    fixture.snapshot.metadata_incarnation = incarnation;
+    ranges[0].group_id = 12;
+    try std.testing.expectError(error.CatalogGenerationChanged, bind(a, pinned.catalog(), "docs", &prepared, .{}));
+    ranges[0].group_id = 11;
+    tables[0].statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(incarnation, 7, 2);
+    try std.testing.expectError(error.CatalogGenerationChanged, bind(a, pinned.catalog(), "docs", &prepared, .{}));
+    tables[0].table_id = 8;
+    ranges[0].table_id = 8;
+    tables[0].statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(incarnation, 8, 1);
+    try std.testing.expectError(error.CatalogGenerationChanged, bind(a, pinned.catalog(), "docs", &prepared, .{}));
+    try std.testing.expectEqual(@as(usize, 5), fixture.frees);
 }
 
 test "retained read client search cohort rechecks displacement outside the captured generation on merge" {
@@ -26895,11 +27036,17 @@ fn consumerTests() type {
             try span.noteRedirect(a, router, group);
             group.route = try span.redirects.?.resolve(a, catalog, router, group.catalog_fence);
             try std.testing.expectEqual(@as(u64, 2), group.route.remote.node_id);
-            // Exhaustion must not revisit the original endpoint or the
-            // lagging local owner, even if discovery still lists them.
+            // One placement pass cannot revisit a rejected endpoint. On
+            // exhaustion, wait for projection replay before trying again.
             try std.testing.expectEqual(error.IndexRebuilding, group.remoteAdmissionFailure(error.IndexRebuilding));
             try span.noteRedirect(a, router, group);
             try std.testing.expectError(error.StatementPlacementExhausted, span.redirects.?.resolve(a, catalog, router, group.catalog_fence));
+            try std.testing.expectError(error.IndexRebuilding, span.redirects.?.resolveRanked(a, catalog, router, group.catalog_fence));
+            const remaining = span.redirects.?.rejected.get(ProvisionedTableReadSource.StatementRedirects.key(group.catalog_fence)).?;
+            try std.testing.expectEqualSlices(u64, &.{3}, remaining.nodes.items);
+            var retry = try span.redirects.?.resolveRanked(a, catalog, router, group.catalog_fence);
+            defer retry.deinit(a);
+            try std.testing.expect(retry == .local);
             try std.testing.expectEqual(@as(usize, 0), fixture.skipped);
             try std.testing.expectEqual(fixture.calls, fixture.refusals);
             try std.testing.expectEqual(@as(?u128, 108), span.statement_floor_time);
@@ -27028,8 +27175,18 @@ fn consumerTests() type {
             try t.expectEqual(@as(?u128, 108), span.statement_floor_time);
             try t.expectEqual(@as(?u64, deadline), group.admission_deadline_ns);
             try t.expectEqualStrings(req.authorization_filter_query_json, group.request.authorization_filter_query_json);
+            group.retry_route = .displaced;
             try span.noteRedirect(a, router, &group);
             try t.expectError(error.StatementPlacementExhausted, seen.resolve(a, catalog, router, fence));
+            // The local projection can finish while remote replicas reject
+            // admission. A delayed retry must keep the same proof and grant.
+            try t.expectError(error.IndexRebuilding, seen.resolveRanked(a, catalog, router, fence));
+            const refused = seen.rejected.get(ProvisionedTableReadSource.StatementRedirects.key(fence)).?;
+            try t.expectEqualSlices(u64, &.{2}, refused.nodes.items);
+            try t.expectEqual(@as(usize, 0), refused.rebuilding.items.len);
+            try t.expectEqual(@as(?u128, 108), span.statement_floor_time);
+            try t.expectEqual(@as(?u64, deadline), group.admission_deadline_ns);
+            try t.expectEqualStrings(req.authorization_filter_query_json, group.request.authorization_filter_query_json);
         }
 
         test "retained read client search cohort consults the projection worker after a local bulk route" {
@@ -27781,6 +27938,7 @@ fn consumerTests() type {
                 route_unavailable: bool = false,
                 catalog_route_missing: bool = false,
                 captured_only: bool = false,
+                catalog_stalls: u8 = 0,
                 local_first: bool = false,
                 cancel_on_reply: ?*std.atomic.Value(bool) = null,
                 projection_error: ?anyerror = null,
@@ -27896,6 +28054,10 @@ fn consumerTests() type {
                 fn resolve(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, query: table_catalog.RouteQuery, _: table_catalog.RoutingBudget) !table_catalog.RouteResult {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.captured_only and (query != .group or query.group != 7)) return error.UnexpectedKeyRouting;
+                    if (self.catalog_stalls != 0) {
+                        self.catalog_stalls -= 1;
+                        return .timed_out;
+                    }
                     if (self.catalog_route_missing) return .not_found;
                     const groups = try alloc.alloc(table_catalog.CatalogGroupRoute, 1);
                     groups[0] = .{ .group_id = 7, .range_id = 7, .identity_namespace = .{ .table_id = 1, .shard_id = 7, .range_id = 7 } };
@@ -28055,6 +28217,29 @@ fn consumerTests() type {
                 var stale = cut;
                 stale.topology_epoch += 1;
                 try std.testing.expectError(error.TopologyChanged, coordinator.source().lookupCapturedGroup(a, stale, "rows", "", options, .read_index));
+                // A captured read can lose a catalog probe before contacting
+                // any voter. Revalidate only this same cut, once. A second
+                // stall or a topology change must still fail closed.
+                {
+                    const saved = fixture;
+                    defer fixture = saved;
+                    fixture.reads = 0;
+                    fixture.catalog_stalls = 2;
+                    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, coordinator.source().lookupCapturedGroup(a, cut, "rows", "", options, .read_index));
+                    try std.testing.expectEqual(1, fixture.catalog_stalls);
+                    var bounded = options;
+                    bounded.execution_deadline_ns = bounded.executionNowNs() +| 5 * std.time.ns_per_s;
+                    fixture.catalog_stalls = 3;
+                    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, coordinator.source().lookupCapturedGroup(a, cut, "rows", "", bounded, .read_index));
+                    try std.testing.expectEqual(1, fixture.catalog_stalls);
+                    try std.testing.expectError(error.TopologyChanged, coordinator.source().lookupCapturedGroup(a, stale, "rows", "", bounded, .read_index));
+                    try std.testing.expectEqual(0, fixture.reads);
+                    fixture.catalog_stalls = 1;
+                    var resumed = (try coordinator.source().lookupCapturedGroup(a, cut, "rows", "", bounded, .read_index)) orelse return error.MissingEvidence;
+                    defer resumed.deinit(a);
+                    try std.testing.expectEqualStrings("[]", resumed.json);
+                    try std.testing.expectEqual(2, fixture.reads);
+                }
                 var expired = cut;
                 expired.admission_deadline_ns = 0;
                 try std.testing.expectError(error.Timeout, coordinator.source().lookupCapturedGroup(a, expired, "rows", "", options, .read_index));
@@ -28092,9 +28277,12 @@ fn consumerTests() type {
                     control.execution_deadline_ns = control.executionNowNs() +| 5 * std.time.ns_per_s;
                     signal.store(false, .release);
                     request_signal.store(false, .release);
-                    fallback.internal_service_secret = null;
-                    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, fallback.source().lookupCapturedGroup(a, cancelled, "rows", "", control, .read_index));
-                    try std.testing.expectEqual(local_count, fixture.reads);
+                    for ([_]?[]const u8{ null, "" }) |missing| {
+                        fixture.reads = 0;
+                        fallback.internal_service_secret = missing;
+                        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, fallback.source().lookupCapturedGroup(a, cancelled, "rows", "", control, .read_index));
+                        try std.testing.expectEqual(local_count, fixture.reads);
+                    }
                     fallback.internal_service_secret = Fixture.captured_key;
                     for ([_]u16{ 401, 403 }) |status| {
                         fixture.status = status;
@@ -28125,10 +28313,11 @@ fn consumerTests() type {
                     // captured five-second audience budget.
                     fixture.cancel_on_reply = null;
                     fixture.status = 200;
-                    for ([_]bool{ false, true }) |stall| {
+                    for ([_]anyerror{ error.ReadIndexTimeout, error.ReadUnavailable, error.CatalogRoutingSnapshotTimeout }) |failure| {
+                        const stall = failure == error.ReadUnavailable;
                         fixture.reads = 0;
                         fixture.first_attempt_ms = null;
-                        fixture.failure = if (stall) error.ReadUnavailable else error.ReadIndexTimeout;
+                        fixture.failure = failure;
                         fixture.unavailable = if (stall) 0 else local_count + 1;
                         fixture.timeouts = if (stall) local_count + 1 else 0;
                         var evidence = (try fallback.source().lookupCapturedGroup(a, cancelled, "rows", "", control, .read_index)) orelse return error.MissingEvidence;

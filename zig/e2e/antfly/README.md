@@ -287,6 +287,13 @@ QuePaxa starts with a build from its first release series. Each cluster
 keeps its original replication mode. The route inventory excludes tests
 that switch binaries during the workload.
 
+Set `ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1` to also run
+`test_rolling_restarts_protect_index_backlog` on a disposable encrypted
+owner volume. This case inventories each stopped data voter before its
+first restart. After the rolling writes it stops all data voters together,
+checks the same directory owners and store IDs, scans for cleartext
+markers and verifies every replica's named text index before cold recovery.
+
 ### Live ownership transfer during relational TTL
 
 Run from `zig/` on POSIX with a stripped Debug server. The build option
@@ -530,6 +537,13 @@ Every scenario must contribute a common operation on the same role.
 The catalog lifecycle scenario requires seven metadata operations and four
 data gateway operations on both engines. Exercising a route only through
 one listener cannot satisfy the other listener's check.
+
+The [protected artifact scenario](test_context_sources_auth.py) runs the same
+row policies on three metadata and three data voters per engine. The report
+must show successful batch writes, enrichment registration, dependency
+lookups and impact queries on both data gateways. The scenario also checks
+that callers cannot learn filtered keys or versions from dependency errors.
+The separate storage checks retain their original deployment layouts.
 
 The [graph and resolution scenarios](test_resolution.py) run ranked graph
 queries through every data gateway on one and three shards. Only one

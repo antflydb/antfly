@@ -4374,10 +4374,7 @@ const LocalStandaloneMetadata = struct {
                 }
                 const observed = store.fkGenerationPublicationStatusJson(alloc, group_ids.main_metadata_group_id, command.child_table_id) catch return error.MetadataMutationOutcomeUnknown;
                 errdefer alloc.free(observed);
-                var parsed = record_reader.parseFromSlice(publication.Publication, alloc, observed, .{}) catch return error.MetadataMutationOutcomeUnknown;
-                defer parsed.deinit();
-                if (!std.mem.eql(u8, &parsed.value.plan.id, &command.plan_id) or parsed.value.revision != command.expected_revision + 1)
-                    return error.MetadataMutationOutcomeUnknown;
+                try command.requireObserved(alloc, observed);
                 return observed;
             },
             .fk_initial_create_prepare => |request| {
@@ -4450,7 +4447,7 @@ const LocalStandaloneMetadata = struct {
                 // The replicated apply path deliberately treats stale begins
                 // as no-ops. A local writer can reject them before admission:
                 // hold this same mutation lane through preflight and commit.
-                store.preflightFkInitialCreateCommand(group_ids.main_metadata_group_id, bytes) catch |err| switch (err) {
+                const expected = store.preflightFkInitialCreateCommand(group_ids.main_metadata_group_id, bytes) catch |err| switch (err) {
                     error.OutOfMemory => return error.MetadataAdmissionMemoryUnavailable,
                     else => return err,
                 };
@@ -4460,10 +4457,7 @@ const LocalStandaloneMetadata = struct {
                 self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
                 const observed = store.fkInitialCreateStatusJson(alloc, group_ids.main_metadata_group_id, command.child_table_id) catch return error.MetadataMutationOutcomeUnknown;
                 errdefer alloc.free(observed);
-                var parsed = record_reader.parseFromSlice(publication.InitialPublication, alloc, observed, .{ .allocate = .alloc_always }) catch return error.MetadataMutationOutcomeUnknown;
-                defer parsed.deinit();
-                if (!std.mem.eql(u8, &parsed.value.plan.id, &command.plan_id) or parsed.value.revision != command.expected_revision + 1)
-                    return error.MetadataMutationOutcomeUnknown;
+                try expected.requireObserved(observed);
                 return observed;
             },
             // Native standalone metadata uses the same durable policy catalog
@@ -16231,6 +16225,33 @@ fn exerciseStandaloneFkPublication(ordinary: bool) !void {
     return exerciseStandaloneFkPublicationMode(ordinary, false, false);
 }
 
+// The background scheduler is paused for reply-loss injection. A native
+// owner can defer schema reconciliation or wait for another child shard
+// after installation. Give the ordinary coordinator another sweep only
+// while the complete durable publication is unchanged.
+fn stepStandaloneFkFixture(
+    server: *antfly.data.runtime.DataServer,
+    context: antfly.public_api.operation.RequestContext,
+    child_table_id: u64,
+    before: []const u8,
+    fault: antfly.public_api.ApiHttpServer.FkGenerationPublicationTestDriver.Fault,
+) !void {
+    const alloc = std.testing.allocator;
+    const deadline = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
+    while (true) {
+        try context.ensureActive();
+        antfly.public_api.ApiHttpServer.FkGenerationPublicationTestDriver.step(&server.http_server.?, fault) catch |err| {
+            if (err != error.GenerationAdmissionPending or platform_time.monotonicNs() >= deadline) return err;
+            try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+            const observed = try server.status_source.systemCatalog(alloc, context, .{ .fk_generation_publication_status = child_table_id });
+            defer alloc.free(observed);
+            try std.testing.expect(std.mem.eql(u8, before, observed));
+            continue;
+        };
+        return;
+    }
+}
+
 fn exerciseStandaloneFkPublicationMode(ordinary: bool, truncate_after: bool, public_cascade: bool) !void {
     const alloc = std.testing.allocator;
     const publication = @import("../metadata/fk_generation_publication.zig");
@@ -16441,8 +16462,8 @@ fn exerciseStandaloneFkPublicationMode(ordinary: bool, truncate_after: bool, pub
             // restart can finish the exact operation without a schema rebind.
             const lose_install_reply = state.value.phase == .installing_child and !lost_install_reply;
             if (step == 0 or lose_install_reply) {
-                try std.testing.expectError(error.InjectedPublicationReplyLoss, antfly.public_api.ApiHttpServer.FkGenerationPublicationTestDriver.step(&server.http_server.?, .before_metadata_mutate));
-            } else try antfly.public_api.ApiHttpServer.FkGenerationPublicationTestDriver.step(&server.http_server.?, .none);
+                try std.testing.expectError(error.InjectedPublicationReplyLoss, stepStandaloneFkFixture(&server, context, child.table_id, json, .before_metadata_mutate));
+            } else try stepStandaloneFkFixture(&server, context, child.table_id, json, .none);
             lost_install_reply = lost_install_reply or lose_install_reply;
             if ((step == 0 and round == 0) or lose_install_reply) {
                 server.deinit();
@@ -16495,7 +16516,7 @@ fn exerciseStandaloneFkPublicationMode(ordinary: bool, truncate_after: bool, pub
             defer state.deinit();
             if (state.value.phase == .published) break;
             if (iteration == 31) return error.GenerationAdmissionPending;
-            try antfly.public_api.ApiHttpServer.FkGenerationPublicationTestDriver.step(&server.http_server.?, .none);
+            try stepStandaloneFkFixture(&server, context, parent.table_id, bytes, .none);
         }
     }
     try finalizeStandaloneFkFixtureSchemas(alloc, &metadata, &server);

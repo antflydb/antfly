@@ -1196,6 +1196,17 @@ pub fn availabilityCause(comptime UnavailableReason: type, status: u16, body: []
         if (std.mem.startsWith(u8, body, "{\"code\":\"" ++ name ++ "\",") or
             std.mem.eql(u8, body, "{\"error\":\"" ++ name ++ "\"}")) return name;
     }
+    // Keep the response classification independent of replay policy. An
+    // unqualified write failure and a committed, unsynced write are both
+    // distinct from a refusal before admission. Only emit fixed labels.
+    if (status == 503) {
+        if (std.mem.eql(u8, body, "write unavailable")) return "write_unavailable";
+        if (std.mem.eql(u8, body, "write committed locally; standby durability acknowledgment pending")) return "standby_durability_pending";
+        if (std.mem.startsWith(u8, body, "{\"error\":\"storage_descriptor_pressure\",")) return "storage_descriptor_pressure";
+        inline for (.{ "transaction_precommit_read_unavailable", "constraint_activation_pending" }) |name| {
+            if (std.mem.startsWith(u8, body, "{\"code\":\"" ++ name ++ "\",")) return name;
+        }
+    }
     // Single-table writes return a short code and retry flag. Stateless
     // batches put the abort status before the two matching error fields.
     inline for (.{ "transaction_precommit_aborted", "graph_constraint_capacity", "graph_constraint_not_ready" }) |name| {

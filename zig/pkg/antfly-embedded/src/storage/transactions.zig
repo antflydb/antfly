@@ -952,6 +952,25 @@ pub const ParticipantState = struct {
         return readMatching(alloc, txn, owner, id, destination, null);
     }
 
+    /// Check producer and retention under the same snapshot as readMatching.
+    /// A pending status alone also describes prepared votes, sessions and
+    /// coordinated completion plans, none of which may resume a plain BEGIN.
+    pub fn ordinaryCoordinatorBegin(txn: anytype, id: TxnId) !bool {
+        const record = try decodeRecord(txn.get(&makeRecordKey(id)) catch |err| switch (err) {
+            error.NotFound => return false,
+            else => return err,
+        });
+        if (record.status != .pending or !record.prepared_known or record.prepared or
+            !record.coordinator_known or !record.coordinator or !record.retain_terminal_known or record.retain_terminal or
+            !record.ordinary_producer or record.legacy_producer or record.external_decision_owner != null or
+            record.source_scope != null or record.source_purpose != null or record.document_revisions or
+            record.intent_revision != 0 or record.created_at == 0) return false;
+        inline for (.{ completion_admission_prefix, retirement_prefix }) |prefix| {
+            if (txn.get(&makeSidecarKey(prefix, id))) |_| return false else |err| if (err != error.NotFound) return err;
+        }
+        return true;
+    }
+
     /// For native statement readback the caller derives both exact names
     /// from the local route. Reject ambiguity even in compacted receipts.
     pub fn readMatching(alloc: Allocator, txn: anytype, owner: RecoveryOwner, id: TxnId, destination: []const u8, alternate: ?[]const u8) !ParticipantState {
@@ -10175,6 +10194,55 @@ test "transaction resolution supports allocation-free and indexed intent filteri
     try mgr.checkOrdinaryWriteConflict("doc:select-a");
     try mgr.checkOrdinaryWriteConflict("doc:select-b");
     try mgr.checkOrdinaryWriteConflict("doc:select-c");
+}
+
+test "idempotent begin after a lost coordinator reply verifies the durable ordinary identity" {
+    const alloc = std.testing.allocator;
+    const path = try tempTestPath(alloc, "txn-confirm-ordinary-begin");
+    defer alloc.free(path);
+    cleanupTestDir(path);
+    defer cleanupTestDir(path);
+
+    const id: TxnId = @splat(42);
+    const roster = [_][]const u8{ "table2:4:docs:group:7", "table2:4:docs:group:8" };
+    const ordinary: MutationExtraBatch = .{ .ordinary_producer = true, .ordered_begin = true };
+    const begin = TxnManager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch;
+    {
+        var store = try DocStore.open(alloc, path, .{});
+        defer store.close();
+        var mgr = try TxnManager.init(alloc, &store);
+        defer mgr.deinit();
+        try begin(&mgr, id, 1000, 900, &roster, true, false, ordinary);
+    }
+
+    var store = try DocStore.open(alloc, path, .{});
+    defer store.close();
+    var mgr = try TxnManager.init(alloc, &store);
+    defer mgr.deinit();
+    try std.testing.expectEqual(TxnStatus.pending, try mgr.getTransactionStatus(id));
+    try std.testing.expectError(error.SourceTransactionIdentityConflict, begin(&mgr, id, 1000, 1200, &roster, true, false, .{}));
+    try std.testing.expectError(error.SourceTransactionIdentityConflict, begin(&mgr, id, 1000, 1200, &roster, true, false, .{ .legacy_producer = true }));
+    try std.testing.expectError(error.DecisionConflict, begin(&mgr, id, 1001, 1200, &roster, true, false, ordinary));
+    try std.testing.expectError(error.DecisionConflict, begin(&mgr, id, 1000, 1200, &.{ roster[1], roster[0] }, true, false, ordinary));
+    try std.testing.expectError(error.DecisionConflict, begin(&mgr, id, 1000, 1200, &roster, false, false, ordinary));
+    try std.testing.expectError(error.DecisionConflict, begin(&mgr, id, 1000, 1200, &roster, true, true, ordinary));
+    try begin(&mgr, id, 1000, 1200, &roster, true, false, ordinary);
+    const record = try mgr.loadTransactionRecord(id);
+    try std.testing.expect(record.status == .pending and record.coordinator and record.ordinary_producer and !record.prepared);
+    try std.testing.expectEqual(@as(u64, 900), record.created_at);
+
+    const retained: TxnId = @splat(43);
+    const peer: TxnId = @splat(44);
+    const unlabelled: TxnId = @splat(45);
+    try begin(&mgr, retained, 1000, 900, &roster, true, true, ordinary);
+    try begin(&mgr, peer, 1000, 900, &roster, false, false, ordinary);
+    try begin(&mgr, unlabelled, 1000, 900, &roster, true, false, .{});
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expect(try ParticipantState.ordinaryCoordinatorBegin(&read, id));
+    for ([_]TxnId{ retained, peer, unlabelled, @splat(46) }) |other| {
+        try std.testing.expect(!try ParticipantState.ordinaryCoordinatorBegin(&read, other));
+    }
 }
 
 test "idempotent begin upgrades a legacy transaction coordinator role" {

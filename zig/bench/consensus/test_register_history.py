@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the real-time constraints used by the hosted register fixture."""
 
-from collections import Counter
 import io
 import json
 import unittest
 import urllib.error
+from collections import Counter
 from unittest.mock import patch
 
 from hosted_catalog_recovery import (
@@ -108,6 +108,33 @@ class RegisterHistoryTest(unittest.TestCase):
         self.assertEqual(seen, [("11:snapshot-seed-15", encoded)] * 2)
         self.assertEqual(len(attempts), 2)
         self.assertEqual(retries, {"outcome_unknown": 1})
+
+    def test_identified_retry_keeps_the_refusal_boundary(self):
+        attempts, retries, seen = [], Counter(), []
+        refusal = {"code": "transaction_precommit_read_unavailable", "retryable": True}
+        bodies = [
+            json.dumps(refusal).encode(),
+            REQUEST_DISPATCH_UNAVAILABLE,
+            json.dumps({**refusal, "transaction_id": "private"}).encode(),
+        ]
+
+        def respond(request, timeout):
+            seen.append((request.get_header("Idempotency-key"), request.data))
+            if bodies:
+                raise urllib.error.HTTPError(
+                    request.full_url, 503, "Unavailable", {}, io.BytesIO(bodies.pop(0))
+                )
+            response = io.BytesIO(b'{"status":"committed","inserted":1}')
+            response.status, response.headers = 201, {}
+            return response
+
+        with patch("urllib.request.urlopen", side_effect=respond), patch("time.sleep"):
+            write_identified_batch(
+                "http://localhost/batch", 11, "snapshot-seed", 17, {}, attempts, retries
+            )
+        self.assertEqual(seen, [("11:snapshot-seed-17", b"{}")] * 4)
+        self.assertEqual(len(attempts), 4)
+        self.assertEqual(retries, {"precommit": 1, "dispatch": 1, "503": 1})
 
     def test_identified_write_rejects_conflicting_or_unretryable_responses(self):
         unknown = {"code": "transaction_outcome_unknown", "retryable": True}

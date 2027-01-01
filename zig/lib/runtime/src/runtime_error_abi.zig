@@ -32,6 +32,14 @@ test "proved aborted graph policy denial retains its stable boundary identity" {
     try std.testing.expectEqual(error.TransactionPrepareAbortedRowPolicyDenied, errorFromStatus(value));
 }
 
+test "captured read configuration failure survives the runtime boundary" {
+    const wire = statusFromError(error.InternalServiceSecretMissing);
+    try std.testing.expectEqual(@backingInt(Code.unavailable), wire.code);
+    try std.testing.expectEqual(@as(c_int, 1411), wire.detail);
+    try std.testing.expectEqual(error.InternalServiceSecretMissing, errorFromStatus(wire));
+    try std.testing.expectEqual(error.InternalServiceSecretMissing, errorFromStableName("InternalServiceSecretMissing").?);
+}
+
 test "identified batch failures preserve meaning across API and data callbacks" {
     const command = statusFromError(error.UnsupportedTableCommand);
     try std.testing.expectEqual(@backingInt(Code.unsupported), command.code);
@@ -1549,6 +1557,7 @@ pub const Detail = enum(c_int) {
     disk_quota = 1408,
     timeline_unique_constraint_violation = 1409,
     managed_write_superseded = 1410,
+    internal_service_secret_missing = 1411,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2731,6 +2740,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.BodyBufferAllocationFailed => status(.unavailable, .body_buffer_allocation_failed),
         error.ManagedWriteOutcomeUnknown => status(.unavailable, .managed_write_outcome_unknown),
         error.ManagedWriteSuperseded => status(.retryable, .managed_write_superseded),
+        error.InternalServiceSecretMissing => status(.unavailable, .internal_service_secret_missing),
         error.ManagedOperationIdConflict => status(.conflict, .managed_operation_id_conflict),
         error.ManagedOperationIdExpired => status(.conflict, .managed_operation_id_expired),
         error.MetadataUnavailable => status(.retryable, .metadata_unavailable),
@@ -4319,6 +4329,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .body_buffer_allocation_failed => "BodyBufferAllocationFailed",
         .managed_write_outcome_unknown => "ManagedWriteOutcomeUnknown",
         .managed_write_superseded => "ManagedWriteSuperseded",
+        .internal_service_secret_missing => "InternalServiceSecretMissing",
         .managed_operation_id_conflict => "ManagedOperationIdConflict",
         .managed_operation_id_expired => "ManagedOperationIdExpired",
         .metadata_unavailable => "MetadataUnavailable",

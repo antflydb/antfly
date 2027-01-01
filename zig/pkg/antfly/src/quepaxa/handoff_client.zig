@@ -160,29 +160,12 @@ pub fn Client(comptime Log: type) type {
             // response cannot advance a spool or trigger a fallback request.
             try self.context.ensureActive();
             if (response.status != 200) {
-                if (message == .voter_history_range) switch (response.status) {
-                    400, 404 => return error.VoterHistoryRangeUnsupported,
-                    413 => return error.HandoffHistoryEntryExceedsRange,
-                    else => {},
-                };
-                if (message == .compacted_history_range) switch (response.status) {
-                    400, 403, 404 => return error.HandoffCompactedHistoryRangeUnsupported,
-                    413 => return error.HandoffHistoryEntryExceedsRange,
-                    else => {},
-                };
-                if (message == .history_range) switch (response.status) {
-                    400, 403, 404 => return error.HandoffHistoryRangeUnsupported,
-                    413 => return error.HandoffHistoryEntryExceedsRange,
-                    else => {},
-                };
-                if (message == .compacted_history_lookup) switch (response.status) {
-                    400, 403, 404 => return error.HandoffCompactedHistoryUnsupported,
-                    else => {},
-                };
-                if (message == .handoff_snapshot or message == .handoff_snapshot_chunk or message == .voter_snapshot_info or message == .voter_snapshot_chunk or message == .learner_snapshot_chunk) switch (response.status) {
-                    // An older donor can reject the unknown kind before or
-                    // after it tries to authenticate the envelope.
-                    400, 403, 404, 413 => return error.HandoffSnapshotUnsupported,
+                // Only a size rejection permits a smaller transfer. A
+                // denied request, wrong endpoint or malformed frame says
+                // nothing about the donor's history or snapshot capability.
+                if (response.status == 413) switch (message) {
+                    .voter_history_range, .compacted_history_range, .history_range => return error.HandoffHistoryEntryExceedsRange,
+                    .handoff_snapshot, .handoff_snapshot_chunk, .voter_snapshot_info, .voter_snapshot_chunk, .learner_snapshot_chunk => return error.HandoffSnapshotUnsupported,
                     else => {},
                 };
                 return error.HandoffUnavailable;
@@ -380,7 +363,7 @@ pub fn Client(comptime Log: type) type {
             }
             var durable = chunk.offset;
             var resuming = durable != 0;
-            var probe_limit: ?u64 = null;
+            var probing_replacement = false;
             errdefer if (progress) |spool_state| {
                 if (chunk.offset > durable) spool_state.save(io, file, .{
                     .image_id = chunk.image_id.?,
@@ -389,40 +372,32 @@ pub fn Client(comptime Log: type) type {
                 }) catch {};
             };
             while (total == 0 or chunk.offset < total) {
-                const requested: Wire.SnapshotChunk = if (probe_limit) |limit|
-                    .{ .offset = 0, .max_total = limit, .limit = chunk.limit }
+                const requested: Wire.SnapshotChunk = if (probing_replacement)
+                    .{ .offset = 0, .max_total = Wire.max_handoff_snapshot_bytes, .limit = chunk.limit }
                 else
                     chunk;
                 var received = self.call(a, terminal, @unionInit(Wire.Message, @tagName(kind), requested)) catch |err| {
-                    if (err != error.HandoffSnapshotUnsupported) return err;
-                    if (requested.offset != 0) return error.IncompleteApplicationSnapshot;
-                    // Older peers reject the advertised size before sending
-                    // bytes. Once the first piece pins a cut, keep that limit.
-                    const lower: u64 = switch (requested.max_total) {
-                        Wire.max_handoff_snapshot_bytes => Wire.legacy_max_handoff_snapshot_bytes,
-                        Wire.legacy_max_handoff_snapshot_bytes => Wire.max_inline_handoff_snapshot_bytes,
-                        else => return err,
-                    };
-                    if (probe_limit != null) probe_limit = lower else chunk.max_total = lower;
-                    continue;
+                    if (err == error.HandoffSnapshotUnsupported and requested.offset != 0)
+                        return error.IncompleteApplicationSnapshot;
+                    return err;
                 };
                 defer received.response.deinit(a);
                 if (received.message == .handoff_snapshot_unavailable) {
-                    if (probe_limit != null) return false;
+                    if (probing_replacement) return false;
                     if (!resuming) {
                         if (chunk.offset != 0) return error.IncompleteApplicationSnapshot;
                         return false;
                     }
                     // Probe for a replacement before dropping a usable spool.
-                    probe_limit = Wire.max_handoff_snapshot_bytes;
+                    probing_replacement = true;
                     resuming = false;
                     continue;
                 }
                 const resumed = resuming;
                 resuming = false;
                 const piece = received.message.handoff_snapshot_piece;
-                if (probe_limit != null) {
-                    probe_limit = null;
+                if (probing_replacement) {
+                    probing_replacement = false;
                     if (piece.total == total and std.meta.eql(piece.image_id, chunk.image_id.?))
                         continue;
                     // A different authenticated image starts at offset zero.
@@ -618,7 +593,7 @@ pub fn Client(comptime Log: type) type {
     };
 }
 
-test "QuePaxa streams and authenticates a native package above the legacy snapshot limit" {
+test "QuePaxa streams and authenticates a native package above one GiB" {
     const Wire = @import("quepaxa").wire.Protocol(3);
     const Download = Client(struct {
         pub const PeerProtocol = Wire;
@@ -706,10 +681,11 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
     const cut: Snapshot.Cut = .{ .group = 4, .application = 7, .index = 11, .prefix = @splat(3) };
     // The archive and resumed spool coexist, so the full run needs 32 GiB free.
     const at_limit = std.mem.eql(u8, std.testing.environ.getPosix("ANTFLY_TEST_QUEPAXA_MAX_SNAPSHOT") orelse "", "1");
+    const GiB = 1 << 30;
     var native: Native = .{ .size = if (at_limit)
         Wire.max_handoff_snapshot_bytes - try Snapshot.encodedSize(0, 0, cut.index)
     else
-        Wire.legacy_max_handoff_snapshot_bytes };
+        GiB };
     const ResultJournal = @import("results.zig").Results;
     const UnusedObserver = struct {
         fn apply(_: *anyopaque, _: @import("raft_engine").runtime.storage_iface.StateMachine, _: u64, _: @import("raft_engine").core.Entry) anyerror!@import("results.zig").Observation {
@@ -757,7 +733,7 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
         .file = archive,
         .image = try Snapshot.NativePolicy.allow_native.openFile(io, archive, key, null, Wire.max_handoff_snapshot_bytes),
     };
-    try std.testing.expect(donor.image.length > Wire.legacy_max_handoff_snapshot_bytes);
+    try std.testing.expect(donor.image.length > GiB);
     if (at_limit) try std.testing.expectEqual(Wire.max_handoff_snapshot_bytes, donor.image.length);
     try std.testing.expectError(error.SnapshotTooLarge, Snapshot.NativePolicy.allow_native.openFile(io, archive, key, null, donor.image.length - 1));
     const client: Download = .{
@@ -1026,62 +1002,70 @@ test "QuePaxa voter snapshot keeps only confirmed bytes when the last reply is c
     }
 }
 
-test "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes" {
+test "QuePaxa stops a rejected snapshot transfer without probing smaller limits" {
     const Wire = @import("quepaxa").wire.Protocol(3);
     const Download = Client(struct {
         pub const PeerProtocol = Wire;
     });
-    const Legacy = struct {
+    const Donor = struct {
         const frame_limit = 256;
         const key: [32]u8 = @splat(0x33);
-        const image: [32]u8 = @splat(0x42);
-        accepted: u64,
+        status: u16,
         calls: usize = 0,
 
         fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const frame = try Wire.decode(&key, frame_limit, request.body);
-            const chunk = frame.message.voter_snapshot_chunk;
-            try std.testing.expectEqual(@as(u64, 0), chunk.offset);
-            const limits = [_]u64{ Wire.max_handoff_snapshot_bytes, Wire.legacy_max_handoff_snapshot_bytes, Wire.max_inline_handoff_snapshot_bytes };
-            try std.testing.expectEqual(limits[self.calls], chunk.max_total);
             self.calls += 1;
-            if (chunk.max_total != self.accepted) return .{ .status = 400, .body = try a.dupe(u8, "") };
-            return .{ .status = 200, .body = try Wire.encode(a, &key, frame_limit, .{
-                .from = frame.to,
-                .to = frame.from,
-                .slot = frame.slot,
-                .correlation = try Wire.tag(request.body),
-                .message = .{ .handoff_snapshot_piece = .{
-                    .image_id = image,
-                    .total = image.len,
-                    .offset = 0,
-                    .bytes = &image,
-                } },
-            }) };
+            switch (frame.message) {
+                .handoff_snapshot_chunk, .voter_snapshot_chunk => |chunk| {
+                    try std.testing.expectEqual(@as(u64, 0), chunk.offset);
+                    try std.testing.expectEqual(Wire.max_handoff_snapshot_bytes, chunk.max_total);
+                },
+                .history_range, .voter_history_range, .compacted_history_range, .compacted_history_lookup => {},
+                else => return error.UnexpectedFallbackRequest,
+            }
+            return .{ .status = self.status, .body = try a.dupe(u8, "") };
         }
     };
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_]u64{ Wire.legacy_max_handoff_snapshot_bytes, Wire.max_inline_handoff_snapshot_bytes }, 2..) |limit, calls| {
-        const spool = try tmp.dir.createFile(io, "spool", .{ .read = true });
-        defer spool.close(io);
-        var donor: Legacy = .{ .accepted = limit };
-        const client: Download = .{
-            .group = 1,
-            .epoch = 1,
-            .donor = 1,
-            .receiver = 2,
-            .key = Legacy.key,
-            .endpoint = "http://donor.test",
-            .transport = .{ .ptr = &donor, .vtable = &.{ .execute = Legacy.execute } },
-            .max_bytes = Legacy.frame_limit,
-            .timeout_ms = 5000,
-        };
-        try std.testing.expect(try client.downloadVoterSnapshot(a, io, spool, 11));
-        try std.testing.expectEqual(calls, donor.calls);
-        try std.testing.expectEqual(@as(u64, Legacy.image.len), try spool.length(io));
+    const spool = try tmp.dir.createFile(io, "spool", .{ .read = true });
+    defer spool.close(io);
+    var donor: Donor = .{ .status = 403 };
+    const client: Download = .{
+        .group = 1,
+        .epoch = 1,
+        .donor = 1,
+        .receiver = 2,
+        .key = Donor.key,
+        .endpoint = "http://donor.test",
+        .transport = .{ .ptr = &donor, .vtable = &.{ .execute = Donor.execute } },
+        .max_bytes = Donor.frame_limit,
+        .timeout_ms = 5000,
+    };
+    const range = Wire.RangeRequest{ .limit = 2, .max_bytes = Donor.frame_limit };
+    for ([_]u16{ 403, 400, 401, 404, 503 }) |status| {
+        donor = .{ .status = status };
+        try std.testing.expectError(error.HandoffUnavailable, client.downloadVoterSnapshot(a, io, spool, 11));
+        try std.testing.expectEqual(1, donor.calls);
+        try std.testing.expectError(error.HandoffUnavailable, client.downloadApplicationSnapshot(a, io, spool, 11));
+        try std.testing.expectEqual(2, donor.calls);
+        try std.testing.expectEqual(0, try spool.length(io));
+        try std.testing.expectError(error.HandoffUnavailable, client.call(a, 11, .compacted_history_lookup));
+        try std.testing.expectError(error.HandoffUnavailable, client.call(a, 11, .{ .history_range = range }));
+        try std.testing.expectError(error.HandoffUnavailable, client.call(a, 11, .{ .compacted_history_range = range }));
+        try std.testing.expectError(error.HandoffUnavailable, client.call(a, 11, .{ .voter_history_range = range }));
+        try std.testing.expectEqual(6, donor.calls);
     }
+
+    // A real frame size rejection still permits an individual history entry.
+    donor = .{ .status = 413 };
+    try std.testing.expectError(error.HandoffHistoryEntryExceedsRange, client.call(a, 11, .{ .voter_history_range = range }));
+    try std.testing.expectError(error.HandoffHistoryEntryExceedsRange, client.call(a, 11, .{ .compacted_history_range = range }));
+    try std.testing.expectError(error.HandoffHistoryEntryExceedsRange, client.call(a, 11, .{ .history_range = range }));
+    try std.testing.expect(!try client.downloadVoterSnapshot(a, io, spool, 11));
+    try std.testing.expectEqual(4, donor.calls);
 }
