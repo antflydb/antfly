@@ -298,14 +298,18 @@ def _pinned_plaintext_writer(prefix):
         patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
         from recovery.local_transport import check_released_writer, fingerprint
 
-    released = Path(resolve_binary_path(source))
-    candidate = Path(
-        resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    )
-    builds = {"antfly": fingerprint(candidate), "released": fingerprint(released)}
-    check_released_writer(released, builds, pin)
-    yield str(released)
-    assert fingerprint(released) == builds["released"]
+    configured = {
+        "released": source,
+        "antfly": os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)),
+    }
+    paths = {name: Path(resolve_binary_path(raw)) for name, raw in configured.items()}
+    builds = {name: fingerprint(path) for name, path in paths.items()}
+    check_released_writer(paths["released"], builds, pin)
+    yield str(paths["released"])
+    for name, raw in configured.items():
+        path = Path(resolve_binary_path(raw))
+        if path != paths[name] or fingerprint(path) != builds[name]:
+            raise ValueError(f"executable changed during qualification: {name}")
 
 
 @pytest.fixture

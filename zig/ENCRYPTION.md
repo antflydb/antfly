@@ -18076,12 +18076,13 @@ with the approved keys and compare every original directory envelope
 with its pre-restart digest. Check that rejected rows remain absent
 and that ordered indexes serve the correct rows on each data voter.
 
-The v0.3.9 test also exercises the reverse group order and a metadata-first
-roll with data voters restarted in node-number order. After the roll it
-inserts a row, overwrites the original row and checks both rows on every
-data voter. For relational tables it queries the ordered index on all
-three nodes. A released schema without a column identity registry can
-accept writes only when the pinned schema has no stored trigger state.
+**Historical v0.3.9 results.** These runs are excluded from v0.3.12
+qualification. The tests covered reverse group order and a metadata-first
+roll with data voters restarted in node-number order. They checked inserts,
+overwrites and ordered index reads on all three data voters.
+
+A released schema without a column identity registry can accept writes
+only when the pinned schema has no stored trigger state.
 The write path does not assign persistent column IDs.
 
 Paged metadata snapshots negotiate the runtime status profile before
@@ -18110,20 +18111,17 @@ package passed all six v0.3.9 rolling tests on encrypted APFS.
 Older metadata peers can still reject unrelated background maintenance
 requests during the mixed-version interval.
 
-The transfer test uses a fresh encrypted QuePaxa cluster. Native backup
-staging needs an encrypted volume. The portable path uses a rewrapped
-AES-256-GCM archive and removes the writer key before restore. Both
-paths check the destination after restarting all six processes. Keep
-source stores and native backup copies in the retirement inventory.
+An earlier APFS experiment restored Raft backups from v0.3.9
+(`391aeac0b123`) into QuePaxa (`e4f52355c285`, `1f140b0d533c`).
+Cross-backend transitions are unsupported.
 
-On encrypted APFS, the macOS arm64 v0.3.9 CLI `391aeac0b123` and current
-stripped Debug CLIs `e4f52355c285` and `1f140b0d533c` passed all four
-transfer cases with each current reader. Native backups covered one shard and encrypted portable backups covered three.
-Both formats recovered document and indexed relational tables, accepted
-a new write and served retained and new rows after cold restart.
+**Current v0.3.12 transfers.** Keep both clusters on Raft. Stage native
+backups on an encrypted volume. For portable backups, rewrap the
+AES-256-GCM archive and remove the writer key before restore. Keep source
+stores and native backup copies in the retirement inventory.
 
-For a Raft destination, restore into a fresh cluster on protected
-volumes. Provision the primary keyring before opening the destination.
+Restore into a fresh Raft cluster on protected volumes. Provision the
+primary keyring before opening the destination.
 For the fully protected transfer drill, configure the data, WAL,
 metadata and snapshot keyrings and a common snapshot scope before
 startup. Existing plaintext stores are never retagged as encrypted.

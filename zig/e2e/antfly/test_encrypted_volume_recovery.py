@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -35,6 +35,7 @@ from conftest import (
     DEFAULT_ANTFLY_BIN,
     StandaloneAntflyServer,
     _bounded_failure_log_tail,
+    _pinned_plaintext_writer,
     internal_service_headers,
     resolve_binary_path,
 )
@@ -513,6 +514,27 @@ def _check_restored_terms(binary, target, ring, document_id, previous, changed):
     query.unlink()
 
 
+def _direct_upgrade_binaries(tmp_path, monkeypatch, prefix, fault=None):
+    candidate = tmp_path / "candidate"
+    candidate.write_bytes(b"candidate")
+    released = tmp_path / "released"
+    released.write_bytes(b"released")
+    pin = hashlib.sha256(released.read_bytes()).hexdigest()
+    monkeypatch.setenv("ANTFLY_BIN", str(candidate))
+    monkeypatch.setenv(f"{prefix}_BIN", str(released))
+    monkeypatch.setenv(f"{prefix}_SHA256", "0" * 64 if fault == "digest" else pin)
+
+    def probe(command, **kwargs):
+        assert fault != "digest", "unpinned writer was executed"
+        assert command == [str(released), "--version"]
+        version = "0.3.11" if fault == "version" else "0.3.12"
+        banner = f"antfly {version} (zig runtime)\n".encode()
+        return subprocess.CompletedProcess(command, 0, banner)
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    return released, candidate
+
+
 @pytest.mark.parametrize(
     "fixture,prefix",
     [
@@ -525,24 +547,48 @@ def _check_restored_terms(binary, target, ring, document_id, previous, changed):
 def test_direct_upgrade_rejects_unqualified_writer(
     request, tmp_path, monkeypatch, fixture, prefix, fault
 ):
-    candidate = tmp_path / "candidate"
-    candidate.write_bytes(b"candidate")
-    released = tmp_path / "released"
-    released.write_bytes(b"released")
-    pin = hashlib.sha256(released.read_bytes()).hexdigest()
-    monkeypatch.setenv("ANTFLY_BIN", str(candidate))
-    monkeypatch.setenv(f"{prefix}_BIN", str(released))
-    monkeypatch.setenv(f"{prefix}_SHA256", pin if fault == "version" else "0" * 64)
-
-    def probe(command, **kwargs):
-        assert fault == "version", "unpinned writer was executed"
-        assert command == [str(released), "--version"]
-        return subprocess.CompletedProcess(command, 0, b"antfly 0.3.11 (zig runtime)\n")
-
-    monkeypatch.setattr(subprocess, "run", probe)
+    _direct_upgrade_binaries(tmp_path, monkeypatch, prefix, fault)
     error = "pinned SHA-256" if fault == "digest" else r"Antfly v0\.3\.12"
     with pytest.raises(ValueError, match=error):
         request.getfixturevalue(fixture)
+
+
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ("unchanged", None),
+        ("candidate", "antfly"),
+        ("candidate-link", "antfly"),
+        ("released", "released"),
+        ("both", "released"),
+    ],
+)
+def test_direct_upgrade_rechecks_both_binaries(tmp_path, monkeypatch, change, expected):
+    prefix = "ANTFLY_RELEASED_RAFT"
+    released, candidate = _direct_upgrade_binaries(tmp_path, monkeypatch, prefix)
+    if change == "candidate-link":
+        link = tmp_path / "current"
+        link.symlink_to(candidate)
+        monkeypatch.setenv("ANTFLY_BIN", str(link))
+    result = (
+        pytest.raises(
+            ValueError, match=f"executable changed during qualification: {expected}$"
+        )
+        if expected
+        else nullcontext()
+    )
+    with result, contextmanager(_pinned_plaintext_writer)(prefix) as writer:
+        assert writer == str(released)
+        if change in ("candidate", "both"):
+            candidate.write_bytes(b"different")
+        if change == "candidate-link":
+            link.unlink()
+            link.symlink_to(released)
+        if change in ("released", "both"):
+            # Replacing the writer with identical bytes still changes its generation.
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(released.read_bytes())
+            replacement.replace(released)
 
 
 @pytest.mark.e2e_resource("antfly_process")
