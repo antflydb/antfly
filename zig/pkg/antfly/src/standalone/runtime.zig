@@ -18391,13 +18391,15 @@ fn exercisePublicHaTableRestore(comptime format: enum { native, portable }, comp
         gate = .{ .inner = server.cfg.restore_owner.? };
         server.cfg.restore_owner = .{ .ptr = &gate, .execute_fn = ImportGate.execute };
         try exercisePinnedPortableCopy(a, root, server, &metadata, original, &gate, replicating);
+        const copy = try resolvePortableCopy(a, &metadata);
         try std.testing.expectEqual(original, metadata.findTableByNameLocked("docs").?.table_id);
         if (replicating) {
-            try std.testing.expect(metadata.findTableByNameLocked("docs_copy") == null);
+            try std.testing.expect(copy == null);
             try std.testing.expect(!gate.entered.load(.acquire));
             return;
         }
-        for ([_][]const u8{ "docs", "docs_copy" }, [_][]const u8{ "after", "before" }) |table, expected| {
+        const destination = copy orelse return error.MissingPublishedCopy;
+        for ([_][]const u8{ "docs", destination.storage_name }, [_][]const u8{ "after", "before" }) |table, expected| {
             const row = (try data.read_source.source().lookup(alloc, table, "row", .{}, .read_index)).?;
             defer alloc.free(row.json);
             try std.testing.expect(std.mem.indexOf(u8, row.json, expected) != null);
@@ -18427,6 +18429,15 @@ fn exercisePublicHaTableRestore(comptime format: enum { native, portable }, comp
         if (entry.record.table_id == 0) metadata_effects += 1 else owner_effects += 1;
     }
     try std.testing.expect(metadata_effects != 0 and owner_effects != 0);
+}
+
+const PortableCopyBinding = struct { table_id: u64, storage_name: []const u8 };
+
+fn resolvePortableCopy(a: std.mem.Allocator, metadata: *LocalStandaloneMetadata) !?PortableCopyBinding {
+    try lockAtomicForRequest(&metadata.mutex, antfly.public_api.operation.RequestContext{});
+    defer metadata.mutex.unlock();
+    const physical = (try metadata.resolveSystemCatalogLocked(.{ .table = "docs_copy" })) orelse return null;
+    return .{ .table_id = physical.table_id, .storage_name = try a.dupe(u8, physical.name) };
 }
 
 fn exercisePinnedPortableCopy(a: std.mem.Allocator, root: []const u8, server: *ApiHttpServer, metadata: *LocalStandaloneMetadata, original: u64, gate: anytype, comptime replicating: bool) !void {
@@ -18490,9 +18501,12 @@ fn exercisePinnedPortableCopy(a: std.mem.Allocator, root: []const u8, server: *A
         const target = reservation.plan.targets[0];
         try std.testing.expectEqual(original, target.source_table_id);
         try std.testing.expect(target.table.table_id != original);
-        try std.testing.expectEqualStrings("docs_copy", target.table.name);
         const binding = target.catalog_binding orelse return error.MissingRestoreCatalogBinding;
-        try std.testing.expectEqualStrings("docs_copy", binding.storage_name);
+        try std.testing.expectEqualStrings("docs_copy", binding.name);
+        try std.testing.expectEqual(system_catalog.default_namespace_id, binding.parent_id);
+        try std.testing.expectEqualStrings(target.table.name, binding.storage_name);
+        try std.testing.expect(!std.mem.eql(u8, binding.storage_name, "docs"));
+        try std.testing.expect((try resolvePortableCopy(a, metadata)) == null);
         try std.testing.expectEqual(target.table.table_id, binding.id);
         try std.testing.expect(target.table.desired_replica_count == 1);
         try std.testing.expectEqual(@as(usize, 1), target.source_generation_admissions.len);
@@ -18508,17 +18522,21 @@ fn exercisePinnedPortableCopy(a: std.mem.Allocator, root: []const u8, server: *A
         } else gate.held.store(false, .release);
         const terminal = try Driver.wait(a, server, restore.body);
         const finished = try record_reader.parseFromSliceLeaky(jobs.JobState, a, terminal, .{});
+        if (finished.phase != (if (cancel) jobs.Phase.cancelled else jobs.Phase.succeeded))
+            std.debug.print("bootstrap import terminal phase={s} error={s}\n", .{ @tagName(finished.phase), finished.last_error orelse "none" });
         try std.testing.expectEqualStrings(&pin, finished.table_manifest_sha256.?);
         try std.testing.expectEqual(current.staging_attempt_id, finished.staging_attempt_id);
         if (cancel) {
             try std.testing.expectEqual(jobs.Phase.cancelled, finished.phase);
             try std.testing.expectEqual(jobs.StagingResolution.canceled, finished.staging_resolution);
-            try std.testing.expect(metadata.findTableByNameLocked("docs_copy") == null);
+            try std.testing.expect((try resolvePortableCopy(a, metadata)) == null);
         } else {
             try std.testing.expectEqual(jobs.Phase.succeeded, finished.phase);
             try std.testing.expectEqual(jobs.StagingResolution.published, finished.staging_resolution);
             try std.testing.expect(finished.attempt_id > current.staging_attempt_id);
-            try std.testing.expectEqual(target.table.table_id, metadata.findTableByNameLocked("docs_copy").?.table_id);
+            const published = (try resolvePortableCopy(a, metadata)) orelse return error.MissingPublishedCopy;
+            try std.testing.expectEqual(target.table.table_id, published.table_id);
+            try std.testing.expectEqualStrings(binding.storage_name, published.storage_name);
         }
     }
 }
