@@ -3504,8 +3504,8 @@ pub const CudaCompute = struct {
     /// Gemma 4 runs its multi-row Q4_0 projections on int8 activation tiles
     /// over the weights' GGUF blocks (`q4_0I8TilesEligible`), so a dense
     /// weight has one copy on the device: no BF16 mirror and no tensor-core
-    /// pack. `ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0` restores both copies
-    /// and the vendor GEMM.
+    /// pack. There is no runtime switch; weights outside the tiles'
+    /// contract keep the vendor GEMM.
     q4_0_i8_tiles: bool = true,
     /// Short Q4_0 tensor-core packets decode the GGUF blocks in registers
     /// (`tryQ4_0K16Tiles`) instead of staging them a tile at a time.
