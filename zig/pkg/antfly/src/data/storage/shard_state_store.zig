@@ -547,27 +547,28 @@ fn probeMetadata(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_
     };
 }
 
-/// The apply-store shard lock keeps the live projection fixed for this probe.
+/// The owner pins the store. Keep the protocol, split and merge decisions
+/// on one committed snapshot even if an append publishes between lookups.
 pub fn observeBatchAdmission(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !@import("../../storage/data_raft_projection_wire.zig").BatchAdmission {
-    var probe = try store.beginProbeTxn();
-    defer probe.abort();
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
     var observation: @import("../../storage/data_raft_projection_wire.zig").BatchAdmission = .{
-        .protocol_version = try snapshotProtocolVersion(&probe, group_id),
+        .protocol_version = try snapshotProtocolVersion(&txn, group_id),
     };
-    if (try currentSplitStateTxn(&probe, alloc, group_id)) |state| {
+    if (try currentSplitStateTxn(&txn, alloc, group_id)) |state| {
         freeSplitState(alloc, state);
         observation.split_active = true;
         return observation;
     }
-    if (try currentSplitTerminalTxn(&probe, alloc, group_id)) |terminal| {
+    if (try currentSplitTerminalTxn(&txn, alloc, group_id)) |terminal| {
         defer freeSplitTerminal(alloc, terminal);
         observation.split_finalized = terminal.outcome == .finalized;
     }
-    if (try mergeSourceStateAt(&probe, alloc, group_id)) |source| {
+    if (try mergeSourceStateAt(&txn, alloc, group_id)) |source| {
         observation.merge_source_blocked = source.phase != .rolled_back;
         if (observation.merge_source_blocked) return observation;
     }
-    observation.merge_receiver = try currentMergeReceiverStateTxn(&probe, alloc, group_id);
+    observation.merge_receiver = try currentMergeReceiverStateTxn(&txn, alloc, group_id);
     return observation;
 }
 

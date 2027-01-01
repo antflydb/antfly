@@ -179,6 +179,14 @@ driver guard and records the waiter in the same critical section. QuePaxa
 chooses conditionally at the sampled slot and releases the admission gate
 before applying. Both confirm the effect after application.
 
+Batch admission pins the published group while one storage read transaction
+checks the protocol floor, split state, split outcome and both sides of
+merge ownership. A concurrent append may publish a newer prefix. The
+conditional proposal must still match its sampled predecessor. A live
+point probe across these keys could combine states from different commits.
+Store replacement therefore keeps its exclusion fence, and operations
+that change topology still require a transition-ready watermark.
+
 A local policy refusal after a receipt miss is provisional. QuePaxa
 rechecks the applied prefix after releasing the routing guard. A mounted
 replica can do that without reopening a stale storage descriptor. A
@@ -343,6 +351,7 @@ The assertions belong to the workload. Every backend must pass each row.
 | Contract | Observable result |
 | --- | --- |
 | Acknowledged increment and lost response | Two keys produce two increments. Replaying either key returns its original response without changing the document version. Changing its payload returns 409. |
+| Independent increments | Two waves of 16 callers send one increment each, first through one gateway and then through all serving gateways. The count, sum of distinct powers of two and exact version must survive recovery. |
 | Simultaneous retries | Two open HTTP requests race to apply one increment. Both report the original result. A conflicting retry fails, and the exact row version survives recovery. |
 | Constraint change | A committed key retains its result. A fresh key obeys the current schema and admission rules. |
 | Concurrent statement | A sorted page, projected fields, full aggregation and page aggregation all come from the same replacement. Every successful full-index replacement becomes visible. |

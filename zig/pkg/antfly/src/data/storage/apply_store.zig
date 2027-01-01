@@ -2454,12 +2454,10 @@ pub const ApplyStore = struct {
     }
 
     pub fn observeBatchAdmission(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64) !@import("../../storage/data_raft_projection_wire.zig").BatchAdmission {
-        const io = self.runtimeIo();
-        const shard = self.batchShard(group_id);
-        shard.mutex.lockUncancelable(io);
-        defer shard.mutex.unlock(io);
-        try self.requireTransitionReadyLocked(shard, group_id);
-        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return .{};
+        // Admission reads one published prefix. An append can prepare the
+        // next prefix concurrently. Replacement still fences the store.
+        const group_store = (try self.pinPublishedGroup(group_id)) orelse return .{};
+        defer self.releaseSnapshotReader(group_id);
         return try shard_state_store.observeBatchAdmission(&group_store.store, alloc, group_id);
     }
 
@@ -6734,8 +6732,14 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         const during = try reopened.installedStatementRouteBytes(alloc, 91);
         defer alloc.free(during);
         try std.testing.expectEqualSlices(u8, persisted, during);
+        var row_admission = try reopened.observeBatchAdmission(alloc, 91);
+        defer row_admission.deinit(alloc);
+        try std.testing.expectEqual(try reopened.raftBatchProtocolVersionForRequest(91), row_admission.protocol_version);
+        try std.testing.expect(!stripe.snapshot_readers.contains(91));
+        try std.testing.expectError(error.SplitSourceProjectionNotReady, reopened.latestBatchForTransition(91));
         stripe.generation_preparations.getPtr(91).?.* = .replace;
         try std.testing.expectError(error.SplitSourceProjectionNotReady, reopened.installedStatementRouteBytes(alloc, 91));
+        try std.testing.expectError(error.SplitSourceProjectionNotReady, reopened.observeBatchAdmission(alloc, 91));
     }
     const direct = try reopened.installedStatementRoute(alloc, 91);
     defer direct.deinit();
