@@ -2173,7 +2173,7 @@ pub const Runtime = struct {
             }
             header_count = try self.execution.routing.appendHeaders(&header_storage, header_count);
             const headers = header_storage[0..header_count];
-            return capability_cache.getOrDiscoverWithContext(
+            const lease = capability_cache.getOrDiscoverLeaseWithContext(
                 http,
                 endpoint,
                 cfg.model orelse "",
@@ -2182,8 +2182,9 @@ pub const Runtime = struct {
                 self.execution.waitContext(),
             ) catch |err| switch (err) {
                 error.OutOfMemory => return err,
-                else => null,
+                else => return null,
             };
+            return readerPlanningCapabilities(lease);
         }
         const local = self.antfly_provider orelse return null;
         const capabilities = (try self.linkedModelCapabilities(alloc, local, cfg.model orelse "", .read)) orelse return null;
@@ -4298,13 +4299,24 @@ pub const Runtime = struct {
         return try encodeImageResults(alloc, if (request.reader_task == .detect) .detect else .read, request.content_type, results);
     }
 
+    fn leaseExecutionRevision(lease: remote_capabilities.CapabilityLease) ?[32]u8 {
+        if (lease.routing_token == null or lease.descriptor_revision == null) return null;
+        return (lease.capabilities orelse return null).model_revision;
+    }
+
+    fn readerPlanningCapabilities(lease: remote_capabilities.CapabilityLease) ?inference_work.InferenceCapabilities {
+        var capabilities = lease.capabilities orelse return null;
+        // A direct HTTP catalog can advertise a receipt without a routing
+        // lease. Keep render-ahead, but don't crop and then discard a window
+        // for a speculative call that cannot establish execution identity.
+        // Dispatch independently rechecks the actual request-shaped lease.
+        capabilities.model_revision = leaseExecutionRevision(lease);
+        return capabilities;
+    }
+
     fn recordLeaseExecution(self: *Runtime, lease: remote_capabilities.CapabilityLease) !void {
         const identity = self.model_execution_identity orelse return;
-        const revision = if (lease.routing_token != null and lease.descriptor_revision != null)
-            if (lease.capabilities) |cap| cap.model_revision else null
-        else
-            null;
-        try identity.record(revision);
+        try identity.record(leaseExecutionRevision(lease));
     }
 
     fn appleReaderOptions(self: *Runtime) !readers.RemoteOptions {
@@ -11847,9 +11859,13 @@ test "index document checkpoint producer execution identity rejects missing fenc
         .capabilities = .{ .model_revision = @splat(1), .model_revision_pinning = true, .task = .read, .input_modalities = .{ .image = true }, .input_granularity = .page, .output = .read_result },
     };
     // A catalog support bit without the actual enforced lease is insufficient.
+    const plan = Runtime.readerPlanningCapabilities(lease).?;
+    try std.testing.expect(plan.model_revision == null and plan.input_modalities.image);
     try std.testing.expectError(error.ModelExecutionIdentityUnavailable, runtime.recordLeaseExecution(lease));
     lease.routing_token = try remote_capabilities.RoutingToken.init("route");
+    try std.testing.expect(Runtime.readerPlanningCapabilities(lease).?.model_revision == null);
     lease.descriptor_revision = try remote_capabilities.CapabilityRevision.init("1111111111111111111111111111111111111111111111111111111111111111");
+    try std.testing.expectEqual(identity.expected, Runtime.readerPlanningCapabilities(lease).?.model_revision);
     try runtime.recordLeaseExecution(lease);
     lease.capabilities.?.model_revision = @splat(2);
     try std.testing.expectError(error.ModelExecutionRevisionChanged, runtime.recordLeaseExecution(lease));

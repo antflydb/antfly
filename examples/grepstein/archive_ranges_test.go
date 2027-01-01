@@ -22,10 +22,12 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -147,6 +149,65 @@ func TestArchiveInterruptedWaveCleanup(t *testing.T) {
 		if parts[0].start != 600 || parts[0].end != 768 || parts[1].path != filepath.Join(dir, entries[0].Name()) {
 			t.Fatalf("resume shifted checkpoints: %v", parts)
 		}
+	}
+}
+
+func TestArchiveRejectsUnrelatedScratch(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "scratch")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(dir, "unrelated")
+	if err := os.WriteFile(foreign, []byte("keep me"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := resumeArchiveRanges(dir, 0, 256, 256); err == nil {
+		t.Fatal("unexpected files must not be discarded on restart")
+	}
+	if b, err := os.ReadFile(foreign); err != nil || string(b) != "keep me" {
+		t.Fatal("unexpected file removed", err)
+	}
+	alias := filepath.Join(parent, "link")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Skip(err)
+	}
+	if err := resumeArchiveRanges(alias, 0, 256, 256); err == nil {
+		t.Fatal("expected a private directory")
+	}
+}
+
+func TestArchiveRangeRejectionWinsOverConcurrentThrottle(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "prefix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	var calls atomic.Int32
+	ready := make(chan struct{})
+	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if calls.Add(1) > 2 {
+			return nil, fmt.Errorf("unexpected retry")
+		}
+		response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}
+		if r.Header.Get("Range") == "bytes=0-63" {
+			<-ready
+			response.StatusCode = http.StatusTooManyRequests
+			response.Header.Set("Retry-After", "120")
+		} else {
+			close(ready)
+			// Reproduce a response arriving just after the throttle.
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+				return nil, io.ErrUnexpectedEOF
+			}
+		}
+		return response, nil
+	})}
+	err = appendArchiveRanges(client, file, "https://example.test/archive", 0, 128, 2, 64)
+	if err == nil || !strings.Contains(err.Error(), "rejected archive range") || calls.Load() != 2 {
+		t.Fatalf("lost concurrent range rejection: %v (%d requests)", err, calls.Load())
 	}
 }
 

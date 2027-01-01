@@ -207,22 +207,48 @@ func resumeArchiveRanges(dir string, offset, size, chunkSize int64) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	keep := archiveWave(dir, offset, size, chunkSize, maxArchiveStreams)
+	return pruneArchiveRanges(dir, archiveWave(dir, offset, size, chunkSize, maxArchiveStreams))
+}
+
+// Only discard files owned by this transfer. A complete or single-stream
+// resume can also encounter a leftover directory, without entering fetch.
+func pruneArchiveRanges(dir string, keep []archiveRange) error {
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) && len(keep) == 0 {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("expected archive scratch directory at %s", dir)
+	}
 	f, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	for {
-		names, err := f.Readdirnames(64)
+		entries, err := f.ReadDir(64)
 		if err == io.EOF {
+			if len(keep) == 0 {
+				return os.Remove(dir)
+			}
 			return nil
 		}
 		if err != nil {
 			return err
 		}
 	entries:
-		for _, name := range names {
+		for _, entry := range entries {
+			name := entry.Name()
+			left, right, ok := strings.Cut(name, "-")
+			start, err1 := strconv.ParseInt(left, 10, 64)
+			end, err2 := strconv.ParseInt(right, 10, 64)
+			if !ok || err1 != nil || err2 != nil || start < 0 || start >= end || end-start > archiveRangeSize ||
+				name != fmt.Sprintf("%d-%d", start, end) || !entry.Type().IsRegular() {
+				return fmt.Errorf("unexpected archive checkpoint %q", name)
+			}
 			for _, part := range keep {
 				if name == filepath.Base(part.path) {
 					continue entries
@@ -249,15 +275,11 @@ func appendArchiveRanges(client *http.Client, file *os.File, source string, offs
 		// and leaving all verified parts available to the operator.
 		for attempt := 0; ; attempt++ {
 			group, ctx := errgroup.WithContext(context.Background())
-			waits := make([]time.Duration, len(batch))
+			var results [maxArchiveStreams]error
 			for i, part := range batch {
 				group.Go(func() error {
-					err := part.fetch(ctx, client, source, size)
-					var throttle *rangeThrottle
-					if errors.As(err, &throttle) {
-						waits[i] = throttle.wait
-					}
-					return err
+					results[i] = part.fetch(ctx, client, source, size)
+					return results[i]
 				})
 			}
 			err := group.Wait()
@@ -269,8 +291,17 @@ func appendArchiveRanges(client *http.Client, file *os.File, source string, offs
 				return err
 			}
 			delay := time.Second << attempt
-			for _, wait := range waits {
-				delay = max(wait, delay)
+			// Wait returns only the first error. A concurrent rejection
+			// or disk error must still stop the transfer, even when the
+			// throttle won the race to cancel the other requests.
+			for _, result := range results[:len(batch)] {
+				switch {
+				case result == nil, errors.Is(result, context.Canceled):
+				case errors.As(result, &throttle):
+					delay = max(throttle.wait, delay)
+				default:
+					return result
+				}
 			}
 			if attempt >= 2 || delay > time.Minute {
 				return &rangeThrottle{delay}
