@@ -241,7 +241,11 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
     root = Path(__file__).resolve().parents[1]
     ladder = (root / "scripts/ci/zig-statement-ladder.sh").read_text()
     workflow = (root / ".github/workflows/zig-tests.yml").read_text()
-    for owner in ("admission-api-test", "antfly-retrieval-test"):
+    for owner in (
+        "admission-api-test",
+        "antfly-agent-generation-test",
+        "antfly-retrieval-test",
+    ):
         assert f"zig build {owner} " in workflow
         assert f'"${{build[@]}}" {owner} "${{flags[@]}}"' in ladder
     invocation = ladder.split('"${build[@]}" antfly-retrieval-test ', 1)[1].split(
@@ -253,11 +257,18 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
         "retained read client search cohort reuses local admission only before pinning"
     )
     embedding = "semantic query planning reuses equivalent embeddings across tables and isolates principals"
+    generation = (
+        "httpx agent generation queue releases revoked sources before dispatch",
+        "httpx agent generation queue returns permits on timeout cancellation and shutdown",
+        "httpx agent generation never offers replay after a previous model submission",
+        "httpx agent generation requires readmission after a producer changes",
+    )
     providers = (
         "retrieval agent revocation while a sink blocks stops further events",
         "retrieval agent revocation stops remote query, tree and web tools before handoff",
         "retrieval agent revocation takes precedence over failed model and owner calls",
-        "retrieval agent sse reports generator disconnects in model-directed rounds",
+        "research agent request cancellation supersedes queued provider refusal",
+        "retrieval agent sse distinguishes unsent overload from generator transport failures",
         "research agent revocation stops report generation on first pass and model fallback",
         "research job store survives reopen and recovers interrupted attempts",
     )
@@ -273,7 +284,8 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
     for name in providers:
         assert name in migration.AUTHORIZATION_TESTS
         assert name.startswith(prefixes), name
-    for name in (close, admission, embedding, *providers):
+    assert set(generation) <= set(migration.AUTHORIZATION_TESTS)
+    for name in (close, admission, embedding, *providers, *generation):
         incomplete = "".join(row for key, row in checks.items() if key != name)
         with pytest.raises(ValueError, match=name):
             gate.engine_checks(
