@@ -1320,6 +1320,7 @@ fn transient(err: anyerror) bool {
         // the last checkpoint so a later explicit advance can retry it.
         error.ConnectionRefused,
         error.GeneratorConnectionRefused,
+        error.GeneratorOutboundOverloaded,
         error.RateLimit,
         error.GenerationCapacityUnavailable,
         error.GenerateRequestFailed,

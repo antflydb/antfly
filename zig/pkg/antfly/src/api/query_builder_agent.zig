@@ -2727,6 +2727,8 @@ test "query builder incomplete generation and transport failures remain terminal
         .{ error.InferenceOutputIncomplete, error.InferenceOutputIncomplete },
         .{ error.ConnectionRefused, error.GeneratorConnectionRefused },
         .{ error.ConnectionResetByPeer, error.GeneratorTransportFailure },
+        .{ error.ConcurrencyUnavailable, error.GeneratorTransportFailure },
+        .{ error.GeneratorOutboundOverloaded, error.GeneratorOutboundOverloaded },
         .{ error.Timeout, error.Timeout },
         .{ error.Cancelled, error.Cancelled },
         .{ error.GenerationCapacityUnavailable, error.GenerationCapacityUnavailable },

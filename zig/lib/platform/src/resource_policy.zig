@@ -42,6 +42,13 @@ pub const InferenceMemory = struct {
 pub const Admission = struct {
     max_concurrent_requests: u32 = 32,
 };
+pub const QueryAdmission = struct {
+    max_concurrent_requests: u32 = 32,
+    /// Zero sizes active generation from the effective CPU quota.
+    max_concurrent_generations: u32 = 0,
+    /// Omission covers the rest of the query budget. Zero disables waiting.
+    max_queued_generations: ?u32 = null,
+};
 pub const InferenceAdmission = struct {
     max_concurrent_requests: u32 = 32,
     /// Null derives work capacity from concurrency; zero disables weighted accounting.
@@ -104,7 +111,7 @@ pub const GraphLimits = struct {
 pub const Resources = struct {
     memory: Memory = .{},
     query: struct {
-        admission: Admission = .{},
+        admission: QueryAdmission = .{},
         request_limits: struct { graph: GraphLimits = .{} } = .{},
     } = .{},
     write: struct {
@@ -117,6 +124,7 @@ pub const Resources = struct {
     } = .{},
 
     pub fn validate(self: @This()) !void {
+        if (self.query.admission.max_concurrent_generations > 256) return error.InvalidQueryAdmission;
         try self.query.request_limits.graph.validate();
         try self.inference.request_limits.validate();
     }
@@ -130,6 +138,22 @@ pub const Resources = struct {
         return parsed.value;
     }
 };
+
+test "agent generation admission is independent of query and write capacity" {
+    const a = std.testing.allocator;
+    var tree = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"query":{"admission":{"max_concurrent_requests":512,"max_concurrent_generations":24,"max_queued_generations":0}}}
+    , .{});
+    defer tree.deinit();
+    const policy = try Resources.parse(a, tree.value);
+    try std.testing.expectEqual(512, policy.query.admission.max_concurrent_requests);
+    try std.testing.expectEqual(24, policy.query.admission.max_concurrent_generations);
+    try std.testing.expectEqual(@as(?u32, 0), policy.query.admission.max_queued_generations);
+    try std.testing.expectEqual(16, policy.write.admission.max_concurrent_requests);
+    var invalid = policy;
+    invalid.query.admission.max_concurrent_generations = 257;
+    try std.testing.expectError(error.InvalidQueryAdmission, invalid.validate());
+}
 
 fn rejectNull(value: std.json.Value) !void {
     if (value == .null) return error.InvalidInferenceConfig;

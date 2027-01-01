@@ -107,9 +107,14 @@ pub const TestServer = struct {
 
     /// Starts a test server bound to 127.0.0.1 on an OS-assigned port.
     pub fn start(allocator: Allocator, io: Io, routes: []const Route) !Self {
+        return startWithBacklog(allocator, io, routes, 8);
+    }
+
+    /// Size the listen backlog for fixtures that exercise concurrent connects.
+    pub fn startWithBacklog(allocator: Allocator, io: Io, routes: []const Route, backlog: u31) !Self {
         const addr = Address{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
         var listener = try TcpListener.initWithOptions(addr, io, .{
-            .kernel_backlog = 8,
+            .kernel_backlog = backlog,
             .reuse_address = true,
         });
         errdefer listener.deinit();
