@@ -692,6 +692,20 @@ def _record_mounted_root(request, volume, root):
 
 @pytest.fixture(params=("directory", "encrypted-raft", "encrypted-volume"))
 def derived_artifact_auth_api(request, monkeypatch, tmp_path):
+    yield from _derived_artifact_api(request, monkeypatch, tmp_path)
+
+
+@pytest.fixture(params=("encrypted-raft", "encrypted-volume", "encrypted-quepaxa"))
+def passage_artifact_api(request, monkeypatch, tmp_path, echo_generator):  # noqa: F811
+    # The server owns the connection. An agent request only selects the
+    # model and projected passage field, never a destination URL or key.
+    monkeypatch.delenv("ANTFLY_INFERENCE_API_KEY", raising=False)
+    yield from _derived_artifact_api(
+        request, monkeypatch, tmp_path, inference_api_url=echo_generator.url
+    )
+
+
+def _derived_artifact_api(request, monkeypatch, tmp_path, *, inference_api_url=None):
     if request.param == "directory":
         yield request.getfixturevalue("stateful_auth_api")
         return
@@ -715,6 +729,7 @@ def derived_artifact_auth_api(request, monkeypatch, tmp_path):
             backend="quepaxa",
             root_parent=tmp_path,
             protect_quepaxa_replica=True,
+            inference_api_url=inference_api_url,
         )
         try:
             api = _ReplicatedArtifactApi(cluster)
@@ -755,7 +770,9 @@ def derived_artifact_auth_api(request, monkeypatch, tmp_path):
             monkeypatch.setenv(f"ANTFLY_RAFT_{role}_KEYRING", str(ring))
 
         monkeypatch.setenv("ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE", secrets.token_hex(16))
-        server = SplitAuthServer(binary, "127.0.0.1", 0)
+        server = SplitAuthServer(
+            binary, "127.0.0.1", 0, inference_api_url=inference_api_url
+        )
         try:
             api = _EncryptedArtifactApi(server)
             yield api
@@ -769,7 +786,13 @@ def derived_artifact_auth_api(request, monkeypatch, tmp_path):
 
     with encrypted_image("derived-artifacts") as volume, monkeypatch.context() as env:
         env.setenv("TMPDIR", str(volume))
-        server = SplitAuthServer(binary, "127.0.0.1", 0, root_parent=volume)
+        server = SplitAuthServer(
+            binary,
+            "127.0.0.1",
+            0,
+            root_parent=volume,
+            inference_api_url=inference_api_url,
+        )
         try:
             _record_mounted_root(request, volume, server._server.root)
             yield AuthApi(server.api_url, server)
@@ -8292,6 +8315,128 @@ def _exercise_retrieval_revocation(
             for stream in (False, True):
                 check_change("membership", join_role, leave_role, stream)
                 assert api.get(roles) == []
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_passage_generation_rechecks_source_grant(
+    request,
+    passage_artifact_api,
+    echo_generator,  # noqa: F811 - shared with the server fixture
+):
+    api = passage_artifact_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.create_table("answers", {"num_shards": 1})
+    body = "Meet at the nebula station"
+    title = "Unselected passage metadata"
+    api.batch_write(
+        "answers",
+        {
+            "inserts": {"doc:a": {"title": title, "body": body}},
+            "sync_level": "full_index",
+        },
+    )
+    ingress = _retrieval_ingress(api)
+    reader = "passage_reader"
+    _create_user(ingress, reader, [("answers", "read")])
+    permissions = f"/auth/v1/users/{reader}/permissions"
+    revoke = threading.Event()
+    calls = []
+    answer = "Meet at the station"
+
+    def reply(payload):
+        # Do not retain payloads or credentials in the evidence.
+        module = payload["memory_module"]
+        assert module["model"] == "lab/m" and module["embedder"] == "lab/e"
+        assert module["passages"] == [{"id": "0", "text": body}]
+        assert title not in json.dumps(payload)
+        calls.append(revoke.is_set())
+        if revoke.is_set():
+            removed = ingress.request_raw(
+                "DELETE", permissions + "?resource=answers&resourceType=table"
+            )
+            assert removed.status_code == 204
+            ingress.post(
+                permissions,
+                {"resource": "answers", "resource_type": "table", "type": "read"},
+            )
+        return json.dumps(
+            {
+                "choices": [{"message": {"role": "assistant", "content": answer}}],
+                "memory_diagnostics": {
+                    "model": "lab/m",
+                    "embedder": "lab/e",
+                    "abstained": False,
+                },
+                "citations": [
+                    {
+                        "passage_id": "0",
+                        "start_byte": 12,
+                        "end_byte": 18,
+                        "text": "nebula",
+                    }
+                ],
+            }
+        ).encode()
+
+    echo_generator.reply = reply
+
+    def run(*, stream=False):
+        return requests.post(
+            ingress.url + "/agents/retrieval",
+            auth=(reader, reader),
+            json={
+                "query": "Where do we meet?",
+                "queries": [
+                    {
+                        "table": "answers",
+                        "full_text_search": {"query": "body:nebula"},
+                        "fields": ["body"],
+                        "limit": 1,
+                    }
+                ],
+                "stream": stream,
+                "generator": {"provider": "antfly", "model": "lab/g"},
+                "steps": {
+                    "generation": {
+                        "memory_module": {
+                            "model": "lab/m",
+                            "embedder": "lab/e",
+                            "field": "body",
+                            "read_mode": "auto",
+                            "max_tokens": 32,
+                        }
+                    }
+                },
+            },
+            timeout=30,
+        )
+
+    def check_answer(response):
+        assert response.status_code == 200, (
+            response.status_code,
+            echo_generator.errors,
+        )
+        result = response.json()
+        assert result["generation"] == answer
+        (citation,) = result["memory_citations"]
+        assert citation["field"] == "body" and citation["hit_index"] == 0
+        assert citation["text"] == "nebula"
+        assert (citation["start_byte"], citation["end_byte"]) == (12, 18)
+
+    check_answer(run())
+    revoke.set()
+    denied = run()
+    _assert_query_withheld(denied, [body, title, answer, "memory_citations"])
+    streamed = run(stream=True)
+    _assert_revoked_stream(streamed, ["doc:a"])
+    assert "event: memory_citations" not in streamed.text
+    assert answer not in streamed.text
+    revoke.clear()
+    fresh = run()
+    check_answer(fresh)
+    assert calls == [False, True, True, False]
+    assert not echo_generator.errors
+    _record_revocation(request, "passage-regrant", denied, streamed, fresh)
 
 
 @pytest.mark.e2e_resource("antfly_process")

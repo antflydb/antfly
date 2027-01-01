@@ -606,6 +606,7 @@ def derived_matrix(backend):
         f"{backend}-1",
         f"{backend}-3",
     )
+    replicated["passage_generation_rechecks_source_grant"] = (backend,)
     replicated["retrieval_rechecks_grant_before_retry_and_fallback"] = (backend,)
     replicated["lineage_wait_loses_admission"] = (
         f"regrant-{backend}",
@@ -1942,6 +1943,8 @@ def query_revocation_steps(test):
         return steps
     if name == "test_semantic_template_rechecks_grant_before_each_fetch":
         return {"template-fetch": ("403:200",)}
+    if name == "test_passage_generation_rechecks_source_grant":
+        return {"passage-regrant": ("403:200:200",)}
     if name == "test_retrieval_rechecks_grant_before_retry_and_fallback":
         return {
             "retry-regrant": denied,

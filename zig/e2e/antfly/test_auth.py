@@ -383,10 +383,23 @@ class StandaloneAuthServer:
 
 class SplitAuthServer:
     def __init__(
-        self, binary: str, host: str, port: int, *, root_parent: Path | None = None
+        self,
+        binary: str,
+        host: str,
+        port: int,
+        *,
+        root_parent: Path | None = None,
+        inference_api_url: str | None = None,
     ):
         self._server = StatefulAntflyServer(
-            binary, host, port, auth_enabled=True, root_parent=root_parent
+            binary,
+            host,
+            port,
+            auth_enabled=True,
+            root_parent=root_parent,
+            data_config={"inference": {"api_url": inference_api_url}}
+            if inference_api_url
+            else None,
         )
         self.url = self._server.url
         self.api_url = self._server.api_url

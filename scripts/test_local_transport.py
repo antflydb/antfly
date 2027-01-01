@@ -3777,9 +3777,9 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-peer-recovery", 5, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 7, {"antfly", "haproxy", "openssl"}),
         ("standby-tls", 2, {"antfly", "haproxy", "openssl"}),
-        ("encrypted-quepaxa-derived-grants", 50, {"antfly"}),
-        ("encrypted-raft-derived-grants", 45, {"antfly"}),
-        ("encrypted-derived-grants", 29, {"antfly"}),
+        ("encrypted-quepaxa-derived-grants", 51, {"antfly"}),
+        ("encrypted-raft-derived-grants", 46, {"antfly"}),
+        ("encrypted-derived-grants", 30, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
         ("encrypted-replica-recovery", 86, {"antfly"}),
@@ -7589,6 +7589,38 @@ def test_standby_requires_exact_warm_page_recovery_sequence(tmp_path, change):
         marker.set("value", f"{test}:{codes}")
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="invalid query revocation"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("focus,backend", local.DERIVED_BACKENDS.items())
+@pytest.mark.parametrize(
+    "change", ["missing", "wrong-origin", "stale-answer", "no-fresh-read"]
+)
+def test_passage_citations_require_source_revocation_and_fresh_read(
+    tmp_path, focus, backend, change
+):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[focus]
+    name = f"test_passage_generation_rechecks_source_grant[{backend}]"
+    selected = f"test_context_sources_auth.py::{name}"
+    assert selected in local.expected_cases(matrix)
+    suite = results(
+        path, local.expected_cases(matrix), volume=focus == local.DERIVED_FOCUS
+    )
+    _, evidence = local.verify_results(path, matrix)
+    assert evidence["query_revocation"][selected]["passage-regrant"] == [403, 200, 200]
+    case = next(c for c in suite if c.get("name") == name)
+    props = case.find("properties")
+    receipt = props.find("property[@name='query_revocation.passage-regrant']")
+    if change == "missing":
+        props.remove(receipt)
+    elif change == "wrong-origin":
+        receipt.set("value", "other:403:200:200")
+    else:
+        codes = "200:200:200" if change == "stale-answer" else "403:200:403"
+        receipt.set("value", f"{name}:{codes}")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="query revocation"):
         local.verify_results(path, matrix)
 
 

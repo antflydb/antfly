@@ -2807,6 +2807,7 @@ class ThreeByThreeBackupCluster:
         data_voters: int | None = None,
         document_artifacts=None,
         inference_config=None,
+        inference_api_url: str | None = None,
         native_secret_key=None,
         quorum_ranked_sql=False,
         repair_failed_stores: bool = False,
@@ -2833,6 +2834,7 @@ class ThreeByThreeBackupCluster:
         self.default_shards_per_table = default_shards_per_table
         self.document_artifacts = document_artifacts
         self.inference_config = inference_config
+        self.inference_api_url = inference_api_url
         self.native_secret_key = native_secret_key
         if auth_enabled is not None:
             self.auth_enabled = auth_enabled
@@ -3026,6 +3028,8 @@ class ThreeByThreeBackupCluster:
             "default_shards_per_table": self.default_shards_per_table,
             **shard_allocation,
         }
+        if self.inference_api_url:
+            config["inference"] = {"api_url": self.inference_api_url}
         if self.inference_config is not None:
             config["connections"].update(self.inference_config["connections"])
             config["secrets"] = self.inference_config["secrets"]
