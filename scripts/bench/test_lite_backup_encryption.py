@@ -817,6 +817,16 @@ def test_cold_reader_runs_fingerprinted_sdk(
     original_measure, original_scan = bench.measure, bench.subprocess.check_output
     readers = []
 
+    def sample(seconds, ms):
+        return {
+            "latency_samples": 1,
+            "queries_per_second": 1 / seconds,
+            "first_query_ms": ms,
+            "p50_ms": ms,
+            "p95_ms": ms,
+            "p99_ms": ms,
+        }
+
     def measure(command, *, env=None, stdout=None):
         if "--index-worker" not in command:
             return original_measure(command)
@@ -826,8 +836,8 @@ def test_cold_reader_runs_fingerprinted_sdk(
             "verified_index_segments": 1,
             "first_batch_seconds": 0.01,
             "repeat_batch_seconds": 0.005,
-            "first_pass": {"latency_samples": 1, "p95_ms": 9},
-            "repeat_pass": {"latency_samples": 1, "p95_ms": 4},
+            "first_pass": sample(0.01, 9),
+            "repeat_pass": sample(0.005, 4),
         }
         if incomplete and len(readers) == 3:
             del receipt[incomplete]

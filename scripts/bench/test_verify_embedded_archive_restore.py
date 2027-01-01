@@ -208,6 +208,37 @@ def test_mixed_index_measurement_needs_both_readers(tmp_path):
         audit.verify(**save(tmp_path, pair))
 
 
+def test_indexed_cold_copy_needs_populated_segments_on_both_readers(tmp_path):
+    pair = reports(indexed=True)
+    for reader in (pair["restore"], pair["restore"]["cold_reopen"]):
+        reader["segments"] = [0]
+    with pytest.raises(ValueError, match="text segment"):
+        audit.verify(**save(tmp_path, pair))
+
+
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize("phase", ["first_pass", "repeat_pass"])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("queries_per_second", 1),
+        ("queries_per_second", True),
+        ("first_query_ms", 10),
+        ("p50_ms", 1.4),
+        ("p99_ms", 1.1),
+        ("p99_ms", None),
+    ],
+)
+def test_reader_query_claims_must_match_their_own_batch(
+    tmp_path, cold, phase, field, value
+):
+    pair = reports(indexed=True)
+    reader = pair["restore"]["cold_reopen"] if cold else pair["restore"]
+    reader["terms_search"][phase][field] = value
+    with pytest.raises(ValueError, match="search"):
+        audit.verify(**save(tmp_path, pair))
+
+
 def test_zero_peak_growth_and_retries_are_valid(tmp_path):
     pair = reports()
     report = pair["restore"]
