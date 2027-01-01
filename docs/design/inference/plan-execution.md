@@ -25603,27 +25603,35 @@ run was not timing-gated. For reference only: the GB10's CUDA fit of its
 own export took 15.0 to 16.3 s in the shared correctness lane, which is
 not a timing.
 
-**Tests** (on 3bb0b18168, plan-2106 ce44212284 merged):
+**Tests.** Final head d125a1ba1e (plan-2106 f6e26831ef merged):
 
-- `zig build check -Dstrip=true` passes on macOS and, on the GB10, with
-  and without `-Dcuda=true`.
+- `zig build check -Dstrip=true` passes on the GB10 with and without
+  `-Dcuda=true`. On macOS it passed on 83cdb91410; for the final head, see
+  the hand-back.
 - CUDA, GB10, Debug, `-Dtest-architectures=gpt`, shared lane,
-  `ANTFLY_TEST_CUDA_REPEAT=1`. The filters were the restore round's, plus
-  "native checkpoint exact host plan", "device clone" and "checkpoint
-  shadow provisioning". On 83cdb91410: 200 selected, 166 passed, 32
-  skipped, 2 failed. The two failures were one test, the `initEmpty`
-  precondition (item 6). Peak 0.62 GB RSS. See the commit list for the
-  rerun on the fix.
-- Metal, stinkbug, Debug, `-Dtest-architectures=gpt`, on 3bb0b18168: 193
-  selected, 166 passed, 27 skipped, 0 failed. Peak 0.23 GB RSS. Filters:
-  "attention match", "attention_match", "checkpoint request admission",
-  "checkpoint shadow", "native checkpoint exact host plan", "device
-  clone", "Metal KV hook", "Metal KV binding". They include the two new
-  host fitter tests (attention, summary and values against the reference
-  solver, and a full residual fit that keeps the same rows as the
-  reference with bias and values within 1e-6), the three Metal restore
-  tests, the host plan test (now run on host-fit builds) and the shadow
-  provisioning test.
+  `ANTFLY_TEST_CUDA_REPEAT=1`: 201 selected, 169 passed, 32 skipped, 0
+  failed. Peak 0.62 GB RSS. Filters: "attention match", "attention_match",
+  "checkpoint shadow", "checkpoint request admission", "request replay
+  reaches architecture capture", "planned prompt chunks", "plain steps
+  after a speculative", "decode state reserves KV ahead", "CUDA prefill KV
+  reservation", "native checkpoint exact host plan", "device clone". The
+  skips are Metal, PJRT and other families' tests. The first run, on
+  83cdb91410, failed two tests. One was the `initEmpty` precondition
+  (item 6). The other was "checkpoint shadow queries reject typed automatic
+  replay before reading source KV": the first version of the Metal gate
+  checked for a receiver before the replay guards. It now checks the
+  backend kind first, as before (d125a1ba1e).
+- Metal, stinkbug, Debug, `-Dtest-architectures=gpt`, on 6c0a5b6b0d (the
+  final head without d125a1ba1e, which only reorders CUDA-side
+  preconditions): 193 selected, 166 passed, 27 skipped, 0 failed. Peak
+  0.23 GB RSS. Filters: "attention match", "attention_match", "checkpoint
+  request admission", "checkpoint shadow", "native checkpoint exact host
+  plan", "device clone", "Metal KV hook", "Metal KV binding". They include
+  the two new host fitter tests and the three Metal restore tests. The host
+  fitter tests check attention, summary and values against the reference
+  solver, and run a full residual fit that keeps the reference's rows with
+  bias and values within 1e-6. The host plan test (now run on host-fit
+  builds) and the shadow provisioning test are in too.
 - `check_pruned_builds.sh` was not run. Both Macs were at or under their
   disk floors during this round, and glowworm's build slots were shared.
 
