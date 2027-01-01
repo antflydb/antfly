@@ -59,12 +59,16 @@ pub const Module = struct {
     /// step skipped, skipped steps) when every value of `checks` is finite;
     /// otherwise mark the step skipped. One block; no host value depends on
     /// the step, so a recorded launch serves every step.
-    pub fn gate(self: *Module, ctx: *Context, state: buffer.DeviceBuffer, checks: buffer.DeviceBuffer, check_count: u32) !void {
-        if (check_count == 0) return error.InvalidShape;
-        try buffer.validateRegions(2, .{ state, checks }, .{ 3 * 4, @as(usize, check_count) * 4 }, @splat(4), 0);
+    /// With `max_norm > 0` the first `norm_count` checks are gradient norms
+    /// and the gate also sets the step's gradient scale (state word 3).
+    pub fn gate(self: *Module, ctx: *Context, state: buffer.DeviceBuffer, checks: buffer.DeviceBuffer, check_count: u32, norm_count: u32, max_norm: f32) !void {
+        if (check_count == 0 or norm_count > check_count or !std.math.isFinite(max_norm) or max_norm < 0 or (max_norm > 0 and norm_count == 0)) return error.InvalidShape;
+        try buffer.validateRegions(2, .{ state, checks }, .{ 4 * 4, @as(usize, check_count) * 4 }, @splat(4), 0);
         var ptrs = [2]u64{ state.ptr, checks.ptr };
         var count = check_count;
-        var args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &count };
+        var norms = norm_count;
+        var bound = max_norm;
+        var args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &count, &norms, &bound };
         try self.program.init(ctx);
         try self.program.launch(ctx, .step_gate, 1, 1, 256, &args);
     }
@@ -76,7 +80,7 @@ pub const Module = struct {
         const bytes = tensors[0].len;
         if (bytes == 0 or bytes % 4 != 0 or bytes / 4 > std.math.maxInt(u32)) return error.InvalidShape;
         try buffer.validateRegions(4, tensors, @splat(bytes), @splat(4), 0);
-        _ = try buffer.validateRegion(state, 3 * 4, 4);
+        _ = try buffer.validateRegion(state, 4 * 4, 4);
         var ptrs = [5]u64{ tensors[0].ptr, tensors[1].ptr, tensors[2].ptr, tensors[3].ptr, state.ptr };
         var count: u32 = @intCast(bytes / 4);
         var scalars = [5]f32{ rate, config.beta1, config.beta2, config.eps, config.weight_decay };

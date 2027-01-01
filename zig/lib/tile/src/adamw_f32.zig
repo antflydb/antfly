@@ -51,12 +51,16 @@ pub const cuda_source =
     \\
     \\// Device-side optimizer status for a training step that reads nothing on the
     \\// host. state[0] counts applied updates (the Adam step), state[1] is 1 while
-    \\// the current step is skipped, state[2] counts skipped steps. The gate runs
-    \\// once per step before the updates: if every check value (gradient norms,
-    \\// per-row losses) is finite it advances the step, otherwise it marks the
-    \\// step skipped and the updates below leave every slot unchanged.
+    \\// the current step is skipped, state[2] counts skipped steps and state[3]
+    \\// holds the step's gradient scale (F32 bits). The gate runs once per step
+    \\// before the updates: if every check value (gradient norms, per-row losses)
+    \\// is finite it advances the step, otherwise it marks the step skipped and
+    \\// the updates below leave every slot unchanged. With max_norm > 0 the first
+    \\// norm_count checks are gradient norms: their FP64 root sum of squares
+    \\// above max_norm sets the scale to max_norm / norm, as the host clip does.
     \\extern "C" __global__ void antfly_adamw_f32_step_gate(
-    \\    unsigned* state, const float* checks, unsigned check_count
+    \\    unsigned* state, const float* checks, unsigned check_count,
+    \\    unsigned norm_count, float max_norm
     \\) {
     \\    __shared__ int finite;
     \\    if (threadIdx.x == 0) finite = 1;
@@ -66,6 +70,18 @@ pub const cuda_source =
     \\    }
     \\    __syncthreads();
     \\    if (threadIdx.x != 0) return;
+    \\    float scale = 1.0f;
+    \\    if (finite && max_norm > 0.0f) {
+    \\        double sum = 0.0;
+    \\        for (unsigned i = 0; i < norm_count; ++i) {
+    \\            const double norm = (double)checks[i];
+    \\            sum = __dadd_rn(sum, __dmul_rn(norm, norm));
+    \\        }
+    \\        const double total = __dsqrt_rn(sum);
+    \\        const double bound = (double)max_norm;
+    \\        if (total > bound) scale = (float)__ddiv_rn(bound, total);
+    \\    }
+    \\    state[3] = __float_as_uint(scale);
     \\    if (finite) {
     \\        state[0] += 1u;
     \\        state[1] = 0u;
@@ -77,9 +93,10 @@ pub const cuda_source =
     \\
     \\// antfly_adamw_f32_fused_moments with the step read from the gate's state:
     \\// the same arithmetic, so a planned step matches the host-stepped one bit
-    \\// for bit, and a recorded launch serves every step.
+    \\// for bit, and a recorded launch serves every step. A clipped step first
+    \\// scales the gradient with one rounded product and stores it back.
     \\extern "C" __global__ void antfly_adamw_f32_fused_moments_device_step(
-    \\    float* weights, const float* gradients, float* means, float* variances,
+    \\    float* weights, float* gradients, float* means, float* variances,
     \\    unsigned count, float rate, float beta1, float beta2, float epsilon,
     \\    float decay, const unsigned* state
     \\) {
@@ -93,7 +110,12 @@ pub const cuda_source =
     \\    __syncthreads();
     \\    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     \\    if (i >= count) return;
-    \\    const float g = gradients[i];
+    \\    const float scale = __uint_as_float(state[3]);
+    \\    float g = gradients[i];
+    \\    if (scale != 1.0f) {
+    \\        g = __fmul_rn(g, scale);
+    \\        gradients[i] = g;
+    \\    }
     \\    const float square = g * g;
     \\    const float mean = __fmaf_rn(beta1, means[i], __fmaf_rn(-beta1, g, g));
     \\    const float variance = __fmaf_rn(beta2, variances[i], __fmaf_rn(-beta2, square, square));

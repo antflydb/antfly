@@ -721,8 +721,12 @@ pub fn main(init: std.process.Init) !void {
     defer source.deinit();
     const text = source.config.value.text_config;
     const runtime_start = now();
-    var ctx = try Context.initDefault();
-    defer ctx.deinit();
+    // The readout head runs on plans over this compute; the resident decoder
+    // shares its context.
+    const compute = try @import("ops/cuda/cuda_compute.zig").CudaCompute.create(a);
+    var compute_backend = compute.computeBackend();
+    defer compute_backend.deinit();
+    const ctx = &compute.ctx;
 
     var group = try parallel.Group.init(world, ctx.stream);
     defer if (group) |*active| active.deinit();
@@ -752,7 +756,7 @@ pub fn main(init: std.process.Init) !void {
         if (resident == null) {
             const start = now();
             const fast = ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
-            resident = try decoder.Decoder.load(a, &ctx, &source, .{
+            resident = try decoder.Decoder.load(a, ctx, &source, .{
                 .retain_raw_head = true,
                 .pack_attention_weights = fast and opts.targets == .head,
                 .training_graph = opts.targets == .all,
@@ -761,8 +765,9 @@ pub fn main(init: std.process.Init) !void {
             phases.model_load = elapsed(start);
         }
         const model = &resident.?;
-        var trainer = try training.Trainer.init(a, &ctx, &model.blas, try model.trainingHead(), text.hidden_size, text.unpadded_vocab_size, opts.rank, @max(maxRows(train), maxRows(eval)), text.final_logit_softcapping, opts.seed);
+        var trainer = try training.Trainer.init(a, ctx, &model.blas, try model.trainingHead(), text.hidden_size, text.unpadded_vocab_size, opts.rank, @max(maxRows(train), maxRows(eval)), text.final_logit_softcapping, opts.seed);
         defer trainer.deinit();
+        try trainer.enablePlan(a, compute);
         trainer.world = world;
         if (group) |*active| trainer.group = active;
         const hash_start = now();
@@ -774,10 +779,10 @@ pub fn main(init: std.process.Init) !void {
             if (world.size == 1) base_hash = prefix;
         }
         phases.digest_restore = elapsed(hash_start);
-        if (opts.targets == .head) return trainHead(fingerprint, a, init.io, opts, &ctx, model, &trainer, train, eval);
+        if (opts.targets == .head) return trainHead(fingerprint, a, init.io, opts, ctx, model, &trainer, train, eval);
         try trainFull(fingerprint, a, init.io, opts, model, &source, &trainer, train, eval, if (qualification) |*capture| capture else null, &base_hash, phases);
         if (!opts.more) return;
-        if (group) |*active| try active.agree(&ctx, @splat(0));
+        if (group) |*active| try active.agree(ctx, @splat(0));
         opts = try options(&args, model_dir);
         if (opts.targets != .all or opts.dataset_format != .chat) return error.UnsupportedTrainingControls;
         runtime_seconds = 0;

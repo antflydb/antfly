@@ -21786,6 +21786,9 @@ pub const TrainingReadoutKernels = struct {
     loss: *@import("softcapped_cross_entropy.zig").Module,
     math: *const @import("training_math.zig").Module,
     adamw: *@import("adamw_f32.zig").Module,
+    /// The data-parallel group `trainingAllReduceF32` averages over; null is
+    /// a rank running alone.
+    group: ?*@import("data_parallel.zig").Group = null,
 };
 
 /// Bind (or with null, unbind) the modules the frozen-readout training
@@ -21812,6 +21815,14 @@ fn trainingGemmF32Op(ctx: *anyopaque, request: *const ops.TrainingGemmRequest) a
         .zero => try kernels.loss.zeroF32(&self.ctx, output, std.math.cast(u32, try checkedMul(request.m, request.n)) orelse return error.InvalidShape),
         .weight_f32 => try kernels.blas.matmulF32WeightF32OutWithWorkspace(&self.ctx, output, trainingBuffer(request.lhs), trainingBuffer(request.rhs), workspace, request.m, request.k, request.n),
         .weight_bf16 => try kernels.blas.matmulBf16WeightF32Out(&self.ctx, output, trainingBuffer(request.lhs), trainingBuffer(request.rhs), workspace, request.m, request.k, request.n),
+        .accumulate => try kernels.loss.accumulateF32(&self.ctx, output, trainingBuffer(request.lhs), std.math.cast(u32, try checkedMul(request.m, request.n)) orelse return error.InvalidShape),
+        .input_gradient_bf16 => {
+            // The frozen projection's input VJP reads the upstream rounded to BF16.
+            const count = std.math.cast(u32, try checkedMul(request.m, request.n)) orelse return error.InvalidShape;
+            const rounded = try trainingBuffer(request.scratch orelse return error.InvalidShape).borrowRange(0, @as(usize, count) * 2);
+            try kernels.loss.convertF32(&self.ctx, rounded, trainingBuffer(request.lhs), count);
+            _ = try kernels.blas.matmulBf16WeightInputGradientF32OutWithTuning(&self.ctx, output, rounded, trainingBuffer(request.rhs), workspace, request.m, request.k, request.n, .{});
+        },
         .contract => {
             // linear_lora_f32.Lowering.contract.
             const stride = if (request.transpose_left) request.m else request.k;
@@ -21854,12 +21865,32 @@ fn trainingAdamWStepF32Op(ctx: *anyopaque, request: *const ops.TrainingAdamWStep
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const kernels = try trainingReadoutKernels(self);
     const state = trainingBuffer(request.state);
-    try kernels.adamw.gate(&self.ctx, state, trainingBuffer(request.checks), std.math.cast(u32, request.check_count) orelse return error.InvalidShape);
+    try kernels.adamw.gate(&self.ctx, state, trainingBuffer(request.checks), std.math.cast(u32, request.check_count) orelse return error.InvalidShape, std.math.cast(u32, request.norm_count) orelse return error.InvalidShape, request.max_norm);
     const config = @import("ml").graph.optimizers.AdamWConfig{ .beta1 = request.beta1, .beta2 = request.beta2, .eps = request.eps, .weight_decay = request.weight_decay };
     for (request.weights, request.grads, request.m, request.v) |w, g, m, v| {
         invalidateRmsQ8Mirror(tensorFromCt(w));
         try kernels.adamw.updateDeviceStep(&self.ctx, .{ trainingBuffer(w), trainingBuffer(g), trainingBuffer(m), trainingBuffer(v) }, state, request.rate, config);
     }
+}
+
+fn trainingAllReduceF32Op(ctx: *anyopaque, request: *const ops.TrainingAllReduceRequest) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const kernels = try trainingReadoutKernels(self);
+    const group = kernels.group orelse return;
+    // One NCCL group call on the compute stream, as `Group.average`; a CUDA
+    // graph capture records the collective, so a relaunched frame reduces
+    // again in the same order on every rank.
+    try group.begin();
+    {
+        errdefer group.end() catch {};
+        for (request.tensors) |tensor| {
+            const buffer = trainingBuffer(tensor);
+            invalidateRmsQ8Mirror(tensorFromCt(tensor));
+            if (buffer.len == 0 or buffer.len % 4 != 0) return error.InvalidShape;
+            try group.reduce(buffer.ptr, buffer.len / 4, .average);
+        }
+    }
+    try group.end();
 }
 
 fn synchronizeOp(ctx: *anyopaque) anyerror!void {
@@ -37287,6 +37318,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .trainingVocabularyLossF32 = &trainingVocabularyLossF32Op,
     .trainingNormsF32 = &trainingNormsF32Op,
     .trainingAdamWStepF32 = &trainingAdamWStepF32Op,
+    .trainingAllReduceF32 = &trainingAllReduceF32Op,
     .synchronize = &synchronizeOp,
     .subtract = &primSubtractOp,
     .divide = &primDivideOp,
