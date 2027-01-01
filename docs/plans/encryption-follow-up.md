@@ -33,8 +33,14 @@ error and release earlier pins, including the ranking snapshot when the
 parent filter is waiting. The [release contract](../../scripts/recovery/encryption_qualification.py)
 adds nine required results for analyzer admission, replay, highlight
 sources, statistics and sorting. The focused offline guards passed
-415 tests (log `6115e1ab7dff`). The native checks still need a log
-from this revision.
+415 tests (log `6115e1ab7dff`).
+
+The stripped Debug package from `1620962432` (CLI `736e869967a9`)
+completed all three focused builds with 354, 45 and 43 steps. The
+[log verifier](../../scripts/recovery/zig_evidence.py) found all 29 selected
+results, including the new analyzer checks and the shared batch replay
+regression (log `0260fbfb6428`). The enrichment suite had 695 passes,
+seven skips and no failures or leaks.
 
 The transport, [architecture](../../scripts/ci/test_zig_scratch_policy.py)
 and release guards passed 2,907 tests and 1,174 subtests (log
@@ -65,8 +71,21 @@ In the Raft replacement case, a survivor reported `NotLeader` during a
 status read. The [checkpoint client](../../zig/pkg/antfly/src/metadata/managed_checkpoint_client.zig)
 can repeat an unpinned internal roster inspection once within its original
 deadline. Operator requests and replacement writes do not get this retry.
-Three architecture checks and 56 subtests passed. Live qualification of
-the revised package is pending.
+Three architecture checks
+and 56 subtests passed (log `415f8d514031`). The first proof build
+failed because the operator test client exposes a narrower error set
+than the live catalog (log `ea5bb7d2d443`). The [correction](https://github.com/antflydb/antfly/commit/ed50866479)
+preserves that client's interface.
+
+The new stripped Debug CLI `39347131ab42` and library `f40c1f8f46d0`
+matched across both Macs. All 7,344 native input hashes matched
+`ed50866479` (manifest `0855329d1a03`). The build completed 128 steps
+and passed 135 tests without skips or leaks (log `0af1b2ebd681`).
+The verifier confirmed the four selected results covering an internal
+inspection after a leadership change, terminal operator outcomes,
+checkpoint successor slots and catalog dispatch. The inspection tests
+cover a second refusal, lost authority, a changed operation and
+cancellation.
 
 The [updated archive benchmark](https://github.com/antflydb/antfly/commit/401d4102f5)
 preserves the staged manifest digest across a QuePaxa owner handoff,
@@ -74,8 +93,26 @@ checks the restore job identity and verifies each injected crash.
 All 122 offline benchmark tests passed on both Macs (logs `b0326a34f1f9`
 and `5b97a011413d`). The second host matched 660 recovery inputs and
 eight v0.3.12 public proof files in bundle `cea8932a82fe`. Discovery
-matched the 268 expected case names (digest `2b63837e48c0`). The earlier
-live archive runs below predate these checks.
+matched the 268 expected case names (digest `2b63837e48c0`).
+
+CLI `39347131ab42` passed the revised APFS benchmark on Raft and
+QuePaxa. Both used the same 24-row input (fixture digest `c3d892f80f5f`).
+Each backend restored its own snapshot from AFB and AFE. Both jobs in
+each pair matched the staged table manifest digest and portable bundle
+digest. The QuePaxa drill deliberately contacted a non-owner. Both jobs
+had exactly one refusal before admission and retained the original
+manifest pin. Each of the four restores verified 72 replica rows and 42
+encrypted stores after cold restart, including nine consensus journals.
+Offline review matched the report digests and reconciled the six
+process memory samples with the combined server peak.
+
+| Backend | Report SHA-256 prefix | Encrypted archive | Plaintext bundle |
+| --- | --- | ---: | ---: |
+| Raft | `b62b4506c672` | 64,906 bytes | 64,570 bytes |
+| QuePaxa with owner reselection | `ef847bb0c865` | 64,902 bytes | 64,566 bytes |
+
+These single-trial Debug runs verify recovery. Use the stripped
+ReleaseFast package for the larger workloads and repeated measurements.
 
 ### Results before #2358
 
