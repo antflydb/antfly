@@ -3683,7 +3683,10 @@ test "plan compute asks state-dependent optional entries every time" {
 test "plan compute represents the training optimizer entries" {
     // Every optimizer entry is a plan operation: the writes are deferred
     // effects and the sum of squares an eager readback.
-    inline for (.{ "trainingFreshF32", "trainingAccumulateF32", "trainingAdamWManyF32", "trainingAccumulateIntoManyF32", "trainingAdamWIntoManyF32", "trainingSumSquaresManyF32", "trainingGemmF32", "trainingVocabularyLossF32", "trainingNormsF32", "trainingAdamWStepF32", "trainingAllReduceF32" }) |name| {
+    // The resident programs' entries too: a caller's control is a `.control`
+    // operand, the primitive's request a tagged union, the norm and
+    // validation inputs records.
+    inline for (.{ "trainingFreshF32", "trainingAccumulateF32", "trainingAdamWManyF32", "trainingAccumulateIntoManyF32", "trainingAdamWIntoManyF32", "trainingSumSquaresManyF32", "trainingGemmF32", "trainingVocabularyLossF32", "trainingNormsF32", "trainingAdamWStepF32", "trainingAllReduceF32", "residentTrainingPrimitive", "residentTrainingInstruction", "snapshotTensorShape", "residentTrainingNorm", "residentTrainingValidate", "boundaryDownload", "elementwiseLossGradient", "consistencyLossGradient", "listwiseLossGradient", "recordLossGradient" }) |name| {
         inline for (compute.unsupported_entries) |entry_name| {
             if (comptime std.mem.eql(u8, name, entry_name)) @compileError("unsupported plan entry: " ++ name);
         }

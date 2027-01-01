@@ -3480,7 +3480,20 @@ pub const PlanCompute = struct {
                 }
                 w.writeAll("}");
             },
-            .passthrough, .hidden => {},
+            .variant => switch (value.*) {
+                inline else => |payload, tag| {
+                    w.print("{s}{{", .{@tagName(tag)});
+                    inline for (@typeInfo(@TypeOf(payload)).@"struct".field_names, @typeInfo(@TypeOf(payload)).@"struct".field_types, 0..) |field_name, field_type, i| {
+                        if (i > 0) w.writeAll(" ");
+                        w.print("{s}=", .{field_name});
+                        describeOperand(self, w, field_type, @field(payload, field_name));
+                    }
+                    w.writeAll("}");
+                },
+            },
+            .records => w.print("[{d}r]", .{value.len}),
+            .host_out => w.print("out[{d}]", .{value.len}),
+            .control, .passthrough, .hidden => {},
         }
     }
 
@@ -3569,7 +3582,16 @@ fn containsPointer(comptime T: type) bool {
     };
 }
 
-const ParamKind = enum { tensor, opt_tensor, tensors, opt_tensors, plain, slice, opt_slice, request, passthrough, hidden };
+const ParamKind = enum { tensor, opt_tensor, tensors, opt_tensors, plain, slice, opt_slice, request, variant, records, control, host_out, passthrough, hidden };
+
+/// A mutable slice of plain values the entry writes for the host (a
+/// download's destination): the call answers the host, so it runs at once.
+fn isHostOut(comptime T: type) bool {
+    const info = @typeInfo(T);
+    return info == .pointer and info.pointer.size == .slice and !info.pointer.attrs.@"const" and !containsPointer(info.pointer.child);
+}
+
+const Control = @import("../execution_control.zig").InferenceExecutionControl;
 
 fn isPlainSlice(comptime T: type) bool {
     const info = @typeInfo(T);
@@ -3586,8 +3608,72 @@ fn paramKind(comptime T: type) ParamKind {
     if (isPlainSlice(T)) return .slice;
     if (@typeInfo(T) == .optional and isPlainSlice(@typeInfo(T).optional.child)) return .opt_slice;
     if (T == std.mem.Allocator) return .passthrough;
+    // A caller's cancellation control: a call that runs at once gets it; a
+    // deferred call runs under the wrapped backend's own control, as every
+    // other deferred entry does (the caller's may live on its stack).
+    if (T == ?Control) return .control;
+    if (isHostOut(T)) return .host_out;
     if (isRequest(T)) return .request;
+    if (isVariant(T)) return .variant;
+    if (isRecords(T)) return .records;
     return .hidden;
+}
+
+/// A request passed by const pointer to a tagged union whose every payload
+/// is a request struct (`resident_training.Request`): the active payload is
+/// walked like a request's fields.
+fn isVariant(comptime T: type) bool {
+    @setEvalBranchQuota(200_000);
+    const info = @typeInfo(T);
+    if (info != .pointer or info.pointer.size != .one or !info.pointer.attrs.@"const") return false;
+    const U = info.pointer.child;
+    if (@typeInfo(U) != .@"union" or @typeInfo(U).@"union".tag_type == null) return false;
+    for (@typeInfo(U).@"union".field_types) |payload| {
+        if (@typeInfo(payload) != .@"struct" or !requestFields(payload)) return false;
+    }
+    return true;
+}
+
+/// A const slice of plain records whose fields are tensors or plain values
+/// (`resident_training.NormInput`): copied, with each tensor translated.
+fn isRecords(comptime T: type) bool {
+    @setEvalBranchQuota(200_000);
+    const info = @typeInfo(T);
+    if (info != .pointer or info.pointer.size != .slice or !info.pointer.attrs.@"const") return false;
+    const S = info.pointer.child;
+    if (@typeInfo(S) != .@"struct") return false;
+    for (@typeInfo(S).@"struct".field_types) |field_type| switch (fieldKind(field_type)) {
+        .tensor, .opt_tensor, .plain => {},
+        else => return false,
+    };
+    return true;
+}
+
+fn requestFields(comptime S: type) bool {
+    for (@typeInfo(S).@"struct".field_types) |field_type| switch (fieldKind(field_type)) {
+        .hidden, .passthrough, .request, .variant, .records => return false,
+        else => {},
+    };
+    return true;
+}
+
+/// A request or variant whose fields write host memory: it runs at once.
+fn requestWritesHost(comptime T: type) bool {
+    const S = @typeInfo(T).pointer.child;
+    if (@typeInfo(S) == .@"union") {
+        for (@typeInfo(S).@"union".field_types) |payload| if (requestWritesHost(*const payload)) return true;
+        return false;
+    }
+    for (@typeInfo(S).@"struct".field_types) |field_type| if (fieldKind(field_type) == .host_out) return true;
+    return false;
+}
+
+/// Copy `value` (a variant's payload or a record) with each field mapped by
+/// `map(field_type, field)`, which may fail.
+fn mapFields(comptime S: type, value: S, context: anytype, comptime map: anytype) !S {
+    var out = value;
+    inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| @field(out, field_name) = try map(context, field_type, @field(value, field_name));
+    return out;
 }
 
 /// A request struct passed by const pointer whose fields are themselves
@@ -3595,6 +3681,10 @@ fn paramKind(comptime T: type) ParamKind {
 /// call is deferred, so the caller's struct need not outlive the call.
 fn requestHoldsTensor(comptime T: type) bool {
     const S = @typeInfo(T).pointer.child;
+    if (@typeInfo(S) == .@"union") {
+        for (@typeInfo(S).@"union".field_types) |payload| if (requestHoldsTensor(*const payload)) return true;
+        return false;
+    }
     for (@typeInfo(S).@"struct".field_types) |field_type| switch (fieldKind(field_type)) {
         .tensor, .opt_tensor, .tensors, .opt_tensors => return true,
         else => {},
@@ -3608,11 +3698,7 @@ fn isRequest(comptime T: type) bool {
     if (info != .pointer or info.pointer.size != .one or !info.pointer.attrs.@"const") return false;
     const S = info.pointer.child;
     if (@typeInfo(S) != .@"struct") return false;
-    for (@typeInfo(S).@"struct".field_types) |field_type| switch (fieldKind(field_type)) {
-        .hidden, .passthrough, .request => return false,
-        else => {},
-    };
-    return true;
+    return requestFields(S);
 }
 
 fn fieldKind(comptime T: type) ParamKind {
@@ -3620,6 +3706,8 @@ fn fieldKind(comptime T: type) ParamKind {
     if (T == ?CT) return .opt_tensor;
     if (T == []const CT) return .tensors;
     if (T == []const ?CT) return .opt_tensors;
+    if (T == ?Control) return .control;
+    if (isHostOut(T)) return .host_out;
     if (!containsPointer(T)) return .plain;
     if (isPlainSlice(T)) return .slice;
     if (@typeInfo(T) == .optional and isPlainSlice(@typeInfo(T).optional.child)) return .opt_slice;
@@ -3648,7 +3736,20 @@ fn isPlainStruct(comptime T: type) bool {
 /// its operands exist.
 fn hashShapeOperand(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
     switch (comptime paramKind(T)) {
-        .tensor, .passthrough, .hidden => {},
+        .tensor, .control, .passthrough, .hidden => {},
+        .host_out => hasher.update(std.mem.asBytes(&value.len)),
+        .variant => switch (value.*) {
+            inline else => |payload, tag| {
+                hasher.update(@tagName(tag));
+                inline for (@typeInfo(@TypeOf(payload)).@"struct".field_names, @typeInfo(@TypeOf(payload)).@"struct".field_types) |field_name, field_type| hashShapeOperand(hasher, field_type, @field(payload, field_name));
+            },
+        },
+        .records => {
+            hasher.update(std.mem.asBytes(&value.len));
+            for (value) |record| {
+                inline for (@typeInfo(@TypeOf(record)).@"struct".field_names, @typeInfo(@TypeOf(record)).@"struct".field_types) |field_name, field_type| hashShapeOperand(hasher, field_type, @field(record, field_name));
+            }
+        },
         .opt_tensor => hasher.update(&.{@intFromBool(value != null)}),
         .tensors => hasher.update(std.mem.asBytes(&value.len)),
         .opt_tensors => for (value) |maybe| hasher.update(&.{@intFromBool(maybe != null)}),
@@ -3690,7 +3791,20 @@ fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime op: Op, co
             const S = @typeInfo(T).pointer.child;
             inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, op, field_name, field_type, @field(value.*, field_name));
         },
-        .passthrough, .hidden => {},
+        .variant => switch (value.*) {
+            inline else => |payload, tag| {
+                hasher.update(@tagName(tag));
+                inline for (@typeInfo(@TypeOf(payload)).@"struct".field_names, @typeInfo(@TypeOf(payload)).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, op, field_name, field_type, @field(payload, field_name));
+            },
+        },
+        .records => {
+            hasher.update(std.mem.asBytes(&value.len));
+            for (value) |record| {
+                inline for (@typeInfo(@TypeOf(record)).@"struct".field_names, @typeInfo(@TypeOf(record)).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, op, path ++ "." ++ field_name, field_type, @field(record, field_name));
+            }
+        },
+        .host_out => hasher.update(std.mem.asBytes(&value.len)),
+        .control, .passthrough, .hidden => {},
     }
 }
 
@@ -3741,6 +3855,21 @@ fn translateOperand(self: *PlanCompute, comptime T: type, value: T) !T {
             inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| @field(copy.*, field_name) = try translateOperand(self, field_type, @field(value.*, field_name));
             return copy;
         },
+        .variant => {
+            const U = @typeInfo(T).pointer.child;
+            const copy = try scratch.create(U);
+            switch (value.*) {
+                inline else => |payload, tag| copy.* = @unionInit(U, @tagName(tag), try mapFields(@TypeOf(payload), payload, self, translateOperand)),
+            }
+            return copy;
+        },
+        .records => {
+            const S = @typeInfo(T).pointer.child;
+            const list = try scratch.alloc(S, value.len);
+            for (list, value) |*slot, record| slot.* = try mapFields(S, record, self, translateOperand);
+            return list;
+        },
+        .control => return value orelse self.inner.execution_control,
         else => return value,
     }
 }
@@ -3759,6 +3888,20 @@ fn countOperand(comptime T: type, value: T) usize {
             const S = @typeInfo(T).pointer.child;
             var count: usize = 0;
             inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| count += countOperand(field_type, @field(value.*, field_name));
+            return count;
+        },
+        .variant => switch (value.*) {
+            inline else => |payload| {
+                var count: usize = 0;
+                inline for (@typeInfo(@TypeOf(payload)).@"struct".field_names, @typeInfo(@TypeOf(payload)).@"struct".field_types) |field_name, field_type| count += countOperand(field_type, @field(payload, field_name));
+                return count;
+            },
+        },
+        .records => {
+            var count: usize = 0;
+            for (value) |record| {
+                inline for (@typeInfo(@TypeOf(record)).@"struct".field_names, @typeInfo(@TypeOf(record)).@"struct".field_types) |field_name, field_type| count += countOperand(field_type, @field(record, field_name));
+            }
             return count;
         },
         else => return 0,
@@ -3803,6 +3946,30 @@ fn storeOperand(self: *PlanCompute, arena: std.mem.Allocator, comptime T: type, 
             inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| @field(copy.*, field_name) = try storeOperand(self, arena, field_type, @field(value.*, field_name), inputs, at);
             return copy;
         },
+        .variant => {
+            const U = @typeInfo(T).pointer.child;
+            const copy = try arena.create(U);
+            switch (value.*) {
+                inline else => |payload, tag| {
+                    var stored = payload;
+                    inline for (@typeInfo(@TypeOf(payload)).@"struct".field_names, @typeInfo(@TypeOf(payload)).@"struct".field_types) |field_name, field_type| @field(stored, field_name) = try storeOperand(self, arena, field_type, @field(payload, field_name), inputs, at);
+                    copy.* = @unionInit(U, @tagName(tag), stored);
+                },
+            }
+            return copy;
+        },
+        .records => {
+            const S = @typeInfo(T).pointer.child;
+            const list = try arena.alloc(S, value.len);
+            for (list, value) |*slot, record| {
+                slot.* = record;
+                inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| @field(slot.*, field_name) = try storeOperand(self, arena, field_type, @field(record, field_name), inputs, at);
+            }
+            return list;
+        },
+        // The caller's control may not outlive the call: a deferred call
+        // runs under the wrapped backend's (`translateOperand`).
+        .control => return null,
         else => return value,
     }
 }
@@ -3853,21 +4020,25 @@ fn classify(comptime op: Op) Class {
     switch (behavior) {
         .free => return .free,
         .weight => return .weight,
-        .query => return .query,
+        .query, .host => return .query,
         .borrowed => return .borrowed,
         else => {},
     }
     var deferrable = true;
     for (info.param_types[1..]) |param| switch (paramKind(param.?)) {
         .hidden => return .unsupported,
-        .passthrough => deferrable = false,
+        .passthrough, .host_out => deferrable = false,
+        .request, .variant => if (requestWritesHost(param.?)) {
+            deferrable = false;
+        },
         else => {},
     };
     const R = info.return_type.?;
     if (behavior == .immediate or behavior == .persistent) {
         inline for (info.param_types[1..]) |param| switch (comptime paramKind(param.?)) {
             .tensor, .opt_tensor, .tensors, .opt_tensors => @compileError("an immediate entry reads no tensor: " ++ name),
-            .request => if (comptime requestHoldsTensor(param.?)) @compileError("an immediate entry reads no tensor: " ++ name),
+            .request, .variant => if (comptime requestHoldsTensor(param.?)) @compileError("an immediate entry reads no tensor: " ++ name),
+            .records => @compileError("an immediate entry reads no tensor: " ++ name),
             else => {},
         };
         return .eager;
@@ -4575,7 +4746,7 @@ fn Wrapper(comptime op: Op) type {
 
         fn borrowsHost() bool {
             for (info.param_types[1..]) |T| switch (paramKind(T.?)) {
-                .slice, .opt_slice, .request => return true,
+                .slice, .opt_slice, .request, .variant, .records, .host_out => return true,
                 else => {},
             };
             return false;
