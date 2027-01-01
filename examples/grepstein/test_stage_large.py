@@ -71,6 +71,8 @@ class StageLargeTests(unittest.TestCase):
                     )
                 )
                 args = argparse.Namespace(
+                    range_streams=2,
+                    stream_budget_dir=root / "slots",
                     state=root,
                     grepstein=root / "grepstein",
                     bucket="private-originals",
@@ -138,6 +140,15 @@ class StageLargeTests(unittest.TestCase):
                 self.assertEqual(
                     (root / "staging-complete.json").exists(), mode == "complete"
                 )
+                for command in calls:
+                    if command[1] == "fetch-archive":
+                        self.assertEqual(
+                            command[command.index("--stream-budget-dir") + 1],
+                            str((root / "slots").resolve()),
+                        )
+                        self.assertEqual(
+                            command[command.index("--range-streams") + 1], "2"
+                        )
                 if mode == "wrong-plan":
                     self.assertEqual(len(calls), 1)
                 if mode == "complete":

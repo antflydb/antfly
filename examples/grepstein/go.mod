@@ -7,6 +7,7 @@ require (
 	github.com/ajroetker/pdf v0.0.1-antfly001
 	github.com/antflydb/antfly/go/pkg/sdk v0.0.0
 	github.com/antflydb/antfly/go/pkg/sources v0.0.0
+	github.com/gofrs/flock v0.13.0
 	github.com/pdfcpu/pdfcpu v0.11.1
 	golang.org/x/oauth2 v0.37.0
 	golang.org/x/sync v0.22.0
@@ -40,7 +41,6 @@ require (
 	github.com/go-openapi/jsonpointer v0.23.1 // indirect
 	github.com/go-openapi/swag/jsonname v0.26.0 // indirect
 	github.com/goccy/go-yaml v1.19.2 // indirect
-	github.com/gofrs/flock v0.13.0 // indirect
 	github.com/google/go-github/v78 v78.0.0 // indirect
 	github.com/google/go-querystring v1.1.0 // indirect
 	github.com/google/s2a-go v0.1.9 // indirect
