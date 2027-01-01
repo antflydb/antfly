@@ -2622,6 +2622,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
             const worker_io = worker.io();
             var publication = try worker_io.concurrent(Publisher.run, .{ second_replica, a, right_fence, publish, replacement });
             try publication.await(worker_io);
+            try expectSlotBoundDecision(second_replica, try second_replica.appliedIndex());
             var published = try execute(a, &api, .{ .method = .GET, .uri = "/tables/docs/documents/zulu?consistency=read_index" });
             defer published.deinit(a);
             try std.testing.expectEqual(@as(u16, 200), published.status);

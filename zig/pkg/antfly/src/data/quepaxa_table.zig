@@ -560,11 +560,9 @@ pub const TableHost = struct {
         // The proposal or apply task has joined. Another local driver
         // may have checkpointed the choice in the meantime. Probe
         // once without waiting for the replica lock or advancing the log.
-        fn completedResult(self: RowAttempt, peer: anytype, sink: anytype, index: u64, proposal: StatementProposal, bytes: []const u8) ?@import("../common/replicated_write.zig").CommandResult {
+        fn completedResult(self: RowAttempt, peer: anytype, sink: anytype, index: u64, proposal: TableProposal, bytes: []const u8) ?@import("../common/replicated_write.zig").CommandResult {
             if (self.dispatch != .submitted or proposal != .anonymous) return null;
-            const result = peer.trySlotBoundCommandResult(index, proposal.anonymous, bytes, sink) catch return null;
-            if (result.applied_index != index) return null;
-            return result;
+            return completedSlot(peer, sink, index, proposal.anonymous, bytes);
         }
 
         // Results.outcome verified the slot, command digest and prefix.
@@ -3170,7 +3168,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             target: @import("statement_entry.zig").Target,
             quorum: ConsensusWait,
             prefix: Peer.AppliedPrefix,
-            id: StatementProposal,
+            id: TableProposal,
             random: std.Random,
             packet: @import("batch_requirements.zig").PreparedRows = .{},
             replay: ?writes.ProvisionedTableWriteSource.RoutedWriteAdmission = null,
@@ -3356,10 +3354,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .quorum = quorum,
                 .prefix = prefix,
                 .random = random,
-                .id = if (identity) |key| switch (key) {
-                    .command => |durable| .{ .identified = durable.submission },
-                    .windowed => |window| .{ .windowed = window.key },
-                } else .{ .anonymous = random.int(u64) },
+                .id = if (identity) |key| key.proposal() else .{ .anonymous = random.int(u64) },
             };
             defer port.deinit();
             const execution_key: commands.MutationAttempt.Key = if (identity) |original| switch (original) {
@@ -3399,7 +3394,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
         }
 
-        fn chooseStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, quorum: ConsensusWait, prefix: Peer.AppliedPrefix, proposal: StatementProposal, bytes: []const u8, random: std.Random) !u64 {
+        fn chooseStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, quorum: ConsensusWait, prefix: Peer.AppliedPrefix, proposal: TableProposal, bytes: []const u8, random: std.Random) !u64 {
             try self.peer.validateProposalSize(bytes.len);
             const group = read.fence.route.group_id;
             var proposal_wait = quorum;
@@ -3423,7 +3418,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (mutation) |rows| if (rows.sql_lock) |command|
                     try command.requireLiveExecution(@intCast(@max(1, @divFloor(std.Io.Clock.real.now(self.peer.io).nanoseconds, std.time.ns_per_ms))));
                 break :chosen switch (proposal) {
-                    inline else => |id, kind| proposal_wait.runTracked(StatementProposal.phase(kind), switch (kind) {
+                    inline else => |id, kind| proposal_wait.runTracked(TableProposal.phase(kind), switch (kind) {
                         .slot, .anonymous => Peer.chooseSlotBoundAtPrefixUntil,
                         .windowed => Peer.chooseWindowedAtPrefixUntil,
                         .identified => Peer.chooseAtPrefixUntil,
@@ -3468,11 +3463,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (proposal.completedRows(self.peer, self.sink, read.row_attempt, index, bytes)) |completed| break completed;
                     return unknownWriteOutcome(group, index, .apply, interrupted);
                 };
-                break (switch (proposal) {
-                    .slot, .anonymous => |nonce| self.peer.slotBoundCommandResult(index, nonce, bytes, self.sink),
-                    .identified => |key| self.peer.commandResult(index, key.id, bytes, self.sink),
-                    .windowed => |key| self.peer.commandResultByDigest(index, @import("quepaxa").windowedCommandDigest(key.request, bytes), self.sink),
-                }) catch |err| switch (err) {
+                break proposal.commandResult(self.peer, self.sink, index, bytes) catch |err| switch (err) {
                     error.RequestExpired => return err,
                     else => return unknownWriteOutcome(group, index, .result, err),
                 };
@@ -5416,25 +5407,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const cancellation = quorum.cancellation;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            const id = if (work.identity) |identity| identity.id() else blk: {
-                var random_id: u128 = 0;
-                while (random_id == 0) try self.peer.io.randomSecure(std.mem.asBytes(&random_id));
-                break :blk random_id;
-            };
-            const windowed: ?WindowedKey = if (work.identity) |identity| switch (identity) {
-                .windowed => |key| key.key,
-                .command => null,
-            } else null;
-            const slot_bound = scoped: {
-                if (work.identity != null) break :scoped false;
-                // History controls recover their typed result by the
-                // executing position. The generated ID is not a retry key.
-                if (work.ordered_control != null) break :scoped true;
-                if (work.work_token != null or work.control != null or work.proposal_receipt != null) break :scoped false;
-                merge_write.validateFields(work.req, &.{
-                    "writes", "deletes", "transforms", "sync_level", "timestamp_ns", "source_producer", "document_version_scheme",
-                }) catch break :scoped false;
-                break :scoped true;
+            const proposal: TableProposal = if (work.identity) |key| key.proposal() else invocation: {
+                // Workers, transaction controls and plain document batches
+                // have no external retry key. Keep one nonce for this call.
+                var nonce: u64 = undefined;
+                try self.peer.io.randomSecure(std.mem.asBytes(&nonce));
+                break :invocation work.unkeyedProposal(nonce);
             };
             const barrier = try self.binding.activation(a);
             defer a.free(barrier);
@@ -5502,7 +5480,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // Hold the local structural admission only through the chosen
                 // position. Local application may itself acquire storage gates.
                 var encoded: []u8 = undefined;
-                const index = blk: {
+                var dispatched = false;
+                const proposed: anyerror!u64 = blk: {
                     const decision = fence.protocol == metadata.CatalogRouteFence.decision_protocol;
                     var routing: catalog.AuthoritativeTableRoutingSnapshot = undefined;
                     var admission = source.acquireProposalWithRouting(a, table, fence, deadline, cancellation, if (decision) .decision else .ordinary, &routing) catch |err|
@@ -5773,66 +5752,75 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         return err;
                     };
                     proposal_wait.write_position = .{ .group = group, .slot = prefix +| 1 };
-                    var dispatched = false;
-                    const dispatch_flag = if (work.proposal_receipt != null) &dispatched else may_have_effects;
-                    const proposed = if (slot_bound)
-                        proposal_wait.runTracked(.single_attempt_row, Peer.submitSlotBoundAfterUntil, .{ self.peer, prefix, @as(u64, @truncate(id)), encoded, random, self.max_rounds, proposal_wait.clock.deadline_ns }, dispatch_flag)
-                    else if (windowed) |key|
-                        proposal_wait.runTracked(.row, Peer.submitWindowedAfter, .{ self.peer, prefix, key, encoded, random, self.max_rounds }, dispatch_flag)
-                    else
-                        proposal_wait.runTracked(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }, dispatch_flag);
-                    break :blk proposed catch |err| {
-                        a.free(encoded);
-                        switch (err) {
-                            error.PrefixChanged => {
-                                if (may_have_effects) |flag| flag.* = false;
-                                repair_prefix = true;
-                                continue;
-                            },
-                            error.RequestConflict => {
-                                if (work.identity == null) return err;
-                                repair_prefix = true;
-                                continue;
-                            },
-                            error.FrameTooLarge, error.ConfigurationSealed, error.PreDispatchDecisionAdmissionUnavailable => return err,
-                            error.RequestExpired, error.RequestFromFuture, error.WrongRequestScope => return err,
-                            else => {
-                                if (dispatched) {
-                                    work.proposal_receipt.?.* = .{ .term = work.work_token.?.configuration, .index = prefix +| 1 };
-                                }
-                                return unknownWriteOutcome(group, prefix +| 1, .submit, err);
-                            },
-                        }
+                    break :blk switch (proposal) {
+                        .slot, .anonymous => |nonce| proposal_wait.runTracked(.single_attempt_row, Peer.submitSlotBoundAfterUntil, .{
+                            self.peer, prefix, nonce, encoded, random, self.max_rounds, proposal_wait.clock.deadline_ns,
+                        }, &dispatched),
+                        .windowed => |key| proposal_wait.runTracked(.row, Peer.submitWindowedAfter, .{
+                            self.peer, prefix, key, encoded, random, self.max_rounds,
+                        }, &dispatched),
+                        .identified => |key| proposal_wait.runTracked(.row, Peer.submitAfter, .{
+                            self.peer, prefix, key.id, encoded, random, self.max_rounds,
+                        }, &dispatched),
                     };
                 };
                 defer a.free(encoded);
+                if (may_have_effects) |flag| flag.* = dispatched;
+
+                // Join the proposal and release structural admission before
+                // checking the durable cursor. A late result never authorizes
+                // choosing another position for this batch.
+                var completed: ?@import("../common/replicated_write.zig").CommandResult = null;
+                const index = proposed catch |err| switch (err) {
+                    error.PrefixChanged => {
+                        if (may_have_effects) |flag| flag.* = false;
+                        repair_prefix = true;
+                        continue;
+                    },
+                    error.RequestConflict => {
+                        if (work.identity == null) return err;
+                        repair_prefix = true;
+                        continue;
+                    },
+                    error.FrameTooLarge, error.ConfigurationSealed, error.PreDispatchDecisionAdmissionUnavailable => return err,
+                    error.RequestExpired, error.RequestFromFuture, error.WrongRequestScope => return err,
+                    else => interrupted: {
+                        const attempted = prefix +| 1;
+                        if (dispatched) {
+                            if (work.proposal_receipt) |receipt| receipt.* = .{ .term = work.work_token.?.configuration, .index = attempted };
+                            if (attempted > prefix) completed = work.completedRows(self.peer, self.sink, attempted, proposal, encoded);
+                        }
+                        if (completed == null) return unknownWriteOutcome(group, attempted, .submit, err);
+                        break :interrupted attempted;
+                    },
+                };
                 if (work.proposal_receipt) |receipt| receipt.* = .{ .term = work.work_token.?.configuration, .index = index };
                 if (work.ordered_control) |control| control.receipt.* = .{ .term = self.peer.log.config.epoch, .index = index };
                 if (req.sync_level == .propose) return;
                 var writer_backoff: WriterBackoff = .{};
-                while (true) {
-                    self.peer.applyThrough(index, self.sink, self.max_entries) catch |err| switch (err) {
-                        error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
-                            if (!shared)
-                                checkActive(source, fence, cancellation, deadline) catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
-                            proposal_wait.yieldWriter(&writer_backoff) catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
-                            continue;
-                        },
-                        else => return unknownWriteOutcome(group, index, .apply, err),
+                const result = completed orelse receipt: {
+                    while (true) {
+                        self.peer.applyThrough(index, self.sink, self.max_entries) catch |err| {
+                            const failure = switch (err) {
+                                error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => wait: {
+                                    if (!shared) checkActive(source, fence, cancellation, deadline) catch |cause| break :wait cause;
+                                    proposal_wait.yieldWriter(&writer_backoff) catch |cause| break :wait cause;
+                                    continue;
+                                },
+                                else => err,
+                            };
+                            break :receipt work.completedRows(self.peer, self.sink, index, proposal, encoded) orelse
+                                return unknownWriteOutcome(group, index, .apply, failure);
+                        };
+                        break;
+                    }
+                    // The owner retains the typed control outcome, including a
+                    // durable rejection, under this exact command and position.
+                    if (work.ordered_control != null) return;
+                    break :receipt proposal.commandResult(self.peer, self.sink, index, encoded) catch |err| switch (err) {
+                        error.RequestExpired => return err,
+                        else => return unknownWriteOutcome(group, index, .result, err),
                     };
-                    break;
-                }
-                // The owner retains the typed control outcome, including a
-                // durable rejection, under this exact command and position.
-                if (work.ordered_control != null) return;
-                const result = (if (slot_bound)
-                    self.peer.slotBoundCommandResult(index, @truncate(id), encoded, self.sink)
-                else if (windowed != null)
-                    self.peer.commandResultByDigest(index, @import("quepaxa").windowedCommandDigest(id, encoded), self.sink)
-                else
-                    self.peer.commandResult(index, id, encoded, self.sink)) catch |err| switch (err) {
-                    error.RequestExpired => return err,
-                    else => return unknownWriteOutcome(group, index, .result, err),
                 };
                 if (result.rejection) |rejection| {
                     if (result.primary_effect_absent and (self.binding.native_first or
@@ -6959,10 +6947,12 @@ pub const RequestIdentity = union(enum) {
         return if (self == .command) self.command else null;
     }
 
-    fn id(self: RequestIdentity) u128 {
-        return if (self == .command) self.command.submission.id else self.windowed.key.request;
+    fn proposal(self: RequestIdentity) TableProposal {
+        return switch (self) {
+            .command => |client| .{ .identified = client.submission },
+            .windowed => |window| .{ .windowed = window.key },
+        };
     }
-
     fn digest(self: RequestIdentity) request_identity.Digest {
         return if (self == .command) self.command.receipt.digest else self.windowed.digest;
     }
@@ -6994,6 +6984,36 @@ const QueuedRows = struct {
     control: ?*const merge_write.OrderedAdmission = null,
     index_root_generation: ?u64 = null,
     ordered_control: ?MountedControl = null,
+
+    fn hasPrivateAuthority(self: *const QueuedRows) bool {
+        return self.work_token != null or self.proposal_receipt != null or self.control != null or
+            self.ordered_control != null or self.index_root_generation != null;
+    }
+
+    fn unkeyedProposal(self: *const QueuedRows, nonce: u64) TableProposal {
+        std.debug.assert(self.identity == null);
+        if (self.hasPrivateAuthority() or !self.req.hasOnlyOrdinaryDocumentEffects()) return .{ .slot = nonce };
+        return .{ .anonymous = nonce };
+    }
+
+    // Called after dispatch only. Work and ordered controls have
+    // separate publication and receipt contracts. An anonymous caller
+    // can confirm only the slot-bound document batch it actually sent.
+    fn completedRows(
+        self: *const QueuedRows,
+        peer: anytype,
+        sink: anytype,
+        index: u64,
+        proposal: TableProposal,
+        encoded: []const u8,
+    ) ?@import("../common/replicated_write.zig").CommandResult {
+        if (self.req.sync_level == .propose or self.hasPrivateAuthority()) return null;
+        return switch (proposal) {
+            .slot => null,
+            .anonymous => |nonce| if (self.identity == null) completedSlot(peer, sink, index, nonce, encoded) else null,
+            .identified, .windowed => proposal.completedRows(peer, sink, null, index, encoded),
+        };
+    }
 
     fn singleKey(self: QueuedRows) ?[]const u8 {
         const req = self.req;
@@ -7474,7 +7494,7 @@ test "QuePaxa statement queue resolves an interrupted apply only from its checkp
     var peer: Fixture = .{};
     var effects = false;
     var row: TableHost.RowAttempt = .{ .shared_effects = &effects };
-    const proposal: StatementProposal = .{ .anonymous = 73 };
+    const proposal: TableProposal = .{ .anonymous = 73 };
     try std.testing.expect(row.completedResult(&peer, {}, 298, proposal, "increments") == null);
     row.noteSubmission();
     try std.testing.expect(row.completedResult(&peer, {}, 298, .{ .slot = 73 }, "increments") == null);
@@ -7500,48 +7520,49 @@ test "QuePaxa statement queue resolves an interrupted apply only from its checkp
     try std.testing.expect(!effects);
 }
 
+const LateRowPeer = struct {
+    released: std.Io.Event = .unset,
+    proposals: usize = 0,
+    calls: usize = 0,
+    slot_probes: usize = 0,
+    failure: ?anyerror = null,
+    result: @import("../common/replicated_write.zig").CommandResult = .{ .applied_index = 19 },
+
+    fn propose(self: *@This()) anyerror!u64 {
+        self.released.waitUncancelable(std.testing.io);
+        self.proposals += 1;
+        return error.Canceled;
+    }
+
+    fn interrupt(ptr: *const anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+        self.released.set(std.testing.io);
+        return error.DeadlineExceeded;
+    }
+
+    fn tryCommandResult(self: *@This(), index: u64, id: u128, bytes: []const u8, _: void) !@TypeOf(self.result) {
+        self.calls += 1;
+        if (self.failure) |err| return err;
+        if (index != 19 or id != 27 or !std.mem.eql(u8, bytes, "increment")) return error.WrongApplicationResult;
+        return self.result;
+    }
+
+    fn trySlotBoundCommandResult(self: *@This(), index: u64, nonce: u64, bytes: []const u8, sink: void) !@TypeOf(self.result) {
+        self.slot_probes += 1;
+        return self.tryCommandResult(index, nonce, bytes, sink);
+    }
+
+    fn tryWindowedCommandResult(self: *@This(), index: u64, key: WindowedKey, bytes: []const u8, sink: void) !@TypeOf(self.result) {
+        try key.requireScope(8, @as([32]u8, @splat(1)));
+        return self.tryCommandResult(index, key.request, bytes, sink);
+    }
+};
+
 test "QuePaxa statement queue confirms a lost proposal reply only after the exact row result" {
-    const Fixture = struct {
-        released: std.Io.Event = .unset,
-        proposals: usize = 0,
-        calls: usize = 0,
-        slot_probes: usize = 0,
-        failure: ?anyerror = null,
-        result: @import("../common/replicated_write.zig").CommandResult = .{ .applied_index = 19 },
-
-        fn propose(self: *@This()) anyerror!u64 {
-            self.released.waitUncancelable(std.testing.io);
-            self.proposals += 1;
-            return error.Canceled;
-        }
-
-        fn interrupt(ptr: *const anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
-            self.released.set(std.testing.io);
-            return error.DeadlineExceeded;
-        }
-
-        fn tryCommandResult(self: *@This(), index: u64, id: u128, bytes: []const u8, _: void) !@TypeOf(self.result) {
-            self.calls += 1;
-            if (self.failure) |err| return err;
-            if (index != 19 or id != 27 or !std.mem.eql(u8, bytes, "increment")) return error.WrongApplicationResult;
-            return self.result;
-        }
-
-        fn trySlotBoundCommandResult(self: *@This(), index: u64, nonce: u64, bytes: []const u8, sink: void) !@TypeOf(self.result) {
-            self.slot_probes += 1;
-            return self.tryCommandResult(index, nonce, bytes, sink);
-        }
-
-        fn tryWindowedCommandResult(self: *@This(), index: u64, key: WindowedKey, bytes: []const u8, sink: void) !@TypeOf(self.result) {
-            try key.requireScope(8, @as([32]u8, @splat(1)));
-            return self.tryCommandResult(index, key.request, bytes, sink);
-        }
-    };
     const t = std.testing;
-    var peer: Fixture = .{};
+    var peer: LateRowPeer = .{};
     const lost = error.RaftBatchWriteOutcomeUnknown;
-    const anonymous: StatementProposal = .{ .anonymous = 27 };
+    const anonymous: TableProposal = .{ .anonymous = 27 };
     var effects = false;
     var row: TableHost.RowAttempt = .{ .shared_effects = &effects };
     try t.expectError(error.PreDispatchDecisionAdmissionUnavailable, anonymous.afterSubmission(&peer, {}, &row, 18, "increment", false, error.PreDispatchDecisionAdmissionUnavailable));
@@ -7553,10 +7574,10 @@ test "QuePaxa statement queue confirms a lost proposal reply only after the exac
     const wait: ConsensusWait = .{
         .io = std.testing.io,
         .clock = catalog.RoutingBudget.initIo(std.math.maxInt(u64), std.testing.io),
-        .cancellation = .{ .ptr = &peer, .check_fn = Fixture.interrupt },
+        .cancellation = .{ .ptr = &peer, .check_fn = LateRowPeer.interrupt },
     };
     var dispatched = false;
-    const joined = wait.runTracked(.single_attempt_row, Fixture.propose, .{&peer}, &dispatched);
+    const joined = wait.runTracked(.single_attempt_row, LateRowPeer.propose, .{&peer}, &dispatched);
     try t.expect(dispatched);
     try t.expectError(lost, joined);
     const recovered = try anonymous.afterSubmission(&peer, {}, &row, 18, "increment", dispatched, joined);
@@ -7569,9 +7590,9 @@ test "QuePaxa statement queue confirms a lost proposal reply only after the exac
     try t.expectEqual(1, peer.slot_probes);
 
     const receipt: types.mutation_admission.Submission = .{ .id = 27, .intent = .rows };
-    const keyed: StatementProposal = .{ .identified = &receipt };
-    const window: StatementProposal = .{ .windowed = .{ .group = 8, .incarnation = @splat(1), .request = 27 } };
-    for ([_]StatementProposal{ keyed, window }) |proposal| {
+    const keyed: TableProposal = .{ .identified = &receipt };
+    const window: TableProposal = .{ .windowed = .{ .group = 8, .incarnation = @splat(1), .request = 27 } };
+    for ([_]TableProposal{ keyed, window }) |proposal| {
         peer.calls = 0;
         try t.expectEqual(19, (try proposal.afterSubmission(&peer, {}, null, 18, "increment", true, 19)).decided);
         try t.expectError(error.PrefixChanged, proposal.afterSubmission(&peer, {}, null, 18, "increment", true, error.RequestConflict));
@@ -7600,7 +7621,7 @@ test "QuePaxa statement queue confirms a lost proposal reply only after the exac
     const complete: types.mutation_admission.Submission = .{ .id = 27, .intent = .rows, .result = .ordinary_applied };
     const reserve: types.mutation_admission.Submission = .{ .id = 27, .intent = .reserve_graph };
     peer.calls = 0;
-    for ([_]StatementProposal{ anonymous, .{ .slot = 27 }, .{ .identified = &reserve }, .{ .identified = &complete } }) |other| {
+    for ([_]TableProposal{ anonymous, .{ .slot = 27 }, .{ .identified = &reserve }, .{ .identified = &complete } }) |other| {
         try t.expect((try other.afterSubmission(&peer, {}, null, 18, "increment", true, lost)) == .interrupted);
     }
     try t.expectEqual(0, peer.calls);
@@ -7616,6 +7637,67 @@ test "QuePaxa statement queue confirms a lost proposal reply only after the exac
     try t.expectError(error.IntentConflict, safe.applied.requireSuccess());
     try t.expect(!effects);
     try t.expectEqual(1, peer.proposals);
+}
+
+test "QuePaxa statement queue checks exact receipts outside the statement timeline" {
+    const t = std.testing;
+    var peer: LateRowPeer = .{};
+    var work: QueuedRows = .{
+        .table = "docs",
+        .required_protocol = protocol.statement_version,
+        .req = .{ .deletes = &.{"a"}, .sync_level = .write },
+        .fence = .{
+            .metadata_group_id = 1,
+            .catalog_revision = 2,
+            .table_id = 3,
+            .topology_epoch = 4,
+            .route = .{ .group_id = 8, .range_id = 6, .identity_namespace = .{ .table_id = 3, .shard_id = 8, .range_id = 6 } },
+        },
+        .deadline = 100,
+        .quorum = .{ .io = t.io, .clock = catalog.RoutingBudget.initIo(100, t.io), .cancellation = .none },
+    };
+    const attempt = work.unkeyedProposal(27);
+    try t.expect(attempt == .anonymous);
+    var owner_receipt: types.OrderedApplyReceipt = undefined;
+    work.proposal_receipt = &owner_receipt;
+    try t.expect(work.unkeyedProposal(27) == .slot);
+    try t.expect(work.completedRows(&peer, {}, 19, attempt, "increment") == null);
+    work.proposal_receipt = null;
+    work.index_root_generation = 1;
+    try t.expect(work.unkeyedProposal(27) == .slot);
+    try t.expect(work.completedRows(&peer, {}, 19, attempt, "increment") == null);
+    work.index_root_generation = null;
+    work.req.sync_level = .propose;
+    try t.expect(work.completedRows(&peer, {}, 19, attempt, "increment") == null);
+    work.req.sync_level = .write;
+    try t.expect(work.completedRows(&peer, {}, 19, .{ .slot = 27 }, "increment") == null);
+    try t.expectEqual(0, peer.calls);
+
+    const anonymous = work.completedRows(&peer, {}, 19, attempt, "increment") orelse return error.MissingRow;
+    try t.expectEqual(19, try anonymous.requireSuccess());
+    try t.expect(work.completedRows(&peer, {}, 19, work.unkeyedProposal(28), "increment") == null);
+    try t.expectEqual(2, peer.slot_probes);
+
+    var order: types.mutation_admission.Submission = .{ .intent = .rows, .id = 27 };
+    const command: RequestKey = .{ .command = &order };
+    const window: RequestKey = .{ .windowed = .{ .group = 8, .incarnation = @splat(1), .request = 27 } };
+    for ([_]RequestKey{ command, window }) |key| {
+        work.identity = try key.bind(t.allocator, 8, "docs", work.req);
+        try t.expect(work.completedRows(&peer, {}, 19, attempt, "increment") == null);
+        const proposal = work.identity.?.proposal();
+        const exact = work.completedRows(&peer, {}, 19, proposal, "increment") orelse return error.MissingRow;
+        try t.expectEqual(19, try exact.requireSuccess());
+        try t.expect(work.completedRows(&peer, {}, 18, proposal, "increment") == null);
+        try t.expect(work.completedRows(&peer, {}, 19, proposal, "different") == null);
+        peer.failure = error.ReadUnavailable;
+        try t.expect(work.completedRows(&peer, {}, 19, proposal, "increment") == null);
+        peer.failure = null;
+    }
+    work.identity.?.windowed.key.incarnation[0] ^= 1;
+    try t.expect(work.completedRows(&peer, {}, 19, work.identity.?.proposal(), "increment") == null);
+    try t.expectEqual(2, peer.slot_probes);
+    try t.expect(order.result == null);
+    try t.expectEqual(0, peer.proposals);
 }
 
 test "QuePaxa statement queue splits only on a witnessed no-effect intent rejection" {
@@ -7797,13 +7879,18 @@ test "QuePaxa orders scoped restore controls after retryable read barrier failur
     try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, restoreReadError(error.RaftBatchWriteOutcomeUnknown));
 }
 
+fn completedSlot(peer: anytype, sink: anytype, index: u64, nonce: u64, encoded: []const u8) ?@import("../common/replicated_write.zig").CommandResult {
+    const result = peer.trySlotBoundCommandResult(index, nonce, encoded, sink) catch return null;
+    if (result.applied_index != index) return null;
+    return result;
+}
+
 // ConsensusWait joins the peer task before returning. If the wait raced
 // durable application, accept only the exact command's checkpointed result.
 // An absent, busy, mismatched or unreadable receipt leaves the outcome unknown.
 fn reconcileRestoreResult(peer: anytype, sink: anytype, index: u64, nonce: u64, encoded: []const u8, context: operation.RequestContext) anyerror!u64 {
     context.ensureActive() catch return error.RaftBatchWriteOutcomeUnknown;
-    const result = peer.trySlotBoundCommandResult(index, nonce, encoded, sink) catch return error.RaftBatchWriteOutcomeUnknown;
-    if (result.applied_index != index) return error.RaftBatchWriteOutcomeUnknown;
+    const result = completedSlot(peer, sink, index, nonce, encoded) orelse return error.RaftBatchWriteOutcomeUnknown;
     return result.requireSuccess();
 }
 
@@ -8111,7 +8198,7 @@ test "QuePaxa slot admission distinguishes canceled lock waits from uncertain vo
     try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, locked.submit(.single_attempt_row, &dispatched));
     try std.testing.expect(!dispatched);
     var fresh: Fixture = .{ .reply = error.ProposalNotStarted };
-    try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, fresh.submit(StatementProposal.phase(.anonymous), &dispatched));
+    try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, fresh.submit(TableProposal.phase(.anonymous), &dispatched));
     try std.testing.expect(!dispatched);
     var uncertain: Fixture = .{ .reply = error.Canceled };
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, uncertain.submit(.single_attempt_row, &dispatched));
@@ -8129,7 +8216,7 @@ test "QuePaxa slot admission distinguishes canceled lock waits from uncertain vo
     try std.testing.expect(dispatched);
     dispatched = false;
     var unproven: Fixture = .{ .reply = error.ProposalNotStarted };
-    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, unproven.submit(StatementProposal.phase(.identified), &dispatched));
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, unproven.submit(TableProposal.phase(.identified), &dispatched));
     try std.testing.expect(dispatched);
     var admission: Fixture = .{ .reply = 264 };
     try std.testing.expectError(error.ProposalNotStarted, admission.submit(.admission, &dispatched));
@@ -8157,7 +8244,7 @@ fn unknownWriteOutcome(group: u64, slot: u64, phase: UnknownWritePhase, err: any
 
 // The digest family and the scope of a negative dispatch proof are separate.
 // Only a supplied request ID may have been chosen on a previous invocation.
-const StatementProposal = union(enum) {
+const TableProposal = union(enum) {
     slot: u64,
     // Anonymous mutations and controls both execute at a single slot.
     // Only the former may resolve an interrupted queued row submission.
@@ -8165,7 +8252,15 @@ const StatementProposal = union(enum) {
     windowed: WindowedKey,
     identified: *const types.mutation_admission.Submission,
 
-    fn clientIntent(self: StatementProposal) ?types.mutation_admission.Intent {
+    fn commandResult(self: TableProposal, peer: anytype, sink: anytype, index: u64, bytes: []const u8) !@import("../common/replicated_write.zig").CommandResult {
+        return switch (self) {
+            .slot, .anonymous => |nonce| peer.slotBoundCommandResult(index, nonce, bytes, sink),
+            .identified => |key| peer.commandResult(index, key.id, bytes, sink),
+            .windowed => |key| peer.commandResultByDigest(index, @import("quepaxa").windowedCommandDigest(key.request, bytes), sink),
+        };
+    }
+
+    fn clientIntent(self: TableProposal) ?types.mutation_admission.Intent {
         return switch (self) {
             .identified => |key| key.intent,
             .windowed => .rows,
@@ -8180,7 +8275,7 @@ const StatementProposal = union(enum) {
     };
 
     fn afterSubmission(
-        self: StatementProposal,
+        self: TableProposal,
         peer: anytype,
         sink: anytype,
         row: ?*TableHost.RowAttempt,
@@ -8215,7 +8310,7 @@ const StatementProposal = union(enum) {
     /// Probe an already dispatched row command once. Do not drive local
     /// application, wait for a busy replica or search other positions.
     fn completedRows(
-        self: StatementProposal,
+        self: TableProposal,
         peer: anytype,
         sink: anytype,
         row: ?*const TableHost.RowAttempt,
@@ -8235,7 +8330,7 @@ const StatementProposal = union(enum) {
         return result;
     }
 
-    fn phase(comptime kind: std.meta.Tag(StatementProposal)) ConsensusWait.Phase {
+    fn phase(comptime kind: std.meta.Tag(TableProposal)) ConsensusWait.Phase {
         return if (kind == .identified or kind == .windowed) .row else .single_attempt_row;
     }
 };

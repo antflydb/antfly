@@ -475,8 +475,8 @@ scoped command in another slot and compaction preserves its original position
 and outcome without adding a reusable request key to the lookup index.
 
 The same rule covers physical and logical closes on a statement timeline,
-mutations without a client identity on that timeline and internal maintenance
-of installed policies. Closing an idle timeline advances the durable prefix
+all routed mutations without a client identity, worker publications and
+internal maintenance of installed policies. Closing an idle timeline advances the durable prefix
 without issuing a new retry key. The log retains the evidence needed to
 verify a specific position. This bounds the lookup cost for these operations
 but does not impose an expiry on caller-provided keys.
@@ -2204,9 +2204,14 @@ follower applies both entries in order.
 
 A [table writer](../../pkg/antfly/src/data/quepaxa_table.zig) waiting for
 a chosen slot uses the same delays within the original batch deadline.
-An interrupted row write can return its completed result only when a
-nonblocking lookup proves the exact request, slot and command. Otherwise
-the caller must treat the outcome as unknown.
+On both direct and statement routes, the gateway joins an interrupted
+submission and releases local admission before checking the attempted
+position. It can also check the chosen position after an interrupted
+apply. A single nonblocking probe must match the durable result, command,
+position and prefix. A windowed request also needs a live receipt for
+the same incarnation. A busy voter, a mismatched result or a decision
+that has yet to apply leaves the outcome unknown. The probe never
+submits the write again.
 
 ### Statement reads during application
 
