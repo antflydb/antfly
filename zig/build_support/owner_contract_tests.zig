@@ -19,12 +19,7 @@ const Imports = @import("antfly/imports.zig").AntflyRootImports;
 
 pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, imports: Imports) void {
     _ = @import("focused_tests.zig").addPagingTests(b, target, optimize);
-    const plan_step = b.step("mutation-plan-test", "Test concrete mutation and transform read planning without storage");
-    inline for (.{ "transform_read_plan", "mutation_plan" }) |name| {
-        const plan = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .name = name ++ "-tests", .root_module = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/storage/db/" ++ name ++ ".zig"), .target = target, .optimize = optimize }) });
-        const plan_run = b.addRunArtifact(plan);
-        plan_step.dependOn(&plan_run.step);
-    }
+    _ = @import("focused_tests.zig").addMutationPlanTests(b, target, optimize);
 
     const aggregation_module = @import("focused_tests.zig").aggregationModule(b, target, optimize);
     const aggregation_tests = @import("../pkg/antfly/build/linked_tests.zig").add(b, .{ .name = "aggregation-plan-tests", .root_module = aggregation_module, .filters = &.{"aggregation domain"}, .max_rss = 2 * 1024 * 1024 * 1024 });
