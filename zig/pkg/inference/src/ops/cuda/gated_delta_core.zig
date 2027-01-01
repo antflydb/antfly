@@ -363,14 +363,15 @@ pub fn canStartChunk(self: *const CudaCompute, n: usize, kh: usize, vh: usize) b
 }
 
 /// The schedule of a multi-row recurrent prefix (dim 128, kernel 4). The
-/// released GB10 16/16-head prefix uses one block per token and head. Its
+/// GB10 16/16-head (0.8B) and 16/32-head (4B) prefixes use one block per
+/// token and head. Its
 /// convolution, normalization tree and gate rounding are identical to the
 /// serial schedule; singleton decode stays on its existing policy in
 /// `Module.run`. The eager prefill core and a planned prompt chunk
 /// (`gatedDeltaStepOp` over several rows) take the same schedule, so a
 /// planned chunk gives the eager prefill's bits.
 fn prefixSchedule(self: *const CudaCompute, kh: usize, vh: usize) @import("gated_delta.zig").PrefixSchedule {
-    const measured_prefix = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and kh == 16 and vh == 16;
+    const measured_prefix = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and kh == 16 and (vh == 16 or vh == 32);
     const parallel_prefix = self.capability_profile == .lightonocr3 and (self.decider.cuda or (self.lighton.parallel_prefix orelse measured_prefix));
     const recurrent = @import("gated_delta.zig");
     if (!parallel_prefix) return .serial;

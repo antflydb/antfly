@@ -534,8 +534,10 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
     defer inspection.deinit(allocator);
     const assessment = model_compatibility.assessInspection(&candidate_manifest, inspection);
     if (assessment.level == .incompatible) return summaryFromAssessment(assessment);
-    if (candidate == .gguf and man.isLightOnOcr3() and backend != .native)
-        return .{ .level = .incompatible, .code = .unsupported_backend, .message = "LightOnOCR-3 GGUF requires the native CPU backend" };
+    // The GGUF decoder (Q8_0 or Q4_K_M) with its F16 projector runs the same
+    // planned ops forward on Metal as on the CPU.
+    if (candidate == .gguf and man.isLightOnOcr3() and backend != .native and backend != .metal)
+        return .{ .level = .incompatible, .code = .unsupported_backend, .message = "LightOnOCR-3 GGUF requires Metal or the native CPU backend" };
     if (man.isQwen4()) {
         const qwen = @import("../architectures/qwen4_graph.zig");
         if (backend != .cuda or manifestRequiresInput(man, "image") or manifestRequiresInput(man, "audio") or manifestRequiresInput(man, "video"))

@@ -29110,3 +29110,214 @@ the plan adds one status buffer of `(2 + max_rows) × 4 + 16` bytes).
   above is on synthetic heads at their widths.
 - A gradient scale read from a device tensor (clipping) is not in the
   device-stepped AdamW yet: the frozen head does not clip.
+## LightOnOCR-3: the Q8_0 GGUF really on Metal, the 4B prompt chunks' recurrence, and the throughput profile, 2027-01-01 (round 6)
+
+### The previous "Metal Q8_0" numbers were CPU numbers
+
+The last section timed the 0.8B Q8_0 GGUF bundle on stinkbug. The server
+logs of those runs say `selected backend native`:
+`backend_compatibility.zig` admitted LightOnOCR-3 GGUF bundles on the native
+CPU backend only ("LightOnOCR-3 GGUF requires the native CPU backend", from
+the 2026-12-09 Q4_K_M qualification). Its tower ran the native rewrites and
+its steps ran on the CPU, which explains both "causes" that section found
+(`plain scaledDotProductAttention` was the host attention, and the steps
+were planned but never framed: `0 as one submission`).
+
+Three changes put the bundle on Metal:
+
+- The backend rule admits Metal as well as the CPU.
+- The Metal session loads the external F16 projector
+  (`device_weights.zig` attached it only for Qwen3-VL bundles), so the
+  request compute carries `session_projector`.
+- The resident tower's weight source is the session projector when there is
+  one (`WeightCache.initResident`); before, it asked for the BF16
+  checkpoint's `model.visual.*` names and failed with `MissingWeight`.
+
+On Metal the GGUF tower took 2.5 to 2.6 s for 16,384 patches against the BF16
+checkpoint's 1.30 s: the projector's matrices were uploaded as F32. The F16
+values of this projector are all exactly BF16 (it is an F16 export of the
+BF16 checkpoint), so `SharedGgufWeights` now keeps such matrices as BF16
+words and binds them with `bindSourceBf16Matrix`, as the checkpoint's own
+projections are read. A matrix with any value that is not exactly BF16 keeps
+the F32 upload; only a Qwen 3.5 decoder's projector (LightOnOCR-3) takes the
+BF16 form, so the Qwen3-VL projectors are unchanged. The tower now takes
+1.30 s (the BF16 tower's time) and the 1,024-row page's text is unchanged.
+
+Tests: "LightOnOCR-3 GGUF validation accepts Q8_0 (file type 7) and Q4_K_M,
+and rejects mixed serializations" (synthetic GGUF headers: Q8_0 and Q4_K_M
+accepted; K-quant matrices under file type 7, Q8_0 under 15, F16 vectors,
+file type 1, one F16 matrix, a missing tensor and a wrong shape refused) and
+"LightOnOCR-3 resident tower reads the session's GGUF projector when the
+session has one".
+
+### Metal, 0.8B, against llama.cpp
+
+stinkbug (M4 Max), ReleaseFast, warm servers, arms interleaved twice under the
+host's GPU lock and the timing slot (no compile running). Ours is planned
+throughout (tower plan, planned prompt chunks, planned steps). llama.cpp
+v1.2.0 runs the same Q8_0 GGUF and F16 mmproj with `--image-max-tokens`
+raised so both read the same page.
+
+| 0.8B | Ours, Q8_0 | Ours, BF16 | llama.cpp, Q8_0 |
+|---|---|---|---|
+| 1,024 rows, full read | 2.82 to 2.85 s, 533 tokens | 3.68 s, 540 tokens | 2.77 s, 527 tokens (decode 226.7 tok/s) |
+| dense 4,096 rows, first token | 2.02 to 2.04 s | 1.94 to 1.96 s | 2.35 s |
+| 16,384 rows, first token | 20.6 s | 20.3 s | aborts at 16,398 image tokens |
+| dense 4,096 rows, full read | runs to 8,192 tokens (see below) | 51.0 to 51.7 s, 7,165 to 7,251 tokens | 34.8 to 35.2 s, 7,182 to 7,254 tokens (221 tok/s) |
+| peak footprint | 4,480 to 4,522 MB | 5,466 MB | 2,098 MB |
+
+Text on the 1,024-row page: our Q8_0 is the BF16 text without its last
+sentence (similarity 0.991); llama.cpp's Q8_0 differs more (0.985 against
+BF16, 0.975 against ours) but keeps the last sentence.
+
+So on Metal the first token is ahead of llama.cpp (14% on the dense page),
+the short full read is level (2.84 against 2.77 s, six more tokens), and two
+things are not met:
+
+- **The Q8_0 decode repeats on dense pages.** All four dense 4,096-row pages
+  run to the 8,192-token limit on our Metal Q8_0 route, where llama.cpp's
+  Q8_0 and our BF16 stop at the reference's lengths. It is not the planned
+  step: the eager decode (`ANTFLY_GPT_PLAIN_KV_QWEN35=0`, diagnostic only)
+  repeats the same way. The CPU Q8_0 route was refused by the default memory
+  budget on this page, so whether the CPU route repeats too is not known.
+  Candidates, none verified: the Metal Q8_0 projection kernels' precision
+  (the prompt's 4,110-row chunks and the steps), and the GGUF-folded norm
+  offsets on Metal-only fused kernels. This is the 11.54% / 8,192-token
+  symptom of task 2; it is specific to the Q8_0 route.
+- **Memory:** our Q8_0 route peaks at 4.5 GB against llama.cpp's 2.1 GB
+  (BF16 5.5 GB). Not investigated.
+
+### Tasks 2 and 3 on the BF16 route: fixed on 2026-12-26 and still fixed
+
+On the current head (Metal, BF16 0.8B, planned): all four dense 4,096-row
+pages finish (7,211, 7,165, 7,200 and 7,251 tokens; the reference 6,568 to
+7,251); the longer text page gives 6,253 tokens (reference 6,254); the 16 Mpx
+page reads all 16,398 prompt tokens and gives 3,898 tokens whose text
+(`752a2205b11f`) is the CUDA route's, which 2026-12-31 found equal to
+vLLM's. The repetition was the planned step's rotary layout and the cap was
+lifted to 16,384 merged tokens on Metal and CUDA (2026-12-26 section).
+
+### The throughput profile against the default plan route
+
+Same host and lock, BF16 0.8B, one server per arm, interleaved twice:
+
+| | Plan route (default) | `ANTFLY_LIGHTONOCR3_THROUGHPUT=1` |
+|---|---|---|
+| 1,024 rows, full read | 3.68 to 3.69 s | 3.67 s |
+| 4,096 rows, full read (2,666 tokens) | 19.58 to 19.66 s | 19.53 to 19.56 s |
+| text | identical | identical |
+| peak footprint | 3,166 to 3,253 MB | 3,164 to 3,230 MB |
+
+The plan route is 0.3 to 0.5% slower on single pages with identical text
+(the 2026-12-24 "8 of 44 pages differ" predates the rotary fix; 2026-12-26
+found 40 of 40 identical). Four and eight concurrent reads could not be
+compared: at `max_tokens` 4,096 each read reserves enough admission units
+that the server admits one read at a time and answers the rest 503
+(`inference_admission`, also with `--max-concurrent-requests 8`), so the
+profile's batching never engaged. The switch and the non-plan reader were
+not deleted: the plan route does not yet match it, and the batched case is
+unmeasured.
+
+### CUDA: the 4B prompt chunks' recurrence
+
+A served 4B read of the 16 Mpx page with a temporary sync-after-launch
+profile (every kernel launch and cuBLASLt call timed between stream
+synchronizations; the second request's increments) put the prompt chunks'
+time in:
+
+| Entry | ms | calls |
+|---|---|---|
+| `antfly_gdn_recurrent_cached_gates` | 707 | 240 |
+| cuBLASLt projections (all shapes) | about 1,600 | |
+| `antfly_gdn_conv_cached_gates` | 584 | 240 |
+| `antfly_f32_to_bf16` | 262 | 1,896 |
+| `antfly_silu_product_f32_bf16` | 209 | 320 |
+| `antfly_elementwise_f32` | 188 | 795 |
+
+(The tower's attention, `antfly_attention_tiles_long_f16kv_d64_token_major`,
+was 5,087 ms over 24 calls in the same window.) The cuBLASLt time is the
+standalone harness's 1.3 to 1.5 s; the rest of the 1.6 to 1.8 s is the
+serial gated-delta convolution and recurrence. Their serial schedule runs one
+thread per channel and one block per head and value block over all 1,024 rows
+of a chunk. `prefixSchedule` already has the parallel prefix (one block per
+token and head for the convolution, normalization and gates, the
+shared-Q/K recurrence), bit-identical to the serial one at 16/16 and 16/32
+heads (the 2026-12-31 test), but took it only for the 0.8B's 16/16 heads.
+The 4B's 16/32 heads now take it too.
+
+### CUDA: the request high-water across requests (tried, not kept)
+
+The temporary cache's request high-water (`request_high_water.zig`) trims
+idle temporaries back to the ordinary budget at each request's end, so every
+page's tower allocates its planes again. A variant carried the mark to the
+next request (idle temporaries stay cached under the highest in-use peak so
+far; between requests a miss evicts idle buffers down to that mark). It made
+repeated 16 Mpx 4B first tokens 1.5 s faster, but it raised the 4B device
+peak by 1.4 GB (12%): the carried tower planes stay idle while the prompt
+chunks and the KV allocate beside them. It also slowed the 0.8B's third 16 Mpx
+first token by 0.25 s. It is not in this branch (kept on `locr6-with-carry`);
+a bounded carry (the tower's planes only, released before the prompt chunks
+allocate) is still to try.
+
+### Served, CUDA
+
+glowworm (GB10), ReleaseFast, exclusive priority lane, quiet GPU, three arms
+interleaved twice: base (plan-2106 6977962b81), parallel prefix only (this
+branch), parallel prefix with the high-water carry. First tokens are the
+`max_tokens=1` requests of one server (1,024 rows twice, dense 4,096 twice,
+16 Mpx three times; the first 1,024-row request records plans and is left
+out); milliseconds.
+
+| 4B | Base | Parallel prefix | With carry |
+|---|---|---|---|
+| 1,024 rows | 334 / 347 | 304 / 312 | 304 / 313 |
+| dense 4,096 | 1,657 to 1,713 | 1,552 to 1,597 | 1,540 to 1,591 |
+| 16 Mpx, first request | 11,940 / 11,962 | 11,389 / 11,418 | 11,338 / 11,401 |
+| 16 Mpx, repeated | 12,410 to 12,449 | 11,801 to 11,822 | 10,248 to 10,376 |
+| device peak (MiB) | 12,113 / 12,163 | 12,113 / 12,163 | 13,577 |
+
+| 0.8B | Base | Parallel prefix | With carry |
+|---|---|---|---|
+| 1,024 rows | 127 / 132 | 117 / 127 | 126 / 128 |
+| dense 4,096 | 581 to 624 | 584 to 620 | 582 to 626 |
+| 16 Mpx, first request | 4,546 / 4,608 | 4,554 / 4,595 | 4,542 / 4,561 |
+| 16 Mpx, repeated | 3,900 to 4,513 | 3,902 to 4,515 | 4,146 to 4,475 |
+| device peak (MiB) | 5,088 | 5,088 | 5,080 |
+
+Full reads (the earlier two-arm round, base against parallel prefix with the
+carry; text identical): 4B 16 Mpx 185.3 / 185.6 s against 183.1 / 183.6 s,
+0.8B 44.5 / 44.6 s against 45.4 / 44.7 s. vLLM on the same GPU (2026-12-31):
+4B 16 Mpx first token 8.1 to 8.3 s, full read 210.5 s; 0.8B 3.25 to 3.94 s
+and 43.3 s.
+
+The 4B's parallel prefix makes its first token 5 to 9% faster at no memory
+cost, with identical text. The host tower timing
+(`ANTFLY_QWEN3VL_HOST_TIMING=1`) under-reports the tower once no
+`cuMemAlloc` synchronizes it (49 to 669 ms for the 16 Mpx tower with the
+carry); it is not a device time.
+
+### Not done
+
+- **Metal Q8_0 repetition on dense pages** (above). The CPU Q8_0 route on the
+  dense page, and a per-layer comparison of the Metal Q8_0 step and prompt
+  chunks against the CPU route, are the next steps.
+- **Metal memory:** the Q8_0 route peaks at 4.5 GB against llama.cpp's
+  2.1 GB; BF16 at 5.5 GB.
+- **Metal decode:** the 1,024-row full read is level with llama.cpp (2.84
+  against 2.77 s) and the BF16 dense full read is 51.5 s against llama.cpp
+  Q8_0's 35 s; the Q8_0 dense full read could not be compared (repetition).
+- **Throughput profile:** not deleted. It is 0.3 to 0.5% faster on single
+  pages and its batching was not exercised (one read admitted at a time at
+  `max_tokens` 4,096). A comparison needs an admission configuration that
+  admits several reads.
+- **Metal segment breaks** (task 5): the BF16 step records 62 eager calls a
+  step inside one submitted frame (`toFloat32`, `addScalar`,
+  `gatedFfnNoBias`, `activationMultiply`, `gatedDeltaStep`,
+  `cloneTensorShape`, `cacheAppendAttention`); none was removed this round.
+- **CUDA:** the 4B first token is still 1.4 times vLLM's at 16 Mpx (11.4
+  against 8.2 s). The remaining prompt-chunk time is cuBLASLt (about 1.6 s),
+  the recurrence, the F32-to-BF16 casts (262 ms) and element-wise kernels; the
+  tower's attention is 5.1 s. The 0.8B device peak (5,088 MiB on a server that
+  read three 16 Mpx pages) against vLLM's fair 4,180 MiB, the 4B's fair vLLM
+  peak and concurrent page batching were not measured this round.
+- The high-water carry, bounded as above.
