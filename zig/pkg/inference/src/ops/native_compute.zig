@@ -50648,6 +50648,9 @@ test "linear q5_k kernel computes direct matmul" {
 }
 
 test "prepared q5_k headers preserve quantized linear output" {
+    // Tests of the prepared K-quant programs build their copies on ARM too (`kReadsGgufBlocks`).
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const allocator = std.testing.allocator;
     const rows = 3;
     const in_dim = 256;
@@ -62362,6 +62365,9 @@ test "native origin baseline nested BF16 row aliases export actual logical sourc
 // The packed cache is numerical copied state. Same key strings are insufficient
 // when the caller supplies different live B/C storages to the grouped kernel.
 test "native origin baseline packed quantized groups validate actual sibling storages" {
+    // Tests of the prepared K-quant programs build their copies on ARM too (`kReadsGgufBlocks`).
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const a = std.testing.allocator;
     const out_dim = 16;
     const in_dim = 256;
@@ -62458,6 +62464,9 @@ test "native origin baseline foreign quantized linear ignores destination same-n
 }
 
 test "native origin qualified packed quantized groups validate actual sibling storages" {
+    // Tests of the prepared K-quant programs build their copies on ARM too (`kReadsGgufBlocks`).
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const a = std.testing.allocator;
     const out_dim = 16;
     const in_dim = 256;
