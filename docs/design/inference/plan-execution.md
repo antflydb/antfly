@@ -26604,7 +26604,7 @@ but with no trait it fell to an ordinary eager call.
 | Accumulate ×2, AdamW over two parameters, sum of squares; planned vs direct | native | plan vs direct | bit-identical |
 | Same plus `trainingAccumulateIntoManyF32` and `trainingAdamWIntoManyF32` | native | plan vs direct | bit-identical |
 | Same step (CUDA has no out-of-place forms) | CUDA (glowworm GB10) | plan vs direct | bit-identical; writes recorded as segment nodes |
-| Same step | Metal | plan vs direct | not run: the Mac hosts are out of disk |
+| Same step, plus a framed arm (`optionsFor`, two steps) | Metal (stinkbug M4 Max) | plan vs direct | bit-identical; framed arm 2 frames, 0 declined (see S0 on Metal below) |
 | Traced step interpreted on native vs native direct | native | graph lowering | within 1e-6 relative |
 | Filtered CUDA Debug suite: training, optimizer, seeded, AdamW, Gemmarilla, gliner2 | CUDA | both | 418 passed, 88 skipped (Metal and pruned families), 0 failed |
 | `test-gliner2-backend-grad-parity` (device primitives, compiled-device LoRA trainer, AdamW resume) | CUDA | direct | 7 passed, 3 skipped (Metal) |
@@ -26617,8 +26617,35 @@ batch), so no trainer should be slower; it was not timed.
 
 ### Not done
 
-- Metal: the planned-vs-direct test and `zig build check` on macOS wait for
-  disk on stinkbug.
 - S1 (persistent trainable state pinned across keyed forwards, sticky device
   loss, finite and clip-norm status) and S2 (the differentiated graph over
   `PlanCompute`) are next.
+
+### S0 on Metal, 2027-01-01
+
+What failed: Metal's out-of-place forms (`trainingAccumulateIntoManyF32`,
+`trainingAdamWIntoManyF32`) returned `ResidentTrainingExternalFrame`
+whenever a command frame was open. A plan built with `optionsFor` submits
+each segment as a Metal frame, so a planned step with the out-of-place
+writes could not run framed. The unframed planned test passed only because
+it used default options (`frames = false`).
+
+Cause: a guard in `metal_compute.zig` copied from the strict resident
+primitives, whose completion is proven per call. These two entries read
+nothing back; their Objective-C dispatch already encodes into the open frame
+(`antfly_metal_decode_runtime_command_buffer` with `frame_owned`), like the
+in-place AdamW and accumulation, which never had the guard.
+
+Fix: drop the guard on the two write entries (the strict primitives, norm
+and snapshot keep theirs). The planned-step test now runs three arms over
+two steps each: direct, a plan without frames, and a plan with the backend's
+own options (Metal frames, CUDA segments), and asserts 0 declined frames.
+
+| Check (stinkbug, Debug, `-Dtest-architectures=modern_bert`) | Result |
+|---|---|
+| `plan compute runs a Metal training step bit-identical to direct` (direct, unframed plan, framed plan) | bit-identical; framed arm 2 frames, 0 declined, 0 relaunched (Metal re-encodes) |
+| `plan compute runs a native training step ...`, `plan compute represents the training optimizer entries` | pass |
+| `resident training*` (10 Metal tests incl. `admission rejects ... external frames`) | pass |
+| `metal_compute: training AdamW updates device-resident weights`, `... batched training AdamW applies per-item bias correction` | pass |
+| `zig build check -Dstrip=true`, with and without `-Dcuda=true`, macOS | pass |
+
