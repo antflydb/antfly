@@ -7571,6 +7571,7 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
 
     binary = tmp_path / "antfly"
     binary.write_bytes(b"this candidate")
+    binary.chmod(0o700)
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     driver = tmp_path / gate.rolling.DRIVER.name
     driver.write_bytes(b"offline enrollment driver")

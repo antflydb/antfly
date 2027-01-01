@@ -116,6 +116,10 @@ ranges. The scale test exercises the metadata state machine directly.
 The combined run can take hours. To keep verified work if the process
 stops, create an empty private directory on persistent storage and use
 the same CLI, component log and enrollment driver throughout the run.
+The live runner checks before the first drill that the CLI resolves
+to an executable file named `antfly`. The enrollment driver uses this
+name to select subcommands. An offline audit only reads the archived
+CLI and verifies its digest.
 
 ```sh
 mkdir -m 700 "$REPORTS/drills"

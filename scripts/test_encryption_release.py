@@ -645,11 +645,34 @@ def test_migration_matrix_refuses_replayed_archives(original, reused):
         migration.validate_migrations(subset)
 
 
+@pytest.mark.parametrize("problem", ["alias", "non-executable", "directory"])
+def test_live_release_checks_enrollment_binary_before_dispatch(
+    tmp_path, monkeypatch, problem
+):
+    binary, log = _release_drills(tmp_path, monkeypatch)
+    if problem == "alias":
+        candidate = binary.rename(tmp_path / "candidate")
+        binary.symlink_to(candidate)
+    elif problem == "non-executable":
+        binary.chmod(0o600)
+    else:
+        binary.rename(tmp_path / "candidate")
+        binary.mkdir()
+
+    def no_dispatch(*args, **kwargs):
+        pytest.fail("unusable CLI started a drill")
+
+    monkeypatch.setattr(gate.local, "qualify_focused", no_dispatch)
+    with pytest.raises(ValueError, match="expected a packaged antfly executable"):
+        gate.qualify(binary, log)
+
+
 def test_release_checks_archive_independence_before_the_next_drill(
     tmp_path, monkeypatch
 ):
-    binary = tmp_path / "candidate"
+    binary = tmp_path / "antfly"
     binary.write_bytes(b"offline")
+    binary.chmod(0o700)
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     log = tmp_path / "component.log"
     log.write_text(
@@ -1478,6 +1501,14 @@ def test_release_audit_rejects_unknown_evidence_in_every_drill(release, name):
     digest = _save_report(path, report)
     with pytest.raises(ValueError, match="unexpected release evidence fields"):
         gate.audit(binary, log, path, digest, 3600)
+
+
+def test_audit_accepts_an_archived_non_executable_candidate(release):
+    binary, log, path, report = release
+    archived = binary.rename(binary.with_name("archived"))
+    archived.chmod(0o400)
+    digest = _save_report(path, report)
+    assert gate.audit(archived, log, path, digest, 3600)["status"] == "consistent"
 
 
 def test_release_audit_reconciles_report_and_all_inputs_without_dispatch(

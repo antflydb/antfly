@@ -295,13 +295,23 @@ def validate_enrollments(records, *, selection=None):
     return records
 
 
+def packaged_executable(binary):
+    """The enrollment driver selects CLI subcommands by the resolved name."""
+    binary = binary.resolve(strict=True)
+    if (
+        binary.name != "antfly"
+        or not binary.is_file()
+        or not os.access(binary, os.X_OK)
+    ):
+        raise ValueError("expected a packaged antfly executable")
+    return binary
+
+
 def qualify(binary, sha256, selected=None):
     cases = list(CASES) if selected is None else list(selected)
     if not cases or len(set(cases)) != len(cases) or set(cases) - CASES.keys():
         raise ValueError("missing, duplicate or unknown QuePaxa enrollment case")
-    binary = binary.resolve(strict=True)
-    if binary.name != "antfly" or not os.access(binary, os.X_OK):
-        raise ValueError("expected a packaged antfly executable")
+    binary = packaged_executable(binary)
     tools = {"antfly": binary, "hosted_catalog_recovery": DRIVER}
     builds = {name: local.fingerprint(path) for name, path in tools.items()}
     if not valid_nonempty_pin(sha256) or builds["antfly"][1] != sha256:

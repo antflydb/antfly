@@ -867,7 +867,7 @@ voter only before publication, under its original read and permission
 fences. Three native restore tests cover release of the encoded buffer,
 allocation failure during repair and an interrupted digest-checked copy.
 
-The sixth packaged drill
+The [compacted catalog drill](../../zig/e2e/antfly/test_catalog_rebuild_recovery.py)
 requires both rolling catalog rotation and encrypted voter replacement.
 Check the three cold receipts, the replacement disk remount, and quorum
 reads with each survivor separately. A mounted-only result cannot stand

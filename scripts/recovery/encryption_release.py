@@ -447,9 +447,9 @@ def _component_lines(stream, candidate_sha256):
         raise ValueError("missing release candidate binding")
 
 
-def _components(binary, component_log):
+def _components(resolved_binary, component_log):
     inputs = {
-        "antfly": binary.resolve(strict=True),
+        "antfly": resolved_binary,
         "components": component_log.resolve(strict=True),
         "hosted_catalog_recovery": rolling.DRIVER.resolve(strict=True),
     }
@@ -512,7 +512,10 @@ def qualify(
     resume_sha256=None,
     max_age_seconds=None,
 ):
-    inputs, pins, engine = _components(binary, component_log)
+    # Enrollment runs third. Check its dispatch requirement before creating
+    # the first disposable volume or publishing any progress.
+    candidate = rolling.packaged_executable(binary)
+    inputs, pins, engine = _components(candidate, component_log)
     generations = _input_generations(inputs, pins)
     if checkpoint_dir is None:
         if resume_sha256 is not None or max_age_seconds is not None:
@@ -615,7 +618,7 @@ def audit(binary, component_log, path, sha256, max_age_seconds):
     if source.sha256 != sha256:
         raise ValueError("release report differs from approved digest")
     report = source.document
-    inputs, pins, engine = _components(binary, component_log)
+    inputs, pins, engine = _components(binary.resolve(strict=True), component_log)
     expected = {key: pin[1] for key, pin in pins.items()}
     if (
         not isinstance(report, dict)
