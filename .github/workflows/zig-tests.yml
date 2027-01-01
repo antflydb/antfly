@@ -1068,6 +1068,10 @@ jobs:
             zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_setup_requires_explicit_nonapplication \
             zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_unknown_requires_original_receipt_and_row \
             zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_reconciles_failed_implicit_commit \
+            zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_requires_a_new_cold_quorum \
+            zig/e2e/antfly/test_backup_restore.py::test_raft_outage_requires_fresh_aligned_voter_reports \
+            zig/e2e/antfly/test_backup_restore.py::test_recovery_pgwire_budget_includes_owner_discovery \
+            zig/e2e/antfly/test_backup_restore.py::test_recovery_startup_retries_only_definite_contention \
             zig/e2e/antfly/test_backup_restore.py::test_frozen_transfer_restarts_only_after_confirmed_abort \
             zig/e2e/antfly/test_backup_restore.py::test_frozen_commit_observes_only_original_decision \
             zig/e2e/antfly/test_backup_restore.py::test_session_probe_closes_without_another_command \

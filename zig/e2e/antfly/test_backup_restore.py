@@ -46,7 +46,7 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import cycle
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
@@ -11741,15 +11741,24 @@ def test_rolling_rewrap_requires_a_verified_writer_cut(
         reads.assert_any_call(target, topology, rows, consistency="read_index")
 
 
-def _raft_outage_reporter(snapshots, catalog, group, voters, outgoing, previous):
-    """Require every catalog to see the restarted voter at the same applied cut."""
-    if len(snapshots) != 3 or outgoing not in voters:
+class _RaftOutageCut(NamedTuple):
+    placement: dict
+    reporters: dict[int, int]
+    term: int
+    applied: int
+
+
+def _raft_outage_cut(snapshots, catalog, group, voters, *, offline=None):
+    """Require all catalogs to see the serving voters at one installed cut."""
+    if len(snapshots) != 3 or (offline is not None and offline not in voters):
         return None
     groups = {
         str(group): {"voters": sorted(map(str, voters)), "quorum": len(voters) // 2 + 1}
     }
     try:
-        stable_catalog_placements(catalog, groups, snapshots, backend="raft")
+        placement, _ = stable_catalog_sample(
+            catalog, groups, snapshots, backend="raft", offline=offline
+        )
     except ValueError:
         return None
 
@@ -11761,7 +11770,7 @@ def _raft_outage_reporter(snapshots, catalog, group, voters, outgoing, previous)
     for snapshot in snapshots:
         for store in snapshot["stores"]:
             voter = store["store_id"]
-            if voter not in voters:
+            if voter not in voters or voter == offline:
                 continue
             reporter = store.get("reporter_incarnation")
             generation = store.get("status_generation")
@@ -11786,30 +11795,49 @@ def _raft_outage_reporter(snapshots, catalog, group, voters, outgoing, previous)
             ):
                 return None
             cuts.add((term, row["raft_applied_index"]))
-    if len(cuts) != 1 or reporters[outgoing] == previous:
+    if len(cuts) != 1 or reporters.keys() != set(voters) - {offline}:
         return None
-    return reporters[outgoing]
+    ((term, applied),) = cuts
+    return _RaftOutageCut(placement, reporters, term, applied)
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "aligned",
-        "missing-endpoint",
-        "missing-voter",
-        "stale-reporter",
-        "stale-placement",
-        "no-status",
-        "stale-membership",
-        "behind",
-        "different-term",
-        "learner",
-        "mixed-group",
-        "joint",
-        "replaying",
-    ],
-)
-def test_raft_outage_requires_fresh_aligned_voter_reports(case):
+def _raft_outage_reporter(snapshots, catalog, group, voters, outgoing, previous):
+    cut = _raft_outage_cut(snapshots, catalog, group, voters)
+    if not cut or outgoing not in voters or cut.reporters[outgoing] == previous:
+        return None
+    return cut.reporters[outgoing]
+
+
+def _wait_frozen_quorum(cluster, group, voters, *, before=None, offline=None):
+    """Observe cold data recovery without creating a SQL connection or reading rows."""
+    last = []
+
+    def sample():
+        nonlocal last
+        last = cluster.metadata_snapshots(request_timeout_s=3, annotate_names=False)
+        cut = _raft_outage_cut(
+            last, cluster.catalog_incarnation, group, voters, offline=offline
+        )
+        if not cut or before is None:
+            return cut
+        if (
+            cut.placement != before.placement
+            or cut.term <= before.term
+            or cut.applied < before.applied
+            or any(
+                before.reporters[node] == incarnation
+                for node, incarnation in cut.reporters.items()
+            )
+        ):
+            return None
+        return cut
+
+    cut = wait_until(sample, timeout_s=60, interval_s=0.25)
+    assert cut, _membership_observation(last, group, voters)
+    return cut
+
+
+def _raft_outage_samples():
     voters = {4, 5, 6}
     report = dict(
         group_id=17,
@@ -11857,6 +11885,88 @@ def test_raft_outage_requires_fresh_aligned_voter_reports(case):
         )
         for sample in range(3)
     ]
+    return voters, snapshots
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "all",
+        "replacement",
+        "old_reporter",
+        "old_term",
+        "behind",
+        "missing_vote",
+        "different_placement",
+        "replaying",
+        "missing_catalog",
+    ],
+)
+def test_frozen_checkpoint_requires_a_new_cold_quorum(monkeypatch, case):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    voters, snapshots = _raft_outage_samples()
+    cluster = SimpleNamespace(
+        catalog_incarnation="cluster", metadata_snapshots=Mock(return_value=snapshots)
+    )
+    monkeypatch.setitem(globals(), "wait_until", lambda poll, **kwargs: poll())
+    before = _wait_frozen_quorum(cluster, 17, voters)
+    offline = None if case == "all" else 5
+    for view in snapshots:
+        for store in view["stores"]:
+            node = store["store_id"]
+            if node == offline:
+                # The third reporter remains cached throughout the outage.
+                store["live"] = False
+                continue
+            if case != "old_reporter" or node != 6:
+                store["reporter_incarnation"] += 100
+            row = store["group_statuses"][-1]
+            if case != "old_term":
+                row["raft_term"] += 1
+            if case == "behind":
+                row.update(raft_membership_index=22, raft_applied_index=22)
+            if case == "replaying" and node == 6:
+                row["replay_required"] = True
+            if case == "different_placement":
+                row["relocation_generation"] += 1
+        if case == "different_placement":
+            for intent in view["placement_intents"]:
+                intent["relocation_generation"] += 1
+    if case == "missing_vote":
+        snapshots[1]["stores"].pop()
+    if case == "missing_catalog":
+        snapshots[2] = None
+    ready = case in ("all", "replacement")
+    with nullcontext() if ready else pytest.raises(AssertionError):
+        cut = _wait_frozen_quorum(cluster, 17, voters, before=before, offline=offline)
+    if ready:
+        assert cut.reporters == {v: 200 + v for v in voters - {offline}}
+        assert cut.applied == before.applied
+        assert cut.term == before.term + 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "aligned",
+        "missing-endpoint",
+        "missing-voter",
+        "stale-reporter",
+        "stale-placement",
+        "no-status",
+        "stale-membership",
+        "behind",
+        "different-term",
+        "learner",
+        "mixed-group",
+        "joint",
+        "replaying",
+    ],
+)
+def test_raft_outage_requires_fresh_aligned_voter_reports(case):
+    voters, snapshots = _raft_outage_samples()
     view = snapshots[-1]
     store = view["stores"][-1]
     row = store["group_statuses"][-1]
@@ -11879,7 +11989,7 @@ def test_raft_outage_requires_fresh_aligned_voter_reports(case):
     elif case == "learner":
         row["local_voter"] = False
     elif case == "mixed-group":
-        store["group_statuses"] = [dict(report, group_id=18)]
+        store["group_statuses"] = [dict(row, group_id=18)]
     elif case == "joint":
         row["joint_consensus"] = True
     elif case == "replaying":
@@ -19527,15 +19637,21 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                     finally:
                         link.unlink()
 
-            if replacement:
-                # Require the new member for quorum on the first cold read.
-                voters = {node, leader}
+            # A restarted listener can be ready before the data quorum can
+            # durably enroll a SQL connection. Pin the roster before stopping
+            # all processes and require new reporters in a new term afterward.
+            before = _wait_frozen_quorum(cluster, group, voters)
+            cold = {node, leader} if replacement else voters
+            offline = next(iter(voters - cold), None)
             cluster.restart_cold_majority(
                 metadata=False,
-                voters=tuple(cluster.data_node_ids.index(n) for n in sorted(voters)),
+                voters=tuple(cluster.data_node_ids.index(n) for n in sorted(cold)),
                 inspect_stopped=inspect,
             )
-            with cluster.connect() as db:
+            _wait_frozen_quorum(cluster, group, voters, before=before, offline=offline)
+            with cluster.connect_after_recovery(
+                startup_deadline=time.monotonic() + 45
+            ) as db:
                 recovered = partial(
                     _frozen_read,
                     db,
