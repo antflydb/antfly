@@ -4797,10 +4797,6 @@ pub const ComputeBackend = struct {
         /// A zeroed BF16 `[rows, cols]` tensor filled on the device, with no
         /// host copy or synchronization (`zerosBf16`).
         zerosBf16: ?*const fn (ctx: *anyopaque, rows: u32, cols: u32) anyerror!?CT = null,
-        /// Free the restorations of packed weights a wide forward kept
-        /// (`Bf16LinearRequest.restored`) and the space they took
-        /// (`releaseRestorations`).
-        releaseRestorations: ?*const fn (ctx: *anyopaque) anyerror!void = null,
         /// Free the backend's idle cached temporaries (`trimTemporaries`).
         trimTemporaries: ?*const fn (ctx: *anyopaque) anyerror!void = null,
         /// Head preparation and greedy choice (`GreedyHeadRequest`).
@@ -9478,14 +9474,6 @@ pub const ComputeBackend = struct {
     pub fn bf16Linear(self: *const ComputeBackend, request: *const Bf16LinearRequest) !?CT {
         const op = self.vtable.bf16Linear orelse return null;
         return op(self.ptr, request);
-    }
-
-    /// Give back what wide forwards kept of packed weights (restored rows
-    /// and their space), once a prompt's appends are done: the space is
-    /// then resident only while a prompt is appended. Outside a plan; may
-    /// wait for the device. A no-op where the backend keeps nothing.
-    pub fn releaseRestorations(self: *const ComputeBackend) !void {
-        if (self.vtable.releaseRestorations) |op| try op(self.ptr);
     }
 
     /// Free the idle temporaries the backend caches for reuse, such as the

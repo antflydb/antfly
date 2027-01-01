@@ -140,9 +140,6 @@ pub fn prefill(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocato
             offset += count;
             timing.appends += 1;
         }
-        // What the appends kept of the packed weights goes with the prompt
-        // (the logits readback that follows waits for the device anyway).
-        try cb.releaseRestorations();
         return final orelse error.InvalidInkling2Context;
     }
     // A prompt has at least one row.

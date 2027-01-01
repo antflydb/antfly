@@ -29324,17 +29324,6 @@ const RestoreSpace = struct {
         return try self.kept.borrowRange(self.used, bytes);
     }
 
-    /// Give the kept space back (`releaseRestorationsOp`); the next wide
-    /// forward allocates it again at the size the last one wanted. Not
-    /// while a graph is being captured (the queued projections that read
-    /// it are waited for first).
-    fn releaseKept(self: *RestoreSpace, ctx: *context_mod.CudaContext) void {
-        if (self.kept.ptr == 0 or ctx.debug_graph_capture_active) return;
-        ctx.synchronize() catch return;
-        self.kept.free(ctx);
-        self.used = 0;
-    }
-
     fn deinit(self: *RestoreSpace, ctx: *context_mod.CudaContext) void {
         self.scratch_buffer.free(ctx);
         self.kept.free(ctx);
@@ -29362,15 +29351,6 @@ fn trimTemporariesOp(ctx: *anyopaque) anyerror!void {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.ctx.debug_graph_capture_active or self.execution_scope != null) return;
     try trimTemporaryCache(self, 0);
-}
-
-/// `ComputeBackend.releaseRestorations`: the kept rows and the kept space.
-/// Their readers are waited for first, so it runs outside a capture only.
-fn releaseRestorationsOp(ctx: *anyopaque) anyerror!void {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (self.ctx.debug_graph_capture_active) return;
-    freeRestoredRows(self);
-    self.restore_space.releaseKept(&self.ctx);
 }
 
 /// A zeroed BF16 tensor by a device fill on the stream: no host buffer, no
@@ -36191,7 +36171,6 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .denseQ8FromBlocks = &denseQ8FromBlocksOp,
     .denseBf16Pack = &denseBf16PackOp,
     .zerosBf16 = &zerosBf16Op,
-    .releaseRestorations = &releaseRestorationsOp,
     .trimTemporaries = &trimTemporariesOp,
     .prepareGreedyHead = &prepareGreedyHeadOp,
     .greedyHead = &greedyHeadOp,
@@ -63992,18 +63971,11 @@ test "CUDA wide packed BF16 projections keep a restoration across calls with unc
     const narrow = (try cb.bf16Linear(&.{ .input = one orelse return error.SkipZigTest, .weight = weight, .weight_format = .bf16_packed, .rows = 1, .in_width = k, .out_width = n })) orelse return error.SkipZigTest;
     cb.free(narrow);
     try std.testing.expectEqual(@as(usize, 0), compute.restored_rows.items.len);
-    // Two kept forwards: the second takes the kept space the first sized;
-    // releasing them gives back rows and space.
+    // Two kept forwards: the second takes the kept space the first sized.
     for (0..2) |_| {
         const again = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .weight_format = .bf16_packed, .rows = rows, .in_width = k, .out_width = n, .plane_ends = &planes, .restored = .keep })) orelse return error.SkipZigTest;
         cb.free(again);
         const last = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .weight_format = .bf16_packed, .rows = rows, .in_width = k, .out_width = n, .plane_ends = &planes, .restored = .last })) orelse return error.SkipZigTest;
         cb.free(last);
     }
-    const kept_again = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .weight_format = .bf16_packed, .rows = rows, .in_width = k, .out_width = n, .plane_ends = &planes, .restored = .keep })) orelse return error.SkipZigTest;
-    cb.free(kept_again);
-    try std.testing.expect(compute.restore_space.kept.ptr != 0);
-    try cb.releaseRestorations();
-    try std.testing.expectEqual(@as(usize, 0), compute.restored_rows.items.len);
-    try std.testing.expectEqual(@as(u64, 0), compute.restore_space.kept.ptr);
 }

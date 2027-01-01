@@ -1382,7 +1382,7 @@ const Step = struct {
     /// and the value parts `inputs[2]` (`widths` as `attend` lays them out:
     /// four query parts, two key parts, two value parts). Several rows store
     /// each part as its own plane.
-    fn projectPacked(self: *Step, inputs: [3]CT, weight: CT, in_width: u32, widths: []const u32, parts: []?CT, restored: ops.RestoredRows) !void {
+    fn projectPacked(self: *Step, inputs: [3]CT, weight: CT, in_width: u32, widths: []const u32, parts: []?CT) !void {
         var ends: [8]u32 = undefined;
         var plane_count: usize = 0;
         var total: u32 = 0;
@@ -1408,7 +1408,6 @@ const Step = struct {
             .segment_second = if (segmented) inputs[1] else null,
             .segment_third = if (segmented) inputs[2] else null,
             .segment_ends = if (segmented) group_ends else .{ 0, 0 },
-            .restored = restored,
         }));
         var begin: usize = 0;
         for (parts, widths) |*part, cols| {
@@ -1424,23 +1423,6 @@ const Step = struct {
 
     fn linearAs(self: *Step, input: CT, weight: CT, in_width: u32, out_width: u32, f32_output: bool, format: ops.DenseWeightFormat) !CT {
         return self.needAt(@src(), try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_output, .weight_format = format }));
-    }
-
-    /// The packed attention weights' output projection, restoring as
-    /// `restored` asks (`restoredRows`).
-    fn attentionOut(self: *Step, heads_out: CT, layer: *const Layer, q_width: u32, restored: ops.RestoredRows) !CT {
-        return self.needAt(@src(), try self.cb.bf16Linear(&.{ .input = heads_out, .weight = layer.out, .rows = self.rows, .in_width = q_width, .out_width = self.hidden(), .weight_format = self.model.attention_format, .restored = restored }));
-    }
-
-    /// A wide append projects a looped layer's packed attention weights
-    /// once a pass from BF16 rows restored from them: the backend keeps
-    /// the restoration from the first pass to the last instead of
-    /// restoring it every pass.
-    fn restoredRows(self: *const Step, visit: checkpoint.Visit) ops.RestoredRows {
-        const loop = self.model.text.loop_config;
-        if (self.model.attention_format != .bf16_packed or self.rows <= max_step_rows or loop.num_passes < 2) return .none;
-        if (visit.weight_layer < loop.core_start or visit.weight_layer >= loop.core_end) return .none;
-        return if (visit.pass + 1 < loop.num_passes) .keep else .last;
     }
 
     /// `seq.histories[ordinal][kind]`'s plan identity: a fresh tensor every
@@ -1681,7 +1663,7 @@ const Step = struct {
         // Several rows store a projection's parts as planes, at most six a
         // call: one projection per input group.
         if (self.model.attention_format == .bf16_packed) {
-            try self.projectPacked(inputs, layer.projections, hidden_width, &widths, &parts, self.restoredRows(visit));
+            try self.projectPacked(inputs, layer.projections, hidden_width, &widths, &parts);
         } else if (self.rows == 1 and inputs[1] == inputs[0] and inputs[2] == inputs[0]) {
             try self.project(inputs[0], layer.projections, hidden_width, &widths, &parts);
         } else {
@@ -1750,7 +1732,7 @@ const Step = struct {
             self.adopt(ordinal, 1, result.next_value_history);
             Profile.mark(self.cb, .attention);
             _ = memory_site.enterSite(.projections);
-            const out = try self.attentionOut(heads_out, layer, q_width, self.restoredRows(visit));
+            const out = try self.linearAs(heads_out, layer.out, q_width, self.hidden(), false, self.model.attention_format);
             Profile.mark(self.cb, .output);
             return out;
         }
@@ -1787,7 +1769,7 @@ const Step = struct {
             self.adopt(ordinal, 1, result.next_value_history);
             try self.copyRowsOf(heads_out, row_index, result.output, 0, 1, q_width);
         }
-        return self.attentionOut(heads_out, layer, q_width, self.restoredRows(visit));
+        return self.linearAs(heads_out, layer.out, q_width, self.hidden(), false, self.model.attention_format);
     }
 
     /// Attention of a batched step: each lane's row with its own position,
