@@ -617,9 +617,13 @@ def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_pat
         )
 
     def approval(group, node):
+        # managed_checkpoint_rollout.encodeReceipt persists both signatures
+        # after the node and route digest. This test checks the framing and
+        # exact byte round trip. The activation tests use enrolled signers.
+        hint = struct.pack(">Q", node) + b"d" * 48
         return (
             prefix + f"rollout:{group:016x}:approval:{node:016x}".encode(),
-            struct.pack(">Q", node) + b"d" * 48,
+            hint + b"e" * 64 + b"p" * 4627,
         )
 
     source = tmp_path / "checkpoint"
@@ -667,6 +671,7 @@ def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_pat
         [approval(1, 7), approval(1, 7), intent(1)],
         [(approval(1, 7)[0], approval(1, 9)[1]), intent(1)],
         [(approval(1, 7)[0], b"short"), intent(1)],
+        [(approval(1, 7)[0], approval(1, 7)[1][:-1]), intent(1)],
         [(prefix + b"floor:garbage", b"x"), floor(2)],
         [(prefix + b"rollout:bad", b"x"), intent(2)],
     )
