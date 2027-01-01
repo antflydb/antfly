@@ -175,9 +175,13 @@ def check(
 HANDOFF = ("control", "replay", "scratch", "trim", "combined")
 
 
-def handoff_settings(arm, count):
+def handoff_settings(arm, count, *, allocator="ordinary"):
     if arm not in HANDOFF or not 1 <= count <= 512:
         raise ValueError("invalid handoff configuration")
+    # Only change the lifetime of construction allocations in a separate
+    # comparison against the ordinary handoff control.
+    if allocator != "ordinary" and (arm != "control" or allocator != "construction"):
+        raise ValueError("isolate construction from handoff reclamation")
     return {
         "ANTFLY_BENCH_MEMORY_HANDOFF_QUERIES": count,
         "ANTFLY_EXPERIMENT_CENTROID_READAHEAD": 1,
@@ -232,6 +236,19 @@ def compare(control, trial):
         "settings"
     ].get("ANTFLY_BENCH_MEMORY_HANDOFF_QUERIES", 0):
         raise ValueError("different lexical workload")
+    if control["settings"].get("ANTFLY_BENCH_MEMORY_HANDOFF_QUERIES"):
+        for key in (
+            "ANTFLY_BENCH_MEMORY_CACHE_MIB",
+            "ANTFLY_BENCH_MEMORY_IDLE_MS",
+            "ANTFLY_BENCH_MEMORY_ORIGINS",
+            "ANTFLY_BENCH_DENSE_IO_DEVICE",
+            "LIMIT_MIB",
+            "RATE",
+        ):
+            if control["settings"][key] != trial["settings"][key]:
+                raise ValueError(f"different {key} in handoff reference")
+        if control["sha256"] != trial["sha256"]:
+            raise ValueError("different handoff worker")
     for key in ("ROWS", "SEED_OFFSET", "TRANSITION_QUERIES"):
         field = "ANTFLY_BENCH_MEMORY_" + key
         if control["settings"][field] != trial["settings"][field]:
@@ -319,16 +336,15 @@ def run(args):
             ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES=1,
         )
     if args.handoff:
-        if (
-            args.release
-            or args.transient
-            or args.drain_scratch
-            or args.allocator != "ordinary"
-        ):
+        if args.release or args.transient or args.drain_scratch or args.ingest_guard:
             raise ValueError(
-                "isolate the handoff from allocator and eviction overrides"
+                "isolate the handoff from admission and eviction overrides"
             )
-        settings.update(handoff_settings(args.handoff, args.lexical_queries))
+        settings.update(
+            handoff_settings(
+                args.handoff, args.lexical_queries, allocator=args.allocator
+            )
+        )
     limit = f"{args.limit_mib}m"
     command = [
         "create",
