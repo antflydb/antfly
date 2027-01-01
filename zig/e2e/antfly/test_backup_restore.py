@@ -4407,6 +4407,22 @@ def test_work_owner_follows_data_backend_and_ignores_stale_leader_report():
     )
 
 
+def test_quepaxa_metadata_worker_handoff_waits_for_assignment():
+    from unittest.mock import Mock
+
+    cluster = Mock(backend="quepaxa")
+    # The cold majority suspended the previous assignment. Observing it
+    # again must accept worker zero without issuing another SQL request.
+    observe = cluster.quepaxa_metadata_work_owner_once
+    observe.side_effect = [None, 0]
+    assert (
+        ThreeByThreeBackupCluster.wait_for_metadata_work_owner(cluster, timeout_s=3)
+        == 0
+    )
+    assert observe.call_count == 2
+    cluster.connect.assert_not_called()
+
+
 def test_quepaxa_metadata_worker_discovery_ignores_stale_assignments(tmp_path):
     from types import SimpleNamespace
 
@@ -4500,17 +4516,7 @@ class MetadataPgwireRecoveryCluster(ThreeByThreeBackupCluster):
             discovery_s = min(discovery_s, startup_deadline - time.monotonic())
             if discovery_s <= 0:
                 raise TimeoutError("pgwire discovery exceeded the probe deadline")
-        if self.backend == "quepaxa":
-            index = wait_until(
-                self.quepaxa_metadata_work_owner_once,
-                timeout_s=discovery_s,
-                ready_when=lambda node: node is not None,
-            )
-            assert index is not None, self.debug_logs()
-        else:
-            leader = self.metadata_stable_leader_id(timeout_s=discovery_s)
-            assert leader is not None, self.debug_logs()
-            index = leader - 1
+        index = self.wait_for_metadata_work_owner(timeout_s=discovery_s)
         timeout = 8
         if startup_deadline is not None:
             # Authentication has a 5s budget. Authenticated settings and
@@ -4573,8 +4579,8 @@ def test_recovery_pgwire_budget_includes_owner_discovery(
     dial = Mock()
     monkeypatch.setattr(psycopg, "connect", dial)
     monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 102]))
-    discover = Mock(return_value=1)
-    monkeypatch.setitem(globals(), "wait_until", discover)
+    discover = cluster.wait_for_metadata_work_owner
+    discover.return_value = 1
     deadline = 100 + remaining if remaining is not None else None
     if timeout is None:
         with pytest.raises(TimeoutError):
@@ -4650,8 +4656,8 @@ def test_quepaxa_session_retry_keeps_deadline_across_owner_change(
     cluster = Mock(backend="quepaxa", pgwire_ports=[1, 2, 3])
     cluster.connect = MetadataPgwireRecoveryCluster.connect.__get__(cluster)
     # Voter three definitively refused startup. Discovery now selects voter one.
-    discover = Mock(side_effect=[2, 0])
-    monkeypatch.setitem(globals(), "wait_until", discover)
+    discover = cluster.wait_for_metadata_work_owner
+    discover.side_effect = [2, 0]
     rejected = psycopg.OperationalError(
         "connection failed: ERROR:  The database is temporarily unavailable for new connections.\n"
         'DETAIL:  {"retryable":true}'
@@ -18658,13 +18664,6 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
     class LimitedCluster(MetadataPgwireRecoveryCluster):
         session_limits = dict(ttl_seconds=60, cleanup_interval_seconds=1, max_count=1)
 
-        def current_issuer(self):
-            if self.backend == "quepaxa":
-                return self.quepaxa_metadata_work_owner_once()
-            leader = self.metadata_stable_leader_id(timeout_s=30)
-            assert leader is not None, self.debug_logs()
-            return leader - 1
-
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image(f"{backend}-session-expiry") as work:
         if backend == "raft":
@@ -18680,7 +18679,7 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
             try:
                 started = time.monotonic_ns()
                 abandoned.execute("BEGIN")
-                owner = cluster.current_issuer()
+                owner = cluster.wait_for_metadata_work_owner()
                 assert owner == cluster.pgwire_ports.index(abandoned.info.port)
                 denials = []
                 admissions = []
@@ -18784,8 +18783,11 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                 # occupied slot. Never retry its BEGIN on a different socket.
                 startup_deadline = time.monotonic() + 36
             assert not begin_on_new_connection(), "cold restart lost the occupied slot"
-            replacement = cluster.current_issuer()
-            assert replacement is not None and replacement != owner
+            # A worker handoff can make the committed assignment temporarily
+            # indeterminate even after pgwire rejected BEGIN. Wait only for
+            # ownership evidence. Never repeat that occupied-slot probe.
+            replacement = cluster.wait_for_metadata_work_owner()
+            assert replacement != owner
             polling = time.monotonic_ns() - started
             if backend == "raft" or continuity:
                 # Shared command owners retain a detached abort decision
