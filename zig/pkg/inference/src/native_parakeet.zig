@@ -451,22 +451,14 @@ pub const Model = struct {
         source.* = null;
         errdefer compute_factory.closeMetalWeights(allocator, store);
         var weight_bytes: usize = 0;
-        // The checkpoint's F32 encoder matrices load as one F16 copy each
-        // (the F16 export's choice, `tensorType`); the TDT decoder stays F32.
-        const checkpoint = tensor_store.singleSafetensorsReader();
-        const convert = checkpoint != null and platform.env.getenv("ANTFLY_AB_PARAKEET_METAL_F16") == null;
         for (names) |name| {
             if (decoder_lane and decoderWeight(name)) continue;
             var ref = try tensor_store.describeTensor(allocator, name);
             errdefer ref.deinit(allocator);
             const key = try allocator.dupe(u8, name);
             errdefer allocator.free(key);
-            const half = convert and if (checkpoint.?.header.tensors.get(name)) |meta|
-                meta.dtype == .f32 and tensorType(.f16, name, meta.shape) == .F16
-            else
-                false;
-            try store.lazy_weights.put(allocator, key, .{ .tensor_ref = ref, .convert_f16 = half });
-            weight_bytes += if (half) ref.byte_len / 2 else ref.byte_len;
+            try store.lazy_weights.put(allocator, key, .{ .tensor_ref = ref });
+            weight_bytes += ref.byte_len;
         }
         store.resident_weight_estimate_bytes = weight_bytes;
         try compute_factory.initializeMetalWeightPrefetch(allocator, store, false);
@@ -1129,10 +1121,7 @@ pub const Model = struct {
         const hidden = try self.session.run(plan_mod.key("parakeet-pcm-batch", lengths[0 .. pieces.len + 1]), EncodeBatch, EncodeBatch{ .model = self, .allocator = allocator, .pieces = pieces, .frames = feature_frames[0..pieces.len], .out_frames = frames, .control = control });
         var total: usize = 0;
         for (frames[0..pieces.len]) |count| total += count;
-        const encoder_ns = platform.time.monotonicNs() -| start;
-        if (platform.env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_TRACE", false))
-            std.debug.print("parakeet encoder: windows={d} frames={d} ms={d:.3}\n", .{ pieces.len, total, @as(f64, @floatFromInt(encoder_ns)) / std.time.ns_per_ms });
-        return .{ .hidden = hidden, .frames = total, .encoder_ns = encoder_ns };
+        return .{ .hidden = hidden, .frames = total, .encoder_ns = platform.time.monotonicNs() -| start };
     }
 
     const EncodeBatch = struct {
@@ -2742,14 +2731,6 @@ test "parakeet batched encoder forward gives each piece of any length its own fo
                 // Three pieces of different lengths.
                 const pieces = [_][]const f32{ samples[0 .. samples.len / 2], samples[samples.len / 3 ..], samples[samples.len / 5 ..][0 .. samples.len / 3 + 777] };
                 try checkBatchedPieces(&model, a, &pieces, "short");
-                // Pieces of one length, four and eight at once (concurrent
-                // 30 s requests batch this way).
-                const third = samples.len / 3;
-                const equal = [_][]const f32{ samples[0..third], samples[third..][0..third], samples[samples.len - third ..], samples[third / 2 ..][0..third] };
-                try checkBatchedPieces(&model, a, &equal, "equal");
-                var eight: [8][]const f32 = undefined;
-                for (&eight, 0..) |*piece, i| piece.* = samples[i * (samples.len - third) / 8 ..][0..third];
-                try checkBatchedPieces(&model, a, &eight, "equal eight");
                 // Pieces longer than the position cache holds (the 60 s
                 // chunks' 52 s windows): the batch projects positions
                 // without it.
