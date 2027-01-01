@@ -781,6 +781,54 @@ rewrap and voter recovery passed 555 checks and 31 subtests (log
 `a56b7b49defe`). The operation and plan schemas passed 19 checks
 in the locked scripts environment (log `b462a26fdf47`).
 
+### January 1 UTC delivery, ownership and restore checks
+
+The two native invocations for CLI `89e7e108f48d` completed all 1,686
+and 43 build steps. Across 148 test-runner summaries, 9,781 tests
+passed, 13 skipped and none failed or leaked (log `5e1829f982b9`).
+The new release contract rejected this older log. It contained 273 of
+276 required names and lacked the two catalog delivery tests and one
+backup cancellation test.
+
+The separate SQL-derived document backfill passed on that CLI in
+72.08 s (report `a450c09d9849`). The first SQL owner run passed 25
+of 33 cases (log `50a9aecfeb6b`). One Raft owner had already published
+before the simulated crash. QuePaxa reported an ambiguous compare
+and a temporarily unavailable catalog. Five Raft cases stopped before
+the restore because the fixture dropped snapshot response headers.
+
+The fixture holds publication through the signed owner boot change,
+preserves paged snapshot receipts and retries the same QuePaxa voter
+only on an explicit authority refusal. The client reserves time for
+the catalog reply inside the original deadline. An ambiguous write
+still stops the caller. All 45 focused fixture checks passed (log
+`9d87d57a528c`), as did 323 offline CI cases with process launches and
+networking disabled (log `a8d95679abff`).
+
+The release runner now checks its enrollment executable before starting
+the first drill. All 769 selected progress and release tests passed
+(log `32a8bb9b3b62`). The archive auditor can impose independent minimum
+workload and maximum memory limits. All 365 tests passed (log
+`132746f9d3c4`). A 96-row report passed a 256 KiB minimum and failed
+the 2 GiB minimum. That run verified only the audit.
+
+After the proxy change all four restore succession cases passed in
+215.13 s (report `ac395de8461a`). The separate primary key check passed
+in 23.90 s (report `8e1293d45d2e`). Both used CLI `89e7e108f48d`.
+
+The next focused build at `b8b68925e6` passed all 256 steps and 827
+tests, including all eight named backup admission checks (log
+`b7e141f135ba`). The stripped Debug CLI has digest `c34519d4a1b9`
+and the library remains `eb0d6c2d2e24`. This package predates the
+catalog response budget change in `3cc4e6ed55`.
+
+Checkpointed release runs now bind the top-level recovery, consensus,
+E2E and driver modules plus the E2E project settings. A replaced
+module starts a new qualification even if it has the same contents.
+Adding or removing a fixture during a drill leaves the last verified
+checkpoint intact. All 809 selected release, checkpoint and transport
+cases passed (log `0c7a6abfdb53`).
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
