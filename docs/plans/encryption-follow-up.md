@@ -594,9 +594,16 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-254 engine regressions and ten packaged drills. These include the
-pinned standalone copy and the cancellation and timeout checks for
-Raft split payloads. Fourteen newly required
+262 engine regressions and ten packaged drills. The ladder records
+the installed CLI's SHA-256 on the last line of the native log.
+Both qualification and audit require this digest to match the CLI.
+It identifies the candidate used in the local run. It does not certify
+build provenance. The requirements include the pinned standalone copy,
+cancellation and timeouts for Raft split payloads, and a bounded
+mounted statement close through routing and apply. They also cover
+principal isolation during embedding reuse, revocation during model
+calls, research and tool use, stalled output, generator disconnects
+and restart of interrupted research jobs. Fourteen newly required
 proof checks cover the v0.3.12 verification boundary, key enrollment,
 snapshot and seed recovery, checkpoint approval and proof domains.
 The engine checks include separate 4,096-range proof recovery

@@ -274,6 +274,13 @@ if [[ "$stage" == release ]]; then
         "retained read client search cohort keeps graph model inputs on the pinned text page"
         "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback"
         "standalone shared public HA table backup and restore stage a pinned portable copy before publication"
+        "semantic query planning reuses equivalent embeddings across tables and isolates principals"
+        "retrieval agent revocation while a sink blocks stops further events"
+        "retrieval agent revocation stops remote query, tree and web tools before handoff"
+        "retrieval agent revocation takes precedence over failed model and owner calls"
+        "retrieval agent sse reports generator disconnects in model-directed rounds"
+        "research agent revocation stops report generation on first pass and model fallback"
+        "research job store survives reopen and recovers interrupted attempts"
         "retained read client search cohort keeps graph model inputs across a physical replacement"
         "retained read client search cohort keeps graph model inputs on one primary and one named vector"
         "QuePaxa policy installs reject ordinary ingress and mismatched or mixed controls"
@@ -717,6 +724,15 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" "${targets[@]}" "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
 if [[ "$stage" == release ]]; then
+    # The embedding owner has fixed filters. Keep the provider and sink
+    # cases in their own invocation to avoid filtering other test owners.
+    "${build[@]}" admission-api-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
+    "${build[@]}" antfly-retrieval-test "${flags[@]}" \
+        -Dtest-filter="retrieval agent sse reports generator disconnects in model-directed rounds" \
+        -Dtest-filter="retrieval agent revocation" \
+        -Dtest-filter="research agent revocation" \
+        -Dtest-filter="research job store survives reopen" \
+        2>&1 | tee -a "$reports/component.log"
     # Run the same separately filtered planner and pgwire suites as CI.
     # The engine receipt below requires individual outcomes from this run.
     "${build[@]}" sql-protected-plan-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"

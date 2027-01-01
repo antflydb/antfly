@@ -189,6 +189,45 @@ def test_release_requires_pinned_import_and_split_payload_recovery():
             )
 
 
+def test_release_requires_isolated_embeddings_provider_revocation_and_close_budget():
+    root = Path(__file__).resolve().parents[1]
+    ladder = (root / "scripts/ci/zig-statement-ladder.sh").read_text()
+    workflow = (root / ".github/workflows/zig-tests.yml").read_text()
+    for owner in ("admission-api-test", "antfly-retrieval-test"):
+        assert f"zig build {owner} " in workflow
+        assert f'"${{build[@]}}" {owner} "${{flags[@]}}"' in ladder
+    invocation = ladder.split('"${build[@]}" antfly-retrieval-test ', 1)[1].split(
+        'tee -a "$reports/component.log"', 1
+    )[0]
+    checks = _engine_results()
+    close = "retained read client search cohort preserves idle close slices across lookup timeouts"
+    embedding = "semantic query planning reuses equivalent embeddings across tables and isolates principals"
+    providers = (
+        "retrieval agent revocation while a sink blocks stops further events",
+        "retrieval agent revocation stops remote query, tree and web tools before handoff",
+        "retrieval agent revocation takes precedence over failed model and owner calls",
+        "retrieval agent sse reports generator disconnects in model-directed rounds",
+        "research agent revocation stops report generation on first pass and model fallback",
+        "research job store survives reopen and recovers interrupted attempts",
+    )
+    assert close in migration.STORAGE_TESTS
+    assert embedding in migration.AUTHORIZATION_TESTS
+    prefixes = tuple(
+        arg.removeprefix("-Dtest-filter=")
+        for arg in shlex.split(invocation)
+        if arg.startswith("-Dtest-filter=")
+    )
+    for name in providers:
+        assert name in migration.AUTHORIZATION_TESTS
+        assert name.startswith(prefixes), name
+    for name in (close, embedding, *providers):
+        incomplete = "".join(row for key, row in checks.items() if key != name)
+        with pytest.raises(ValueError, match=name):
+            gate.engine_checks(
+                (incomplete + "Build Summary: 1/1 steps succeeded\n").splitlines()
+            )
+
+
 def test_native_retirement_requires_each_retained_proof_in_catalog_and_release():
     required = (
         "SQL native generation retirement canonical fence survives repeated successor boots and rejects canceled or foreign history",
