@@ -1255,6 +1255,9 @@ pub const DecodeContext = struct {
     /// Qwen3-VL query positions in axis-major temporal/height/width order.
     /// The slice covers exactly the current query tokens, not the resident KV
     /// prefix. Cached decode supplies three positions for its single token.
+    /// Packed causal prompts (`PackedCausalRows`): the forward's rows are
+    /// several prompts back to back, each attending only to its own rows.
+    packed_causal: ?PackedCausalRows = null,
     mrope_positions: ?[]const u32 = null,
     /// Authorizes ordinary scalar positions only when the entire Qwen3-VL
     /// request is text. Multimodal requests must always supply three axes.
@@ -5684,6 +5687,19 @@ pub fn qwen3VlTextMropePositions(
     return positions;
 }
 
+/// Several causal prompts packed into one forward's rows (batch 1, the
+/// packed row count as the sequence): prompt `i` is rows `[starts[i],
+/// starts[i + 1])`, each row at `row_positions` (I32 `[rows]`; Qwen3-VL
+/// reads `mrope_positions_device` instead), `longest` bounding every
+/// prompt. Only a backend whose `preNormCausalAttention` takes packed rows
+/// runs it; the forward fails rather than attend across prompts.
+pub const PackedCausalRows = struct {
+    starts: CT,
+    row_positions: ?CT = null,
+    prompts: usize,
+    longest: usize,
+};
+
 /// What a planned Qwen3 reranker forward reads per request, all on the
 /// device, so a CUDA plan replays it whole (`plan.runDetachedReplayable`):
 /// a replayed forward sees no host data.
@@ -5704,6 +5720,9 @@ pub const RerankerDeviceInputs = struct {
     host_ids: []const i64 = &.{},
     host_final_rows: []const i64,
     host_head_rows: [2]i32,
+    /// Prompts scored when their rows are packed (`PackedCausalRows`); 0
+    /// for one prompt per batch row.
+    prompts: usize = 0,
 };
 
 /// The rows of the reranker head's weight (`qwen3RerankerHeadWeight`) that
@@ -5761,7 +5780,7 @@ pub fn qwen3RerankerHeadLogits(
     };
     const hidden = try hiddenForwardFromEmbeddingsResident(cb, allocator, config, embedded, batch, seq_len, decode_context, null);
     defer cb.free(hidden);
-    return qwen3RerankerHead(cb, allocator, config, hidden, total, inputs, batch);
+    return qwen3RerankerHead(cb, allocator, config, hidden, total, inputs, if (inputs.prompts != 0) inputs.prompts else batch);
 }
 
 /// The reranker head over the final hidden rows `[total, hidden]`: each
@@ -8026,6 +8045,23 @@ fn decoderBlockImpl(
         mlp_up_slot = null;
         mlp_sub_norm_slot = null;
         mlp_down_slot = null;
+    }
+    // A backend that runs the whole attention sublayer takes it here, then
+    // the pre-norm FFN sublayer.
+    const sublayer_entry = trace_sink == null and layer0_attn_norm_override == null and layer0_fused_qkv_override == null and layer0_q_override == null and
+        attn_norm_slot == null and attn_q_slot == null and attn_k_slot == null and attn_v_slot == null and fused_qkv_linear_slot == null and
+        attn_out_proj_linear_slot == null and attn_sub_norm_slot == null and ffn_norm_slot == null and mlp_fc1_slot == null and mlp_gate_slot == null;
+    if (!sublayer_entry) if (decode_context) |dc| if (dc.packed_causal != null) return error.PackedCausalAttentionDeclined;
+    if (sublayer_entry) {
+        if (try tryPreNormCausalAttention(cb, allocator, config, hidden, batch, query_seq_len, layer, &name_buf, decode_context)) |attn_res| {
+            defer freeTensorWithCleanup(cb, attn_res, raw_overrides.cleanup);
+            if (try tryPreNormGatedFfn(cb, allocator, config, attn_res, input_rows, layer, &name_buf, decode_context)) |result| return result;
+            const ffn_normed = try applyFFNNorm(cb, allocator, config, attn_res, layer, &name_buf);
+            defer freeTensorWithCleanup(cb, ffn_normed, raw_overrides.cleanup);
+            const ffn_out = try feedForwardWithCleanup(cb, allocator, config, ffn_normed, input_rows, layer, &name_buf, decode_context, raw_overrides.cleanup);
+            defer freeTensorWithCleanup(cb, ffn_out, raw_overrides.cleanup);
+            return layerResidual(cb, ffn_out, attn_res);
+        }
     }
     // --- Self-attention sublayer ---
     // Pre-norm
@@ -14477,6 +14513,92 @@ fn tryDenseSiluFfnBlock(cb: *const ComputeBackend, config: Config, input: CT, ro
 /// projection sessions take it (the norm's rows narrowed once for the GEMMs,
 /// the residual added in the down GEMM's epilogue); null keeps the separate
 /// norm, FFN and residual.
+/// The whole pre-norm attention sublayer of several-row Qwen3 / Qwen3-VL
+/// prefill as one backend entry (`preNormCausalAttention`), residual
+/// included, where the backend takes it: right-padded causal prompts from
+/// position zero, no KV cache, text positions (`r % seq_len`) or Qwen3-VL
+/// M-RoPE positions. Null leaves the separate steps to the caller.
+fn tryPreNormCausalAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input: CT, batch: usize, seq_len: usize, layer: usize, name_buf: *[256]u8, decode_context: ?*const DecodeContext) !?CT {
+    const result = try preNormCausalAttentionEntry(cb, allocator, config, input, batch, seq_len, layer, name_buf, decode_context);
+    if (result == null) if (decode_context) |dc| if (dc.packed_causal != null) return error.PackedCausalAttentionDeclined;
+    return result;
+}
+
+fn preNormCausalAttentionEntry(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input: CT, batch: usize, seq_len: usize, layer: usize, name_buf: *[256]u8, decode_context: ?*const DecodeContext) !?CT {
+    if (cb.kind() != .cuda or cb.vtable.preNormCausalAttention == null) return null;
+    if (config.family != .qwen3 and config.family != .qwen3_vl) return null;
+    const rows = std.math.mul(usize, batch, seq_len) catch return null;
+    if (rows <= 1 or config.norm_type != .rms_norm or config.position_encoding != .rope or config.usesMoe() or
+        config.layerSharesKv(layer) or config.layerUsesSlidingAttention(layer) or config.layerOmitsVProj(layer) or
+        config.rope_layout == .consecutive_pairs) return null;
+    const head_dim: usize = config.effectiveHeadDimForLayer(layer);
+    if (config.layerRopeActiveDim(layer) != head_dim) return null;
+    var positions: ?CT = null;
+    const packed_rows: ?PackedCausalRows = if (decode_context) |dc| dc.packed_causal else null;
+    if (decode_context) |dc| {
+        // A request-local prefill only: no cache, no packed or batched views,
+        // every query row its own key row from position zero.
+        if (dc.attention_mode != .full_recompute or dc.kv_cache != null or dc.kv_storage != null or dc.kv_batch != null or
+            dc.plain_kv != null or dc.plain_kv_batch != null or dc.packed_query_lengths != null or dc.forward_kv_reuse != null or
+            dc.packed_terminal_rows != null or dc.selection_query_capture != null or dc.attn_or_mask != null or dc.visible_spans != null or
+            dc.sliding_window != 0 or dc.kv_position_offset != 0 or dc.position_delta != 0 or dc.query_sequence_len != seq_len or dc.kv_sequence_len != seq_len or dc.total_sequence_len != seq_len) return null;
+        if (config.family == .qwen3_vl) {
+            if (dc.mrope_positions == null) return null;
+            positions = dc.mrope_positions_device orelse return null;
+        } else if (dc.mrope_positions != null) return null;
+    } else if (config.family == .qwen3_vl) return null;
+    if (config.family == .qwen3_vl and 2 * (@as(usize, config.mrope_section[0]) + config.mrope_section[1] + config.mrope_section[2]) != head_dim) return null;
+    var weights: [8]?CT = @splat(null);
+    defer for (weights) |maybe| if (maybe) |weight| cb.free(weight);
+    const suffixes = [_][]const u8{ "input_layernorm.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight", "self_attn.o_proj.weight", "self_attn.q_norm.weight", "self_attn.k_norm.weight" };
+    for (suffixes, 0..) |suffix, at| {
+        const name = try std.fmt.bufPrint(name_buf, "model.layers.{d}.{s}", .{ layer, suffix });
+        weights[at] = getModelWeight(cb, config, name) catch |err| switch (err) {
+            error.MissingWeight, error.WeightNotFound => return null,
+            else => return err,
+        };
+    }
+    // Norm weights as the separate steps read them (no offset for Qwen3).
+    inline for (.{ 0, 5, 6 }, .{ config.hidden_size, head_dim, head_dim }) |at, dim| {
+        const adjusted = try maybeAdjustNormWeight(cb, allocator, config, weights[at].?, dim);
+        if (adjusted != weights[at].?) {
+            cb.free(weights[at].?);
+            weights[at] = adjusted;
+        }
+    }
+    if (packed_rows) |rows_packed| if (batch != 1 or rows_packed.prompts == 0 or rows_packed.longest == 0 or rows_packed.longest > rows or
+        (config.family == .qwen3 and rows_packed.row_positions == null)) return error.InvalidPackedCausalRows;
+    const result = try cb.preNormCausalAttention(&.{
+        .input = input,
+        .norm_weight = weights[0].?,
+        .q_weight = weights[1].?,
+        .k_weight = weights[2].?,
+        .v_weight = weights[3].?,
+        .o_weight = weights[4].?,
+        .q_norm_weight = weights[5].?,
+        .k_norm_weight = weights[6].?,
+        .eps = config.norm_eps,
+        .rows = rows,
+        .batch = if (packed_rows) |p| p.prompts else batch,
+        .seq_len = if (packed_rows) |p| p.longest else seq_len,
+        .hidden_size = config.hidden_size,
+        .heads = config.num_attention_heads,
+        .kv_heads = config.effectiveKVHeadsForLayer(layer),
+        .head_dim = head_dim,
+        .rope_theta = config.layerRopeEffectiveTheta(layer),
+        .rope_freq_scale = config.rope_freq_scale,
+        .positions = positions,
+        .mrope_section_height = config.mrope_section[1],
+        .mrope_section_width = config.mrope_section[2],
+        .starts = if (packed_rows) |p| p.starts else null,
+        .row_positions = if (packed_rows) |p| (if (config.family == .qwen3_vl) null else p.row_positions) else null,
+    });
+    // A packed forward has no separate route: its rows would attend across
+    // prompts.
+    if (result == null and packed_rows != null) return error.PackedCausalAttentionDeclined;
+    return result;
+}
+
 fn tryPreNormGatedFfn(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input: CT, rows: usize, layer: usize, name_buf: *[256]u8, decode_context: ?*const DecodeContext) !?CT {
     if (cb.kind() != .cuda or rows <= 1 or isDecodeStep(decode_context) or config.activation != .silu or config.usesMoe() or config.norm_type != .rms_norm) return null;
     if (config.family != .qwen3 and config.family != .qwen3_vl) return null;

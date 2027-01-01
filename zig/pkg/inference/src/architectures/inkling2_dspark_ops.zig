@@ -312,17 +312,25 @@ pub const Draft = struct {
     /// `unembed @ hidden_out` (`[padded, rank]` BF16) for a head that is
     /// only a weight operand: `latent_weight` (`hidden_out^T`, `[rank, width]`)
     /// projected by the head, then transposed.
+    fn bf16Bits(value: f32) u16 {
+        const bits: u32 = @bitCast(value);
+        if (std.math.isNan(value)) return @truncate((bits >> 16) | 0x40);
+        const rounded = bits +% (0x7fff + ((bits >> 16) & 1));
+        return @truncate(rounded >> 16);
+    }
+
     fn foldThroughWeight(cb: *const ComputeBackend, allocator: std.mem.Allocator, latent_weight: CT, head: CT, padded: usize) !CT {
-        const across = (try cb.bf16Linear(&.{ .input = latent_weight, .weight = head, .weight_format = .q8_0, .rows = rank, .in_width = width, .out_width = @intCast(padded) })) orelse return error.UnsupportedOperation;
+        // F32 output: a backend reads back F32 tensors (Metal's BF16
+        // outputs carry no BF16 tag). Rounded to BF16 here as a BF16 store
+        // rounds (to nearest, ties to even).
+        const across = (try cb.bf16Linear(&.{ .input = latent_weight, .weight = head, .weight_format = .q8_0, .rows = rank, .in_width = width, .out_width = @intCast(padded), .f32_output = true })) orelse return error.UnsupportedOperation;
         defer cb.free(across);
         const values = try cb.toFloat32(across, allocator);
         defer allocator.free(values);
         const bytes = try allocator.alloc(u8, padded * rank * 2);
         defer allocator.free(bytes);
         for (0..rank) |r| for (0..padded) |v| {
-            // Each value is already BF16; its upper half is exact.
-            const bits: u32 = @bitCast(values[r * padded + v]);
-            std.mem.writeInt(u16, bytes[(v * rank + r) * 2 ..][0..2], @truncate(bits >> 16), .little);
+            std.mem.writeInt(u16, bytes[(v * rank + r) * 2 ..][0..2], bf16Bits(values[r * padded + v]), .little);
         };
         return uploadBf16(cb, bytes, padded, rank);
     }

@@ -1161,7 +1161,9 @@ pub const Runtime = struct {
     pub fn prepareChunkWindow(self: *Runtime, request: PromptRequest, chunk_rows: usize) void {
         const context = self.forward.context;
         const allow = switch (context.cb.kind()) {
-            .metal => decoder_storage.ringRequestEligible(request.route.storage, request.sampled_ring_qualified),
+            // A checkpoint keeps every row: its snapshot and shadow clone
+            // read the full history at logical positions, as on CUDA.
+            .metal => !request.checkpoint and decoder_storage.ringRequestEligible(request.route.storage, request.sampled_ring_qualified),
             // The device storage keeps a sliding layer's window only.
             .cuda => !request.selected_kv and !request.checkpoint and !request.has_draft and !request.has_prompt_cache and
                 decoder_storage.cudaWindowEligible(context.gpt_config.*, request.route.storage, context.kv_dtype orelse .f32),

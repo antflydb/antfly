@@ -25,8 +25,8 @@ const context = @import("context.zig");
 const driver = @import("driver.zig");
 const Buffer = @import("buffer.zig").DeviceBuffer;
 
-const Entry = enum(u3) { heads, segment_mean, masked_mean, prefix_l2, packed_qkv, gated_norm, norm_bf16, residual_norm_pair };
-const names = [_][*:0]const u8{ "antfly_head_rms_rope_rows_f32_sg32", "antfly_segment_mean_rows_f32", "antfly_masked_mean_rows_f32", "antfly_rows_prefix_l2_f32", "antfly_packed_qkv_rms_rope_rows_f16_sg32", "antfly_scaled_rms_gelu_product_rows_bf16", "antfly_rms_norm_rows_bf16", "antfly_residual_rms_norm_pair_rows_f32_bf16" };
+const Entry = enum(u4) { heads, segment_mean, masked_mean, prefix_l2, packed_qkv, gated_norm, norm_bf16, residual_norm_pair, causal_qkv, norm_warp_bf16 };
+const names = [_][*:0]const u8{ "antfly_head_rms_rope_rows_f32_sg32", "antfly_segment_mean_rows_f32", "antfly_masked_mean_rows_f32", "antfly_rows_prefix_l2_f32", "antfly_packed_qkv_rms_rope_rows_f16_sg32", "antfly_scaled_rms_gelu_product_rows_bf16", "antfly_rms_norm_rows_bf16", "antfly_residual_rms_norm_pair_rows_f32_bf16", "antfly_qkv_rms_rope_rows_f16kv_sg32", "antfly_rms_norm_warp_rows_bf16" };
 
 /// `antfly_head_rows_params`, by value.
 pub const HeadParams = extern struct {
@@ -56,6 +56,32 @@ pub const PackedQkvParams = extern struct {
     bf16_input: u32,
     eps: f32,
     theta: f32,
+    /// A launch over rows `[first_row, first_row + rows)` of a request of
+    /// `plane_rows` rows (0: `rows`): `input` starts at the launch's first
+    /// row, `out` and `positions` are the request's.
+    first_row: u32 = 0,
+    plane_rows: u32 = 0,
+};
+
+pub const CausalQkvParams = extern struct {
+    rows: u32,
+    heads: u32,
+    kv_heads: u32,
+    dim: u32,
+    sequence: u32,
+    /// 0: row `r` at `r % sequence`; 1: at `positions[r]`; 2: M-RoPE over
+    /// axis-major `positions` [3, rows] with these interleaved sections.
+    positions: u32 = 0,
+    section_height: u32 = 0,
+    section_width: u32 = 0,
+    /// The launch's rows are rows `[first_row, first_row + rows)` of a
+    /// request of `position_rows` rows (positions and `r % sequence` read
+    /// the request's row; the buffers start at the launch's first row).
+    first_row: u32 = 0,
+    position_rows: u32 = 0,
+    eps: f32,
+    theta: f32,
+    freq_scale: f32 = 1,
 };
 
 pub const Module = struct {
@@ -125,9 +151,12 @@ pub const Module = struct {
             (p.explicit_positions != 0) != (positions != null)) return error.InvalidShape;
         const slots = try std.math.mul(usize, p.rows, @as(usize, p.heads) + 2 * @as(usize, p.kv_heads));
         const values = try std.math.mul(usize, slots, p.dim);
-        if (slots > std.math.maxInt(u32) or out.len < values * 2 or input.len < values * @as(usize, if (p.bf16_input != 0) 2 else 4)) return error.InvalidShape;
+        const plane: usize = if (p.plane_rows != 0) p.plane_rows else p.rows;
+        if (@as(usize, p.first_row) + p.rows > plane) return error.InvalidShape;
+        const out_values = try std.math.mul(usize, try std.math.mul(usize, plane, @as(usize, p.heads) + 2 * @as(usize, p.kv_heads)), p.dim);
+        if (slots > std.math.maxInt(u32) or out.len < out_values * 2 or input.len < values * @as(usize, if (p.bf16_input != 0) 2 else 4)) return error.InvalidShape;
         if (q_weight.len < @as(usize, p.dim) * 4 or k_weight.len < @as(usize, p.dim) * 4) return error.InvalidShape;
-        if (positions) |b| if (b.len < @as(usize, p.rows) * @sizeOf(i32)) return error.InvalidShape;
+        if (positions) |b| if (b.len < plane * @sizeOf(i32)) return error.InvalidShape;
         var i = input.ptr;
         var q = q_weight.ptr;
         var k = k_weight.ptr;
@@ -136,6 +165,39 @@ pub const Module = struct {
         var params = p;
         var args = [_]?*anyopaque{ &i, &q, &k, &g, &o, &params };
         try self.launch(ctx, .packed_qkv, std.math.divCeil(usize, slots, 4) catch unreachable, 128, &args);
+    }
+
+    /// Causal attention inputs from separate F32 projections: `q` [rows,
+    /// heads * dim] normalized and rotated in place (or into F16 `q_half`), `k` [rows, kv_heads *
+    /// dim] normalized and rotated into F16 `k_out`, `v` copied into F16
+    /// `v_out`. `positions` holds one i32 per row (`p.positions` 1) or three
+    /// (2, axis-major).
+    pub fn causalQkv(self: *Module, ctx: *context.CudaContext, q: Buffer, k: Buffer, v: Buffer, q_weight: Buffer, k_weight: Buffer, positions: ?Buffer, k_out: Buffer, v_out: Buffer, q_half: ?Buffer, p: CausalQkvParams) !void {
+        if (p.dim == 0 or p.dim % 4 != 0 or p.dim > 1024 or p.heads == 0 or p.kv_heads == 0 or p.sequence == 0 or p.rows == 0 or
+            p.positions > 2 or (p.positions != 0) != (positions != null)) return error.InvalidShape;
+        const query_values = try std.math.mul(usize, try std.math.mul(usize, p.rows, p.heads), p.dim);
+        const key_values = try std.math.mul(usize, try std.math.mul(usize, p.rows, p.kv_heads), p.dim);
+        const slots = try std.math.mul(usize, p.rows, @as(usize, p.heads) + 2 * @as(usize, p.kv_heads));
+        if (slots > std.math.maxInt(u32) or q.len < query_values * 4 or k.len < key_values * 4 or v.len < key_values * 4 or
+            k_out.len < key_values * 2 or v_out.len < key_values * 2) return error.InvalidShape;
+        if (q_weight.len < @as(usize, p.dim) * 4 or k_weight.len < @as(usize, p.dim) * 4) return error.InvalidShape;
+        if ((q.ptr | k.ptr) & 15 != 0) return error.InvalidShape;
+        if (q_half) |b| if (b.len < query_values * 2) return error.InvalidShape;
+        if (@as(usize, p.first_row) + p.rows > @max(p.position_rows, p.rows)) return error.InvalidShape;
+        if (positions) |b| if (b.len < @as(usize, @max(p.position_rows, p.rows)) * @sizeOf(i32) * @as(usize, if (p.positions == 2) 3 else 1)) return error.InvalidShape;
+        var qp = q.ptr;
+        var kp = k.ptr;
+        var vp = v.ptr;
+        var qw = q_weight.ptr;
+        var kw = k_weight.ptr;
+        var g: driver.CUdeviceptr = if (positions) |b| b.ptr else 0;
+        var ko = k_out.ptr;
+        var vo = v_out.ptr;
+        var qh: driver.CUdeviceptr = if (q_half) |b| b.ptr else 0;
+        var params = p;
+        if (params.position_rows == 0) params.position_rows = p.rows;
+        var args = [_]?*anyopaque{ &qp, &kp, &vp, &qw, &kw, &g, &ko, &vo, &qh, &params };
+        try self.launch(ctx, .causal_qkv, std.math.divCeil(usize, slots, 4) catch unreachable, 128, &args);
     }
 
     /// `out` BF16 [rows, width] = gelu(`gate`) * (`weight` * rmsNorm(`scale`
@@ -154,6 +216,24 @@ pub const Module = struct {
         var e = eps;
         var args = [_]?*anyopaque{ &o, &g, &i, &w, &n, &c, &s, &e };
         try self.launch(ctx, .gated_norm, rows, 256, &args);
+    }
+
+    /// `out` BF16 [rows, width]: the warp-row F32 RMS norm
+    /// (`antfly_rms_norm_f32_warp_rows`) narrowed as `antfly_f32_to_bf16`
+    /// narrows it, without the F32 rows. `width` a multiple of four, at most
+    /// 1,024.
+    pub fn normWarpRowsBf16(self: *Module, ctx: *context.CudaContext, out: Buffer, input: Buffer, weight: Buffer, rows: usize, width: usize, eps: f32) !void {
+        if (rows == 0 or rows > std.math.maxInt(u32) or width == 0 or width % 4 != 0 or width > 1024) return error.InvalidShape;
+        const values = try std.math.mul(usize, rows, width);
+        if (out.len < values * 2 or input.len < values * 4 or weight.len < width * 4 or (out.ptr | input.ptr | weight.ptr) & 15 != 0) return error.InvalidShape;
+        var o = out.ptr;
+        var i = input.ptr;
+        var w = weight.ptr;
+        var n: u32 = @intCast(rows);
+        var c: u32 = @intCast(width);
+        var e = eps;
+        var args = [_]?*anyopaque{ &o, &i, &w, &n, &c, &e };
+        try self.launch(ctx, .norm_warp_bf16, std.math.divCeil(usize, rows, 8) catch unreachable, 256, &args);
     }
 
     /// `out` BF16 [rows, width] = `weight` * rmsNorm(`input`), F32 in.

@@ -757,7 +757,7 @@ pub const ChatTemplate = struct {
 };
 
 test "native checkpoint exact host plan sizes Gemma4 E4B and preserves the release ceiling" {
-    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    if (comptime !build_options.enable_cuda and !runtime.kv.attention_match_host_fit.available) return error.SkipZigTest;
     const config: gpt_mod.Config = .{
         .family = .gemma,
         .hidden_size = 2560,
