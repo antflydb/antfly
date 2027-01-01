@@ -56,7 +56,7 @@ pub fn supported(cb: *const ComputeBackend, text: *const model.TextModel) bool {
     if (cb.vtable.groupedAttention == null or cb.vtable.moeSelectRoutesTensor == null or cb.vtable.moeRoutedExperts == null) return false;
     for (text.layers) |layer| {
         if (layer.moe.gate_up.resident != null and layer.moe.down.resident != null) continue;
-        // Metal streams BF16 or Q4_0 banks from the file mapping in place.
+        // Metal streams the banks from the file mapping in place.
         if (cb.kind() == .metal and streamable(layer.moe.gate_up) and streamable(layer.moe.down)) continue;
         return false;
     }
@@ -64,10 +64,7 @@ pub fn supported(cb: *const ComputeBackend, text: *const model.TextModel) bool {
 }
 
 fn streamable(bank: anytype) bool {
-    if (bank.mapping == null or bank.dtype != .known) return false;
-    // BF16 banks, or the Q4_0 banks of a QAT-layout GGUF, which the routed
-    // expert kernels read as the A4B model's.
-    return bank.dtype.known == .BF16 or bank.dtype.known == .Q4_0;
+    return bank.mapping != null and bank.dtype == .known and bank.dtype.known == .BF16;
 }
 
 /// One layer's expert banks as packed-expert views of the model's file
