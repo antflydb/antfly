@@ -2722,6 +2722,8 @@ pub fn httpStatus(err: anyerror) u16 {
         error.CheckpointActivationChanged, error.CheckpointPolicyAlreadyActivated, error.IncompleteCheckpointActivation => 409,
         error.CheckpointLeaderUnavailable => 503,
         error.InvalidCheckpointActivation, error.InvalidCheckpointVerifier => 400,
+        error.InvalidBackupCohort => 400,
+        error.BackupCohortChanged => 409,
         error.InvalidIndexOwnerReceipt => 400,
         error.InvalidStoreRootEnrollment, error.InvalidInitialFkRetirementAck => 400,
         error.InitialChildRootReceiptChanged, error.InitialFkRetirementReporterChanged, error.InitialFkRetirementWorkChanged, error.InitialFkRetirementPublicationChanged, error.InitialFkRetirementReservationChanged => 409,

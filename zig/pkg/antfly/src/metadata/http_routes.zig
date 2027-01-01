@@ -385,6 +385,11 @@ pub const Routes = struct {
         return std.json.validate(a, raw) catch false;
     }
 
+    // A small success body still needs space for the full refusal on
+    // the wire. Keep the producer and the catalog client's limits in sync.
+    pub const mutation_not_applied_message = "metadata mutation was superseded before application; retry on the current leader";
+    pub const topology_command_too_large_message = "table topology exceeds the 3 MiB metadata command limit; reduce the initial shard count or table definition size";
+
     pub const raft_mutation_outcome_not_proposed = "not-proposed-v1";
     pub const raft_mutation_outcome_not_applied = "not-applied-v1";
     pub const raft_mutation_outcome_unknown = "unknown-v1";
