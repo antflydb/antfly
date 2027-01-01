@@ -3297,8 +3297,15 @@ def test_released_plaintext_standby_verifier_upgrade(
         check_promoted()
         # Reopen both fences, replay this exact receipt and refuse a fresh
         # mutation while the replacement synchronous replica is absent.
+        fence = cluster.standby.admin_get("/fence/current")["receipt"]
         replication._restart_promoted_receipt(
-            backend, monkeypatch, _primary_lsn(cluster), key, batch, expected
+            backend,
+            monkeypatch,
+            fence["required_lsn"],
+            key,
+            batch,
+            expected,
+            writer_lsn=_promoted_writer_lsn(cluster.standby, fence),
         )
         check_promoted()
     assert file_sha256(checkpoint).hex() == artifact["sha256"]
@@ -3504,6 +3511,16 @@ def _wait_for_promoted_primary_snapshot(
     raise AssertionError("promoted primary status unavailable before the deadline")
 
 
+def _promoted_writer_lsn(standby, receipt):
+    # The switch is immutable. Statements on the new timeline can advance
+    # its WAL before the crash. Reopen exactly that observed writer prefix.
+    snapshot = _wait_for_promoted_primary_snapshot(standby)
+    assert snapshot["identity"] == receipt["identity"]
+    current = snapshot["current_lsn"]
+    assert type(current) is int and current >= receipt["required_lsn"] + 1
+    return current
+
+
 def _restart_promoted_statement_writer(cluster, receipt, identity):
     """Reopen the persisted promotion with no upstream or warm auth cache."""
     from test_replication_conformance import _assert_recovered_writer
@@ -3519,21 +3536,13 @@ def _restart_promoted_statement_writer(cluster, receipt, identity):
     check_fence(standby)
     assert _primary_lsn(cluster) == tail
 
-    # The handoff is immutable. Statement work on the new timeline can
-    # advance its WAL after the switch. Reopen exactly that observed prefix.
-    def promoted_lsn(snapshot):
-        assert snapshot["identity"] == receipt["identity"]
-        current = snapshot["current_lsn"]
-        assert type(current) is int and current >= tail + 1
-        return current
-
-    before_restart = promoted_lsn(standby.admin_get("/primary/status")["snapshot"])
+    before_restart = _promoted_writer_lsn(standby, receipt)
 
     primary.stop()
     standby.restart()
     _assert_recovered_writer(cluster, receipt["identity"], tail)
     check_fence(standby)
-    assert promoted_lsn(_wait_for_promoted_primary_snapshot(standby)) == before_restart
+    assert _promoted_writer_lsn(standby, receipt) == before_restart
     return _authenticated_promoted_writer(cluster, identity)
 
 

@@ -1057,6 +1057,7 @@ def _restart_promoted_receipt(
     batch,
     receipt,
     *,
+    writer_lsn=None,
     primary_ring=None,
     volume_offline=None,
 ):
@@ -1086,8 +1087,13 @@ def _restart_promoted_receipt(
         standby.ha_root / "fence.wal",
     )
     agreed = fence(primary)
-    assert fence(standby) == agreed
-    assert standby.admin_get("/primary/status")["snapshot"]["current_lsn"] == lsn + 1
+    authority = standby.admin_get("/fence/current")
+    assert check_receipt(authority) == agreed
+    cut = authority["receipt"]
+    initial_writer = writer_lsn is None
+    if initial_writer:
+        writer_lsn = lsn + 1
+    assert ha._promoted_writer_lsn(standby, cut) == writer_lsn
     # Check the former primary while its listener still accepts requests.
     # Recover the same fence from disk again below, without that listener.
     fresh = f"fresh-{key}"
@@ -1112,11 +1118,21 @@ def _restart_promoted_receipt(
         cluster.remount_stopped_volume(volume_offline)
     standby.start()
     _assert_recovered_writer(cluster, promoted, lsn)
-    ha._wait_for_promoted_primary_missing_lookup(cluster, backend.table, "absent")
+    assert ha._promoted_writer_lsn(standby, cut) == writer_lsn
     assert fence(standby) == agreed
+    # A public lookup can establish the first statement on a cold timeline.
+    # Pin the recovered writer before the lookup, then measure both mutation
+    # attempts against the same ready writer without interleaved queries.
+    ha._wait_for_promoted_primary_missing_lookup(cluster, backend.table, "absent")
+    ready_lsn = ha._promoted_writer_lsn(standby, cut)
+    if initial_writer:
+        assert ready_lsn == writer_lsn
+    else:
+        assert ready_lsn in (writer_lsn, writer_lsn + 1)
     replay = backend.batch(batch, key=key)
     assert replay.status_code == 201, replay.text
     assert replay.json() == receipt
+    assert ha._promoted_writer_lsn(standby, cut) == ready_lsn
 
     # A recovered receipt needs no new mutation. A fresh ID still requires a
     # replacement synchronous standby and must not advance the promoted log.
@@ -1124,7 +1140,7 @@ def _restart_promoted_receipt(
     assert blocked.status_code == 503, blocked.text
     assert blocked.json()["code"] == "ha_mutation_not_replicated"
     assert blocked.json()["surface"] == "document_batch"
-    assert standby.admin_get("/primary/status")["snapshot"]["current_lsn"] == lsn + 1
+    assert ha._promoted_writer_lsn(standby, cut) == ready_lsn
 
     with monkeypatch.context() as original:
         # Only the standby directory was rewrapped.

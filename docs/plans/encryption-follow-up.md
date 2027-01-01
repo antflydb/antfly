@@ -340,6 +340,34 @@ schema suites passed 19 tests. These runs overlap. The 238-case engine
 contract and ladder passed 416 focused Python tests. The latter check
 validates the contract independently of the native build.
 
+### January 1 UTC promotion and graph checks
+
+Both v0.3.12 hot standby models passed on CLI `c932d6e8ad55` in
+25.11 seconds (report `009d7b4da9ec`). Each test installs the seed,
+waits for the identified write's RemoteApply acknowledgement, promotes
+the standby and crashes both processes. The cold writer opens without
+an upstream and preserves the public row and version. The former
+primary rejects writes and cannot restart as a writer.
+
+The first run mistook the promotion switch for the tip of the log.
+In both models the fence required position 15 and the switch was at
+16. The writer was already at 17 before the crash and reopened at
+17. The first public lookup could establish position 18. The test
+therefore measures restart before that lookup. It then pins the
+ready position across the acknowledged replay and the rejected fresh
+ID. The original unadvanced writer scenarios still require the exact
+switch position. The harness and takeover tests passed 41 cases.
+
+The same CLI passed the initial named highlight, body-only source
+projection and dense and sparse graph seed assertions on all four
+QuePaxa variants. All four then failed during a model request. The
+single-group trace reached an HTTP 422 on the primary text walk before
+calling the model. At `454a27682b` all 615 focused native tests passed,
+including the retained text scoring window, revalidation before
+standby delivery, hosted graph reranking and independent QuePaxa
+directory enrollment (log `8510baa92261`). Physical replacement and
+mixed vector inputs were added in later commits.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
