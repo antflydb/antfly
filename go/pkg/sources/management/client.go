@@ -120,7 +120,7 @@ func (c *Client) call(ctx context.Context, method, path, key string, input, outp
 	case *RankedResponse:
 		return decodeRankedResponse(raw, input.(RankedRequest), dst)
 	case *RankedCatalog:
-		return json.Unmarshal(raw, dst)
+		return decodeRankedCatalog(raw, dst)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
@@ -151,14 +151,6 @@ func (c *Client) RankedCatalog(ctx context.Context, limit int, cursor string) (o
 	err = c.call(ctx, "GET", "/search/catalog?"+q.Encode(), "", nil, &out)
 	if err != nil {
 		return RankedCatalog{}, err
-	}
-	if out.Revision == "" || out.Data == nil {
-		return RankedCatalog{}, Failure(http.StatusBadGateway, "incomplete_response")
-	}
-	for _, row := range out.Data {
-		if row.Id == "" || row.Name == "" || row.Mode == "" || row.Status == "" || row.Provider == "" {
-			return RankedCatalog{}, Failure(http.StatusBadGateway, "incomplete_response")
-		}
 	}
 	return
 }

@@ -16,13 +16,19 @@
 package management
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/antflydb/antfly/go/pkg/sources/internal/httpresponse"
+	jsonv2 "github.com/go-json-experiment/json"
+	"github.com/go-json-experiment/json/jsontext"
 	"github.com/google/uuid"
 )
 
@@ -59,6 +65,33 @@ func rankedHTTPFailure(ctx, requestCtx context.Context, cancel context.CancelFun
 		failure.Code = detail.Code
 	}
 	return failure
+}
+
+// A host may supply empty labels for a live provider. The fields themselves
+// are required, and missing identity or routing information invalidates the page.
+func decodeRankedCatalog(raw []byte, out *RankedCatalog) error {
+	var wire struct {
+		RankedCatalog
+		Data []struct {
+			RankedSource
+			Status   *string `json:"status"`
+			Provider *string `json:"provider"`
+		} `json:"data"`
+	}
+	if err := jsonv2.Unmarshal(raw, &wire); err != nil || wire.Revision == "" || wire.Data == nil {
+		return Failure(http.StatusBadGateway, "incomplete_response")
+	}
+	rows := make([]RankedSource, len(wire.Data))
+	for i, r := range wire.Data {
+		if r.Id == "" || r.Name == "" || r.Mode == "" || r.Status == nil || r.Provider == nil {
+			return Failure(http.StatusBadGateway, "incomplete_response")
+		}
+		rows[i] = r.RankedSource
+		rows[i].Status, rows[i].Provider = *r.Status, *r.Provider
+	}
+	*out = wire.RankedCatalog
+	out.Data = rows
+	return nil
 }
 
 // Keep at most one short, positive JSON integer. Do not retain arbitrary
@@ -122,23 +155,57 @@ func (o *rankedWireOutcome) decodeFreshness() bool {
 	return true
 }
 
-// Decode hits once. Treat retry hints as advisory while requiring a complete
-// response and an explicit successful outcome for every returned hit.
-func decodeRankedResponse(raw []byte, req RankedRequest, out *RankedResponse) error {
-	wire := struct {
-		*RankedResponse
-		Partial   *bool `json:"partial"`
-		Truncated *bool `json:"truncated"`
-		Hits      []struct {
-			RankedHit
-			Title *string `json:"title"`
-		} `json:"hits"`
-		Outcomes []rankedWireOutcome `json:"outcomes"`
-	}{RankedResponse: out}
-	if err := json.Unmarshal(raw, &wire); err != nil {
-		return err
+// Only run this check on a duplicate-name error. Feed every other token
+// to a strict encoder so an ambiguous hint cannot hide a second status,
+// identity, freshness record or result set anywhere in the response.
+func uniqueExceptRetryHints(raw []byte) bool {
+	d := jsontext.NewDecoder(bytes.NewReader(raw), jsontext.AllowDuplicateNames(true))
+	e := jsontext.NewEncoder(io.Discard)
+	for {
+		token, err := d.ReadToken()
+		if err != nil {
+			return err == io.EOF
+		}
+		if d.StackDepth() == 3 && token.Kind() == '"' && token.String() == "retry_after" {
+			if kind, n := d.StackIndex(3); kind == '{' && n%2 == 1 && strings.HasPrefix(string(d.StackPointer()), "/outcomes/") {
+				if d.SkipValue() != nil {
+					return false
+				}
+				continue
+			}
+		}
+		if e.WriteToken(token) != nil {
+			return false
+		}
 	}
+}
+
+type rankedEnvelope struct {
+	RankedResponse
+	Partial   *bool `json:"partial"`
+	Truncated *bool `json:"truncated"`
+	Hits      []struct {
+		RankedHit
+		Title *string `json:"title"`
+	} `json:"hits"`
+	Outcomes []rankedWireOutcome `json:"outcomes"`
+}
+
+// Decode healthy replies once. Repeated advisory fields are discarded by
+// rankedRetryHint, never combined with partially decoded values.
+func decodeRankedResponse(raw []byte, req RankedRequest, out *RankedResponse) error {
 	invalid := func() error { return Failure(http.StatusBadGateway, "incomplete_response") }
+	var wire rankedEnvelope
+	if err := jsonv2.Unmarshal(raw, &wire); err != nil {
+		if !errors.Is(err, jsontext.ErrDuplicateName) || !uniqueExceptRetryHints(raw) {
+			return invalid()
+		}
+		wire = rankedEnvelope{}
+		if jsonv2.Unmarshal(raw, &wire, jsontext.AllowDuplicateNames(true)) != nil {
+			return invalid()
+		}
+	}
+	*out = wire.RankedResponse
 	limit := req.Limit
 	if limit == 0 {
 		limit = 10
@@ -162,6 +229,9 @@ func decodeRankedResponse(raw []byte, req RankedRequest, out *RankedResponse) er
 			return invalid()
 		}
 		if o.Status == "ok" {
+			if req.RequireSnapshot && o.Consistency != "retained_snapshot" {
+				return invalid()
+			}
 			successes++
 		}
 		out.Outcomes[i] = o.RankedOutcome

@@ -192,6 +192,11 @@ func TestRankedClientDiscardsMalformedResults(t *testing.T) {
 	const flags = `"partial":false,"truncated":false`
 	for _, raw := range []string{
 		`null`, `{}`,
+		`{` + hits + `,` + flags + `,"outcomes":[{"source_id":"files","status":"throttled","status":"ok","observed_at":1}]}`,
+		`{` + hits + `,` + flags + `,"outcomes":[{"source_id":"files","status":"ok","observed_at":1,"consistency":"published","freshness":{"read_revision":3},"freshness":{"target_revision":4,"caught_up":false}}]}`,
+		`{` + hits + `,` + flags + `,"outcomes":[{"source_id":"files","retry_after":1,"retry_after":2,"observed_at":1,"status":"throttled","statu\u0073":"ok"}]}`,
+		`{` + hits + `,` + flags + `,"outcomes":[{"source_id":"files","status":"ok","observed_at":1,"retry_after":1,"retry_after":2}],"partial":false}`,
+		`{` + hits + `,` + flags + `,` + ok + `,"hits":[]}`,
 		`{` + hits + `}`,
 		`{` + hits + `,` + ok + `,` + flags + `}{}`,
 		`{` + hits + `,` + ok + `,"partial":false}`,
@@ -215,6 +220,29 @@ func TestRankedClientDiscardsMalformedResults(t *testing.T) {
 		server.Close()
 		if err == nil || out.Hits != nil {
 			t.Errorf("returned results from malformed envelope %q", raw)
+		}
+	}
+}
+
+func TestRankedClientEnforcesSnapshotForSuccessfulSources(t *testing.T) {
+	for _, consistency := range []string{"", "live_read", "unretained", "published", "retained_snapshot"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, `{"hits":[{"source_id":"a","item_id":"i","title":"hit"}],"partial":true,"truncated":false,
+			"outcomes":[{"source_id":"a","status":"ok","observed_at":1,"consistency":%q,"freshness":{"read_revision":1,"target_revision":1,"caught_up":true}},
+			{"source_id":"b","status":"unavailable","observed_at":1,"retry_after":7}]}`, consistency)
+		}))
+		c, err := NewClient(server.URL, "token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := c.RankedSearch(t.Context(), RankedRequest{Sources: []string{"a", "b"}, RequireSnapshot: true})
+		server.Close()
+		if consistency == "retained_snapshot" {
+			if err != nil || !result.Partial || len(result.Hits) != 1 || result.Outcomes[1].RetryAfter != 7 {
+				t.Errorf("lost valid partial snapshot: %+v, %v", result, err)
+			}
+		} else if err == nil || result.Hits != nil {
+			t.Errorf("accepted weaker read %q", consistency)
 		}
 	}
 }
@@ -348,8 +376,34 @@ func TestRankedClientMatchesOutcomesByIdentity(t *testing.T) {
 	}
 }
 
+func TestRankedCatalogEmptyLabelsArePresent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"revision":"r","data":[{"id":"a","name":"Files","mode":"indexed","status":"","provider":"fs"},
+			{"id":"b","name":"Chat","mode":"live","status":"connected","provider":""}]}`)
+	}))
+	defer server.Close()
+	c, err := NewClient(server.URL, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.RankedCatalog(t.Context(), 10, "")
+	if err != nil || len(out.Data) != 2 || out.Data[0].Provider != "fs" || out.Data[1].Status != "connected" {
+		t.Errorf("lost catalog with explicit empty labels: %+v, %v", out, err)
+	}
+}
+
 func TestRankedCatalogMissingPage(t *testing.T) {
-	for _, raw := range []string{`null`, `{}`, `{"revision":"r"}`, `{"data":[]}`, `{"revision":"r","data":null}`, `{"revision":"r","data":[null]}`, `{"revision":"r","data":[{"id":"a"}]}`, `{"revision":"r","data":[]}{}`} {
+	for _, raw := range []string{
+		`{"revision":"r","data":[{"id":"a","name":"A","mode":"indexed","status":""}]}`,
+		`{"revision":"r","data":[{"id":"a","name":"A","mode":"indexed","provider":""}]}`,
+		`{"revision":"r","data":[{"id":"a","name":"A","mode":"indexed","provider":null,"status":"ok"}]}`,
+		`{"revision":"r","data":[{"id":"a","id":"b","name":"A","mode":"indexed","provider":"fs","status":"ok"}]}`,
+		`null`, `{}`, `{"revision":"r"}`, `{"data":[]}`,
+		`{"revision":"r","data":null}`,
+		`{"revision":"r","data":[null]}`,
+		`{"revision":"r","data":[{"id":"a"}]}`,
+		`{"revision":"r","data":[]}{}`,
+	} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, raw) }))
 		c, err := NewClient(server.URL, "token")
 		if err != nil {

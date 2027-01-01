@@ -485,6 +485,10 @@ Both grepaf and the Go client require a successful `published` observation
 to include either one freshness record or a list of distinct shard records.
 A reader may lag its target. The `caught_up` flag must agree with the two
 revisions. Inconsistent evidence invalidates the response before delivery.
+For a request with `require_snapshot`, every successful source must report
+`retained_snapshot`. Failed sources can still explain a partial result.
+A repeated retry hint is ignored. Duplicate response fields that could
+change the meaning of a result invalidate it.
 
 Each Google Drive viewer check resolves the credential once per pass and
 verifies every candidate file independently. Delivery checks the credential
