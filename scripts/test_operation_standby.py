@@ -205,6 +205,7 @@ def scenario(tmp_path, monkeypatch):
                 format="metadata_seed",
                 generation=gen,
                 metadata_validated=True,
+                checkpoint_sha256=_sha(b"checkpoint"),
                 manifest_bytes=8,
                 payload_bytes=11,
                 sha256=_sha(Path(args[1]).read_bytes()),
@@ -286,6 +287,11 @@ def test_archive_recovery_replays_both_fences_each_turn(scenario):
     assert scenario.run() == complete
     assert complete["phase"] == "complete"
     assert complete["evidence"]["publish"]["activated"] is False
+    assert complete["evidence"]["verify"]["checkpoint_sha256"] == _sha(b"checkpoint")
+    assert (
+        complete["evidence"]["verify"]["topology_sha256"]
+        == scenario.fields["topology_sha256"]
+    )
     assert (
         complete["evidence"]["verify"]["key_dependency"]["key_reference"] == "metadata"
     )
@@ -481,6 +487,35 @@ def test_promoted_archive_cannot_authorize_preseed_restore(scenario, operation):
     with pytest.raises(ValueError, match="invalid replicated restore plan"):
         scenario.run("plan")
     assert not scenario.commands
+
+
+@pytest.mark.parametrize("change", ["missing", "file_digest", "different_checkpoint"])
+def test_recovered_metadata_seed_requires_the_same_logical_checkpoint(
+    scenario, monkeypatch, change
+):
+    assert scenario.run(turns=2)["phase"] == "execute"
+    original = runner._bounded_report
+
+    def revised(command, **options):
+        result = original(command, **options)
+        if command[1:3] == ["storage", "verify-metadata-seed"]:
+            report = json.loads(result.stdout)
+            if change == "missing":
+                del report["checkpoint_sha256"]
+            elif change == "file_digest":
+                report["checkpoint_sha256"] = report["sha256"]
+            else:
+                report["checkpoint_sha256"] = _sha(b"other checkpoint")
+            result.stdout = json.dumps(report).encode()
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "_bounded_report", revised)
+        with pytest.raises(operations.OperationFailed) as failure:
+            scenario.run()
+        assert failure.value.report["phase"] == "execute"
+    assert not list(scenario.scratch.iterdir())
+    assert scenario.run(turns=4)["phase"] == "complete"
 
 
 def test_timeout_during_materialization_can_retry(scenario, monkeypatch):

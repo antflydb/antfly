@@ -8975,6 +8975,7 @@ def test_standby_auth_seed_retirement(tmp_path, monkeypatch, metadata):
     proof[validated] = True
     if metadata:
         proof["manifest_bytes"] = 8
+        proof["checkpoint_sha256"] = hashlib.sha256(b"AFMCHK01").hexdigest()
 
     def verify(command, timeout):
         assert command == [
@@ -8997,7 +8998,11 @@ def test_standby_auth_seed_retirement(tmp_path, monkeypatch, metadata):
     assert str(ring) not in json.dumps(row)
     if metadata:
         assert row["manifest_bytes"] == 8 and row["payload_bytes"] == 0
+        assert row["checkpoint_sha256"] == proof["checkpoint_sha256"]
         for field, bad in (
+            ("checkpoint_sha256", item["sha256"]),
+            ("checkpoint_sha256", "0" * 64),
+            ("checkpoint_sha256", None),
             ("manifest_bytes", True),
             ("manifest_bytes", 9),
             ("payload_bytes", -1),
@@ -9006,9 +9011,10 @@ def test_standby_auth_seed_retirement(tmp_path, monkeypatch, metadata):
             with monkeypatch.context() as patch:
                 patch.setitem(proof, field, bad)
                 assert retention.verify(item, args, {})["status"] == "unverified", field
-        with monkeypatch.context() as patch:
-            patch.delitem(proof, "manifest_bytes")
-            assert retention.verify(item, args, {})["status"] == "unverified"
+        for field in ("manifest_bytes", "checkpoint_sha256"):
+            with monkeypatch.context() as patch:
+                patch.delitem(proof, field)
+                assert retention.verify(item, args, {})["status"] == "unverified"
     assert {path for path, _ in sources["ha"]} == {seed, ring}
     args.retiring_keys = {"other"}
     assert retention.verify(item, args, {})["status"] == "verified_other_key"

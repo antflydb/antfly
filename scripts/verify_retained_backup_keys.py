@@ -1741,6 +1741,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
                 compaction[validated] = True
                 if fmt == "metadata_seed":
                     compaction["manifest_bytes"] = report["manifest_bytes"]
+                    compaction["checkpoint_sha256"] = report["checkpoint_sha256"]
             elif report["format"] != "afe":
                 return {"status": "unverified", "reason": "unexpected_format"}
             source = report

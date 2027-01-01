@@ -495,6 +495,7 @@ def local_copy_bindings(copy):
         }
         if fmt == "metadata_seed":
             proof["manifest_bytes"] = copy["manifest_bytes"]
+            proof["checkpoint_sha256"] = copy["checkpoint_sha256"]
         yield copy["expected_sha256"], (fmt, proof)
         yield (fmt, copy["object_id"]), copy["expected_sha256"]
         return

@@ -2520,6 +2520,8 @@ def _audit_metadata_seed(binary, root, content, generation, ring):
         )
     )
     assert receipt["metadata_validated"] is True
+    assert len(bytes.fromhex(receipt["checkpoint_sha256"])) == 32
+    assert receipt["checkpoint_sha256"] != receipt["sha256"]
     assert receipt["manifest_bytes"] == 8 and receipt["payload_bytes"] > 0
     assert receipt["generation"] == generation
     assert receipt["sha256"] == artifact["sha256"]
@@ -2571,6 +2573,7 @@ def _audit_metadata_seed(binary, root, content, generation, ring):
     (row,) = json.loads(result.stdout)["copies"]
     assert row["status"] == "requires_key"
     assert row["metadata_validated"] is True
+    assert row["checkpoint_sha256"] == receipt["checkpoint_sha256"]
     assert row["key_dependency"] == receipt["key_dependency"]
     assert row["topology_sha256"] == item["topology_sha256"]
     # Keep the metadata archive and its topology even if slot activation

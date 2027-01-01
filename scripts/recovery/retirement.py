@@ -848,6 +848,7 @@ class FleetEvidence:
         repository=None,
         directory_policy=None,
         checkpoint=None,
+        standby_seed=None,
         **resource,
     ):
         if self.archive_components is not None:
@@ -871,6 +872,16 @@ class FleetEvidence:
             directory_ciphers=sorted(dependencies.directory_ciphers),
             cipher_scope_complete=dependencies.cipher_scope_complete,
         )
+        if row is not None and standby_seed is not None:
+            # Keep the authenticated generation in the dependency manifest.
+            # The public key index continues to address a copy by ref/format.
+            row["standby_seed"] = {
+                k: standby_seed[k] for k in ("generation", "topology_sha256")
+            }
+            if standby_seed["format"] == "metadata_seed":
+                row["standby_seed"]["checkpoint_sha256"] = standby_seed[
+                    "checkpoint_sha256"
+                ]
         if self.receipts is not None:
             if directory_policy is not None:
                 row["directory_policy"] = directory_policy
@@ -1473,6 +1484,9 @@ def local_status(report, scope, keys, ciphers, fleet):
                 checkpoint=copy
                 if copy["format"]
                 in ("directory_primary_checkpoint", "directory_index_checkpoint")
+                else None,
+                standby_seed=copy
+                if copy["format"] in SEEDS and "topology_sha256" in copy
                 else None,
                 ref=copy["ref"],
                 format=copy["format"],
