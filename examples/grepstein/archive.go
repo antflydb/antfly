@@ -26,6 +26,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -85,10 +86,15 @@ func fetchArchiveCmd(args []string) error {
 	root := f.String("output", "./grepstein-archive", "Archived release ZIP directory")
 	expectedPlan := f.String("expected-plan-sha256", "", "Require this metadata-plan digest before downloading any content")
 	inventoryOnly := f.Bool("inventory-only", false, "Save archive metadata and a bounded acquisition plan without downloading content")
+	streams := f.Int("range-streams", 1, "Concurrent byte ranges per archive (1–4, one selected archive at a time)")
+	budgetDir := f.String("stream-budget-dir", "", "Shared local lock directory for the four-stream worker budget")
 	requestTimeout := f.Duration("timeout", 30*time.Minute, "Timeout for each archive request; large transfers may need several hours")
 	budget := f.Int64("max-bytes", 10<<30, "Maximum selected compressed archive bytes, including cached files")
 	if err := f.Parse(args); err != nil {
 		return err
+	}
+	if *streams < 1 || *streams > maxArchiveStreams {
+		return fmt.Errorf("range-streams must be between 1 and %d", maxArchiveStreams)
 	}
 	if *budget < 1 || *requestTimeout <= 0 {
 		return fmt.Errorf("max-bytes and timeout must be positive")
@@ -111,6 +117,17 @@ func fetchArchiveCmd(args []string) error {
 		return err
 	}
 	defer unlock()
+	if *budgetDir != "" {
+		width := *streams
+		if *inventoryOnly {
+			width = 1
+		}
+		release, err := reserveArchiveStreams(*budgetDir, width)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	type acquisition struct {
 		Destination string         `json:"destination"`
 		Receipt     archiveReceipt `json:"receipt"`
@@ -202,7 +219,7 @@ func fetchArchiveCmd(args []string) error {
 	for _, plan := range planned {
 		receipt := plan.Receipt
 		fmt.Printf("%s: archived ZIP, %d bytes; mirror status %s; current official status unresolved\n", receipt.Dataset, plan.Bytes, receipt.MirrorStatus)
-		if err := downloadArchive(client, plan.Destination, &receipt, plan.Bytes); err != nil {
+		if err := downloadArchiveRanges(client, plan.Destination, &receipt, plan.Bytes, *streams, archiveRangeSize); err != nil {
 			return fmt.Errorf("%s: %w", receipt.Dataset, err)
 		}
 		if err := atomicCorpusJSON(plan.Destination+".json", receipt); err != nil {
@@ -215,6 +232,13 @@ func fetchArchiveCmd(args []string) error {
 }
 
 func downloadArchive(client *http.Client, destination string, receipt *archiveReceipt, size int64) error {
+	return downloadArchiveRanges(client, destination, receipt, size, 1, archiveRangeSize)
+}
+
+func downloadArchiveRanges(client *http.Client, destination string, receipt *archiveReceipt, size int64, streams int, chunkSize int64) error {
+	if size < 1 || size == math.MaxInt64 || streams < 1 || streams > maxArchiveStreams || chunkSize < 1 || chunkSize > archiveRangeSize {
+		return fmt.Errorf("invalid archive transfer bounds")
+	}
 	for _, checksum := range []struct {
 		value string
 		size  int
@@ -272,7 +296,11 @@ func downloadArchive(client *http.Client, destination string, receipt *archiveRe
 	if offset > size {
 		return fmt.Errorf("partial archive exceeds expected size")
 	}
-	if offset < size {
+	if offset < size && streams > 1 {
+		if err := appendArchiveRanges(client, file, receipt.URL, offset, size, streams, chunkSize); err != nil {
+			return err
+		}
+	} else if offset < size {
 		req, err := http.NewRequest(http.MethodGet, receipt.URL, nil)
 		if err != nil {
 			return err
@@ -315,10 +343,15 @@ func downloadArchive(client *http.Client, destination string, receipt *archiveRe
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
+	// Also clear interrupted ranges when resuming with a single stream.
+	// A checksum failure must invalidate every part from this binding.
 	digest, err := verify(file)
+	cleanErr := os.RemoveAll(archiveRangeDir(partial))
 	if err != nil {
-		os.Remove(partial)
-		return err
+		return errors.Join(err, cleanErr, os.Remove(partial))
+	}
+	if cleanErr != nil {
+		return cleanErr
 	}
 	if err := file.Close(); err != nil {
 		return err
