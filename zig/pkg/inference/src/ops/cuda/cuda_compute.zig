@@ -2893,6 +2893,55 @@ pub const CudaCompute = struct {
         return output.intoTensor();
     }
 
+    /// `residual + linear(attention(q, k, v))` for a vision encoder block
+    /// whose rotary pass left F16 keys and values (`splitRotaryQkvF16Kv`) and
+    /// whose biased projections take the vendor bias epilogue
+    /// (`bf16BiasEpilogue`): the long F16 key/value tiles write their rows as
+    /// BF16 (`launchAttentionTilesLongF16KvBf16Out`), the output projection
+    /// reads them directly (`matmulBf16WeightBiasF32Out`), and the residual
+    /// is added by the ordinary elementwise add. The separate nodes wrote the
+    /// attention rows in F32 and staged them to BF16 in another pass. The
+    /// tower's output is not bit for bit the separate nodes' (the GB10's
+    /// vendor GEMM does not give the same bits for the two routes' inputs);
+    /// the Qwen3-VL image scores stay as close to the BF16 oracle or closer
+    /// (1 image max |d| 0.0022 -> 0.0016, 8 images 0.0325 both). Declines
+    /// (the nodes run as recorded) for F32 keys, pages under the long
+    /// schedule's key count, other widths, or without the bias epilogue.
+    pub fn visionAttentionOutputResidual(cb: *const ops.ComputeBackend, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq: usize, heads: usize, dim: usize, weight_ct: CT, bias_ct: CT, residual_ct: CT, rows: usize, hidden: usize) !?CT {
+        if (!owns(cb)) return null;
+        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or self.resident_training_cache or
+            self.lazy_host_store != null or self.cublaslt == null or !bf16BiasEpilogue(self, rows, hidden, hidden)) return null;
+        const q = tensorFromCt(q_ct);
+        const k = tensorFromCt(k_ct);
+        const v = tensorFromCt(v_ct);
+        const weight = tensorFromCt(weight_ct);
+        const bias = tensorFromCt(bias_ct);
+        const residual = tensorFromCt(residual_ct);
+        if (q.dtype != .f32 or q.quant_type != null or k.dtype != .f16 or v.dtype != .f16 or k.quant_type != null or v.quant_type != null) return null;
+        if (!isBf16Weight(weight) or weight.quant_type != null or bias.dtype != .f32 or residual.dtype != .f32 or residual.quant_type != null) return null;
+        for ([_]*const CudaTensor{ q, k, v, weight, bias, residual }) |t| if (t.strict_resident_training) return null;
+        if (dim == 0 or heads * dim != hidden or batch * seq != rows or seq < @import("../../tile/attention_unmasked.zig").tile_long_min_keys) return null;
+        const count = try checkedMul(rows, hidden);
+        if (q.elem_count != count or k.elem_count != count or v.elem_count != count or residual.elem_count != count or
+            weight.elem_count != try checkedMul(hidden, hidden) or bias.elem_count != hidden) return null;
+        if (self.kernels.attention_tiles_long_f16kv_bf16out_d64_token_major == null) return null;
+        var staged = try allocOperationScratch(self, try checkedMul(count, 2));
+        defer releaseDeviceBuffer(self, &staged);
+        var output = try OwnedF32Output.alloc2(self, rows, hidden, count);
+        defer output.deinit();
+        if (!try self.kernels.launchAttentionTilesLongF16KvBf16Out(&self.ctx, staged, q.buffer, k.buffer, v.buffer, batch, seq, heads, dim, 1.0 / @sqrt(@as(f32, @floatFromInt(dim))))) return null;
+        errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+        self.stats.launch_qwen3vl_vision_attention += 1;
+        self.stats.attention_tiles_f16_launches += 1;
+        self.stats.launch_attention += 1;
+        try self.cublaslt.?.matmulBf16WeightBiasF32Out(&self.ctx, output.buffer, staged, weight.buffer, bias.buffer, cublasLtWorkspace(self), rows, hidden, hidden);
+        self.lighton.vision_bias_epilogue_calls += 1;
+        const projected = output.intoTensor();
+        defer freeTensor(self, projected);
+        return try binaryElementwise(self, residual_ct, projected, .add);
+    }
+
     pub fn allocLightOnF32Tensor(self: *CudaCompute, rows: usize, width: usize, destination: ?buffer_mod.DeviceBuffer) !CT {
         const count = try checkedMul(rows, width);
         const bytes = try checkedMul(count, @sizeOf(f32));
@@ -13145,6 +13194,13 @@ const gated_ffn_max_chunks = 64;
 /// a layer run one schedule. Fewer than 4,096 rows, or weights that do not
 /// fit, run as one chunk: at 1,549 rows (the 0.6B reranker's 8 x 128 set)
 /// the chunks' launches cost more than the traffic they save.
+/// Whether `weight_bytes` of a layer's weights and a quarter-L2 row chunk fit
+/// in three quarters of L2 (`l2RowChunk`'s condition for chunking).
+pub fn l2HoldsWeights(self: *const CudaCompute, weight_bytes: usize) bool {
+    const l2 = self.ctx.info.l2_cache_bytes;
+    return l2 != 0 and weight_bytes + l2 / 4 <= l2 / 4 * 3;
+}
+
 pub fn l2RowChunk(self: *const CudaCompute, rows: usize, bytes_per_row: usize, weight_bytes: usize) usize {
     const l2 = self.ctx.info.l2_cache_bytes;
     if (rows < 4096 or l2 == 0 or bytes_per_row == 0) return rows;
@@ -13201,9 +13257,20 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
     if (chunk_count > gated_ffn_max_chunks) return null;
     const padded_rows = ffn_padded_rows;
     const chunk_wide = try checkedMul(chunk_rows, intermediate);
-    var gate_values = try allocDeviceBuffer(self, try checkedMul(chunk_wide, @sizeOf(f32)));
+    // Gate and up weights too large to stay in L2 beside a row chunk
+    // (Qwen3-VL's 2,048 x 6,144 pair) write their GEMM outputs as BF16, the
+    // checkpoint's activation precision, and the product reads them
+    // (`runSeparateBf16Inputs`): the F32 rows (8 bytes a row x intermediate
+    // value written and read back, with no chunk to keep them in L2) cost
+    // 122 ms of an 8-image request and 42 ms at 8 x 1k on the GB10, and the
+    // scores moved toward the BF16 oracle (8 x 1k max |d| 0.0278 -> 0.0276,
+    // one image 0.0022 -> 0.0016 with the tower change). Pairs that fit keep
+    // F32 outputs in L2.
+    const bf16_pair = !l2HoldsWeights(self, try checkedMul(try checkedMul(hidden, intermediate), 4));
+    const value_bytes: usize = if (bf16_pair) 2 else @sizeOf(f32);
+    var gate_values = try allocDeviceBuffer(self, try checkedMul(chunk_wide, value_bytes));
     defer releaseDeviceBuffer(self, &gate_values);
-    var up_values = try allocDeviceBuffer(self, try checkedMul(chunk_wide, @sizeOf(f32)));
+    var up_values = try allocDeviceBuffer(self, try checkedMul(chunk_wide, value_bytes));
     defer releaseDeviceBuffer(self, &up_values);
     var product = try allocDeviceBuffer(self, try checkedMul(wide_count, 2));
     defer releaseDeviceBuffer(self, &product);
@@ -13223,6 +13290,19 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
         const start = chunk * chunk_rows;
         const n = @min(chunk_rows, padded_rows - start);
         const source = buffer_mod.DeviceBuffer{ .ptr = activation.buffer.ptr + start * hidden * 2, .len = n * hidden * 2 };
+        if (bf16_pair) {
+            const pair_request: cublaslt_mod.CublasLt.DenseRequest = .{ .precision = .bf16, .output_precision = .bf16, .rows = n, .in_dim = hidden, .out_dim = intermediate };
+            gate_plans[chunk] = .{ .vendor = blas.preflightDense(&self.ctx, pair_request, .{ .dst = gate_values, .input = source, .weight = gate.buffer, .workspace = workspace }) catch |err| switch (err) {
+                error.CublasLtUnsupported => return null,
+                else => return err,
+            } };
+            up_plans[chunk] = .{ .vendor = blas.preflightDense(&self.ctx, pair_request, .{ .dst = up_values, .input = source, .weight = up.buffer, .workspace = workspace }) catch |err| {
+                gate_plans[chunk].deinit();
+                return if (err == error.CublasLtUnsupported) null else err;
+            } };
+            prepared += 1;
+            continue;
+        }
         gate_plans[chunk] = try prepareBf16Projection(self, gate_values, source, gate.buffer, workspace, n, hidden, intermediate, false) orelse return null;
         up_plans[chunk] = prepareBf16Projection(self, up_values, source, up.buffer, workspace, n, hidden, intermediate, false) catch |err| {
             gate_plans[chunk].deinit();
@@ -13253,6 +13333,10 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
         const n = @min(chunk_rows, rows - start);
         try g.submit(self);
         try u.submit(self);
+        if (bf16_pair) {
+            try self.lighton.activation.runSeparateBf16Inputs(&self.ctx, .{ product.ptr + start * intermediate * 2, gate_values.ptr, up_values.ptr }, @intCast(n * intermediate));
+            continue;
+        }
         try self.lighton.activation.runSeparate(&self.ctx, .{ product.ptr + start * intermediate * 2, gate_values.ptr, up_values.ptr }, @intCast(n * intermediate));
     }
     if (down_plan) |*plan| try plan.submit(self) else try blas.matmulBf16WeightResidualF32Out(&self.ctx, output, product, down.buffer, input.buffer, workspace, rows, intermediate, hidden);
