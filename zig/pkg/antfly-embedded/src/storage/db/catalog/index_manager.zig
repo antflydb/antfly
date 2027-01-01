@@ -16249,6 +16249,18 @@ pub const IndexManager = struct {
         return true;
     }
 
+    fn enrichmentsUnchanged(self: *IndexManager, configs: []const types.EnrichmentConfig) !bool {
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        for (configs) |cfg| {
+            const entry = self.getEnrichmentByName(cfg.name) orelse return false;
+            var internal = try enrichmentFromPublic(self.alloc, cfg);
+            defer internal.deinit(self.alloc);
+            if (!try unchangedEnrichment(self.alloc, entry.*, internal)) return false;
+        }
+        return true;
+    }
+
     /// A hidden restore owner can already have physical consumers of several
     /// missing producers. Validate and publish the complete graph once, never
     /// an invalid prefix of the desired definitions.
