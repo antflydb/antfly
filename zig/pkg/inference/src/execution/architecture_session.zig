@@ -22602,3 +22602,60 @@ test "PJRT program import borrows immutable aligned f32 input" {
     try std.testing.expectEqual(input.asFloat32().ptr, data.ptr);
     try std.testing.expect((try backend.hostFloat32Write(imported)) == null);
 }
+
+test "BERT on Metal and CUDA runs only through plans and matches the direct forward" {
+    try built.skipUnlessPayload(.bert);
+    const model = platform.env.getenv("ANTFLY_TEST_BERT_MODEL") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const session = if (comptime build_options.enable_metal)
+        try createMetalSession(a, model)
+    else if (comptime build_options.enable_cuda)
+        try createCudaSession(a, model)
+    else
+        return error.SkipZigTest;
+    defer session.close();
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    const cfg = switch (self.arch_config) {
+        .bert => |value| value,
+        else => return error.SkipZigTest,
+    };
+    try std.testing.expect(planSafe(self));
+    // Two texts, the second right-padded.
+    const batch = 2;
+    const seq = 12;
+    var ids: [batch * seq]i64 = undefined;
+    var mask: [batch * seq]i64 = undefined;
+    var types: [batch * seq]i64 = @splat(0);
+    for (0..batch) |row| for (0..seq) |col| {
+        const valid = row == 0 or col < 7;
+        ids[row * seq + col] = if (!valid) 0 else if (col == 0) 101 else @intCast(1000 + 37 * row + 11 * col);
+        mask[row * seq + col] = @intFromBool(valid);
+    };
+    var inputs = [_]Tensor{
+        try Tensor.initInt64(a, "input_ids", &.{ batch, seq }, &ids),
+        try Tensor.initInt64(a, "attention_mask", &.{ batch, seq }, &mask),
+        try Tensor.initInt64(a, "token_type_ids", &.{ batch, seq }, &types),
+    };
+    defer for (&inputs) |*tensor| tensor.deinit();
+    // Hidden states (`archRunImpl`) and the resident encoder both plan.
+    const planned = try session.run(&inputs, a);
+    defer {
+        for (planned) |*tensor| tensor.deinit();
+        a.free(planned);
+    }
+    var resident = (try session.runResident(&inputs, a)) orelse return error.TestUnexpectedResult;
+    defer resident.deinit();
+    const resident_values = try resident.backend.toFloat32(resident.outputs[0], a);
+    defer a.free(resident_values);
+    var cb = try makeComputeBackend(self, a, null);
+    defer cb.deinit();
+    const direct = try bert_arch.forward(&cb, a, cfg, &ids, &mask, &types, batch, seq);
+    defer a.free(direct);
+    const hidden = planned[0].asFloat32();
+    try std.testing.expectEqual(direct.len, hidden.len);
+    try std.testing.expectEqual(direct.len, resident_values.len);
+    var worst: f32 = 0;
+    for (direct, hidden, resident_values) |want, got, kept| worst = @max(worst, @max(@abs(want - got), @abs(want - kept)));
+    std.debug.print("BERT planned against direct: max abs diff {e}\n", .{worst});
+    try std.testing.expect(worst <= 1e-3);
+}
