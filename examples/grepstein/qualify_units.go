@@ -265,7 +265,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 								Rotation        *int            `json:"page_rotation"`
 								Regions         json.RawMessage `json:"text_regions"`
 								Model           string          `json:"reader_model"`
-								Revision        string          `json:"reader_revision"`
+								Revision        *string         `json:"reader_revision"`
 								Status          string          `json:"extraction_status"`
 								Page            int             `json:"page_number"`
 								Source          string          `json:"source_url"`
@@ -342,6 +342,10 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 			if units >= expected || hit.ID == "" || unit.Provenance.Source != source || (profile.Evidence != pdfPageEvidence && strings.TrimSpace(text) == "") {
 				return 0, fmt.Errorf("%s: missing native unit text/source evidence", id)
 			}
+			var revision string
+			if unit.Provenance.Revision != nil {
+				revision = *unit.Provenance.Revision
+			}
 			var regions []captionRegion
 			if visual {
 				p := unit.Provenance
@@ -354,7 +358,10 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				} else {
 					var ok bool
 					regions, ok = captionRegions(p.Regions, text)
-					valid = valid && p.Status == "completed" && captionMethod(p.Method) && validCaptionIdentity(p.Model, p.Revision) && p.OCRUsed != nil && *p.OCRUsed && ok && (p.Method != "visual_page_description" || len(regions) == 1)
+					// Missing or null is a rolling selector. An explicit empty
+					// string is malformed evidence, as in the native page view.
+					valid = valid && (p.Revision == nil || revision != "") && validCaptionIdentity(p.Model, revision)
+					valid = valid && p.Status == "completed" && captionMethod(p.Method) && p.OCRUsed != nil && *p.OCRUsed && ok && (p.Method != "visual_page_description" || len(regions) == 1)
 					evidence++
 				}
 				if !valid {
@@ -364,7 +371,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 			var row datasetUnit
 			if export != nil {
 				p := unit.Provenance
-				row = datasetUnit{ID: id, Ordinal: units + 1, Generation: export.generation, Text: text, Model: p.Model, Revision: p.Revision, Quality: p.Quality.Status, Verified: p.Quality.Verified}
+				row = datasetUnit{ID: id, Ordinal: units + 1, Generation: export.generation, Text: text, Model: p.Model, Revision: revision, Quality: p.Quality.Status, Verified: p.Quality.Verified}
 				if visual {
 					row.Generated = true
 					row.CaptionMethod = p.Method
