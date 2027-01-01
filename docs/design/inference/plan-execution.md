@@ -27741,8 +27741,16 @@ priority hold, medians in ms:
 | 30 s | 239 | 267 | 335 | 0.89 |
 | 180 s | 1,631 | 1,937 | 2,540 | 0.84 |
 
-Words agree with whisper.cpp on 100, 100 and 95.1%. Peaks: ours 1,031 MiB
-device and 652 MiB RSS, whisper.cpp 1,008 / 724. Still ahead of whisper.cpp.
+| large-v3-turbo | Ours | whisper.cpp | Ours / whisper.cpp |
+|---|---|---|---|
+| 5 s | 125 | 239 | 0.52 |
+| 30 s | 262 | 398 | 0.66 |
+| 180 s | 1,773 | 2,447 | 0.72 |
+
+Words agree with whisper.cpp on 100, 100 and 95.1% (small) and 100, 100 and
+99.8% (turbo; the PyTorch f16 arm failed to run for turbo). Peaks: small 1,031 MiB
+device and 652 MiB RSS against whisper.cpp's 1,008 / 724; turbo 1,959 / 673
+against 2,102 / 730. Still ahead of whisper.cpp.
 No build before the change was timed in the same session, so "no slower than
 before" rests on these ratios only.
 
