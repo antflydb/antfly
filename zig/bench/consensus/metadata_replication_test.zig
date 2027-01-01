@@ -7126,6 +7126,11 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         try std.testing.expectEqual(grant.generation, row.lease_term);
     }
     try cluster.recover(0);
+    // Claims and CAS effects live in the job projection. Reopening the
+    // owner must not rebuild a permanent request index for those commands.
+    try std.testing.expectEqual(0, cluster.logs[0].indexedRequestCount());
+    const returned_owner = try cluster.logs[0].committedPosition(generation);
+    try std.testing.expect(try cluster.logs[0].matchesCommittedSlotBound(generation, returned_owner.value));
     {
         var store = try MetadataStore.init(a, .{ .root_dir = path_a });
         defer store.deinit();
@@ -7171,6 +7176,7 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         cluster.stop(2);
         try std.testing.expectError(error.QuorumUnavailable, b.claim(last.generation));
         try std.testing.expectError(error.ReadUnavailable, b.workAuthority().acquire());
+        try std.testing.expectEqual(0, cluster.logs[1].indexedRequestCount());
     }
 }
 
@@ -7206,6 +7212,7 @@ test "QuePaxa HTTP membership cut revokes inherited worker grants on a retained 
     defer fresh.deinit();
     var second = try Authority.init(&fresh.peers[0], &store);
     try std.testing.expectEqual(null, try second.owner());
+    try std.testing.expectEqual(0, fresh.logs[0].indexedRequestCount());
     const hash = antfly.metadata.job_state.digest(active);
     try std.testing.expectError(error.NotLeader, second.persistence().compareExchange(key, &hash, done, grant.generation));
     const current = try second.claim(0);
@@ -7214,6 +7221,7 @@ test "QuePaxa HTTP membership cut revokes inherited worker grants on a retained 
     try std.testing.expectError(error.NotLeader, second.persistence().compareExchange(key, &hash, done, grant.generation));
     try std.testing.expect(try second.persistence().compareExchange(key, &hash, done, current.generation));
     try std.testing.expectEqualStrings(done, (try second.persistence().get(work, key)) orelse return error.MissingJob);
+    try std.testing.expectEqual(0, fresh.logs[0].indexedRequestCount());
 }
 
 test "QuePaxa HTTP metadata equal generations in different incarnations reject a delayed worker" {

@@ -215,7 +215,10 @@ pub fn Group(comptime Peer: type) type {
         fn appendBytes(self: *Self, prefix: u64, bytes: []const u8) !bool {
             const source: std.Random.IoSource = .{ .io = self.peer.io };
             const random = source.interface();
-            const index = self.peer.submitAfter(prefix, random.int(u128), bytes, random, self.max_rounds) catch |err| switch (err) {
+            // Claim generations, source grants and CAS results are recovered
+            // from the verified job projection at a fresh quorum cut. The
+            // caller never reuses this invocation nonce as a request key.
+            const index = self.peer.submitSlotBoundAfter(prefix, random.int(u64), bytes, random, self.max_rounds) catch |err| switch (err) {
                 error.PrefixChanged => return false,
                 else => return err,
             };
