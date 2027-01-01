@@ -1587,55 +1587,10 @@ class Migration:
             cancelled = self.cancelled_groups.get(node, frozenset())
             assert cancelled.isdisjoint(topology[1])
             groups = sorted(cancelled.union(topology[1]))
-            stores, invoke = backup._rewrap_stopped_groups(
-                target,
-                replica,
-                groups,
-                predecessor,
-                successor,
-                operate=partial(controller.operate, replica, predecessor, successor),
-            )
-            assert len(stores) == 1 + 2 * len(groups)
-            cuts[str(node)] = _PrimaryCut(
-                replica.resolve(strict=True), tuple(groups), stores
-            )
-            for name, receipt in stores.items():
-                group = name.split("/", 1)[0]
-                active = group not in {f"group-{value}" for value in cancelled}
-                (identities if active else private).add(receipt["store_id"])
-            try:
-                copies, _ = _audit_successor(
-                    target,
-                    successor,
-                    json.loads(invoke("--inventory-profile", "rotated"))["copies"],
-                )
-            except AssertionError as error:
-                raise AssertionError(
-                    ("voter inventory", node, sorted(topology[1]), sorted(cancelled))
-                ) from error
-            if index == 0:
-                donor = replica.resolve(strict=True)
-                history_manifest = copies
-            elif target.backend == "raft" and node == voter_ids[-1]:
-                # A graceful Raft drain deletes the group directories. Keep
-                # the designated departing voter's own successor image during
-                # its existing stop, separate from voter 4's pre-rotation copy.
-                departure = _RaftDeparture.retain(
-                    target,
-                    node,
-                    cuts[str(node)],
-                    target.root.parent / "departing-voter",
-                    {path.resolve(strict=True): pin for path, pin in envelopes.items()},
-                    dict(self.raft_cancellation, node=node),
-                )
-                cuts[str(node)] = departure.archive
-            controller.during = controller.observe(offline=node)
-            target.voter_primary_keyrings[node] = successor
             with ExitStack() as reads:
                 if index == 0:
-                    # The stopped process cannot own a reader. Pin the
-                    # serving predecessor on a survivor while its peer
-                    # cold-opens the replacement envelopes and catches up.
+                    # Hold the survivor's own cut from before its stopped
+                    # peer's rewrap through cold rejoin and catch-up.
                     gateway = target.data_api_urls[1]
                     row = {"body": "rewrapped" + secrets.token_hex(24)}
                     compare = reads.enter_context(
@@ -1650,6 +1605,62 @@ class Migration:
                             logs=target.data_log_paths,
                         )
                     )
+
+                stores, invoke = backup._rewrap_stopped_groups(
+                    target,
+                    replica,
+                    groups,
+                    predecessor,
+                    successor,
+                    operate=partial(
+                        controller.operate, replica, predecessor, successor
+                    ),
+                )
+                assert len(stores) == 1 + 2 * len(groups)
+                cuts[str(node)] = _PrimaryCut(
+                    replica.resolve(strict=True), tuple(groups), stores
+                )
+                for name, receipt in stores.items():
+                    group = name.split("/", 1)[0]
+                    active = group not in {f"group-{value}" for value in cancelled}
+                    (identities if active else private).add(receipt["store_id"])
+                try:
+                    copies, _ = _audit_successor(
+                        target,
+                        successor,
+                        json.loads(invoke("--inventory-profile", "rotated"))["copies"],
+                    )
+                except AssertionError as error:
+                    raise AssertionError(
+                        (
+                            "voter inventory",
+                            node,
+                            sorted(topology[1]),
+                            sorted(cancelled),
+                        )
+                    ) from error
+                if index == 0:
+                    donor = replica.resolve(strict=True)
+                    history_manifest = copies
+                elif target.backend == "raft" and node == voter_ids[-1]:
+                    # A graceful Raft drain deletes the group directories. Keep
+                    # the designated departing voter's own successor image during
+                    # its existing stop, separate from voter 4's pre-rotation copy.
+                    departure = _RaftDeparture.retain(
+                        target,
+                        node,
+                        cuts[str(node)],
+                        target.root.parent / "departing-voter",
+                        {
+                            path.resolve(strict=True): pin
+                            for path, pin in envelopes.items()
+                        },
+                        dict(self.raft_cancellation, node=node),
+                    )
+                    cuts[str(node)] = departure.archive
+                controller.during = controller.observe(offline=node)
+                target.voter_primary_keyrings[node] = successor
+                if index == 0:
                     backup._batch_cluster_docs_when_writable(
                         target,
                         session,

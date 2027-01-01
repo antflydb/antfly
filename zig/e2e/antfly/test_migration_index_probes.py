@@ -1603,6 +1603,76 @@ def _reader_reply(status=200, **body):
     )
 
 
+@pytest.mark.parametrize("mode", migration.MODES)
+@pytest.mark.parametrize("backend", ("raft", "quepaxa"))
+@pytest.mark.parametrize("fault", ("capture", "rewrap"))
+def test_surviving_reader_precedes_peer_rewrap_and_unwinds_on_failure(
+    tmp_path, monkeypatch, mode, backend, fault
+):
+    import voter_qualification as voter
+
+    workload = migration.Workload(mode)
+    rows = workload.rows | {"new": workload.later}
+    evidence = migration.Evidence(backend, mode)
+    case = voter.Migration(workload, evidence, controller=tmp_path)
+    case.cancelled_groups = {}
+    root = tmp_path / "cluster"
+    (root / "data-4-replicas").mkdir(parents=True)
+    target = SimpleNamespace(
+        backend=backend,
+        root=root,
+        _data_volume=lambda node: root,
+        process_env={f"ANTFLY_{backend.upper()}_PRIMARY_KEYRING": root / "before"},
+        data_node_ids=range(4, 7),
+        data_api_urls=["stopped", "survivor", "other"],
+        data_log_paths=(),
+    )
+    calls = []
+
+    def post(url, *, json, **_):
+        if url == "survivor/sql/connections":
+            calls.append("open")
+            return _reader_reply(connection_id="held")
+        assert url == "survivor/sql" and json["connection_id"] == "held"
+        phase = json["statement"].split()[0]
+        calls.append(phase)
+        if phase == "SELECT" and fault == "capture":
+            return _reader_reply(403, code="42501")
+        if phase == "ROLLBACK":
+            return _reader_reply(command_tag=phase, transaction_status="idle")
+        return _reader_reply(
+            transaction_status="in_transaction",
+            session_id="pinned",
+            rows=[[key, rows[key]["body"]] for key in sorted(rows)],
+        )
+
+    def close(url, **_):
+        assert url == "survivor/sql/connections/held"
+        calls.append("close")
+        return _reader_reply(204)
+
+    def rewrap(cluster, replica, *args, **kwargs):
+        assert cluster is target and replica == root / "data-4-replicas"
+        calls.append("rewrap")
+        raise RuntimeError("interrupted peer rewrap")
+
+    monkeypatch.setattr(case, "_stop_for_rewrap", lambda *a: calls.append("stop"))
+    monkeypatch.setattr(voter, "keyring", lambda path, key_id: path)
+    monkeypatch.setattr(voter.backup, "assert_voter_no_cleartext", lambda *a: None)
+    monkeypatch.setattr(voter.backup, "_rewrap_stopped_groups", rewrap)
+    session = SimpleNamespace(post=post, delete=close)
+    expected = ["stop", "open", "BEGIN", "SET", "SELECT"]
+    if fault == "capture":
+        failure = pytest.raises(AssertionError, match="capture HTTP 403")
+    else:
+        expected.append("rewrap")
+        failure = pytest.raises(RuntimeError, match="interrupted peer rewrap")
+    with failure:
+        case._roll(target, session, (1, {42}), rows, [], None, set(), {})
+    assert calls == [*expected, "ROLLBACK", "close"]
+    assert not evidence.observations
+
+
 def test_remote_raft_readers_require_consistent_leadership_before_dispatch():
     from retained_statement_qualification import raft_reader_authority
 
