@@ -65271,6 +65271,10 @@ test "Native Q8 original single shared pair values scales match assigned workspa
 
 test "Native Q6 original stack and heap activation kernels consume exact assigned workspace without allocation" {
     const a = std.testing.allocator;
+    // The prepared Q6_K program, which ARM builds only on request
+    // (`kReadsGgufBlocks`).
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const widths = [_]usize{ 256, (q8_k_activation_stack_max_bytes / 292 + 1) * 256 };
     for (widths) |in_dim| {
         const out_dim: usize = 16;
