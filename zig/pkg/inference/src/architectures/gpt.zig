@@ -9138,6 +9138,11 @@ fn decoderBlockImpl(
             freeTensorWithCleanup(cb, attn_res, raw_overrides.cleanup);
             return result;
         }
+        if (ffn_norm_slot == null and mlp_fc1_slot == null) if (try tryPreNormGatedFfn(cb, allocator, config, attn_res, total, layer, &name_buf, decode_context)) |result| {
+            freeTensorWithCleanup(cb, attn_res, raw_overrides.cleanup);
+            try dumpLayerLastRowStats(cb, allocator, layer, result, hidden_size);
+            return result;
+        };
     }
 
     // --- FFN sublayer ---
@@ -14434,6 +14439,40 @@ fn tryDenseSiluFfnBlock(cb: *const ComputeBackend, config: Config, input: CT, ro
     const down = try getFFNWeight(cb, config, layer, "down", name_buf);
     defer cb.free(down);
     return CudaCompute.denseSiluFfnBlock(cb, .{ .input = input, .norm = norm, .weights = .{ gate, up, down }, .rows = rows, .policy_rows = policy_rows, .hidden = config.hidden_size, .intermediate = config.intermediateSize(layer), .eps = config.norm_eps, .weight_offset = config.norm_weight_offset, .program = if (decode_context) |context| context.dense_ffn_program else null, .cleanup = if (cleanup) |value| value.* else .{} });
+}
+
+/// The whole FFN sublayer of a several-row dense SiLU prefill as one backend
+/// request: RMSNorm(input) through the gated FFN plus the input
+/// (`GatedFfnNoBiasRequest.preNormResidual`). Offered on CUDA, where BF16
+/// projection sessions take it (the norm's rows narrowed once for the GEMMs,
+/// the residual added in the down GEMM's epilogue); null keeps the separate
+/// norm, FFN and residual.
+fn tryPreNormGatedFfn(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input: CT, rows: usize, layer: usize, name_buf: *[256]u8, decode_context: ?*const DecodeContext) !?CT {
+    if (cb.kind() != .cuda or rows <= 1 or isDecodeStep(decode_context) or config.activation != .silu or config.usesMoe() or config.norm_type != .rms_norm) return null;
+    if (config.family != .qwen3 and config.family != .qwen3_vl) return null;
+    const norm_name = try std.fmt.bufPrint(name_buf, "model.layers.{d}.post_attention_layernorm.weight", .{layer});
+    const base_norm = try getModelWeight(cb, config, norm_name);
+    defer cb.free(base_norm);
+    const norm = try maybeAdjustNormWeight(cb, allocator, config, base_norm, config.hidden_size);
+    defer if (norm != base_norm) cb.free(norm);
+    const gate = try getFFNWeight(cb, config, layer, "gate", name_buf);
+    defer cb.free(gate);
+    const up = try getFFNWeight(cb, config, layer, "up", name_buf);
+    defer cb.free(up);
+    const down = try getFFNWeight(cb, config, layer, "down", name_buf);
+    defer cb.free(down);
+    return cb.gatedFfnNoBias(&.{
+        .pre_norm_weight = norm,
+        .pre_norm_eps = config.norm_eps,
+        .input = input,
+        .gate_weight = gate,
+        .up_weight = up,
+        .down_weight = down,
+        .rows = rows,
+        .hidden_size = config.hidden_size,
+        .intermediate_size = config.intermediateSize(layer),
+        .activation = .silu,
+    });
 }
 
 fn applyFFNNorm(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, hidden: CT, layer: usize, buf: *[256]u8) !CT {

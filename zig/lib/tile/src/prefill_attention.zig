@@ -811,7 +811,11 @@ pub const PagedCausal = struct {
 /// kv_heads)`, 256 threads. Head dim 256 takes 64 rows a block with the
 /// queries in shared memory (`pagedCausalSharedBytes`), 128 threads. Keys are positions `[0, query_start + rows)`;
 /// row `i` sees positions up to `query_start + i`. `page_count == 0` is the
-/// identity page table.
+/// identity page table. With the identity table a grid of `batch` z-blocks
+/// takes `batch` independent sequences of one shape in one launch: sequence
+/// `z` reads `query`/writes `output` from row `z * rows` and reads `keys` and
+/// `values` from token `z * capacity` (a right-padded batch's contiguous
+/// planes).
 pub const cuda_paged_causal_tiles =
     \\namespace antfly_paged_causal_prefill_f16 {
     \\constexpr unsigned tile_keys = 64;
@@ -1211,6 +1215,11 @@ pub fn renderCudaPagedCausalEntry(comptime desc: PagedCausal) []const u8 {
         \\    unsigned rows, unsigned heads, unsigned kv_heads, unsigned capacity, unsigned page_count,
         \\    unsigned query_start, float scale
         \\) {{
+        \\    const size_t item = blockIdx.z;
+        \\    output += item * rows * heads * {1d};
+        \\    query += item * rows * heads * {1d};
+        \\    keys += item * capacity * kv_heads * {1d};
+        \\    values += item * capacity * kv_heads * {1d};
         \\    antfly_paged_causal_prefill_f16::{3s}<{1d}>(output, query, keys, values, page_ids, rows, heads, kv_heads, capacity, page_count, query_start, scale);
         \\}}
         \\

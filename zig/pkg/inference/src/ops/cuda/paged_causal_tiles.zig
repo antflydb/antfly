@@ -49,6 +49,9 @@ pub const Request = struct {
     capacity: usize,
     /// Position of the first query row; keys are `[0, query_start + rows)`.
     query_start: usize,
+    /// Sequences of this shape in one launch, each `rows` query rows and
+    /// `capacity` cache tokens after the previous one (identity table only).
+    batch: usize = 1,
 };
 
 pub fn eligible(r: *const Request) bool {
@@ -61,10 +64,13 @@ pub fn eligible(r: *const Request) bool {
     const query_bytes = std.math.mul(usize, std.math.mul(usize, r.rows, row_values) catch return false, @sizeOf(f32)) catch return false;
     const cache_bytes = std.math.mul(usize, std.math.mul(usize, r.capacity, r.kv_heads * r.head_dim) catch return false, @sizeOf(u16)) catch return false;
     const visible = r.query_start + r.rows;
+    if (r.batch == 0 or r.batch > 65535 or (r.batch > 1 and r.page_count != 0)) return false;
+    const batch_query_bytes = std.math.mul(usize, query_bytes, r.batch) catch return false;
+    const batch_cache_bytes = std.math.mul(usize, cache_bytes, r.batch) catch return false;
     if (r.page_count == 0) {
         if (visible > r.capacity) return false;
     } else if (r.page_ids.ptr == 0 or r.page_ids.len < r.page_count * @sizeOf(u32) or r.page_count * 16 < visible) return false;
-    return r.output.len >= query_bytes and r.query.len >= query_bytes and r.keys.len >= cache_bytes and r.values.len >= cache_bytes and
+    return r.output.len >= batch_query_bytes and r.query.len >= batch_query_bytes and r.keys.len >= batch_cache_bytes and r.values.len >= batch_cache_bytes and
         (r.keys.ptr | r.values.ptr) & 15 == 0 and r.output.ptr != 0 and r.query.ptr != 0 and r.keys.ptr != 0 and r.values.ptr != 0;
 }
 
@@ -107,7 +113,70 @@ pub const Module = struct {
             self.wide_shared_opted_in = true;
         }
         const tile_rows = description.pagedCausalBlockRows(r.head_dim) / (r.heads / r.kv_heads);
-        try ctx.launchKernel(self.program.function(entry), @intCast((r.rows + tile_rows - 1) / tile_rows), @intCast(r.kv_heads), 1, @intCast(description.pagedCausalThreads(r.head_dim)), 1, 1, @intCast(shared), ctx.stream, &args, null);
+        try ctx.launchKernel(self.program.function(entry), @intCast((r.rows + tile_rows - 1) / tile_rows), @intCast(r.kv_heads), @intCast(r.batch), @intCast(description.pagedCausalThreads(r.head_dim)), 1, 1, @intCast(shared), ctx.stream, &args, null);
         ctx.noteKernelLaunch();
     }
 };
+
+test "CUDA paged causal tiles run a right-padded batch in one launch as one launch per sequence" {
+    var ctx = context.CudaContext.initDefault() catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    if (!supportsDevice(&ctx.info)) return error.SkipZigTest;
+    var module: Module = .{};
+    defer module.deinit(&ctx);
+    const batch = 3;
+    const rows = 70;
+    const heads = 16;
+    const kv_heads = 8;
+    const dim = 128;
+    const q_values = batch * rows * heads * dim;
+    const kv_values = batch * rows * kv_heads * dim;
+    var prng = std.Random.DefaultPrng.init(0x7061636b);
+    const random = prng.random();
+    const query_host = try std.testing.allocator.alloc(f32, q_values);
+    defer std.testing.allocator.free(query_host);
+    for (query_host) |*v| v.* = random.float(f32) * 2 - 1;
+    const cache_host = try std.testing.allocator.alloc(f16, 2 * kv_values);
+    defer std.testing.allocator.free(cache_host);
+    for (cache_host) |*v| v.* = @floatCast(random.float(f32) * 2 - 1);
+    var query = try buffer.DeviceBuffer.alloc(&ctx, q_values * 4);
+    defer query.free(&ctx);
+    var cache = try buffer.DeviceBuffer.alloc(&ctx, 2 * kv_values * 2);
+    defer cache.free(&ctx);
+    var batched = try buffer.DeviceBuffer.alloc(&ctx, q_values * 4);
+    defer batched.free(&ctx);
+    var single = try buffer.DeviceBuffer.alloc(&ctx, q_values * 4);
+    defer single.free(&ctx);
+    try query.copyFromHost(&ctx, std.mem.sliceAsBytes(query_host));
+    try cache.copyFromHost(&ctx, std.mem.sliceAsBytes(cache_host));
+    const keys = buffer.DeviceBuffer{ .ptr = cache.ptr, .len = kv_values * 2 };
+    const values = buffer.DeviceBuffer{ .ptr = cache.ptr + kv_values * 2, .len = kv_values * 2 };
+    try module.launch(&ctx, &.{ .output = batched, .query = query, .keys = keys, .values = values, .rows = rows, .heads = heads, .kv_heads = kv_heads, .head_dim = dim, .capacity = rows, .query_start = 0, .batch = batch });
+    const q_bytes = rows * heads * dim * 4;
+    const kv_bytes = rows * kv_heads * dim * 2;
+    for (0..batch) |item| try module.launch(&ctx, &.{
+        .output = .{ .ptr = single.ptr + item * q_bytes, .len = q_bytes },
+        .query = .{ .ptr = query.ptr + item * q_bytes, .len = q_bytes },
+        .keys = .{ .ptr = keys.ptr + item * kv_bytes, .len = kv_bytes },
+        .values = .{ .ptr = values.ptr + item * kv_bytes, .len = kv_bytes },
+        .rows = rows,
+        .heads = heads,
+        .kv_heads = kv_heads,
+        .head_dim = dim,
+        .capacity = rows,
+        .query_start = 0,
+    });
+    try ctx.synchronize();
+    const a = try std.testing.allocator.alloc(f32, q_values);
+    defer std.testing.allocator.free(a);
+    const b = try std.testing.allocator.alloc(f32, q_values);
+    defer std.testing.allocator.free(b);
+    try batched.copyToHost(&ctx, std.mem.sliceAsBytes(a));
+    try single.copyToHost(&ctx, std.mem.sliceAsBytes(b));
+    try std.testing.expectEqualSlices(u32, @ptrCast(b), @ptrCast(a));
+    // A paged table never takes a batch.
+    try std.testing.expect(!eligible(&.{ .output = batched, .query = query, .keys = keys, .values = values, .page_ids = cache, .page_count = 5, .rows = rows, .heads = heads, .kv_heads = kv_heads, .head_dim = dim, .capacity = 80, .query_start = 0, .batch = 2 }));
+}
