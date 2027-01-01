@@ -24938,7 +24938,7 @@ class _VoterDrain:
     def replace_voter(self, stack, offset, draining):
         from test_scaling import (
             _metadata_mutation_once,
-            _retry_metadata_mutation_until_admitted,
+            _submit_metadata_mutation_if_unobserved,
         )
 
         cluster, groups = self.cluster, self.groups
@@ -24958,15 +24958,6 @@ class _VoterDrain:
             timeout_s=30,
         ), self.diagnostics()
         cluster._enroll_store_roots((replacement,))
-        _retry_metadata_mutation_until_admitted(
-            lambda: _metadata_mutation_once(
-                cluster.metadata_admin_urls,
-                "PUT",
-                shutdown,
-                operation="drain a voter after a topology change",
-                json_body={"type": "remove", "reason": "topology recovery e2e"},
-            )
-        )
         observations = {}
         snapshots = [None] * len(cluster.metadata_admin_urls)
 
@@ -24999,23 +24990,35 @@ class _VoterDrain:
                 pending = snapshot.get("reallocation_request")
                 observations[peer] = (shutdown_status, rosters, pending)
                 if (
-                    shutdown_status["safe_to_terminate"] is True
+                    shutdown_status["node_id"] == draining
+                    and shutdown_status["type"] == "remove"
+                    and shutdown_status["phase"] == "complete"
+                    and shutdown_status["safe_to_terminate"] is True
+                    and shutdown_status["pending_groups"] == []
                     and pending is None
                     and all(nodes == survivors for nodes in rosters.values())
                 ):
                     confirmed.append(rosters)
             if not confirmed or len(confirmed) != len(snapshots):
-                return False
-            self.placements.append(
-                sorted(
-                    [group, node]
-                    for group, nodes in confirmed[0].items()
-                    for node in nodes
-                )
-            )
-            return True
+                return None
+            return confirmed[0]
 
-        if not wait_until(drained, timeout_s=120, interval_s=0.5):
+        # A lifecycle command can commit before its reallocation step loses
+        # authority. Only an explicit pre-admission rejection permits a second
+        # PUT. After an ambiguous response reconcile against every replica.
+        observed, submit_error = _submit_metadata_mutation_if_unobserved(
+            observe=drained,
+            submit=lambda: _metadata_mutation_once(
+                cluster.metadata_admin_urls,
+                "PUT",
+                shutdown,
+                operation="drain a voter after a topology change",
+                json_body={"type": "remove", "reason": "topology recovery e2e"},
+            ),
+        )
+        if observed is None:
+            observed = wait_until(drained, timeout_s=120, interval_s=0.5)
+        if observed is None:
             membership = {
                 group: _membership_observation(snapshots, group, survivors | {draining})
                 for group in groups
@@ -25029,8 +25032,12 @@ class _VoterDrain:
             }
             pytest.fail(
                 f"voter drain did not converge: {observations!r}\n"
+                f"submission error: {submit_error}\n"
                 f"membership: {membership!r}\nrelocation: {relocation!r}\n{self.diagnostics()}"
             )
+        self.placements.append(
+            sorted([group, node] for group, nodes in observed.items() for node in nodes)
+        )
         return frontend
 
 

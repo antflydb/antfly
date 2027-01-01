@@ -1723,13 +1723,20 @@ def _reader_reply(status=200, **body):
 
 
 @pytest.mark.parametrize("backend", ("raft", "quepaxa"))
-def test_replacement_requires_clear_matching_metadata_in_one_poll(backend, monkeypatch):
+@pytest.mark.parametrize(
+    "reply", ("accepted", "unknown", "timeout", "rejected", "existing", "unresolved")
+)
+def test_replacement_requires_clear_matching_metadata_in_one_poll(
+    backend, reply, monkeypatch
+):
     from contextlib import ExitStack
 
     import test_backup_restore as backup
     import test_scaling
 
     pending, unsafe, removed, unavailable = set(), set(), set(), set()
+    mismatch = {}
+    puts = []
     admins = ["first", "second", "third"]
     groups = {31, 32}
 
@@ -1752,9 +1759,30 @@ def test_replacement_requires_clear_matching_metadata_in_one_poll(backend, monke
         peer = admins.index(url.split("/", 1)[0])
         if peer in unavailable:
             raise backup.requests.Timeout()
-        return SimpleNamespace(
-            ok=True, json=lambda: {"safe_to_terminate": peer not in unsafe}
+        status = {
+            "node_id": 6,
+            "type": "remove",
+            "phase": "complete"
+            if (puts and reply not in ("rejected", "unresolved")) or reply == "existing"
+            else "active",
+            "safe_to_terminate": peer not in unsafe,
+            "pending_groups": [],
+        }
+        if peer == 1:
+            status.update(mismatch)
+        return SimpleNamespace(ok=True, json=lambda: status)
+
+    def submit(urls, method, path, **kwargs):
+        puts.append((method, path))
+        assert puts == [("PUT", "/internal/v1/nodes/6/shutdown")]
+        if reply == "timeout":
+            raise backup.requests.Timeout()
+        response = backup.requests.Response()
+        response.status_code = {"unknown": 503, "unresolved": 503, "rejected": 409}.get(
+            reply, 202
         )
+        response._content = b""
+        test_scaling._raise_for_metadata_mutation(response, operation="replace")
 
     frontend = ("replacement", None, object())
     cluster = SimpleNamespace(
@@ -1767,11 +1795,23 @@ def test_replacement_requires_clear_matching_metadata_in_one_poll(backend, monke
         debug_logs=lambda: "",
     )
     drain = backup._VoterDrain(cluster, groups)
+    drain.diagnostics = lambda: ""
 
     def poll(predicate, *, timeout_s, **_):
         if timeout_s == 30:
             return predicate()
         assert timeout_s == 120
+        assert puts and reply != "rejected"
+        for change in (
+            {"node_id": 5},
+            {"type": "restart"},
+            {"phase": "not_found"},
+            {"pending_groups": [32]},
+        ):
+            mismatch.update(change)
+            assert not predicate()
+            assert not drain.placements
+            mismatch.clear()
         # Serving replacement and zero shutdown debt can precede the
         # replicated clear. Rotating the lagging peer must not combine
         # receipts from different polls into one successful handoff.
@@ -1791,9 +1831,23 @@ def test_replacement_requires_clear_matching_metadata_in_one_poll(backend, monke
     monkeypatch.setattr(backup, "wait_until", poll)
     monkeypatch.setattr(backup.requests, "get", progress)
     monkeypatch.setattr(backup, "internal_service_headers", lambda: {})
-    monkeypatch.setattr(test_scaling, "_metadata_mutation_once", lambda *a, **kw: None)
+    monkeypatch.setattr(test_scaling, "_metadata_mutation_once", submit)
     with ExitStack() as stack:
+        if reply in ("rejected", "unresolved"):
+            expected = (
+                pytest.raises(test_scaling.MetadataMutationRejected)
+                if reply == "rejected"
+                else pytest.raises(
+                    pytest.fail.Exception, match="submission error: HTTPError"
+                )
+            )
+            with expected:
+                drain.replace_voter(stack, 0, 6)
+            assert len(puts) == 1
+            assert not drain.placements
+            return
         assert drain.replace_voter(stack, 0, 6) == frontend
+    assert len(puts) == (0 if reply == "existing" else 1)
     assert drain.placements == [
         [[group, node] for group in sorted(groups) for node in (4, 5, 7)]
     ]
