@@ -205,6 +205,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db full text repair yields resumes after reopen",
             "db cooperative text repair",
             "index repair resumes promptly only for runnable material progress",
+            "visibility observer distinguishes durable repair insertion",
             "storage owner reports a resumable full text repair page",
             "storage owner reports targeted text replay",
             "storage owner preserves transient cancellation",

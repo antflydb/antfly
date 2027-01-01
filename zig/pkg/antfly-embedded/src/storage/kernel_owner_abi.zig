@@ -134,7 +134,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // storage snapshot as the participant roster. Peer replies are unchanged.
 // Version 181 binds initial foreign-key preflight to the expected
 // publication. No new fields are stored or sent between voters.
-pub const abi_version: u32 = 181;
+// Version 182 preserves group-scoped repair notifications when the
+// storage owner and the scheduler are linked through the kernel ABI.
+pub const abi_version: u32 = 182;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1694,10 +1696,24 @@ pub const StatusChangedFn = *const fn (
     table_name: BorrowedBytes,
 ) callconv(.c) void;
 
+/// Record a group for audit without reentering storage. Only a new durable
+/// repair can supersede an existing audit or its backoff.
+pub const RepairDebtFn = *const fn (
+    ctx: ?*anyopaque,
+    table_name: BorrowedBytes,
+    group_id: u64,
+    created: u8,
+) callconv(.c) void;
+
 pub const TargetObserver = extern struct {
     ctx: ?*anyopaque = null,
     notify: ?TargetAdvanceFn = null,
     status_changed: ?StatusChangedFn = null,
+    repair_debt: ?RepairDebtFn = null,
+
+    pub fn active(self: TargetObserver) bool {
+        return self.notify != null or self.status_changed != null or self.repair_debt != null;
+    }
 };
 
 pub const RestoreAdmission = extern struct {

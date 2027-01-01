@@ -2809,6 +2809,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     entity_sink: ?runtime_callbacks.EntitySink = null,
     runtime_status_cache: ?*runtime_status.TableRuntimeSnapshotCache = null,
     runtime_status_change_hook: ?table_writes.ProvisionedTableWriteSource.LocalChangeHook = null,
+    local_index_repair_debt_hook: ?table_writes.ProvisionedTableWriteSource.LocalIndexRepairDebtHook = null,
     native_migration_policy: ?runtime_callbacks.DenseNativeMigrationPolicySource = null,
     promotion_leadership_source: ?table_writes.PromotionLeadershipSource = null,
     /// Context-source host (#1634); outlives every opened owner.
@@ -8539,6 +8540,22 @@ pub const ProvisionedKernelOwnerSource = struct {
         };
         defer identities.deinit();
         cache.markIndexTargetsObservationPending(table_name.slice(), group_id, identities.value, sequence);
+    }
+
+    fn targetObserver(self: *ProvisionedKernelOwnerSource) abi.TargetObserver {
+        var observer: abi.TargetObserver = .{
+            .notify = if (self.runtime_status_cache != null or self.runtime_status_change_hook != null) targetAdvanced else null,
+            .status_changed = if (self.runtime_status_change_hook != null) statusChanged else null,
+            .repair_debt = if (self.local_index_repair_debt_hook != null) repairDebt else null,
+        };
+        if (observer.active()) observer.ctx = self;
+        return observer;
+    }
+
+    fn repairDebt(ptr: ?*anyopaque, table_name: abi.BorrowedBytes, group_id: u64, created: u8) callconv(.c) void {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return));
+        const hook = self.local_index_repair_debt_hook orelse return;
+        hook.on_change(hook.ptr, table_name.slice(), group_id, if (created != 0) .enqueue_intent else .observe_debt);
     }
 
     fn statusChanged(ptr: ?*anyopaque, table_name: abi.BorrowedBytes) callconv(.c) void {
@@ -14830,11 +14847,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .primary_lsm => .primary_lsm,
                 .vector_store => .vector_store,
             } else .persisted,
-            .target_observer = .{
-                .ctx = if (self.runtime_status_cache != null or self.runtime_status_change_hook != null) self else null,
-                .notify = if (self.runtime_status_cache != null or self.runtime_status_change_hook != null) targetAdvanced else null,
-                .status_changed = if (self.runtime_status_change_hook != null) statusChanged else null,
-            },
+            .target_observer = self.targetObserver(),
             .transaction_recovery = self.transactionRecoveryConfig(controls),
             .runtime_hooks = blk: {
                 var hooks = self.runtimeHooksConfig(&entry.context_callback);
@@ -23356,6 +23369,49 @@ test "source owner retains producer completion debt after replay catches up" {
     try std.testing.expect(ProvisionedKernelOwnerSource.runtimeStatusNeedsResidentOwner(status));
     status.stats.resolution.applied_sequence = 2;
     try std.testing.expect(!ProvisionedKernelOwnerSource.runtimeStatusNeedsResidentOwner(status));
+}
+
+test "source owner queues the exact group for a durable repair without reentering storage" {
+    const Probe = struct {
+        intents: usize = 0,
+        observations: usize = 0,
+        statuses: usize = 0,
+
+        fn debt(ptr: *anyopaque, table: []const u8, group: u64, action: table_writes.ProvisionedTableWriteSource.LocalIndexRepairDebtAction) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(std.mem.eql(u8, table, "docs") and group == 7001);
+            switch (action) {
+                .enqueue_intent => self.intents += 1,
+                .observe_debt => self.observations += 1,
+                else => unreachable,
+            }
+        }
+
+        fn status(ptr: *anyopaque, table: []const u8, kind: table_writes.ProvisionedTableWriteSource.LocalChangeKind) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(std.mem.eql(u8, table, "docs") and kind == .runtime_status);
+            self.statuses += 1;
+        }
+    };
+
+    var source = ProvisionedKernelOwnerSource.init(std.testing.allocator, "unused", undefined, read_gate.alreadyReadSafeBarrier());
+    const inactive = source.targetObserver();
+    try std.testing.expect(!inactive.active() and inactive.ctx == null);
+    var probe: Probe = .{};
+    source.local_index_repair_debt_hook = .{ .ptr = &probe, .on_change = Probe.debt };
+    const repair_only = source.targetObserver();
+    try std.testing.expect(repair_only.active() and repair_only.ctx != null);
+    try std.testing.expect(repair_only.status_changed == null and repair_only.notify == null);
+    repair_only.repair_debt.?(repair_only.ctx, .fromSlice("docs"), 7001, 1);
+    try std.testing.expectEqual(@as(usize, 1), probe.intents);
+
+    source.runtime_status_change_hook = .{ .ptr = &probe, .on_change = Probe.status };
+    const both = source.targetObserver();
+    both.repair_debt.?(both.ctx, .fromSlice("docs"), 7001, 0);
+    both.status_changed.?(both.ctx, .fromSlice("docs"));
+    try std.testing.expectEqual(@as(usize, 1), probe.observations);
+    try std.testing.expectEqual(@as(usize, 1), probe.intents);
+    try std.testing.expectEqual(@as(usize, 1), probe.statuses);
 }
 
 test "source owner target fence always schedules a status observation" {

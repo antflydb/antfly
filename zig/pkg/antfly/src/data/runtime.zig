@@ -13154,6 +13154,7 @@ pub const DataServer = struct {
             null;
         _ = owner_source.withRuntimeStatusCache(&self.provisioned_storage.runtime_status_cache);
         owner_source.runtime_status_change_hook = self.localChangeHook();
+        owner_source.local_index_repair_debt_hook = self.localIndexRepairDebtHook();
         _ = owner_source.withNativeMigrationPolicy(self.provisioned_storage.denseNativeMigrationPolicySource());
         _ = owner_source.withGroupVisibleRootGeneration(self.provisioned_storage.groupVisibleRootGenerationSource());
         _ = owner_source.withTimelineRecovery(self.timelineRecoveryPort());
