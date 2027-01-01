@@ -212780,6 +212780,76 @@ test "producer readiness local receipt migration grouped graph survives reopen a
     }
 }
 
+test "producer readiness local receipt migration mixed graph still repairs its document source" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("mixed-graph-receipts");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "turns", .kind = .group, .source = .{ .group_by = "thread", .order_by = "ordinal", .field = "text" } });
+    try db.addEnrichment(.{ .name = "summary", .kind = .asset, .source_artifact_name = "turns", .content_type = "application/json", .producer_json = "{\"type\":\"copy\"}" });
+    try db.addEnrichment(.{ .name = "link", .kind = .asset, .field = "direct", .content_type = "application/json" });
+    try db.addIndex(.{
+        .name = "mixed",
+        .kind = .graph,
+        .config_json =
+        \\{"sources":[
+        \\ {"artifact":"summary","path":"$","nodes":{"source":"{{ _item.source }}","target":"{{ _item.target }}"},"edge":{"type":"mentions","edge_id":"{{ _doc.key }}"}},
+        \\ {"artifact":"link","path":"$","nodes":{"source":"{{ _doc.key }}","target":"{{ _item.target }}"},"edge":{"type":"quotes","edge_id":"{{ _doc.key }}"}}]}
+        ,
+    });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "first", .value =
+        \\{"thread":"t","ordinal":1,"text":"[{\"source\":\"thread\",","direct":[{"target":"a"}]}
+        },
+        .{ .key = "second", .value =
+        \\{"thread":"t","ordinal":2,"text":"\"target\":\"grouped\"}]","direct":[{"target":"b"}]}
+        },
+    }, .sync_level = .write });
+    try db.runUntilIdle();
+    const manager = db.core.index_manager;
+    const epoch = manager.coverageGenerationForIndex("mixed").?;
+    const readiness = @import("artifact_producer_readiness.zig");
+    const scope = blk: {
+        var plan = try manager.acquireWritePlanSnapshot();
+        defer plan.release();
+        try std.testing.expect(readiness.localGroupConfiguration(plan.plan(), "summary") != null);
+        try std.testing.expect(readiness.localGroupConfiguration(plan.plan(), "link") == null);
+        break :blk try readiness.localScopeAlloc(a, "mixed", "link", plan.plan());
+    };
+    defer a.free(scope);
+    const marker = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(a, scope, epoch, "produced");
+    defer a.free(marker);
+    try std.testing.expect(!try db.generatedCoverageReplayNeeded(a));
+    try db.core.store.delete(marker);
+    manager.invalidateWritePlanSnapshot();
+    try std.testing.expect(try db.generatedCoverageReplayNeeded(a));
+    try db.runUntilIdle();
+    try std.testing.expect(!try db.generatedCoverageReplayNeeded(a));
+    try std.testing.expect(try db.indexRepairIdForIndex(a, "mixed") == null);
+    try std.testing.expectEqual(epoch, manager.coverageGenerationForIndex("mixed").?);
+    const value = try db.core.store.get(a, marker);
+    defer a.free(value);
+    try std.testing.expectEqual(@as(u64, 2), try internal_keys.decodeDerivedCoverageOutcomeCount(value));
+    for ([_][]const u8{ "thread", "first" }, [_][]const u8{ "mentions", "quotes" }, [_][]const u8{ "grouped", "a" }) |source, edge_type, target| {
+        const edges = try db.getEdges(a, "mixed", source, edge_type, .out);
+        defer graph_mod.GraphIndex.freeEdges(a, edges);
+        try std.testing.expectEqual(@as(usize, 1), edges.len);
+        try std.testing.expectEqualStrings(target, edges[0].target);
+    }
+    var plan = try manager.acquireWritePlanSnapshot();
+    defer plan.release();
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expect(try db.privacyLocalIndexSourcesComplete(a, &read, "mixed", .graph, plan.plan()));
+}
+
 test "grouped sources production publishes private units incrementally across delete and reopen" {
     if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
     const a = std.testing.allocator;
