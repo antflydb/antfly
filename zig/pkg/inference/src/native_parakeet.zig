@@ -1121,7 +1121,10 @@ pub const Model = struct {
         const hidden = try self.session.run(plan_mod.key("parakeet-pcm-batch", lengths[0 .. pieces.len + 1]), EncodeBatch, EncodeBatch{ .model = self, .allocator = allocator, .pieces = pieces, .frames = feature_frames[0..pieces.len], .out_frames = frames, .control = control });
         var total: usize = 0;
         for (frames[0..pieces.len]) |count| total += count;
-        return .{ .hidden = hidden, .frames = total, .encoder_ns = platform.time.monotonicNs() -| start };
+        const encoder_ns = platform.time.monotonicNs() -| start;
+        if (platform.env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_TRACE", false))
+            std.debug.print("parakeet encoder: windows={d} frames={d} ms={d:.3}\n", .{ pieces.len, total, @as(f64, @floatFromInt(encoder_ns)) / std.time.ns_per_ms });
+        return .{ .hidden = hidden, .frames = total, .encoder_ns = encoder_ns };
     }
 
     const EncodeBatch = struct {

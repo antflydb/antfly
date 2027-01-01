@@ -861,26 +861,110 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     defer cb.free(q_v);
 
     const context = if (lengths.len == 1) try attentionCore(cb, allocator, config, w, layer, positions, q_u, q_v, k, v, t) else stacked: {
+        const group_limit = attentionGroupLimit(cb, config, lengths);
+        if (group_limit == lengths.len) break :stacked try attentionCoreGroup(cb, allocator, config, w, layer, positions, q_u, q_v, k, v, lengths.len, lengths[0]);
         const out = (try cb.allocUninitF32Shape(&shapeI32(.{ t, d }))) orelse return error.UnsupportedOperation;
         errdefer cb.free(out);
         var offset: usize = 0;
-        for (lengths) |length| {
+        var index: usize = 0;
+        while (index < lengths.len) {
+            const length = lengths[index];
+            const count = @min(group_limit, lengths.len - index);
+            const rows = count * length;
             var views: [4]CT = undefined;
             var made: usize = 0;
             defer for (views[0..made]) |view| cb.free(view);
             for ([_]CT{ q_u, q_v, k, v }) |whole| {
-                views[made] = try cb.sliceRows2D(allocator, whole, offset, length, d);
+                views[made] = try cb.sliceRows2D(allocator, whole, offset, rows, d);
                 made += 1;
             }
-            const one = try attentionCore(cb, allocator, config, w, layer, positions, views[0], views[1], views[2], views[3], length);
+            const one = if (count == 1)
+                try attentionCore(cb, allocator, config, w, layer, positions, views[0], views[1], views[2], views[3], length)
+            else
+                try attentionCoreGroup(cb, allocator, config, w, layer, positions, views[0], views[1], views[2], views[3], count, length);
             defer cb.free(one);
-            try cb.cacheWrite(out, one, offset, length, d);
-            offset += length;
+            try cb.cacheWrite(out, one, offset, rows, d);
+            offset += rows;
+            index += count;
         }
         break :stacked out;
     };
     defer cb.free(context);
     return w.linear(context, t, d, d, bias, layer, .attention_out);
+}
+
+/// Sequences `attentionCoreGroup` takes in one call: every sequence when
+/// they are all the same length and one score tile holds all of their heads
+/// (`relativeAttentionTile`), else the most that fit, or 1 (each sequence on
+/// its own) when the lengths differ or the backend fuses the whole core.
+fn attentionGroupLimit(cb: *const ComputeBackend, config: Config, lengths: []const usize) usize {
+    if (cb.vtable.relativeShiftAttention != null or !cb.traits().batched_relative_attention) return 1;
+    for (lengths[1..]) |length| if (length != lengths[0]) return 1;
+    const t = lengths[0];
+    var count = lengths.len;
+    while (count > 1) : (count -= 1) {
+        const tile = relativeAttentionTile(t, config.heads * count);
+        if (tile.queries == t and tile.keys == t) break;
+    }
+    return count;
+}
+
+/// `attentionCore` over `count` sequences of `t` frames each, stacked as
+/// `[count * t, width]` rows, with their heads side by side: head `h` of
+/// sequence `b` is batch entry `h * count + b` of every product, so the
+/// calls are the single-tile path's with `count` times the heads, and each
+/// entry's arithmetic is the one sequence's. The caller owns the context.
+fn attentionCoreGroup(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, positions: *Positions, q_u: CT, q_v: CT, k: CT, v: CT, count: usize, t: usize) !CT {
+    const heads = config.heads;
+    const head_dim = config.headDim();
+    const rows = count * t;
+    const entries = heads * count;
+    const projection = try positions.projectedFor(cb, allocator, w, layer, t);
+    defer projection.deinit(cb);
+    var span = if (w.clock) |clock| try clock.start() else null;
+    const qu = try headMajor(cb, q_u, rows, heads, head_dim);
+    defer cb.free(qu);
+    const qv = try headMajor(cb, q_v, rows, heads, head_dim);
+    defer cb.free(qv);
+    const k_heads = try headMajor(cb, k, rows, heads, head_dim);
+    defer cb.free(k_heads);
+    const v_heads = try headMajor(cb, v, rows, heads, head_dim);
+    defer cb.free(v_heads);
+    const p = 2 * t - 1;
+    const r_heads = try headMajor(cb, projection.tensor, p, heads, head_dim);
+    defer cb.free(r_heads);
+    const query_shape = shapeI64(.{ entries, t, head_dim });
+    const score_shape = shapeI64(.{ entries, t, t });
+    const softmax = blk: {
+        // Every sequence's position scores against the one shared table.
+        const raw_wide = try cb.primDotGeneral(qv, r_heads, &shapeI64(.{ heads, rows, head_dim }), &shapeI64(.{ heads, p, head_dim }), &.{2}, &.{2}, &.{0}, &.{0});
+        defer cb.free(raw_wide);
+        const raw = try cb.primReshape(raw_wide, &shapeI64(.{ entries, t, p }));
+        defer cb.free(raw);
+        if (span) |*value| try value.charge("position_bias_ns");
+        const dot = try cb.primDotGeneral(qu, k_heads, &query_shape, &query_shape, &.{2}, &.{2}, &.{0}, &.{0});
+        defer cb.free(dot);
+        const factor = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        if (try cb.relativeScoreSoftmax(dot, raw, t, t, entries, factor, false)) |fused| break :blk fused;
+        const zero = try positionPadding(cb, allocator, t, entries);
+        defer cb.free(zero);
+        const bias = try shiftPositionBias(cb, raw, zero, t, t, entries, factor);
+        defer cb.free(bias);
+        const content = try scale(cb, dot, factor, entries * t * t);
+        defer cb.free(content);
+        const scores = try cb.add(content, bias);
+        defer cb.free(scores);
+        break :blk ops.RelativeScoreSoftmax{ .probabilities = try cb.primSoftmax(scores, @intCast(t)), .log_mass = null };
+    };
+    defer softmax.deinit(cb);
+    const context = try cb.primDotGeneral(softmax.probabilities, v_heads, &score_shape, &query_shape, &.{2}, &.{1}, &.{0}, &.{0});
+    defer cb.free(context);
+    const head_rows = shapeI64(.{ heads, rows, head_dim });
+    const row_major = try cb.primTranspose(context, &.{ 1, 0, 2 }, &head_rows);
+    defer cb.free(row_major);
+    const output = try cb.primReshape(row_major, &shapeI64(.{ rows, heads * head_dim }));
+    if (span) |*value| try value.charge("attention_core_ns");
+    return output;
 }
 
 /// softmax(((q + u) k^T + shift((q + v) r^T)) / sqrt(dh)) v for one
@@ -1223,6 +1307,7 @@ fn convolutionModule(cb: *const ComputeBackend, allocator: std.mem.Allocator, co
     const expanded = try w.linear(input, t, d, 2 * d, bias, layer, .convolution_up);
     defer cb.free(expanded);
     const activated = if (lengths.len == 1) try depthwiseCore(cb, allocator, config, w, layer, expanded, t, cache) else stacked: {
+        if (try depthwiseCoreGroup(cb, allocator, config, w, layer, expanded, lengths, cache)) |grouped| break :stacked grouped;
         const out = (try cb.allocUninitF32Shape(&shapeI32(.{ t, d }))) orelse return error.UnsupportedOperation;
         errdefer cb.free(out);
         var offset: usize = 0;
@@ -1262,6 +1347,75 @@ fn depthwiseCore(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     const activated = (try depthwiseTimeMajor(cb, allocator, folded, glu, padding, t, d)) orelse try depthwiseChannelMajor(cb, folded, glu, t, d);
     if (span) |*value| try value.charge("depthwise_ns");
     return activated;
+}
+
+/// `depthwiseCore` over sequences of one length together: the sequences'
+/// channels side by side (`[t, count * d]`, the taps and bias repeated per
+/// sequence), so the causal depthwise conv runs once and each channel's sums
+/// are the one sequence's. Null when the lengths differ or the backend
+/// lacks the time-major conv or fuses the whole core.
+fn depthwiseCoreGroup(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, expanded: CT, lengths: []const usize, cache: ?*ConvolutionCache) !?CT {
+    if (cb.vtable.gatedDepthwiseSilu != null) return null;
+    for (lengths[1..]) |length| if (length != lengths[0]) return null;
+    const owner = cache orelse return null;
+    const folded = try owner.get(cb, allocator, config, w, layer);
+    const weight = folded.time_major orelse return null;
+    const d = config.width;
+    const t = lengths[0];
+    const count = lengths.len;
+    const wide = count * d;
+    const kernel = folded.kernel;
+    const pad = (kernel - 1) / 2;
+    var span = if (w.clock) |clock| try clock.start() else null;
+    const glu = (try cb.gluRows(expanded, count * t, d)) orelse try gluSlices(cb, expanded, count * t, d);
+    defer cb.free(glu);
+    const sequence_major = shapeI64(.{ count, t, d });
+    const by_sequence = try cb.primReshape(glu, &sequence_major);
+    defer cb.free(by_sequence);
+    const time_major = try cb.primTranspose(by_sequence, &.{ 1, 0, 2 }, &sequence_major);
+    defer cb.free(time_major);
+    const glu_wide = try cb.primReshape(time_major, &shapeI64(.{ t, wide }));
+    defer cb.free(glu_wide);
+    const taps = try repeatChannels(cb, weight, kernel, d, count);
+    defer cb.free(taps);
+    const padded = if (pad == 0) null else padded: {
+        const tail = try repeatChannels(cb, try owner.getPadding(cb, allocator, kernel, d), pad, d, count);
+        defer cb.free(tail);
+        break :padded try cb.concatRows2D(allocator, glu_wide, tail, t, pad, wide);
+    };
+    defer if (padded) |value| cb.free(value);
+    const conv = (try cb.depthwiseCausalConv1d(padded orelse glu_wide, taps, t + pad, wide, kernel)) orelse return null;
+    defer cb.free(conv);
+    const centered = if (pad == 0) null else try cb.primSlice(conv, &shapeI64(.{ pad, 0 }), &shapeI64(.{ t + pad, wide }), &.{ 1, 1 }, &shapeI64(.{ t + pad, wide }));
+    defer if (centered) |value| cb.free(value);
+    const bias = try repeatChannels(cb, folded.bias, 1, d, count);
+    defer cb.free(bias);
+    const bias_flat = try cb.primReshape(bias, &shapeI64(.{wide}));
+    defer cb.free(bias_flat);
+    const biased = try addRowVector(cb, centered orelse conv, bias_flat, t, wide);
+    defer cb.free(biased);
+    const activated = try cb.silu(biased);
+    defer cb.free(activated);
+    const time_rows = shapeI64(.{ t, count, d });
+    const split = try cb.primReshape(activated, &time_rows);
+    defer cb.free(split);
+    const back = try cb.primTranspose(split, &.{ 1, 0, 2 }, &time_rows);
+    defer cb.free(back);
+    const output = try cb.primReshape(back, &shapeI64(.{ count * t, d }));
+    if (span) |*value| try value.charge("depthwise_ns");
+    return output;
+}
+
+/// `[rows, d]` (or `[d]` with `rows` 1) repeated `count` times along the
+/// channels: `[rows, count * d]`.
+fn repeatChannels(cb: *const ComputeBackend, input: CT, rows: usize, d: usize, count: usize) !CT {
+    const source = shapeI64(.{ rows, d });
+    const flat = try cb.primReshape(input, &source);
+    defer cb.free(flat);
+    const target = shapeI64(.{ rows, count, d });
+    const repeated = try cb.primBroadcastInDim(flat, &target, &.{ 0, 2 }, &source);
+    defer cb.free(repeated);
+    return cb.primReshape(repeated, &shapeI64(.{ rows, count * d }));
 }
 
 /// The symmetric depthwise conv on time-major `[t, d]` rows through the
