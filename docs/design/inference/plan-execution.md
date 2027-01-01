@@ -30856,3 +30856,192 @@ RSS of the hold 4.2 GB.
   readout test: each readout ends in a host read of its losses.
 - The full Inkling 2 trainer's norms, window and three-parameter AdamW stay
   on its resident path until M3.
+## Native CPU kernels, round 12, 2027-01-01
+
+stinkbug M4 Max CPU (`-Dmetal=false`), ReleaseFast pruned dev CLI
+(`-Ddev-architectures=gpt`), stripped. Base is plan-2106 d2c1a4dc1b (round 11
+merged); "old" is round 10's 413dac10a1 (before the pair repack). Arms ran
+interleaved, each model and prompt in one hold of the host's GPU lock and the
+timing slot, the arm order rotated every round; numbers are the second pass of
+`gpt generate --repeat 2`. llama.cpp 1.2.0 is `llama-server -ngl 0 --device
+none -t 10` in the same session. Every number of ours is a planned route. The
+host was shared with other sessions' compiles that run outside the build slot
+(load averages of 4 to 20 during this round), so single arms vary by up to 10%;
+ranges below are the arms of two rounds (four for the Q4_K_M control).
+
+### Qwen3 Q8_0 short decode (task 1)
+
+The 6% loss round 11 reported does not reproduce. In three sessions old
+(413dac10a1) decoded Qwen3 0.6B Q8_0 short at 225-233, 200-210 and 194-196
+tok/s against base's 249-257, 219-245 and 228-230: the pair program is the
+faster one. A standalone micro-benchmark of the 28 layers' one-row
+projections (ten threads, medians of 41) agrees: 2.24-2.63 ms for the pair
+form against 3.33-4.65 ms for round 10's prepared four-column panels.
+
+What was left on the old layout was the untied output head. Qwen3's Q8_0 GGUF
+has its own `output.weight` (151,936 x 1,024), which `pairRepackServes`
+declined (only `blk.*`), so it kept the GGUF blocks plus the row-major and
+panel copies built inside the first request after a load: about 30 ms of
+every short prefill and 0.3 GiB. It is now repacked at load like a layer
+matrix (`output.weight` is a matrix, never gathered; a tied head stays an
+embedding table). Ids are unchanged (`cef88bd8`).
+
+### Qwen3 Q4_K_M decode (task 2)
+
+No code path of Q4_K_M changed between old and base. Attribution:
+
+- Plan statistics of the same prompt, one process per arm, old against base:
+  `linearNoBias` 61.9 against 61.1 ms, `linearNoBiasPair` 20.4 against 20.8,
+  `cacheAttention` 7.8 against 7.5, decode 69 against 70 ms for 16 tokens.
+  The ops are the same to 1%.
+- Interleaved A/B, three arms, four rounds with the order rotated (session
+  t2a): short 229-241 (old), 227-238 (base), 225-247 (head); ~1k 132-139,
+  132-136, 132-136. Session s2 (two rounds): short 249-256, 247-250, 241-248;
+  ~1k 142-144, 141, 141.
+
+The difference is at most 1-2%, inside the arms' spread in each session, and
+not in any op: noise or code placement, not a kernel. Ids are identical in
+every arm.
+
+### Gemma 4 E2B decode (task 3)
+
+A `sample` profile of ~1k decode (unstripped build of the first head commit)
+put the main thread at, of 1,523 samples in the forward: single projections
+684 (the tied Q6_K head 195 of them; small matrices run on one core 73),
+pairs 360, `cacheAttention` 319 (84 of them waiting for the last worker),
+GELU multiply 46 on one core, activation quantization 61. Changes, all with
+unchanged bits:
+
+- **Paged decode attention split over query heads.** `gqaPagedDecodeSplit`
+  made one task per (KV head, 128-key chunk). E2B has one KV head, so a short
+  cache was one task on one core, and a 512-key window four. A task can now
+  take a subset of its KV head's query heads (`head_parts`, two or more heads
+  a part). A head's record does not depend on which task computes it (test:
+  the chunked paged decode test with one KV head, 200 and 1,000 keys, one
+  worker against many, bit for bit). The first form split until the tasks
+  reached the worker count; at ~3k E2B decoded 66.6-67.7 against base's
+  71.1-76.7 tok/s (second passes; first passes 69.0-80.2 against 70.7-76.2),
+  plausibly because its seven-chunk global layers then took fourteen tasks
+  that each reread a chunk's keys and values without shortening the longest
+  task. The final commit splits only while each part keeps a worker of its
+  own (seven chunks: no split; one to five chunks: split). **That last commit
+  was not timed**: stinkbug's build queue did not reach it within two hours.
+- **Small one-row projections on the pool.** The pair program's one-row form
+  stayed on the caller below 16,384 block-columns: E2B's per-layer gate
+  (1,536 to 256) and projection (256 to 1,536), 70 calls a step. The floor is
+  8,192 and a call whose matrices would not give every worker a 64-column
+  task takes narrower ones (at least 16 columns). Static contiguous ranges
+  instead of the shared counter were tried in the micro-benchmark and were
+  slower (E2B 7.0 against 5.0 ms, Qwen3 2.7 against 2.2): a late worker holds
+  the whole call.
+- **GELU multiply on the pool.** The unobserved `geluMultiplyIo` split over
+  the spinning pool at 1,024 lanes a worker (it ran on one core below 262,144
+  values). Slices start on SIMD groups (test "unobserved GELU multiply split
+  over the kernel pool gives the one-thread bits").
+- **Activation quantization in block vectors.** `quantizeLegacyActivationInto`
+  works on whole 32-value blocks; bytes, scales and sums equal the scalar loop
+  (test "legacy activation quantization in block vectors ...").
+
+Plan statistics of the short prompt (prefill and 15 steps): `linearNoBias`
+119.8 to 95.9 ms, pairs 57.7 to 51.7, GELU multiply 7.5 to 3.4,
+`cacheAttention` 6.6 to 5.3. A longer spin window (`ANTFLY_INFERENCE_SPIN_US`
+1 ms, 5 ms) made every arm slower, so parked workers are not the per-call
+cost.
+
+### Timing
+
+Session s3: base d2c1a4dc1b against head (bab6f8126f, before the split-rule
+commit), two rounds, second passes, llama.cpp in the same session;
+ids identical base against head in every row. Old (413dac10a1) is session
+t2a. Peak RSS is `/usr/bin/time -l`; footprint is its peak memory footprint.
+
+| Model / prompt | Prefill ms base / head / llama.cpp | Decode tok/s base / head / llama.cpp | Peak RSS GiB base / head / llama-server | Footprint GiB base / head / llama-server |
+|---|---|---|---|---|
+| Gemma 4 E2B Q4_0 short (llama 17 tokens) | 41 / 37-42 / 24.4 | 96.0-97.6 / 106.7-107.6 / 105.7 | 1.63 / 1.62-1.64 / 4.83 | 1.26 / 1.26-1.28 / 1.65 |
+| Gemma 4 E2B Q4_0 ~1k (1,485) | 888-937 / 858-912 / 1,124 | 82.4-83.2 / 84.4-86.6 / 73.8 | 2.10-2.17 / 2.16-2.27 | 1.73-1.80 / 1.79-1.90 |
+| Gemma 4 E2B Q4_0 ~3k (3,638) | 2,170-2,202 / 2,109-2,202 / 3,425 | 71.1-76.7 / 66.6-67.7 / 66.5 | 2.64-2.70 / 2.60-2.61 | 2.23-2.24 / 2.22-2.23 |
+| Qwen3 0.6B Q8_0 short (15) | 82-85 / 46-49 / 9.0 | 229-234 / 258-271 / 281.3 | 1.58-1.60 / 1.25-1.26 / 2.26 | 1.25 / 1.08 / 1.59 |
+| Qwen3 0.6B Q8_0 ~1k (1,407) | 1,095-1,150 / 999-1,029 / 1,093 | 139.1-139.7 / 137.6-143.8 / 100.2 | 2.21-2.34 / 1.79-1.80 | 1.71 / 1.54 |
+| Qwen3 0.6B Q8_0 ~3k (3,425) | 3,479-3,601 / 3,113-3,158 / 3,790 | 74.2-75.6 / 76.8-78.8 / 50.5 | 2.75-3.01 / 2.32-2.35 | 2.29 / 2.12 |
+| Qwen3 0.6B Q4_K_M short (15) | 31-36 / 31-32 / 17.0 | 149-198 / 181 / 269.0 | 0.52 / 0.52 / 1.80 | 0.13-0.14 / 0.14 / 1.36 |
+| Qwen3 0.6B Q4_K_M ~1k (1,407) | 1,350-1,360 / 1,321-1,323 / 1,398 | 133.9-134.7 / 137.9-138.5 / 102.4 | 0.97-1.26 / 1.26-1.27 | 0.59-0.60 / 0.59-0.60 |
+
+The Q4_K_M short row of s3 ran beside another session's timing job (base
+arm's first pass 2,140 ms prefill); t2a's four rounds are the better numbers:
+old 229-241, base 227-238, head 225-247 tok/s, llama.cpp 269 (s3).
+
+### Footprint (task 4)
+
+llama-server's own footprint in the same sessions (`footprint -p`): E2B
+1.65-1.66 GiB, Qwen3 Q8_0 1.59 (peak 1.72), Q4_K_M 1.36 (peak 1.49).
+Ours: E2B 1.26, Qwen3 Q8_0 1.08 (base 1.25), Q4_K_M 0.14. Peak RSS is lower
+than llama-server's for every model. The repacked layers are one anonymous
+copy; the mapped GGUF pages of repacked tensors are never faulted in (the
+repack reads with `pread`), so there is nothing to release with
+`madvise`/`munmap`: `MADV_FREE_REUSABLE` applies to anonymous memory and would
+discard the repack itself. Only a file-backed copy (a repack cache written
+next to the model and mapped read-only) would make those pages clean; not
+done, since the footprint is already below the reference's.
+
+### Short prefill (task 5)
+
+Qwen3 Q8_0 short prefill is 46-51 ms (base 75-85): the output head's
+first-use copies are gone. llama.cpp is 9-11 ms. E2B short is 37-42 against
+22.5-24.4 ms. Plan statistics of E2B's 15-row prefill put 27 ms in the
+quantized projections, and round 11's micro-benchmark puts the 35 layers'
+row-pair GEMMs alone at 16-17 ms whatever the tile, so most of the gap is the
+projections at a handful of rows; the per-block float steps are required for
+bit-identity with `Q4_0Raw`. Extending the pair repack to K-quants was not
+retried (round 10's one-row K-quant pair form decoded slower).
+
+### Eager native decoder (task 6)
+
+Moved to the generic-decoder agent; not touched here.
+
+### Test fix
+
+"Native Q6 original stack and heap activation kernels consume exact assigned
+workspace without allocation" panicked on ARM (null prepared Q6_K rows): it
+tests the prepared program, which ARM builds only under
+`preparedQ4KCopiesForTest()`, and now takes it. It had not been in round
+11's filters.
+
+### CUDA forward replay test (task 7)
+
+"CUDA forward replay pins a packed-only Q8_0 projection, and a moved packed
+copy costs one miss" passes on base in a `-Dcuda=true -Dmetal=false` Debug
+test binary on glowworm. It fails with `CUDA_ERROR_INVALID_IMAGE` at module
+load in the `-Dcpu=native` test binaries built without `-Dcuda=true` (round
+11's and this round's; this round's changes touch no CUDA code): a CUDA image
+of that build configuration, not native code. Not chased.
+
+### Validation
+
+- `zig build check -Dstrip=true`, with and without `-Dcuda=true`, on glowworm
+  (head before the test-fix and split-rule commits, which change only a test
+  and the split condition).
+- `scripts/check_pruned_builds.sh --jobs 2` on glowworm: 68 builds, 0 failed.
+- Filtered Debug tests, glowworm, `-Dtest-architectures=gpt -Dcpu=native
+  -Dcuda=false`, from `zig/pkg/inference`: "Q8_0", "pair", "K-quant", "Q4_K",
+  "Q6_K", "BF16", "GPT plain KV", "PlannedBatch", "native model cache",
+  "prepared" (310, 236 passed), "quantized", "paged prefill", "LightOnOCR",
+  "Qwen3", "prompt lookup", "speculative", "gemma4", "Gemma 4", "tensor
+  store", "mmap", "native origin", "packed quantized groups", "shared packed
+  projection", "activation" (161, 115 passed after the Q6 fix), "Native
+  chunked paged decode", "paged decode", "legacy activation", "GELU
+  multiply", "untied output head", "Q4_0". All passed except the CUDA replay
+  test above, which a `-Dcuda=false` binary still loads and fails the same
+  way.
+
+### Not met
+
+- Gemma 4 E2B ~3k decode: the split-rule commit that should restore base's
+  task count at depth is untimed (see above); the measured head was behind
+  base there.
+- Short prefill against llama.cpp: E2B 37-42 against 24 ms, Qwen3 Q8_0 46-49
+  against 9 ms, Q4_K_M 31-32 against 17 ms.
+- Qwen3 Q4_K_M short decode against llama.cpp (225-247 against 269 tok/s)
+  and Qwen3 Q8_0 short decode in s3 (258-271 against 281; in s2 the head's
+  first build was 261-262 against 259).
+- E2B short decode is at llama.cpp's (106.7-107.6 against 105.7); ~1k and ~3k
+  are ahead of it.
