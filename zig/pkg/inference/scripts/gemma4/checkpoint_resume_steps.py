@@ -39,6 +39,8 @@ reps = int(sys.argv[4]) if len(sys.argv) > 4 else 3
 tokens = int(sys.argv[5]) if len(sys.argv) > 5 else 128
 
 original = next(iter(requests(model, "f16", [742], False, "fact")))
+# A checkpoint request takes no context management (the server refuses it).
+original.pop("context_management")
 
 
 def post(path, body, headers=None):
@@ -73,7 +75,6 @@ print(
 )
 
 public = copy.deepcopy(original)
-public.pop("context_management")
 public.pop("cache_dtype")
 public["max_tokens"] = tokens
 public["ignore_eos"] = True
