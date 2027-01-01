@@ -77,6 +77,37 @@ runs passed eight plan tests and eleven checkpoint tests (log
 `6a1e7bad4767`). The release gate still requires a native log with all
 mandatory checks and ten live drills on one candidate.
 
+The full native run on this candidate failed. The 148 component
+summaries recorded 9,848 passes, 12 skips, one failure and no leaks.
+The release verifier rejected the log (`a053402bbad3`). Background
+cleanup had advanced replay past the failure that the shared chunk
+batch test expected to observe. [The fixture change](https://github.com/antflydb/antfly/commit/1620962432)
+drives replay in the foreground and checks the error at the original
+batch sequence. It does not change the production replay cursor.
+
+The additional provider and operations checks passed 5,152 tests and
+380 subtests in 272.17 s (log `cf3f774babf1`). The three volume tests
+skipped without mount permission passed in the separate APFS run above.
+The provider tests used local fixtures and no cloud credentials.
+
+[The portable archive benchmark](../../zig/BACKUPS.md#clustered-portable-archive-benchmark)
+at `2674735934` ran the same 24 rows across three shards with three
+replicas per shard. Both clusters used encrypted APFS and protected
+replica directories. Each restored a plaintext bundle and its AES-256-GCM
+envelope separately. The two exports of each snapshot had the same bundle
+digest. After removal of the input archive, recovery key and restore
+repository, each cold restart verified 72 replica rows and the identities
+of 42 encrypted stores, including nine journals. The two independent
+reports passed digest, row, store and process memory checks.
+
+| Backend | Report SHA-256 prefix | Encrypted archive | Plaintext bundle |
+| --- | --- | ---: | ---: |
+| Raft | `f49ad07186f7` | 64,902 bytes | 64,566 bytes |
+| QuePaxa | `ae38b938653e` | 64,896 bytes | 64,560 bytes |
+
+These Debug runs establish correctness on small fixtures. A performance
+comparison requires repeated stripped ReleaseFast runs.
+
 The verifier at this revision required 300 named checks. Eight
 [checkpoint handoff checks](../../scripts/recovery/encryption_qualification.py)
 cover the distinction between a decoder and a durable marker, QuePaxa
