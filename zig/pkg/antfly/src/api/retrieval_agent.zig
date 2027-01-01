@@ -434,6 +434,12 @@ pub const GenerationRunner = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
     source: generating.ChainControl = .{},
+    /// Shared by every model call since the last durable checkpoint.
+    submitted_since_checkpoint: ?*std.atomic.Value(bool) = null,
+
+    pub fn checkpointSaved(self: GenerationRunner) void {
+        if (self.submitted_since_checkpoint) |flag| flag.store(false, .release);
+    }
 
     pub const VTable = struct {
         check: ?*const fn (*anyopaque) anyerror!void = null,
@@ -11661,7 +11667,7 @@ test "retrieval agent supports fixed-body sse streaming" {
     try std.testing.expectEqualStrings("prior", tables.items[0].?);
 }
 
-test "retrieval agent sse reports generator disconnects in model-directed rounds" {
+test "retrieval agent sse distinguishes unsent overload from generator transport failures" {
     const Fake = struct {
         failure: anyerror,
 
@@ -11678,11 +11684,12 @@ test "retrieval agent sse reports generator disconnects in model-directed rounds
     const request =
         \\{"query":"hello?","queries":[{"table":"docs"}],"max_internal_iterations":2,"steps":{"generation":{}},"generator":{"provider":"openai","model":"fixture","api_key":"unused"},"stream":
     ;
-    for ([_]anyerror{ error.ConnectionResetByPeer, error.ResourceTemporarilyUnavailable, error.EndOfStream, error.BrokenPipe }) |err| {
+    for ([_]anyerror{ error.ConnectionResetByPeer, error.ResourceTemporarilyUnavailable, error.EndOfStream, error.BrokenPipe, error.ConcurrencyUnavailable, error.GeneratorOutboundOverloaded }) |err| {
+        const overload = err == error.GeneratorOutboundOverloaded;
         var fake = Fake{ .failure = err };
         const runner = QueryRunner{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } };
         const model = GenerationRunner{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } };
-        try std.testing.expectError(error.GeneratorTransportFailure, executeJson(a, runner, model, request ++ "false}"));
+        try std.testing.expectError(if (overload) err else error.GeneratorTransportFailure, executeJson(a, runner, model, request ++ "false}"));
         const response = try execute(a, runner, model, request ++ "true}");
         defer a.free(response.body);
         const events = try parseSseEventsAlloc(a, response.body);
@@ -11691,8 +11698,8 @@ test "retrieval agent sse reports generator disconnects in model-directed rounds
         try std.testing.expectEqual(@as(usize, 1), countSseEvents(events, "error"));
         const payload = try std.json.parseFromSlice(agent_errors.ErrorPayload, a, firstSseEventData(events, "error").?, .{});
         defer payload.deinit();
-        try std.testing.expectEqualStrings("generator_transport_failure", payload.value.code);
-        try std.testing.expect(!payload.value.retryable);
+        try std.testing.expectEqualStrings(if (overload) "generator_outbound_overloaded" else "generator_transport_failure", payload.value.code);
+        try std.testing.expectEqual(overload, payload.value.retryable);
     }
 }
 

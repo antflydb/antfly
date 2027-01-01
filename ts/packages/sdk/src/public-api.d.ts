@@ -8862,10 +8862,12 @@ export interface components {
         /** @description A transient query dependency or read-availability failure that is safe to retry. */
         QueryTemporarilyUnavailableError: {
             /**
-             * @description Stable machine-readable retry classification.
+             * @description Stable machine-readable retry classification. `generator_outbound_overloaded`
+             *     means that local outbound workers were busy before the agent submitted
+             *     any model request. Retry after the delay in `Retry-After`.
              * @enum {string}
              */
-            code: "doc_identity_unavailable" | "read_requires_primary" | "standby_read_unavailable" | "distributed_query_unavailable" | "storage_read_temporarily_unavailable" | "index_rebuilding" | "query_embedding_temporarily_unavailable" | "reranker_temporarily_unavailable" | "decision_provider_unavailable";
+            code: "doc_identity_unavailable" | "read_requires_primary" | "standby_read_unavailable" | "distributed_query_unavailable" | "storage_read_temporarily_unavailable" | "index_rebuilding" | "query_embedding_temporarily_unavailable" | "reranker_temporarily_unavailable" | "generator_outbound_overloaded" | "decision_provider_unavailable";
             /** @description Human-readable error summary. */
             message: string;
             /**
@@ -34415,6 +34417,22 @@ export interface components {
              * @example 32
              */
             max_concurrent_requests?: number;
+            /**
+             * @description Maximum active agent model calls per API server. Omitting this or
+             *     setting it to zero selects four calls per available CPU, bounded
+             *     by the outbound worker budget.
+             *     Set a lower value for a constrained upstream. Provider rate limits
+             *     and the overall query admission budget still apply.
+             */
+            max_concurrent_generations?: number;
+            /**
+             * @description Maximum additional agent model calls waiting for a generation slot.
+             *     Omit to cover the remaining query budget, with at least one wave
+             *     of active calls. Zero disables waiting. Queue time counts against
+             *     the original deadline. Unsent overflow returns retryable HTTP 503
+             *     with Retry-After before response streaming starts.
+             */
+            max_queued_generations?: number;
         };
         /** @description Operator-owned ceilings shared by all named graph operations in one admitted query. Public requests cannot raise these values. Explored work, scanned anchors, and exact-distinct capacity are request-consumptive; intermediate and retained-state ceilings bound simultaneously live state. */
         GraphExecutionConfig: {
