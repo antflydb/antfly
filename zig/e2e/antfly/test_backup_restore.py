@@ -15556,10 +15556,21 @@ _FROZEN_LOST_ACK = (
 
 
 def _drive_frozen_compaction(cluster, db, amount, live):
-    """Observe a lost reply on a fresh connection without issuing another UPDATE."""
+    """Start a fresh transaction once only after proving the first one aborted."""
+    assert 54 <= amount <= 94
+    if _try_frozen_update(cluster, db, amount, live):
+        return
+    with closing(cluster.connect()) as replacement:
+        if not _try_frozen_update(cluster, replacement, amount, live):
+            raise AssertionError("two confirmed aborts driving frozen compaction")
+
+
+def _try_frozen_update(cluster, db, amount, live):
+    """Return False only for a durable abort with the exact pre-update row."""
     psycopg = pytest.importorskip("psycopg")
     try:
         _advance_frozen_checkpoint(db, amount)
+        return True
     except psycopg.errors.StatementCompletionUnknown as exc:
         state = psycopg.pq.TransactionStatus
         status = db.info.transaction_status
@@ -15569,6 +15580,7 @@ def _drive_frozen_compaction(cluster, db, amount, live):
             or detail.get("retryable") is not False
         ):
             raise
+        aborted = False
         if "transaction_id" in detail:
             issuer = cluster.pgwire_ports.index(db.info.port)
             if status == state.INERROR:
@@ -15576,20 +15588,36 @@ def _drive_frozen_compaction(cluster, db, amount, live):
                 # reports ReadyForQuery E. Disconnect without sending COMMIT
                 # or ROLLBACK. Only the durable owner can resolve the receipt.
                 db.close()
-            _observe_committed_transaction(cluster, issuer, detail["transaction_id"])
+                if exc.diag.message_primary != (
+                    "transaction outcome is unknown; do not replay this statement"
+                ):
+                    raise
+                receipt = _observe_transaction_decision(
+                    cluster, issuer, detail["transaction_id"], expected=None
+                )
+                aborted = receipt["disposition"] == "aborted"
+            else:
+                _observe_committed_transaction(
+                    cluster, issuer, detail["transaction_id"]
+                )
         elif status != state.IDLE or exc.diag.message_primary not in _FROZEN_LOST_ACK:
             # Only the explicit post-commit acknowledgement diagnostics can
             # lack an ID. An unidentified unknown outcome is inconclusive.
             raise
         # The fixture is the sole writer. Each amount is assigned once and
         # the random note identifies this import across elections and restarts.
+        expected = amount - 1 if aborted else amount
         with cluster.connect() as observer:
             observed = partial(
-                _frozen_read, observer, _FROZEN_TRANSFER_ROWS, [(1, amount, live)]
+                _frozen_read, observer, _FROZEN_TRANSFER_ROWS, [(1, expected, live)]
             )
             if not wait_until(observed, timeout_s=30):
                 raise
+        if aborted:
+            print("confirmed a frozen checkpoint abort and its unchanged row")
+            return False
         print("confirmed a frozen checkpoint update after an uncertain reply")
+        return True
 
 
 @pytest.mark.parametrize(
@@ -15824,6 +15852,10 @@ def test_frozen_checkpoint_unknown_requires_original_receipt_and_row(
     [
         "committed",
         "aborted",
+        "aborted_twice",
+        "aborted_stale",
+        "aborted_other_import",
+        "aborted_lost_ack",
         "not_found",
         "pending",
         "wrong_id",
@@ -15846,7 +15878,11 @@ def test_frozen_checkpoint_reconciles_failed_implicit_commit(monkeypatch, outcom
 
     class Unknown(psycopg.errors.StatementCompletionUnknown):
         diag = SimpleNamespace(
-            message_primary="transaction outcome is unknown; do not replay this statement",
+            message_primary=(
+                _FROZEN_LOST_ACK[0]
+                if outcome == "aborted_lost_ack"
+                else "transaction outcome is unknown; do not replay this statement"
+            ),
             message_detail=json.dumps(dict(transaction_id=tx, retryable=False)),
         )
 
@@ -15860,24 +15896,52 @@ def test_frozen_checkpoint_reconciles_failed_implicit_commit(monkeypatch, outcom
     observer = Mock(autocommit=True)
     rows = {
         "committed": [(1, 54, "live")],
+        "aborted": [(1, 53, "live")],
+        "aborted_twice": [(1, 53, "live")],
+        "aborted_stale": [(1, 52, "live")],
+        "aborted_other_import": [(1, 53, "old")],
         "no_effect": [(1, 53, "live")],
         "other_key": [(2, 54, "live")],
         "other_import": [(1, 54, "old")],
         "extra_row": [(1, 54, "live"), (2, 54, "live")],
     }
     observer.execute.return_value.fetchall.return_value = rows.get(outcome)
+    again = outcome in ("aborted", "aborted_twice")
+    replacement = Mock(
+        autocommit=True, info=SimpleNamespace(port=1001, transaction_status=state.IDLE)
+    )
+    replacement.execute.return_value.rowcount = 1
+    replacement_id = "0000000000000001" + "b" * 16
+
+    def retry(sql):
+        observer.execute.assert_called_once_with(_FROZEN_TRANSFER_ROWS)
+        if outcome == "aborted_twice":
+            replacement.info.transaction_status = state.INERROR
+            Unknown.diag.message_detail = json.dumps(
+                dict(transaction_id=replacement_id, retryable=False)
+            )
+            raise Unknown()
+        return replacement.execute.return_value
+
+    replacement.execute.side_effect = retry
     cluster = SimpleNamespace(
         backend="raft",
         pgwire_ports=[1001, 1002],
         metadata_public_urls=["http://leader", "http://issuer"],
-        metadata_leader_id_once=Mock(side_effect=[None, 1]),
-        connect=Mock(return_value=nullcontext(observer)),
+        metadata_leader_id_once=Mock(side_effect=[None, 1, 1]),
+        connect=Mock(
+            side_effect=[nullcontext(observer), replacement, nullcontext(observer)]
+        ),
     )
     receipt = dict(
         transaction_id="f" * 32 if outcome == "wrong_id" else tx,
         durable=outcome != "volatile",
-        disposition={"aborted": "aborted", "pending": "committed_pending"}.get(
-            outcome, "committed"
+        disposition=(
+            "aborted"
+            if outcome.startswith("aborted")
+            else "committed_pending"
+            if outcome == "pending"
+            else "committed"
         ),
     )
     absent = SimpleNamespace(status_code=404)
@@ -15887,28 +15951,46 @@ def test_frozen_checkpoint_reconciles_failed_implicit_commit(monkeypatch, outcom
     if outcome == "duplicate_decision":
         body = '{"disposition":"aborted",' + body[1:]
     decision._content = body.encode()
-    get = Mock(side_effect=[absent, absent if outcome == "not_found" else decision])
+    decisions = [absent, absent if outcome == "not_found" else decision]
+    if outcome == "aborted_twice":
+        second = requests.Response()
+        second.status_code = 200
+        second._content = json.dumps(
+            dict(receipt, transaction_id=replacement_id)
+        ).encode()
+        decisions.append(second)
+    get = Mock(side_effect=decisions)
     monkeypatch.setattr(requests, "get", get)
     monkeypatch.setitem(
         globals(), "wait_until", lambda probe, **kwargs: probe() or probe()
     )
     error = ValueError if outcome == "duplicate_decision" else AssertionError
-    with nullcontext() if outcome == "committed" else pytest.raises(error):
+    if outcome == "aborted_lost_ack":
+        error = Unknown
+    with nullcontext() if outcome in ("committed", "aborted") else pytest.raises(error):
         _drive_frozen_compaction(cluster, writer, 54, "live")
     writer.execute.assert_called_once_with(
         "UPDATE frozen_transfer SET amount = 54 WHERE id = 1"
     )
     writer.close.assert_called_once_with()
-    assert [call.args[0] for call in get.call_args_list] == [
-        f"http://{host}/transactions/{tx}/status" for host in ("issuer", "leader")
-    ]
-    if outcome in rows:
-        cluster.connect.assert_called_once_with()
-        observer.execute.assert_called_once_with(
-            "SELECT id, amount, note FROM frozen_transfer ORDER BY id"
+    urls = [f"http://{host}/transactions/{tx}/status" for host in ("issuer", "leader")]
+    if outcome == "aborted_lost_ack":
+        urls = []
+    if outcome == "aborted_twice":
+        urls.append(f"http://leader/transactions/{replacement_id}/status")
+    assert [call.args[0] for call in get.call_args_list] == urls
+    if again:
+        replacement.execute.assert_called_once_with(
+            "UPDATE frozen_transfer SET amount = 54 WHERE id = 1"
         )
+        assert replacement.close.called
     else:
-        cluster.connect.assert_not_called()
+        replacement.execute.assert_not_called()
+    reads = int(outcome in rows) + int(outcome == "aborted_twice")
+    assert cluster.connect.call_count == reads + int(again)
+    assert [call.args for call in observer.execute.call_args_list] == [
+        (_FROZEN_TRANSFER_ROWS,)
+    ] * reads
 
 
 _FROZEN_ADMISSION = (
@@ -16035,7 +16117,8 @@ def _observe_transaction_decision(cluster, original, tx, expected):
     from recovery.evidence import unique_fields
 
     assert re.fullmatch("[0-9a-f]{32}", tx)
-    assert expected in ("aborted", "committed")
+    terminal = ("aborted", "committed")
+    assert expected is None or expected in terminal
     observations = {}
 
     def decided():
@@ -16065,14 +16148,22 @@ def _observe_transaction_decision(cluster, original, tx, expected):
         state = receipt["disposition"]
         observations[observer] = state
         if state == "outcome_unknown" or (
-            expected == "committed" and state == "committed_pending"
+            expected in (None, "committed") and state == "committed_pending"
         ):
             return False
-        assert state == expected, state
+        assert state in terminal and (expected is None or state == expected), state
         return receipt
 
-    receipt = wait_until(decided, timeout_s=30)
-    assert receipt, observations
+    # A disconnected implicit commit can cross both a leader change and
+    # adoption of the expired 15-second session lease. Poll the original ID
+    # through those handoffs. A timeout never establishes an abort.
+    receipt = wait_until(decided, timeout_s=60 if expected is None else 30)
+    if not receipt:
+        errors = [
+            _session_probe_errors(_read_log_tail(path))
+            for path in getattr(cluster, "metadata_log_paths", ())
+        ]
+        raise AssertionError((observations, errors))
     return receipt
 
 
@@ -18249,6 +18340,9 @@ def _session_probe_errors(log):
         ("QuePaxa catalog checkpoint maintenance deferred", "checkpoint"),
         ("catalog session maintenance deferred", "maintenance"),
         ("transaction session proposal outcome unavailable", "publication"),
+        ("stable transaction recovery claim deferred", "claim"),
+        ("stable transaction commit recovery deferred", "commit"),
+        ("stable transaction abort persistence deferred", "abort"),
         ("scoped SQL admission failure", "admission"),
         ("SQL terminal cleanup pending", "cleanup"),
         ("SQL failure cleanup requires connection retirement", "retirement"),
@@ -18269,14 +18363,20 @@ def test_session_probe_errors_omit_query_and_client_data():
         "warn: QuePaxa metadata work ownership deferred err=QuorumUnavailable",
         "warn: transaction session proposal outcome unavailable err=Timeout query=sensitive",
         "warn: SQL terminal cleanup pending outcome=aborted err=Canceled",
+        "stable transaction recovery claim deferred txn_id=private err=NotLeader",
+        "stable transaction commit recovery deferred txn_id=private err=Unavailable",
+        "stable transaction abort persistence deferred txn_id=private err=Timeout",
         "transaction_session_error=Ignored",
         "err=" + "A" * 97,
     ]
     assert _session_probe_errors("\n".join(lines)) == [
-        *(("other", "DeadlineExceeded") for _ in range(5)),
+        *(("other", "DeadlineExceeded") for _ in range(2)),
         ("ownership", "QuorumUnavailable"),
         ("publication", "Timeout"),
         ("cleanup", "Canceled"),
+        ("claim", "NotLeader"),
+        ("commit", "Unavailable"),
+        ("abort", "Timeout"),
     ]
 
 
