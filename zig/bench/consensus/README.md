@@ -590,10 +590,14 @@ A survivor must publish the replacement vector before the old voter
 resumes. Each remaining gateway must acknowledge eight writes during
 the suspension. A proven rejection permits resubmission. An uncertain
 response leaves that key pending and the next insert uses a fresh key.
-After resume, the test verifies the replacement vector and absence of the
-stale vector on every voter, reads back the acknowledged rows, and checks
-each uncertain key with strong reads. An absent row can still commit
-later. The probe deletes the vector index through the public API, retrying
+After resume, the test queries the original voter first, then the two
+survivors. It checks the replacement vector and queries for the stale
+vector both before and after the row checks. A single stale hit fails the
+trial even if the index subsequently repairs itself. A missing hit list or
+a rejected query cannot establish absence. The test reads back each
+acknowledged row and checks each uncertain key with strong reads.
+An absent row can still commit later. The probe deletes the vector index
+through the public API, retrying
 only proven rejections, and verifies removal in a linearizable catalog
 snapshot. Use `--root` with an empty directory to retain logs and replica
 files.
@@ -603,6 +607,13 @@ handoffs. All 64 acknowledged writes survived. The two Raft runs also
 recorded four and two uncertain writes respectively. None was visible
 during the post-resume checks. Both QuePaxa runs completed without an
 uncertain write. The workload ran on a shared host to verify correctness.
+
+On January 1 UTC, both stripped Debug runs passed the stricter
+first-hit checks. All 32 acknowledged writes survived. QuePaxa moved
+the worker from 101 to 102 in 9.09 seconds and Raft moved it from 100
+to 102 in 5.69 seconds. Neither of Raft's two uncertain writes was
+visible during the checks. QuePaxa had no uncertain writes. These
+single runs exercise the assertions and cannot establish relative speed.
 
 ### Production SQL reads
 

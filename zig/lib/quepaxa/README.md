@@ -966,8 +966,11 @@ match. Separate scans of the same snapshot get independent cursors.
 A [ranked graph query](../../pkg/antfly/src/api/distributed_graph_retrievers.zig)
 selects its traversal seeds from the global ranking of the requested list.
 Each shard returns the candidates and original scores for each text or
-dense list. The coordinator keeps the vector list's requested window even
-when the final page is smaller. Traversal, MATCH and document lookup check
+dense list. A pinned vector search applies `distance_under` and
+`distance_over` before ranking and fusion. Both bounds are exclusive.
+A candidate outside the interval cannot consume a place in the list.
+The coordinator keeps the vector list's requested window even when the
+final page is smaller. Traversal, MATCH and document lookup check
 the shard owners and generations captured by the ranked read. If an owner
 changes, the coordinator must restart the read before combining results.
 A stored field missing from the postings can be checked in the pinned
@@ -1744,8 +1747,14 @@ registration, BEGIN, readiness or FINISH reply. Only a successful TAKE
 grants permission to run the statement. A dispatcher that loses that
 reply before handing off the statement can surrender its own permit.
 Its private nonce prevents it from surrendering another dispatcher's
-permit. Cleanup shares one five-second budget across all probes and
-guarded writes. An unresolved outcome never authorizes SQL replay.
+permit. An abandoned admission shares one five-second budget across
+all probes and guarded writes. Once the executor holds the permit,
+[FINISH](../../pkg/antfly/src/api/sql/session/command_execution.zig)
+has its own ten-second cleanup deadline. Each FINISH compare reserves
+one third of the remaining time, capped at two seconds, for a fresh
+journal read. Only the exact unchanged EXECUTING record permits a
+second compare with the same revision, digest and nonce. An unresolved
+outcome never authorizes SQL replay.
 The [fault tests](../../pkg/antfly/src/api/sql/testing/command_producer_test.zig)
 drop control replies and interrupt receipt recovery across cold starts.
 

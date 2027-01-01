@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the retry rules of the paired worker takeover workload."""
 
+import json
 import unittest
 from unittest.mock import patch
 
@@ -54,3 +55,65 @@ class WorkerWriteTest(unittest.TestCase):
         for reply in ((409, b"conflict"), (201, b'{"status":"pending"}')):
             with self.subTest(reply=reply), self.assertRaises(AssertionError):
                 self.run_writes([reply, COMMITTED])
+
+
+class WorkerVisibilityTest(unittest.TestCase):
+    def setUp(self):
+        with patch.object(worker, "ThreadingHTTPServer"):
+            self.probe = worker.EmbeddingProbe()
+
+    def result(self, found):
+        hits = [{"_id": self.probe.document}] if found else []
+        return 200, json.dumps({"responses": [{"status": 200, "hits": {"hits": hits}}]})
+
+    def test_stale_vector_cannot_be_hidden_by_a_later_empty_result(self):
+        with (
+            patch.object(
+                worker,
+                "json_request",
+                side_effect=[self.result(True), self.result(False)],
+            ) as send,
+            patch.object(worker.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(AssertionError, "stale vector"):
+                self.probe.wait_for_vector("fixture", self.probe.stale_vector, False)
+            self.assertEqual(send.call_count, 1)
+
+    def test_failed_query_cannot_prove_absence(self):
+        for failure in (
+            (422, b"unsupported query"),
+            (200, b'{"responses":[{"status":422}]}'),
+            (200, b'{"responses":[{"status":200}]}'),
+        ):
+            with (
+                self.subTest(failure=failure),
+                patch.object(
+                    worker, "json_request", side_effect=[failure, self.result(False)]
+                ) as send,
+                patch.object(worker.time, "sleep"),
+            ):
+                with self.assertRaises(AssertionError):
+                    self.probe.wait_for_vector(
+                        "fixture", self.probe.stale_vector, False
+                    )
+                self.assertEqual(send.call_count, 1)
+
+    def test_observe_replacement_through_unavailability_and_index_lag(self):
+        with (
+            patch.object(
+                worker,
+                "json_request",
+                side_effect=[
+                    (503, b"unavailable"),
+                    self.result(False),
+                    self.result(True),
+                    self.result(False),
+                ],
+            ) as send,
+            patch.object(worker.time, "sleep"),
+        ):
+            self.probe.wait_for_vector("fixture", self.probe.replacement_vector, True)
+            self.probe.wait_for_vector("fixture", self.probe.stale_vector, False)
+            self.assertEqual(send.call_count, 4)
+            for call in send.call_args_list:
+                self.assertEqual(call.args[2]["distance_under"], 0.1)
