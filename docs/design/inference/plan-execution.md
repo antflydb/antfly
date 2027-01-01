@@ -26442,6 +26442,10 @@ that row (+1%) and level or faster on the others, so BERT on CUDA is now on
 the list for every forward. First requests are level (446 to 460 ms for the
 model's first forward in both arms).
 
+Memory over the same requests (one round each, shared GPU lane, the
+inference worker's processes): eager 501 MiB device and 637 MiB RSS, planned
+529 and 570, so 28 MiB more device memory (5.6%) and 39 MiB less in all.
+
 ### CUDA references (sweep, GB10)
 
 `scripts/reference/sweep/sweep.py --groups parakeet,diarizer,gliner25`,
