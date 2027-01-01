@@ -1229,7 +1229,8 @@
       "antfly_unmasked_gqa_flash_hd512_f16kv_f32",
       "antfly_head_major_f32_to_token_f16",
       "antfly_unmasked_gqa_flash_hd256_f16qkv_bf16",
-      "antfly_unmasked_gqa_flash_hd512_f16qkv_bf16"
+      "antfly_unmasked_gqa_flash_hd512_f16qkv_bf16",
+      "antfly_unmasked_gqa_flash_hd512_r64_f16kv_f32"
     ],
     "nvcc_flags": [],
     "target": 80,
