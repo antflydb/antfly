@@ -1012,6 +1012,7 @@ require_tests_passed "$reports/component.log" \
     "retained read client search cohort attributes only unambiguous worker conflicts" \
     "retained read client search cohort reuses local admission only before pinning" \
     "retained read client search cohort refreshes a stalled local prefix once without losing other pins" \
+    "QuePaxa statement queue scheduled closes defer warming sealed or superseded mounts" \
     "QuePaxa statement queue allows retry only before a fresh row can have effects" \
     "QuePaxa statement queue resolves an interrupted apply only from its checkpointed row result" \
     "QuePaxa statement queue splits only on a witnessed no-effect intent rejection" \

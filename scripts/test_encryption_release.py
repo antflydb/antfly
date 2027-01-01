@@ -385,7 +385,7 @@ def test_release_requires_replica_retry_evidence_from_each_owner():
     ):
         assert target in ladder
     checks = _engine_results()
-    assert len(set(migration.REPLICA_RETRY_TESTS)) == 15
+    assert len(set(migration.REPLICA_RETRY_TESTS)) == 16
     assert set(migration.REPLICA_RETRY_TESTS).isdisjoint(migration.AUTHORIZATION_TESTS)
     for name in migration.REPLICA_RETRY_TESTS:
         assert name in migration.STORAGE_TESTS

@@ -2781,7 +2781,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // names its actual storage root. Never borrow the original signer's
             // physical identity when completing an interrupted installation.
             const local_member = try checkpoint.placementFor(group, config.epoch, read.fence);
-            const binding = try verifier.statementBindingWithCancellation(read.cancellation);
+            const binding = try verifier.successorBinding(&read.fence, read.cancellation);
             const mounted = try plan.next.mountedRange(group, local_member, binding.root, config);
             if (checkpoint.owner != self.apply or signer.root.root_incarnation != mounted.placement.root or
                 !std.meta.eql(checkpoint.statement_config orelse return error.InvalidTimelineOwner, config))
@@ -3236,7 +3236,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     sample.end(.admission_probe_ns);
                     sample.end(.statement_admission_ns);
                 };
-                break :capture captureMountedStatement(ptr, read, &prefix) catch |err| {
+                const purpose: CapturePurpose = if (submission == .scheduled) .scheduled_close else .foreground;
+                break :capture captureForPurpose(ptr, read, &prefix, purpose) catch |err| {
                     // Only the direct row path can renew peer addresses here.
                     // No proposal or receipt evaluation has run for this attempt.
                     if (submission == .rows and err == error.QuorumUnavailable) return error.MountedRowQuorumMiss;
@@ -3621,7 +3622,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (!self.publicServing() or !std.meta.eql(expected, current.prefix)) return error.PrefixChanged;
         }
 
+        const CapturePurpose = enum { foreground, scheduled_close };
+
         fn captureMountedStatement(ptr: *anyopaque, read: *const TableHost.StatementRead, captured: ?*Peer.AppliedPrefix) !TableHost.StatementCut {
+            return captureForPurpose(ptr, read, captured, .foreground);
+        }
+
+        fn captureForPurpose(ptr: *anyopaque, read: *const TableHost.StatementRead, captured: ?*Peer.AppliedPrefix, purpose: CapturePurpose) !TableHost.StatementCut {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             const fence = read.fence;
@@ -3688,6 +3695,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 _ = quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, entropy.interface(), self.max_entries, self.max_rounds, &capture }) catch |err| switch (err) {
                     error.StatementOwnerNotResident => {
                         _ = try quorum.nextWait();
+                        if (purpose == .scheduled_close) {
+                            // The metadata fence may still describe the unsplit
+                            // parent. A cold close must not displace the owner
+                            // verifying its successor just to discover the seal.
+                            // Observe the projection outside the peer lock. It
+                            // can veto warming but cannot certify a close.
+                            const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+                            const held = try projection.observeMergeMembership(self.peer.alloc, fence.route.group_id);
+                            const target = @import("statement_entry.zig").Target.fromMount(read.table, &fence, read.descriptor.view());
+                            if (!scheduledCloseMayWarm(held, try target.admissionDigest(self.peer.alloc))) return error.ReadUnavailable;
+                            _ = try quorum.nextWait();
+                        }
                         try read.owner.warmStatementOwner(fence.route.group_id, read.table, read.descriptor, warm_deadline, read.cancellation);
                         continue;
                     },
@@ -7439,6 +7458,25 @@ test "QuePaxa mounted delivered projection reuses only the unchanged unsplit quo
     try std.testing.expectError(error.DeadlineExceeded, TableHost.validateDelivery(barrier, 7, proof, 42, cert, 0, .none));
     try std.testing.expectEqual(5, fixture.local_checks);
     try std.testing.expectEqual(8, fixture.quorum_checks);
+}
+
+fn scheduledCloseMayWarm(held: @import("merge_membership_admission.zig").Observation, target: [32]u8) bool {
+    return held.installed() and !held.isSealed() and
+        std.meta.eql(held.statement_target orelse return false, target);
+}
+
+test "QuePaxa statement queue scheduled closes defer warming sealed or superseded mounts" {
+    const Observation = @import("merge_membership_admission.zig").Observation;
+    const target: [32]u8 = @splat(1);
+    var held = Observation{ .applied_index = 17 };
+    try std.testing.expect(!scheduledCloseMayWarm(held, target));
+    held.statement_head = .{ .position = .{ .term = 2, .index = 15 }, .seal = null };
+    try std.testing.expect(!scheduledCloseMayWarm(held, target));
+    held.statement_target = target;
+    try std.testing.expect(scheduledCloseMayWarm(held, target));
+    try std.testing.expect(!scheduledCloseMayWarm(held, @splat(2)));
+    held.statement_head.?.seal = .{ .plan = @splat(3), .bounds = @splat(4) };
+    try std.testing.expect(!scheduledCloseMayWarm(held, target));
 }
 
 test "QuePaxa statement queue allows retry only before a fresh row can have effects" {

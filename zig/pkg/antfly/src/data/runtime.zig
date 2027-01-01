@@ -29055,8 +29055,10 @@ pub const DataServer = struct {
         var verifier = owner.statementVerifier(group, table, desc, budget);
         verifier.split_io = if (self.write_source.backend_runtime) |runtime| runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else std.Options.debug_io;
         phase = .binding;
-        const binding = try verifier.statementBinding();
-        if (!binding.namespace.eql(.{ .table_id = table_id, .shard_id = fence.route.identity_namespace.shard_id, .range_id = fence.route.identity_namespace.range_id })) return error.InvalidTimelineOwner;
+        // QuePaxa acquires this binding under the selected mount below.
+        // Opening it here as well would replace a live owner even on a
+        // voter that cannot yet receive this successor.
+        const raft_binding = if (selected.quepaxa == null) try verifier.successorBinding(&fence, null) else null;
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
         var signer = try ActivationControl.StatementSigner.load(a, io, self.write_source.replica_root_dir);
         defer signer.deinit();
@@ -29087,6 +29089,7 @@ pub const DataServer = struct {
             return self.deliverSuccessorReceipt(&plan, received);
         }
         const before = raft_cut.?;
+        const binding = raft_binding.?;
         const apply = raft_apply.?;
         const store = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
         const placement = try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner;

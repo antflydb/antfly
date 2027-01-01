@@ -13177,6 +13177,18 @@ pub const ProvisionedKernelOwnerSource = struct {
             return binding;
         }
 
+        /// Resolve the physical root and check its namespace in the same
+        /// observation. A successor can be mounted before its catalog route
+        /// becomes public, so an earlier binding cannot authorize this one.
+        pub fn successorBinding(self: StatementVerifier, fence: *const metadata_api.CatalogRouteFence, cancellation: ?db_types.CancellationToken) !visibility.Binding {
+            if (self.split_io == null or self.group != fence.route.group_id) return error.InvalidTimelineOwner;
+            const binding = try self.statementBindingWithCancellation(cancellation);
+            const ns = fence.route.identity_namespace;
+            if (!binding.namespace.eql(.{ .table_id = fence.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))
+                return error.InvalidTimelineOwner;
+            return binding;
+        }
+
         const InstalledCut = union(enum) {
             baseline: @FieldType(visibility.Progress, "closed"),
             successor: struct { parents: []const visibility.Progress, receiver: visibility.Receiver },

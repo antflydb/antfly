@@ -121,6 +121,7 @@ REPLICA_RETRY_TESTS = (
     "storage.hot_standby http client and replication reconnect only before mutation delivery",
     "retained read client search cohort uses delivery evidence only for unpublished admission",
     "retained read client search cohort refreshes a stalled local prefix once without losing other pins",
+    "QuePaxa statement queue scheduled closes defer warming sealed or superseded mounts",
     "QuePaxa statement queue allows retry only before a fresh row can have effects",
     "QuePaxa statement queue resolves an interrupted apply only from its checkpointed row result",
     "QuePaxa statement queue splits only on a witnessed no-effect intent rejection",
