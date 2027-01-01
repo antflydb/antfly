@@ -18307,14 +18307,21 @@ test "standalone shared restore HA policy mirrors mixed publication and durable 
 }
 
 test "standalone shared public HA table backup and restore use one coordinated engine" {
-    try exercisePublicHaTableRestore(.native);
+    try exercisePublicHaTableRestore(.native, .replicating);
 }
 
 test "standalone shared public HA table backup and restore stage a pinned portable copy before publication" {
-    try exercisePublicHaTableRestore(.portable);
+    try exercisePublicHaTableRestore(.portable, .bootstrap);
 }
 
-fn exercisePublicHaTableRestore(comptime format: enum { native, portable }) !void {
+test "standalone shared public HA table backup and restore reject a pinned independent snapshot after activation" {
+    try exercisePublicHaTableRestore(.portable, .replicating);
+}
+
+fn exercisePublicHaTableRestore(comptime format: enum { native, portable }, comptime phase: enum { bootstrap, replicating }) !void {
+    // Bootstrap imports the pinned seed before there is a table-scoped WAL.
+    // After activation only a dependency-complete cohort can be restored.
+    const replicating = phase == .replicating;
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -18359,8 +18366,8 @@ fn exercisePublicHaTableRestore(comptime format: enum { native, portable }) !voi
         .snapshot_root_dir = try std.fmt.allocPrint(a, "{s}/snapshots", .{root}),
         .backend_runtime = runtime.ptr(),
         .store_registration = .{ .node_id = 1, .store_id = 1, .api_url = "http://localhost", .role = "data" },
-        .hot_standby = .{ .admin_context = .{ .primary = &primary }, .internal_primary = &primary },
-        .api_server_cfg = .{ .deployment_mode = .standalone, .node_config = &config, .hot_standby_failover_safe_mutations_only = true },
+        .hot_standby = if (replicating) .{ .admin_context = .{ .primary = &primary }, .internal_primary = &primary } else .{},
+        .api_server_cfg = .{ .deployment_mode = .standalone, .node_config = &config, .hot_standby_failover_safe_mutations_only = replicating },
     }, metadata.catalogSource(), metadata.statusSource());
     defer data.deinit();
     try data.initApiServer();
@@ -18383,8 +18390,13 @@ fn exercisePublicHaTableRestore(comptime format: enum { native, portable }) !voi
     if (format == .portable) {
         gate = .{ .inner = server.cfg.restore_owner.? };
         server.cfg.restore_owner = .{ .ptr = &gate, .execute_fn = ImportGate.execute };
-        try exercisePinnedPortableCopy(a, root, server, &metadata, original, &gate);
+        try exercisePinnedPortableCopy(a, root, server, &metadata, original, &gate, replicating);
         try std.testing.expectEqual(original, metadata.findTableByNameLocked("docs").?.table_id);
+        if (replicating) {
+            try std.testing.expect(metadata.findTableByNameLocked("docs_copy") == null);
+            try std.testing.expect(!gate.entered.load(.acquire));
+            return;
+        }
         for ([_][]const u8{ "docs", "docs_copy" }, [_][]const u8{ "after", "before" }) |table, expected| {
             const row = (try data.read_source.source().lookup(alloc, table, "row", .{}, .read_index)).?;
             defer alloc.free(row.json);
@@ -18417,7 +18429,7 @@ fn exercisePublicHaTableRestore(comptime format: enum { native, portable }) !voi
     try std.testing.expect(metadata_effects != 0 and owner_effects != 0);
 }
 
-fn exercisePinnedPortableCopy(a: std.mem.Allocator, root: []const u8, server: *ApiHttpServer, metadata: *LocalStandaloneMetadata, original: u64, gate: anytype) !void {
+fn exercisePinnedPortableCopy(a: std.mem.Allocator, root: []const u8, server: *ApiHttpServer, metadata: *LocalStandaloneMetadata, original: u64, gate: anytype, comptime replicating: bool) !void {
     const backups = @import("antfly_local_sources").api_local_backups;
     const jobs = antfly.public_api.restore_jobs;
     const staging = @import("../metadata/restore_staging.zig");
@@ -18446,6 +18458,12 @@ fn exercisePinnedPortableCopy(a: std.mem.Allocator, root: []const u8, server: *A
         gate.entered.store(false, .release);
         var restore = try Driver.request(server, .{ .method = .POST, .uri = "/tables/docs_copy/restore", .content_type = "application/json", .body = body });
         defer restore.deinit(server.alloc);
+        if (replicating) {
+            try std.testing.expectEqual(@as(u16, 409), restore.status);
+            try std.testing.expect(std.mem.indexOf(u8, restore.body, "dependency-complete cohort") != null);
+            return;
+        }
+        if (restore.status != 202) std.debug.print("bootstrap restore status={d} body={s}\n", .{ restore.status, restore.body });
         try std.testing.expectEqual(@as(u16, 202), restore.status);
         const admitted = try std.json.parseFromSliceLeaky(struct { job_id: []const u8, table_manifest_sha256: []const u8 }, a, restore.body, .{ .ignore_unknown_fields = true });
         try std.testing.expectEqualStrings(&pin, admitted.table_manifest_sha256);
