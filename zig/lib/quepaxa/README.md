@@ -950,13 +950,18 @@ the caller must reconcile an uncertain result before replaying a write.
 Both distributed data servers use the [participant service](../../pkg/antfly/src/api/distributed_txn.zig)
 for transactions in the live catalog. If an ordinary, unretained
 coordinator loses its BEGIN reply before any PREPARE, the service can
-check the same group for a pending transaction. It then requires
-storage to accept the original fenced BEGIN again. The
-[durable record](../../pkg/antfly-embedded/src/storage/transactions.zig)
-must match the producer, timestamp, coordinator role, retention policy
-and ordered participant list. The second attempt spends the time left
-on the original deadline. A failed check preserves the first uncertain
-outcome, even when the confirmation definitely failed before dispatch.
+check the same group for a pending transaction. The gateway sends
+the original fenced BEGIN for confirmation under the remaining request
+deadline. A pending status by itself cannot authorize PREPARE.
+
+On the [statement route](../../pkg/antfly/src/data/statement_entry.zig),
+the current owner checks the transaction ID, timestamp and ordered roster
+against the original request. In one storage snapshot it reads both that
+roster and [proof of ordinary coordinator ownership](../../pkg/antfly-embedded/src/storage/transactions.zig).
+The record must still have its original creation time, with no retention,
+intents, completion or retirement. A match confirms the existing BEGIN
+without appending another command. A failed check preserves the first
+uncertain outcome, even if confirmation failed before dispatch.
 
 The [paired recovery case](../../e2e/antfly/test_online_merge_recovery.py)
 withholds an applied reply at the owner proxy. It requires a pending

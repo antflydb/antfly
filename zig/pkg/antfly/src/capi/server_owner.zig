@@ -8036,6 +8036,10 @@ pub fn storageOwnerStatementParticipant(owner: ?*anyopaque, request: *const kern
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     out.* = .{};
     if (request.local_replay_sequence) |sequence| sequence.* = 0;
+    if (request.ordinary_begin) |proof| {
+        proof.* = 0;
+        if (request.local_replay_sequence != null or request.external_authority != null) return .invalid_argument;
+    }
     const handle = asHandle(owner) orelse return .invalid_argument;
     if (request.group_id == 0 or request.group_id != handle.storage_owner_group_id or !borrowedBytesValid(request.table_name)) return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
@@ -8070,6 +8074,10 @@ pub fn storageOwnerStatementParticipant(owner: ?*anyopaque, request: *const kern
         else => return storageOwnerStatusFromError(err),
     };
     defer state.deinit(handle.alloc);
+    if (request.ordinary_begin) |proof| {
+        if (state.phase == .begun and state.ordinal == 0 and state.members.len >= 2)
+            proof.* = @intFromBool(modules.storage_transactions.ParticipantState.ordinaryCoordinatorBegin(&read, request.id) catch |err| return storageOwnerStatusFromError(err));
+    }
     var result: kernel_owner_abi.StatementParticipantResult = .{
         .phase = switch (state.phase) {
             .begun => .begun,

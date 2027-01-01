@@ -1307,10 +1307,17 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         write_implementation_module,
         api_transactions_docid_test_mod,
     }, .{
-        &[_][]const u8{ "authoritative write routing pins keys and identity", "decision dispatch uses an epoch-bound candidate" },
+        &[_][]const u8{
+            "authoritative write routing pins keys and identity",
+            "decision dispatch uses an epoch-bound candidate",
+            "retained read client search cohort requires a bound ordered statement envelope",
+        },
         &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator", "pre-decision group admission releases", "statement proposal admission distinguishes retained delivery", "retained read client search cohort ordinary status keeps one deadline" },
         &[_][]const u8{
             "participant resolution separates admission from ambiguous delivery",
+            "internal transaction operations preserve pre-decision leader unavailability",
+            "hosted participant rediscovery retries only pre-decision leader unavailability",
+            "hosted participant confirms only the same pending ordinary coordinator BEGIN",
             "hosted participant bulk acknowledgements preserve delivery errors without renegotiation",
             "api http client transports txn resolve cancellation and visibility reason",
             "distributed txn metadata recovery uses the same decision and deadline on surviving voters",
@@ -1335,6 +1342,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "internal transaction HTTP responses prove not-proposed only before decision",
             "source owner visibility wait bounds descriptor acquisition",
             "owner descriptor admission verifies installed timelines",
+            "owner descriptor admission reads journal proof only for a projection barrier",
             "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin",
             "retained read client search cohort bounds completed prefix refresh to one Raft mount",
             "retained read client search cohort keeps one pin when its completed prefix advances",

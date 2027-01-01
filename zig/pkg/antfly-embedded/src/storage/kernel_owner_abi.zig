@@ -130,7 +130,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // statement producers during ordered merge installation.
 // Version 179 binds those roles to physical replication groups even
 // when the two ranges inherited one document identity namespace.
-pub const abi_version: u32 = 179;
+// Version 180 provides a local ordinary BEGIN proof from the same
+// storage snapshot as the participant roster. Peer replies are unchanged.
+pub const abi_version: u32 = 180;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1818,6 +1820,9 @@ pub const StatementParticipantRequest = extern struct {
     /// Separate from peer-roster proofs. Only logical is returned for
     /// this branch. Borrowed for the duration of the synchronous call.
     external_authority: ?*const [88]u8 = null,
+    /// Optional local-only result. A peer's pending phase cannot attest
+    /// to this owner's producer, intent and retention state.
+    ordinary_begin: ?*u8 = null,
 };
 
 pub const StatementParticipantResult = extern struct {

@@ -2086,6 +2086,37 @@ fn requireLiteralControl(control: anytype) !void {
     }
 }
 
+/// A lost BEGIN reply can be confirmed without appending a duplicate.
+/// Only the current, fenced owner can authenticate producer and retention
+/// from the very snapshot that supplied the roster. Neither a public
+/// pending status nor a peer observation alone supplies that evidence.
+pub fn confirmOrdinaryBegin(a: std.mem.Allocator, table: []const u8, fence: *const Fence, rows: Request, sample: ParticipantProbe, reader: anytype) !bool {
+    if (sample.phase != .begun or sample.ordinal != 0 or sample.created_at == 0) return false;
+    const txn = rows.transaction orelse return false;
+    if (txn != .begin) return false;
+    const begin = txn.begin;
+    if (begin.retain_terminal or !begin.ordinary_producer or begin.participants.len < 2 or
+        fence.route.execution != .replicated or fence.protocol == Fence.decision_protocol or
+        fence.metadata_incarnation == null or fence.catalog_revision == 0 or !fence.requires_statement_timeline)
+        return false;
+    const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
+    if (begin.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
+    try requireLiteralControl(begin);
+    const ordinary = try literalEnvelope(rows);
+    try requireControlEnvelope(&ordinary);
+    const group = fence.route.group_id;
+    try sample.requireLineage(group, timeline.lineage);
+    var roster: ParticipantProbe = .{};
+    try local.api_local_transaction_contract.resolveStatementRoster(a, table, begin.participants, &roster.groups, &roster.lineages);
+    roster.count = @intCast(begin.participants.len);
+    if (sample.timestamp != begin.begin_timestamp or !sample.sameRoster(&roster)) return error.DecisionConflict;
+    // created_at_ns is assigned by the receiving node. The retried
+    // request may have a new one, but the durable record must not change.
+    const current = try reader.readOrdinaryBegin(group, begin.txn_id);
+    if (!std.meta.eql(current, sample)) return error.DecisionConflict;
+    return true;
+}
+
 /// A proposal sample can rule out a completed operation, never prove one.
 /// A negative observation must still pass collectCompletion, refreshDecision
 /// and exact-prefix admission. Recheck ambiguous or conflicting samples on
@@ -3438,6 +3469,49 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
         try std.testing.expectError(error.InvalidSourceAdmission, proposeMutation(a, routed, proof, probe, ready, 7, clock, request, .{}, null));
         const attempt = MutationAttempt{ .before = proof, .probe = probe, .key = .anonymous, .action = .{ .submit = .rows } };
         const at = MutationAttempt.Position{ .target = routed, .current = ready, .last_index = 7, .clock = clock, .participant = .{} };
+        {
+            const Reader = struct {
+                record: ParticipantProbe,
+                calls: usize = 0,
+                pub fn readOrdinaryBegin(self: *@This(), group: u64, id: [16]u8) !ParticipantProbe {
+                    try std.testing.expectEqual(group, self.record.groups[0]);
+                    try std.testing.expectEqualDeep(@as([16]u8, @splat(7)), id);
+                    self.calls += 1;
+                    return self.record;
+                }
+            };
+            const peer = try local.api_local_transaction_contract.participantIdForGroup(a, target.table, 9);
+            defer a.free(peer);
+            var first = request;
+            first.transaction.?.begin.participants = &.{ member, peer };
+            var held: ParticipantProbe = .{ .phase = .begun, .count = 2, .timestamp = 12, .created_at = 11 };
+            held.groups[0] = fence.route.group_id;
+            held.groups[1] = 9;
+            var reader = Reader{ .record = held };
+            try std.testing.expect(!try confirmOrdinaryBegin(a, target.table, &fence, first, held, &reader));
+            first.transaction.?.begin.retain_terminal = false;
+            try std.testing.expect(!try confirmOrdinaryBegin(a, target.table, &fence, first, .{}, &reader));
+            var changed = first;
+            changed.transaction.?.begin.begin_timestamp += 1;
+            try std.testing.expectError(error.DecisionConflict, confirmOrdinaryBegin(a, target.table, &fence, changed, held, &reader));
+            changed = first;
+            changed.transaction.?.begin.participants = &.{ peer, member };
+            try std.testing.expectError(error.DecisionConflict, confirmOrdinaryBegin(a, target.table, &fence, changed, held, &reader));
+            changed = first;
+            changed.transaction.?.begin.topology_epoch += 1;
+            try std.testing.expectError(error.TopologyChanged, confirmOrdinaryBegin(a, target.table, &fence, changed, held, &reader));
+            changed = first;
+            changed.writes = &.{.{ .key = "extra", .value = "{}" }};
+            try std.testing.expectError(error.UnsupportedTimelineEffect, confirmOrdinaryBegin(a, target.table, &fence, changed, held, &reader));
+            try std.testing.expectEqual(0, reader.calls);
+            try std.testing.expect(try confirmOrdinaryBegin(a, target.table, &fence, first, held, &reader));
+            reader.record.created_at += 1;
+            try std.testing.expectError(error.DecisionConflict, confirmOrdinaryBegin(a, target.table, &fence, first, held, &reader));
+            reader.record = held;
+            reader.record.phase = .prepared;
+            try std.testing.expectError(error.DecisionConflict, confirmOrdinaryBegin(a, target.table, &fence, first, held, &reader));
+            try std.testing.expectEqual(3, reader.calls);
+        }
         const proposal = try attempt.proposal(a, at, request);
         defer a.free(proposal.command);
         var entry = try decode(a, routed, proposal.command);

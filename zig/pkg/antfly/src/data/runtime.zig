@@ -14978,10 +14978,18 @@ pub const DataServer = struct {
         }
 
         pub fn readCurrent(self: *@This(), group: u64, id: [16]u8) !@import("statement_entry.zig").ParticipantProbe {
+            return self.confirmCurrent(group, id, self.replay_evidence);
+        }
+
+        pub fn readOrdinaryBegin(self: *@This(), group: u64, id: [16]u8) !@import("statement_entry.zig").ParticipantProbe {
+            return self.confirmCurrent(group, id, .ordinary_begin);
+        }
+
+        fn confirmCurrent(self: *@This(), group: u64, id: [16]u8, evidence: StatementEvidence) !@import("statement_entry.zig").ParticipantProbe {
             const timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
             defer timer.end(.terminal_confirmation_ns);
             self.confirmed = null;
-            const current = try self.readOwner(group, id, self.replay_evidence);
+            const current = try self.readOwner(group, id, evidence);
             self.confirmed = current;
             return current.participant;
         }
@@ -15507,6 +15515,9 @@ pub const DataServer = struct {
                 self.statement_stats.add(if (handed_off) .decision_projection_reuses else .decision_projection_loads, 1);
             };
             const ordered = @import("statement_entry.zig");
+            if (txn == .begin and route.write_identity == null and
+                try ordered.confirmOrdinaryBegin(alloc, table_name, &fence, req, held, &peers))
+                return peers.replay(route, req);
             if (try ordered.confirmReplay(alloc, table_name, group_id, req, held, null, &peers)) {
                 return peers.replay(route, req);
             }

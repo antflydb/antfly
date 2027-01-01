@@ -13366,6 +13366,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     // result will also supply a local projection barrier.
     pub const StatementEvidence = union(enum) {
         decision,
+        ordinary_begin,
         history,
         client: [32]u8,
         projection,
@@ -13374,6 +13375,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn read(self: @This(), timeline: anytype, lineage: [16]u8, id: [16]u8, sequence: *u64) !abi.StatementParticipantResult {
             if (self == .external or self == .client or self == .history) return error.InvalidTimelineOwner;
             sequence.* = 0;
+            if (self == .ordinary_begin) return timeline.ordinaryBegin(lineage, id);
             return timeline.participantWithReplay(lineage, id, if (self == .projection) sequence else null);
         }
     };
@@ -21972,6 +21974,9 @@ test "owner descriptor admission reads journal proof only for a projection barri
     const Timeline = struct {
         broken: bool = true,
         journal_reads: usize = 0,
+        pub fn ordinaryBegin(_: *@This(), _: [16]u8, _: [16]u8) !abi.StatementParticipantResult {
+            return error.DecisionConflict;
+        }
 
         pub fn participantWithReplay(self: *@This(), _: [16]u8, _: [16]u8, out: ?*u64) !abi.StatementParticipantResult {
             if (out) |target| {
@@ -21985,6 +21990,7 @@ test "owner descriptor admission reads journal proof only for a projection barri
     const Evidence = ProvisionedKernelOwnerSource.StatementEvidence;
     var timeline = Timeline{};
     var sequence: u64 = 97;
+    try std.testing.expectError(error.DecisionConflict, @as(Evidence, .ordinary_begin).read(&timeline, @splat(1), @splat(2), &sequence));
     const participant = try @as(Evidence, .decision).read(&timeline, @splat(1), @splat(2), &sequence);
     try std.testing.expect(participant.phase == .committed);
     try std.testing.expectEqual(0, sequence);
