@@ -22,7 +22,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: grepstein stage-originals|fetch|fetch-archive|prepare-small|prepare|migrate|publish|load|plan-search|enrich|wait|qualify|compare-ocr|graph|grep|repair-grep-metadata|cloud-jobs|stats|replay-reviews|explore|datasets")
+		fmt.Fprintln(os.Stderr, "usage: grepstein stage-originals|fetch|fetch-archive|prepare-small|prepare|migrate|publish|load|plan-search|enrich|wait|qualify|compare-ocr|graph|grep|repair-grep-metadata|cloud-append|cloud-jobs|stats|replay-reviews|explore|datasets")
 		os.Exit(2)
 	}
 	var err error
@@ -49,6 +49,8 @@ func main() {
 		err = repairGrepMetadataCmd(os.Args[2:])
 	case "fetch":
 		err = fetchCmd(os.Args[2:])
+	case "cloud-append":
+		err = cloudAppendCmd(os.Args[2:])
 	case "publish":
 		err = publishCmd(os.Args[2:])
 	case "enrich":

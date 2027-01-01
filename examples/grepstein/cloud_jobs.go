@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -110,11 +111,41 @@ func cloudJobRequest(client *http.Client, method, endpoint, token string, body a
 
 func reconcileCloudJobs(client *http.Client, endpoint, token string, jobs []cloudSourceJob) error {
 	wanted := map[string]bool{}
+	requireAppend := false
 	for _, job := range jobs {
-		if !strings.HasPrefix(job.Name, "grepstein-") || wanted[job.Name] || job.Mode != "source" || job.ProviderAuthID == "" || job.TargetTable == "" || job.RunPolicy != "scheduled" || job.ScheduleInterval < 60 {
+		_, appendField := job.SourceConfig["append_manifest"]
+		requireAppend = requireAppend || appendField
+		if !strings.HasPrefix(job.Name, "grepstein-") || wanted[job.Name] || ((job.Mode != "source" || appendField) && !validCloudAppend(job)) || job.ProviderAuthID == "" || job.TargetTable == "" || job.RunPolicy != "scheduled" || job.ScheduleInterval < 60 {
 			return fmt.Errorf("invalid or duplicate Grepstein job")
 		}
 		wanted[job.Name] = true
+	}
+	if requireAppend {
+		raw, err := cloudJobRequest(client, "GET", endpoint+"/capabilities", token, nil)
+		if err != nil {
+			return fmt.Errorf("cannot verify Cloud append capability: %w", err)
+		}
+		var caps struct {
+			Data struct {
+				Providers []struct {
+					Provider string
+					Modes    []string
+					Version  int `json:"append_manifest_version"`
+				}
+			}
+		}
+		if err := json.Unmarshal(raw, &caps); err != nil {
+			return err
+		}
+		supported := false
+		for _, provider := range caps.Data.Providers {
+			if provider.Provider == "gcs" && provider.Version == 1 && slices.Contains(provider.Modes, "unstructured") {
+				supported = true
+			}
+		}
+		if !supported {
+			return fmt.Errorf("Cloud must support GCS append manifest v1 before creating an import job")
+		}
 	}
 	raw, err := cloudJobRequest(client, "GET", endpoint, token, nil)
 	if err != nil {
@@ -136,12 +167,7 @@ func reconcileCloudJobs(client *http.Client, endpoint, token string, jobs []clou
 		}
 		byName[job.Name] = job
 	}
-	seen := map[string]bool{}
 	for _, job := range jobs {
-		if !strings.HasPrefix(job.Name, "grepstein-") || seen[job.Name] || job.Mode != "source" || job.ProviderAuthID == "" || job.TargetTable == "" {
-			return fmt.Errorf("invalid or duplicate Grepstein job")
-		}
-		seen[job.Name] = true
 		if current, ok := byName[job.Name]; ok {
 			// Normalize JSON numbers and explicit permissions structs before comparing.
 			a, _ := json.Marshal(current.SourceConfig)
