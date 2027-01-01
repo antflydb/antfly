@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compare stripped API and operation coordinator compiles across an extraction."""
+"""Compare stripped operation owners and their callers across an extraction."""
 
 import argparse
 import json
@@ -71,6 +71,20 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT)
 
 
+def new_sources():
+    # A new, unstaged owner must not leak into the control overlay.
+    return git(
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--",
+        "build_support/*.zig",
+        "lib/*.zig",
+        "pkg/*.zig",
+    )
+
+
 def snapshot(root, ref):
     for name in (
         "LICENSES",
@@ -88,7 +102,9 @@ def snapshot(root, ref):
         for source in (ROOT / directory).rglob("*.zig"):
             own(root, source.relative_to(ROOT))
     if ref:
-        changes = git("diff", "--relative", "--name-only", "-z", ref, "--", ".")
+        changes = git(
+            "diff", "--relative", "--no-renames", "--name-only", "-z", ref, "--", "."
+        ) + new_sources()
         for name in changes.decode().split("\0"):
             if not name or name.startswith("tools/") or name == "COMPILATION.md":
                 continue
@@ -208,7 +224,14 @@ def main():
         .decode()
         .strip()
     )
-    report = {"baseline": ref, "head": git("rev-parse", "HEAD").decode().strip()}
+    report = {
+        "baseline": ref,
+        "head": git("rev-parse", "HEAD").decode().strip(),
+        "worktree_changes": bool(
+            git("diff", "--name-only", "HEAD", "--", ".") or new_sources()
+        ),
+        "unit": args.unit,
+    }
     for label, source in [("before", ref), ("after", None)]:
         with tempfile.TemporaryDirectory(
             dir=cache, prefix="restore-costs-"

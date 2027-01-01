@@ -104,7 +104,7 @@ def main():
     parser.add_argument(
         "--operations",
         action="store_true",
-        help="Check HTTP, Raft and restore edits against stripped production units",
+        help="Check HTTP, Raft, backup, query and restore edits against stripped production units",
     )
     parser.add_argument(
         "--linux-baseline",

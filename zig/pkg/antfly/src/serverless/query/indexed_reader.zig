@@ -1602,6 +1602,22 @@ fn ownedScoredDocsFromFloatMap(
     limit: usize,
 ) ![]ScoredDoc {
     if (limit == 0 or offset >= merged.count()) return alloc.alloc(ScoredDoc, 0);
+    // A complete response needs every ID. Build and sort the final slice
+    // directly so a full page does not require a second allocation or copy.
+    if (offset == 0 and limit >= merged.count()) {
+        const out = try alloc.alloc(ScoredDoc, merged.count());
+        var initialized: usize = 0;
+        errdefer {
+            freeOwnedScoredDocItems(alloc, out[0..initialized]);
+            alloc.free(out);
+        }
+        for (merged.keys(), merged.values(), out) |doc_id, score, *hit| {
+            hit.* = .{ .doc_id = try alloc.dupe(u8, doc_id), .score = scoreFromSimilarity(score) };
+            initialized += 1;
+        }
+        stable_sort.sort(ScoredDoc, out, {}, lessScoredDoc);
+        return out;
+    }
     const window = boundedRequestedCount(merged.count(), offset, limit);
     var selected: ranking.TopDocs = .{ .capacity = window };
     defer selected.deinit(alloc);
@@ -1730,6 +1746,23 @@ test "serverless hybrid pages select by score then ID before copying only the vi
             for (page, expected) |hit, id| try std.testing.expectEqualStrings(id, hit.doc_id);
         }
     }
+}
+
+test "serverless full and bounded pages release partially copied IDs on allocation failure" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            var scores = std.StringArrayHashMapUnmanaged(f32).empty;
+            defer scores.deinit(a);
+            for ([_][]const u8{ "c", "b", "a", "d" }) |id| try scores.put(a, id, 1);
+            for ([_]usize{ 2, 4 }) |limit| {
+                const page = try ownedScoredDocsFromFloatMap(a, scores, 0, limit);
+                defer freeScoredDocs(a, page);
+                try std.testing.expectEqual(limit, page.len);
+                try std.testing.expectEqualStrings("a", page[0].doc_id);
+            }
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 fn accumulateAnyTerms(

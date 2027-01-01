@@ -32,3 +32,39 @@ class CompileState(unittest.TestCase):
             compile_state(output, "lib", "antfly-restore-coordinator", "debug")
         with self.assertRaises(RuntimeError):
             compile_state(output, "lib", name, "safe")
+
+
+class OperationProfiles(unittest.TestCase):
+    def phases(self, step, existing, mode="debug"):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from measure_restore_units import OWNERS, phases
+
+        files = {Path(OWNERS[f"antfly-{name}-coordinator"]) for name in existing}
+        with patch.object(Path, "exists", lambda path: path in files):
+            return list(phases(Path("."), mode, "runtime-unit-" + step))
+
+    def test_caller_control_and_existing_restore_owner(self):
+        from measure_restore_units import API, HANDLER, OWNERS
+
+        restore = "antfly-restore-coordinator"
+        control = ("edit", API, HANDLER)
+        cold = ("cold", None, None)
+        owner = ("edit-restore", restore, OWNERS[restore])
+        self.assertEqual(self.phases("api_kernel", []), [cold, control])
+        self.assertEqual(self.phases("api_kernel", ["restore"]), [cold, control, owner])
+        self.assertEqual(self.phases("api_kernel", ["restore"], "fast"), [cold, owner])
+
+    def test_private_edits_follow_consumers(self):
+        owners = ["restore", "backup", "query"]
+        for step, expected in [
+            ("api_kernel", ["cold", "edit-restore", "edit-backup", "edit-query"]),
+            ("storage-adapter", ["cold", "edit-query"]),
+            ("serverless", ["cold"]),
+        ]:
+            with self.subTest(step=step):
+                self.assertEqual([p[0] for p in self.phases(step, owners)], expected)
+        storage = self.phases("storage-adapter", ["restore"])
+        self.assertEqual(storage[-1][1], "antfly-storage-kernel")
+        self.assertTrue(storage[-1][2].endswith("/table_reads.zig"))

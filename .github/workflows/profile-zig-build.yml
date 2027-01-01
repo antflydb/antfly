@@ -16,6 +16,11 @@ on:
         description: Baseline for restore-costs or operation-costs within the last 16 commits
         type: string
         default: HEAD^
+      operation_unit:
+        description: Limit operation-costs to a single changed consumer
+        type: choice
+        default: all
+        options: [all, runtime-unit-api_kernel, runtime-unit-storage-adapter, runtime-unit-serverless]
       test_filter:
         description: Optional literal test filter for capi-test or antfly-storage-owner-source-test
         type: string
@@ -80,7 +85,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        unit: ${{ fromJSON((inputs.step == 'operation-costs' || (inputs.step == 'remote-units' && inputs.optimize == 'fast')) && '["runtime-unit-storage-adapter","runtime-unit-serverless","runtime-unit-api_kernel"]' || '[""]') }}
+        unit: >-
+          ${{ fromJSON(
+            inputs.step == 'operation-costs' && inputs.operation_unit != 'all' && format('["{0}"]', inputs.operation_unit) ||
+            (inputs.step == 'operation-costs' || (inputs.step == 'remote-units' && inputs.optimize == 'fast')) && '["runtime-unit-storage-adapter","runtime-unit-serverless","runtime-unit-api_kernel"]' ||
+            '[""]'
+          ) }}
     env:
       PROFILE_UNIT: ${{ matrix.unit }}
     timeout-minutes: ${{ ((inputs.step == 'restore-costs' || inputs.step == 'operation-costs') || (matrix.unit != '' && inputs.time_report)) && 240 || 120 }}
@@ -182,6 +192,14 @@ jobs:
           fi
           python3 zig/tools/check_query_owner_cache.py --operations --linux-baseline \
             --report .benchmark-results/compile-costs/operation-cache.json
+      - name: Check coordinator boundaries and artifact page selection
+        if: ${{ inputs.step == 'operation-cache' }}
+        working-directory: zig
+        run: |
+          python3 tools/run_bounded_zig_build.py -- build \
+            backup-coordinator-test query-coordinator-test restore-coordinator-test antfly-serverless-ranking-test \
+            -Dtarget=x86_64-linux-gnu -Dcpu=baseline -Doptimize=debug -Dstrip=true \
+            -Dlocal-inference=false -Dmetal=false -Dcuda=false -Dsystem-blas=false -j1 --summary all
       - name: Compare stripped operation units with the selected baseline
         if: ${{ (inputs.step == 'restore-costs' || inputs.step == 'operation-costs') }}
         env:
