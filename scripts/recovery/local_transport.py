@@ -2432,8 +2432,24 @@ def statement_pages(case, name, unmatched):
         row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
     except (ValueError, RecursionError) as exc:
         raise ValueError(message) from exc
+    unmatched.remove(props[0])
+    return row
+
+
+def validate_statement_pages(records, cases):
+    """Validate the same physical page boundary during collection and offline audit."""
+    if not isinstance(records, dict) or records.keys() != set(cases):
+        raise ValueError("incomplete statement page evidence")
+    stores = set()
+    for name, row in records.items():
+        _check_statement_page(name, row, stores)
+
+
+def _check_statement_page(name, row, stores):
+    message = f"invalid statement page evidence for {name}"
     if (
-        not isinstance(row, dict)
+        name not in PAGE_CASES
+        or not isinstance(row, dict)
         or row.keys() != {"backend", "table", "instant", "groups", "boundary"}
         or row["backend"] != PAGE_CASES[name]
         or type(row["instant"]) is not int
@@ -2449,7 +2465,6 @@ def statement_pages(case, name, unmatched):
     ):
         raise ValueError(message)
     expected = [(node, group) for node in (4, 5, 6) for group in groups[-2:]]
-    stores = set()
     for item, pair in zip(boundary, expected, strict=True):
         if (
             not isinstance(item, list)
@@ -2462,8 +2477,6 @@ def statement_pages(case, name, unmatched):
         ):
             raise ValueError(message)
         stores.add(item[2])
-    unmatched.remove(props[0])
-    return row
 
 
 def _checkpoint_record(case, catalog, family, positions, vectors):
@@ -3155,6 +3168,8 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             raise ValueError(f"duplicate or misplaced {CASE_EVIDENCE[prefix]} evidence")
     if missing := expected - seen:
         raise ValueError(f"missing required tests: {sorted(missing)}")
+    if pages := expected & PAGE_CASES.keys():
+        validate_statement_pages(timings.get("statement_pages"), pages)
     if migrations := expected & migration.NODES.keys():
         migration.validate_migrations(
             timings.get("encryption_migrations"), selection=migrations

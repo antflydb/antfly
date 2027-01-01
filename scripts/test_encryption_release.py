@@ -1039,6 +1039,12 @@ def test_release_audit_rechecks_identical_byte_replacements(
         ("reused-enrollment", "reused QuePaxa enrollment inventory"),
         ("replayed-catalog", "invalid QuePaxa catalog snapshot rotation receipt"),
         ("missing-catalog", "incomplete QuePaxa catalog snapshot rotation"),
+        ("missing-archive", "inconsistent release inputs"),
+        ("partial-archive", "mismatched package evidence"),
+        ("missing-page", "incomplete statement page evidence"),
+        ("wrong-page-backend", "invalid statement page evidence"),
+        ("wrong-page-group", "invalid statement page evidence"),
+        ("reused-page-store", "invalid statement page evidence"),
         ("float-version", "inconsistent release inputs"),
     ],
 )
@@ -1087,6 +1093,26 @@ def test_release_audit_revalidates_pinned_evidence(release, change, reason):
         receipts[0]["cold_receipt_sha256"] = receipts[1]["receipt_sha256"]
     elif change == "missing-catalog":
         del report["catalog_rotation"][gate.local.CATALOG_SNAPSHOTS]
+    elif change == "missing-archive":
+        del report["verifier_archive"]
+    elif change == "partial-archive":
+        report["verifier_archive"]["passed"].pop()
+    elif change in (
+        "missing-page",
+        "wrong-page-backend",
+        "wrong-page-group",
+        "reused-page-store",
+    ):
+        pages = report["statement_paging"]["statement_pages"]
+        first, second = pages
+        if change == "missing-page":
+            del pages[first]
+        elif change == "wrong-page-backend":
+            pages[first]["backend"] = pages[second]["backend"]
+        elif change == "wrong-page-group":
+            pages[first]["boundary"][0][1] = pages[first]["groups"][0]
+        else:
+            pages[first]["boundary"][0][2] = pages[second]["boundary"][0][2]
     elif change == "float-version":
         report["version"] = 1.0
     # Re-pin after mutation so the digest gate cannot hide semantic failures.

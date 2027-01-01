@@ -955,6 +955,7 @@ def results(path, names, *, volume=False):
             )
         if name in local.PAGE_CASES:
             groups = list(range(local.PAGE_WIDTH + 1, 0, -1))
+            domain = 1000 if local.PAGE_CASES[name] == "raft" else 2000
             ET.SubElement(
                 ET.SubElement(case, "properties"),
                 "property",
@@ -966,7 +967,7 @@ def results(path, names, *, volume=False):
                         instant=1 << 64,
                         groups=groups,
                         boundary=[
-                            [node, group, f"{node * 100 + group:032x}"]
+                            [node, group, f"{domain + node * 100 + group:032x}"]
                             for node in (4, 5, 6)
                             for group in groups[-2:]
                         ],
@@ -7287,6 +7288,10 @@ def test_encryption_release_requires_executed_readers_and_scale():
         None,
         "wrong-binary",
         "absent-migration",
+        "pages-binary",
+        "proofs-binary",
+        "selected-proofs",
+        "selected-pages",
         "duplicate-case",
         "absent-reader",
         "replayed-evidence",
@@ -7380,6 +7385,8 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         *gate.rolling.CASES,
         *remote["passed"],
         *standby["passed"],
+        *sorted(local.expected_cases(local.VERIFIER_ARCHIVE)),
+        *sorted(local.PAGE_CASES),
         *sorted([local.COMPACTED_CATALOG_CASE, quepaxa_qualification.REBUILD_CASE]),
     ]
     for backend, focus in (
@@ -7531,6 +7538,8 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
             local.REMOTE_DOCUMENT_FOCUS: "remote",
             local.STANDBY_FOCUS: "standby",
             local.migration.TAKEOVER_FOCUS: "takeover",
+            local.VERIFIER_FOCUS: "proofs",
+            local.PAGE_FOCUS: "pages",
             local.COMPACTED_CATALOG_FOCUS: "catalog",
             local.RAFT_DERIVED_FOCUS: "raft-derived",
             local.QUEPAXA_DERIVED_FOCUS: "quepaxa-derived",
@@ -7552,7 +7561,7 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
         if fault == "selected-" + suite:
             package["selection"] = {"requested": passed}
 
-        if suite in ("raft-derived", "quepaxa-derived"):
+        if suite in ("pages", "proofs", "raft-derived", "quepaxa-derived"):
             return package
         if suite == "catalog":
             package["volume_recovery"] = {

@@ -333,6 +333,16 @@ def _enrollment(report, pins):
     rolling.validate_enrollments(report["quepaxa_enrollment"])
 
 
+def _verifier_archive(report, pins):
+    cases = local.expected_cases(local.VERIFIER_ARCHIVE)
+    require_matrix(report, f"local-loopback/{local.VERIFIER_FOCUS}", pins, cases)
+
+
+def _statement_pages(report, pins):
+    require_matrix(report, f"local-loopback/{local.PAGE_FOCUS}", pins, local.PAGE_CASES)
+    local.validate_statement_pages(report.get("statement_pages"), local.PAGE_CASES)
+
+
 def _catalog_rotation(report, pins):
     cases = {local.COMPACTED_CATALOG_CASE, quepaxa_qualification.REBUILD_CASE}
     require_matrix(
@@ -390,6 +400,8 @@ _DRILLS = (
     ("rolling_enrollment", rolling.FOCUS, _enrollment),
     ("remote_reads", local.REMOTE_DOCUMENT_FOCUS, _remote_reads),
     ("standby_promotion", local.STANDBY_FOCUS, _standby_promotion),
+    ("verifier_archive", local.VERIFIER_FOCUS, _verifier_archive),
+    ("statement_paging", local.PAGE_FOCUS, _statement_pages),
     ("catalog_rotation", local.COMPACTED_CATALOG_FOCUS, _catalog_rotation),
     _derived_drill(local.RAFT_DERIVED_FOCUS, "Raft"),
     _derived_drill(local.QUEPAXA_DERIVED_FOCUS, "QuePaxa"),
