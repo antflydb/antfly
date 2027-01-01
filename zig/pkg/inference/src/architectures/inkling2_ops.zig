@@ -200,8 +200,9 @@ pub const Model = struct {
     /// How the attention projections (`Layer.projections` and `Layer.out`)
     /// are stored on the device (`LoadOptions.attention_format`).
     attention_format: ops.DenseWeightFormat = .bf16,
-    /// How `unembed` is stored: BF16, or the GGUF's Q8_0 (no greedy head
-    /// and no DSpark drafter then).
+    /// How `unembed` is stored: BF16, packed for F32 outputs where the
+    /// backend packs it (`.bf16_packed`, `unpadded_vocab_size` rows; the
+    /// greedy head's exact copy), or the GGUF's Q8_0 (no greedy head then).
     unembed_format: ops.DenseWeightFormat = .bf16,
     final_norm: CT,
     output_query: CT,
@@ -316,8 +317,22 @@ pub const Model = struct {
             },
         }
         errdefer cb.free(self.unembed);
-        if (self.unembed_format == .bf16)
-            self.greedy_head = try cb.prepareGreedyHead(&.{ .weight = self.unembed, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size });
+        if (self.unembed_format == .bf16) {
+            // Where the backend packs the head for F32 outputs, the packed
+            // rows are the greedy head's exact copy and serve every logits
+            // projection, and the BF16 rows go: one copy of the vocabulary
+            // matrix on the device instead of two (about 885 MiB).
+            if (try cb.denseBf16Pack(&.{ .weight = self.unembed, .rows = text.unpadded_vocab_size, .cols = text.hidden_size, .f32_output = true })) |head| {
+                if (try cb.prepareGreedyHead(&.{ .weight = head, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size, .rows = self.unembed })) {
+                    cb.free(self.unembed);
+                    self.unembed = head;
+                    self.unembed_format = .bf16_packed;
+                    self.greedy_head = true;
+                } else cb.free(head);
+            }
+            if (!self.greedy_head)
+                self.greedy_head = try cb.prepareGreedyHead(&.{ .weight = self.unembed, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size });
+        }
         self.embed_norm = try uploadBf16(cb, try source.endpointBf16(arena, .embed_norm), 1, hidden);
         errdefer cb.free(self.embed_norm);
         self.final_norm = try uploadBf16(cb, try source.endpointBf16(arena, .final_norm), 1, hidden);
@@ -345,6 +360,10 @@ pub const Model = struct {
             _ = scratch.reset(.retain_capacity);
         }
         if (adapter) |a| if (merged.count != a.targetCount()) return error.InvalidAdapterConfig;
+        // The BF16 rows freed after packing (the head, the attention
+        // projections) went to the backend's temporary cache, where no
+        // request's temporaries fit them.
+        try cb.trimTemporaries();
         return self;
     }
 
@@ -730,11 +749,9 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, arena: std
     layer.down = try Experts.load(cb, allocator, try source.experts(index, .w2, &down_held), text.n_routed_experts);
     errdefer layer.down.deinit(cb);
     // The backend's tile order for routed projections of many rows (a
-    // prompt's), as the resident decoder packs them at load
-    // (`ANTFLY_INKLING2_OPS_TILED_EXPERTS=0` keeps the checkpoint order).
-    const tiled = @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INKLING2_OPS_TILED_EXPERTS", true);
-    if (tiled) _ = try cb.prepareBlockScaledExperts(&.{ .values = layer.gate_up.values, .scales = layer.gate_up.scales, .format = layer.format, .in_width = text.hidden_size, .out_width = 2 * @as(u32, text.intermediate_size), .experts = text.n_routed_experts });
-    if (tiled) _ = try cb.prepareBlockScaledExperts(&.{ .values = layer.down.values, .scales = layer.down.scales, .format = layer.format, .in_width = text.intermediate_size, .out_width = text.hidden_size, .experts = text.n_routed_experts });
+    // prompt's), as the resident decoder packs them at load.
+    _ = try cb.prepareBlockScaledExperts(&.{ .values = layer.gate_up.values, .scales = layer.gate_up.scales, .format = layer.format, .in_width = text.hidden_size, .out_width = 2 * @as(u32, text.intermediate_size), .experts = text.n_routed_experts });
+    _ = try cb.prepareBlockScaledExperts(&.{ .values = layer.down.values, .scales = layer.down.scales, .format = layer.format, .in_width = text.intermediate_size, .out_width = text.hidden_size, .experts = text.n_routed_experts });
     layer.owned = try owned.toOwnedSlice(allocator);
     return layer;
 }
@@ -1736,7 +1753,7 @@ const Step = struct {
             self.adopt(ordinal, 1, result.next_value_history);
             Profile.mark(self.cb, .attention);
             _ = memory_site.enterSite(.projections);
-            const out = try self.linearAs(heads_out, layer.out, q_width, hidden_width, false, self.model.attention_format);
+            const out = try self.linearAs(heads_out, layer.out, q_width, self.hidden(), false, self.model.attention_format);
             Profile.mark(self.cb, .output);
             return out;
         }
@@ -1773,7 +1790,7 @@ const Step = struct {
             self.adopt(ordinal, 1, result.next_value_history);
             try self.copyRowsOf(heads_out, row_index, result.output, 0, 1, q_width);
         }
-        return self.linearAs(heads_out, layer.out, q_width, hidden_width, false, self.model.attention_format);
+        return self.linearAs(heads_out, layer.out, q_width, self.hidden(), false, self.model.attention_format);
     }
 
     /// Attention of a batched step: each lane's row with its own position,

@@ -161,6 +161,74 @@ comptime {
     if (@sizeOf(Params) != 136) @compileError("paged relative attention ABI mismatch");
 }
 
+/// `Module.replayPlan` for a device that does (`tuned`) or does not run
+/// the shared decode program.
+fn replayRange(q: Query, range: Range, table_pages: usize, tuned: bool) ?Replayed {
+    if (q.rows != 1 or q.start < 3 or range.page_tokens == 0 or range.visible_end != @as(usize, q.start) + 1) return null;
+    if (q.window == 0 and range.first_page != 0) return null;
+    if (table_pages < range.page_count) return null;
+    const end = std.math.mul(usize, table_pages, range.page_tokens) catch return null;
+    if (end < range.visible_end or end > std.math.maxInt(u32)) return null;
+    var query = q;
+    query.start = @intCast(end - 1);
+    var replay = range;
+    replay.visible_end = end;
+    const shared = tuned and sharedDecodePosition(query.start, true) and range.page_tokens == 16 and
+        q.q_heads / q.kv_heads == 3 and (q.window == 0 or q.window == shared_decode_window);
+    if (q.window != 0 and shared) {
+        replay.visible_start = end - 1 - q.window;
+        replay.first_page = replay.visible_start / range.page_tokens;
+        replay.page_count = (end - 1) / range.page_tokens + 1 - replay.first_page;
+    } else {
+        // Past the window only the shared program takes a replayed
+        // position (`run`).
+        if (range.visible_start != 0) return null;
+        replay.page_count = table_pages;
+    }
+    _ = plan(query, replay.visible_start, replay.visible_end) catch return null;
+    return .{ .query = query, .range = replay };
+}
+
+test "a windowed decode step records the same replayed launch before and past its window" {
+    const table_pages = 2240; // 35,840 tokens
+    const at = struct {
+        fn step(position: u32, window: u32) Replayed {
+            const visible_start: usize = if (window == 0) 0 else position -| window;
+            const first_page = visible_start / 16;
+            const range: Range = .{
+                .first_page = first_page,
+                .page_count = position / 16 + 1 - first_page,
+                .physical_pages = 4096,
+                .page_tokens = 16,
+                .visible_start = visible_start,
+                .visible_end = position + 1,
+            };
+            const q: Query = .{ .rows = 1, .start = position, .q_heads = 24, .kv_heads = 8, .window = window, .relative_extent = 1024, .score_scale = 0.088 };
+            return replayRange(q, range, table_pages, true).?;
+        }
+    }.step;
+    for ([_]u32{ 0, shared_decode_window }) |window| {
+        const first = at(600, window);
+        for ([_]u32{ 1023, 1024, 1025, 1039, 1040, 3858, 3859, 35_223 }) |position| {
+            const later = at(position, window);
+            try std.testing.expectEqual(first.query.start, later.query.start);
+            try std.testing.expectEqual(first.range, later.range);
+            // The window the kernels derive from the position lies inside
+            // the replayed table bound.
+            const origin = (position - @min(position, window)) / 16;
+            try std.testing.expect(position / 16 - origin < later.range.page_count);
+        }
+    }
+    // Without the shared program only steps before the window replay.
+    const before: Range = .{ .first_page = 0, .page_count = 38, .physical_pages = 4096, .page_tokens = 16, .visible_start = 0, .visible_end = 601 };
+    const q: Query = .{ .rows = 1, .start = 600, .q_heads = 24, .kv_heads = 8, .window = 1024, .relative_extent = 1024, .score_scale = 0.088 };
+    try std.testing.expect(replayRange(q, before, table_pages, false) != null);
+    const past: Range = .{ .first_page = 177, .page_count = 65, .physical_pages = 4096, .page_tokens = 16, .visible_start = 2835, .visible_end = 3860 };
+    var deep = q;
+    deep.start = 3859;
+    try std.testing.expect(replayRange(deep, past, table_pages, false) == null);
+}
+
 pub const Module = struct {
     program: Program = .{},
     use_serial_chunks: bool = false,
@@ -184,29 +252,15 @@ pub const Module = struct {
     /// the page table, `table_pages` long, as
     /// `hybrid_paged_kv.Cache.replayBinding` plans from its capture bound,
     /// so every step reading the same table launches the same grid, splits
-    /// and scratch. Past the window the shared program derives the first
-    /// page from the position too. Null where `run` would refuse a replayed
-    /// launch.
+    /// and scratch. A windowed layer on the shared program derives its live
+    /// keys and the window's first page from the position, so its range is
+    /// the window ending at the table's end, not the step's own window: the
+    /// step's window start and first page would be baked into the launch and
+    /// past the window no two steps would record alike. Null where `run`
+    /// would refuse a replayed launch.
     pub fn replayPlan(self: *const Module, ctx: *const Context, q: Query, range: Range, table_pages: usize) ?Replayed {
-        if (q.rows != 1 or q.start < 3 or range.page_tokens == 0 or range.visible_end != @as(usize, q.start) + 1) return null;
-        if (q.window == 0 and range.first_page != 0) return null;
-        if (table_pages < range.page_count) return null;
-        const end = std.math.mul(usize, range.first_page + table_pages, range.page_tokens) catch return null;
-        if (end < range.visible_end or end > std.math.maxInt(u32)) return null;
-        var query = q;
-        query.start = @intCast(end - 1);
-        var replay = range;
-        replay.visible_end = end;
-        replay.page_count = table_pages;
-        if (range.visible_start != 0) {
-            // Past the window only the shared program takes a replayed
-            // position (`run`).
-            const tuned = !self.use_serial_chunks and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
-            if (!tuned or !sharedDecodePosition(query.start, true) or range.page_tokens != 16 or
-                q.q_heads / q.kv_heads != 3 or (q.window != 0 and q.window != shared_decode_window)) return null;
-        }
-        _ = plan(query, replay.visible_start, replay.visible_end) catch return null;
-        return .{ .query = query, .range = replay };
+        const tuned = !self.use_serial_chunks and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
+        return replayRange(q, range, table_pages, tuned);
     }
 
     pub fn appendReplay(self: *Module, ctx: *Context, binding: cache.StagedView, positions: DeviceBuffer, ids: DeviceBuffer, source: cache.Planes, kv_heads: u32, window: u32) !void {

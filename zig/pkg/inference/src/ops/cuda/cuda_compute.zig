@@ -3535,6 +3535,11 @@ pub const CudaCompute = struct {
     /// rows and the coarse shortlist over them, by weight tensor.
     greedy_head_matvec: @import("dense_bf16_matvec.zig").Module = .{},
     greedy_heads: std.ArrayList(GreedyHead) = .empty,
+    /// BF16 rows restored from packed weights that a wide call asked to
+    /// keep (`Bf16LinearRequest.restored`), by weight and row range.
+    restored_rows: std.ArrayList(RestoredRows) = .empty,
+    /// Where kept restorations live (`RestoreSpace`).
+    restore_space: RestoreSpace = .{},
     /// Residual stack depth mix and sums behind `residualDepthMix`/`residualSum3`.
     residual_mix: @import("residual_block_mix_bf16.zig").Module = .{},
     /// Row-count-invariant BF16 projections of one to eight rows.
@@ -5849,6 +5854,9 @@ pub const CudaCompute = struct {
         @import("plan_pins.zig").deinit(self);
         @import("plan_frame.zig").deinit(self);
         releaseKvStatePool(self);
+        freeRestoredRows(self);
+        self.restored_rows.deinit(self.allocator);
+        self.restore_space.deinit(&self.ctx);
         if (self.rms_q8_ring.ptr != 0) releaseDeviceBuffer(self, &self.rms_q8_ring);
         if (self.activation_mul_q8_mirror.ptr != 0) releaseDeviceBuffer(self, &self.activation_mul_q8_mirror);
         var step_weights = self.gated_delta_step_weights.valueIterator();
@@ -16514,6 +16522,8 @@ fn freeTensorWithCleanup(ctx: *anyopaque, tensor: CT, cleanup: @import("../../ex
     const previous_references = cuda_tensor.resident_references.fetchSub(1, .acq_rel);
     std.debug.assert(previous_references > 0);
     if (previous_references != 1) return;
+    // Kept restorations name their weight by address.
+    if (cuda_tensor.packed_bf16 != null and self.restored_rows.items.len != 0) freeRestoredRows(self);
     const parent = cuda_tensor.resident_parent;
     cuda_tensor.resident_parent = null;
     if (parent) |owner| freeTensorWithCleanup(ctx, owner, cleanup);
@@ -30031,6 +30041,7 @@ fn packedBf16Linear(self: *CudaCompute, request: *const ops.Bf16LinearRequest) !
     const matvec = @import("dense_bf16_matvec.zig");
     const weight = tensorFromCt(request.weight);
     const shape = weight.packed_bf16 orelse return error.InvalidShape;
+    if (shape.lanes == 32) return packedF32Linear(self, request, shape);
     if (request.bias != null or request.activation != .none or request.softcap > 0 or request.f32_output) return null;
     if (request.in_width != shape.k) return error.InvalidShape;
     const first = request.weight_first_row;
@@ -30041,6 +30052,7 @@ fn packedBf16Linear(self: *CudaCompute, request: *const ops.Bf16LinearRequest) !
     if (segmented and (request.segment_third == null or ends[0] == 0 or ends[0] > ends[1] or ends[1] >= request.out_width)) return error.InvalidShape;
     const inputs = [3]CT{ request.input, request.segment_second orelse request.input, request.segment_third orelse request.input };
     const rows: usize = request.rows;
+    if (rows <= matvec.max_packed_rows) freeRestoredRows(self);
     var output = try bf16Output(self, request.rows, request.out_width, false);
     defer output.deinit();
     const module = &self.greedy_head_matvec;
@@ -30069,10 +30081,27 @@ fn packedBf16Linear(self: *CudaCompute, request: *const ops.Bf16LinearRequest) !
                 if (!try module.tryRunPackedRows(&self.ctx, plane_out, input, matrix, first + begin, cols, @intCast(rows))) return error.UnsupportedOperation;
             } else {
                 const blas = if (self.cublaslt) |*value| value else return error.UnsupportedOperation;
-                var restored = try allocDeviceBuffer(self, @as(usize, cols) * shape.k * 2);
-                defer releaseDeviceBuffer(self, &restored);
-                try module.restoreLosslessBf16(&self.ctx, restored, matrix, first + begin, cols);
-                try rowConsistentBf16Matmul(self, blas, plane_out, input, restored, cublasLtWorkspace(self), rows, shape.k, cols, false, cols);
+                const bytes = @as(usize, cols) * shape.k * 2;
+                var entry: RestoredRows = takeRestoredRows(self, weight, first + begin, cols) orelse fresh: {
+                    var made: RestoredRows = .{ .weight = weight, .first_row = first + begin, .rows = cols, .buffer = undefined, .owned = false };
+                    made.buffer = if (request.restored == .keep)
+                        (self.restore_space.take(&self.ctx, bytes, self.restored_rows.items.len == 0) catch null) orelse owned: {
+                            made.owned = true;
+                            break :owned try allocDeviceBuffer(self, bytes);
+                        }
+                    else
+                        try self.restore_space.scratch(&self.ctx, bytes);
+                    errdefer if (made.owned) releaseDeviceBuffer(self, &made.buffer);
+                    try module.restoreLosslessBf16(&self.ctx, made.buffer, matrix, first + begin, cols);
+                    break :fresh made;
+                };
+                var kept = false;
+                defer if (!kept and entry.owned) releaseDeviceBuffer(self, &entry.buffer);
+                try rowConsistentBf16Matmul(self, blas, plane_out, input, entry.buffer, cublasLtWorkspace(self), rows, shape.k, cols, false, cols);
+                if (request.restored == .keep) {
+                    try self.restored_rows.append(self.allocator, entry);
+                    kept = true;
+                }
             }
             begin = end;
         }
@@ -30081,6 +30110,127 @@ fn packedBf16Linear(self: *CudaCompute, request: *const ops.Bf16LinearRequest) !
     const result = output.intoTensor();
     tensorFromCt(result).dtype = .bf16;
     return result;
+}
+
+/// `bf16Linear` over a weight packed for F32 outputs (a vocabulary head,
+/// `DenseBf16PackRequest.f32_output`): each row one packed F32 matvec, so
+/// every row has its one-row bits at any row count, then the softcap, or
+/// BF16 outputs rounded from the F32 ones. No bias, activation, planes,
+/// segments or row slices.
+fn packedF32Linear(self: *CudaCompute, request: *const ops.Bf16LinearRequest, shape: PackedBf16Shape) !?CT {
+    const matvec = @import("dense_bf16_matvec.zig");
+    if (request.bias != null or request.activation != .none or request.plane_ends.len != 0 or request.weight_first_row != 0 or
+        request.segment_second != null or request.segment_third != null or (request.softcap > 0 and !request.f32_output)) return null;
+    if (request.in_width != shape.k or request.out_width > shape.n) return error.InvalidShape;
+    const weight = tensorFromCt(request.weight);
+    const matrix: matvec.Packed = .{ .storage = weight.buffer, .k = shape.k, .n = shape.n, .lanes_per_row = shape.lanes, .mode = .lossless_bf16 };
+    const rows: usize = request.rows;
+    const out: usize = request.out_width;
+    const input = tensorFromCt(request.input).buffer;
+    const row_bytes = @as(usize, shape.k) * 2;
+    if (input.len < rows * row_bytes) return error.InvalidShape;
+    var output = try bf16Output(self, request.rows, request.out_width, request.f32_output);
+    defer output.deinit();
+    // BF16 outputs are rounded from F32 rows held like an output, so a
+    // planned forward places them in its arena.
+    var staged: ?OwnedF32Output = if (request.f32_output) null else try bf16Output(self, request.rows, request.out_width, true);
+    defer if (staged) |*owned| owned.deinit();
+    const f32_rows = if (staged) |owned| owned.buffer else output.buffer;
+    for (0..rows) |row| {
+        const dst = try f32_rows.borrowRange(row * out * 4, out * 4);
+        if (!try self.greedy_head_matvec.tryRunPacked(&self.ctx, dst, try input.borrowRange(row * row_bytes, row_bytes), matrix, 0, request.out_width, .f32))
+            return error.UnsupportedOperation;
+    }
+    if (request.f32_output) {
+        if (request.softcap > 0) try self.residual_mix.softcap(&self.ctx, output.buffer, @intCast(rows * out), request.softcap);
+    } else {
+        try self.kernels.launchF32ToBf16(&self.ctx, output.buffer, staged.?.buffer, rows * out);
+    }
+    const result = output.intoTensor();
+    if (!request.f32_output) tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
+const RestoredRows = struct {
+    weight: *CudaTensor,
+    first_row: u32,
+    rows: u32,
+    buffer: buffer_mod.DeviceBuffer,
+    /// A temporary of its own, not a range of `RestoreSpace.kept`.
+    owned: bool,
+};
+
+/// Device storage for restored packed rows. A call that keeps none
+/// restores into `scratch`, one buffer every such call reuses in stream
+/// order (the projection reading it is queued before the next restore).
+/// Kept restorations take consecutive ranges of `kept`, which is sized by
+/// what the previous forward kept: a forward that keeps more takes
+/// temporaries for the rest and the next one finds `kept` grown to fit.
+/// Both stay allocated for the model's life, so a wide append allocates
+/// nothing for its restorations.
+const RestoreSpace = struct {
+    scratch_buffer: buffer_mod.DeviceBuffer = .{},
+    kept: buffer_mod.DeviceBuffer = .{},
+    used: usize = 0,
+    /// Bytes the current forward has kept, fitting or not.
+    wanted: usize = 0,
+
+    fn scratch(self: *RestoreSpace, ctx: *context_mod.CudaContext, bytes: usize) !buffer_mod.DeviceBuffer {
+        if (self.scratch_buffer.len < bytes) {
+            // Queued projections may still read the smaller buffer.
+            try ctx.synchronize();
+            self.scratch_buffer.free(ctx);
+            self.scratch_buffer = try buffer_mod.DeviceBuffer.allocWithPurpose(ctx, bytes, .command_workspace);
+        }
+        return self.scratch_buffer.borrowRange(0, bytes);
+    }
+
+    /// A range of `kept`, or null when the forward has outgrown it. `first`:
+    /// nothing is kept, so a new forward starts at the front.
+    fn take(self: *RestoreSpace, ctx: *context_mod.CudaContext, bytes: usize, first: bool) !?buffer_mod.DeviceBuffer {
+        if (first) {
+            if (self.wanted > self.kept.len) {
+                try ctx.synchronize();
+                self.kept.free(ctx);
+                self.kept = try buffer_mod.DeviceBuffer.allocWithPurpose(ctx, self.wanted, .command_workspace);
+            }
+            self.used = 0;
+            self.wanted = 0;
+        }
+        const aligned = std.mem.alignForward(usize, bytes, buffer_mod.DeviceBuffer.allocation_alignment);
+        self.wanted += aligned;
+        if (self.kept.len - self.used < aligned) return null;
+        defer self.used += aligned;
+        return try self.kept.borrowRange(self.used, bytes);
+    }
+
+    fn deinit(self: *RestoreSpace, ctx: *context_mod.CudaContext) void {
+        self.scratch_buffer.free(ctx);
+        self.kept.free(ctx);
+        self.* = .{};
+    }
+};
+
+/// The kept restoration of `rows` weight rows from `first_row`, now the
+/// caller's to keep again or release.
+fn takeRestoredRows(self: *CudaCompute, weight: *CudaTensor, first_row: u32, rows: u32) ?RestoredRows {
+    for (self.restored_rows.items, 0..) |entry, index| {
+        if (entry.weight == weight and entry.first_row == first_row and entry.rows == rows)
+            return self.restored_rows.swapRemove(index);
+    }
+    return null;
+}
+
+fn freeRestoredRows(self: *CudaCompute) void {
+    for (self.restored_rows.items) |*entry| if (entry.owned) releaseDeviceBuffer(self, &entry.buffer);
+    self.restored_rows.clearRetainingCapacity();
+}
+
+/// `ComputeBackend.trimTemporaries`: every idle cached temporary.
+fn trimTemporariesOp(ctx: *anyopaque) anyerror!void {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.ctx.debug_graph_capture_active or self.execution_scope != null) return;
+    try trimTemporaryCache(self, 0);
 }
 
 /// A zeroed BF16 tensor by a device fill on the stream: no host buffer, no
@@ -30108,7 +30258,7 @@ fn zerosBf16Op(ctx: *anyopaque, rows: u32, cols: u32) anyerror!?CT {
 fn denseBf16PackOp(ctx: *anyopaque, request: *const ops.DenseBf16PackRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const weight = tensorFromCt(request.weight);
-    var matrix = try self.greedy_head_matvec.tryPack(&self.ctx, weight.buffer, request.cols, request.rows, .bf16);
+    var matrix = try self.greedy_head_matvec.tryPack(&self.ctx, weight.buffer, request.cols, request.rows, if (request.f32_output) .f32 else .bf16);
     if (matrix.storage.ptr == 0) return null;
     errdefer matrix.deinit(&self.ctx);
     const shape = try self.allocator.alloc(i64, 2);
@@ -30205,6 +30355,7 @@ const GreedyHead = struct {
     fn deinit(self: *GreedyHead, ctx: *context_mod.CudaContext) void {
         self.workspace.free(ctx);
         self.shortlist.deinit(ctx);
+        // A weight packed for F32 outputs lends its storage (borrowed).
         self.exact.deinit(ctx);
     }
 };
@@ -30213,12 +30364,18 @@ fn prepareGreedyHeadOp(ctx: *anyopaque, request: *const ops.PrepareGreedyHeadReq
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const weight = tensorFromCt(request.weight);
     for (self.greedy_heads.items) |head| if (head.weight == weight) return true;
-    if (weight.buffer.len < @as(usize, request.out_width) * request.in_width * 2) return error.InvalidShape;
     const matvec = &self.greedy_head_matvec;
-    var exact = try matvec.tryPack(&self.ctx, weight.buffer, request.in_width, request.out_width, .f32);
+    // A weight packed for F32 outputs is the exact copy; the shortlist is
+    // made from its BF16 rows.
+    const rows = if (weight.packed_bf16 != null) tensorFromCt(request.rows orelse return false).buffer else weight.buffer;
+    if (rows.len < @as(usize, request.out_width) * request.in_width * 2) return error.InvalidShape;
+    var exact = if (weight.packed_bf16) |shape| lent: {
+        if (shape.lanes != 32 or shape.k != request.in_width or shape.n != request.out_width) return false;
+        break :lent @import("dense_bf16_matvec.zig").Packed{ .storage = try weight.buffer.borrowRange(0, weight.buffer.len), .k = shape.k, .n = shape.n, .lanes_per_row = shape.lanes };
+    } else try matvec.tryPack(&self.ctx, weight.buffer, request.in_width, request.out_width, .f32);
     if (exact.storage.ptr == 0) return false;
     errdefer exact.deinit(&self.ctx);
-    var shortlist = try matvec.tryPrepareShortlist(&self.ctx, weight.buffer, exact);
+    var shortlist = try matvec.tryPrepareShortlist(&self.ctx, rows, exact);
     if (shortlist.rows == 0) {
         exact.deinit(&self.ctx);
         return false;
@@ -36891,6 +37048,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .denseQ8FromBlocks = &denseQ8FromBlocksOp,
     .denseBf16Pack = &denseBf16PackOp,
     .zerosBf16 = &zerosBf16Op,
+    .trimTemporaries = &trimTemporariesOp,
     .prepareGreedyHead = &prepareGreedyHeadOp,
     .greedyHead = &greedyHeadOp,
     .elementView = &elementViewOp,
@@ -64584,4 +64742,122 @@ test "CUDA elementView of a view is a view of the root allocation" {
     // The row is the root's elements 192 .. 255; its parent is the root.
     try std.testing.expect(tensorFromCt(row).resident_parent == root_tensor);
     try std.testing.expectEqual(root_tensor.buffer.ptr + 192 * 2, tensorFromCt(row).buffer.ptr);
+}
+
+test "CUDA head packed for F32 outputs serves logits with one-row bits and is the greedy head's exact copy" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.init(a);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const k: u32 = 2304;
+    const n: u32 = 32772;
+    const rows: u32 = 3;
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const weight_bits = try a.alloc(u16, @as(usize, n) * k);
+    defer a.free(weight_bits);
+    for (weight_bits) |*v| v.* = @truncate(@as(u32, @bitCast(prng.random().floatNorm(f32) * 0.02)) >> 16);
+    const input_bits = try a.alloc(u16, @as(usize, rows) * k);
+    defer a.free(input_bits);
+    for (input_bits) |*v| v.* = @truncate(@as(u32, @bitCast(prng.random().floatNorm(f32))) >> 16);
+    const raw = (try cb.fromConstantBytes(std.mem.sliceAsBytes(weight_bits), .i16, &.{ n, k })) orelse return error.SkipZigTest;
+    const head = (try cb.denseBf16Pack(&.{ .weight = raw, .rows = n, .cols = k, .f32_output = true })) orelse {
+        cb.free(raw);
+        return error.SkipZigTest;
+    };
+    defer cb.free(head);
+    const prepared = try cb.prepareGreedyHead(&.{ .weight = head, .in_width = k, .out_width = n, .rows = raw });
+    // The BF16 rows are read only while preparing.
+    cb.free(raw);
+    try std.testing.expect(prepared);
+    const input = (try cb.fromConstantBytes(std.mem.sliceAsBytes(input_bits), .i16, &.{ rows, k })) orelse return error.SkipZigTest;
+    defer cb.free(input);
+    const all = (try cb.bf16Linear(&.{ .input = input, .weight = head, .weight_format = .bf16_packed, .rows = rows, .in_width = k, .out_width = n, .f32_output = true })) orelse return error.SkipZigTest;
+    defer cb.free(all);
+    const values = try cb.toFloat32(all, a);
+    defer a.free(values);
+    const rounded = (try cb.bf16Linear(&.{ .input = input, .weight = head, .weight_format = .bf16_packed, .rows = rows, .in_width = k, .out_width = n })) orelse return error.SkipZigTest;
+    defer cb.free(rounded);
+    const rounded_values = try cb.toFloat32(rounded, a);
+    defer a.free(rounded_values);
+    const bf16 = struct {
+        fn value(bits: u16) f64 {
+            return @as(f32, @bitCast(@as(u32, bits) << 16));
+        }
+    }.value;
+    for (0..rows) |row| {
+        const one = (try cb.elementView(&.{ .tensor = input, .first = row * k, .rows = 1, .cols = k })) orelse return error.SkipZigTest;
+        defer cb.free(one);
+        const single = (try cb.bf16Linear(&.{ .input = one, .weight = head, .weight_format = .bf16_packed, .rows = 1, .in_width = k, .out_width = n, .f32_output = true })) orelse return error.SkipZigTest;
+        defer cb.free(single);
+        const single_values = try cb.toFloat32(single, a);
+        defer a.free(single_values);
+        // Every row has its one-row bits.
+        try std.testing.expectEqualSlices(u32, @ptrCast(single_values), @ptrCast(values[row * n ..][0..n]));
+        var best: u32 = 0;
+        for (0..n) |col| {
+            const got = values[row * n + col];
+            if (got > values[row * n + best]) best = @intCast(col);
+            try std.testing.expectEqual(f32ToBf16BitsRoundNearestEven(got), f32ToBf16BitsRoundNearestEven(rounded_values[row * n + col]));
+            if (col % 997 != 0) continue;
+            var dot: f64 = 0;
+            for (0..k) |i| dot += bf16(input_bits[row * k + i]) * bf16(weight_bits[col * k + i]);
+            try std.testing.expectApproxEqAbs(dot, got, 1e-3);
+        }
+        const ids = (try cb.greedyHead(&.{ .input = one, .weight = head, .rows = 1, .in_width = k, .out_width = n, .softcap = 30 }, a)) orelse return error.SkipZigTest;
+        defer a.free(ids);
+        try std.testing.expectEqual(best, ids[0]);
+    }
+}
+
+test "CUDA wide packed BF16 projections keep a restoration across calls with unchanged outputs" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.init(a);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const k: u32 = 2304;
+    const n: u32 = 1024;
+    const rows: u32 = 16;
+    var prng = std.Random.DefaultPrng.init(0x1b2c);
+    const weight_bits = try a.alloc(u16, @as(usize, n) * k);
+    defer a.free(weight_bits);
+    for (weight_bits) |*v| v.* = @truncate(@as(u32, @bitCast(prng.random().floatNorm(f32) * 0.02)) >> 16);
+    const input_bits = try a.alloc(u16, @as(usize, rows) * k);
+    defer a.free(input_bits);
+    for (input_bits) |*v| v.* = @truncate(@as(u32, @bitCast(prng.random().floatNorm(f32))) >> 16);
+    const raw = (try cb.fromConstantBytes(std.mem.sliceAsBytes(weight_bits), .i16, &.{ n, k })) orelse return error.SkipZigTest;
+    defer cb.free(raw);
+    const weight = (try cb.denseBf16Pack(&.{ .weight = raw, .rows = n, .cols = k })) orelse return error.SkipZigTest;
+    defer cb.free(weight);
+    const input = (try cb.fromConstantBytes(std.mem.sliceAsBytes(input_bits), .i16, &.{ rows, k })) orelse return error.SkipZigTest;
+    defer cb.free(input);
+    const planes = [_]u32{ 512, n };
+    var outputs: [3][]f32 = undefined;
+    for ([_]ops.RestoredRows{ .none, .keep, .last }, 0..) |restored, index| {
+        const out = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .weight_format = .bf16_packed, .rows = rows, .in_width = k, .out_width = n, .plane_ends = &planes, .restored = restored })) orelse return error.SkipZigTest;
+        defer cb.free(out);
+        outputs[index] = try cb.toFloat32(out, a);
+        // `.keep` keeps both planes' restorations; `.last` frees them.
+        try std.testing.expectEqual(@as(usize, if (restored == .keep) 2 else 0), compute.restored_rows.items.len);
+    }
+    defer for (outputs) |values| a.free(values);
+    try std.testing.expectEqualSlices(f32, outputs[0], outputs[1]);
+    try std.testing.expectEqualSlices(f32, outputs[0], outputs[2]);
+    // A narrow call frees whatever an interrupted forward kept.
+    const kept = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .weight_format = .bf16_packed, .rows = rows, .in_width = k, .out_width = n, .plane_ends = &planes, .restored = .keep })) orelse return error.SkipZigTest;
+    cb.free(kept);
+    try std.testing.expectEqual(@as(usize, 2), compute.restored_rows.items.len);
+    const one = try cb.elementView(&.{ .tensor = input, .first = 0, .rows = 1, .cols = k });
+    defer if (one) |t| cb.free(t);
+    const narrow = (try cb.bf16Linear(&.{ .input = one orelse return error.SkipZigTest, .weight = weight, .weight_format = .bf16_packed, .rows = 1, .in_width = k, .out_width = n })) orelse return error.SkipZigTest;
+    cb.free(narrow);
+    try std.testing.expectEqual(@as(usize, 0), compute.restored_rows.items.len);
+    // Two kept forwards: the second takes the kept space the first sized.
+    for (0..2) |_| {
+        const again = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .weight_format = .bf16_packed, .rows = rows, .in_width = k, .out_width = n, .plane_ends = &planes, .restored = .keep })) orelse return error.SkipZigTest;
+        cb.free(again);
+        const last = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .weight_format = .bf16_packed, .rows = rows, .in_width = k, .out_width = n, .plane_ends = &planes, .restored = .last })) orelse return error.SkipZigTest;
+        cb.free(last);
+    }
 }

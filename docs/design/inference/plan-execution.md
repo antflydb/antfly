@@ -3382,6 +3382,148 @@ the restore kernels take 20.7 and 20.9 ms. A synchronized profile shows
 another 20 to 30 ms there, which is its per-launch synchronization over
 the restore's extra launches, not host work.
 
+#### Decode past the window relaunches, one head copy, no kept restorations, 2027-01-01
+
+All rows are planned (plan path), GB10, ReleaseFast. Served rows are the
+ops session through `reference.sh depth` (64 tokens, medians of three
+requests). In each table the arms are interleaved in one exclusive
+priority hold on a quiet GPU.
+
+**Decode past the window relaunched nothing.** At 3,859 tokens a planned
+decode relaunched 0 of 186 frames, because the fingerprint changed every
+step. Cause (read in code, confirmed by the fix):
+`paged_relative_attention.replayPlan` kept the step's own `visible_start`
+and `first_page` for a windowed layer, and `run` writes both into the
+launch arguments. Past the window `visible_start` moves every step and
+`first_page` every page (with it the capture bound `query_start`). The
+shared decode program ignores both under replay: it derives the live keys
+and the window's first page from the device position. Fix (5c390d2eaa):
+a windowed layer on the shared program replays the window that ends at the
+page table's end, as `hybrid_paged_kv.Cache.replayBinding` plans from its
+capture bound. Every step now records one launch (8 splits, key tile 128)
+before and past the window. Test: `a windowed decode step records the same
+replayed launch before and past its window`.
+
+| CLI, 64 tokens | Relaunched frames | Decode tok/s |
+| --- | ---: | ---: |
+| 3,859 tokens, before | 0 of 186 | 30.1 / 30.2 |
+| 3,859 tokens, after | 168 of 186 | 32.9 / 33.1 |
+| 35,224 tokens, after | 168 | not timed (another tenant benchmarked outside the lock) |
+
+The planned texts at 3,859 and 35,224 tokens are identical to the eager
+run's (`generate` with and without `--plan`, whole text compared).
+
+Served decode, ms a token, 5c390d2eaa against vLLM (two rounds):
+
+| Prompt tokens | Ours (plan) | vLLM | Ours TTFT ms | vLLM TTFT ms |
+| ---: | --- | --- | ---: | ---: |
+| 136 | 25.83 / 25.89 | 26.23 / 26.33 | 196 / 209 | 212 / 207 |
+| 3,859 | 28.52 / 28.21 | 27.51 / 27.62 | 1,272 / 1,289 | 1,418 / 1,388 |
+| 35,224 | 32.99 / 32.82 | 31.60 / 31.47 | 11,117 / 11,112 | 13,131 / 12,981 |
+
+Decode leads at 136 tokens and trails at depth: by 0.6–1.0 ms at 3,859
+and 1.4 ms at 35,224. The gap grows with depth, so it is attention. Served,
+relaunch took about 0.8 ms a token off at 3,859 tokens (28.9–29.6 before).
+The eager stage profile (`ANTFLY_INKLING2_OPS_PROFILE`) could not isolate
+decode: its totals barely moved between 1 and 33 generated tokens, so the
+per-kernel attribution needs the synchronized per-launch profile. That has
+not been done yet.
+
+**Prefill's last token in the last append (ca96c8b15f, 06ff5c1035).**
+Served decode at depth had come out behind the commit before in seven
+interleaved runs (about +0.5–0.9 ms at 3,859 tokens). On top of
+5c390d2eaa, the branch against the same branch with both commits
+reverted (two rounds):
+- 3,859 tokens: 27.96 / 28.81 against 27.78 / 28.16 ms.
+- 35,224 tokens: 32.34 / 33.29 against 32.96 / 33.07 ms.
+- 136 tokens: level.
+- Time to first token at 136 tokens: 211 / 220 against 238 / 240 ms.
+
+The difference is inside the round-to-round drift (0.85 ms for one arm),
+and no mechanism was found in code. Both commits stay for their 25 ms of
+first-token time.
+
+**`ANTFLY_INKLING2_OPS_TILED_EXPERTS` is gone** (26dc082e63). The tile
+order is the only route. Before the deletion, one binary with the switch
+flipped (interleaved):
+- Invoice TTFT: 221–253 ms tiled against 2,742–2,792 ms in checkpoint order.
+- 3,859-token prefill: 1.17–1.43 s against 36.3–37.2 s.
+- Decode: 33.3–33.6 against 31.2–31.5 tok/s.
+
+**One device copy of the vocabulary head** (c4867684ca). The head was on
+the device as BF16 rows (885 MiB, kept for logits and the drafter), as the
+greedy head's packed exact copy, and as its shortlist. What changed:
+- `DenseBf16PackRequest.f32_output` packs the head for F32 outputs.
+- `prepareGreedyHead` takes that packed weight as its exact copy. The BF16
+  rows only build the shortlist, and then they are freed.
+- Every logits projection reads the packed head: one packed F32 matvec a
+  row, so each row keeps its one-row bits at any row count. BF16 outputs
+  are rounded from the F32 ones.
+- The drafter folds through the packed head over the unpadded vocabulary
+  (its argmax only ever reads those entries).
+
+Checks:
+- `CUDA head packed for F32 outputs serves logits with one-row bits and is
+  the greedy head's exact copy` passes.
+- `--check-ops 8`: the head differs in 0 of 8 rows.
+- Greedy-head and logits-head texts are identical at 3,859 tokens.
+- DSpark with k = 7 gives greedy's text on the code prompt (two rounds).
+
+Served decode, 5c390d2eaa against the packed head (two rounds): the
+packed head is no slower.
+
+| Prompt tokens | 5c390d2eaa | Packed head |
+| ---: | --- | --- |
+| 136 | 26.87 / 25.50 | 26.00 / 25.61 |
+| 3,859 | 29.99 / 28.15 | 28.94 / 27.57 |
+| 35,224 | 33.77 / 32.77 | 32.75 / 32.02 |
+
+Served device memory after a request fell only 200–500 MiB, not 885. The
+CUDA backend recycles freed buffers into its temporary cache, so model and
+drafter loads now end with `ComputeBackend.trimTemporaries` (2f1f89bfbd).
+The 132k measurement of that arm overlapped another tenant (40% of the
+GPU). Its memory after the request, 21,084 MiB, is level with cdf9da9c77's
+21,000. Why the freed rows do not show in nvidia-smi's per-process figure
+is not explained yet.
+
+**Kept restorations are dropped.** 261ab062ca (restore once) kept the
+looped layers' BF16 restorations in one space (about 0.7 GB) and never
+freed it. Freeing it at the end of every forward (dad6f4de14) or once per
+prompt (086b4beb40) costs a device wait plus a fresh 0.7 GB allocation
+per prompt, and made small images slower than not restoring once at all.
+Restoring every pass into the one reused scratch buffer (261ab062ca's
+other half) beats all of them at no memory cost. 640×480 CLI TTFT, three
+passes, two rounds:
+
+| Arm | TTFT ms | Per-process device peak MiB |
+| --- | --- | ---: |
+| cdf9da9c77 (no restore once) | 188–206 | 19,954–19,966 |
+| kept space resident (12933b7ff1) | 173–224 | 20,877–20,885 |
+| kept, released per prompt (086b4beb40) | 206–284 | 20,762–20,866 |
+| no keep, reused scratch (probe 1bb547423c, the policy of 0bb26692c4) | 179–191 | 19,856–20,226 |
+
+On the invoice, cdf9da9c77 took 241–254 ms.
+
+The head (0bb26692c4) against cdf9da9c77, interleaved, three passes, two
+rounds:
+
+| Image | cdf9da9c77 TTFT ms / peak MiB | 0bb26692c4 TTFT ms / peak MiB |
+| --- | --- | --- |
+| 640×480 | 190–200 / 19,897–19,910 | 179–195 / 19,788–20,206 |
+| invoice | 245–251 / 20,084–20,206 | 227–240 / 19,941–20,226 |
+| 4096×4096 | 5,962–6,011 / 28,231 | 5,864–5,912 / 27,878 |
+
+Its release tests pass: vLLM's first token on five images (distances
+unchanged), an image prompt in one wide append, 35,000 tokens back to
+back, and prompt rows at once.
+
+**132k memory is still over the bar.** Served at 132,634 tokens
+(`--kv-budget-mb 25088`), cdf9da9c77's second request peaked at 26,369
+MiB per process against llama.cpp's 21,823 (2026-12-25 section): +21%.
+After the request it holds 21,000 MiB, about 2 GB above its weights.
+Left to attribute: that 2 GB of cached temporaries and arenas, and the
+0.8 GB a request adds beyond its 4.6 GB of KV.
+
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
 `diffusion_gemma_ops.zig` runs a text refinement pass with existing

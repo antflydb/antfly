@@ -1536,11 +1536,14 @@ pub const BlockScaledFormat = enum { nvfp4, mxfp8, q8_0 };
 /// backend keeps the checkpoint order.
 /// Prepare a BF16 vocabulary head `[out_width, in_width]` for `greedyHead`
 /// (a backend copy in its matvec layout and a coarse shortlist). The weight
-/// itself is unchanged.
+/// itself is unchanged. A weight packed for F32 outputs
+/// (`DenseBf16PackRequest.f32_output`) is its own exact copy; its BF16 rows
+/// (`rows`) are read only while preparing, so the caller may free them.
 pub const PrepareGreedyHeadRequest = struct {
     weight: CT,
     in_width: u32,
     out_width: u32,
+    rows: ?CT = null,
 };
 
 /// The argmax of `softcap(input @ weight^T)` for each of `rows` BF16 input
@@ -1863,7 +1866,16 @@ pub const Bf16LinearRequest = struct {
     segment_second: ?CT = null,
     segment_third: ?CT = null,
     segment_ends: [2]u32 = .{ 0, 0 },
+    /// A wide `bf16_packed` call projects BF16 weight rows restored from
+    /// the packed ones. `.keep` keeps them for the next call over the same
+    /// rows, `.last` uses kept rows and then frees them (a layer the
+    /// caller projects several times in one forward restores it once).
+    /// Restored rows equal the weight's, so the outputs do not change. A
+    /// call of eight rows or fewer frees every kept restoration.
+    restored: RestoredRows = .none,
 };
+
+pub const RestoredRows = enum { none, keep, last };
 
 /// A BF16 `[rows, cols]` weight losslessly packed for
 /// `DenseWeightFormat.bf16_packed` projections, at load. Null where the
@@ -1873,6 +1885,11 @@ pub const DenseBf16PackRequest = struct {
     weight: CT,
     rows: u32,
     cols: u32,
+    /// Pack for F32 outputs (a vocabulary head's logits) instead of BF16
+    /// ones: `bf16Linear` then serves any row count, each row the one-row
+    /// bits, with F32 or BF16 outputs and a softcap, and `prepareGreedyHead`
+    /// takes the packed weight as its exact copy.
+    f32_output: bool = false,
 };
 
 /// Row-major GGUF Q8_0 blocks (`rows` rows of `cols` values, an F16 scale
@@ -4978,6 +4995,8 @@ pub const ComputeBackend = struct {
         /// A zeroed BF16 `[rows, cols]` tensor filled on the device, with no
         /// host copy or synchronization (`zerosBf16`).
         zerosBf16: ?*const fn (ctx: *anyopaque, rows: u32, cols: u32) anyerror!?CT = null,
+        /// Free the backend's idle cached temporaries (`trimTemporaries`).
+        trimTemporaries: ?*const fn (ctx: *anyopaque) anyerror!void = null,
         /// Head preparation and greedy choice (`GreedyHeadRequest`).
         prepareGreedyHead: ?*const fn (ctx: *anyopaque, request: *const PrepareGreedyHeadRequest) anyerror!bool = null,
         greedyHead: ?*const fn (ctx: *anyopaque, request: *const GreedyHeadRequest, allocator: std.mem.Allocator) anyerror!?[]u32 = null,
@@ -9696,6 +9715,14 @@ pub const ComputeBackend = struct {
     pub fn bf16Linear(self: *const ComputeBackend, request: *const Bf16LinearRequest) !?CT {
         const op = self.vtable.bf16Linear orelse return null;
         return op(self.ptr, request);
+    }
+
+    /// Free the idle temporaries the backend caches for reuse, such as the
+    /// BF16 rows a load freed after packing them: they would otherwise stay
+    /// resident as cached buffers no later request fits. Outside a plan; may
+    /// wait for the device. A no-op where the backend caches nothing.
+    pub fn trimTemporaries(self: *const ComputeBackend) !void {
+        if (self.vtable.trimTemporaries) |op| try op(self.ptr);
     }
 
     pub fn prepareGreedyHead(self: *const ComputeBackend, request: *const PrepareGreedyHeadRequest) !bool {

@@ -148,7 +148,8 @@ pub const Draft = struct {
     embed_norm: CT,
     unembed: CT,
     /// The target's head storage (`Model.unembed_format`): a GGUF's Q8_0
-    /// head serves the drafter's base logits and folds as it is.
+    /// head or a head packed for F32 outputs serves the drafter's base
+    /// logits and folds as it is.
     unembed_format: ops.DenseWeightFormat = .bf16,
     layers: [num_layers][@typeInfo(LayerWeight).@"enum".field_names.len]CT,
     /// The anchor's embedding row `[1, width]`: each proposal uploads it
@@ -163,8 +164,8 @@ pub const Draft = struct {
     rnn_bias: CT,
     /// `markov_w1`, `[padded_vocab, rank]`.
     previous: CT,
-    /// `unembed @ hidden_out`, `[padded_vocab, rank]`, and `unembed @
-    /// hidden_bias`, `[1, padded_vocab]`.
+    /// `unembed @ hidden_out`, `[vocab, rank]`, and `unembed @
+    /// hidden_bias`, `[1, vocab]`.
     folded: CT,
     fold_bias: CT,
     /// The block template: row 0 is rewritten with each anchor's embedding,
@@ -287,15 +288,17 @@ pub const Draft = struct {
         defer cb.free(latent_weight);
         const latent_bias = try uploadBf16(cb, try tensorBytes(&reader, .{ .name = "markov_head.hidden_out.bias", .shape = &.{width} }), 1, width);
         defer cb.free(latent_bias);
+        // Only the unpadded vocabulary's logits are chosen from, so the
+        // folds and the base logits cover `vocab` rows.
+        const vocab: usize = self.vocab;
         self.folded = try S.keep(&owned, allocator, switch (self.unembed_format) {
-            .bf16 => (try cb.bf16Linear(&.{ .input = self.unembed, .weight = latent_weight, .rows = @intCast(padded), .in_width = width, .out_width = rank })) orelse return error.UnsupportedOperation,
-            // A Q8_0 head is only a weight operand: project `hidden_out^T`
-            // by it (`[rank, padded]`) and transpose its rows on the host.
-            .q8_0 => try foldThroughWeight(cb, allocator, latent_weight, self.unembed, padded),
-            // The head is never packed (`inkling2.Model.unembed_format`).
-            .bf16_packed => return error.UnsupportedInkling2Checkpoint,
+            .bf16 => (try cb.bf16Linear(&.{ .input = self.unembed, .weight = latent_weight, .rows = @intCast(vocab), .in_width = width, .out_width = rank })) orelse return error.UnsupportedOperation,
+            // A Q8_0 or packed head is only a weight operand: project
+            // `hidden_out^T` by it (`[rank, vocab]`) and transpose its rows
+            // on the host.
+            .q8_0, .bf16_packed => try foldThroughWeight(cb, allocator, latent_weight, self.unembed, self.unembed_format, vocab),
         });
-        self.fold_bias = try S.keep(&owned, allocator, (try cb.bf16Linear(&.{ .input = latent_bias, .weight = self.unembed, .weight_format = self.unembed_format, .rows = 1, .in_width = width, .out_width = @intCast(padded) })) orelse return error.UnsupportedOperation);
+        self.fold_bias = try S.keep(&owned, allocator, (try cb.bf16Linear(&.{ .input = latent_bias, .weight = self.unembed, .weight_format = self.unembed_format, .rows = 1, .in_width = width, .out_width = @intCast(vocab) })) orelse return error.UnsupportedOperation);
 
         const mask = try tensorBytes(&reader, .{ .name = "mask_embed", .shape = &.{width} });
         const template = try allocator.alloc(u8, block_rows * width * 2);
@@ -306,10 +309,13 @@ pub const Draft = struct {
         self.zero_state = try S.keep(&owned, allocator, try zerosBf16(cb, allocator, 1, rank));
         self.anchor_row = try S.keep(&owned, allocator, try zerosBf16(cb, allocator, 1, width));
         owned.clearRetainingCapacity();
+        // The folds' temporaries (and their inputs) are freed to the
+        // backend's temporary cache; give them back.
+        try cb.trimTemporaries();
         return self;
     }
 
-    /// `unembed @ hidden_out` (`[padded, rank]` BF16) for a head that is
+    /// `unembed @ hidden_out` (`[vocab, rank]` BF16) for a head that is
     /// only a weight operand: `latent_weight` (`hidden_out^T`, `[rank, width]`)
     /// projected by the head, then transposed.
     fn bf16Bits(value: f32) u16 {
@@ -319,11 +325,11 @@ pub const Draft = struct {
         return @truncate(rounded >> 16);
     }
 
-    fn foldThroughWeight(cb: *const ComputeBackend, allocator: std.mem.Allocator, latent_weight: CT, head: CT, padded: usize) !CT {
+    fn foldThroughWeight(cb: *const ComputeBackend, allocator: std.mem.Allocator, latent_weight: CT, head: CT, format: ops.DenseWeightFormat, padded: usize) !CT {
         // F32 output: a backend reads back F32 tensors (Metal's BF16
         // outputs carry no BF16 tag). Rounded to BF16 here as a BF16 store
         // rounds (to nearest, ties to even).
-        const across = (try cb.bf16Linear(&.{ .input = latent_weight, .weight = head, .weight_format = .q8_0, .rows = rank, .in_width = width, .out_width = @intCast(padded), .f32_output = true })) orelse return error.UnsupportedOperation;
+        const across = (try cb.bf16Linear(&.{ .input = latent_weight, .weight = head, .weight_format = format, .rows = rank, .in_width = width, .out_width = @intCast(padded), .f32_output = true })) orelse return error.UnsupportedOperation;
         defer cb.free(across);
         const values = try cb.toFloat32(across, allocator);
         defer allocator.free(values);
@@ -518,8 +524,8 @@ pub const Draft = struct {
             residual = try temps.needAt(@src(), after_ffn.sum);
             normed = try temps.needAt(@src(), after_ffn.normed);
         }
-        const padded: usize = self.padded_vocab;
-        const base = try temps.need(try cb.bf16Linear(&.{ .input = try temps.rows(normed, 1, count, width), .weight = self.unembed, .weight_format = self.unembed_format, .rows = @intCast(count), .in_width = width, .out_width = @intCast(padded) }));
+        const vocab: usize = self.vocab;
+        const base = try temps.need(try cb.bf16Linear(&.{ .input = try temps.rows(normed, 1, count, width), .weight = self.unembed, .weight_format = self.unembed_format, .rows = @intCast(count), .in_width = width, .out_width = @intCast(vocab) }));
         // Markov head input: [state | previous token row | row hidden | context feature].
         const input = self.rnn_input.?;
         try temps.copy(input, 0, self.zero_state, 0, rank);
@@ -538,8 +544,8 @@ pub const Draft = struct {
             _ = try temps.needAt(@src(), gated.state);
             const latent = try temps.needAt(@src(), gated.latent);
             try temps.copy(input, 0, gated.state, 0, rank);
-            const correction = try temps.needAt(@src(), try cb.bf16Linear(&.{ .input = latent, .weight = self.folded, .bias = self.fold_bias, .rows = 1, .in_width = rank, .out_width = @intCast(padded) }));
-            if (!try cb.softcappedSumArgmax(&.{ .base = try temps.rows(base, i, 1, padded), .bias = correction, .count = self.vocab, .cap = self.logit_cap, .destination = tokens, .destination_index = @intCast(i) }))
+            const correction = try temps.needAt(@src(), try cb.bf16Linear(&.{ .input = latent, .weight = self.folded, .bias = self.fold_bias, .rows = 1, .in_width = rank, .out_width = @intCast(vocab) }));
+            if (!try cb.softcappedSumArgmax(&.{ .base = try temps.rows(base, i, 1, vocab), .bias = correction, .count = self.vocab, .cap = self.logit_cap, .destination = tokens, .destination_index = @intCast(i) }))
                 return declined(@src());
         }
     }
