@@ -36,6 +36,7 @@
 //! becoming present.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -686,7 +687,7 @@ pub fn parsePublicValueWith(alloc: Allocator, sources_value: std.json.Value, ref
     while (it.next()) |entry| : (i += 1) {
         sources[i] = try parseSource(a, entry.key_ptr.*, entry.value_ptr.*, opts);
     }
-    std.mem.sort(Source, sources, {}, struct {
+    stable_sort.sort(Source, sources, {}, struct {
         fn lt(_: void, l: Source, r: Source) bool {
             return std.mem.lessThan(u8, l.name, r.name);
         }
@@ -1271,11 +1272,7 @@ fn parseSource(a: Allocator, name: []const u8, value: std.json.Value, opts: Pars
     }
     if (source.refresh_interval_ms != 0 and source.tracking != .snapshot) return error.InvalidContextSourcesConfig;
     if (source.kind == .search) source.max_documents = source.search.k;
-    std.mem.sort([]const u8, fields.items, {}, struct {
-        fn lt(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.lessThan(u8, l, r);
-        }
-    }.lt);
+    @import("../../sort_strings.zig").sort(fields.items);
     for (fields.items[1..], 1..) |field, idx| {
         if (std.mem.eql(u8, field, fields.items[idx - 1])) return error.InvalidContextSourcesConfig;
     }
@@ -1544,7 +1541,7 @@ fn parseFilter(a: Allocator, value: std.json.Value, opts: ParseOptions) Error!Pa
     }
     // Canonical member order: conjunction is commutative, so sort by field
     // then operator so equivalent declarations share one identity.
-    std.mem.sort(Conjunct, list.items, {}, struct {
+    stable_sort.sort(Conjunct, list.items, {}, struct {
         fn lt(_: void, l: Conjunct, r: Conjunct) bool {
             return switch (std.mem.order(u8, l.field, r.field)) {
                 .lt => true,
@@ -2058,11 +2055,7 @@ fn validPointer(pointer: []const u8) bool {
 }
 
 fn sortUniqueStrings(list: *std.ArrayListUnmanaged([]const u8)) void {
-    std.mem.sort([]const u8, list.items, {}, struct {
-        fn lt(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.lessThan(u8, l, r);
-        }
-    }.lt);
+    @import("../../sort_strings.zig").sort(list.items);
     var w: usize = 0;
     for (list.items) |item| {
         if (w != 0 and std.mem.eql(u8, list.items[w - 1], item)) continue;
@@ -2386,11 +2379,7 @@ fn appendCanonical(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), value: st
             var it = object.iterator();
             var i: usize = 0;
             while (it.next()) |entry| : (i += 1) keys[i] = entry.key_ptr.*;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn lt(_: void, l: []const u8, r: []const u8) bool {
-                    return std.mem.lessThan(u8, l, r);
-                }
-            }.lt);
+            @import("../../sort_strings.zig").sort(keys);
             try out.append(alloc, '{');
             for (keys, 0..) |key, j| {
                 if (j != 0) try out.append(alloc, ',');
@@ -2561,7 +2550,7 @@ pub const TupleCursor = struct {
 };
 
 pub fn sortUniqueTuples(list: *std.ArrayListUnmanaged(SubscriptionTuple)) void {
-    std.mem.sort(SubscriptionTuple, list.items, {}, SubscriptionTuple.lessThan);
+    stable_sort.sort(SubscriptionTuple, list.items, {}, SubscriptionTuple.lessThan);
     var w: usize = 0;
     for (list.items) |item| {
         if (w != 0 and list.items[w - 1].eql(item)) continue;
@@ -2769,11 +2758,7 @@ fn intervalTuplesAlloc(a: Allocator, bases: []const Digest, interval: Interval) 
             out.appendAssumeCapacity(blockTuple(base, 'n', .{ .level = 63, .prefix = 1 }));
         }
     }
-    std.mem.sort(Digest, out.items, {}, struct {
-        fn lt(_: void, l: Digest, r: Digest) bool {
-            return std.mem.lessThan(u8, &l, &r);
-        }
-    }.lt);
+    sortDigests(out.items);
     return out.items;
 }
 
@@ -2912,7 +2897,7 @@ fn tokenTuple(base: Digest, token: []const u8) Digest {
 }
 
 fn sortDigests(list: []Digest) void {
-    std.mem.sort(Digest, list, {}, struct {
+    stable_sort.sort(Digest, list, {}, struct {
         fn lt(_: void, l: Digest, r: Digest) bool {
             return std.mem.lessThan(u8, &l, &r);
         }
@@ -3437,11 +3422,7 @@ fn expandTuplesAlloc(a: Allocator, spec: Digest, values: []const []const []const
             cursor[j] = 0;
         }
     }
-    std.mem.sort(Digest, out, {}, struct {
-        fn lt(_: void, l: Digest, r: Digest) bool {
-            return std.mem.lessThan(u8, &l, &r);
-        }
-    }.lt);
+    sortDigests(out);
     return out;
 }
 
@@ -4063,11 +4044,7 @@ pub fn rowTuplesAlloc(alloc: Allocator, source: *const Source, spec: Digest, row
             error.ContextBudgetExceeded => return .all,
             else => |e| return e,
         }) orelse return .none;
-        std.mem.sort(Digest, interval, {}, struct {
-            fn lt(_: void, l: Digest, r: Digest) bool {
-                return std.mem.lessThan(u8, &l, &r);
-            }
-        }.lt);
+        sortDigests(interval);
         var w: usize = 0;
         for (interval) |d| {
             if (w != 0 and std.mem.eql(u8, &interval[w - 1], &d)) continue;

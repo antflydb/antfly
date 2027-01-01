@@ -18,6 +18,7 @@
 //! TLS-terminating proxy. Replies authenticate the complete randomized request,
 //! preventing replay of an old value/absence against a fresh lookup. No cache.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const contract = @import("antfly_local_sources").common_secret_contract;
 const secrets = @import("antfly_local_sources").common_secrets;
 const http = @import("antfly_local_sources").common_http_http_common;
@@ -90,7 +91,7 @@ pub fn serve(alloc: std.mem.Allocator, store: *secrets.FileStore, grant_name: []
         std.crypto.secureZero(u8, plain);
         alloc.free(plain);
     }
-    var parsed = std.json.parseFromSlice(Request, alloc, plain, .{}) catch return error.InvalidArgument;
+    var parsed = record_reader.parseFromSlice(Request, alloc, plain, .{}) catch return error.InvalidArgument;
     defer parsed.deinit();
     const request = parsed.value;
     if (!std.mem.eql(u8, request.scope, cfg.scope)) return error.Unauthorized;
@@ -176,7 +177,7 @@ pub const Remote = struct {
                 std.crypto.secureZero(u8, plain);
                 alloc.free(plain);
             }
-            var parsed = try std.json.parseFromSlice(Response, alloc, plain, .{ .allocate = .alloc_always });
+            var parsed = try record_reader.parseFromSlice(Response, alloc, plain, .{ .allocate = .alloc_always });
             errdefer destroyResponse(&parsed);
             if (parsed.value.revision < req.min_revision) return error.Unavailable;
             return parsed;

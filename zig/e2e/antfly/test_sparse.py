@@ -89,11 +89,13 @@ def _top_hit_ids(result: dict) -> list[str]:
 
 
 class _TextServer:
-    def __init__(self, responses: dict[str, tuple[int, str, str]]):
-        outer = self
-
+    def __init__(
+        self, responses: dict[str, tuple[int, str, str]], *, before_reply=None
+    ):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
+                if before_reply is not None:
+                    before_reply(self.path)
                 status, content_type, body = responses.get(
                     self.path,
                     (404, "text/plain", "missing"),
@@ -106,7 +108,6 @@ class _TextServer:
                 self.wfile.write(encoded)
 
             def log_message(self, format: str, *args: object) -> None:
-                _ = outer
                 _ = format
                 _ = args
 

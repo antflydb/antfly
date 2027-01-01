@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const facts = @import("../build/document_facts.zig");
 const PageStore = @import("../graph_segment/page_store.zig").PageStore;
@@ -197,7 +198,7 @@ pub fn materializeWithBodiesAlloc(alloc: Allocator, base_docs: []const Document,
         out_idx += 1;
     }
 
-    std.mem.sort(Document, docs, {}, lessDocument);
+    stable_sort.sort(Document, docs, {}, lessDocument);
     return docs;
 }
 

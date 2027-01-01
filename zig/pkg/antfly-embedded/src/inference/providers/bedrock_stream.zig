@@ -17,6 +17,7 @@
 //! checked before publication; tool arguments stream without whole-result
 //! buffering. EOF is successful only after an explicit native message stop.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const inference = @import("antfly_inference_types");
 const api = @import("bedrock_api");
 const Json = std.json.Value;
@@ -132,7 +133,7 @@ pub const Decoder = struct {
         const value = if (parsed == .object) parsed.object.get(tag) orelse parsed else return error.InvalidInferenceResponse;
         var envelope: Json = .{ .object = .empty };
         try envelope.object.put(arena.allocator(), tag, value);
-        _ = std.json.parseFromValueLeaky(api.ConverseStreamOutput, arena.allocator(), envelope, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidInferenceResponse;
+        _ = record_reader.parseFromValueLeaky(api.ConverseStreamOutput, arena.allocator(), envelope, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidInferenceResponse;
         if (std.mem.eql(u8, tag, "messageStart")) {
             if (self.role_seen or self.stopped or !std.mem.eql(u8, try string(try get(value, "role")), "assistant")) return error.InvalidInferenceResponse;
             self.role_seen = true;

@@ -17,6 +17,7 @@
 //! routed claims/references, and the owner-bound continuation share ONE durable
 //! transaction. Concurrent supervisors may race safely on the progress CAS.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const reads = @import("../api/table_read_source.zig");
 const writes = @import("../api/table_write_source.zig");
 const planner = @import("../api/relational_integrity_commit.zig");
@@ -119,7 +120,7 @@ fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.Ta
         .relation_owner_minter = try planner.activationOwnerMinter(table.sql_persistence, control),
     }, .read_index)) orelse return .idle;
     defer response.deinit(alloc);
-    var parsed = try std.json.parseFromSlice(struct {
+    var parsed = try record_reader.parseFromSlice(struct {
         rows: []planner.BackfillRow,
         command: activation.Command,
         phase: activation.Phase,

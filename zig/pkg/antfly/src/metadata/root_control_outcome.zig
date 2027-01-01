@@ -18,6 +18,7 @@
 //! superseded/unknown result. The dispatcher supplies the authenticated result;
 //! metadata atomically applies the resulting effect and its audit binding.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const control = @import("changefeed_control.zig");
 const intent = control.root_intent;
 const wire = @import("../data/history_control_wire.zig");
@@ -52,7 +53,7 @@ fn validateRequestWithCeiling(a: std.mem.Allocator, state: control.State, namesp
     if (item.released or state.phase == .empty or state.phase == .deleted) return error.ChangefeedConflict;
     const input = wire.decodeRequest(a, payload.command, item.storageNamespace()) catch |err| return if (err == error.OutOfMemory) err else error.ChangefeedCorrupt;
     if (input.operation != .submit) return error.ChangefeedConflict;
-    var route = std.json.parseFromSlice(metadata.CatalogRouteFence, a, payload.fence, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.ChangefeedCorrupt;
+    var route = record_reader.parseFromSlice(metadata.CatalogRouteFence, a, payload.fence, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.ChangefeedCorrupt;
     defer route.deinit();
     try route.value.validate();
     const identity = route.value.route.identity_namespace;

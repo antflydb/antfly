@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shared bounded-I/O primitives for provider upload implementations.
+//! Bounded provider transfers and private file publication.
 
 const std = @import("std");
 const parallel = @import("parallel.zig");
@@ -21,6 +21,33 @@ const types = @import("types.zig");
 
 const cancellable_file_read_chunk_bytes: usize = 1024 * 1024;
 const failed_upload_cleanup_timeout_ns: i96 = 2 * std.time.ns_per_s;
+
+const private_permissions: std.Io.File.Permissions = .fromMode(0o600);
+
+/// Downloads may contain decoded data. Hold the directory and the private
+/// temporary file until all workers and integrity checks have completed.
+pub fn stageDownload(io: std.Io, path: []const u8, cancellation: ?types.CancellationToken) !std.Io.File.Atomic {
+    if (cancellation) |token| try token.check();
+    return std.Io.Dir.cwd().createFileAtomic(io, path, .{
+        .permissions = private_permissions,
+        .make_path = true,
+        .replace = true,
+    });
+}
+
+pub fn publishDownload(file: *std.Io.File.Atomic, io: std.Io, cancellation: ?types.CancellationToken) !void {
+    if (cancellation) |token| try token.check();
+    try file.replace(io);
+}
+
+/// Filesystem provider uploads use a named staging area so another process
+/// can reclaim abandoned uploads while respecting the writer's file lock.
+pub fn createUploadStage(io: std.Io, path: []const u8) !std.Io.File {
+    return std.Io.Dir.cwd().createFile(io, path, .{
+        .exclusive = true,
+        .permissions = private_permissions,
+    });
+}
 
 /// Buffer memory one transfer may hold, unless a single part needs more. A
 /// directory transfer shares it among all of its files.
@@ -44,6 +71,30 @@ fn fileMemory(size: u64, part_bytes: u64) u64 {
     if (size <= part_bytes) return size;
     if (size >= memory_budget) return memory_budget;
     return std.mem.alignForward(u64, size, part_bytes);
+}
+
+test "publication cancellation discards a completed download without replacing the destination" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dest = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/current", .{tmp.sub_path});
+    defer alloc.free(dest);
+    try tmp.dir.writeFile(io, .{ .sub_path = "current", .data = "previous" });
+    var stop: std.atomic.Value(bool) = .init(false);
+    const token = types.CancellationToken.fromAtomic(&stop);
+    {
+        var staged = try stageDownload(io, dest, token);
+        defer staged.deinit(io);
+        try staged.file.writePositionalAll(io, "latest", 0);
+        stop.store(true, .release);
+        try std.testing.expectError(error.Canceled, publishDownload(&staged, io, token));
+    }
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("previous", try tmp.dir.readFile(io, "current", &buf));
+    var iter = tmp.dir.iterate();
+    try std.testing.expectEqualStrings("current", (try iter.next(io)).?.name);
+    try std.testing.expect(try iter.next(io) == null);
 }
 
 test "file memory counts whole parts within the budget" {

@@ -29,6 +29,13 @@ var test_path_counter: u64 = 0;
 
 pub const OpenOptions = struct {
     wal_options: wal_mod.WalOptions = .{},
+
+    /// The progress or slot WAL protects the replay authority for this log.
+    /// Allow independent keyrings, but never a partially enrolled pair.
+    pub fn requireCompanion(self: OpenOptions, companion: wal_mod.WalOptions) !void {
+        if ((self.wal_options.directory_keyring != null) != (companion.directory_keyring != null))
+            return error.LsmDirectoryKeyRequired;
+    }
 };
 
 pub const Entry = struct {
@@ -44,11 +51,14 @@ pub const Entry = struct {
 
 pub const ReplicationLog = struct {
     wal: wal_mod.WAL,
+    directory_store_id: ?[16]u8,
 
     pub fn open(path: [*:0]const u8, options: OpenOptions) !ReplicationLog {
-        return .{
-            .wal = try wal_mod.WAL.open(path, options.wal_options),
-        };
+        var wal = try wal_mod.WAL.open(path, options.wal_options);
+        errdefer wal.close();
+        const id = try wal.directoryStoreId();
+        if (options.wal_options.directory_keyring != null and id == null) return error.LsmDirectoryKeyRequired;
+        return .{ .wal = wal, .directory_store_id = id };
     }
 
     pub fn close(self: *ReplicationLog) void {
@@ -85,6 +95,22 @@ pub const ReplicationLog = struct {
         const encoded = try replication_record.encodeAlloc(alloc, record);
         defer alloc.free(encoded);
         return wal_mod.appendAt(&self.wal, record.lsn, encoded);
+    }
+
+    /// Traverse validated records without owning the whole retained history.
+    /// Slices in a record are borrowed only for the duration of its callback.
+    pub fn visitRecords(
+        self: *ReplicationLog,
+        context: anytype,
+        comptime visit: fn (@TypeOf(context), replication_record.RecordView) anyerror!void,
+    ) !void {
+        const Adapter = struct {
+            fn step(state: @TypeOf(context), entry: wal_mod.WalEntry) !wal_mod.WAL.ScanAction {
+                try visit(state, try decodeAt(entry.lsn, entry.data));
+                return .@"continue";
+            }
+        };
+        try self.wal.iterateFromStreamingWithContext(1, context, Adapter.step);
     }
 
     pub fn iterateFrom(self: *ReplicationLog, alloc: Allocator, from_lsn: u64) ![]Entry {

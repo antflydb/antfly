@@ -17,9 +17,36 @@
 
 import base64
 import hashlib
+import os
 import stat
+from pathlib import Path
 
 BLOCK = 256 * 1024
+
+
+def log_positions(logs):
+    for log in logs:
+        path = Path(log.name if hasattr(log, "fileno") else log)
+        try:
+            yield path, path.stat()
+        except OSError:
+            continue
+
+
+def recent_log_blocks(positions):
+    # Never include prior requests or rotated files. Bound retained memory
+    # even when verbose storage tracing is enabled.
+    for path, start in positions:
+        try:
+            with path.open("rb") as stream:
+                end = os.fstat(stream.fileno())
+                if not os.path.samestat(start, end) or start.st_size >= end.st_size:
+                    continue
+                stream.seek(max(start.st_size, end.st_size - 65536))
+                block = stream.read(end.st_size - stream.tell())
+        except OSError:
+            continue
+        yield path, block
 
 
 def file_sha256(path):

@@ -35,28 +35,61 @@ pub fn nativeApplication(store: anytype) returned.Application {
 fn projectionApplication(store: anytype, comptime format: returned.Format) returned.Application {
     const Store = std.meta.Child(@TypeOf(store));
     const Adapter = struct {
-        fn verify(ptr: *anyopaque, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+        fn verify(ptr: *anyopaque, group: u64, cut: u64, plan: [32]u8, applied: u64, expected_receipts: ?[32]u8) !void {
             const projection: *Store = @ptrCast(@alignCast(ptr));
             return switch (format) {
                 .raw => projection.verifyRaftReturn(group, cut, plan, applied),
-                .native => projection.verifyNativeRaftReturn(group, cut, plan, applied),
+                .native => projection.verifyNativeRaftReturn(group, cut, plan, applied, expected_receipts),
             };
         }
 
-        fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, plan: [32]u8, request_id: u128, invocation: returned.Invocation) !?write_contract.CommandResult {
+        fn verifyCheckpoint(ptr: *anyopaque, group: u64, cut: u64, plan: [32]u8, index: u64, term: u64, size: u64, manifest: []const u8, input: *std.Io.Reader, expected_receipts: [32]u8) !void {
+            const projection: *Store = @ptrCast(@alignCast(ptr));
+            try projection.verifyNativeReturnCheckpoint(group, cut, plan, index, term, size, manifest, input, expected_receipts);
+        }
+
+        fn verifyStaged(ptr: *anyopaque, group: u64, cut: u64, term: u64, digest: [32]u8, image: @import("../replication/return_image.zig").Image, expected_receipts: [32]u8) !void {
+            const projection: *Store = @ptrCast(@alignCast(ptr));
+            try projection.verifyStagedNativeReturn(group, cut, term, digest, image, expected_receipts);
+        }
+
+        fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, plan: [32]u8, request_id: u128, invocation: returned.Invocation) !?returned.ReturnedRequest {
             const projection: *Store = @ptrCast(@alignCast(ptr));
             const receipt = (try projection.raftReturnReceiptMatching(alloc, group, plan, request_id, switch (invocation) {
-                .admitted => |bytes| if (try request_identity.RaftRequest.decode(bytes)) |request| blk: {
-                    if (request.id != request_id) return error.InvalidRequestIdentity;
-                    break :blk .{ .logical = request.fingerprint };
-                } else .{ .encoded = qp.commandDigest(request_id, bytes) },
-                .canonical => |batch| .{ .logical = request_identity.digest(batch) },
+                .admitted => |bytes| blk: {
+                    if (try request_identity.RaftRequest.decode(bytes)) |request| {
+                        if (request.id != request_id) return error.InvalidRequestIdentity;
+                        break :blk .{ .logical = request.fingerprint };
+                    }
+                    if (format == .native and @import("statement_entry.zig").looksLikeEntry(bytes)) {
+                        if (try request_identity.Statement.decode(bytes)) |statement| {
+                            if (statement.id != request_id) return error.InvalidRequestIdentity;
+                            break :blk .{ .logical = statement.fingerprint };
+                        }
+                    }
+                    // Raw commands may carry an older digest-only prefix.
+                    break :blk .{ .encoded = qp.commandDigest(request_id, bytes) };
+                },
+                .history => .history,
             })) orelse return null;
             defer receipt.deinit(alloc);
-            return .{ .applied_index = receipt.index, .rejection = try outcome_codec.decode(receipt.outcome()) };
+            return .{
+                .fingerprint = receipt.fingerprint,
+                .outcome = .{ .applied_index = receipt.index, .rejection = try outcome_codec.decode(receipt.outcome()) },
+            };
         }
     };
-    return .{ .format = format, .ptr = store, .vtable = &.{ .verify = Adapter.verify, .outcome = Adapter.lookup } };
+    return .{
+        .format = format,
+        .protected_native = format == .native and @hasField(Store, "snapshot_transfer_configured") and store.snapshot_transfer_configured,
+        .ptr = store,
+        .vtable = &.{
+            .verify = Adapter.verify,
+            .verify_checkpoint = if (format == .native and @hasDecl(Store, "verifyNativeReturnCheckpoint")) Adapter.verifyCheckpoint else null,
+            .verify_staged = if (format == .native and @hasDecl(Store, "verifyStagedNativeReturn")) Adapter.verifyStaged else null,
+            .lookup = Adapter.lookup,
+        },
+    };
 }
 
 /// Borrow the guarded projection and the ordinary writer for the same mounted

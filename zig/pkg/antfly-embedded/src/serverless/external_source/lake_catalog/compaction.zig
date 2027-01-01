@@ -18,6 +18,7 @@
 //! equality deletes retire only with retained-sequence proofs; position deletes
 //! retire only after all active data manifests are rewritten.
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const m = @import("metadata.zig");
 const t = @import("types.zig");
 const rows = @import("row_commit.zig");
@@ -78,7 +79,7 @@ fn selectBounded(a: A, table: t.Table, files: rows.Files, max_rows: u64, max_byt
     };
     // Rewrite the oldest sequences first so bounded passes eventually retire
     // equality deletes even when the full archive cannot fit in one job.
-    std.mem.sort(iceberg.ManifestListEntry, list.entries, {}, struct {
+    stable_sort.sort(iceberg.ManifestListEntry, list.entries, {}, struct {
         fn less(_: void, l: iceberg.ManifestListEntry, r: iceberg.ManifestListEntry) bool {
             const ls = l.min_sequence_number orelse 0;
             const rs = r.min_sequence_number orelse 0;

@@ -21,6 +21,7 @@
 //! broad scans from evicting serving-critical sidecars.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const external_source = @import("../external_source/types.zig");
 const iceberg_avro = @import("../external_source/iceberg_avro.zig");
 const Allocator = std.mem.Allocator;
@@ -275,7 +276,7 @@ pub fn coalescePhysicalReadsAlloc(
     var sorted = try alloc.dupe(RangeRead, reads);
     defer alloc.free(sorted);
     for (sorted) |read| try read.validate();
-    std.mem.sort(RangeRead, sorted, {}, lessThanRangeRead);
+    stable_sort.sort(RangeRead, sorted, {}, lessThanRangeRead);
 
     var out = std.ArrayListUnmanaged(RangeRead).empty;
     errdefer out.deinit(alloc);

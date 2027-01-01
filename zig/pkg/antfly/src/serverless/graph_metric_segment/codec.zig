@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const bounded_decode = @import("antfly_local_sources").serverless_bounded_decode;
@@ -1202,7 +1203,7 @@ fn selectTopScoreIndexesRadix(
         }
     }
     if (selected != target) return error.InvalidGraphMetricSegment;
-    std.mem.sort(usize, storage[0..selected], scores, scoreIndexLessThan);
+    stable_sort.sort(usize, storage[0..selected], scores, scoreIndexLessThan);
     return storage[0..selected];
 }
 

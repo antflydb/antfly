@@ -158,8 +158,9 @@ pub fn commandUsage(command: []const u8) ?[]const u8 {
     \\  --fields <names>                  Comma-separated response fields
     \\  --aggregations <json>             Named aggregations (`from` names a relation)
     \\  --pruner <json>                   Result pruner configuration
-    \\  --limit <n>                       Result limit
+    \\  --limit <n>                       Result limit (0 for aggregation-only queries)
     \\  --offset <n>                      Result offset
+    \\  --explain --analyze              Execute and include the plan and runtime statistics in profile
     \\  --wait-ready-ms <n>               Wait for this query to serve within n milliseconds
     \\
     \\  Older spellings stay accepted through v0.4 but cannot mix with the above:
@@ -212,7 +213,7 @@ pub fn commandUsage(command: []const u8) ?[]const u8 {
     \\  artifact maintenance <status|advance|cancel> --table <table> --job <job-id>
     \\  reprocess and job retain their existing artifact reprocessing semantics
     ;
-    if (std.mem.eql(u8, command, "lookup")) return "usage: antfly lookup --table <table> --key <key> [--fields <paths>] [--read-consistency read_index|stale] [--decrypt]\n";
+    if (std.mem.eql(u8, command, "lookup")) return "usage: antfly lookup --table <table> --key <key> [--fields <paths>] [--filter-query <json>] [--read-consistency read_index|stale] [--decrypt]\n";
     if (std.mem.eql(u8, command, "insert")) return
     \\usage: antfly insert --table <table> --key <key> --document <json> [options]
     \\

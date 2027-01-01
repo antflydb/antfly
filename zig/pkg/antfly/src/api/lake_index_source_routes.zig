@@ -16,6 +16,8 @@
 //! Paged inverse routing: immutable source file/rank -> serving segment.
 //! Ordered row consumers seek one predecessor; no file-sized segment fan-out.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const corpus = @import("lake_index_native_text.zig");
 const tree = @import("../serverless/graph_segment/page_tree.zig");
@@ -52,7 +54,7 @@ fn coalesce(a: A, spans: []const corpus.source_spans.Span) ![]const corpus.sourc
     const indices = try a.alloc(usize, spans.len);
     defer a.free(indices);
     for (indices, 0..) |*index, i| index.* = i;
-    std.mem.sort(usize, indices, spans, struct {
+    stable_sort.sort(usize, indices, spans, struct {
         fn less(source: []const corpus.source_spans.Span, l: usize, r: usize) bool {
             const file = std.mem.order(u8, source[l].file.id, source[r].file.id);
             return if (file != .eq) file == .lt else source[l].file_lower < source[r].file_lower;
@@ -109,11 +111,7 @@ pub fn fileSegments(a: A, storage: tree.Store, root: corpus.Root, file: []const 
     const result = try a.alloc([32]u8, ids.count());
     var it = ids.keyIterator();
     for (result) |*id| id.* = it.next().?.*;
-    std.mem.sort([32]u8, result, {}, struct {
-        fn less(_: void, l: [32]u8, r: [32]u8) bool {
-            return std.mem.lessThan(u8, &l, &r);
-        }
-    }.less);
+    @import("sort_strings.zig").sortDigests(result);
     return result;
 }
 pub fn lookup(a: A, storage: tree.Store, root: corpus.Root, store: stores.ArtifactStore, cached: artifacts.CachedRead, token: @import("antfly_cancellation").CancellationToken, live: *predicates.LiveRowsCache, row: local.storage_rowsource_types.RowRef) !?[32]u8 {
@@ -190,11 +188,7 @@ pub fn select(a: A, storage: tree.Store, root: corpus.Root, store: stores.Artifa
     const result = try a.alloc([32]u8, ids.count());
     var it = ids.keyIterator();
     for (result) |*id| id.* = it.next().?.*;
-    std.mem.sort([32]u8, result, {}, struct {
-        fn less(_: void, l: [32]u8, r: [32]u8) bool {
-            return std.mem.lessThan(u8, &l, &r);
-        }
-    }.less);
+    @import("sort_strings.zig").sortDigests(result);
     return result;
 }
 /// Stream a compressed predicate page into an external pack-ID sort. The caller
@@ -263,16 +257,12 @@ fn selectPoints(a: A, storage: tree.Store, root: corpus.Root, store: stores.Arti
     const result = try a.alloc([32]u8, ids.count());
     var it = ids.keyIterator();
     for (result) |*id| id.* = it.next().?.*;
-    std.mem.sort([32]u8, result, {}, struct {
-        fn less(_: void, left: [32]u8, right: [32]u8) bool {
-            return std.mem.lessThan(u8, &left, &right);
-        }
-    }.less);
+    @import("sort_strings.zig").sortDigests(result);
     return result;
 }
 fn decode(a: A, root: corpus.Root, key: []const u8, bytes: []const u8, file: []const u8) !Route {
     if (key.len != 40 or std.mem.readInt(u32, key[36..40], .big) != 0) return error.InvalidNativeLakeTextCorpus;
-    const route = try std.json.parseFromSliceLeaky(Route, a, bytes, .{ .allocate = .alloc_always });
+    const route = try record_reader.parseFromSliceLeaky(Route, a, bytes, .{ .allocate = .alloc_always });
     if (!std.mem.eql(u8, &route.file, &corpus.term_directory.identity(file)) or std.mem.readInt(u32, key[32..36], .big) != route.file_lower or route.count == 0 or @as(u64, route.file_lower) + route.count > route.file_rows) return error.InvalidNativeLakeTextCorpus;
     try corpus.text_directory.validateRef(route.physical, root.domain);
     return route;

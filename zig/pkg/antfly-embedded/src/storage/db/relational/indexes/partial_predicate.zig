@@ -24,10 +24,6 @@ const codec = @import("../../algebraic/relational_row_codec.zig");
 const Allocator = std.mem.Allocator;
 pub const max_conditions = implication.max_conditions;
 
-fn identityLess(_: void, a: [32]u8, b: [32]u8) bool {
-    return std.mem.order(u8, &a, &b) == .lt;
-}
-
 pub const ImplicationWork = struct {
     query_hashes: usize = 0,
     operand_bytes_hashed: usize = 0,
@@ -89,7 +85,7 @@ pub const Plan = struct {
             initialized += 1;
             identity.* = conditionIdentity(condition.*);
         }
-        std.mem.sort([32]u8, identities, {}, identityLess);
+        @import("../../../sort_strings.zig").sortDigests(identities);
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly partial index conjunction v1");
         for (identities, 0..) |identity, i| {
@@ -183,7 +179,7 @@ pub const Plan = struct {
                 counts.operand_bytes_hashed +|= condition.operand.len;
             }
         }
-        std.mem.sort([32]u8, identities, {}, identityLess);
+        @import("../../../sort_strings.zig").sortDigests(identities);
         if (!self.containsAll(identities, work)) {
             const proof = implication.Proof.init(query);
             if (work) |counts| counts.semantic_domains += proof.domain_count;

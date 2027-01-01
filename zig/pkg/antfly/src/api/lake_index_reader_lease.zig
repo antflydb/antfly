@@ -54,6 +54,27 @@ pub const Handle = struct {
     pub fn retainedToken(self: *const Handle) local.metadata_lake_index_catalog.Token {
         return self.owner.token;
     }
+    /// A process-local heartbeat cannot protect a cursor after shutdown.
+    /// Extend the existing durable reader before exposing the token. The
+    /// ordinary admission deadline remains conservative and independent.
+    pub fn retainThrough(self: *Handle, until_ms: u64) !void {
+        try self.parent.ensureActive();
+        try self.owner.check();
+        const now = platform.time.realtimeNs() / std.time.ns_per_ms;
+        if (now >= until_ms) return error.DeadlineExceeded;
+        if (self.owner.unix_deadline.load(.acquire) >= until_ms or
+            self.owner.retained_until.load(.acquire) >= until_ms) return;
+        var authority = self.owner.authority;
+        authority.context = .{
+            .deadline_ns = @min(self.parent.deadline_ns orelse std.math.maxInt(u64), platform.time.monotonicNs() +| 5 * std.time.ns_per_s),
+            .cancellation = @import("lake_index_selection.zig").readCancellation(&self.parent),
+        };
+        try authority.apply(self.owner.table, .{ .retain_reader = .{ .token = self.owner.token, .now_ms = now, .until_ms = until_ms } });
+        try self.parent.ensureActive();
+        try self.owner.check();
+        _ = self.owner.retained_until.fetchMax(until_ms, .release);
+    }
+
     pub fn readContext(self: *Handle) Context {
         var context = self.parent;
         context.checkpoint = .{ .ptr = self, .check = checkpoint };
@@ -98,6 +119,7 @@ const Owner = struct {
     users: std.atomic.Value(usize) = .init(1),
     initializing: std.atomic.Value(bool) = .init(true),
     failed: std.atomic.Value(bool) = .init(false),
+    retained_until: std.atomic.Value(u64) = .init(0),
     unix_deadline: std.atomic.Value(u64) = .init(0),
     authority_deadline: std.atomic.Value(u64) = .init(0),
     heartbeat: ?std.Io.Future(void) = null,
@@ -369,10 +391,28 @@ test "external lake native reader pool amortizes admission and fences every cach
         try std.testing.expectEqual(first.retainedToken(), original.retainedToken());
         original.deinit();
     }
+    // A warm pin can have less life left than a newly issued cursor.
+    const now = platform.time.realtimeNs() / std.time.ns_per_ms;
+    const until = now + 2 * lifecycle.lease_ms;
+    const readers = try harness.arena.allocator().dupe(lifecycle.Reader, harness.state.readers);
+    for (readers) |*reader| {
+        if (std.mem.eql(u8, &reader.token, &first.owner.token)) reader.expires_ms = now + 1_000;
+    }
+    harness.state.readers = readers;
+    first.owner.unix_deadline.store(now + 1_000, .release);
+    const before = harness.mutations;
+    try first.retainThrough(now + 300_000);
+    try first.retainThrough(until);
+    try first.retainThrough(until);
+    try std.testing.expectEqual(before + 2, harness.mutations);
     var replacement = publication;
     replacement.generation = 2;
     replacement.token = @splat(2);
     harness.state = try harness.state.synchronize(harness.arena.allocator(), .{ .generation = 2, .published = replacement });
+    // A fresh process can renew after the original heartbeat would expire,
+    // even if the serving generation has since been replaced.
+    _ = try harness.state.renew(harness.arena.allocator(), first.retainedToken(), until - 1);
+    try std.testing.expectError(error.LakeIndexReaderLeaseExpired, harness.state.renew(harness.arena.allocator(), first.retainedToken(), until));
     var restarted: Pool = .{};
     defer restarted.deinit(std.testing.io);
     try std.testing.expectError(error.LakeIndexGenerationRetired, restarted.acquire(std.testing.io, authority, 4, 1, .{}));

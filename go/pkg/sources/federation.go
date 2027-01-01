@@ -64,7 +64,20 @@ type RankedQuery struct {
 	Limit           int
 	RequireSnapshot bool
 }
+
+// Citation byte limits apply to the final identifier and URI supplied by
+// each provider. Providers can diagnose violations before fusion.
+const (
+	MaxRankedItemIDBytes = 1024
+	MaxRankedURIBytes    = 2048
+)
+
 type RankedPage struct {
+	// Request-local proofs for results whose provider ACLs can change
+	// independently of the catalog. Never serialize or cache them.
+	proofs              []viewerProof
+	ShardFreshness      []management.ShardFreshness
+	Freshness           *management.ReadFreshness
 	Hits                []management.RankedHit
 	Method, Consistency string
 	Truncated           bool
@@ -75,6 +88,14 @@ type SearchFailure struct {
 }
 
 func (e *SearchFailure) Error() string { return e.Code }
+
+// A delay outside the protocol bound cannot safely be shortened.
+func rankedRetryAfter(e *SearchFailure) int {
+	if (e.Code == "throttled" || e.Code == "unavailable") && e.RetryAfter > 0 && e.RetryAfter <= 86400 {
+		return e.RetryAfter
+	}
+	return 0
+}
 
 const (
 	maxTargets = 16
@@ -99,7 +120,7 @@ func (f Federation) resolve(ctx context.Context) ([]SearchTarget, string, error)
 	_ = enc.Encode(f.Scope)
 	for i, t := range targets {
 		s := t.Source
-		if len(s.Methods) > 16 || len(s.Filters) > 32 || len(s.Status) > 64 || s.Id == "" || len(s.Id) > 128 || s.Name == "" || len(s.Name) > 512 || len(s.Provider) > 128 || t.Fence == "" || (s.Mode != "indexed" && s.Mode != "live" && s.Mode != "hybrid") || (i > 0 && s.Id == targets[i-1].Source.Id) {
+		if len(s.SyncState) > 64 || s.UnavailableFiles < 0 || len(s.Methods) > 16 || len(s.Filters) > 32 || len(s.Status) > 64 || s.Id == "" || len(s.Id) > 128 || s.Name == "" || len(s.Name) > 512 || len(s.Provider) > 128 || t.Fence == "" || (s.Mode != "indexed" && s.Mode != "live" && s.Mode != "hybrid") || (i > 0 && s.Id == targets[i-1].Source.Id) {
 			return nil, "", management.Failure(503, "invalid_catalog")
 		}
 		for _, keys := range [][]string{s.Methods, s.Filters} {
@@ -109,6 +130,10 @@ func (f Federation) resolve(ctx context.Context) ([]SearchTarget, string, error)
 				}
 			}
 		}
+		// Refresh progress cannot invalidate a still-authorized publication.
+		// The target fence continues to cover policy and publication changes.
+		s.SyncState = ""
+		s.UnavailableFiles = 0
 		_ = enc.Encode(s)
 		_ = enc.Encode(t.Fence)
 	}
@@ -217,34 +242,36 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 	out.Outcomes = make([]management.RankedOutcome, len(selected))
 	work, stop := context.WithTimeout(ctx, 12*time.Second)
 	defer stop()
-	var wg sync.WaitGroup
-	jobs := make(chan int, len(selected))
-	for i := range selected {
-		jobs <- i
-	}
-	close(jobs)
-	for range min(4, len(selected)) {
-		wg.Go(func() {
-			for i := range jobs {
-				pages[i], out.Outcomes[i] = runRanked(work, selected[i], q)
+	rankedWorkers(len(selected), func(i int) {
+		pages[i], out.Outcomes[i] = runRanked(work, selected[i], q)
+	})
+	failures, err := f.verifyPages(ctx, pages, func(current []SearchTarget, _ string) error {
+		for i, t := range selected {
+			j, ok := slices.BinarySearchFunc(current, t.Source.Id, compareID)
+			o := &out.Outcomes[i]
+			if !ok || current[j].Fence != t.Fence || current[j].Source.Status != t.Source.Status || current[j].Source.Mode != t.Source.Mode || current[j].Source.Provider != t.Source.Provider {
+				*o = management.RankedOutcome{SourceId: t.Source.Id, Status: "access_changed", ObservedAt: int(time.Now().Unix())}
 			}
-		})
-	}
-	wg.Wait()
-	current, _, err := f.resolve(ctx)
+			if o.Status != "ok" {
+				pages[i] = RankedPage{}
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return management.RankedResponse{}, err
+	}
+	for i, failure := range failures {
+		if failure != nil && out.Outcomes[i].Status == "ok" {
+			out.Outcomes[i] = failure.outcome(selected[i].Source.Id)
+		}
 	}
 	if ctx.Err() != nil {
 		return management.RankedResponse{}, management.Failure(503, "search_timeout")
 	}
 	successful := 0
 	for i, t := range selected {
-		j, ok := slices.BinarySearchFunc(current, t.Source.Id, compareID)
 		o := &out.Outcomes[i]
-		if !ok || current[j].Fence != t.Fence || current[j].Source.Status != t.Source.Status || current[j].Source.Mode != t.Source.Mode || current[j].Source.Provider != t.Source.Provider {
-			*o = management.RankedOutcome{SourceId: t.Source.Id, Status: "access_changed", ObservedAt: int(time.Now().Unix())}
-		}
 		if o.Status != "ok" {
 			if t.Source.Id == f.RequiredSource {
 				return management.RankedResponse{}, management.Failure(403, "required_source_failed")
@@ -257,28 +284,107 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 		out.Truncated = out.Truncated || o.Truncated
 	}
 	if successful == 0 {
-		if len(out.Outcomes) == 1 {
-			switch out.Outcomes[0].Status {
-			case "needs_consent":
-				return out, management.Failure(403, "needs_consent")
-			case "unsupported":
-				return out, management.Failure(422, "unsupported")
-			case "throttled":
-				return out, management.Failure(429, "throttled")
-			case "access_changed":
-				return out, management.Failure(409, "access_changed")
-			}
-		}
-		return out, management.Failure(503, "all_sources_failed")
+		return failedRankedSearch(out.Outcomes)
 	}
 	hits := mergeRanks(pages)
 	out.Truncated = out.Truncated || len(hits) > r.Limit
 	out.Hits = hits[:min(r.Limit, len(hits))]
 	if r.Task != "" {
-		return f.infer(ctx, r, selected, out)
+		return f.infer(ctx, r, selected, pages, out)
 	}
 	return out, nil
 }
+
+func (e *SearchFailure) outcome(id string) management.RankedOutcome {
+	return management.RankedOutcome{SourceId: id, Status: e.Code, RetryAfter: rankedRetryAfter(e), ObservedAt: int(time.Now().Unix())}
+}
+
+func failedRankedSearch(outcomes []management.RankedOutcome) (management.RankedResponse, error) {
+	out := management.RankedResponse{Outcomes: outcomes, Partial: true}
+	if len(outcomes) == 1 {
+		switch outcomes[0].Status {
+		case "needs_consent":
+			return out, management.Failure(403, "needs_consent")
+		case "unsupported":
+			return out, management.Failure(422, "unsupported")
+		case "throttled":
+			return out, management.Failure(429, "throttled")
+		case "access_changed":
+			return out, management.Failure(409, "access_changed")
+		}
+	}
+	return out, management.Failure(503, "all_sources_failed")
+}
+
+// Keep the same source fanout bound during retrieval and reauthorization.
+func rankedWorkers(n int, run func(int)) {
+	if n == 1 {
+		run(0)
+		return
+	}
+	var wg sync.WaitGroup
+	jobs := make(chan int, n)
+	for i := range n {
+		jobs <- i
+	}
+	close(jobs)
+	for range min(4, n) {
+		wg.Go(func() {
+			for i := range jobs {
+				run(i)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// Check source grants before disclosing file identities to a viewer provider.
+// Its reply can arrive after a source grant was revoked, including a grant
+// for a different page in the same request. Recheck the whole selection then.
+func (f Federation) verifyPages(ctx context.Context, pages []RankedPage, check func([]SearchTarget, string) error) ([]*SearchFailure, error) {
+	checkGrants := func() error {
+		if ctx.Err() != nil {
+			return management.Failure(503, "search_timeout")
+		}
+		current, revision, err := f.resolve(ctx)
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return management.Failure(503, "search_timeout")
+		}
+		return check(current, revision)
+	}
+	if err := checkGrants(); err != nil {
+		return nil, err
+	}
+	var pending []int
+	for i, p := range pages {
+		if len(p.proofs) > 0 {
+			pending = append(pending, i)
+		}
+	}
+	if len(pending) == 0 {
+		return nil, nil
+	}
+	// A stalled provider must not consume the deadline for checking the
+	// grants of every other source. Share one budget across all workers,
+	// leaving up to a second for the mandatory final check on the parent.
+	budget := 12 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		budget = min(budget, remaining-min(time.Second, remaining/4))
+	}
+	viewers, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	failures := make([]*SearchFailure, len(pages))
+	rankedWorkers(len(pending), func(j int) {
+		i := pending[j]
+		failures[i] = pages[i].verifyViewers(viewers)
+	})
+	return failures, checkGrants()
+}
+
 func compareID(t SearchTarget, id string) int { return strings.Compare(t.Source.Id, id) }
 
 func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, management.RankedOutcome) {
@@ -295,34 +401,48 @@ func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, 
 	o.ObservedAt = int(time.Now().Unix())
 	if err != nil || ctx.Err() != nil {
 		var failure *SearchFailure
-		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			o.Status = "timeout"
 		} else if errors.As(err, &failure) {
 			switch failure.Code {
-			case "throttled", "needs_consent", "unsupported", "unavailable":
+			case "throttled", "needs_consent", "unsupported", "unavailable", "timeout":
 				o.Status = failure.Code
-				o.RetryAfter = max(0, min(86400, failure.RetryAfter))
+				o.RetryAfter = rankedRetryAfter(failure)
 			}
 		}
 		return RankedPage{}, o
 	}
-	if len(p.Hits) > q.Limit || len(p.Method) > 64 || len(p.Consistency) > 64 || q.RequireSnapshot && p.Consistency != "retained_snapshot" {
+	if !p.prepareForMerge(t.Source.Id, q) {
+		if t.Source.Mode == "indexed" {
+			indexedWarning(ctx, "ranked_response", nil, &SearchFailure{Code: "unavailable"})
+		}
 		return RankedPage{}, o
+	}
+	o.Method = p.Method
+	o.Consistency = p.Consistency
+	o.Freshness = p.Freshness
+	o.ShardFreshness = p.ShardFreshness
+	o.Status = "ok"
+	o.Truncated = p.Truncated
+	return p, o
+}
+
+// Validate and bind the provider's hits in a single pass. Discard the
+// entire page on failure, including any hits already bound to this source.
+func (p *RankedPage) prepareForMerge(sourceID string, q RankedQuery) bool {
+	if len(p.Hits) > q.Limit || len(p.Method) > 64 || len(p.Consistency) > 64 || q.RequireSnapshot && p.Consistency != "retained_snapshot" {
+		return false
 	}
 	p.Hits = slices.Clone(p.Hits)
 	for i := range p.Hits {
 		h := &p.Hits[i]
-		if h.ItemId == "" || len(h.ItemId) > 1024 || len(h.Uri) > 2048 || len(h.Title) > 512 || len(h.Snippet) > 2048 || !utf8.ValidString(h.Snippet) {
-			return RankedPage{}, o
+		if h.ItemId == "" || len(h.ItemId) > MaxRankedItemIDBytes || len(h.Uri) > MaxRankedURIBytes || len(h.Title) > 512 || len(h.Snippet) > 2048 || !utf8.ValidString(h.Snippet) {
+			return false
 		}
-		h.SourceId = t.Source.Id
+		h.SourceId = sourceID
 		h.Probability = nil
 	}
-	o.Method = p.Method
-	o.Consistency = p.Consistency
-	o.Status = "ok"
-	o.Truncated = p.Truncated
-	return p, o
+	return true
 }
 
 // Only IDs in the same source share an authority boundary. A duplicate within
@@ -406,6 +526,7 @@ func (h hybridProvider) Search(ctx context.Context, q RankedQuery) (RankedPage, 
 			}
 			p.Hits[i].ItemId = id
 		}
+		out.proofs = append(out.proofs, p.proofs...)
 		pages = append(pages, p)
 		out.Truncated = out.Truncated || p.Truncated
 	}

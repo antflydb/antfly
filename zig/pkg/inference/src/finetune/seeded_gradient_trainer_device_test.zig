@@ -122,7 +122,7 @@ fn expectScalarTransfers(trainer: *const controller.Trainer, before: metal_tenso
     try std.testing.expectEqual(@as(usize, 0), receipt.scalar_upload_bytes % 4);
     // CUDA validation returns one four-byte flags word per batch. Metal keeps
     // its three-float norm summary; neither path reads tensor payloads here.
-    const scalar_alignment: usize = if (trainer.execution == .resident_cuda) 4 else 12;
+    const scalar_alignment: usize = if (trainer.execution.backendKind() == .cuda) 4 else 12;
     try std.testing.expectEqual(@as(usize, 0), receipt.scalar_download_bytes % scalar_alignment);
     try std.testing.expect(receipt.scalar_upload_bytes + receipt.scalar_download_bytes <= receipt.selected_slots * 144 + 64);
     try std.testing.expect(!trainer.host_mirrors_current);

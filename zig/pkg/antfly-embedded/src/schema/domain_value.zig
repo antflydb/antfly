@@ -18,6 +18,7 @@
 //! restore must preserve domain provenance, rather than re-running coercions.
 //! Preparation does not admit or activate a catalog generation.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const domains = @import("../system_catalog/domain_types.zig");
 const types = @import("../system_catalog/named_types.zig");
 const enum_values = @import("../common/sql_enum_value.zig");
@@ -117,7 +118,7 @@ pub const View = struct {
                 return std.mem.order(u8, items[left].name, items[right].name) == .lt;
             }
         };
-        std.mem.sort(u32, check_order, copy.checks, Order.less);
+        stable_sort.sort(u32, check_order, copy.checks, Order.less);
         return .{ .definition = copy, .column = column, .default = default, .checks = checks, .check_order = check_order, .alloc = a, .base_depth = base_depth, .parent = parent, .enumeration = enumeration };
     }
 

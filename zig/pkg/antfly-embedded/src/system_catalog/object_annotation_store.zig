@@ -16,6 +16,7 @@
 //! Transaction-local catalog annotation effects. The caller verifies guards,
 //! capability activation and the complete table preimage before applying them.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const objects = @import("object_annotations.zig");
 const definitions = @import("object_definitions.zig");
 const A = std.mem.Allocator;
@@ -46,7 +47,7 @@ fn directoryForDeclarationsLeaky(a: A, txn: anytype, group: u64, table: u64, dec
     const key = try objects.directoryKey(group, table);
     if (try optional(txn, &key)) |bytes| {
         if (bytes.len == 0 or bytes.len > objects.max_encoded_bytes) return error.InvalidCatalogRecord;
-        const state = try std.json.parseFromSliceLeaky(objects.State, a, bytes, .{ .allocate = .alloc_always });
+        const state = try record_reader.parseFromSliceLeaky(objects.State, a, bytes, .{ .allocate = .alloc_always });
         try state.validate(a);
         if (state.table_id != table or !std.mem.eql(u8, &state.epoch.definition_digest, &declared.digest) or state.objects.len != declared.declarations.len) return error.InvalidCatalogRecord;
         for (state.objects) |object| {
@@ -251,7 +252,7 @@ pub fn snapshotLeaky(a: A, txn: anytype, group: u64, table: u64, definition: Def
     const note_key = try objects.annotationKey(group, table, object.id);
     const annotation: ?objects.Annotation = if (try optional(txn, &note_key)) |bytes| note: {
         if (bytes.len == 0 or bytes.len > objects.max_encoded_bytes) return error.InvalidCatalogRecord;
-        const value = try std.json.parseFromSliceLeaky(objects.Annotation, a, bytes, .{ .allocate = .alloc_always });
+        const value = try record_reader.parseFromSliceLeaky(objects.Annotation, a, bytes, .{ .allocate = .alloc_always });
         try value.validate();
         if (value.table_id != table or value.object_id != object.id) return error.InvalidCatalogRecord;
         break :note value;

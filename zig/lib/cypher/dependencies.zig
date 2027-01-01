@@ -87,8 +87,35 @@ const Plan = struct {
     fn table(self: *Plan, label: []const u8) !void {
         if (self.graph.label(label)) |mapped| try self.tables.put(self.a, mapped.table, {});
     }
+    /// Direct deletion of a matched relationship uses the producer tables
+    /// already visited by the match. An indirect expression or a node can
+    /// require incoming-edge checks on any table, so keep the full cohort.
+    fn deletesMatchedEdges(previous: ast.Clause, clause: ast.Clause) bool {
+        if (previous.operation != .match or clause.operation != .delete) return false;
+        const removal = clause.operation.delete;
+        if (removal.detach or removal.expressions.len == 0) return false;
+        targets: for (removal.expressions) |expression| {
+            if (expression.value != .variable) return false;
+            for (previous.operation.match.paths) |path| {
+                for (path.edges) |edge| {
+                    const name = edge.alias orelse continue;
+                    if (!edge.variable_length and std.mem.eql(u8, name, expression.value.variable)) continue :targets;
+                }
+            }
+            return false;
+        }
+        return true;
+    }
+
     fn walk(self: *Plan, value: anytype) anyerror!void {
         const T = @TypeOf(value);
+        if (T == []const ast.Clause) {
+            for (value, 0..) |clause, i| {
+                if (i != 0 and deletesMatchedEdges(value[i - 1], clause)) continue;
+                try self.walk(clause);
+            }
+            return;
+        }
         if (T == ast.Path) {
             for (value.nodes) |node| {
                 // The executor may anchor a traversal at any node. An unlabeled
@@ -175,6 +202,43 @@ fn searchTarget(expr: *const ast.Expr) ?SearchTarget {
     return if (seen & 1 != 0) result else null;
 }
 /// Null means unknown: capture the entire cohort. Names are physical tables.
+/// Restrict anonymous endpoints to the labels guaranteed by a fixed
+/// relationship mapping. Apply the same path to evaluation and to dependency
+/// collection so unrelated tables never acquire read guards. A zero-hop
+/// match or an ambiguous orientation makes no such guarantee.
+pub fn bindFixedEndpoints(a: std.mem.Allocator, query: ast.Query, graph: catalog.Graph) !ast.Query {
+    var result = query;
+    const clauses = try a.dupe(ast.Clause, query.clauses);
+    result.clauses = clauses;
+    for (clauses) |*clause| {
+        if (clause.operation != .match) continue;
+        const paths = try a.dupe(ast.Path, clause.operation.match.paths);
+        clause.operation.match.paths = paths;
+        for (paths) |*path| {
+            if (path.edges.len == 0 or path.nodes.len != path.edges.len + 1) continue;
+            var copied: ?[]ast.Node = null;
+            for (path.edges, 0..) |edge, i| {
+                if (edge.types.len != 1 or edge.variable_length or edge.min_hops != 1 or edge.max_hops != 1) continue;
+                const mapping = graph.relationship(edge.types[0]) orelse continue;
+                if (edge.direction == .both and !std.mem.eql(u8, mapping.source_label, mapping.target_label)) continue;
+                for (0..2) |offset| {
+                    const index = i + offset;
+                    const node = path.nodes[index];
+                    if (node.labels.len != 0 or node.alias != null) continue;
+                    if (copied == null) {
+                        copied = try a.dupe(ast.Node, path.nodes);
+                        path.nodes = copied.?;
+                    }
+                    const labels = try a.alloc([]const u8, 1);
+                    labels[0] = if ((offset == 0) != (edge.direction == .in)) mapping.source_label else mapping.target_label;
+                    copied.?[index].labels = labels;
+                }
+            }
+        }
+    }
+    return result;
+}
+
 pub fn required(a: std.mem.Allocator, query: ast.Query, graph: catalog.Graph) !?[]const []const u8 {
     var plan: Plan = .{ .a = a, .graph = graph };
     defer plan.tables.deinit(a);
@@ -190,6 +254,34 @@ pub fn contains(tables: ?[]const []const u8, name: []const u8) bool {
     return false;
 }
 
+test "fixed anonymous relationship endpoints bind only their own write guards" {
+    const a = std.testing.allocator;
+    const graph: catalog.Graph = .{ .name = "g", .incarnation = 1, .revision = 1, .labels = &.{ .{ .name = "A", .table = "a" }, .{ .name = "B", .table = "b" }, .{ .name = "C", .table = "c" } }, .relationships = &.{.{ .name = "R", .index = "r", .source_label = "A", .target_label = "B", .stored_type = "r" }} };
+    for ([_]struct { query: []const u8, left: ?[]const u8, right: ?[]const u8 }{
+        .{ .query = "MATCH ()-[r:R]->() SET r.x = 1", .left = "A", .right = "B" },
+        .{ .query = "MATCH ()-[r:R]->() DELETE r", .left = "A", .right = "B" },
+        .{ .query = "MATCH ()<-[r:R]-() SET r.x = 1", .left = "B", .right = "A" },
+        .{ .query = "MATCH ()-[r:R]-() SET r.x = 1", .left = null, .right = null },
+        .{ .query = "MATCH ()-[:R*0..1]->() RETURN 1", .left = null, .right = null },
+        .{ .query = "MATCH (x)-[r:R]->() SET r.x = 1", .left = null, .right = "B" },
+    }) |case| {
+        var diagnostic: @import("compiler.zig").Diagnostic = .{};
+        var compiled = try @import("compiler.zig").compile(a, case.query, .{}, &diagnostic);
+        defer compiled.deinit();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const bound = try bindFixedEndpoints(arena.allocator(), compiled.query, graph);
+        const nodes = bound.clauses[0].operation.match.paths[0].nodes;
+        for ([_]?[]const u8{ case.left, case.right }, 0..) |expected, i| {
+            try std.testing.expect(compiled.query.clauses[0].operation.match.paths[0].nodes[i].labels.len == 0);
+            if (expected) |name| try std.testing.expectEqualStrings(name, nodes[i].labels[0]) else try std.testing.expectEqual(0, nodes[i].labels.len);
+        }
+        const tables = try required(arena.allocator(), bound, graph);
+        try std.testing.expect(contains(tables, "a") and contains(tables, "b"));
+        try std.testing.expectEqual(case.left == null or case.right == null, contains(tables, "c"));
+    }
+}
+
 test "dependencies retain nested patterns, unions, procedures and write cohorts" {
     const a = std.testing.allocator;
     const graph: catalog.Graph = .{ .name = "g", .incarnation = 1, .revision = 1, .labels = &.{ .{ .name = "A", .table = "a" }, .{ .name = "B", .table = "b" }, .{ .name = "C", .table = "c" } }, .relationships = &.{.{ .name = "R", .index = "r", .source_label = "A", .target_label = "B", .stored_type = "r" }} };
@@ -198,6 +290,9 @@ test "dependencies retain nested patterns, unions, procedures and write cohorts"
         .{ .query = "MATCH(n:A) SET n.x=1 RETURN n", .count = 1 },
         .{ .query = "MERGE(n:A {x:1}) RETURN n", .count = 1 },
         .{ .query = "MATCH(n:A) DETACH DELETE n", .count = null },
+        .{ .query = "MATCH(n:A)-[r:R]->(b:B) DELETE r", .count = 2 },
+        .{ .query = "MATCH(n:A)-[r:R]->(b:B) DELETE r,n", .count = null },
+        .{ .query = "MATCH(n:A)-[r:R]->(b:B) WITH n AS r DELETE r", .count = null },
         .{ .query = "CALL antfly.search($table,{query:'x'}) YIELD node RETURN node", .count = null },
         .{ .query = "CALL antfly.search({table:'a',namespace:'public'},{query:'x'}) YIELD node RETURN node", .count = 1 },
         .{ .query = "CALL antfly.search({table:'a',database:null},{query:'x'}) YIELD node RETURN node", .count = 1 },

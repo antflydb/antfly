@@ -56,6 +56,9 @@ pub const IndexLifecycleWorkClass = enum {
 /// retain an event must clone them.
 pub const IndexRepairVisibility = struct {
     index_name: []const u8,
+    /// True only at the successful durable insertion. Reattaching an
+    /// observer may replay the same revision and must not reset backoff.
+    created: bool = false,
     work_class: IndexLifecycleWorkClass = .repair,
     repair_id: u128 = 0,
     revision: u64 = 0,
@@ -80,6 +83,23 @@ pub const QueryVisibilityEvent = struct {
     /// edge: consumers must audit the group without fencing unrelated index
     /// incarnations.
     group_repair_debt_remains: bool = false,
+
+    pub const RepairDebt = enum { observed, created };
+
+    /// Only durable insertion of a repair can supersede an owner's prior
+    /// audit. Replaying even revision one and observing build progress must
+    /// preserve the current retry deadline. A clear still needs an audit
+    /// because another repair may already be pending for this group.
+    pub fn repairDebt(self: @This()) ?RepairDebt {
+        switch (self.change) {
+            .index_repair_pending => {
+                const edge = self.repair orelse return .observed;
+                return if (edge.created and edge.work_class == .repair) .created else .observed;
+            },
+            .index_repair_progress, .index_repair_cleared => return .observed,
+            else => return null,
+        }
+    }
 };
 
 pub const QueryVisibilityHook = struct {
@@ -164,6 +184,33 @@ fn spinOrYield() void {
 }
 fn lockAtomic(mutex: *std.atomic.Mutex) void {
     while (!mutex.tryLock()) spinOrYield();
+}
+
+test "visibility observer distinguishes durable repair insertion from replay and progress" {
+    var event: QueryVisibilityEvent = .{
+        .change = .index_repair_pending,
+        .repair = .{ .index_name = "body", .revision = 1, .created = true },
+    };
+    try std.testing.expect(event.repairDebt() == .created);
+    event.repair.?.created = false;
+    try std.testing.expect(event.repairDebt() == .observed);
+    event.repair.?.created = true;
+    event.repair.?.work_class = .initial_build;
+    try std.testing.expect(event.repairDebt() == .observed);
+    event.repair.?.work_class = .repair;
+    event.change = .index_repair_progress;
+    try std.testing.expect(event.repairDebt() == .observed);
+    event.change = .index_repair_cleared;
+    try std.testing.expect(event.repairDebt() == .observed);
+    event.repair = null;
+    event.change = .index_repair_pending;
+    try std.testing.expect(event.repairDebt() == .observed);
+    event.change = .status;
+    try std.testing.expect(event.repairDebt() == null);
+    event.change = .target_advanced;
+    try std.testing.expect(event.repairDebt() == null);
+    event.change = .activity;
+    try std.testing.expect(event.repairDebt() == null);
 }
 
 test "visibility observer retains exact debt for attachment replay without borrowed identity" {

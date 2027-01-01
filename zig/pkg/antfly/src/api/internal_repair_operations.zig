@@ -16,6 +16,7 @@
 //! Transport-neutral operations used by internal repair coordination.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const operation = @import("antfly_local_sources").api_operation;
 const repair_jobs = @import("repair_jobs.zig");
 
@@ -45,7 +46,7 @@ pub const Operations = struct {
         const encoded = (store.loadJobAlloc(alloc, input.job_id) catch return error.Internal) orelse
             return error.NotFound;
         defer alloc.free(encoded);
-        var parsed = std.json.parseFromSlice(
+        var parsed = record_reader.parseFromSlice(
             repair_jobs.JobState,
             alloc,
             encoded,

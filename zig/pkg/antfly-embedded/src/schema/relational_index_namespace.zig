@@ -16,6 +16,7 @@
 //! One public index name resolves to exactly one durable owner. Relational
 //! definitions live only in schema.relational_indexes, never artifact configs.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 pub fn validate(alloc: std.mem.Allocator, schema_json: []const u8, indexes_json: []const u8) !void {
     var artifact = try std.json.parseFromSlice(std.json.Value, alloc, if (indexes_json.len == 0) "{}" else indexes_json, .{});
@@ -29,7 +30,7 @@ pub fn validate(alloc: std.mem.Allocator, schema_json: []const u8, indexes_json:
         }
     }
     if (schema_json.len == 0) return;
-    var schema = try std.json.parseFromSlice(struct { relational_indexes: []const struct { name: []const u8 } = &.{} }, alloc, schema_json, .{ .ignore_unknown_fields = true });
+    var schema = try record_reader.parseFromSlice(struct { relational_indexes: []const struct { name: []const u8 } = &.{} }, alloc, schema_json, .{ .ignore_unknown_fields = true });
     defer schema.deinit();
     for (schema.value.relational_indexes) |definition| {
         if (artifact.value.object.contains(definition.name)) return error.InvalidSchemaUpdateRequest;

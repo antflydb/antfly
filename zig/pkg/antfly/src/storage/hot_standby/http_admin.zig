@@ -16,6 +16,7 @@
 //! HTTP adapter for typed standby administration, health probes and replication commands.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const platform_sync = @import("antfly_platform").sync;
@@ -892,7 +893,7 @@ pub const Server = struct {
             return try textResponse(self.alloc, commandErrorStatus(err), @errorName(err));
         };
         defer result.deinit(self.alloc);
-        var receipt = std.json.parseFromSlice(
+        var receipt = record_reader.parseFromSlice(
             seed_capture.CaptureReceipt,
             self.alloc,
             result.capture.receipt_json,
@@ -1546,7 +1547,7 @@ pub const Server = struct {
     fn handleCommand(self: *Server, req: http_operation.Request) !http_operation.OwnedResponse {
         if (req.body.len == 0) return try textResponse(self.alloc, 400, "empty HA command request");
 
-        var parsed = std.json.parseFromSlice(
+        var parsed = record_reader.parseFromSlice(
             CommandRequest,
             self.alloc,
             req.body,

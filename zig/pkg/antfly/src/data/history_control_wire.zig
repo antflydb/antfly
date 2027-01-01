@@ -16,6 +16,7 @@
 //! Bounded private node-to-node control contract. HTTP adapters must require
 //! service authority and a catalog route fence before invoking an owner.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const source = @import("antfly_local_sources").api_local_table_writes.table_write_source;
 pub const max_bytes = 4096;
 pub const Request = struct {
@@ -92,14 +93,14 @@ pub const Response = struct {
 };
 pub fn decodeRequest(a: std.mem.Allocator, bytes: []const u8, namespace: [24]u8) !Request {
     if (bytes.len > max_bytes) return error.InvalidHistoryControlWire;
-    var parsed = try std.json.parseFromSlice(Request, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+    var parsed = try record_reader.parseFromSlice(Request, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
     defer parsed.deinit();
     try parsed.value.validate(namespace);
     return parsed.value;
 }
 pub fn decodeResponse(a: std.mem.Allocator, bytes: []const u8, request: Request) !Response {
     if (bytes.len > max_bytes) return error.InvalidHistoryControlWire;
-    var parsed = try std.json.parseFromSlice(Response, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+    var parsed = try record_reader.parseFromSlice(Response, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
     defer parsed.deinit();
     try parsed.value.validate(request);
     return parsed.value;

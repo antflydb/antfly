@@ -17,6 +17,7 @@
 //! intents; defaults plan only. File vacuum requires an explicit ownership and
 //! external-reader retention contract, independent of ordinary table writes.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.serverless_external_source_mod.lake_catalog;
 const configured = @import("../serverless/configured_object_store_support.zig");
@@ -28,7 +29,7 @@ const Request = struct { action: enum { compact, vacuum, wal_gc, status, enrichm
 pub const Result = struct { body: []u8, mutated: bool, retry_delay_ms: u64 = 0 };
 pub fn execute(a: A, server: *server_api.ApiHttpServer, table: local.common_topology_records.TableRecord, binding: local.serverless_external_source_catalog_binding.Binding, options: configured.BindingObjectStoreOpenOptions, context: catalog.types.Context, request_context: local.api_operation.RequestContext, body: []const u8) !Result {
     if (body.len > 16384) return error.InvalidLakeMaintenanceLimits;
-    var parsed = try std.json.parseFromSlice(Request, a, body, .{});
+    var parsed = try record_reader.parseFromSlice(Request, a, body, .{});
     defer parsed.deinit();
     const request = parsed.value;
     if (request.action == .enrichment_status) {

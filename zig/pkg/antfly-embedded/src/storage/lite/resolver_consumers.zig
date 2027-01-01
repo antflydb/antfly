@@ -16,6 +16,7 @@
 //! Derived reverse bindings maintained atomically with each native resolver
 //! catalog. The index stores identities, never policy or provider state.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const directory = @import("embedded_catalog.zig");
 const A = std.mem.Allocator;
 pub const catalog_key = "\x00\x00__metadata__:resolvers";
@@ -57,7 +58,7 @@ pub fn enqueue(a: A, txn: anytype, source_prefix: []const u8, work: Work) !void 
     var desired = work;
     if (work.namespace_curation_table_id == 0) {
         if (txn.get(key)) |raw| {
-            const old = try std.json.parseFromSliceLeaky(Work, a, raw, .{});
+            const old = try record_reader.parseFromSliceLeaky(Work, a, raw, .{});
             if (old.namespace_curation_table_id != 0) desired = old;
         } else |err| if (err != error.NotFound) return err;
     }
@@ -76,7 +77,7 @@ pub fn invalidateTarget(a: A, txn: anytype, table: []const u8, template: ?[]cons
         if (!std.mem.startsWith(u8, entry.key, target)) break;
         if (comptime @import("builtin").is_test) _ = test_binding_visits.fetchAdd(1, .monotonic);
         // Pending work survives cursor.next()/close(); its strings must too.
-        const binding = try std.json.parseFromSliceLeaky(Binding, a, entry.value, .{ .allocate = .alloc_always });
+        const binding = try record_reader.parseFromSliceLeaky(Binding, a, entry.value, .{ .allocate = .alloc_always });
         if (template == null or std.mem.eql(u8, template.?, binding.key_template)) {
             const source = if (binding.source_id == 0) "" else try std.fmt.allocPrint(a, "\x02db/embedded/tables/{d}\x00", .{binding.source_id});
             const identity = try std.json.Stringify.valueAlloc(a, .{ source, binding.table, binding.key_template }, .{});
@@ -95,7 +96,7 @@ pub fn authorityChanged(a: A, txn: anytype, destination: []const u8, template: [
             error.NotFound => return,
             else => return err,
         };
-        const tables = try std.json.parseFromSliceLeaky(directory.Catalog, a, bytes, .{});
+        const tables = try record_reader.parseFromSliceLeaky(directory.Catalog, a, bytes, .{});
         var found = false;
         for (tables.tables) |table| if (std.mem.eql(u8, destination, try std.fmt.allocPrint(a, "\x02db/embedded/tables/{d}\x00", .{table.id}))) {
             name = table.name;
@@ -126,7 +127,7 @@ pub fn nextEntry(cursor: anytype) anyerror!?cursorValue(@TypeOf(cursor.next())) 
 fn definitions(a: A, raw: []const u8) ![]Definition {
     const root = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
     const rows = if (root == .array) root else root.object.get("delegated_resolvers") orelse root.object.get("resolvers") orelse return error.InvalidResolverConfig;
-    return std.json.parseFromValueLeaky([]Definition, a, rows, .{ .ignore_unknown_fields = true });
+    return record_reader.parseFromValueLeaky([]Definition, a, rows, .{ .ignore_unknown_fields = true });
 }
 pub fn targetPrefix(a: A, table: []const u8) ![]u8 {
     var hash: [32]u8 = undefined;
@@ -182,7 +183,7 @@ fn writeBinding(a: A, txn: anytype, source_prefix: []const u8, cfg: Definition, 
     const scoped = try namespaceBindingKey(a, source_prefix, cfg);
     const old = txn.get(scoped) catch |err| if (err == error.NotFound) null else return err;
     if (old) |raw| {
-        const previous = try std.json.parseFromSliceLeaky(Binding, a, raw, .{});
+        const previous = try record_reader.parseFromSliceLeaky(Binding, a, raw, .{});
         if (!std.mem.eql(u8, previous.profile_id, id_profile)) return error.ResolverCurationConflict;
         try static_profiles.ensureQueryPolicy(a, txn, try profileRoot(a, cfg.table, cfg.key_template), id_profile, definition);
         if (std.mem.eql(u8, raw, encoded)) return;
@@ -198,8 +199,8 @@ fn writeBindings(a: A, txn: anytype, source_prefix: []const u8, raw: []const u8,
 /// directory transaction. Ordinary DDL never invalidates the whole index.
 pub fn directoryChanged(a: A, txn: anytype, before: ?[]const u8, after: ?[]const u8) !void {
     if (!std.mem.eql(u8, before orelse "", after orelse "")) try bumpEpoch(a, txn);
-    const previous = if (before) |raw| try std.json.parseFromSliceLeaky(directory.Catalog, a, raw, .{}) else directory.Catalog{};
-    const next = if (after) |raw| try std.json.parseFromSliceLeaky(directory.Catalog, a, raw, .{}) else directory.Catalog{};
+    const previous = if (before) |raw| try record_reader.parseFromSliceLeaky(directory.Catalog, a, raw, .{}) else directory.Catalog{};
+    const next = if (after) |raw| try record_reader.parseFromSliceLeaky(directory.Catalog, a, raw, .{}) else directory.Catalog{};
     var prior_ids: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
     defer prior_ids.deinit(a);
     var next_ids: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
@@ -261,7 +262,7 @@ pub fn synchronize(a: A, txn: anytype, source_prefix: []const u8, before: ?[]con
             error.NotFound => return,
             else => return err,
         };
-        const tables = try std.json.parseFromSliceLeaky(directory.Catalog, a, bytes, .{});
+        const tables = try record_reader.parseFromSliceLeaky(directory.Catalog, a, bytes, .{});
         var found = false;
         for (tables.tables) |table| {
             const candidate = try std.fmt.allocPrint(a, "\x02db/embedded/tables/{d}\x00", .{table.id});
@@ -310,7 +311,7 @@ pub fn bootstrap(a: A, txn: anytype) !void {
             }
             if (txn.get(catalog_key)) |raw| try synchronize(a, txn, "", null, raw) else |e| if (e != error.NotFound) return e;
             if (txn.get(directory.key)) |raw| {
-                const catalog = try std.json.parseFromSliceLeaky(directory.Catalog, a, raw, .{});
+                const catalog = try record_reader.parseFromSliceLeaky(directory.Catalog, a, raw, .{});
                 for (catalog.tables) |table| {
                     const source = try std.fmt.allocPrint(a, "\x02db/embedded/tables/{d}\x00", .{table.id});
                     if (txn.get(try std.mem.concat(a, u8, &.{ source, catalog_key }))) |cfg| try synchronize(a, txn, source, null, cfg) else |e| if (e != error.NotFound) return e;
@@ -321,7 +322,7 @@ pub fn bootstrap(a: A, txn: anytype) !void {
             var binding_row = try seekEntry(&cursor, prefix);
             while (binding_row) |entry| {
                 if (!std.mem.startsWith(u8, entry.key, prefix)) break;
-                const binding = try std.json.parseFromSliceLeaky(Binding, a, entry.value, .{ .allocate = .alloc_always });
+                const binding = try record_reader.parseFromSliceLeaky(Binding, a, entry.value, .{ .allocate = .alloc_always });
                 const source = if (binding.source_id == 0) "" else try std.fmt.allocPrint(a, "\x02db/embedded/tables/{d}\x00", .{binding.source_id});
                 try enqueue(a, txn, source, .{ .table = binding.table, .key_template = binding.key_template, .namespace_curation_table_id = binding.namespace_curation_table_id, .namespace_curation_generation = binding.namespace_curation_generation, .namespace_curation_missing = binding.namespace_curation_missing });
                 binding_row = try nextEntry(&cursor);

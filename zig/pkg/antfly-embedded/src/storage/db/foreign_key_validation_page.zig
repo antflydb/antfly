@@ -17,6 +17,7 @@
 //! continuation is proposed work only; row guards, parent attachments and this
 //! exact predecessor must commit through the existing distributed transaction.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const contract = @import("relational/integrity/activation_contract.zig");
 const activation = @import("relational/integrity/activation.zig");
 const validation = @import("foreign_key_validation.zig");
@@ -68,7 +69,7 @@ pub fn prepare(a: A, io: ?std.Io, core: anytype, physical_root: u128, job_id: [1
     const raw_inputs = try reader.read.get(contract.validation_inputs_key);
     if (!std.mem.eql(u8, &input_contract.hash(raw_inputs), &before.binding.inputs)) return error.SchemaValidationJobChanged;
     const parts = try input_contract.inputParts(raw_inputs);
-    const config = try std.json.parseFromSliceLeaky(validation.SourceConfig, owned, parts[3], .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+    const config = try record_reader.parseFromSliceLeaky(validation.SourceConfig, owned, parts[3], .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     try config.validate();
     try activation.requireValidationDefinition(&reader.read, before.binding);
     if (reader.active.version() != before.binding.before_version) return error.SchemaValidationJobChanged;

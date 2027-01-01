@@ -19,6 +19,7 @@
 //! every use. Index reader leases and lake snapshot pins protect the archive;
 //! copying only the bounded WAL suffix makes WAL retirement independent of it.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const stores = @import("../serverless/artifacts/store.zig");
 const ingestion = @import("../serverless/lake_ingestion.zig");
@@ -119,8 +120,29 @@ pub fn saveCached(a: A, store: *stores.ArtifactStore, store_identity: catalog.Di
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const ref = try saveReference(arena.allocator(), store, store_identity, io, descriptor, cancellation, cache);
-    return generations.encode(a, prefix, .{ .artifact_id = @constCast(ref.id), .checksum = @constCast(try stores.sha256ChecksumFromArtifactId(ref.id)), .byte_len = ref.bytes, .provider_version = ref.generation });
+    const encoded = try generations.encode(a, prefix, .{ .artifact_id = @constCast(ref.id), .checksum = @constCast(try stores.sha256ChecksumFromArtifactId(ref.id)), .byte_len = ref.bytes, .provider_version = ref.generation });
+    errdefer a.free(encoded);
+    try checkIssue(descriptor.expires_ms, cancellation);
+    return encoded;
 }
+
+// The upload, a cache flight, or encoding can outlive the original lease.
+// Never hand out a cursor based on the time sampled before those waits.
+fn checkIssue(expiry: u64, cancellation: Token) !void {
+    try cancellation.check();
+    const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
+    if (now == 0 or now >= expiry) return error.DeadlineExceeded;
+}
+
+test "external lake retained cursor cohorts reject elapsed and canceled issuance" {
+    var canceled = std.atomic.Value(bool).init(false);
+    const token = Token.fromAtomic(&canceled);
+    try checkIssue(std.math.maxInt(u64), token);
+    try std.testing.expectError(error.DeadlineExceeded, checkIssue(1, token));
+    canceled.store(true, .release);
+    try std.testing.expectError(error.Canceled, checkIssue(std.math.maxInt(u64), token));
+}
+
 fn saveReference(a: A, store: *stores.ArtifactStore, store_identity: catalog.Digest, io: std.Io, descriptor: Descriptor, cancellation: Token, cache: ?*Cache) !StateRef {
     const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
     if (descriptor.expires_ms <= now or descriptor.expires_ms > now +| max_ttl_ms) return error.DeadlineExceeded;
@@ -142,6 +164,7 @@ fn saveReference(a: A, store: *stores.ArtifactStore, store_identity: catalog.Dig
     };
     const scope = try stores.UploadScope.forPublication(domain(descriptor.table_id, store_identity), descriptor.expires_ms, io);
     const ref = try upload(a, store, scope, envelope, cancellation);
+    try checkIssue(descriptor.expires_ms, cancellation);
     if (cache) |memo| memo.put(lease_key, ref, descriptor.expires_ms);
     return ref;
 }
@@ -496,7 +519,7 @@ const GroupOwner = struct { item: *local.serverless_query_lake_decoded_cache.Ite
 fn decodeState(a: A, store: *stores.ArtifactStore, ref: StateRef, expected_domain: [32]u8, expiry: u64, cancellation: Token, groups: ?GroupOwner, cached: ?CachedRead) !Decoded {
     const body = try readRetainedCached(store, ref, cancellation, cached);
     defer store.allocator.free(body);
-    var state = try std.json.parseFromSliceLeaky(State, a, body, .{ .allocate = .alloc_always });
+    var state = try record_reader.parseFromSliceLeaky(State, a, body, .{ .allocate = .alloc_always });
     if (state.version != 2) return error.InvalidQueryRequest;
     var retained_bytes: usize = body.len;
     for (state.change_parts) |part| {
@@ -507,6 +530,20 @@ fn decodeState(a: A, store: *stores.ArtifactStore, ref: StateRef, expected_domai
         try readParts(a, store, &state, expected_domain, expiry, cancellation, if (store.providerStore()) |object| object.cloud_io else null);
         break :uncached null;
     };
+    // Validate once per decoded image, including its transitive change
+    // blocks. A retained query must not consult newer Iceberg metadata.
+    if (state.catalog_metadata) |metadata| {
+        try cancellation.check();
+        var scratch = std.heap.ArenaAllocator.init(if (groups) |owner| owner.item.budget.allocator() else a);
+        defer scratch.deinit();
+        const root = try local.serverless_external_source_mod.lake_catalog.metadata.parse(scratch.allocator(), metadata.metadata_json);
+        const snapshot_id = switch (state.publication.base_source) {
+            .external_iceberg => |base| base.snapshot_id,
+            else => return error.ExternalLakeSnapshotMismatch,
+        };
+        const wal = @import("lake_search_overlay.zig");
+        try wal.requireFrontier(try wal.snapshotCoverage(root, snapshot_id), state.pending, state.published_only);
+    }
     const overlay: ?@import("lake_search_overlay.zig").Overlay = if (image) |view| .{ .pending = state.pending, .rows = .{ .image = view }, .key_filter = "" } else if (state.pending.count() != 0) try @import("lake_search_overlay.zig").Overlay.init(a, state.pending) else null;
     return .{ .state = state, .overlay = overlay };
 }
@@ -571,7 +608,7 @@ fn loadImpl(a: A, store: *stores.ArtifactStore, store_identity: catalog.Digest, 
     if (!std.mem.eql(u8, &scope.domain, &expected_domain) or scope.fencingToken() <= now) return error.CatalogGenerationChanged;
     const bytes = try readRetained(store, envelope, cancellation);
     defer store.allocator.free(bytes);
-    const lease = std.json.parseFromSliceLeaky(LeaseEnvelope, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const lease = record_reader.parseFromSliceLeaky(LeaseEnvelope, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidQueryRequest,
     };
@@ -660,7 +697,7 @@ pub fn loadCursor(a: A, store: *stores.ArtifactStore, identity: catalog.Digest, 
     if (scope.fencingToken() <= now or !std.mem.eql(u8, &scope.domain, &domain(0, identity))) return error.CatalogGenerationChanged;
     const bytes = try @import("lake_generation_envelope.zig").read(store, selector, cancellation);
     defer store.allocator.free(bytes);
-    const envelope = try std.json.parseFromSliceLeaky(CursorEnvelope, a, bytes, .{ .allocate = .alloc_always });
+    const envelope = try record_reader.parseFromSliceLeaky(CursorEnvelope, a, bytes, .{ .allocate = .alloc_always });
     if (envelope.version != 1 or envelope.expires_ms != scope.fencingToken() or envelope.expires_ms <= now or envelope.expires_ms > now +| max_ttl_ms or envelope.payload.len > 1024 * 1024) return error.CatalogGenerationChanged;
     return envelope.payload;
 }

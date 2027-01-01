@@ -753,10 +753,13 @@ connection is required by the target API and scopes its read access to the
 chosen location; the CLI uses the invoking user's separate local or ambient
 write authority to stage/upload the portable artifact. Multiple named target
 connections may select different buckets, accounts, prefixes, and reader
-roles. Promotion waits for terminal success by default, prints the restore job,
-and exits nonzero on failure. `--no-wait` returns the accepted job instead. It
-should not invent a separate migration protocol until backup/restore proves too
-slow for large databases.
+roles. Promotion waits for completion by default and prints the restore job
+as JSON. `--no-wait` returns the accepted job immediately. Polling checks
+the identity of that admission even if the worker changes. If the wait
+expires, the command prints the accepted receipt and exits nonzero.
+Use its `job_id` with `antfly restore --url URL --job-id ID --wait` to
+[resume observation](BACKUPS.md#durable-restore-jobs) without uploading
+or submitting the archive again.
 
 The no-wait path prints the response returned by the successful submission; it
 does not issue an immediate second GET that could turn a transient routing

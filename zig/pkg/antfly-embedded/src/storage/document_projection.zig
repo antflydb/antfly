@@ -16,6 +16,7 @@
 //! Disposable bounded object-path authority, bound to immutable primary bytes.
 //! Old/missing authorities fall back to a full read. No primary format changes.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const A = std.mem.Allocator;
 pub const minimum_bytes = 16 * 1024;
 pub const maximum_bytes = 32 * 1024;
@@ -94,7 +95,7 @@ fn buildObserved(a: A, bytes: []const u8, kind: u8, digest: [32]u8, observer: ?L
         if (err == error.OutOfMemory) return err;
         return null;
     }) != .end_of_document) return null;
-    std.mem.sort(Field, sink.fields.items, {}, less);
+    stable_sort.sort(Field, sink.fields.items, {}, less);
     // Capture only object paths, never individual array elements. The full
     // source has already passed strict validation above. A fixed linear work
     // budget bounds object revisits and hashing independently of depth. Small
@@ -200,7 +201,7 @@ fn encodeTree(a: A, source: []const u8, kind: u8, digest: [32]u8, tree: *Tree, o
             count += 1;
             child = tree.nodes.items[i].next;
         }
-        std.mem.sort(usize, order[start..count], tree.nodes.items, struct {
+        stable_sort.sort(usize, order[start..count], tree.nodes.items, struct {
             fn less(nodes: []Tree.Node, l: usize, r: usize) bool {
                 return std.mem.order(u8, nodes[l].field.name, nodes[r].field.name) == .lt;
             }

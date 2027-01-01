@@ -86,7 +86,7 @@ pub const Scenario = struct {
             const root = try self.indexRoot(mode);
             defer self.allocator.free(root);
             try std.Io.Dir.cwd().createDirPath(self.sim.io(), root);
-            const state = backfill_state.RebuildState.initOwned(root, null, generation);
+            const state = backfill_state.RebuildState.initOwned(root, null, generation).forPlaintext();
             try state.updateWithIo(self.sim.io(), "doc:m");
             return state.pathAlloc(self.allocator);
         }

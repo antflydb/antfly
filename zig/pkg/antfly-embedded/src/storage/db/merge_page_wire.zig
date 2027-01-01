@@ -16,6 +16,7 @@
 //! Shared private HTTP, Raft projection and standby encoding. Chunks are
 //! streamed as base64 with fixed scratch space, never numeric JSON arrays.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const pages = @import("merge_page_contract.zig");
 const binary = @import("relational/integrity/json.zig");
 const Allocator = std.mem.Allocator;
@@ -171,17 +172,17 @@ pub fn encodeAlloc(alloc: Allocator, command: pages.Command) ![]u8 {
 }
 
 pub fn parseFromValue(alloc: Allocator, value: std.json.Value) !std.json.Parsed(pages.Command) {
-    var wire = try std.json.parseFromValue(WireCommand, alloc, value, .{ .allocate = .alloc_always });
+    var wire = try record_reader.parseFromValue(WireCommand, alloc, value, .{ .allocate = .alloc_always });
     errdefer wire.deinit();
     return .{ .arena = wire.arena, .value = try fromWire(wire.arena.allocator(), wire.value) };
 }
 
 pub fn parse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!pages.Command {
-    return fromWire(alloc, try std.json.innerParse(WireCommand, alloc, source, options));
+    return fromWire(alloc, try record_reader.innerParse(WireCommand, alloc, source, options));
 }
 
 pub fn parseValueLeaky(alloc: Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!pages.Command {
-    return fromWire(alloc, try std.json.innerParseFromValue(WireCommand, alloc, value, options));
+    return fromWire(alloc, try record_reader.innerParseFromValue(WireCommand, alloc, value, options));
 }
 
 fn fromWire(alloc: Allocator, wire: WireCommand) std.json.ParseFromValueError!pages.Command {

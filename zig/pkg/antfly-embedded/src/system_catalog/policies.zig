@@ -17,6 +17,7 @@
 //! permission to enable RLS: owners must first implement pre-page filtering and
 //! guarded old-image/new-image checks on every read and mutation route.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const ast = @import("../sql/ast.zig");
 const scalar = @import("../sql/scalar.zig");
 const sql_catalog = @import("../sql/catalog.zig");
@@ -538,7 +539,7 @@ pub fn restoreDigest(alloc: std.mem.Allocator, snapshot: InstallSnapshot) ![32]u
         record.generation = 0;
         record.table_id = 0;
     }
-    std.mem.sort(Record, records, {}, struct {
+    stable_sort.sort(Record, records, {}, struct {
         fn byName(_: void, lhs: Record, rhs: Record) bool {
             return std.mem.lessThan(u8, lhs.name, rhs.name);
         }

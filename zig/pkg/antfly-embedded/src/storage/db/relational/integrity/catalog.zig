@@ -18,6 +18,7 @@
 //! monotonically increasing allocation counter prevents drop/readd from
 //! reviving old globally routed claims or child references.
 const std = @import("std");
+const stable_sort = @import("../../../../common/stable_sort.zig");
 const integrity = @import("contract.zig");
 const Allocator = std.mem.Allocator;
 pub const key = "\x00\x00__metadata__:relational_integrity_catalog";
@@ -435,7 +436,7 @@ pub fn prepareWithChecks(alloc: Allocator, previous: ?[]const u8, incarnation: i
         encoded_length = try accountDefinition(encoded_length, old.definition);
         try bindings.append(owned, .{ .definition = .{ .kind = old.definition.kind, .name = try owned.dupe(u8, old.definition.name), .fingerprint = old.definition.fingerprint, .payload = try owned.dupe(u8, old.definition.payload) }, .allocation = old.allocation, .generation = old.generation, .retired = true });
     };
-    std.mem.sort(Binding, bindings.items, {}, lessThan);
+    stable_sort.sort(Binding, bindings.items, {}, lessThan);
     const binding_items = try bindings.toOwnedSlice(owned);
     var catalog: Catalog = .{ .arena = undefined, .incarnation = incarnation, .schema_version = schema_version, .schema_digest = schema_digest, .checks_digest = checks_digest, .next_generation = next, .bindings = binding_items };
     const value = try encode(owned, catalog);
@@ -934,7 +935,7 @@ pub fn prepareObjectRenames(a: Allocator, previous: []const u8, incarnation: int
         if (!found) return error.InvalidIntegrityDefinition;
     }
     before.bindings = bindings;
-    std.mem.sort(Binding, bindings, {}, lessThan);
+    stable_sort.sort(Binding, bindings, {}, lessThan);
     const renamed = try encode(a, before);
     defer a.free(renamed);
     var result = try prepareWithChecks(a, renamed, incarnation, version, schema_digest, definitions, checks);

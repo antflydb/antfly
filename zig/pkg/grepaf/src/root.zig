@@ -4642,6 +4642,7 @@ test "line offsets preserve CRLF and unterminated final lines" {
     try std.testing.expectEqual(@as(usize, 0), empty.len);
 }
 test {
+    _ = federation;
     _ = @import("indexed.zig");
     _ = @import("json_fields.zig");
     _ = @import("evidence.zig");
@@ -4650,6 +4651,7 @@ test {
     _ = @import("worker_pool.zig");
     _ = @import("region_plan.zig");
     _ = @import("source_watch.zig");
+    _ = @import("discovery_journal.zig");
     _ = @import("spill.zig");
     _ = @import("ranked.zig");
     _ = @import("batch_store.zig");

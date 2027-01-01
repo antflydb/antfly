@@ -17,6 +17,8 @@
 //! The provisioning sequence orders mutations. Each principal depends only
 //! on the last change to their record and to their current group policies.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const model = @import("identity_catalog.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -45,7 +47,7 @@ pub fn encode(a: A, v: anytype) !S {
     return std.json.Stringify.valueAlloc(a, v, .{});
 }
 pub fn decode(comptime T: type, a: A, v: S) !T {
-    return std.json.parseFromSliceLeaky(T, a, v, .{ .allocate = .alloc_always }) catch return error.Invalid;
+    return record_reader.parseFromSliceLeaky(T, a, v, .{ .allocate = .alloc_always }) catch return error.Invalid;
 }
 fn append(a: A, slice: anytype, value: std.meta.Child(@TypeOf(slice.*))) !void {
     const old = slice.*;
@@ -235,7 +237,7 @@ pub const ResolutionCache = struct {
         return if (as_json) bytes else r;
     }
     fn decodeProjection(a: A, bytes: S, deadline: i64) !Resolved {
-        var r = try std.json.parseFromSliceLeaky(Resolved, a, bytes, .{});
+        var r = try record_reader.parseFromSliceLeaky(Resolved, a, bytes, .{});
         r.deadline = deadline;
         return r;
     }
@@ -376,7 +378,7 @@ const Effective = struct {
     }
 };
 fn change(comptime T: type, a: A, v: std.json.Value) !T {
-    return std.json.parseFromValueLeaky(T, a, v, .{}) catch return error.Invalid;
+    return record_reader.parseFromValueLeaky(T, a, v, .{}) catch return error.Invalid;
 }
 
 pub fn Catalog(comptime Tx: type) type {
@@ -450,7 +452,7 @@ pub fn Catalog(comptime Tx: type) type {
         fn intersect(self: Self, comptime Value: type, tag: S, keys: []S) !std.StringHashMapUnmanaged(Value) {
             var found: std.StringHashMapUnmanaged(Value) = .empty;
             if (keys.len == 0) return found;
-            std.mem.sort(S, keys, {}, groupLess);
+            stable_sort.sort(S, keys, {}, groupLess);
             const prefix = try self.key(tag, "");
             var c = try self.tx.openCursor();
             defer c.close();
@@ -855,7 +857,7 @@ pub fn Catalog(comptime Tx: type) type {
                 const raw_record = try self.raw(try self.key(tag, uid)) orelse return error.Missing;
                 observed += raw_record.len;
                 const Fields = if (users) struct { user: User } else struct { id: S, external_id: S, display_name: S };
-                const fields = std.json.parseFromSliceLeaky(Fields, a, raw_record, .{ .ignore_unknown_fields = true }) catch return error.Corrupt;
+                const fields = record_reader.parseFromSliceLeaky(Fields, a, raw_record, .{ .ignore_unknown_fields = true }) catch return error.Corrupt;
                 const before = stream.end;
                 if (i != 0) try stream.writeByte(',');
                 if (users) {

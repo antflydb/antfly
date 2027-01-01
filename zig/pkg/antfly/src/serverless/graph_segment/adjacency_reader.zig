@@ -17,6 +17,7 @@
 //! dictionary is paged; the ordinal routing array addresses rows without a
 //! graph-wide decode or a per-request hash table.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const wire = @import("packed.zig");
 const types = @import("types.zig");
@@ -415,7 +416,7 @@ pub const Reader = struct {
         for (requested) |kind| if (try self.context.kindId(kind)) |id| {
             if (std.mem.indexOfScalar(u32, ids.items, id) == null) try ids.append(self.alloc, id);
         };
-        std.mem.sort(u32, ids.items, {}, std.sort.asc(u32));
+        stable_sort.sort(u32, ids.items, {}, std.sort.asc(u32));
         return try ids.toOwnedSlice(self.alloc);
     }
 
@@ -446,7 +447,7 @@ pub const Reader = struct {
             if (id >= self.context.layout.?.types) return error.InvalidGraphSegment;
             try ranges.append(self.alloc, .{ .begin = id, .end = @as(usize, id) + 1 });
         }
-        std.mem.sort(Cursor.Range, ranges.items, {}, struct {
+        stable_sort.sort(Cursor.Range, ranges.items, {}, struct {
             fn less(_: void, a: Cursor.Range, b: Cursor.Range) bool {
                 return a.begin < b.begin;
             }

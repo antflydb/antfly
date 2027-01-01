@@ -177,7 +177,8 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         defer agent_backup.TestKeys.path = null;
         try std.testing.expectError(error.SnapshotTooLarge, servers[0].writeAgentBackup(tmp.dir, "agent-backup", 1, .{}));
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "agent-backup", .{}));
-        try servers[0].writeAgentBackup(tmp.dir, "agent-backup", limit, .{});
+        var published = try servers[0].writeAgentBackup(tmp.dir, "agent-backup", limit, .{});
+        defer published.deinit();
 
         const cancel_endpoint = try std.fmt.allocPrint(a, "{s}/cancel", .{endpoint});
         var cancel = try http.executor().execute(alloc, .{ .method = .POST, .uri = cancel_endpoint });
@@ -194,6 +195,8 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         const backup_path = try tmp.dir.realPathFileAlloc(io, "agent-backup", a);
         var image = try agent_backup.Package.openFile(alloc, io, backup_path, grant, backup_key, limit);
         defer image.deinit();
+        try std.testing.expect(published.value.eql(image.dependency()));
+        try std.testing.expectEqualStrings("backup", image.dependency().key_id);
         const package = image.package;
         // Both pins must still describe the original cut after the live mutation.
         // A failure in the last history entry must leave no published artifact.
@@ -230,13 +233,16 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "shutdown", .{}));
         try std.testing.expectError(error.Canceled, servers[0].writeAgentBackup(tmp.dir, "stopped", limit, stopping));
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "stopped", .{}));
-        try cut.write(alloc, io, tmp.dir, "exact", backup_key, encoded_backup.len, .{});
+        var republished = try cut.write(alloc, io, tmp.dir, "exact", backup_key, encoded_backup.len, .{});
+        defer republished.deinit();
+        try std.testing.expect(!republished.value.eql(published.value));
         const exact = try tmp.dir.readFileAlloc(io, "exact", a, .limited(limit));
         try std.testing.expectEqual(encoded_backup.len, exact.len);
         try std.testing.expect(!std.mem.eql(u8, encoded_backup, exact));
         {
             var duplicate = try agent_backup.Package.openFile(alloc, io, try tmp.dir.realPathFileAlloc(io, "exact", a), grant, backup_key, limit);
             defer duplicate.deinit();
+            try std.testing.expect(republished.value.eql(duplicate.dependency()));
             try std.testing.expectEqualSlices(u8, package.catalog_payload, duplicate.package.catalog_payload);
             try std.testing.expectEqualSlices(u8, package.jobs.payload, duplicate.package.jobs.payload);
         }

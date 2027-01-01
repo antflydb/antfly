@@ -266,6 +266,8 @@ pub const JournaledFinalizeOutcome = union(enum) {
 };
 
 pub const Batch = struct {
+    /// Identity of the original client request, independent of the replay cursor.
+    client_receipt: ?types.ClientReceipt = null,
     dag_publication_seal: ?DagPublicationSeal = null,
     dag_publication_activation: ?DagPublicationActivation = null,
     dag_publication_resolution: ?DagPublicationResolution = null,

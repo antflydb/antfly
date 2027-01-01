@@ -16,6 +16,7 @@
 //! Authoritative job state shared by resumable workflow owners. Scheduling is
 //! borrowed from BackendRuntime; this capability owns only bounded state CAS.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const memory = @import("runtime_memory_abi");
 const errors = @import("antfly_runtime_abi").error_abi;
 const A = std.mem.Allocator;
@@ -242,7 +243,7 @@ fn check(status: errors.Status) !void {
 
 pub const OwnerState = struct { owner: []const u8, state: enum { queued, running, succeeded, failed, cancelled }, expires_at_ms: u64 = 0, lease_until_ms: u64 = 0, created_at_ms: u64 = 0, not_before_ms: u64 = 0, maintenance_not_before_ms: u64 = 0 };
 pub fn ownerState(a: A, value: []const u8) !OwnerState {
-    const state = std.json.parseFromSliceLeaky(OwnerState, a, value, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+    const state = record_reader.parseFromSliceLeaky(OwnerState, a, value, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDocumentCheckpoint,
     };

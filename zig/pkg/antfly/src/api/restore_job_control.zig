@@ -17,6 +17,7 @@
 //! against exactly that record. A failed receipt can only be resolved by
 //! observing a durable result. It never starts another write.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const jobs = @import("restore_jobs.zig");
 const authority = @import("../metadata/authority.zig");
 
@@ -50,7 +51,7 @@ pub fn execute(store: *jobs.Store, alloc: std.mem.Allocator, job_id: u64, cancel
         }) orelse return if (reconcile == .uncertain) .unknown else .missing;
         var own_record = true;
         defer if (own_record) alloc.free(observed.record);
-        var state = try std.json.parseFromSlice(jobs.JobState, alloc, observed.record, .{ .ignore_unknown_fields = true });
+        var state = try record_reader.parseFromSlice(jobs.JobState, alloc, observed.record, .{ .ignore_unknown_fields = true });
         defer state.deinit();
         const allowed = permissions.allows(state.value) catch |err| {
             if (reconcile == .uncertain) return .unknown;

@@ -315,20 +315,13 @@ pub const StdHttpListener = struct {
         self.lifecycle_mutex.lockUncancelable(lifecycle_io);
         defer self.lifecycle_mutex.unlock(lifecycle_io);
         const io = self.io_impl.io();
-        const bound_addr = self.boundAddress();
         self.stopping.store(true, .release);
         self.shutdownActiveStreams(io);
         if (self.accept_future) |*future| {
             self.stop_event.set(self.acceptIo());
-            if (bound_addr) |addr| {
-                const wake_io = std.Io.Threaded.global_single_threaded.io();
-                const wake_addr = listenerWakeAddress(addr);
-                if (wake_addr.connect(wake_io, .{ .mode = .stream })) |stream| {
-                    var wake_stream = stream;
-                    wake_stream.close(wake_io);
-                } else |_| {}
-            }
-            future.await(self.acceptIo());
+            // A self-connect can fail under port or descriptor pressure. Cancel
+            // the accept task itself and join it before releasing the socket.
+            future.cancel(self.acceptIo());
             self.accept_future = null;
         }
         self.shutdownActiveStreams(io);
@@ -351,19 +344,6 @@ pub const StdHttpListener = struct {
         self.stop_event.waitTimeout(self.acceptIo(), .{
             .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake },
         }) catch {};
-    }
-
-    fn listenerWakeAddress(bound: std.Io.net.IpAddress) std.Io.net.IpAddress {
-        return switch (bound) {
-            .ip4 => |addr| if (std.mem.allEqual(u8, &addr.bytes, 0))
-                .{ .ip4 = std.Io.net.Ip4Address.loopback(addr.port) }
-            else
-                bound,
-            .ip6 => |addr| if (std.mem.allEqual(u8, &addr.bytes, 0))
-                .{ .ip6 = std.Io.net.Ip6Address.loopback(addr.port) }
-            else
-                bound,
-        };
     }
 
     pub fn boundAddress(self: *const StdHttpListener) ?std.Io.net.IpAddress {
@@ -435,8 +415,7 @@ pub const StdHttpListener = struct {
             // backoff, so recovery traffic is not penalized after load falls.
             accept_error_backoff_ms = self.acceptErrorBackoffInitialMs();
             if (self.stopping.load(.acquire)) {
-                var wake_stream = stream;
-                wake_stream.close(io);
+                stream.close(io);
                 return;
             }
             if (self.cfg.serve_in_connection_threads) {
@@ -1147,41 +1126,6 @@ pub const StdHttpListener = struct {
         };
     }
 };
-
-test "std http listener wake address maps wildcard binds to loopback" {
-    const expected4 = std.Io.net.Ip4Address.loopback(4200);
-    const wake4 = StdHttpListener.listenerWakeAddress(try std.Io.net.IpAddress.parse("0.0.0.0", 4200));
-    switch (wake4) {
-        .ip4 => |addr| {
-            try std.testing.expectEqualSlices(u8, &expected4.bytes, &addr.bytes);
-            try std.testing.expectEqual(@as(u16, 4200), addr.port);
-        },
-        else => return error.TestUnexpectedResult,
-    }
-
-    const expected6 = std.Io.net.Ip6Address.loopback(4201);
-    const wake6 = StdHttpListener.listenerWakeAddress(try std.Io.net.IpAddress.parse("::", 4201));
-    switch (wake6) {
-        .ip6 => |addr| {
-            try std.testing.expectEqualSlices(u8, &expected6.bytes, &addr.bytes);
-            try std.testing.expectEqual(@as(u16, 4201), addr.port);
-        },
-        else => return error.TestUnexpectedResult,
-    }
-
-    const bound = try std.Io.net.IpAddress.parse("127.0.0.2", 4202);
-    const unchanged = StdHttpListener.listenerWakeAddress(bound);
-    switch (unchanged) {
-        .ip4 => |addr| switch (bound) {
-            .ip4 => |expected| {
-                try std.testing.expectEqualSlices(u8, &expected.bytes, &addr.bytes);
-                try std.testing.expectEqual(expected.port, addr.port);
-            },
-            else => unreachable,
-        },
-        else => return error.TestUnexpectedResult,
-    }
-}
 
 test "std http listener classifies request cancellation as expected termination" {
     try std.testing.expect(isRequestCancellation(error.Cancelled));
@@ -3147,6 +3091,51 @@ test "std http executor runs timed requests concurrently" {
     try std.testing.expectEqual(@as(u16, 200), fast_req.status.load(.acquire));
     try std.testing.expect(!slow_req.failed.load(.acquire));
     try std.testing.expectEqual(@as(u16, 200), slow_req.status.load(.acquire));
+}
+
+test "std http listener stops a blocked accept without a reachable wake address" {
+    const io = std.testing.io;
+    const App = struct {
+        fn execute(_: *anyopaque, _: std.mem.Allocator, _: common.HttpRequest) !common.HttpResponse {
+            return error.UnexpectedRequest;
+        }
+
+        fn stop(listener: *StdHttpListener, stopped: *std.Io.Event) void {
+            listener.stop();
+            stopped.set(std.testing.io);
+        }
+    };
+    var context: u8 = 0;
+    var listener = StdHttpListener.init(std.testing.allocator, .{
+        .accept_io = io,
+        .serve_in_connection_threads = true,
+        .max_connection_threads = 1,
+    }, .{ .ptr = &context, .vtable = &.{ .execute = App.execute } });
+    defer listener.deinit();
+
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    listener.server = try addr.listen(listener.io_impl.io(), .{});
+    const actual = listener.boundAddress().?;
+    // Keep the listening descriptor live but make a self-connect fail.
+    // Publish the address before starting the accept task.
+    listener.server.?.socket.address = addr;
+    listener.accept_future = try io.concurrent(StdHttpListener.serve, .{&listener});
+    for (0..2000) |_| {
+        if (listener.active_connection_threads.load(.acquire) == 1) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.AcceptNotStarted;
+
+    var stopped: std.Io.Event = .unset;
+    var stop = try io.concurrent(App.stop, .{ &listener, &stopped });
+    defer stop.await(io);
+    stopped.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| {
+        // Unstick the old implementation so a failure cannot hang the suite.
+        if (actual.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
+        return err;
+    };
+    try std.testing.expect(listener.accept_future == null);
+    try std.testing.expect(listener.server == null);
+    try std.testing.expectEqual(0, listener.active_connection_threads.load(.acquire));
 }
 
 test "std http listener rolls back refused control capacity and serializes stop before restart" {

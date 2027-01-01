@@ -17,6 +17,8 @@
 //! workers must independently obtain live metadata permission; these local
 //! objects neither authenticate a coordinator nor enable a public producer.
 const std = @import("std");
+const stable_sort = @import("../../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const jobs = @import("owner_job.zig");
 const inputs = @import("inputs.zig");
 const candidate_mod = @import("candidate.zig");
@@ -211,7 +213,7 @@ pub const ClaimCommand = struct {
     /// 129th record before parsing/allocating it; a wire-size ceiling alone
     /// otherwise admits thousands of tiny structs before semantic validation.
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ClaimCommand {
-        const wire = try std.json.innerParse(struct { binding: jobs.Binding, claims: BoundedClaims }, alloc, source, options);
+        const wire = try record_reader.innerParse(struct { binding: jobs.Binding, claims: BoundedClaims }, alloc, source, options);
         return .{ .binding = wire.binding, .claims = wire.claims.items };
     }
 
@@ -240,7 +242,7 @@ pub const ClaimCommand = struct {
             limited.max_value_len = @min(options.max_value_len.?, private_claims.max_bytes);
             while (try source.peekNextTokenType() != .array_end) {
                 if (items.items.len >= private_claims.max_claims) return error.LengthMismatch;
-                const claim = try std.json.innerParse(integrity.Claim, alloc, source, limited);
+                const claim = try record_reader.innerParse(integrity.Claim, alloc, source, limited);
                 if (claim.state != .live or claim.action != .restrict or claim.target_tuple != null or
                     !std.mem.allEqual(u8, &claim.action_id, 0)) return error.UnexpectedToken;
                 bytes = std.math.add(usize, bytes, private_claims.claim_entry_overhead) catch return error.Overflow;
@@ -279,7 +281,7 @@ pub const ClaimCommand = struct {
             item.value = memberDigest(claim);
         }
         const active = items[0..self.claims.len];
-        std.mem.sort(Item, active, {}, struct {
+        stable_sort.sort(Item, active, {}, struct {
             fn less(_: void, a: Item, b: Item) bool {
                 return std.mem.order(u8, &a.tuple, &b.tuple) == .lt;
             }

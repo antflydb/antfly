@@ -18,6 +18,8 @@
 //! receipts. Recovery completes that decision before admitting another call.
 const h = @import("handles.zig");
 const std = h.std;
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const d = h.antfly.capi_dependencies;
 const topology = d.storage_db_relational_integrity_topology_contract;
 const catalog = d.storage_db_relational_integrity_catalog;
@@ -50,7 +52,7 @@ fn digest(bytes: []const u8) [32]u8 {
 
 fn ownerFence(db: *h.db_mod.DB, alloc: std.mem.Allocator, id: [16]u8, role: topology.Role) !topology.Fence {
     const response = (try db.lookup(alloc, "", .{ .relational_topology_json = "{\"mode\":\"identity\"}" })) orelse return error.IntegrityCatalogUnavailable;
-    const observed = try std.json.parseFromSliceLeaky(topology.Identity, alloc, response.json, .{ .ignore_unknown_fields = true });
+    const observed = try record_reader.parseFromSliceLeaky(topology.Identity, alloc, response.json, .{ .ignore_unknown_fields = true });
     if (!observed.namespace.eql(db.core.identity_namespace)) return error.IdentityNamespaceMismatch;
     const fence: topology.Fence = .{
         .transition_id = std.mem.readInt(u64, id[0..8], .little),
@@ -190,7 +192,7 @@ fn publishMode(adapter: anytype, alloc: std.mem.Allocator, target: []const u8, v
     for (parents.items) |*parent| {
         if (parent.transitions.len > 128) return error.InvalidGenerationPublication;
         const entries = @constCast(parent.transitions);
-        std.mem.sort(Transition, entries, {}, struct {
+        stable_sort.sort(Transition, entries, {}, struct {
             fn less(_: void, a: Transition, b: Transition) bool {
                 return std.mem.lessThan(u8, a.constraint_name, b.constraint_name);
             }
@@ -261,7 +263,7 @@ pub fn recover(handle: *h.Handle) !void {
     const bytes = (try handle.db.core.getStoreValue(handle.alloc, key)) orelse return;
     defer handle.alloc.free(bytes);
     if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.SqlStatementReadUnavailable;
-    var job = try std.json.parseFromSlice(Job, handle.alloc, bytes, .{});
+    var job = try record_reader.parseFromSlice(Job, handle.alloc, bytes, .{});
     defer job.deinit();
     if (job.value.phase > 5) return error.InvalidGenerationPublication;
     finish(handle, handle.alloc, job.value) catch |err| {

@@ -20,6 +20,7 @@ const h = @import("handles.zig");
 const api = @import("db.zig");
 const sql = @import("sql.zig");
 const std = h.std;
+const record_reader = @import("antfly-json").records;
 const d = h.antfly.capi_dependencies;
 const catalog = d.sql_catalog;
 const types = h.db_mod.types;
@@ -30,7 +31,7 @@ pub fn requestSession(handle: *h.Handle, request_json: []const u8) !?*Session {
     var storage: [64 * 1024]u8 = undefined;
     var allocator = std.heap.FixedBufferAllocator.init(&storage);
     const Envelope = struct { session_id: ?u64 = null };
-    const parsed = std.json.parseFromSlice(Envelope, allocator.allocator(), request_json, .{
+    const parsed = record_reader.parseFromSlice(Envelope, allocator.allocator(), request_json, .{
         .ignore_unknown_fields = true,
         .max_value_len = 128,
     }) catch |err| {

@@ -16,6 +16,7 @@
 //! Typed scalar admission through the same immutable domain programs used by
 //! native rows. This boundary never reparses SQL/JSON or resolves catalog names.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const values = @import("../schema/domain_value.zig");
 const vm = @import("../schema/relational_expression.zig");
 const types = @import("../system_catalog/named_types.zig");
@@ -52,7 +53,7 @@ pub fn capture(a: A, sources: []const *const values.View) anyerror!values.Regist
             current = view.parent;
         }
     }
-    std.mem.sort(types.Record, records.items, {}, struct {
+    stable_sort.sort(types.Record, records.items, {}, struct {
         fn less(_: void, left: types.Record, right: types.Record) bool {
             return left.identity.id < right.identity.id;
         }

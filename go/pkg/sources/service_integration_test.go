@@ -34,6 +34,48 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Wait for the one accepted operation, including the real index visibility
+// barrier. A broken job endpoint or a failed job is never a reason to resubmit.
+func runNativeServiceJob(t *testing.T, s *Service, request map[string]any) SyncJob {
+	t.Helper()
+	start := time.Now()
+	response := serviceCall(s, http.MethodPost, "/v1/sync", request)
+	require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
+	var accepted SyncJob
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &accepted))
+	require.NotEmpty(t, accepted.ID)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	reported := false
+	for {
+		resp := serviceCall(s, http.MethodGet, "/v1/jobs/"+accepted.ID, nil)
+		require.Equal(t, http.StatusOK, resp.Code)
+		var job SyncJob
+		require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &job))
+		require.Equal(t, accepted.ID, job.ID)
+		elapsed := time.Since(start)
+		switch job.State {
+		case "completed":
+			t.Logf("native %s job=%s completed in %s", job.Operation, job.ID, elapsed)
+			return job
+		case "running":
+			if !reported && elapsed >= 5*time.Second {
+				t.Logf("native %s job=%s still running after %s", job.Operation, job.ID, elapsed)
+				reported = true
+			}
+		default:
+			t.Fatalf("native %s job=%s state=%q after %s code=%s failure=%+v", job.Operation, job.ID, job.State, elapsed, job.Code, job.Failure)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("native %s job=%s state=%q after %s: %v", job.Operation, job.ID, job.State, time.Since(start), ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
 // Run against a current standalone server with private-IP remote fetches enabled:
 // ANTFLY_SOURCE_TEST_ENDPOINT=http://127.0.0.1:PORT/db/v1 go test -run TestSourceMediaArtifactIntegration
 // This deliberately uses the real database, artifact scheduler, remote fetcher,
@@ -64,12 +106,13 @@ func TestSourceMediaArtifactIntegration(t *testing.T) {
 		fixture.inventory.Objects = append(fixture.inventory.Objects, copy)
 		fixture.data[copy.ID] = data
 	}
-	origin := httptest.NewServer(http.NotFoundHandler())
+	mux := http.NewServeMux()
+	origin := httptest.NewServer(mux)
 	defer origin.Close()
 	s, err := NewService(ServiceOptions{Profile: runner.Profile, StateDir: t.TempDir(), PublicURL: origin.URL, AdminToken: serviceTestToken, MediaKey: serviceTestKey, Factory: runner.Factory})
 	require.NoError(t, err)
-	defer s.Close()
-	origin.Config.Handler = s
+	defer func() { require.NoError(t, s.Close()) }()
+	mux.Handle("/", s)
 	publisher := &Publisher{Endpoint: endpoint, Client: &http.Client{Transport: smokeDiagnosticTransport{t}}}
 	asset := map[string]any{
 		"name": "document_units_v1", "kind": "asset", "template": "{{content.resource.uri}}", "content_type": "application/json",
@@ -84,25 +127,16 @@ func TestSourceMediaArtifactIntegration(t *testing.T) {
 		}},
 	})
 	require.NoError(t, err)
-	defer func() {
+	// Close cancels and joins a pending sync before deleting its tables.
+	t.Cleanup(func() {
 		if os.Getenv("ANTFLY_SOURCE_TEST_KEEP_TABLES") == "1" {
 			t.Logf("retained native smoke table=%s", table)
 			return
 		}
 		_, _ = publisher.call(context.Background(), "DELETE", tablePath(table), nil)
 		_, _ = publisher.call(context.Background(), "DELETE", tablePath(runner.Profile.CatalogTable), nil)
-	}()
-	// Real indexing may take longer than the short unit-fixture polling budget.
-	response := serviceCall(s, "POST", "/v1/sync", map[string]any{})
-	require.Equal(t, 202, response.Code, response.Body.String())
-	var job SyncJob
-	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &job))
-	require.Eventually(t, func() bool {
-		result := serviceCall(s, "GET", "/v1/jobs/"+job.ID, nil)
-		_ = json.Unmarshal(result.Body.Bytes(), &job)
-		return job.State != "running"
-	}, 90*time.Second, 100*time.Millisecond)
-	require.Equal(t, "completed", job.State, job)
+	})
+	runNativeServiceJob(t, s, map[string]any{})
 	// A matching member from another source sorts before this source's rows.
 	// Source predicates must run before pagination, not after a one-hit page.
 	ref, err := s.pinMedia(t.Context(), source, Request{SourceNamespace: "job/" + source.ID, Config: source.Config, Mode: ImportModeSource}, fixture.inventory.Objects[0])
@@ -198,16 +232,7 @@ func TestSourceMediaArtifactIntegration(t *testing.T) {
 	require.Equal(t, 200, serviceCall(s, "PUT", "/v1/sources/"+suspended.ID, suspended).Code)
 	require.Equal(t, 200, serviceCall(s, "DELETE", "/v1/connections/docs", nil).Code)
 	require.Equal(t, 200, serviceCall(s, "DELETE", "/v1/sources/"+source.ID+"?purge=true", nil).Code)
-	response = serviceCall(s, "POST", "/v1/sync", map[string]any{"purge_only": true})
-	require.Equal(t, 202, response.Code, response.Body.String())
-	job = SyncJob{}
-	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &job))
-	require.Eventually(t, func() bool {
-		result := serviceCall(s, "GET", "/v1/jobs/"+job.ID, nil)
-		_ = json.Unmarshal(result.Body.Bytes(), &job)
-		return job.State != "running"
-	}, 90*time.Second, 100*time.Millisecond)
-	require.Equal(t, "completed", job.State, job)
+	job := runNativeServiceJob(t, s, map[string]any{"purge_only": true})
 	require.Equal(t, "purge", job.Operation)
 	require.Equal(t, 1, job.PurgedSourceCount)
 	require.Len(t, s.profile.Sources, 1)

@@ -61,7 +61,7 @@ pub fn verifyNativePq(receipt: anytype, public: ?*const signing.PqPublicKey) !vo
     if (comptime @hasField(@TypeOf(receipt), "native_attestation")) {
         if (receipt.native_attestation != null) {
             const evidence = generation_family.admit(public, &receipt.fk_generation_mldsa87) catch return error.InvalidGenerationPublication;
-            if (evidence) |signature| signature.verify(&receipt.digest()) catch return error.InvalidGenerationPublication;
+            evidence.verify(&receipt.digest()) catch return error.InvalidGenerationPublication;
             return;
         }
     }
@@ -69,9 +69,7 @@ pub fn verifyNativePq(receipt: anytype, public: ?*const signing.PqPublicKey) !vo
     const digest = receipt.digest();
     try proof.verify(digest);
     const evidence = generation_family.admit(public, &receipt.fk_generation_mldsa87) catch return error.InvalidGenerationPublication;
-    if (evidence) |signature| {
-        signature.verify(&try proof.commitment(digest)) catch return error.InvalidGenerationPublication;
-    }
+    evidence.verify(&try proof.commitment(digest)) catch return error.InvalidGenerationPublication;
 }
 
 fn writeReceipt(receipt: anytype, writer: anytype) !void {
@@ -772,7 +770,7 @@ test "SQL relation lifetime FK receipts bind actual native position descriptor a
     defer parsed.deinit();
     try parsed.value.validate(request);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "fk_generation_mldsa87") == null);
-    try verifyNativePq(parsed.value, null);
+    try std.testing.expectError(error.InvalidGenerationPublication, verifyNativePq(parsed.value, null));
 
     const pq_seed: [32]u8 = @splat(11);
     var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);

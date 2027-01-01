@@ -493,6 +493,8 @@ def test_managed_generation_scope_and_live_owner_guards(tmp_path):
 
 
 def test_stopped_handoff_binds_the_replica_root_and_all_six_logged_owners(tmp_path):
+    from recovery import retained_roots
+
     retained = Retained(tmp_path)
     reports = {}
     for role, index, cohort in (("incoming", 1, "ab"), ("pending", 7, "dc")):
@@ -552,6 +554,20 @@ def test_stopped_handoff_binds_the_replica_root_and_all_six_logged_owners(tmp_pa
     managed.record_coverage(retained.root, items, coverage)
     managed.require_coverage(retained.root, items, coverage)
     assert len(coverage[0]["managed_generation_refs"]) == 8
+    # Physical generations belong to the approved stopped-replica walk.
+    # They must never need a second, possibly inconsistent, path approval.
+    entry = dict(
+        scope=dict(directory_envelope_roots=[str(retained.root)], repository_roots=[]),
+        retained_roots={},
+    )
+    audit = dict(directory_envelope_coverage=coverage)
+    assert not list(retained_roots.match(entry, items, retained.root, audit, []))
+    with pytest.raises(ValueError, match="retained roots differ"):
+        list(
+            retained_roots.match(
+                entry, items, retained.root, dict(directory_envelope_coverage=[]), []
+            )
+        )
     reports["pending"]["descriptor"]["scope"] = desc["apply_scope"]
     with pytest.raises(AssertionError, match="scope"):
         list(_handoff_inventory(retained.root, reports))

@@ -16,6 +16,7 @@
 //! Public SQL intent producer for the existing transactional catalog lane.
 //! Definition lookup grants no source SELECT authority and never opens rows.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const sources = @import("antfly_local_sources");
 const catalog = sources.sql_catalog;
 const ast = sources.sql_ast;
@@ -79,7 +80,7 @@ const Loader = struct {
             .include_query_definitions = true,
             .expected_revision = self.revision,
         } });
-        const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
         if (!snapshot.sql_sources_resolved or snapshot.sql_sources.len != count or snapshot.revision != self.revision) return error.CatalogGenerationChanged;
         const selected = for (snapshot.sql_sources) |source| {
             if (source) |value| break value;
@@ -165,7 +166,7 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
         .sql_sources = &.{.{ .name = target }},
         .include_query_definitions = true,
     } });
-    const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+    const snapshot = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
     if (!snapshot.sql_sources_resolved or snapshot.sql_sources.len != 1) return error.UnsupportedSqlExecution;
     const existing = snapshot.sql_sources[0];
     var expected: ?views.Identity = null;
@@ -198,7 +199,7 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
             // The command owner borrows definition until serialization below.
             // Its owned JSON survives the preparation's arena teardown.
             const encoded = try definition.value.encode(a);
-            const retained = try std.json.parseFromSliceLeaky(definitions.Definition, a, encoded, .{ .allocate = .alloc_always });
+            const retained = try record_reader.parseFromSliceLeaky(definitions.Definition, a, encoded, .{ .allocate = .alloc_always });
             break :create .{ .target = target, .operation = .{ .publish = .{ .definition = retained, .replace = intent.replace, .expected = expected } } };
         },
         .drop => drop: {

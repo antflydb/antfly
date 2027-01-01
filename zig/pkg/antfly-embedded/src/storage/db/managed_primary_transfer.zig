@@ -18,6 +18,7 @@
 //! transport's inventory. The caller owns the surrounding snapshot lineage.
 const std = @import("std");
 const keys = @import("../../common/directory_key.zig");
+const KeyDependency = @import("../../common/secret_record.zig").KeyDependency;
 const wal = @import("../lsm_backend/wal_cipher.zig");
 const checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
 const cipher = @import("../lsm_backend/run_cipher.zig");
@@ -37,7 +38,8 @@ const AuditTree = @import("native_audit_tree.zig").Tree;
 pub const PortablePrimary = struct {
     alloc: Allocator,
     manifest: []u8,
-    envelope: []u8,
+    recipient: keys.Wrapped,
+    source_registration: KeyDependency.Registration,
     source: wal.Protection,
     target: wal.Protection,
 
@@ -62,15 +64,24 @@ pub const PortablePrimary = struct {
         target.setWriteSuite(try managed.writeSuite(target_key, material.required_wal_cipher));
         const sealed = try checkpoint.seal(a, &target, parsed.raw);
         errdefer a.free(sealed);
-        const wrapped = try material.wrap(a, target_key.io, target_key);
-        return .{ .alloc = a, .manifest = sealed, .envelope = wrapped, .source = source, .target = target };
+        const wrapped = try material.wrapTracked(a, target_key.io, target_key);
+        errdefer a.free(wrapped.encoded);
+        return .{
+            .alloc = a,
+            .manifest = sealed,
+            .recipient = wrapped,
+            .source_registration = try current.takeRegistration(),
+            .source = source,
+            .target = target,
+        };
     }
 
     pub fn deinit(self: *PortablePrimary) void {
         self.source.deinit();
+        self.source_registration.deinit();
         self.target.deinit();
         self.alloc.free(self.manifest);
-        self.alloc.free(self.envelope);
+        self.alloc.free(self.recipient.encoded);
         self.* = undefined;
     }
 
@@ -212,7 +223,7 @@ fn decodeOwnedPlainManifest(a: Allocator, raw: []u8) !manifest.BorrowedManifest 
 /// Resolve and independently reopen one fresh envelope before emitting any
 /// ciphertext. The existing generation, when present, remains recoverable
 /// under its own key and store ID.
-fn createDestination(a: Allocator, destination: keys.Managed, current: ?*const keys.Material, protection: *wal.Protection) ![]u8 {
+fn createDestination(a: Allocator, destination: keys.Managed, current: ?*const keys.Material, protection: *wal.Protection) !keys.Wrapped {
     const managed = @import("../lsm_backend/managed_directory.zig");
     var next = try managed.createMaterial(destination, if (current) |material| material.required_wal_cipher else null);
     defer next.deinit();
@@ -220,10 +231,12 @@ fn createDestination(a: Allocator, destination: keys.Managed, current: ?*const k
     if (current) |material| {
         if (std.crypto.timing_safe.eql([32]u8, next.key, material.key) or std.mem.eql(u8, &next.store_id, &material.store_id)) return error.InvalidNativeCheckpointDestination;
     }
-    const wrapped = try next.wrap(a, destination.io, destination);
-    errdefer a.free(wrapped);
-    var verified = try keys.open(a, destination, wrapped);
+    const wrapped = try next.wrapTracked(a, destination.io, destination);
+    errdefer a.free(wrapped.encoded);
+    var dependency: KeyDependency = undefined;
+    var verified = try keys.unlock(destination, wrapped.encoded, &dependency);
     defer verified.deinit();
+    if (!dependency.eql(wrapped.dependency)) return error.AuthenticationFailed;
     if (!std.crypto.timing_safe.eql([32]u8, next.key, verified.key) or !std.mem.eql(u8, &next.store_id, &verified.store_id) or
         next.index_format != verified.index_format or next.required_wal_cipher != verified.required_wal_cipher) return error.AuthenticationFailed;
     protection.* = wal.Protection.initForManaged(destination.io, &verified);
@@ -281,11 +294,14 @@ pub const StreamingEnrollment = struct {
     };
 
     alloc: Allocator,
-    envelope: []u8,
+    recipient: keys.Wrapped,
     manifest: []u8,
     runs: []Run,
     run_key: cipher.Protection,
-    source_run_key: ?cipher.Protection,
+    source: ?struct {
+        run_key: cipher.Protection,
+        registration: KeyDependency.Registration,
+    },
     next: usize = 0,
     state: enum { receiving, failed, complete } = .receiving,
     buffer: ?struct { allocator: Allocator, writer: *cipher.Writer } = null,
@@ -295,8 +311,8 @@ pub const StreamingEnrollment = struct {
         return initParsed(a, destination_key, try decodeOwnedPlainManifest(a, owned_plain_manifest), run_count, null);
     }
 
-    /// Authenticate the borrowed donor controls once. Only the derived run
-    /// key is retained for the rest of the transfer.
+    /// Authenticate the borrowed donor controls once. The derived run key
+    /// and its public receipt outlive the donor's control buffers.
     pub fn initManaged(a: Allocator, source_key: keys.Managed, source_envelope: []const u8, source_manifest: []const u8, destination_key: keys.Managed, run_count: u64) !StreamingEnrollment {
         var control: EncryptedControl = .{ .bytes = source_manifest };
         return initManagedControl(a, source_key, source_envelope, &control, destination_key, run_count);
@@ -334,7 +350,7 @@ pub const StreamingEnrollment = struct {
         });
     }
 
-    const Donor = struct { material: *const keys.Material, run_key: *const cipher.Protection };
+    const Donor = struct { material: *keys.Material, run_key: *const cipher.Protection };
 
     /// Keep manifest order for LSM visibility, and sort only the compact
     /// inventory used to validate the ID-ordered native transfer.
@@ -361,7 +377,7 @@ pub const StreamingEnrollment = struct {
 
         var protection: wal.Protection = undefined;
         const wrapped = try createDestination(a, destination_key, if (donor) |old| old.material else null, &protection);
-        errdefer a.free(wrapped);
+        errdefer a.free(wrapped.encoded);
         defer protection.deinit();
         var mapper = RecipientRuns{ .managed = donor != null };
         const plain = if (try mapper.canReseal(parsed)) raw: {
@@ -376,22 +392,29 @@ pub const StreamingEnrollment = struct {
         parsed.deinit(a);
         parsed_live = false;
         const sealed = try checkpoint.seal(a, &protection, plain);
+        errdefer a.free(sealed);
         return .{
             .alloc = a,
-            .envelope = wrapped,
+            .recipient = wrapped,
             .manifest = sealed,
             .runs = runs,
             .run_key = protection.runs.?,
-            .source_run_key = if (donor) |old| old.run_key.* else null,
+            .source = if (donor) |old| .{
+                .run_key = old.run_key.*,
+                .registration = try old.material.takeRegistration(),
+            } else null,
         };
     }
 
     pub fn deinit(self: *StreamingEnrollment) void {
-        if (self.source_run_key) |*source| source.deinit();
+        if (self.source) |*source| {
+            source.run_key.deinit();
+            source.registration.deinit();
+        }
         self.run_key.deinit();
         if (self.buffer) |buffer| buffer.allocator.destroy(buffer.writer);
         self.alloc.free(self.runs);
-        self.alloc.free(self.envelope);
+        self.alloc.free(self.recipient.encoded);
         self.alloc.free(self.manifest);
         self.* = undefined;
     }
@@ -406,8 +429,8 @@ pub const StreamingEnrollment = struct {
         try repository.validateManifestRunPhysicalSize(self.runs[self.next].size, size);
         if (self.buffer == null) self.buffer = .{ .allocator = a, .writer = try a.create(cipher.Writer) };
         const writer = self.buffer.?.writer;
-        if (self.source_run_key) |*source| {
-            try writer.reencryptStream(input, size, source, out, &self.run_key, id, cancellation);
+        if (self.source) |*source| {
+            try writer.reencryptStream(input, size, &source.run_key, out, &self.run_key, id, cancellation);
         } else try writer.encryptPlaintextStream(input, size, out, &self.run_key, id, cancellation);
         self.next += 1;
     }
@@ -436,7 +459,7 @@ pub fn enrollPinnedPrimary(a: Allocator, io: std.Io, pin: *const @import("../lsm
     if (parsed.obsolete_paths.len != 0 or parsed.next_run_id == 0 or parsed.runs.len != pin.run_ids.len) return error.InvalidNativeCheckpoint;
     var protection: wal.Protection = undefined;
     const wrapped = try createDestination(a, destination_key, null, &protection);
-    defer a.free(wrapped);
+    defer a.free(wrapped.encoded);
     defer protection.deinit();
     const sealed = try encodeEnrolledManifest(a, parsed, &protection);
     defer a.free(sealed);
@@ -464,7 +487,7 @@ pub fn enrollPinnedPrimary(a: Allocator, io: std.Io, pin: *const @import("../lsm
         try buffer.writer.encryptPlaintext(source, &writer.interface, &protection.runs.?, id, cancellation);
         try writer.end();
     }
-    try output.writeFile(io, .{ .sub_path = keys.basename, .data = wrapped });
+    try output.writeFile(io, .{ .sub_path = keys.basename, .data = wrapped.encoded });
     try output.writeFile(io, .{ .sub_path = "manifest.bin", .data = sealed });
 }
 
@@ -645,7 +668,7 @@ fn verifyCheckpointWithAnchor(a: Allocator, io: std.Io, path: []const u8, manage
     const encoded = try readControl(a, io, source, "manifest.bin", checkpoint.max_manifest_bytes);
     defer a.free(encoded);
     if (wrapped.len != key_stat.size or encoded.len != manifest_stat.size) return error.SourceFileChanged;
-    var dependency: @import("../../common/secret_record.zig").KeyDependency = undefined;
+    var dependency: KeyDependency = undefined;
     var material = try keys.unlock(managed, wrapped, &dependency);
     defer material.deinit();
     var parent = wal.Protection.initForManaged(managed.io, &material);
@@ -770,13 +793,13 @@ pub fn writeHistoricalRestore(a: Allocator, io: std.Io, source: Dir, source_key:
 
     var fresh: wal.Protection = undefined;
     const wrapped = try createDestination(a, destination_key, if (current) |*material| material else null, &fresh);
-    defer a.free(wrapped);
+    defer a.free(wrapped.encoded);
     defer fresh.deinit();
     const sealed = if (old != null) try checkpoint.seal(a, &fresh, parsed.raw) else try encodeEnrolledManifest(a, parsed, &fresh);
     defer a.free(sealed);
 
     try copyRuns(a, io, source, output, &parsed, if (old) |*protection| &protection.runs.? else null, &fresh.runs.?, cancellation);
-    try output.writeFile(io, .{ .sub_path = keys.basename, .data = wrapped });
+    try output.writeFile(io, .{ .sub_path = keys.basename, .data = wrapped.encoded });
     try output.writeFile(io, .{ .sub_path = "manifest.bin", .data = sealed });
     try cancellation.check();
 }

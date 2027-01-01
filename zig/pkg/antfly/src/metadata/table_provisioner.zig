@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const storage_source_options = @import("storage_source_options");
 const control_only_storage_sources = storage_source_options.control_only;
 const stored_destination_authorization = @import("antfly_local_sources").api_stored_destination_authorization;
@@ -381,7 +382,7 @@ pub fn collectLocalSchemaProgressWithOptions(
         });
     }
 
-    std.mem.sort(table_manager.SchemaProgressRecord, out.items, {}, struct {
+    stable_sort.sort(table_manager.SchemaProgressRecord, out.items, {}, struct {
         fn lessThan(_: void, a: table_manager.SchemaProgressRecord, b: table_manager.SchemaProgressRecord) bool {
             if (a.table_id != b.table_id) return a.table_id < b.table_id;
             return a.node_id < b.node_id;
@@ -495,7 +496,7 @@ pub fn runtimeSchemaProgressDelta(
             .schema_version = entry.value_ptr.version,
         });
     }
-    std.mem.sort(table_manager.SchemaProgressRecord, out.items, {}, struct {
+    stable_sort.sort(table_manager.SchemaProgressRecord, out.items, {}, struct {
         fn lessThan(_: void, x: table_manager.SchemaProgressRecord, y: table_manager.SchemaProgressRecord) bool {
             return x.table_id < y.table_id or (x.table_id == y.table_id and x.node_id < y.node_id);
         }
@@ -541,7 +542,7 @@ fn collectLocalSchemaProgressReference(
         });
     }
 
-    std.mem.sort(table_manager.SchemaProgressRecord, out.items, {}, struct {
+    stable_sort.sort(table_manager.SchemaProgressRecord, out.items, {}, struct {
         fn lessThan(_: void, a: table_manager.SchemaProgressRecord, b: table_manager.SchemaProgressRecord) bool {
             if (a.table_id != b.table_id) return a.table_id < b.table_id;
             return a.node_id < b.node_id;
@@ -759,7 +760,7 @@ fn collectLocalRestoreProgressFromSources(
         appended = true;
     }
 
-    std.mem.sort(table_manager.RestoreProgressRecord, out.items, {}, struct {
+    stable_sort.sort(table_manager.RestoreProgressRecord, out.items, {}, struct {
         fn lessThan(_: void, a: table_manager.RestoreProgressRecord, b: table_manager.RestoreProgressRecord) bool {
             if (a.table_id != b.table_id) return a.table_id < b.table_id;
             if (a.node_id != b.node_id) return a.node_id < b.node_id;
@@ -1784,6 +1785,121 @@ fn implementationTests() type {
                 try std.testing.expectEqual(1, result.indexes_removed);
                 try std.testing.expectEqual(1, result.indexes_pending);
                 try std.testing.expect(db.core.index_manager.get("g") == null);
+            }
+        }
+
+        const GroupedTextCatalog = struct {
+            const original =
+                \\{"enrichments":[
+                \\ {"name":"turns","kind":"group","source":{"group_by":"thread","order_by":"ordinal","field":"text"}},
+                \\ {"name":"other","kind":"group","source":{"group_by":"conversation","order_by":"ordinal","field":"text"}},
+                \\ {"name":"parts","kind":"chunk","field":"text","source_artifact_name":"turns","chunk_size":64}],
+                \\ "text":{"type":"full_text","artifact_name":"parts","_index_incarnation":41}}
+            ;
+
+            fn reparent(a: std.mem.Allocator) ![]u8 {
+                return std.mem.replaceOwned(u8, a, original, "\"source_artifact_name\":\"turns\"", "\"source_artifact_name\":\"other\"");
+            }
+
+            fn reconcile(db: *db_mod.DB, json: []const u8, targeted: bool) !IndexReconcileSummary {
+                return if (targeted)
+                    reconcileDbIndexTargetWithOptions(std.testing.allocator, db, json, "text", .{})
+                else
+                    reconcileDbIndexesWithOptions(std.testing.allocator, db, json, .{});
+            }
+
+            fn expectSource(db: *db_mod.DB, name: []const u8) !void {
+                const configs = try db.listEnrichments(std.testing.allocator);
+                defer db_mod.types.freeEnrichmentConfigs(std.testing.allocator, configs);
+                const parts = findEnrichment(configs, .chunk, "parts") orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqualStrings(name, parts.source_artifact_name);
+            }
+        };
+
+        test "target index reconciliation retries reparenting only after an authorized consumer retirement" {
+            const a = std.testing.allocator;
+            const catalog = GroupedTextCatalog;
+            const retained = try catalog.reparent(a);
+            defer a.free(retained);
+            const legacy = try std.mem.replaceOwned(u8, a, retained, ",\"_index_incarnation\":41", "");
+            defer a.free(legacy);
+            const replacement = try std.mem.replaceOwned(u8, a, retained, "41", "42");
+            defer a.free(replacement);
+            for ([_]bool{ true, false }) |targeted| {
+                var dir = try @import("antfly_local_sources").common_test_directory.TestDirectory.initFast("grouped-text-replacement");
+                defer dir.cleanup();
+                var db = try db_mod.DB.open(a, dir.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false } });
+                defer db.close();
+                _ = try catalog.reconcile(&db, catalog.original, false);
+                try std.testing.expectError(error.EnrichmentInUse, catalog.reconcile(&db, retained, targeted));
+                try std.testing.expectError(error.EnrichmentInUse, catalog.reconcile(&db, legacy, targeted));
+                try catalog.expectSource(&db, "turns");
+                try std.testing.expectEqual(41, db.core.index_manager.get("text").?.coverage_generation);
+
+                const retired = try catalog.reconcile(&db, replacement, targeted);
+                try std.testing.expectEqual(1, retired.indexes_removed);
+                try std.testing.expectEqual(1, retired.indexes_pending);
+                try std.testing.expectEqual(0, retired.indexes_added);
+                try std.testing.expect(db.core.index_manager.get("text") == null);
+                try catalog.expectSource(&db, "other");
+                try drainRetiredIndex(&db, "text");
+                const admitted = try catalog.reconcile(&db, replacement, targeted);
+                try std.testing.expectEqual(1, admitted.indexes_added);
+                try std.testing.expect(!try db.retireIndexGeneration("text", .full_text, 41));
+                try std.testing.expectEqual(42, db.core.index_manager.get("text").?.coverage_generation);
+                const stable = try catalog.reconcile(&db, replacement, targeted);
+                try std.testing.expectEqual(0, stable.indexes_removed + stable.indexes_added + stable.enrichments_updated);
+            }
+        }
+
+        test "target index reconciliation leaves withdrawn siblings to full producer catch-up" {
+            const a = std.testing.allocator;
+            const catalog = GroupedTextCatalog;
+            var dir = try @import("antfly_local_sources").common_test_directory.TestDirectory.initFast("grouped-text-withdrawal");
+            defer dir.cleanup();
+            var db = try db_mod.DB.open(a, dir.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false } });
+            defer db.close();
+            const previous = try std.mem.replaceOwned(u8, a, catalog.original, "\"text\":{", "\"sibling\":{");
+            defer a.free(previous);
+            const desired = try catalog.reparent(a);
+            defer a.free(desired);
+            _ = try catalog.reconcile(&db, previous, false);
+            try std.testing.expectError(error.EnrichmentInUse, catalog.reconcile(&db, desired, true));
+            try std.testing.expect(db.core.index_manager.get("sibling") != null);
+            try std.testing.expect(db.core.index_manager.get("text") == null);
+            try catalog.expectSource(&db, "turns");
+            const updated = try catalog.reconcile(&db, desired, false);
+            try std.testing.expectEqual(1, updated.indexes_removed);
+            try std.testing.expect(db.core.index_manager.get("sibling") == null);
+            try catalog.expectSource(&db, "other");
+        }
+
+        test "target index reconciliation propagates a second producer refusal from a retained sibling" {
+            const a = std.testing.allocator;
+            const catalog = GroupedTextCatalog;
+            var dir = try @import("antfly_local_sources").common_test_directory.TestDirectory.initFast("grouped-text-shared");
+            defer dir.cleanup();
+            const options = db_mod.OpenOptions{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false } };
+            const both = catalog.original[0 .. catalog.original.len - 1] ++
+                \\,"sibling":{"type":"full_text","artifact_name":"parts","_index_incarnation":55}}
+            ;
+            const changed = try catalog.reparent(a);
+            defer a.free(changed);
+            const next = try std.mem.replaceOwned(u8, a, changed, "41", "42");
+            defer a.free(next);
+            for ([_]bool{ false, true }) |reopen| {
+                var db = try db_mod.DB.open(a, dir.path(), options);
+                defer db.close();
+                if (!reopen) {
+                    _ = try catalog.reconcile(&db, both, false);
+                    try std.testing.expectEqual(41, db.core.index_manager.get("text").?.coverage_generation);
+                }
+                // This request may retire generation 41, but cannot retire the
+                // sibling. The producer update must still fail after retirement.
+                try std.testing.expectError(error.EnrichmentInUse, catalog.reconcile(&db, next, true));
+                try std.testing.expect(db.core.index_manager.get("text") == null);
+                try std.testing.expectEqual(55, db.core.index_manager.get("sibling").?.coverage_generation);
+                try catalog.expectSource(&db, "turns");
             }
         }
 
@@ -3676,7 +3792,7 @@ fn implementationTests() type {
                 }
             }
             try std.testing.expect(coverage_generation != 0);
-            const rebuild_state = db_mod.backfill_state.RebuildState.initOwned(index_root, null, coverage_generation);
+            const rebuild_state = db_mod.backfill_state.RebuildState.initOwned(index_root, null, coverage_generation).forPlaintext();
             try rebuild_state.updateWithIo(io_impl.io(), "doc:m");
 
             // The lightweight status-only open reads the authoritative catalog
@@ -3712,7 +3828,7 @@ fn implementationTests() type {
             const index_root = try std.fmt.allocPrint(alloc, "{s}/indexes/full_text_index_v2", .{db_path});
             defer alloc.free(index_root);
             try fs_paths.createDirPathPortable(io_impl.io(), index_root);
-            const rebuild_state = db_mod.backfill_state.RebuildState.init(index_root);
+            const rebuild_state = db_mod.backfill_state.RebuildState.init(index_root).forPlaintext();
             try rebuild_state.updateWithIo(io_impl.io(), "doc:m");
 
             const state_path = try rebuild_state.pathAlloc(alloc);

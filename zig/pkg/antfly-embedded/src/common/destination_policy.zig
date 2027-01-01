@@ -16,6 +16,7 @@
 //! FileStore owns one verified projection. Access and replacement are
 //! serialized by its existing lock. No slice borrows the reloadable file.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const key = "antfly.trusted_principal.destinations";
 
@@ -59,7 +60,7 @@ pub const Cache = struct {
             h.final(&digest);
             const expected = std.fmt.bytesToHex(digest, .lower);
             if (!std.crypto.timing_safe.eql([64]u8, expected, raw[0..64].*)) return false;
-            self.parsed = try std.json.parseFromSlice(Policy, alloc, body, .{ .allocate = .alloc_always });
+            self.parsed = try record_reader.parseFromSlice(Policy, alloc, body, .{ .allocate = .alloc_always });
             errdefer self.deinit();
             const arena = self.parsed.?.arena.allocator();
             for (self.parsed.?.value.grants) |grant| {

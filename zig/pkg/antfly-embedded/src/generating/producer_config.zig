@@ -15,6 +15,7 @@
 
 //! Pure producer envelope parsing shared by admission and execution.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const generating_runtime = @import("antfly_generating");
 const constrained = @import("antfly_structured");
 const Allocator = std.mem.Allocator;
@@ -64,7 +65,7 @@ pub fn parse(alloc: Allocator, raw: []const u8) !Config {
         if (value != .string) return error.InvalidConstrainedGenerationConfig;
         break :blk std.meta.stringToEnum(constrained.Output, value.string) orelse return error.InvalidConstrainedGenerationConfig;
     } else .auto;
-    const batch = if (parsed.value.object.get("batch")) |value| (try std.json.parseFromValue(constrained.Batch, parsed.arena.allocator(), value, .{})).value else constrained.Batch{};
+    const batch = if (parsed.value.object.get("batch")) |value| (try record_reader.parseFromValue(constrained.Batch, parsed.arena.allocator(), value, .{})).value else constrained.Batch{};
     try batch.validate();
     if (schema == null and (output != .auto or parsed.value.object.contains("batch") or parsed.value.object.contains("instructions"))) return error.InvalidConstrainedGenerationConfig;
     const tool_choice = parsed.value.object.get("tool_choice");

@@ -34,9 +34,11 @@ from recovery.generations import (
     root_generation,
 )
 from recovery.key_dependency import (
+    TABLE_KEY_FIELDS,
     KeyDependency,
     ManagedGeneration,
     RetainedDependencies,
+    check_nested_key_claims,
     managed_descriptors,
     managed_envelope_bindings,
     MANAGED_CIPHERS,
@@ -209,6 +211,14 @@ class StorePin:
             raise ValueError("expected independent managed predecessor")
         return file_generation(info)
 
+    def generation_size(self, table_id, version):
+        """Preflight a named physical generation before it receives a writer fence."""
+        path = self.directory / "embedded/tables" / _filename(table_id, version)
+        generation = self._generation(path)
+        if generation is None:
+            raise ValueError("missing managed generation")
+        return generation[2]
+
     def _stage_generation(self, directory, final):
         try:
             info = directory.lstat()
@@ -221,8 +231,7 @@ class StorePin:
             staged = self._generation(directory / "table.aflite")
         return identity, staged, self._generation(final)
 
-    def pin_stage(self, table_id, stage_id, *, cancelled=False):
-        """Hold both possible locations of one authenticated native reservation."""
+    def _stage_paths(self, table_id, stage_id):
         if (
             not self.migration
             or not isinstance(stage_id, str)
@@ -232,6 +241,31 @@ class StorePin:
         tables = self.directory / "embedded/tables"
         directory = tables / (".antfly-protected-" + stage_id)
         final = tables / _filename(table_id, None)
+        return directory, final
+
+    def check_stage_size(self, job, maximum, *, after=0):
+        """Bound a writable reservation before another copy or cutover.
+
+        The first intent can precede file creation. A verified import can
+        also be between rename and catalog commit after an interruption.
+        Leave the immutable post-call pin to pin_stage or pin_cold_active.
+        """
+        paths = self._stage_paths(job["table_id"], job["stage_id"])
+        _, staged, installed = self._stage_generation(*paths)
+        if job["state"] == "copying":
+            if installed is not None:
+                raise ValueError("unverified migration stage at destination")
+            if after and staged is None:
+                raise ValueError("acknowledged migration stage disappeared")
+        elif job["state"] != "verified" or (staged is None) == (installed is None):
+            raise ValueError("missing or ambiguous migration stage")
+        candidate = staged or installed
+        if candidate is not None and candidate[2] > maximum:
+            raise ValueError("staged migration exceeds byte limit")
+
+    def pin_stage(self, table_id, stage_id, *, cancelled=False):
+        """Hold both possible locations of one authenticated native reservation."""
+        directory, final = self._stage_paths(table_id, stage_id)
         current = self._stage_generation(directory, final)
         identity, staged, installed = current
         if cancelled:
@@ -380,12 +414,17 @@ def _completed_reclaims(pairs, secret, store, sources):
     return approvals
 
 
-def _collect(name, table, secret, reclaimed):
+def _collect(name, table, secret, reclaimed, deadline=None):
     auth = dict(operator_secret=secret)
+    lifecycle.check_deadline(deadline)
     active = table.key_dependencies(**auth, include_descriptors=True)
+    lifecycle.check_deadline(deadline)
+    check_nested_key_claims(active, TABLE_KEY_FIELDS)
     policy = table.policy()
     lifecycle.require_finished_rewrap(policy)
+    lifecycle.check_deadline(deadline)
     inventory = table.file_inventory(**auth)
+    lifecycle.check_deadline(deadline)
     if policy["policy"]["table_id"] != inventory["table_id"]:
         raise ValueError("managed table identity mismatch")
     previous = {}
@@ -417,7 +456,16 @@ def _collect(name, table, secret, reclaimed):
         proof = None
         details = {}
         if entry["presence"] == "file":
-            report = table.retired_key_dependencies(v, **auth)
+            lifecycle.check_deadline(deadline)
+            # Each retained or cancelled file shares the original inspection
+            # deadline, including time already spent on older generations.
+            report = table.retired_key_dependencies(
+                v, **auth, **lifecycle._native_timeout(deadline)
+            )
+            lifecycle.check_deadline(deadline)
+            # Check the full native report before selecting the file and field
+            # pair. A later verifier cannot see claims omitted by this step.
+            check_nested_key_claims(report, TABLE_KEY_FIELDS)
             if (
                 report["file_id"] != _binary(keys["file_id"]).hex()
                 or report["policy_id"] != active["policy_id"]
@@ -456,7 +504,9 @@ def _collect(name, table, secret, reclaimed):
         raise ValueError("incomplete managed inventory")
     # Authenticating the retained files can outlast a concurrent rewrap.
     # Do not combine descriptors from different cuts in a fleet receipt.
-    lifecycle.confirm_inventory(table, secret, active, inventory, policy)
+    lifecycle.confirm_inventory(
+        table, secret, active, inventory, policy, deadline=deadline
+    )
     return dict(
         table_id=inventory["table_id"],
         version=current[0],
@@ -465,10 +515,13 @@ def _collect(name, table, secret, reclaimed):
     )
 
 
-def _catalog_names(db, secret):
+def _catalog_names(db, secret, *, deadline=None):
+    lifecycle.check_deadline(deadline)
     if lifecycle.migration_reservations(db, secret):
         raise ValueError("pending plaintext migration")
+    lifecycle.check_deadline(deadline)
     rows = db.list_tables()
+    lifecycle.check_deadline(deadline)
     if not isinstance(rows, (list, tuple)):
         raise ValueError("invalid managed table inventory")
     names = set()
@@ -489,6 +542,7 @@ def inspect(
     mount=None,
     ordinary_tables=(),
     check_current=None,
+    deadline=None,
 ):
     """Run under an external maintenance fence held through fleet verification."""
     directory = Path(directory).resolve(strict=True)
@@ -506,21 +560,25 @@ def inspect(
     sources = []
 
     def check_store():
+        lifecycle.check_deadline(deadline)
         if check_current is not None:
             check_current()
         if not current_generations(sources):
             raise ValueError("managed reclaim evidence changed during inspection")
         if store != store_identity(directory, owner):
             raise ValueError("managed store changed during inspection")
+        lifecycle.check_deadline(deadline)
 
     # A later table can take minutes to authenticate. Pin earlier files
     # across that work and SDK close using the two existing metadata walks.
     generations = {}
 
     def observe(name, info):
+        lifecycle.check_deadline(deadline)
         generations[name] = file_generation(info)
 
     def confirm(name, info):
+        lifecycle.check_deadline(deadline)
         # An offline inventory opens active and retained children read-only.
         if generations.pop(name, None) != file_generation(info):
             raise ValueError("managed generation changed during inspection")
@@ -531,7 +589,7 @@ def inspect(
     with lifecycle.open_offline(
         directory, mount or {}, options, secret, check_store
     ) as db:
-        names = _catalog_names(db, secret)
+        names = _catalog_names(db, secret, deadline=deadline)
         managed, ordinary = managed_table_inventory(
             dict(
                 tables=list(names.difference(ordinary_tables)),
@@ -543,15 +601,19 @@ def inspect(
         # Never classify a failed protected lookup as ordinary. The operator
         # must enumerate generic handles and each must open under the mount.
         for name in ordinary:
+            lifecycle.check_deadline(deadline)
             with db.open_table(name):
                 pass
-        tables = {
-            name: _collect(name, db.protected_table(name), secret, approved)
-            for name in managed
-        }
+        tables = {}
+        for name in managed:
+            lifecycle.check_deadline(deadline)
+            tables[name] = _collect(
+                name, db.protected_table(name), secret, approved, deadline
+            )
+        lifecycle.check_deadline(deadline)
         # The file walk cannot detect an ordinary table or a migration
         # reservation added while another table's predecessors were read.
-        if _catalog_names(db, secret) != names:
+        if _catalog_names(db, secret, deadline=deadline) != names:
             raise ValueError("managed table inventory changed during inspection")
     if not tables or approved:
         raise ValueError("missing managed table or unmatched reclaim approval")
@@ -603,6 +665,7 @@ def _check_reclaims(name, row):
 
 
 def _components(receipt, observed_files):
+    check_nested_key_claims(receipt, {"tables", "ordinary_tables"})
     tables = receipt["tables"]
     descriptors = managed_descriptors(
         [dict(row["active"], table=name) for name, row in tables.items()],
@@ -612,6 +675,7 @@ def _components(receipt, observed_files):
     tracked = set()
     table_ids = set()
     for name, row in tables.items():
+        check_nested_key_claims(row)
         # The catalog assigns one ID per current name. Its own historical
         # versions retain that ID, including unsuffixed predecessors.
         table_id = row["table_id"]
@@ -652,6 +716,9 @@ def _components(receipt, observed_files):
                 elif not HEX.fullmatch(item["envelope_sha256"]):
                     raise ValueError("invalid retired envelope")
                 if item["presence"] == "missing":
+                    # Historical key IDs remain in signed records, but a
+                    # missing file has no independently observed components.
+                    check_nested_key_claims(item, TABLE_KEY_FIELDS)
                     continue
                 if item["presence"] != "file":
                     raise ValueError("invalid retired file")

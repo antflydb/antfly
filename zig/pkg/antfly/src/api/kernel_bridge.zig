@@ -65,7 +65,7 @@ pub const HttpxHandler = if (direct_codegen) handler_mod.AntflyApiHandler else O
 pub const GeneratedDagPublicationInput = abi.GeneratedDagPublicationInput;
 
 pub fn driveGeneratedGraphPublication(server: *ApiHttpServer, in: GeneratedDagPublicationInput) !bool {
-    if (comptime direct_codegen) return @import("sql/session/prepared_coordinator.zig").driveGeneratedGraphPublication(server, in);
+    if (comptime direct_codegen) return @import("generated_graph_publication.zig").driveGeneratedGraphPublication(server, in);
     if (!abi.validFunctionTable(server.functions, abi.Capability.generated_dag_publication)) return error.GraphConstraintNotReady;
     var result = false;
     try callFallible(GeneratedDagPublicationInput, bool, server.functions.generated_dag_publication, server.opaque_handle, &in, &result);

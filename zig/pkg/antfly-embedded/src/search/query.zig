@@ -26,6 +26,7 @@
 //!   - MatchAll: matches all documents in the segment
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const wildcard_mod = @import("wildcard.zig");
 const roaring = @import("../encoding/roaring.zig");
@@ -1943,7 +1944,7 @@ pub const RangeFilter = struct {
         fn sortDisjoint(ranges: []RangeFilter) bool {
             // A point set's first original bound does not describe its extent.
             for (ranges) |range| if (range.exact_bounds == null or range.points.len != 0) return false;
-            std.mem.sort(RangeFilter, ranges, {}, startsBefore);
+            stable_sort.sort(RangeFilter, ranges, {}, startsBefore);
             for (ranges[0 .. ranges.len - 1], ranges[1..]) |range, next| {
                 const max = range.exact_bounds.?.max orelse return false;
                 const next_min = next.exact_bounds.?.min orelse return false;

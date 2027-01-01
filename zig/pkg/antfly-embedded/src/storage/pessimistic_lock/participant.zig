@@ -18,6 +18,7 @@
 //! admission certificate: the accepting service independently joins the durable
 //! metadata enrollment, live source command, native route and capability floor.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const scopes = @import("authority.zig");
 pub const Binding = @import("resource.zig").Binding;
 
@@ -370,7 +371,7 @@ fn requireOrigin(backing: std.mem.Allocator, txn: anytype, admission: Admission)
         else => return err,
     };
     if (bytes.len > 4096) return error.InvalidLockRecord;
-    const previous = try std.json.parseFromSliceLeaky(Admission, arena.allocator(), bytes, .{});
+    const previous = try record_reader.parseFromSliceLeaky(Admission, arena.allocator(), bytes, .{});
     try previous.validate();
     var normalized = admission;
     // Heartbeats may advance the authoritative native lease without changing

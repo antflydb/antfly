@@ -21,6 +21,7 @@ def _get_kwargs(
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupKeyConsistency | Unset = LookupKeyConsistency.READ_INDEX,
     decrypt: bool | Unset = False,
+    filter_query: str | Unset = UNSET,
 ) -> dict[str, Any]:
 
     params: dict[str, Any] = {}
@@ -40,6 +41,8 @@ def _get_kwargs(
     params["consistency"] = json_consistency
 
     params["decrypt"] = decrypt
+
+    params["filter_query"] = filter_query
 
     params = {k: v for k, v in params.items() if v is not UNSET and v is not None}
 
@@ -108,6 +111,7 @@ def sync_detailed(
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupKeyConsistency | Unset = LookupKeyConsistency.READ_INDEX,
     decrypt: bool | Unset = False,
+    filter_query: str | Unset = UNSET,
 ) -> Response[Any | Error | LookupKeyResponse200]:
     """Retrieve a document by key
 
@@ -123,6 +127,7 @@ def sync_detailed(
             unit-scoped extraction children) are omitted.
         consistency (LookupKeyConsistency | Unset):  Default: LookupKeyConsistency.READ_INDEX.
         decrypt (bool | Unset):  Default: False.
+        filter_query (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -139,6 +144,7 @@ def sync_detailed(
         artifact_view=artifact_view,
         consistency=consistency,
         decrypt=decrypt,
+        filter_query=filter_query,
     )
 
     response = client.get_httpx_client().request(
@@ -157,6 +163,7 @@ def sync(
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupKeyConsistency | Unset = LookupKeyConsistency.READ_INDEX,
     decrypt: bool | Unset = False,
+    filter_query: str | Unset = UNSET,
 ) -> Any | Error | LookupKeyResponse200 | None:
     """Retrieve a document by key
 
@@ -172,6 +179,7 @@ def sync(
             unit-scoped extraction children) are omitted.
         consistency (LookupKeyConsistency | Unset):  Default: LookupKeyConsistency.READ_INDEX.
         decrypt (bool | Unset):  Default: False.
+        filter_query (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -189,6 +197,7 @@ def sync(
         artifact_view=artifact_view,
         consistency=consistency,
         decrypt=decrypt,
+        filter_query=filter_query,
     ).parsed
 
 
@@ -201,6 +210,7 @@ async def asyncio_detailed(
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupKeyConsistency | Unset = LookupKeyConsistency.READ_INDEX,
     decrypt: bool | Unset = False,
+    filter_query: str | Unset = UNSET,
 ) -> Response[Any | Error | LookupKeyResponse200]:
     """Retrieve a document by key
 
@@ -216,6 +226,7 @@ async def asyncio_detailed(
             unit-scoped extraction children) are omitted.
         consistency (LookupKeyConsistency | Unset):  Default: LookupKeyConsistency.READ_INDEX.
         decrypt (bool | Unset):  Default: False.
+        filter_query (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -232,6 +243,7 @@ async def asyncio_detailed(
         artifact_view=artifact_view,
         consistency=consistency,
         decrypt=decrypt,
+        filter_query=filter_query,
     )
 
     response = await client.get_async_httpx_client().request(**kwargs)
@@ -248,6 +260,7 @@ async def asyncio(
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupKeyConsistency | Unset = LookupKeyConsistency.READ_INDEX,
     decrypt: bool | Unset = False,
+    filter_query: str | Unset = UNSET,
 ) -> Any | Error | LookupKeyResponse200 | None:
     """Retrieve a document by key
 
@@ -263,6 +276,7 @@ async def asyncio(
             unit-scoped extraction children) are omitted.
         consistency (LookupKeyConsistency | Unset):  Default: LookupKeyConsistency.READ_INDEX.
         decrypt (bool | Unset):  Default: False.
+        filter_query (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -281,5 +295,6 @@ async def asyncio(
             artifact_view=artifact_view,
             consistency=consistency,
             decrypt=decrypt,
+            filter_query=filter_query,
         )
     ).parsed

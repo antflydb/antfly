@@ -17,6 +17,7 @@
 //! a second WAL or a notification queue. Global feeds coordinate these roots;
 //! a root sequence alone never claims cross-shard transaction completion.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const keys = @import("internal_keys.zig");
 const authority = @import("source_authority.zig");
 pub const frame = @import("committed_frame.zig");
@@ -221,6 +222,21 @@ pub const MergeCut = struct {
         return self.active_consumers == 0 and self.outstanding_reservations == 0 and
             self.floor != null and self.floor.? >= self.latest and
             (self.ordinary_completion_drained orelse true);
+    }
+
+    pub fn drainPending(a: A, txn: anytype, namespace: frame.Namespace) !bool {
+        const state = (try History.load(txn)) orelse return false;
+        if (!std.meta.eql(namespace, state.namespace)) return error.HistoryResynchronizationRequired;
+        return state.active() or state.reserved_bytes != 0 or state.floor() < state.latest or
+            try History.hasUnreleasedOrdinaryCompletions(a, txn);
+    }
+
+    pub fn requireDrain(txn: anytype, namespace: frame.Namespace, transition: u64, receiver: u64, generation: u64) !void {
+        const cut = try MergeCut.load(txn, transition) orelse return error.HistoryResynchronizationRequired;
+        const state = try History.load(txn) orelse return error.HistoryResynchronizationRequired;
+        if (!std.meta.eql(cut.namespace, namespace) or !std.meta.eql(state.namespace, namespace) or
+            cut.receiver_group != receiver or cut.root_generation != generation or state.latest != cut.latest or
+            !try admissionFenced(txn)) return error.HistoryResynchronizationRequired;
     }
 
     pub fn admissionFenced(txn: anytype) !bool {
@@ -1495,7 +1511,7 @@ pub const Capture = struct {
                 try events.append(scratch, .{ .key = entry.key_ptr.*, .before = entry.value_ptr.*, .after = if (after) |raw| try scratch.dupe(u8, raw) else null });
             }
             if (events.items.len != 0) {
-                std.mem.sort(frame.Event, events.items, {}, struct {
+                stable_sort.sort(frame.Event, events.items, {}, struct {
                     fn less(_: void, left: frame.Event, right: frame.Event) bool {
                         return std.mem.order(u8, left.key, right.key) == .lt;
                     }

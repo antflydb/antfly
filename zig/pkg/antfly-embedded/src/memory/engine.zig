@@ -16,11 +16,24 @@
 //! Engine adapters for the single native memory policy. Table callbacks route
 //! through existing Raft/transaction ownership; embedded uses the native DB.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 pub const service = @import("service.zig");
 const reads_mod = @import("../api/table_read_source.zig");
 const writes_mod = @import("../api/table_write_source.zig");
 const db_types = @import("../storage/db/types.zig");
 const A = std.mem.Allocator;
+
+// A missing control row is an observed absence. Version zero checks it at
+// prepare and turns a concurrent creator into a revision conflict. A SQL
+// unique-key reservation requires a different producer and policy binding.
+fn controlPredicate(expected: ?service.Row) db_types.TransactionVersionPredicate {
+    return .{
+        .key = "control",
+        .expected_version = if (expected) |row| row.version else 0,
+        .expected_content_digest = if (expected) |row| row.digest else null,
+    };
+}
 
 // Memory policy rows may be objects, scalars, or arrays. Storage adapters own
 // one versioned object envelope so routed NDJSON never flattens policy values.
@@ -39,7 +52,7 @@ pub fn decodeRow(a: A, json: []const u8) ![]const u8 {
 
 fn encodeChange(a: A, path: []const u8, json: []const u8) ![]const u8 {
     if (std.mem.startsWith(u8, path, "assertion-recall/")) {
-        const projection = try std.json.parseFromSliceLeaky(service.types.RecallProjection, a, json, .{});
+        const projection = try record_reader.parseFromSliceLeaky(service.types.RecallProjection, a, json, .{});
         var output: std.Io.Writer.Allocating = .init(a);
         try output.writer.print("{{\"memory_record_version\":1,\"value\":{s}", .{json});
         for (projection.text_indexes) |name| {
@@ -62,7 +75,7 @@ fn encodeChange(a: A, path: []const u8, json: []const u8) ![]const u8 {
         return output.toOwnedSlice();
     }
     if (!std.mem.startsWith(u8, path, "entity-semantic/")) return encodeRow(a, json);
-    const projection = try std.json.parseFromSliceLeaky(service.types.EntityProjection, a, json, .{});
+    const projection = try record_reader.parseFromSliceLeaky(service.types.EntityProjection, a, json, .{});
     const rest = path["entity-semantic/".len..];
     const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return error.MemoryCorruptState;
     var embeddings: std.json.ObjectMap = .empty;
@@ -115,7 +128,7 @@ fn laneRequest(input: service.RecallSearchRequest, lane: usize) service.RecallSe
     return result;
 }
 fn searchPage(a: A, input: service.RecallSearchRequest, hits: []service.Neighbor, truncated: bool) !service.RecallSearchPage {
-    std.mem.sort(service.Neighbor, hits, {}, struct {
+    stable_sort.sort(service.Neighbor, hits, {}, struct {
         fn less(_: void, l: service.Neighbor, r: service.Neighbor) bool {
             return if (l.similarity == r.similarity) std.mem.lessThan(u8, l.key, r.key) else l.similarity > r.similarity;
         }
@@ -182,7 +195,7 @@ pub const Routed = struct {
     fn ensureTextIndex(ptr: *anyopaque, a: A, name: []const u8) !void {
         const self: *Routed = @ptrCast(@alignCast(ptr));
         try self.context.requireGrant(.admin);
-        self.createIndex(a, name, try std.json.Stringify.valueAlloc(a, .{ .type = "full_text", .field = name }, .{})) catch |err| switch (err) {
+        self.createIndex(a, name, try @import("../common/full_text_projection.zig").encode(a, name)) catch |err| switch (err) {
             error.IndexAlreadyExists => return,
             else => return err,
         };
@@ -199,7 +212,7 @@ pub const Routed = struct {
             var response = (try self.reads.query(a, self.table, request, .read_index)) orelse return error.MemorySpaceNotFound;
             defer response.deinit(a);
             const Wire = struct { responses: []const struct { hits: struct { hits: []const struct { _id: []const u8, _score: f64 } } } };
-            const value = try std.json.parseFromSliceLeaky(Wire, a, response.json, .{ .ignore_unknown_fields = true });
+            const value = try record_reader.parseFromSliceLeaky(Wire, a, response.json, .{ .ignore_unknown_fields = true });
             if (value.responses.len != 1 or value.responses[0].hits.hits.len > request.limit) return error.MemoryCorruptState;
             const rows = value.responses[0].hits.hits;
             truncated = truncated or rows.len == request.limit;
@@ -224,7 +237,7 @@ pub const Routed = struct {
         var response = (try self.reads.query(a, self.table, request, .read_index)) orelse return error.MemoryCapabilityUnavailable;
         defer response.deinit(a);
         const Wire = struct { responses: []const struct { hits: struct { hits: []const struct { _id: []const u8, _score: f64 } } } };
-        const value = try std.json.parseFromSliceLeaky(Wire, a, response.json, .{ .ignore_unknown_fields = true });
+        const value = try record_reader.parseFromSliceLeaky(Wire, a, response.json, .{ .ignore_unknown_fields = true });
         if (value.responses.len != 1) return error.MemoryCorruptState;
         const hits = value.responses[0].hits.hits;
         if (hits.len > input.limit) return error.MemoryCorruptState;
@@ -308,18 +321,17 @@ pub const Routed = struct {
         for (changes) |change| {
             if (change.json) |json| try writes.append(a, .{ .key = change.key, .value = try encodeChange(a, change.key, json) }) else try deletes.append(a, change.key);
         }
+        // This adapter constructs the control CAS and every row itself.
+        // Carry that provenance through both interactive and owned commits.
+        // A participant must never infer it from the physical table name.
         const tables = [_]transaction.TableCommitRequest{.{
+            .source_producer = .ordinary,
             .table_name = self.table,
             .writes = writes.items,
             .deletes = deletes.items,
-            .predicates = &.{.{
-                .key = "control",
-                .expected_version = if (expected) |row| row.version else 0,
-                .expected_content_digest = if (expected) |row| row.digest else null,
-                .unique_absence = expected == null,
-            }},
+            .predicates = &.{controlPredicate(expected)},
         }};
-        const sync_level: db_types.SyncLevel = if (hasProjection(changes)) .full_index else .write;
+        const sync_level = ProjectionCommit.classify(changes).level();
         const result = (if (self.transaction_committer) |committer|
             try committer.commit(committer.ptr, a, &tables, sync_level, self.request)
         else
@@ -448,18 +460,69 @@ pub fn Native(comptime DB: type) type {
             for (changes) |change| {
                 if (change.json) |json| try writes.append(a, .{ .key = change.key, .value = try encodeChange(a, change.key, json) }) else try deletes.append(a, change.key);
             }
-            self.db.batch(.{ .writes = writes.items, .deletes = deletes.items, .sync_level = if (hasProjection(changes)) .full_index else .write, .predicates = &.{.{ .key = "control", .expected_version = if (expected) |row| row.version else 0, .expected_content_digest = if (expected) |row| row.digest else null, .unique_absence = expected == null }} }) catch |err| switch (err) {
+            const publication = ProjectionCommit.classify(changes);
+            self.db.batch(.{
+                .source_producer = .ordinary,
+                .writes = writes.items,
+                .deletes = deletes.items,
+                .sync_level = publication.level(),
+                .predicates = &.{controlPredicate(expected)},
+            }) catch |err| switch (err) {
                 error.VersionConflict, error.IntentConflict => return error.MemoryRevisionConflict,
                 else => return err,
             };
+            // The second CAS publishes a readiness marker without changing
+            // a vector. Its ordinary batch barrier can be satisfied entirely
+            // by inline text. A manual Lite owner has no independent worker
+            // to pair the ANN with this new primary cut before the next read.
+            if (publication == .marker) try self.db.waitForCurrentSyncLevel(.full_index);
         }
     };
 }
 
-fn hasProjection(changes: []const service.Change) bool {
-    for (changes) |change| if (std.mem.startsWith(u8, change.key, "entity-semantic/") or std.mem.startsWith(u8, change.key, "assertion-recall/") or std.mem.eql(u8, change.key, "entity-semantic-index") or std.mem.eql(u8, change.key, "assertion-recall-index")) return true;
-    return false;
+const ProjectionCommit = enum {
+    none,
+    rows,
+    marker,
+
+    fn classify(changes: []const service.Change) ProjectionCommit {
+        var publication: ProjectionCommit = .none;
+        for (changes) |change| {
+            const path = change.key;
+            if (std.mem.startsWith(u8, path, "entity-semantic/") or std.mem.startsWith(u8, path, "assertion-recall/")) return .rows;
+            if (std.mem.eql(u8, path, "entity-semantic-index") or std.mem.eql(u8, path, "assertion-recall-index") or
+                (std.mem.startsWith(u8, path, "entity-semantic-branch/") and std.mem.endsWith(u8, path, "/entity-semantic-index")))
+                publication = .marker;
+        }
+        return publication;
+    }
+
+    fn level(self: ProjectionCommit) db_types.SyncLevel {
+        return if (self == .none) .write else .full_index;
+    }
+};
+
+test "capi native memory control CAS guards observed absence and exact revisions" {
+    const initial = controlPredicate(null);
+    try std.testing.expectEqualStrings("control", initial.key);
+    try std.testing.expectEqual(@as(u64, 0), initial.expected_version);
+    try std.testing.expect(initial.expected_content_digest == null and !initial.unique_absence);
+    const digest: [32]u8 = @splat(9);
+    const next = controlPredicate(.{ .key = "control", .json = "{}", .version = 8, .digest = digest });
+    try std.testing.expectEqual(@as(u64, 8), next.expected_version);
+    try std.testing.expectEqual(digest, next.expected_content_digest.?);
+    try std.testing.expect(!next.unique_absence);
 }
+
+test "capi native memory readiness markers follow the branch projection barrier" {
+    const marker: service.Change = .{ .key = "entity-semantic-branch/branch/entity-semantic-index", .json = "{}" };
+    const control: service.Change = .{ .key = "control", .json = "{}" };
+    const vector: service.Change = .{ .key = "entity-semantic/index/entity", .json = null };
+    try std.testing.expectEqual(.none, ProjectionCommit.classify(&.{control}));
+    try std.testing.expectEqual(.marker, ProjectionCommit.classify(&.{ marker, control }));
+    try std.testing.expectEqual(.rows, ProjectionCommit.classify(&.{ marker, vector, control }));
+}
+
 fn validateCursor(prefix: []const u8, cursor: ?[]const u8) !void {
     if (cursor) |value| if (!std.mem.startsWith(u8, value, prefix)) return error.InvalidMemoryCursor;
 }

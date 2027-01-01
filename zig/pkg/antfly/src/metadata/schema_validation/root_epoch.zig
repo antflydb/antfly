@@ -194,7 +194,7 @@ pub const Request = struct {
         const signer = try self.quepaxaSigner(self.binding());
         var scratch: [16 * 1024]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-        const public = try @import("../hybrid_proof.zig").retainedRootVerifier(fixed.allocator(), reader, group, signer, true) orelse return error.InvalidGenerationPublication;
+        const public = try @import("../hybrid_proof.zig").retainedRootVerifier(fixed.allocator(), reader, group, signer);
         if (!self.lineage.quepaxa_replay.proof.matchesEnrollment(public)) return error.InvalidGenerationPublication;
     }
 

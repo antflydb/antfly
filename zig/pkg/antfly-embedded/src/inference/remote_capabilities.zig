@@ -19,6 +19,7 @@
 //! fail closed instead of making limits up in the client.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const platform_time = @import("antfly_platform").time;
 const httpx = @import("httpx");
 const work = @import("antfly_inference_work");
@@ -1632,7 +1633,7 @@ pub fn parseModelCapabilities(
     }
     if (info.object.get("dense_output")) |shape| {
         if (shape != .null) {
-            result.dense_output = std.json.parseFromValueLeaky(work.DenseEmbeddingOutput, alloc, shape, .{}) catch
+            result.dense_output = record_reader.parseFromValueLeaky(work.DenseEmbeddingOutput, alloc, shape, .{}) catch
                 return error.InvalidInferenceCapabilities;
         }
     }
@@ -1798,7 +1799,7 @@ fn recordDiscoveryRetryHint(alloc: std.mem.Allocator, io: std.Io, response: http
         0;
     var delay_ms = seconds *| 1000;
     if (response.body) |body| if (body.len <= 4096) {
-        const parsed = std.json.parseFromSlice(struct { retry_after_ms: ?u64 = null }, alloc, body, .{ .ignore_unknown_fields = true }) catch null;
+        const parsed = record_reader.parseFromSlice(struct { retry_after_ms: ?u64 = null }, alloc, body, .{ .ignore_unknown_fields = true }) catch null;
         if (parsed) |value| {
             defer value.deinit();
             delay_ms = @max(delay_ms, value.value.retry_after_ms orelse 0);
@@ -1877,7 +1878,7 @@ fn modelInstanceStatusError(alloc: std.mem.Allocator, status: u16, body: []const
     // Authentication always fails closed, irrespective of an error envelope.
     if (status == 401 or status == 403) return error.InferenceEndpointAccessDenied;
     const ErrorBody = struct { @"error": ?[]const u8 = null, retryable: ?bool = null };
-    const parsed = std.json.parseFromSlice(ErrorBody, alloc, body, .{ .ignore_unknown_fields = true }) catch |err| {
+    const parsed = record_reader.parseFromSlice(ErrorBody, alloc, body, .{ .ignore_unknown_fields = true }) catch |err| {
         if (err == error.OutOfMemory) return err;
         return discoveryStatusError(status, false);
     };
@@ -1900,7 +1901,7 @@ fn catalogListsExternalEmbedding(alloc: std.mem.Allocator, payload: []const u8, 
         supported_operations: []const []const u8 = &.{},
     };
     const Catalog = struct { data: []const Item = &.{} };
-    var catalog = std.json.parseFromSlice(Catalog, alloc, payload, .{ .ignore_unknown_fields = true }) catch |err| {
+    var catalog = record_reader.parseFromSlice(Catalog, alloc, payload, .{ .ignore_unknown_fields = true }) catch |err| {
         if (err == error.OutOfMemory) return err;
         return false;
     };
@@ -2844,7 +2845,7 @@ fn expectActivationCredential(request: httpx.testing_mod.RequestInfo) !void {
     } else try std.testing.expect(request.header(startup_retry_header) == null);
     if (request.method == .POST) {
         try std.testing.expectEqualStrings("operation=read", request.query);
-        const parsed = try std.json.parseFromSlice(struct { model: []const u8, task: []const u8 }, std.testing.allocator, request.body, .{});
+        const parsed = try record_reader.parseFromSlice(struct { model: []const u8, task: []const u8 }, std.testing.allocator, request.body, .{});
         defer parsed.deinit();
         try std.testing.expectEqualStrings("florence", parsed.value.model);
         try std.testing.expectEqualStrings("reader", parsed.value.task);

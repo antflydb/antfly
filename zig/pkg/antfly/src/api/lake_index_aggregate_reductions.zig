@@ -131,11 +131,7 @@ pub fn repairMeasured(a: A, manager: *local.sql_spill.Manager, storage: tree.Sto
             ordered[next] = entry.*;
             next += 1;
         }
-        std.mem.sort([]const u8, ordered, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.order(u8, left, right) == .lt;
-            }
-        }.less);
+        @import("sort_strings.zig").sort(ordered);
         for (ordered) |entry| {
             try manager.check();
             const group = entry[0 .. entry.len - 9];

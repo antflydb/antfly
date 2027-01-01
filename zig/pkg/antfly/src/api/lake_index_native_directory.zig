@@ -15,6 +15,8 @@
 
 //! Persistent file and chunk maps for immutable native generations.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const files = @import("lake_index_native_files.zig");
 const artifacts = @import("lake_index_aggregate_artifact.zig");
@@ -309,14 +311,14 @@ pub fn chunk(a: A, access: *Access, file: files.File, ordinal: usize) !artifacts
     return ref;
 }
 pub fn decodeChunk(a: A, bytes: []const u8, domain: [32]u8) !artifacts.ChunkRef {
-    const ref = try std.json.parseFromSliceLeaky(artifacts.ChunkRef, a, bytes, .{ .allocate = .alloc_always });
+    const ref = try record_reader.parseFromSliceLeaky(artifacts.ChunkRef, a, bytes, .{ .allocate = .alloc_always });
     try stores.validateSha256ArtifactIdentity(ref.artifact_id, ref.checksum);
     const scope = (try stores.uploadScopeFromArtifactId(ref.artifact_id)) orelse return error.InvalidNativeLakeFiles;
     if (ref.byte_len == 0 or ref.byte_len > files.chunk_bytes or !std.mem.eql(u8, &scope.domain, &domain)) return error.InvalidNativeLakeFiles;
     return ref;
 }
 pub fn decodeFile(a: A, path: []const u8, bytes: []const u8, domain: [32]u8) !files.File {
-    const file = try std.json.parseFromSliceLeaky(files.File, a, bytes, .{ .allocate = .alloc_always });
+    const file = try record_reader.parseFromSliceLeaky(files.File, a, bytes, .{ .allocate = .alloc_always });
     if (!std.mem.eql(u8, path, file.path) or file.chunks.len != 0 or file.origin != null) return error.InvalidNativeLakeFiles;
     try file.validate(domain);
     return file;
@@ -406,7 +408,7 @@ pub fn names(a: A, root: files.Root, store: stores.ArtifactStore, relative: []co
         try token.check();
         try Collect.add(a, &result, &seen, prefix, file.path, directories);
     }
-    std.mem.sort([]u8, result.items, {}, struct {
+    stable_sort.sort([]u8, result.items, {}, struct {
         fn less(_: void, left: []u8, right: []u8) bool {
             return std.mem.lessThan(u8, left, right);
         }

@@ -174,7 +174,6 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     const native_bench_options = makeRootBuildOptions(b, false, false, true, false, false);
     const split_bench_root_mod = makeStorageBenchModule(b, split_bench_root, optimize, native_bench_options, antfly_imports);
     split_bench_root_mod.addImport("antfly_schema_openapi", antfly_imports.schema_openapi);
-    split_bench_root_mod.addImport("antfly-json", antfly_imports.json);
     split_bench_root_mod.addImport("antfly_regex", antfly_imports.regex);
     const split_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/storage/split_bench.zig"),
@@ -336,11 +335,13 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     quepaxa_wal_test.addImport("quepaxa", quepaxa_mod);
     const run_quepaxa_wal_test = b.addRunArtifact(b.addTest(.{
         .root_module = quepaxa_wal_test,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .filters = &.{"QuePaxa "},
     }));
     b.step("quepaxa-wal-test", "Verify QuePaxa recovery on the Antfly WAL").dependOn(&run_quepaxa_wal_test.step);
 
     const quepaxa_http = b.step("quepaxa-http-test", "Verify QuePaxa shard and metadata replication over peer HTTP");
+    const return_experiment = b.step("experimental-native-return-http-test", "Run isolated unsupported native return experiments");
     inline for (.{
         .{ "quepaxa-shard-http-test", "http_replication_test.zig", "Verify shard recovery and quorum reads" },
         .{ "quepaxa-metadata-http-test", "metadata_replication_test.zig", "Verify metadata job handoff through cold recovery" },
@@ -355,7 +356,13 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         module.addImport("raft_engine", raft_engine_mod);
         module.addImport("quepaxa", quepaxa_mod);
         if (comptime std.mem.eql(u8, suite[1], "metadata_replication_test.zig")) module.addImport("httpx", httpx_mod);
-        const http_tests = b.addTest(.{ .root_module = module, .filters = &.{"QuePaxa HTTP"} });
+        const http_tests = b.addTest(.{
+            .root_module = module,
+            .filters = &.{"QuePaxa HTTP"},
+            // Both shard vote repair and metadata failover require a
+            // named outcome in the same component log as the candidate.
+            .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        });
         // The Debug catalog fixtures keep a quorum and hybrid proof
         // payloads on the test thread while replaying retained snapshots.
         if (comptime std.mem.eql(u8, suite[1], "metadata_replication_test.zig")) {
@@ -364,6 +371,14 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         const run = b.addRunArtifact(http_tests);
         b.step(suite[0], suite[2]).dependOn(&run.step);
         quepaxa_http.dependOn(&run.step);
+
+        // Cross-backend experiments do not qualify a supported recovery path.
+        const experimental = b.addTest(.{
+            .root_module = module,
+            .filters = &.{"experimental native return HTTP"},
+        });
+        if (optimize == .debug) experimental.stack_size = 32 * 1024 * 1024;
+        return_experiment.dependOn(&b.addRunArtifact(experimental).step);
     }
 
     const replica_exe = addQuePaxaReplica(b, options, 3, "quepaxa-test-replica");
@@ -427,6 +442,25 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .strip = options.strip,
     });
     receipt_module.addImport("replication_checkpoint", antfly_imports.replication_checkpoint);
+    // The standalone receipt tests only borrow the manifest and cipher
+    // header codecs. Importing the server's catalog would bring this same
+    // handoff module back through antfly_root. The embedded suite owns
+    // tests of the codecs themselves.
+    const receipt_codecs = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/source_catalog_control.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = options.strip,
+    });
+    const codec_selection = b.addOptions();
+    codec_selection.addOption([]const []const u8, "names", &.{});
+    receipt_codecs.addOptions("antfly_local_test_sources", codec_selection);
+    receipt_codecs.addImport("antfly_test_source_root", receipt_module);
+    receipt_codecs.addImport("antfly_source_root", receipt_codecs);
+    receipt_codecs.addImport("antfly_platform", antfly_imports.platform);
+    receipt_codecs.addImport("antfly_cancellation", antfly_imports.cancellation);
+    receipt_codecs.addImport("antfly_runtime_abi", antfly_imports.runtime_abi);
+    receipt_module.addImport("antfly_local_sources", receipt_codecs);
     receipt_module.addImport("quepaxa", quepaxa_mod);
     receipt_module.addImport("raft_engine", raft_engine_mod);
     const receipt_tests = b.addTest(.{ .root_module = receipt_module });
@@ -668,6 +702,9 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
             "v25 norm table uses one byte per document and reads legacy packed norms",
             "v22 term dictionary block values compact one-hit terms and delta postings offsets",
             "v23 term dictionary stores front-coded blocks indexed by block ceiling",
+            "v40 term counts agree across packed and rebalanced dictionary tails",
+            "streaming merge dictionary spans blocks and rebuilds exact bloom",
+            "external lake range segment admission defers dictionary diagnostics across replacements",
             "top-k limits results",
             "scorer executes into external top-k collector",
             "WAND pivot bound remains conservative across later high-impact blocks",
@@ -1213,7 +1250,9 @@ fn makeStorageBenchModule(
     const module = makeStorageModule(b, root, imports.platform_target, optimize, options, imports.platform, imports.hash);
     imports.configureRuntimeContracts(module);
     module.addImport("antfly_credentials", imports.credentials);
-    module.addImport("storage_engine_errors", imports.storage_boundary.engine_errors);
+    // WAL recovery can load a keyring through the shared storage sources.
+    module.addImport("antfly-json", imports.json);
+    imports.storage_boundary.configureSources(module, false, false);
     module.addImport("bloom", imports.bloom);
     return module;
 }

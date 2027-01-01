@@ -28,8 +28,10 @@ pub const RoutedStateMachine = struct {
             .ptr = self,
             .vtable = &.{
                 .prepare_snapshot = prepareSnapshot,
+                .snapshot_compacted = snapshotCompacted,
                 .build_snapshot = buildSnapshot,
                 .apply_ready = applyReady,
+                .apply_progress = applyProgress,
                 .is_apply_retryable = isApplyRetryable,
                 .retire_group = retireGroup,
             },
@@ -47,6 +49,15 @@ pub const RoutedStateMachine = struct {
         else
             self.data_state_machine;
         return try target.prepareSnapshot(group_id, applied_index);
+    }
+
+    fn snapshotCompacted(ptr: *anyopaque, group_id: u64, compact_index: u64, snapshot_index: u64) !void {
+        const self: *RoutedStateMachine = @ptrCast(@alignCast(ptr));
+        const target = if (self.metadata_group_id != null and group_id == self.metadata_group_id.?)
+            self.metadata_state_machine
+        else
+            self.data_state_machine;
+        try target.snapshotCompacted(group_id, compact_index, snapshot_index);
     }
 
     fn buildSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: raft_engine.core.types.GroupId) !?[]u8 {
@@ -83,6 +94,12 @@ pub const RoutedStateMachine = struct {
                 try observer.onReadStates(group_id, read_states);
             }
         }
+    }
+
+    fn applyProgress(ptr: *anyopaque, group_id: u64) raft_engine.runtime.storage_iface.ApplyProgress {
+        const self: *RoutedStateMachine = @ptrCast(@alignCast(ptr));
+        const target = if (self.metadata_group_id != null and group_id == self.metadata_group_id.?) self.metadata_state_machine else self.data_state_machine;
+        return target.applyProgress(group_id);
     }
 
     fn isApplyRetryable(ptr: *anyopaque, group_id: u64, err: anyerror) bool {

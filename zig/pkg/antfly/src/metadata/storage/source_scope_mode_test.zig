@@ -59,7 +59,7 @@ pub fn run(a: A) !void {
     const group = groups.main_metadata_group_id;
     const incarnation = "11111111111111111111111111111111".*;
     try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
-    const table: metadata.TableRecord = .{ .table_id = 7, .name = "docs", .schema_json = "{}", .replication_sources_json = "[{\"type\":\"postgres\",\"postgres_table\":\"users\",\"require_exact_cutover\":true}]" };
+    const table: metadata.TableRecord = .{ .table_id = 7, .name = "docs", .requires_statement_timeline = true, .schema_json = "{}", .replication_sources_json = "[{\"type\":\"postgres\",\"postgres_table\":\"users\",\"require_exact_cutover\":true}]" };
     try store.applyStandaloneCommand(group, .{ .upsert_table = table });
     const cutover: metadata.ReplicationSourceStatusRecord = .{
         .table_id = table.table_id,

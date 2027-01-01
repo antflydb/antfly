@@ -16,6 +16,7 @@
 //! Bounded owner-private rewrite admission history. No primary rows are read.
 //! Public definitions and their native immutable layouts must agree exactly.
 const std = @import("std");
+const stable_sort = @import("../../../../common/stable_sort.zig");
 const public = @import("../../../../schema/mod.zig");
 const native = @import("../../../schema.zig");
 const contract = @import("rewrite_contract.zig");
@@ -99,7 +100,7 @@ pub fn read(alloc: std.mem.Allocator, txn: anytype, cancel: Cancel) ![]const []c
         } else return error.UnknownSchemaVersion;
     }
     if (runtime_count != entries.items.len) return error.UnknownSchemaVersion;
-    std.mem.sort(Entry, entries.items, {}, struct {
+    stable_sort.sort(Entry, entries.items, {}, struct {
         fn less(_: void, a: Entry, b: Entry) bool {
             return a.version < b.version;
         }

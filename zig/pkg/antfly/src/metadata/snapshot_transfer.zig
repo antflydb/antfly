@@ -66,10 +66,20 @@ pub const Cache = struct {
     }
 
     pub fn cancel(self: *Cache, alloc: std.mem.Allocator, token: u64) void {
+        self.discard(alloc, token, true);
+    }
+
+    /// A first response failed after publish, before the reader learned the
+    /// token. An existing reader owns its token across continuation failures.
+    pub fn discardUnannounced(self: *Cache, alloc: std.mem.Allocator, token: u64) void {
+        self.discard(alloc, token, false);
+    }
+
+    fn discard(self: *Cache, alloc: std.mem.Allocator, token: u64, capturing: bool) void {
         self.mutex.lockUncancelable(std.Options.debug_io);
         defer self.mutex.unlock(std.Options.debug_io);
         for (&self.entries) |*entry| if (entry.*) |e| {
-            if (e.token == token and e.capturing) self.remove(alloc, entry);
+            if (e.token == token and e.capturing == capturing) return self.remove(alloc, entry);
         };
     }
 
@@ -206,6 +216,9 @@ test "system catalog snapshot transfer pages retain one view and reject expired 
     const token = try cache.install(a, bytes, 1);
     const first = try cache.read(a, a, .{ .token = token }, 2);
     defer a.free(first.bytes);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, cache.read(a, failing.allocator(), .{ .token = token, .offset = page_bytes }, 3));
+    try std.testing.expectEqual(bytes.len, cache.retained);
     const last = try cache.read(a, a, .{ .token = token, .offset = page_bytes }, 3);
     defer a.free(last.bytes);
     try std.testing.expectEqual(page_bytes, first.bytes.len);

@@ -387,7 +387,7 @@ func QueryKnowledge(ctx context.Context, p KnowledgeQueryClient, b Binding, requ
 	if err != nil {
 		return nil, err
 	}
-	ctx = scopedSearchContext(ctx, b)
+	ctx = scopedSearchContext(ctx, b, false)
 	var selected GraphBinding
 	for _, g := range b.Knowledge.Graphs {
 		if g.Name == request.Graph {

@@ -21,6 +21,7 @@
 //! digest bindings so a retry can never duplicate or mutate an old event.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const platform_time = @import("antfly_platform").time;
@@ -247,7 +248,7 @@ pub const Ledger = struct {
     }
 
     pub fn recordCapture(self: *Ledger, receipt_json: []const u8, metadata: RecordMetadata) !AppendResult {
-        var parsed = std.json.parseFromSlice(CaptureReceipt, self.alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
+        var parsed = record_reader.parseFromSlice(CaptureReceipt, self.alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
             return error.InvalidLifecycleReceipt;
         defer parsed.deinit();
         if (parsed.value.format_version != 2) return error.InvalidLifecycleReceipt;
@@ -256,7 +257,7 @@ pub const Ledger = struct {
     }
 
     pub fn recordActivation(self: *Ledger, receipt_json: []const u8, metadata: RecordMetadata) !AppendResult {
-        var parsed = std.json.parseFromSlice(ActivationReceipt, self.alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
+        var parsed = record_reader.parseFromSlice(ActivationReceipt, self.alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
             return error.InvalidLifecycleReceipt;
         defer parsed.deinit();
         if (parsed.value.format_version != 1 and parsed.value.format_version != 2) return error.InvalidLifecycleReceipt;
@@ -334,7 +335,7 @@ pub const Ledger = struct {
         }
         var has_more = false;
         for (wal_entries) |wal_entry| {
-            var parsed = std.json.parseFromSlice(StoredEvent, alloc, wal_entry.data, .{ .ignore_unknown_fields = false }) catch
+            var parsed = record_reader.parseFromSlice(StoredEvent, alloc, wal_entry.data, .{ .ignore_unknown_fields = false }) catch
                 return error.CorruptLifecycleReceiptLedger;
             defer parsed.deinit();
             try validateStoredEvent(alloc, parsed.value);
@@ -443,14 +444,14 @@ fn validateStoredEvent(alloc: Allocator, event: StoredEvent) !void {
     if (!std.mem.eql(u8, event.receipt_sha256, &digest_hex)) return error.CorruptLifecycleReceiptLedger;
     switch (event.kind) {
         .capture => {
-            var parsed = std.json.parseFromSlice(CaptureReceipt, alloc, event.receipt_json, .{ .ignore_unknown_fields = false }) catch
+            var parsed = record_reader.parseFromSlice(CaptureReceipt, alloc, event.receipt_json, .{ .ignore_unknown_fields = false }) catch
                 return error.CorruptLifecycleReceiptLedger;
             defer parsed.deinit();
             validateCaptureReceipt(parsed.value) catch return error.CorruptLifecycleReceiptLedger;
             try validateStoredNormalized(event, normalizedCapture(parsed.value));
         },
         .activation => {
-            var parsed = std.json.parseFromSlice(ActivationReceipt, alloc, event.receipt_json, .{ .ignore_unknown_fields = false }) catch
+            var parsed = record_reader.parseFromSlice(ActivationReceipt, alloc, event.receipt_json, .{ .ignore_unknown_fields = false }) catch
                 return error.CorruptLifecycleReceiptLedger;
             defer parsed.deinit();
             if (parsed.value.format_version != 1 and parsed.value.format_version != 2)
@@ -525,7 +526,7 @@ fn authoritativeState(alloc: Allocator, root: []const u8, event: StoredEvent) !A
     defer alloc.free(raw);
     if (!std.mem.eql(u8, raw, event.receipt_json)) {
         if (event.kind == .activation) {
-            var current = std.json.parseFromSlice(ActivationReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch
+            var current = record_reader.parseFromSlice(ActivationReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch
                 return error.AuthoritativeLifecycleReceiptMismatch;
             defer current.deinit();
             validateActivationReceipt(current.value) catch return error.AuthoritativeLifecycleReceiptMismatch;

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const antfly_client = @import("antfly-client");
 const cli = @import("mod.zig");
 const hbs = @import("handlebars");
@@ -91,7 +92,7 @@ pub fn insert(allocator: std.mem.Allocator, _: std.Io, client: *antfly_client.An
     const k = options.key orelse cli.argumentError("--key is required", .{});
     const v = options.value_json orelse cli.argumentError("--document is required", .{});
 
-    var parsed = try std.json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, v, .{});
+    var parsed = try record_reader.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, v, .{});
     defer parsed.deinit();
 
     var inserts: std.json.ArrayHashMap(std.json.ArrayHashMap(std.json.Value)) = .{};
@@ -475,7 +476,7 @@ const LoadProcessor = struct {
 
         _ = self.line_arena.reset(.retain_capacity);
         const line_alloc = self.line_arena.allocator();
-        const parsed_for_id = std.json.parseFromSliceLeaky(std.json.ArrayHashMap(std.json.Value), line_alloc, line.bytes, .{
+        const parsed_for_id = record_reader.parseFromSliceLeaky(std.json.ArrayHashMap(std.json.Value), line_alloc, line.bytes, .{
             .allocate = .alloc_always,
         }) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -501,7 +502,7 @@ const LoadProcessor = struct {
         if (is_duplicate) {
             self.stats.duplicate_in_batch += 1;
         }
-        const parsed = std.json.parseFromSliceLeaky(std.json.ArrayHashMap(std.json.Value), batch_alloc, line.bytes, .{
+        const parsed = record_reader.parseFromSliceLeaky(std.json.ArrayHashMap(std.json.Value), batch_alloc, line.bytes, .{
             .allocate = .alloc_always,
         }) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -1038,7 +1039,7 @@ fn defaultCheckpointPath(alloc: std.mem.Allocator, file_path: []const u8) ![]u8 
 fn loadCheckpoint(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !std.json.Parsed(LoadCheckpoint) {
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(checkpoint_max_bytes));
     defer alloc.free(raw);
-    return try std.json.parseFromSlice(LoadCheckpoint, alloc, raw, .{
+    return try record_reader.parseFromSlice(LoadCheckpoint, alloc, raw, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     });

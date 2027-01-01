@@ -41,6 +41,7 @@ func main() {
 	job, err := c.Restore(ctx, input.Table, sdk.TableRestoreOptions{
 		BackupID: input.Request.BackupId, Location: input.Request.Location, Connection: input.Request.Connection,
 		DestinationPrimaryKeyPolicyID: input.Request.DestinationPrimaryKeyPolicyId, IdempotencyKey: input.Key,
+		TableManifestSHA256: input.Request.TableManifestSha256,
 	})
 	if err != nil {
 		log.Fatal(err)

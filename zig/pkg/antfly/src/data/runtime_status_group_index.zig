@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 
 pub const Group = struct {
     table_id: u64,
@@ -51,7 +52,7 @@ pub fn init(alloc: std.mem.Allocator, intents: anytype, node_id: u64, single_rol
         try groups.append(alloc, .{ .group_id = range.group_id, .table_id = range.table_id, .replay_target = entry.value });
         if (pending.count() == 0) break;
     }
-    std.mem.sort(Group, groups.items, {}, Group.lessThan);
+    stable_sort.sort(Group, groups.items, {}, Group.lessThan);
     return .{ .groups = try groups.toOwnedSlice(alloc) };
 }
 

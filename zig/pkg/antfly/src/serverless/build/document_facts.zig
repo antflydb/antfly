@@ -17,6 +17,7 @@
 //! blobs have independent immutable identities: rewriting a flat document
 //! segment cannot invalidate every routing entry in this copy-on-write tree.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const tree = @import("../graph_segment/page_tree.zig");
 const page_store = @import("../graph_segment/page_store.zig");
@@ -763,21 +764,9 @@ pub fn planAlloc(alloc: Allocator, store: tree.Store, source: Root, replacements
                 try appendPendingChange(alloc, &named, replacement.value.?.last_lsn, replacement.id, if (value) |bytes| indexValue(bytes) else null);
         }
     }
-    std.mem.sort(tree.Mutation, changes.items, {}, struct {
-        fn less(_: void, a: tree.Mutation, b: tree.Mutation) bool {
-            return std.mem.order(u8, a.key, b.key) == .lt;
-        }
-    }.less);
-    for (&pending) |*items| std.mem.sort(tree.Mutation, items.items, {}, struct {
-        fn less(_: void, a: tree.Mutation, b: tree.Mutation) bool {
-            return std.mem.order(u8, a.key, b.key) == .lt;
-        }
-    }.less);
-    std.mem.sort(tree.Mutation, named.items, {}, struct {
-        fn less(_: void, a: tree.Mutation, b: tree.Mutation) bool {
-            return std.mem.order(u8, a.key, b.key) == .lt;
-        }
-    }.less);
+    tree.Mutation.sortByKey(changes.items);
+    for (&pending) |*items| tree.Mutation.sortByKey(items.items);
+    tree.Mutation.sortByKey(named.items);
     var pending_changes: [5][]tree.Mutation = @splat(&.{});
     errdefer for (pending_changes) |items| {
         for (items) |change| alloc.free(change.key);
@@ -825,7 +814,7 @@ pub fn mediaCheckpointParent(a: Allocator, body: []const u8) !?BodyRef {
     if (version != .integer or (version.integer != 1 and version.integer != 2)) return error.InvalidDocumentBody;
     const parent = group.object.get("parent") orelse return null;
     if (parent == .null) return null;
-    return try std.json.parseFromValueLeaky(BodyRef, parsed.arena.allocator(), parent, .{});
+    return try record_reader.parseFromValueLeaky(BodyRef, parsed.arena.allocator(), parent, .{});
 }
 
 pub fn putBody(alloc: Allocator, pages: *page_store.PageStore, bytes: []const u8) !BodyRef {
@@ -943,7 +932,7 @@ pub fn isCheckpointBody(bytes: []const u8) bool {
 }
 pub fn parseCheckpointBody(a: Allocator, bytes: []const u8) !std.json.Parsed(CheckpointBody) {
     if (!isCheckpointBody(bytes)) return error.InvalidDocumentBody;
-    return std.json.parseFromSlice(CheckpointBody, a, bytes[checkpoint_magic.len..], .{});
+    return record_reader.parseFromSlice(CheckpointBody, a, bytes[checkpoint_magic.len..], .{});
 }
 pub const media_fields = [_][]const u8{ "_enrichment", "chunk_embeddings", "chunk_preview", "media_outputs", "transcript", "transcript_spans" };
 pub fn encodeCheckpointBodyAlloc(a: Allocator, base: BodyRef, document: []const u8) ![]u8 {

@@ -42,6 +42,7 @@ const background_runtime = @import("antfly_local_sources").storage_background_ru
 const resource_manager = @import("antfly_local_sources").storage_resource_manager;
 const linked_storage = control_only_storage_sources;
 pub const DataApplyStore = if (linked_storage) data_apply_client.RaftApplyStore else data_storage.RaftApplyStore;
+pub const DataApplyStoreConfig = if (linked_storage) data_apply_client.RaftApplyStoreConfig else data_storage.RaftApplyStoreConfig;
 
 pub const ManagedHostConfig = struct {
     host: host_mod.HostConfig,
@@ -84,6 +85,7 @@ pub const ManagedHttpHostDeps = struct {
 };
 
 pub const DataApplyProtection = struct {
+    raft_directory: bool,
     node_wal: ?storage.wal_provider.NodeWalProtection = null,
     keyring_path: ?[]const u8,
     transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring,
@@ -538,11 +540,19 @@ pub const ManagedHttpHost = struct {
         view.* = metadata_view.MetadataView.init(alloc);
         errdefer view.deinit();
 
+        var journal = cfg.wal_replica_state;
+        journal.max_directory_transfer_bytes = @min(
+            journal.max_directory_transfer_bytes,
+            cfg.http.max_snapshot_bytes,
+            cfg.http.transport.snapshot.max_snapshot_bytes,
+            cfg.http.host.runtime.max_pending_snapshot_bytes,
+            cfg.http.host.max_pending_inbound_snapshot_bytes,
+        );
         var prepared_deps = try prepareHostDeps(
             false,
             alloc,
             cfg.http.host,
-            cfg.wal_replica_state,
+            journal,
             cfg.wal_flush_on_deinit,
             cfg.replica_apply_store_no_sync,
             deps.http.backend_runtime,
@@ -905,6 +915,7 @@ fn DataApplySnapshotBuilder(comptime history: data_apply_client.RaftApplyStore.S
                 .vtable = &.{
                     .build_snapshot = buildSnapshot,
                     .prepare_snapshot = prepareSnapshot,
+                    .snapshot_compacted = if (history == .prune) data_apply_client.RaftApplyStore.snapshotCompacted else null,
                     .install_snapshot = installSnapshot,
                     .apply_batch = applyBatch,
                     .requires_apply_delegate = requiresApplyDelegate,
@@ -1152,6 +1163,14 @@ fn prepareHostDeps(
                 return error.InvalidReplicaEnrollment;
         }
     }
+    const protected_directory = if (data_apply_protection) |keys| keys.raft_directory else false;
+    if (protected_directory and (!linked_storage or storage_only or cfg.replica_state_backend != .wal or
+        cfg.replica_root_dir == null or wal_replica_state_cfg.managed_row_log or
+        wal_replica_state_cfg.wal.no_sync or replica_apply_store_no_sync or
+        data_apply_storage_context == null or data_apply_protection.?.keyring_path == null or
+        base.runtime_hooks.apply_queue != null or base.runtime_hooks.state_machine == null or
+        native_snapshot_delegate == null or data_snapshot_builder != null or raft_returns.len != 0))
+        return error.InvalidConfiguration;
     if (native_raft_returns.len != 0) {
         if (!linked_storage or cfg.replica_state_backend != .wal or cfg.replica_root_dir == null or
             wal_replica_state_cfg.wal.no_sync or replica_apply_store_no_sync or base.runtime_hooks.apply_queue != null or
@@ -1283,6 +1302,10 @@ fn prepareHostDeps(
                         .validate_membership = if (replica.membership_slot == null) null else @import("../data/managed_replica.zig").Replica.validateMembershipStartup,
                     } else null,
                     .node_wal = if (data_apply_protection) |keys| keys.node_wal else null,
+                    .directory = if (comptime linked_storage) (if (protected_directory)
+                        @import("../replication/native_snapshot_delegate.zig").DirectoryVerifier.init(prepared.owned_data_store.?, cfg.metadata_group_id)
+                    else
+                        null) else null,
                     .state = wal_replica_state_cfg,
                     .flush_on_deinit = wal_flush_on_deinit,
                     .raft_returns = raft_returns,
@@ -1301,6 +1324,18 @@ fn prepareHostDeps(
         }
     }
 
+    // A supplied queue bypasses the builders. Never bind a checkpoint
+    // from an idle store to the live proposal path.
+    if (prepared.host.runtime_hooks.apply_queue == null) {
+        if (cfg.metadata_group_id) |group| if (effective_metadata_builder) |builder| {
+            if (try builder.proposalAdmission(group)) |guard| {
+                if (prepared.host.metadata_proposal_admission != null) return error.ConflictingMetadataAdmission;
+                prepared.host.metadata_proposal_admission = guard;
+            }
+        };
+    }
+    if (cfg.metadata_group_id != null and prepared.host.metadata_proposal_admission == null)
+        prepared.host.metadata_proposal_admission = metadata_storage.raft_apply_store.withoutFrontierPublisher();
     if (prepared.host.runtime_hooks.apply_queue == null and
         (applied_sink != null or
             read_state_observer != null or
@@ -1349,6 +1384,10 @@ fn installApplyStateMachines(
         .alloc = alloc,
         .applied_sink = applied_sink,
         .snapshot_builder = data_snapshot_builder,
+        // The WAL provider resolves linked and externally supplied bindings
+        // into the one registry that owns both persistence and apply.
+        .returns = if (prepared.owned_wal_replica_provider) |provider| provider.cfg.raft_returns else &.{},
+        .protected_directory = if (prepared.owned_wal_replica_provider) |provider| provider.cfg.directory != null else false,
         .delegate = delegate,
     };
 
@@ -2164,6 +2203,8 @@ test "managed host routes metadata and data groups through distinct apply builde
         .data_snapshot_builder = data_builder.builder(),
     });
     defer managed.deinit();
+    const legacy = managed.host.deps.metadata_proposal_admission orelse return error.MissingMetadataAdmission;
+    try std.testing.expect(legacy.check == metadata_storage.raft_apply_store.withoutFrontierPublisher().check);
 
     _ = try managed.host.ensureReplica(.{
         .group_id = 1000,
@@ -2301,6 +2342,8 @@ test "managed host defaults metadata and data apply stores when durable state is
     defer managed.deinit();
 
     try std.testing.expect(managed.owned_metadata_store != null);
+    const admission = managed.host.deps.metadata_proposal_admission orelse return error.MissingMetadataAdmission;
+    try std.testing.expect(admission.ptr == @as(*anyopaque, @ptrCast(&managed.owned_metadata_store.?.frontier_admission)));
     try std.testing.expect(managed.owned_data_store != null);
 
     _ = try managed.host.ensureReplica(.{

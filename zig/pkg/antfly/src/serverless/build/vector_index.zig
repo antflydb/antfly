@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const vector_quantizer = @import("antfly_vector").quantizer;
 const vector_types = @import("antfly_vector").vector;
@@ -160,7 +161,7 @@ pub fn buildClusteredSegmentWithPolicyAllocUntil(
         cluster.exact_entries = try alloc.alloc(u8, 0);
         if (start >= end) continue;
 
-        std.mem.sort(
+        stable_sort.sort(
             vector_segment_mod.Entry,
             sorted_entries[start..end],
             ClusterSortContext{

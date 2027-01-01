@@ -17,6 +17,8 @@
 //! remain owned by backups.zig; this adapter never holds a write fence across
 //! an upload and never substitutes a fresh snapshot for a missing durable pin.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const cohort = @import("antfly_local_sources").metadata_backup_cohort;
 const metadata = @import("../metadata/table_manager.zig");
 const metadata_api = @import("../metadata/api.zig");
@@ -25,19 +27,13 @@ const reads = @import("antfly_local_sources").api_table_read_source;
 const writes = @import("antfly_local_sources").api_table_write_source;
 const router_api = @import("table_router.zig");
 const catalog_api = @import("table_catalog.zig");
+const LookupBudget = @import("../replication/read_admission.zig").LookupBudget;
 const topology = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract;
 const identity = @import("antfly_local_sources").storage_db_doc_identity;
 const seal = @import("antfly_local_sources").storage_db_native_backup_seal;
 var diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
 
-pub fn idForAttempt(attempt: []const u8) u64 {
-    var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("antfly backup cohort attempt v1");
-    hash.update(attempt);
-    var digest: [32]u8 = undefined;
-    hash.final(&digest);
-    return std.mem.readInt(u64, digest[0..8], .little) | 1;
-}
+pub const idForAttempt = @import("backups.zig").backupCohortIdForAttempt;
 
 pub const PolicyPins = std.AutoHashMapUnmanaged(u64, cohort.TableProof.Policy);
 
@@ -55,13 +51,42 @@ pub const RecoverySource = struct {
         return .{ .location = job.location, .connection = job.connection, .plan_digest = try job.planDigest(alloc) };
     }
 
-    pub fn requireCurrent(self: RecoverySource, job: cohort.Job, digest: [32]u8) !void {
+    /// Even a terminal result must belong to the requested attempt and
+    /// repository. Only background recovery can finish unpinned cleanup
+    /// after a head replacement has released all table locks.
+    pub fn needsRecovery(self: RecoverySource, attempt: []const u8, job: cohort.Job, digest: [32]u8) !bool {
+        if (!std.mem.eql(u8, job.attempt_id, attempt)) return error.BackupCohortChanged;
+        try self.requireCurrent(job, digest);
+        return !job.terminal() and (self.head == null or cohort.locksTables(job.state.phase));
+    }
+
+    fn requireCurrent(self: RecoverySource, job: cohort.Job, digest: [32]u8) !void {
         if (!std.mem.eql(u8, job.location, self.location) or
             !std.mem.eql(u8, job.connection, self.connection)) return error.BackupCohortChanged;
         if (self.plan_digest) |expected| if (!std.mem.eql(u8, &expected, &digest)) return error.BackupCohortChanged;
         if (self.head) |head| if (!std.mem.eql(u8, head.attempt_id, job.attempt_id)) return error.BackupCohortChanged;
     }
 };
+
+// Identity and drain observations share one request lifetime. A late
+// response, including a missing record, cannot advance the worker.
+fn topologyLookup(alloc: std.mem.Allocator, read: reads.TableReadSource, request: operation.RequestContext, table: []const u8, key: []const u8, mode: enum { identity, status }) !?reads.LookupResponse {
+    var result = read.lookup(alloc, table, key, .{
+        .relational_topology_json = switch (mode) {
+            .identity => "{\"mode\":\"identity\"}",
+            .status => "{\"mode\":\"status\"}",
+        },
+        .execution_deadline_ns = request.deadline_ns,
+        .execution_io = request.deadline_io,
+        .cancellation = request.cancellation,
+    }, .read_index) catch |err| {
+        if (err == error.StorageReadTemporarilyUnavailable) try request.ensureActive();
+        return err;
+    };
+    errdefer if (result) |*response| response.deinit(alloc);
+    try request.ensureActive();
+    return result;
+}
 
 // Cold owners may serve documents before the native topology reader is
 // ready. Retry only this read, before constructing or publishing the job.
@@ -71,12 +96,7 @@ fn admissionIdentity(alloc: std.mem.Allocator, io: std.Io, read: reads.TableRead
     const attempts = 16;
     for (0..attempts) |attempt| {
         try request.ensureActive();
-        const result = read.lookup(alloc, table, key, .{
-            .relational_topology_json = "{\"mode\":\"identity\"}",
-            .execution_deadline_ns = request.deadline_ns,
-            .execution_io = request.deadline_io,
-            .cancellation = request.cancellation,
-        }, .read_index) catch |err| switch (err) {
+        const result = topologyLookup(alloc, read, request, table, key, .identity) catch |err| switch (err) {
             error.StorageReadTemporarilyUnavailable, error.CatalogRoutingSnapshotTimeout, error.GroupLeaderUnavailable, error.NotLeader => {
                 if (attempt + 1 == attempts) return err;
                 const remaining = try request.remainingTimeoutMs();
@@ -126,7 +146,21 @@ pub fn Session(comptime Source: type) type {
         /// Wait only on the exact predecessor (absence for a new job).
         /// An interrupted observation cannot turn a lost reply into a
         /// definite rejection, even if the worker is no longer assigned.
-        fn observe(source: Source, alloc: std.mem.Allocator, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, id: u64, prior: ?*const Self, failure: anyerror) !Self {
+        fn observe(source: Source, alloc: std.mem.Allocator, read: reads.TableReadSource, write: writes.TableWriteSource, original: operation.RequestContext, id: u64, prior: ?*const Self, write_error: ?anyerror) !Self {
+            const failure = write_error orelse error.MetadataMutationOutcomeUnknown;
+            // Distinguish a missing checkpoint after an acknowledged write
+            // from a lost reply. These diagnostics never authorize resubmission.
+            var last_read: []const u8 = "NotRead";
+            errdefer if (prior == null and diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs())) {
+                std.log.warn("backup admission unresolved reply={s} observation={s}", .{
+                    if (write_error) |err| @errorName(err) else "Acknowledged", last_read,
+                });
+            };
+            // Each remote read already retries across the roster. Give the
+            // whole observation one catalog lookup budget, even if the enclosing
+            // backup allows an hour for copying data.
+            const budget = LookupBudget.start(LookupBudget.catalog_timeout_ms);
+            const request = budget.bind(original) catch return failure;
             for ([_]u32{ 0, 10, 25, 50, 100, 200, 250 }) |delay_ms| {
                 if (delay_ms > 0) {
                     if (failure != error.MetadataMutationOutcomeUnknown) return failure;
@@ -136,6 +170,7 @@ pub fn Session(comptime Source: type) type {
                 }
                 request.ensureActive() catch return failure;
                 var current = (load(alloc, source, read, write, request, id) catch |err| {
+                    last_read = @errorName(err);
                     // The successor may have the checkpoint before its read
                     // barrier is ready. Only repeat the observation. A corrupt
                     // record or a lost grant must never authorize another CAS.
@@ -145,6 +180,7 @@ pub fn Session(comptime Source: type) type {
                         else => return failure,
                     }
                 }) orelse {
+                    last_read = "Absent";
                     if (prior == null) continue;
                     return failure;
                 };
@@ -154,6 +190,8 @@ pub fn Session(comptime Source: type) type {
                         continue;
                     }
                 }
+                // Only the receipt lookup borrows the shorter deadline.
+                current.request = original;
                 return current;
             }
             return failure;
@@ -178,7 +216,7 @@ pub fn Session(comptime Source: type) type {
             defer arena.deinit();
             const a = arena.allocator();
             const selected = try a.dupe(@TypeOf(marker.tables[0]), marker.tables);
-            std.mem.sort(@TypeOf(marker.tables[0]), selected, {}, struct {
+            stable_sort.sort(@TypeOf(marker.tables[0]), selected, {}, struct {
                 fn less(_: void, left: @TypeOf(marker.tables[0]), right: @TypeOf(marker.tables[0])) bool {
                     return std.mem.order(u8, left.name, right.name) == .lt;
                 }
@@ -200,7 +238,7 @@ pub fn Session(comptime Source: type) type {
                     var response = try admissionIdentity(alloc, io, read, request, table.name, range.start_key);
                     defer response.deinit(alloc);
                     const Identity = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity;
-                    const native = try std.json.parseFromSlice(Identity, a, response.json, .{ .allocate = .alloc_always });
+                    const native = try record_reader.parseFromSlice(Identity, a, response.json, .{ .allocate = .alloc_always });
                     if (!native.value.backup_seal_supported) return error.BackupSealBackendUnsupported;
                     if (native.value.namespace.table_id != table.table_id) return error.CatalogChanged;
                     var route = (try router_api.resolveGroupRoute(alloc, catalog, router, range.group_id, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
@@ -235,16 +273,21 @@ pub fn Session(comptime Source: type) type {
             };
             // Even an acknowledged admission needs the current progress, which
             // may be served by another voter. Keep the original attempt identity.
-            var current = try observe(source, alloc, read, write, request, job.id, null, failure orelse error.MetadataMutationOutcomeUnknown);
+            var current = try observe(source, alloc, read, write, request, job.id, null, failure);
             errdefer current.deinit();
             if (!std.mem.eql(u8, &current.plan_digest, &digest)) return failure orelse error.BackupCohortChanged;
             return current;
         }
 
         pub fn load(alloc: std.mem.Allocator, source: Source, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, id: u64) !?Self {
-            const encoded = (try source.getBackupCohort(alloc, id, request)) orelse return null;
+            try request.ensureActive();
+            const encoded = (try source.getBackupCohort(alloc, id, request)) orelse {
+                try request.ensureActive();
+                return null;
+            };
             defer alloc.free(encoded);
-            var parsed = try std.json.parseFromSlice(cohort.Job, alloc, encoded, .{ .allocate = .alloc_always });
+            try request.ensureActive();
+            var parsed = try record_reader.parseFromSlice(cohort.Job, alloc, encoded, .{ .allocate = .alloc_always });
             errdefer parsed.deinit();
             try parsed.value.validate();
             if (parsed.value.id != id) return error.InvalidBackupCohort;
@@ -252,7 +295,9 @@ pub fn Session(comptime Source: type) type {
             if (parsed.value.seals.len > seal_capacity.len) return error.InvalidBackupCohort;
             @memcpy(seal_capacity[0..parsed.value.seals.len], parsed.value.seals);
             parsed.value.seals = seal_capacity[0..parsed.value.seals.len];
-            return .{ .alloc = alloc, .source = source, .read = read, .write = write, .request = request, .parsed = parsed, .seal_capacity = seal_capacity, .plan_digest = try parsed.value.planDigest(alloc) };
+            const digest = try parsed.value.planDigest(alloc);
+            try request.ensureActive();
+            return .{ .alloc = alloc, .source = source, .read = read, .write = write, .request = request, .parsed = parsed, .seal_capacity = seal_capacity, .plan_digest = digest };
         }
 
         fn checkpoint(self: *Self, phase: cohort.Phase, cursor: usize, receipt: ?cohort.SealReceipt, digest: ?[32]u8) !void {
@@ -287,10 +332,15 @@ pub fn Session(comptime Source: type) type {
             self.parsed.value = expected;
         }
 
-        fn isCancellation(phase: cohort.Phase) bool {
+        // Each cancellation phase takes one checkpoint per owner, or a
+        // single phase transition for an all-schema-only cohort.
+        fn cancellationStep(phase: cohort.Phase, cursor: usize, owners: usize) ?usize {
+            const width = @max(1, owners);
             return switch (phase) {
-                .cancelling, .cancel_reclaiming, .cancelled => true,
-                else => false,
+                .cancelling => cursor,
+                .cancel_reclaiming => width + cursor,
+                .cancelled => 2 * width,
+                else => null,
             };
         }
 
@@ -305,10 +355,14 @@ pub fn Session(comptime Source: type) type {
             // checkpoint before either a conflict or a lost reply reaches us.
             // Only cancellation can follow a later durable cursor. Capture
             // and publication still require the exact revision and seal.
-            const advanced = receipt == null and isCancellation(expected.phase) and
-                isCancellation(job.state.phase) and job.revision > expected.revision;
-            if (!advanced and (job.revision != expected.revision or job.state.phase != expected.phase or
-                job.state.cursor != expected.cursor)) return false;
+            if (job.revision == expected.revision) {
+                if (job.state.phase != expected.phase or job.state.cursor != expected.cursor) return false;
+            } else {
+                if (receipt != null or job.revision < expected.revision) return false;
+                const from = cancellationStep(expected.phase, expected.cursor, job.state.owners.len) orelse return false;
+                const to = cancellationStep(job.state.phase, job.state.cursor, job.state.owners.len) orelse return false;
+                if (to <= from or job.revision - expected.revision != to - from) return false;
+            }
             const previous = self.parsed.value.seals.len;
             if (job.seals.len != previous + @intFromBool(receipt != null)) return false;
             if (!sameSeals(job.seals[0..previous], self.parsed.value.seals)) return false;
@@ -398,13 +452,14 @@ pub fn Session(comptime Source: type) type {
                     try self.next(.draining, null);
                 },
                 .draining => {
-                    var response = (self.read.topologyStatus(self.alloc, owner.table_name, owner.range_start, "{\"mode\":\"status\"}") catch |err| {
+                    var response = (topologyLookup(self.alloc, self.read, self.request, owner.table_name, owner.range_start, .status) catch |err| {
                         if (err == error.StorageReadTemporarilyUnavailable) return .waiting;
+                        if (err == error.Canceled or err == error.DeadlineExceeded) return err;
                         self.logFailure("drain_status", err);
                         return err;
                     }) orelse return error.TableNotFound;
                     defer response.deinit(self.alloc);
-                    const status = try std.json.parseFromSlice(cohort.Observation, self.alloc, response.json, .{});
+                    const status = try record_reader.parseFromSlice(cohort.Observation, self.alloc, response.json, .{});
                     defer status.deinit();
                     if (status.value.fence == null or !status.value.fence.?.eql(owner.fence)) return error.BackupCohortFenceLost;
                     if (!status.value.drained) return .waiting;
@@ -418,7 +473,7 @@ pub fn Session(comptime Source: type) type {
                         else => return err,
                     };
                     defer self.alloc.free(body);
-                    const parsed = try std.json.parseFromSlice(seal.Handle, self.alloc, body, .{});
+                    const parsed = try record_reader.parseFromSlice(seal.Handle, self.alloc, body, .{});
                     defer parsed.deinit();
                     if (!parsed.value.fence.eql(owner.fence)) return error.BackupCohortFenceLost;
                     try self.next(.releasing, .{ .handle = parsed.value, .source_node_id = owner.capture_node_id });
@@ -438,6 +493,28 @@ pub fn Session(comptime Source: type) type {
         pub fn exported(self: *Self) !void {
             while (self.parsed.value.state.phase == .exporting) try self.next(.publishing, null);
             if (self.parsed.value.state.phase != .publishing) return error.BackupCohortChanged;
+        }
+
+        /// Recovery can be the first observer of the immutable aggregate.
+        /// The admission digest excludes progress and native seal receipts.
+        /// Check those against the durable checkpoint before releasing locks
+        /// or pins. During reclamation committed() also pins the full digest.
+        pub fn requirePublication(self: *const Self, proof: cohort.Job, manifest: *const @import("backups.zig").ClusterBackupManifest) !void {
+            const current = self.parsed.value;
+            switch (current.state.phase) {
+                .publishing => if (proof.revision != current.revision) return error.BackupCohortChanged,
+                .reclaiming => if (current.manifest_sha256 == null or proof.revision == 0 or proof.revision >= current.revision) return error.BackupCohortChanged,
+                else => return error.BackupCohortChanged,
+            }
+            if (proof.id != current.id or proof.state.phase != .publishing or proof.state.cursor != 0 or proof.manifest_sha256 != null or
+                proof.seals.len != current.state.owners.len or !sameSeals(proof.seals, current.seals) or
+                !std.mem.eql(u8, &(try proof.planDigest(self.alloc)), &self.plan_digest)) return error.BackupCohortChanged;
+
+            try self.requireAggregate(manifest, .recovery);
+        }
+
+        pub fn requireAggregate(self: *const Self, manifest: *const @import("backups.zig").ClusterBackupManifest, mode: @import("backups.zig").CohortAggregateMode) !void {
+            try @import("backups.zig").requireCohortAggregate(self.alloc, self.parsed.value, manifest, mode);
         }
 
         pub fn committed(self: *Self, digest: [32]u8) !void {
@@ -460,6 +537,17 @@ pub fn Session(comptime Source: type) type {
                 self.alloc.free(body);
                 try self.next(.completed, null);
             }
+        }
+
+        /// This durable phase follows the publication fence and release of
+        /// the last table lock. A later job may already own the public ID.
+        /// Finish only the pins named by this job's checked owner fences.
+        pub fn resumeFencedCancellation(self: *Self) !bool {
+            if (self.parsed.value.state.phase != .cancel_reclaiming) return false;
+            try self.request.ensureActive();
+            if (self.parsed.value.manifest_sha256 != null) return error.BackupCohortChanged;
+            try self.canceledAfterPublicationFence();
+            return true;
         }
 
         /// Caller has already fenced repository publication using the existing
@@ -495,15 +583,23 @@ test "backup cohort admission waits for producer drain without advancing or repl
     const Fake = struct {
         failure: ?anyerror = error.IntegrityTopologyBusy,
         identity_reads: usize = 0,
+        revoked_drains: usize = 0,
+        revoke_lookup: ?*std.atomic.Value(bool) = null,
         actions: usize = 0,
         checkpoints: usize = 0,
         recovered: ?cohort.Job = null,
         checkpoint_failure: ?anyerror = null,
         checkpoint_failures: []const anyerror = &.{},
         expected_revision: u64 = 1,
-        fn pin(ptr: *anyopaque, _: A, _: []const u8, group: u64, req: seal.Request, _: @import("antfly_local_sources").api_backup_contract.BackupOperationControl) !?[]u8 {
+        cancel_pins: usize = 0,
+        fn pin(ptr: *anyopaque, alloc: A, _: []const u8, group: u64, req: seal.Request, _: @import("antfly_local_sources").api_backup_contract.BackupOperationControl) !?[]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqual(@as(u64, 2), group);
+            if (req == .cancel) {
+                try std.testing.expectEqual(@as(u64, 1), req.cancel.transition_id);
+                self.cancel_pins += 1;
+                return try alloc.dupe(u8, "{}");
+            }
             try std.testing.expectEqualStrings("pin", req.seal.id);
             try std.testing.expectEqual(@as(u64, 1), req.seal.fence.transition_id);
             return self.failure.?;
@@ -516,14 +612,29 @@ test "backup cohort admission waits for producer drain without advancing or repl
             if (self.failure) |err| return err;
             return {};
         }
-        fn lookup(ptr: *anyopaque, _: A, _: []const u8, _: []const u8, opts: @import("antfly_local_sources").storage_db_types.LookupOptions, consistency: @import("../raft/read_gate.zig").ReadConsistency) !?reads.LookupResponse {
+        fn lookup(ptr: *anyopaque, alloc: A, _: []const u8, _: []const u8, opts: @import("antfly_local_sources").storage_db_types.LookupOptions, consistency: @import("../raft/read_gate.zig").ReadConsistency) !?reads.LookupResponse {
             try std.testing.expectEqual(.read_index, consistency);
             try std.testing.expect(opts.relational_topology_json.len != 0);
+            const self: *@This() = @ptrCast(@alignCast(ptr));
             if (std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"identity\"}")) {
-                const self: *@This() = @ptrCast(@alignCast(ptr));
                 self.identity_reads += 1;
+                if (self.revoke_lookup) |flag| {
+                    flag.store(true, .release);
+                    if (self.identity_reads == 4) return null;
+                    return .{ .json = try alloc.dupe(u8, "{}"), .version = 1 };
+                }
                 if (self.identity_reads == 2) return null;
                 if (self.identity_reads > 2) return error.CatalogChanged;
+            } else if (self.revoke_lookup) |flag| {
+                try std.testing.expectEqualStrings("{\"mode\":\"status\"}", opts.relational_topology_json);
+                try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), opts.execution_deadline_ns);
+                const cancellation = opts.cancellation orelse return error.MissingCancellation;
+                try std.testing.expect(!cancellation.isCancelled());
+                flag.store(true, .release);
+                try std.testing.expect(cancellation.isCancelled());
+                self.revoked_drains += 1;
+                if (self.revoked_drains == 2) return null;
+                if (self.revoked_drains == 3) return .{ .json = try alloc.dupe(u8, "{}"), .version = 1 };
             }
             return error.StorageReadTemporarilyUnavailable;
         }
@@ -560,6 +671,14 @@ test "backup cohort admission waits for producer drain without advancing or repl
     try std.testing.expectError(error.CatalogChanged, admissionIdentity(a, std.testing.io, session.read, .{}, "docs", ""));
     try std.testing.expectError(error.DeadlineExceeded, admissionIdentity(a, std.testing.io, session.read, .{ .deadline_ns = 0 }, "docs", ""));
     try std.testing.expectEqual(@as(usize, 3), fake.identity_reads);
+    var stopped = std.atomic.Value(bool).init(false);
+    fake.revoke_lookup = &stopped;
+    for (0..2) |_| {
+        stopped.store(false, .release);
+        try std.testing.expectError(error.Canceled, admissionIdentity(a, std.testing.io, session.read, .{ .cancellation = .fromAtomic(&stopped) }, "docs", ""));
+    }
+    try std.testing.expectEqual(@as(usize, 5), fake.identity_reads);
+    fake.revoke_lookup = null;
     try std.testing.expectEqual(@as(usize, 0), fake.actions);
     try std.testing.expectEqual(@as(usize, 0), fake.checkpoints);
     try std.testing.expectEqual(.retry_freeze, try session.prepareSlice());
@@ -591,8 +710,21 @@ test "backup cohort admission waits for producer drain without advancing or repl
     try std.testing.expectEqual(.waiting, try session.prepareSlice());
     try std.testing.expectEqual(.draining, session.parsed.value.state.phase);
     try std.testing.expectEqual(@as(u64, 2), session.parsed.value.revision);
-    write_vtable.backup_pin_control = Fake.pin;
     session.request.deadline_ns = std.math.maxInt(u64);
+    session.request.cancellation = .fromAtomic(&stopped);
+    fake.revoke_lookup = &stopped;
+    // A transient failure, a miss, and a live response all lose authority.
+    for (0..3) |_| {
+        stopped.store(false, .release);
+        try std.testing.expectError(error.Canceled, session.prepareSlice());
+    }
+    try std.testing.expectEqual(@as(usize, 3), fake.revoked_drains);
+    try std.testing.expectEqual(@as(usize, 1), fake.checkpoints);
+    try std.testing.expectEqual(.draining, session.parsed.value.state.phase);
+    try std.testing.expectEqual(@as(u64, 2), session.parsed.value.revision);
+    fake.revoke_lookup = null;
+    session.request.cancellation = .none;
+    write_vtable.backup_pin_control = Fake.pin;
     session.parsed.value.state.phase = .capturing;
     const revision = session.parsed.value.revision;
     for ([_]anyerror{ error.IndexRebuilding, error.EnrichmentRetryInProgress }) |failure| {
@@ -659,8 +791,17 @@ test "backup cohort admission waits for producer drain without advancing or repl
         recovered_cancel.state.phase = .cancelling;
         fake.recovered = recovered_cancel;
         try std.testing.expectError(failure, session.checkpoint(.cancel_reclaiming, 0, null, null));
+        // A higher revision alone cannot move cleanup back to the write
+        // fences or skip past the single remaining pin checkpoint.
         recovered_cancel.revision = 8;
+        fake.recovered = recovered_cancel;
+        try std.testing.expectError(failure, session.checkpoint(.cancel_reclaiming, 0, null, null));
         recovered_cancel.state.phase = .cancelled;
+        recovered_cancel.revision = 9;
+        fake.recovered = recovered_cancel;
+        try std.testing.expectError(failure, session.checkpoint(.cancel_reclaiming, 0, null, null));
+        try std.testing.expectEqual(@as(u64, 6), session.parsed.value.revision);
+        recovered_cancel.revision = 8;
         recovered_cancel.location = "file:///other";
         fake.recovered = recovered_cancel;
         try std.testing.expectError(failure, session.checkpoint(.cancel_reclaiming, 0, null, null));
@@ -670,6 +811,27 @@ test "backup cohort admission waits for producer drain without advancing or repl
         try std.testing.expectEqual(@as(u64, 8), session.parsed.value.revision);
         try std.testing.expectEqual(.cancelled, session.parsed.value.state.phase);
     }
+    // A completed cancellation fence is authoritative even when another
+    // generation now owns this logical ID. The stale worker cannot dispatch.
+    fake = .{ .expected_revision = 7 };
+    session.parsed.value.revision = 7;
+    session.parsed.value.state.phase = .cancelling;
+    try std.testing.expect(!try session.resumeFencedCancellation());
+    session.parsed.value.state.phase = .cancel_reclaiming;
+    session.request.deadline_ns = std.math.maxInt(u64);
+    session.request.cancellation = .fromAtomic(&canceled);
+    try std.testing.expectError(error.Canceled, session.resumeFencedCancellation());
+    session.request.cancellation = .none;
+    session.parsed.value.manifest_sha256 = @splat(3);
+    try std.testing.expectError(error.BackupCohortChanged, session.resumeFencedCancellation());
+    try std.testing.expectEqual(@as(usize, 0), fake.cancel_pins);
+    session.parsed.value.manifest_sha256 = null;
+    try std.testing.expect(try session.resumeFencedCancellation());
+    try std.testing.expectEqual(.cancelled, session.parsed.value.state.phase);
+    try std.testing.expect(!try session.resumeFencedCancellation());
+    try std.testing.expectEqual(@as(usize, 1), fake.cancel_pins);
+    try std.testing.expectEqual(@as(usize, 1), fake.checkpoints);
+    try std.testing.expectEqual(@as(usize, 0), fake.actions);
 }
 
 test "backup cohort discovery pins the repository and plan across concurrent progress" {
@@ -691,6 +853,23 @@ test "backup cohort discovery pins the repository and plan across concurrent pro
     const current = try job.planDigest(a);
     try listed.requireCurrent(job, current);
     try head.requireCurrent(job, current);
+    // A direct rollback has the attempt and repository even if it has
+    // already removed the marker. A head reader can stop after lock release.
+    const direct = RecoverySource{ .location = job.location, .connection = job.connection };
+    var settled = job;
+    settled.state.phase = .reclaiming;
+    settled.manifest_sha256 = @as([32]u8, @splat(1));
+    try std.testing.expect(try direct.needsRecovery(job.attempt_id, settled, current));
+    try std.testing.expect(!try head.needsRecovery(job.attempt_id, settled, current));
+    settled.state.phase = .completed;
+    try std.testing.expect(!try direct.needsRecovery(job.attempt_id, settled, current));
+    try std.testing.expectError(error.BackupCohortChanged, direct.needsRecovery("other", settled, current));
+    settled.connection = "other";
+    try std.testing.expectError(error.BackupCohortChanged, direct.needsRecovery(job.attempt_id, settled, current));
+    settled.connection = job.connection;
+    settled.location = "file:///other";
+    try std.testing.expectError(error.BackupCohortChanged, direct.needsRecovery(job.attempt_id, settled, current));
+
     job.attempt_id = "replacement";
     try std.testing.expectError(error.BackupCohortChanged, head.requireCurrent(job, current));
     job.attempt_id = "original";
@@ -706,13 +885,117 @@ test "backup cohort discovery pins the repository and plan across concurrent pro
     try std.testing.expectError(error.InvalidBackupCohort, RecoverySource.fromListed(a, job));
 }
 
+test "backup cohort recovery binds published owner seals and retained artifacts before reclamation" {
+    const a = std.testing.allocator;
+    const Stored = struct {
+        job: cohort.Job,
+        fn getBackupCohort(self: @This(), alloc: std.mem.Allocator, id: u64, _: operation.RequestContext) !?[]u8 {
+            try std.testing.expectEqual(self.job.id, id);
+            return try std.json.Stringify.valueAlloc(alloc, self.job, .{});
+        }
+    };
+    const attempt = "afbg-0123456789abcdef0123456789abcdef";
+    const fence: topology.Fence = .{ .transition_id = idForAttempt(attempt), .attempt = 1, .owner_group_id = 301, .peer_group_id = 301, .role = .backup_snapshot, .namespace = .{ .table_id = 9, .shard_id = 301, .range_id = 301 }, .catalog_digest = @splat(1) };
+    const owner: cohort.Owner = .{ .table_name = "docs", .range_start = "", .range_end = "", .fence = fence, .artifact_id = attempt ++ "-a-1", .capture_node_id = 44 };
+    const receipt: cohort.SealReceipt = .{ .source_node_id = 44, .handle = .{ .fence = fence, .digest = @splat(2) } };
+    const published: cohort.Job = .{
+        .id = fence.transition_id,
+        .revision = 9,
+        .attempt_id = attempt,
+        .backup_id = "daily",
+        .location = "file:///fixture",
+        .connection = "default",
+        .tables = &.{
+            .{ .table_id = 9, .name = "docs", .definition = @splat(1) },
+            .{ .table_id = 10, .name = "scratch", .definition = @splat(2), .schema_only = true },
+        },
+        .state = .{ .phase = .publishing, .metadata_digest = @splat(3), .owners = &.{owner} },
+        .seals = &.{receipt},
+    };
+    var session = (try Session(Stored).load(a, .{ .job = published }, undefined, undefined, .{}, published.id)).?;
+    defer session.deinit();
+    const backups = @import("backups.zig");
+    var tables = [_]backups.ClusterTableBackupEntry{
+        .{ .name = "scratch", .table_backup_id = attempt ++ "-t-0", .artifact_backup_id = attempt ++ "-a-0" },
+        .{ .name = "docs", .table_backup_id = attempt ++ "-t-1", .artifact_backup_id = attempt ++ "-a-1" },
+    };
+    const manifest: backups.ClusterBackupManifest = .{ .backup_id = published.backup_id, .location = published.location, .timestamp = "now", .antfly_version = "test", .expected_table_count = 2, .completed_table_count = 2, .tables = &tables };
+    try session.requireAggregate(&manifest, .publishing);
+    try session.requirePublication(published, &manifest);
+    var changed = published;
+    changed.seals = &.{};
+    try std.testing.expectEqual(session.plan_digest, try changed.planDigest(a));
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(changed, &manifest));
+    var other = receipt;
+    other.handle.digest[0] ^= 1;
+    changed.seals = &.{other};
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(changed, &manifest));
+    changed = published;
+    changed.revision -= 1;
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(changed, &manifest));
+    changed = published;
+    changed.state.phase = .exporting;
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(changed, &manifest));
+    tables[0].artifact_backup_id = attempt ++ "-a-1";
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(published, &manifest));
+    tables[0].artifact_backup_id = attempt ++ "-a-0";
+    tables[1].table_backup_id = attempt ++ "-t-2";
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(published, &manifest));
+    tables[1].table_backup_id = attempt ++ "-t-1";
+    tables[1].artifact_backup_id = "older-capture";
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(published, &manifest));
+    tables[1].artifact_backup_id = null;
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(published, &manifest));
+    tables[1].artifact_backup_id = attempt ++ "-a-1";
+    session.parsed.value.state.phase = .reclaiming;
+    session.parsed.value.revision += 1;
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(published, &manifest));
+    session.parsed.value.manifest_sha256 = @as([32]u8, @splat(4));
+    try session.requirePublication(published, &manifest);
+    changed = published;
+    changed.revision = 0;
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(changed, &manifest));
+
+    var original = published;
+    original.tables = published.tables[0..1];
+    var retained = owner;
+    retained.artifact_id = attempt ++ "-a-0";
+    original.state.owners = &.{retained};
+    var old = (try Session(Stored).load(a, .{ .job = original }, undefined, undefined, .{}, original.id)).?;
+    defer old.deinit();
+    tables[1].artifact_backup_id = null;
+    tables[1].table_backup_id = attempt ++ "-t-0";
+    var legacy = manifest;
+    legacy.tables = tables[1..];
+    legacy.expected_table_count = 1;
+    legacy.completed_table_count = 1;
+    try std.testing.expectError(error.BackupCohortChanged, old.requireAggregate(&legacy, .publishing));
+    try old.requirePublication(original, &legacy);
+    tables[1].table_backup_id = attempt ++ "-t-1";
+    try std.testing.expectError(error.BackupCohortChanged, old.requirePublication(original, &legacy));
+    tables[1].table_backup_id = original.backup_id;
+    try old.requirePublication(original, &legacy);
+
+    var protected = original.tables[0];
+    protected.required_policy = .{ .generation = 4, .catalog_epoch = 2 };
+    original.tables = &.{protected};
+    var current = (try Session(Stored).load(a, .{ .job = original }, undefined, undefined, .{}, original.id)).?;
+    defer current.deinit();
+    try std.testing.expectError(error.BackupCohortChanged, current.requirePublication(original, &legacy));
+    tables[1].artifact_backup_id = retained.artifact_id;
+    try current.requirePublication(original, &legacy);
+}
+
 test "backup cohort ambiguous publication requires exact durable state without resubmission" {
     const A = std.mem.Allocator;
     const Fake = struct {
         writes_count: usize = 0,
         reads_count: usize = 0,
+        first_read_deadline: ?u64 = null,
+        last_read_deadline: ?u64 = null,
         observed: ?cohort.Job = null,
         delayed: ?cohort.Job = null,
+        revoke_read: ?*std.atomic.Value(bool) = null,
         read_failure: ?anyerror = null,
         failure: ?anyerror = error.MetadataMutationOutcomeUnknown,
         expected_revision: u64 = 7,
@@ -723,13 +1006,16 @@ test "backup cohort ambiguous publication requires exact durable state without r
             if (self.failure) |err| return err;
         }
 
-        fn getBackupCohort(self: *@This(), alloc: A, id: u64, _: operation.RequestContext) !?[]u8 {
+        fn getBackupCohort(self: *@This(), alloc: A, id: u64, context: operation.RequestContext) !?[]u8 {
+            if (self.reads_count == 0) self.first_read_deadline = context.deadline_ns;
+            self.last_read_deadline = context.deadline_ns;
             self.reads_count += 1;
             try std.testing.expectEqual(@as(u64, 1), id);
             if (self.read_failure) |err| {
                 self.read_failure = null;
                 return err;
             }
+            if (self.revoke_read) |flag| flag.store(true, .release);
             const observed = self.observed orelse return null;
             if (self.delayed) |next_job| self.observed = next_job;
             return try std.json.Stringify.valueAlloc(alloc, observed, .{});
@@ -789,8 +1075,30 @@ test "backup cohort ambiguous publication requires exact durable state without r
     fake.observed.?.id = 2;
     try std.testing.expectError(error.InvalidBackupCohort, Session(*Fake).load(a, &fake, undefined, undefined, .{}, 1));
 
+    // Losing the assignment during the confirming read cannot authorize
+    // advancement, even when the exact expected admission has committed.
     var initial = job;
     initial.revision = 1;
+    var stopped = std.atomic.Value(bool).init(false);
+    var rotated: Fake = .{ .observed = initial, .expected_revision = 0, .revoke_read = &stopped };
+    const owner = operation.RequestContext{ .cancellation = .fromAtomic(&stopped) };
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, Session(*Fake).submitAdmission(a, &rotated, undefined, undefined, owner, initial));
+    try std.testing.expectError(error.Canceled, Session(*Fake).load(a, &rotated, undefined, undefined, owner, initial.id));
+    try std.testing.expectEqual(@as(usize, 1), rotated.reads_count);
+    try std.testing.expectEqual(@as(usize, 1), rotated.writes_count);
+    rotated.observed = null;
+    stopped.store(false, .release);
+    try std.testing.expectError(error.Canceled, Session(*Fake).load(a, &rotated, undefined, undefined, owner, initial.id));
+    try std.testing.expectEqual(@as(usize, 2), rotated.reads_count);
+
+    const deadline = @import("antfly_platform").time.monotonicNs() +| 2 * std.time.ns_per_s;
+    var shorter: Fake = .{ .expected_revision = 0, .observed = initial };
+    var recovered = try Session(*Fake).submitAdmission(a, &shorter, undefined, undefined, .{ .deadline_ns = deadline }, initial);
+    defer recovered.deinit();
+    try std.testing.expectEqual(@as(?u64, deadline), shorter.first_read_deadline);
+    try std.testing.expectEqual(shorter.first_read_deadline, recovered.request.deadline_ns);
+    try std.testing.expectEqual(@as(usize, 1), shorter.writes_count);
+
     for ([_]?anyerror{ null, error.MetadataMutationOutcomeUnknown }) |reply| {
         var cold: Fake = .{
             .failure = reply,
@@ -801,6 +1109,12 @@ test "backup cohort ambiguous publication requires exact durable state without r
         var admitted = try Session(*Fake).submitAdmission(a, &cold, undefined, undefined, .{}, initial);
         defer admitted.deinit();
         try std.testing.expectEqualStrings(initial.attempt_id, admitted.parsed.value.attempt_id);
+        // Losing the first read must not buy a second catalog budget. A
+        // confirmed backup keeps the original deadline for later phases.
+        const cutoff = cold.first_read_deadline orelse return error.MissingObservationDeadline;
+        try std.testing.expectEqual(cold.first_read_deadline, cold.last_read_deadline);
+        try std.testing.expect(cutoff <= LookupBudget.start(LookupBudget.catalog_timeout_ms).cutoff.?);
+        try std.testing.expectEqual(@as(?u64, null), admitted.request.deadline_ns);
         try std.testing.expectEqual(@as(usize, 1), cold.writes_count);
         try std.testing.expectEqual(@as(usize, 2), cold.reads_count);
 

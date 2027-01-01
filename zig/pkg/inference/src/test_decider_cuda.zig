@@ -18,9 +18,17 @@ test "Decider CUDA focused test closure" {
     _ = @import("architectures/session_factory.zig");
     _ = @import("models/load_plan.zig");
     _ = @import("finetune/decider_training.zig");
+    _ = @import("finetune/decider_adapters.zig");
     _ = @import("finetune/decider_features.zig");
     _ = @import("ops/cuda/cuda_compute.zig");
     _ = @import("ops/cuda/families/qwen35/decider/delta.zig");
+}
+
+// The adapter suite's filter drops the closure above; this one keeps the
+// adapter trainer's tests.
+test "Decider CUDA adapters focused test closure" {
+    try built_architectures.skipUnless(.gpt);
+    _ = @import("finetune/decider_adapters.zig");
 }
 
 // The suite's filters drop the closure above, and with it the imports'

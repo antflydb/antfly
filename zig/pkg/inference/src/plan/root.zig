@@ -3683,7 +3683,10 @@ test "plan compute asks state-dependent optional entries every time" {
 test "plan compute represents the training optimizer entries" {
     // Every optimizer entry is a plan operation: the writes are deferred
     // effects and the sum of squares an eager readback.
-    inline for (.{ "trainingFreshF32", "trainingAccumulateF32", "trainingAdamWManyF32", "trainingAccumulateIntoManyF32", "trainingAdamWIntoManyF32", "trainingSumSquaresManyF32", "trainingGemmF32", "trainingVocabularyLossF32", "trainingNormsF32", "trainingAdamWStepF32", "trainingAllReduceF32" }) |name| {
+    // The resident programs' entries too: a caller's control is a `.control`
+    // operand, the primitive's request a tagged union, the norm and
+    // validation inputs records.
+    inline for (.{ "trainingFreshF32", "trainingAccumulateF32", "trainingAdamWManyF32", "trainingAccumulateIntoManyF32", "trainingAdamWIntoManyF32", "trainingSumSquaresManyF32", "trainingGemmF32", "trainingVocabularyLossF32", "trainingNormsF32", "trainingAdamWStepF32", "trainingAllReduceF32", "residentTrainingPrimitive", "residentTrainingInstruction", "snapshotTensorShape", "residentTrainingNorm", "residentTrainingValidate", "boundaryDownload", "elementwiseLossGradient", "consistencyLossGradient", "listwiseLossGradient", "recordLossGradient" }) |name| {
         inline for (compute.unsupported_entries) |entry_name| {
             if (comptime std.mem.eql(u8, name, entry_name)) @compileError("unsupported plan entry: " ++ name);
         }
@@ -3863,6 +3866,31 @@ test "plan compute runs a CUDA training step bit-identical to direct" {
     const eager = device.computeBackend();
     defer eager.deinit();
     try expectPlannedTrainingStepMatchesDirect(a, eager);
+}
+
+test "plan compute calls between forwards follow no guide" {
+    // A trainer reads its state back between steps. The second forward
+    // under a key is longer than the first, so `end` stores its trace in
+    // place of the guide it followed; a call after it must not read that.
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const plan = try PlanCompute.create(a, native.cb, .{ .adopt_foreign = true });
+    defer plan.destroy();
+    const cb = plan.backend();
+    const raw = try native.cb.fromFloat32Shape(&.{ 1, -2, 3 }, &.{3});
+    defer native.cb.free(raw);
+    for (1..3) |calls| {
+        plan.begin(0x6265747765656e);
+        for (0..calls) |_| cb.free(try cb.relu(raw));
+        try plan.end();
+        try std.testing.expect(plan.guide == null);
+        const between = try cb.relu(raw);
+        defer cb.free(between);
+        const values = try cb.toFloat32(between, a);
+        defer a.free(values);
+        try std.testing.expectEqualSlices(f32, &.{ 1, 0, 3 }, values);
+    }
 }
 
 test "plan compute leaves entries it cannot represent absent or failing" {

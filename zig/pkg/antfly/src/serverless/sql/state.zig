@@ -16,6 +16,7 @@
 //! Shared query/task ownership. The claim and accepted output occupy the same
 //! CAS record: a delayed worker cannot publish through a superseded claim.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const storage = @import("objectstore");
 const catalog = @import("antfly_local_sources").serverless_external_source_mod.lake_catalog;
 const A = std.mem.Allocator;
@@ -155,7 +156,7 @@ pub const Store = struct {
             else => return err,
         };
         errdefer object.deinit(a);
-        const parsed = try std.json.parseFromSlice(Record, a, object.body, .{ .allocate = .alloc_always });
+        const parsed = try record_reader.parseFromSlice(Record, a, object.body, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         const value = parsed.value;
         try self.validateRecord(value);
@@ -253,7 +254,7 @@ pub const Store = struct {
                 }
                 for (objects, jobs[0..count]) |object, *job| {
                     const value = object orelse return error.InvalidSqlExecutionState;
-                    const parsed = try std.json.parseFromSlice(Record, job.arena.allocator(), value.body, .{});
+                    const parsed = try record_reader.parseFromSlice(Record, job.arena.allocator(), value.body, .{});
                     defer parsed.deinit();
                     try self.validateTaskRecord(parsed.value, query);
                     job.value = .{ .status = parsed.value.status, .epoch = parsed.value.epoch, .until_ms = parsed.value.until_ms, .failure = if (parsed.value.failure) |failure| try job.arena.allocator().dupe(u8, failure) else null };

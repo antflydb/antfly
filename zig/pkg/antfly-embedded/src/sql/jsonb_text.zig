@@ -16,6 +16,7 @@
 //! PostgreSQL JSONB text output, independent of API JSON serialization.
 //! Keys use JSONB's length/byte order; numeric scale survives exponent expansion.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Json = std.json.Value;
 const Budget = @import("json_order.zig").Budget;
 
@@ -148,7 +149,7 @@ pub fn write(a: std.mem.Allocator, value: Json, writer: *std.Io.Writer, limit: u
             const indices = try a.alloc(usize, object.count());
             defer a.free(indices);
             for (indices, 0..) |*index, ordinal| index.* = ordinal;
-            std.mem.sort(usize, indices, object.keys(), struct {
+            stable_sort.sort(usize, indices, object.keys(), struct {
                 fn less(keys: []const []const u8, left: usize, right: usize) bool {
                     return if (keys[left].len != keys[right].len) keys[left].len < keys[right].len else std.mem.lessThan(u8, keys[left], keys[right]);
                 }

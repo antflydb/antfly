@@ -852,6 +852,70 @@ def test_all_scopes_pinned_before_first_restore(
     assert not list(tmp_path.glob("antfly-local-*"))
 
 
+@pytest.mark.parametrize("expiry", ["cleanup", "validation", None])
+def test_local_snapshot_deadline_covers_final_checks(
+    files, tmp_path, monkeypatch, capsys, expiry
+):
+    scope, inventory, row, run = files
+    row["format"] = "aflite"
+    del scope["probes"]["one"]["archive_keyring"]
+    scope["probes"]["two"] = scope["probes"]["one"]
+    later = dict(row, ref="two", path="later")
+    (tmp_path / later["path"]).write_bytes((tmp_path / row["path"]).read_bytes())
+    scope["inventory_sha256"] = write(inventory, dict(version=1, copies=[row, later]))
+    current = local.current_generations
+    valid = local.valid_lite_restore
+    now = 10
+    attempts = []
+    validated = []
+
+    def snapshot(args, source_pins, work, authority):
+        attempts.append((work, args.deadline))
+        return dict(
+            lite_restore=dict(
+                file_protection=valid_scan(),
+                file_key_required=True,
+                lite_probe_sha256=local.lite_probe_digest(
+                    args.document_key, args.document_sha256
+                ),
+            )
+        )
+
+    def recheck(pins):
+        nonlocal now
+        result = current(pins)
+        if expiry == "cleanup" and attempts and not attempts[-1][0].exists():
+            now = attempts[-1][1]
+        return result
+
+    def validate(scan, probe):
+        nonlocal now
+        assert valid(scan, probe)
+        validated.append(probe)
+        if expiry == "validation":
+            now = attempts[-1][1]
+        elif expiry is None:
+            # Spend nearly the entire budget on each successful copy.
+            now = attempts[-1][1] - 1
+        return True
+
+    monkeypatch.setattr(local.time, "monotonic", lambda: now)
+    monkeypatch.setattr(local, "restore_snapshot", snapshot)
+    monkeypatch.setattr(local, "current_generations", recheck)
+    monkeypatch.setattr(local, "valid_lite_restore", validate)
+    if expiry:
+        assert run() == 2
+        result = capsys.readouterr()
+        assert not result.out and "unverified" in result.err
+        assert len(attempts) == 1
+        assert len(validated) == int(expiry == "validation")
+    else:
+        assert run() == 0
+        assert len(json.loads(capsys.readouterr().out)["copies"]) == 2
+        assert attempts[1][1] > attempts[0][1]
+    assert not list(tmp_path.glob("antfly-local-*"))
+
+
 @pytest.mark.parametrize(
     "fault", ["replacement", "remount", "expired", "late", "late_eof"]
 )

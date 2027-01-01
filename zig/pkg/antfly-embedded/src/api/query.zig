@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const ant_json = @import("antfly-json");
 const metadata_test_openapi = @import("antfly_metadata_openapi");
 const db_mod = @import("../storage/db/selected_root.zig").db;
@@ -58,6 +59,7 @@ pub const parseAggregationRequestsJson = query_contract.parseAggregationRequests
 pub const freeAggregationRequests = query_contract.freeAggregationRequests;
 pub const encodeQueryResponses = query_contract.encodeQueryResponses;
 pub const encodeQueryResponsesWithDelivery = query_contract.encodeQueryResponsesWithDelivery;
+pub const encodeValidatedQueryResponses = query_contract.encodeValidatedQueryResponses;
 
 const FakeSemanticResolver = struct {
     fn iface() query_contract.SemanticResolver {
@@ -475,7 +477,12 @@ fn mergeHierarchyUnitSearchResults(
     }
 
     const observed_total: u32 = @intCast(candidates.items.len);
-    const exact_union_observed = exhausted and every_shard_complete;
+    // Filling the last slot can also consume the final input. Check
+    // the cursors before classifying that exact boundary as partial.
+    const consumed = for (results, cursors) |shard, cursor| {
+        if (cursor != shard.hits.len) break false;
+    } else true;
+    const exact_union_observed = (exhausted or consumed) and every_shard_complete;
     const total_hits = if (exact_union_observed)
         observed_total
     else
@@ -627,7 +634,7 @@ fn requestUsesHierarchyUnitScoreOrdering(req: db_mod.types.SearchRequest) bool {
         (req.order_by.len > 0 and std.mem.eql(u8, req.order_by[0].field, "_score"));
 }
 
-fn mergeHierarchyUnitChunks(
+pub fn mergeHierarchyUnitChunks(
     alloc: std.mem.Allocator,
     existing: *db_mod.types.SearchHit,
     incoming: []const db_mod.types.ChunkHit,
@@ -807,7 +814,7 @@ fn mergeHierarchyChildrenSearchResults(
         return error.HierarchyCursorStale;
     }
 
-    std.mem.sort(db_mod.types.SearchHit, candidates.items, {}, hierarchyNavigationHitLessThan);
+    stable_sort.sort(db_mod.types.SearchHit, candidates.items, {}, hierarchyNavigationHitLessThan);
     const cursor_position = if (req.search_after.len > 0) req.search_after[0].string else null;
     const cursor_id = if (req.search_after.len > 0) req.search_after[1].string else null;
     const skip: usize = if (req.search_after.len > 0) 0 else @intCast(offset);

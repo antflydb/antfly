@@ -463,7 +463,38 @@ pub fn parseSpeculationCalibration(raw: []const u8) ?SpeculationCalibration {
 }
 
 pub const token_logprobs = @import("token_logprobs.zig");
+const grounding_limit = @import("../readers/grounding_limit.zig");
+
+fn tinyGroundingInput(messages: []const Message) bool {
+    if (messages.len != 1) return false;
+    const images = messages[0].image_bytes orelse return false;
+    if (images.len != 1) return false;
+    const info = @import("antfly_image").inspectEncoded(images[0]) catch return false;
+    return @max(info.width, info.height) <= 160;
+}
+
+test "grounded OCR limits the zero probe to one known small image" {
+    const a = std.testing.allocator;
+    const pixels: [161 * 4]u8 = @splat(0);
+    const tiny = try @import("antfly_image").png.encodeRgba(a, 160, 1, pixels[0 .. 160 * 4]);
+    defer a.free(tiny);
+    const wide = try @import("antfly_image").png.encodeRgba(a, 161, 1, &pixels);
+    defer a.free(wide);
+    var msg: Message = .{ .role = "user", .content = "grounding", .image_bytes = &.{tiny} };
+    try std.testing.expect(tinyGroundingInput(&.{msg}));
+    try std.testing.expect(!tinyGroundingInput(&.{ msg, msg }));
+    msg.image_bytes = &.{ tiny, tiny };
+    try std.testing.expect(!tinyGroundingInput(&.{msg}));
+    msg.image_bytes = &.{wide};
+    try std.testing.expect(!tinyGroundingInput(&.{msg}));
+    msg.image_bytes = &.{"bad"};
+    try std.testing.expect(!tinyGroundingInput(&.{msg}));
+}
+
 pub const GenerationConfig = struct {
+    /// Internal reader policy. No effect on chat or unconstrained generation.
+    grounded_read: bool = false,
+    tiny_grounding_input: bool = false,
     token_observer: ?token_logprobs.Observer = null,
     max_tokens: i32 = 256,
     temperature: f32 = 0,
@@ -3323,13 +3354,15 @@ pub const NativeGenerationPipeline = struct {
     fn generateWithCallbackTraced(
         self: *NativeGenerationPipeline,
         messages: []const Message,
-        config: GenerationConfig,
+        requested_config: GenerationConfig,
         on_token_fn: ?TokenCallback,
         on_token_ctx: ?*anyopaque,
     ) !GenerationResult {
         // The plain KV cache holds this request's sequence; its device
         // tensors must not outlive the request (the backend may close first).
         defer self.releasePlainKv();
+        var config = requested_config;
+        config.tiny_grounding_input = config.grounded_read and tinyGroundingInput(messages);
         var compiled_prefix: ?@import("../execution/media_prefix.zig").Prefix = null;
         var compiled_decoder: ?@import("../execution/resident_decoder.zig").Decoder = null;
         const previous_compiled_decoder = self.compiled_decoder;
@@ -6029,6 +6062,7 @@ pub const NativeGenerationPipeline = struct {
             self.physicalDecoder().abortSuffix(decode_state, seq_len.*) catch platform.inference_process_supervisor.restartWorker();
         };
         while (tokens_generated < max_tokens) {
+            if (config.grounded_read and grounding_limit.exhausted(self.tokenizer, token_ids[0..seq_len.*], tokens_generated, 1, config.tiny_grounding_input)) break;
             if (self.failure_trace) |trace| trace.decoded_tokens = tokens_generated;
             // One direct-step sample includes a declined device fast path and
             // its fallback, excluding scheduler waits and scheduled dispatch.
@@ -6531,6 +6565,7 @@ pub const NativeGenerationPipeline = struct {
         );
 
         while (tokens_generated < max_tokens) {
+            if (config.grounded_read and grounding_limit.exhausted(self.tokenizer, token_ids[0..seq_len.*], tokens_generated, 1, config.tiny_grounding_input)) break;
             if (self.execution_control) |control| try control.update(.executing, @intCast(tokens_generated), @intCast(max_tokens));
             if (candidate_token.tensor == null) {
                 if (tokens_generated == 0) {
@@ -9497,6 +9532,8 @@ pub const NativeGenerationPipeline = struct {
         control: InferenceExecutionControl,
         model_config: gpt_mod.Config,
         ignore_eos: bool,
+        grounding_tokenizer: ?tokenizer_mod.Tokenizer = null,
+        tiny_grounding_input: bool = false,
         trace_pipeline: usize = 0,
         trace_enabled: bool = false,
         token_ids: []i64,
@@ -9548,6 +9585,14 @@ pub const NativeGenerationPipeline = struct {
                 self.scheduler.noteDecodeProgress(self.lease, self.generated);
                 if (self.generated >= self.max_tokens) {
                     try accepted.discardUnpublished();
+                    self.work.ready.store(true, .release);
+                    return;
+                }
+            }
+            // Check after committing a whole burst. No unpublished KV
+            // reservations remain, and no subsequent work has been enqueued.
+            if (self.grounding_tokenizer) |tokenizer| {
+                if (grounding_limit.exhausted(tokenizer, self.token_ids[0..self.seq_len.*], self.generated, tokens.len, self.tiny_grounding_input)) {
                     self.work.ready.store(true, .release);
                     return;
                 }
@@ -9606,6 +9651,8 @@ pub const NativeGenerationPipeline = struct {
             .control = self.executor_sequence_control.?,
             .model_config = self.gpt_config,
             .ignore_eos = config.ignore_eos,
+            .grounding_tokenizer = if (config.grounded_read) self.tokenizer else null,
+            .tiny_grounding_input = config.tiny_grounding_input,
             .trace_pipeline = @intFromPtr(self),
             .trace_enabled = work_trace,
             .token_ids = token_ids,

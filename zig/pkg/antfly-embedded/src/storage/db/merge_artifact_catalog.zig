@@ -16,6 +16,7 @@
 //! Attempt-bound source layouts. The receiver installs these once, atomically
 //! with its page receipt, rather than consulting a live donor during apply.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const inventory = @import("artifact_inventory.zig");
 const pages = @import("merge_page_contract.zig");
 pub const key = "\x00\x00__metadata__:raftmerge:artifact_source_catalog";
@@ -94,7 +95,7 @@ pub fn load(alloc: std.mem.Allocator, txn: anytype, progress: pages.Progress) !s
         else => return err,
     };
     if (raw.len > 5 * 1024 * 1024) return error.ArtifactCatalogCorrupt;
-    var parsed = std.json.parseFromSlice(Record, alloc, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Record, alloc, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.ArtifactCatalogCorrupt,
     };

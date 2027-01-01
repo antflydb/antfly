@@ -16,6 +16,7 @@
 //! Physical/base UNLOGGED backup captures only the fenced catalog definition.
 //! No storage owner, primary rows, artifact checksum or cohort pin is invented.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const backups = @import("backups.zig");
 const A = std.mem.Allocator;
@@ -29,7 +30,7 @@ pub fn capture(a: A, server: anytype, table: local.common_topology_records.Table
     context.setting_admin = true;
     const raw = try server.source.systemCatalog(a, context, .{ .sql_relation_boot_read = .{ .recovery_capture = .{ .table_id = table.table_id } } });
     defer a.free(raw);
-    var captured = try std.json.parseFromSlice(@import("../metadata/sql/relation_lifecycle/recovery_capture.zig").Capture, a, raw, .{});
+    var captured = try record_reader.parseFromSlice(@import("../metadata/sql/relation_lifecycle/recovery_capture.zig").Capture, a, raw, .{});
     defer captured.deinit();
     const cut = captured.value;
     if (!eligible(cut.relation.record, format) or cut.relation.record.table_id != table.table_id or !std.mem.eql(u8, cut.relation.record.name, table.name) or cut.ranges.len != 1) return error.CatalogGenerationChanged;

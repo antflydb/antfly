@@ -16,6 +16,7 @@
 //! Server-owned version-keyed range cache. The mutex protects memory only;
 //! provider I/O runs outside it. Bytes never live in a request allocator.
 const std = @import("std");
+const StringPointerMap = @import("../../common/string_pointer_map.zig").StringPointerMap;
 const parquet = @import("lake_parquet_rowgroup.zig");
 const ranges = @import("lake_range_io.zig");
 const Context = @import("lake_read_context.zig").Context;
@@ -40,9 +41,9 @@ pub const Cache = struct {
     /// In-flight physical reads share owned results even when residency is denied.
     physical: @import("lake_decoded_cache.zig").Cache,
     mutex: std.atomic.Mutex = .unlocked,
-    entries: std.StringHashMapUnmanaged(*Entry) = .empty,
-    flights: std.StringHashMapUnmanaged(*Flight) = .empty,
-    mappings: std.StringHashMapUnmanaged(*Mapping) = .empty,
+    entries: StringPointerMap(Entry) = .empty,
+    flights: StringPointerMap(Flight) = .empty,
+    mappings: StringPointerMap(Mapping) = .empty,
     mapped_bytes: usize = 0,
     max_mapped_bytes: usize = 8 * 1024 * 1024,
     max_mappings: usize = 128,
@@ -50,9 +51,8 @@ pub const Cache = struct {
     max_entries: usize = 4096,
     stats: Stats = .{},
     tick: u64 = 0,
+    /// Encrypted owners borrow the node's keyring path until startup drains.
     persistence: Persistence = .memory_only,
-    /// Borrowed from the node until the cache has drained and closed.
-    keyring_path: ?[]const u8 = null,
     persistent: ?parquet.PersistentObjectRangeCache = null,
     persistent_mutex: std.Io.Mutex = .init,
     persistent_retry_after_ns: i96 = 0,
@@ -60,7 +60,7 @@ pub const Cache = struct {
     persistent_startup: std.Io.Group = .init,
     persistent_startup_io: ?std.Io = null,
 
-    pub const Persistence = enum { memory_only, plaintext, encrypted };
+    pub const Persistence = parquet.PersistentObjectRangeCache.Persistence;
 
     const Mapping = struct {
         cache: *Cache,
@@ -139,14 +139,9 @@ pub const Cache = struct {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
         self.stats.disk_init_attempts +|= 1;
         self.mutex.unlock();
-        if (resources.keyring_path != null or self.persistence == .memory_only or (self.persistence == .encrypted) != (self.keyring_path != null)) {
-            self.recordDiskUnavailable(error.LakeCacheEncryptionRequired);
-            return;
-        }
         var coordinated = resources;
-        coordinated.keyring_path = self.keyring_path;
         coordinated.reclaim_idle = .{ .ptr = self, .reclaim_one = reclaimIdleMapping };
-        const disk = parquet.PersistentObjectRangeCache.initWithPolicyAndResources(io, root, policy, coordinated) catch |err| {
+        const disk = parquet.PersistentObjectRangeCache.initWithPolicyAndResources(io, root, self.persistence, policy, coordinated) catch |err| {
             if (err == error.Canceled) return error.Canceled;
             // Local cache availability is never source/readiness authority.
             // Retry transient ownership, worker, or filesystem failures without
@@ -319,12 +314,10 @@ pub const Cache = struct {
     /// authorizes plaintext persistence for an unconfigured or protected node.
     pub fn initForNode(alloc: Allocator, node: anytype) Cache {
         const persistence: Persistence = if (node) |config|
-            if (config.lake_cache.keyring_path != null) .encrypted else if (config.allowsPlaintextQueryCache()) .plaintext else .memory_only
+            if (config.lake_cache.keyring_path) |path| .{ .encrypted = path } else if (config.allowsPlaintextQueryCache()) .plaintext else .memory_only
         else
             .memory_only;
-        var cache = Cache.initWithPersistence(alloc, if (node) |config| config.lake_cache.max_memory_bytes else null, persistence);
-        if (node) |config| cache.keyring_path = config.lake_cache.keyring_path;
-        return cache;
+        return Cache.initWithPersistence(alloc, if (node) |config| config.lake_cache.max_memory_bytes else null, persistence);
     }
 
     pub fn initWithPersistence(alloc: Allocator, maximum: ?usize, persistence: Persistence) Cache {
@@ -344,8 +337,8 @@ pub const Cache = struct {
         // Readers are quiescent. Join accepted writes before destroying the
         // mapping table borrowed by the worker's pressure callback.
         if (self.persistent) |*disk| disk.flush();
-        var mappings = self.mappings.valueIterator();
-        while (mappings.next()) |entry| entry.*.destroy();
+        var mappings = self.mappings.iterator();
+        while (mappings.next()) |entry| entry.value.destroy();
         self.mappings.deinit(self.alloc);
         if (self.persistent) |*disk| disk.deinit();
         self.decoded.deinit();
@@ -360,9 +353,9 @@ pub const Cache = struct {
         self.flights.deinit(self.alloc);
         var iter = self.entries.iterator();
         while (iter.next()) |entry| {
-            self.alloc.free(entry.key_ptr.*);
-            std.debug.assert(entry.value_ptr.*.refs == 0);
-            entry.value_ptr.*.destroy();
+            self.alloc.free(entry.key);
+            std.debug.assert(entry.value.refs == 0);
+            entry.value.destroy();
         }
         self.entries.deinit(self.alloc);
         self.* = undefined;
@@ -588,10 +581,10 @@ pub const Cache = struct {
         const self: *Cache = @ptrCast(@alignCast(raw));
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
         var victim: ?*Mapping = null;
-        var entries = self.mappings.valueIterator();
+        var entries = self.mappings.iterator();
         while (entries.next()) |entry| {
-            if (entry.*.refs != 0) continue;
-            if (victim == null or entry.*.touched < victim.?.touched) victim = entry.*;
+            if (entry.value.refs != 0) continue;
+            if (victim == null or entry.value.touched < victim.?.touched) victim = entry.value;
         }
         const retired = victim orelse {
             self.mutex.unlock();
@@ -628,10 +621,10 @@ pub const Cache = struct {
                 // consuming capacity while cleanup runs outside the lock.
                 if (reclaimed >= self.max_mappings) return .{ .mapped = value };
                 var victim: ?*Mapping = null;
-                var entries = self.mappings.valueIterator();
+                var entries = self.mappings.iterator();
                 while (entries.next()) |entry| {
-                    if (entry.*.refs != 0) continue;
-                    if (victim == null or entry.*.touched < victim.?.touched) victim = entry.*;
+                    if (entry.value.refs != 0) continue;
+                    if (victim == null or entry.value.touched < victim.?.touched) victim = entry.value;
                 }
                 const retired = victim orelse return .{ .mapped = value };
                 _ = self.mappings.remove(retired.key);
@@ -781,12 +774,12 @@ pub const Cache = struct {
             for (0..2) |pass| {
                 var iter = self.entries.iterator();
                 while (iter.next()) |entry| {
-                    const candidate = entry.value_ptr.*;
+                    const candidate = entry.value;
                     if (candidate.refs != 0) continue;
                     if (pass == 0 and candidate.protected) continue;
                     if (candidate.protected and !protected and self.stats.protected_stored_bytes <= self.max_bytes / 4) continue;
                     if (oldest == null or candidate.touched < touched) {
-                        oldest = entry.key_ptr.*;
+                        oldest = entry.key;
                         touched = candidate.touched;
                     }
                 }
@@ -1930,7 +1923,7 @@ test "external lake background inventory does not block reads and retains restar
     const authenticated_key = try Cache.immutableKey(a, @splat(1), "segment", 4, digest);
     defer a.free(authenticated_key);
     {
-        var disk = try parquet.PersistentObjectRangeCache.initWithPolicy(base, root, policy);
+        var disk = try parquet.PersistentObjectRangeCache.initWithPolicy(base, root, .plaintext, policy);
         defer disk.deinit();
         try std.testing.expectEqual(.enqueued, disk.enqueueWrite(authenticated_key, "data"));
         disk.flush();

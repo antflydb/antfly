@@ -93,7 +93,22 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
             /// capability in a query backend after releasing the fence.
             capture_fence: if (@hasDecl(DB, "StatementReadFence")) ?*const DB.StatementReadFence else ?*const anyopaque = null,
         };
-        pub const ReadAuthorization = struct { privacy_policy_version: ?[64]u8 = null, proof: []const u8 = "", database: []const u8 = "", deadline_ns: ?u64 = null, filter_query_json: []const u8 = "" };
+        // Keep the graph library independent of the host runtime. In-memory
+        // adapters with no cancellation capability still use checkpoints.
+        const ReadCancellation = if (ScanOptions != void and @hasField(ScanOptions, "cancellation"))
+            @FieldType(ScanOptions, "cancellation")
+        else if (PointOptions != null and @hasField(PointOptions.?, "cancellation"))
+            @FieldType(PointOptions.?, "cancellation")
+        else
+            ?void;
+        pub const ReadAuthorization = struct {
+            privacy_policy_version: ?[64]u8 = null,
+            proof: []const u8 = "",
+            database: []const u8 = "",
+            deadline_ns: ?u64 = null,
+            filter_query_json: []const u8 = "",
+            cancellation: ReadCancellation = null,
+        };
         /// Mandatory hooks hold graph/table authority, refresh revocation at
         /// checkpoints, and apply field projection before any value is bound.
         pub const Authority = struct {
@@ -172,8 +187,8 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
             return db.core.relational_indexes.acquire();
         }
         const ScanOptions = if (@hasDecl(DB, "cypherDocumentScanOptions")) @typeInfo(@typeInfo(@TypeOf(DB.cypherDocumentScanOptions)).@"fn".return_type.?).error_union.payload else void;
-        const PointOptions = @typeInfo(@TypeOf(DB.getDocument)).@"fn".param_types[3];
-        fn pointOptions(input: anytype, privacy: ?[64]u8) !(PointOptions orelse @TypeOf(input)) {
+        const PointOptions = if (@hasDecl(DB, "getDocument")) @typeInfo(@TypeOf(DB.getDocument)).@"fn".param_types[3] else null;
+        fn pointOptions(input: anytype, authorization: ReadAuthorization) !(PointOptions orelse @TypeOf(input)) {
             const Options = PointOptions orelse @TypeOf(input);
             var opts: Options = undefined;
             const info = @typeInfo(Options).@"struct";
@@ -186,12 +201,14 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
                 } else @compileError("Missing required native point-read option: " ++ name);
             }
             if (comptime @hasField(Options, "privacy_policy_version")) {
-                opts.privacy_policy_version = privacy;
-            } else if (privacy != null) return error.PrivacyReadFenceUnavailable;
+                opts.privacy_policy_version = authorization.privacy_policy_version;
+            } else if (authorization.privacy_policy_version != null) return error.PrivacyReadFenceUnavailable;
+            if (comptime @hasField(Options, "cancellation")) opts.cancellation = authorization.cancellation;
             return opts;
         }
         fn scanReadOptions(input: ScanOptions, authorization: ReadAuthorization) !ScanOptions {
             var opts = input;
+            if (comptime @hasField(ScanOptions, "cancellation")) opts.cancellation = authorization.cancellation;
             if (comptime @hasField(ScanOptions, "privacy_policy_version")) {
                 opts.privacy_policy_version = authorization.privacy_policy_version;
             } else if (authorization.privacy_policy_version != null) return error.PrivacyReadFenceUnavailable;
@@ -1685,7 +1702,7 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
                 try checkpoint(ptr);
                 const db = try self.selected(identity.table);
                 const authorization = try self.readAuthorization(temporary, identity.table);
-                if (try db.getCypherArtifactDocument(temporary, identity.key, try pointOptions(.{ .row_policy_principal_proof = authorization.proof, .row_policy_database = authorization.database, .execution_deadline_ns = authorization.deadline_ns }, authorization.privacy_policy_version))) |artifact| {
+                if (try db.getCypherArtifactDocument(temporary, identity.key, try pointOptions(.{ .row_policy_principal_proof = authorization.proof, .row_policy_database = authorization.database, .execution_deadline_ns = authorization.deadline_ns }, authorization))) |artifact| {
                     var document = artifact;
                     defer document.deinit(temporary);
                     return self.node(a, identity.table, identity.key, document.json);
@@ -1702,7 +1719,7 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
                     const opts = try self.scanOptions(temporary, db, identity.table, try scanReadOptions(.{ .inclusive_from = true, .include_documents = true, .limit = 1, .row_policy_principal_proof = authorization.proof, .row_policy_database = authorization.database, .execution_deadline_ns = authorization.deadline_ns }, authorization));
                     if (opts.relational_query == null) {
                         if (opts.include_all_fields) break :projected try self.getFull(a, temporary, db, identity, authorization);
-                        var document = (try db.getDocument(temporary, identity.key, try pointOptions(.{ .fields = opts.fields, .cypher_presence_fields = opts.cypher_presence_fields, .cypher_projection_json = opts.cypher_projection_json, .include_all_fields = false, .row_policy_principal_proof = authorization.proof, .row_policy_database = authorization.database, .execution_deadline_ns = authorization.deadline_ns }, authorization.privacy_policy_version))) orelse break :projected null;
+                        var document = (try db.getDocument(temporary, identity.key, try pointOptions(.{ .fields = opts.fields, .cypher_presence_fields = opts.cypher_presence_fields, .cypher_projection_json = opts.cypher_projection_json, .include_all_fields = false, .row_policy_principal_proof = authorization.proof, .row_policy_database = authorization.database, .execution_deadline_ns = authorization.deadline_ns }, authorization))) orelse break :projected null;
                         defer document.deinit(temporary);
                         break :projected try self.node(a, identity.table, identity.key, document.json);
                     }
@@ -1716,7 +1733,7 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
             return result;
         }
         fn getFull(self: *Self, a: A, temporary: A, db: *DB, identity: v.Identity, authorization: ReadAuthorization) !?*const v.Node {
-            var document = (try db.getDocument(temporary, identity.key, try pointOptions(.{ .row_policy_principal_proof = authorization.proof, .row_policy_database = authorization.database, .execution_deadline_ns = authorization.deadline_ns }, authorization.privacy_policy_version))) orelse return null;
+            var document = (try db.getDocument(temporary, identity.key, try pointOptions(.{ .row_policy_principal_proof = authorization.proof, .row_policy_database = authorization.database, .execution_deadline_ns = authorization.deadline_ns }, authorization))) orelse return null;
             defer document.deinit(temporary);
             return self.node(a, identity.table, identity.key, document.json);
         }

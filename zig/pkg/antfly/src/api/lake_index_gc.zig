@@ -16,6 +16,7 @@
 //! Reader-safe native artifact collection. Publication/retirement authority is
 //! native metadata; object listing is only a census of fenced upload attempts.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const lifecycle = @import("../metadata/lake_index_lifecycle.zig");
 const lease_api = @import("lake_index_reader_lease.zig");
@@ -292,7 +293,7 @@ pub const Collector = struct {
                 try v.collector.markContributionIndex(v.a, ref);
             }
             pub fn record(v: *@This(), key: []const u8, bytes: []const u8) !void {
-                const value = try std.json.parseFromSliceLeaky(local.metadata_lake_index_catalog.FileContribution, v.a, bytes, .{ .allocate = .alloc_always });
+                const value = try record_reader.parseFromSliceLeaky(local.metadata_lake_index_catalog.FileContribution, v.a, bytes, .{ .allocate = .alloc_always });
                 try @import("lake_index_contributions.zig").validate(value);
                 if (!std.mem.eql(u8, key, &@import("lake_index_contributions.zig").identity(value))) return error.InvalidLakeIndexCatalog;
                 try v.collector.markArtifact(v.a, value.artifact);

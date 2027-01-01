@@ -18,6 +18,20 @@
 //! bounded path copying permits transactional publication without O(N) rebuilds.
 const std = @import("std");
 const A = std.mem.Allocator;
+extern "c" fn memcmp(lhs: [*]const u8, rhs: [*]const u8, n: usize) c_int;
+
+// Sorting and probing workspace paths repeatedly scans the same directory
+// prefix. Use libc's byte comparison where available, including Debug builds.
+pub fn orderPath(a: []const u8, b: []const u8) std.math.Order {
+    if (!@import("builtin").link_libc) return std.mem.order(u8, a, b);
+    const n = @min(a.len, b.len);
+    if (n != 0 and a.ptr != b.ptr) {
+        const order = memcmp(a.ptr, b.ptr, n);
+        if (order != 0) return std.math.order(order, 0);
+    }
+    return std.math.order(a.len, b.len);
+}
+
 pub const Node = struct {
     refs: usize = 1,
     path: []const u8,
@@ -83,12 +97,12 @@ fn before(a: *const Node, b: *const Node) bool {
     return switch (std.mem.order(u8, &a.priority, &b.priority)) {
         .lt => true,
         .gt => false,
-        .eq => std.mem.order(u8, a.path, b.path) == .lt,
+        .eq => orderPath(a.path, b.path) == .lt,
     };
 }
 pub fn put(a: A, root: ?*Node, path: []const u8, slot: usize, leaf: [32]u8) !*Node {
     const n = root orelse return make(a, path, slot, leaf, null, null);
-    switch (std.mem.order(u8, path, n.path)) {
+    switch (orderPath(path, n.path)) {
         .eq => return make(a, path, slot, leaf, n.left, n.right),
         .lt => {
             const child = try put(a, n.left, path, slot, leaf);
@@ -126,7 +140,7 @@ fn merge(a: A, left: ?*Node, right: ?*Node) anyerror!?*Node {
 }
 pub fn remove(a: A, root: ?*Node, path: []const u8) !?*Node {
     const n = root orelse return null;
-    switch (std.mem.order(u8, path, n.path)) {
+    switch (orderPath(path, n.path)) {
         .eq => return merge(a, n.left, n.right),
         .lt => {
             const child = try remove(a, n.left, path);
@@ -142,7 +156,7 @@ pub fn remove(a: A, root: ?*Node, path: []const u8) !?*Node {
 }
 pub fn find(root: ?*const Node, path: []const u8) ?usize {
     var current = root;
-    while (current) |n| switch (std.mem.order(u8, path, n.path)) {
+    while (current) |n| switch (orderPath(path, n.path)) {
         .eq => return n.slot,
         .lt => current = n.left,
         .gt => current = n.right,
@@ -156,7 +170,7 @@ pub const Iterator = struct {
         var self: Iterator = .{};
         var current = root;
         while (current) |n| {
-            if (lower == null or std.mem.order(u8, n.path, lower.?) != .lt) {
+            if (lower == null or orderPath(n.path, lower.?) != .lt) {
                 self.stack[self.len] = n;
                 self.len += 1;
                 current = n.left;
@@ -317,5 +331,24 @@ test "mixed inventory mutations equal linear canonical rebuilds" {
         const rebuilt = try build(a, records[0..len], Record.hash);
         defer release(a, rebuilt);
         try std.testing.expectEqualSlices(u8, &root.?.hash, &rebuilt.?.hash);
+    }
+}
+
+test "inventory path order matches byte order for prefixes and unaligned tails" {
+    const a: [70]u8 = @splat(0x80);
+    var b = a;
+    for (0..65) |n| {
+        const left = a[1..][0..n];
+        const right = b[3..][0..n];
+        try std.testing.expectEqual(std.math.Order.eq, orderPath(left, right));
+        try std.testing.expectEqual(std.math.Order.lt, orderPath(left, b[3..][0 .. n + 1]));
+        if (n > 0) try std.testing.expectEqual(std.math.Order.gt, orderPath(left, left[0 .. n - 1]));
+        for (0..n) |i| {
+            right[i] = 0xff;
+            if (i + 1 < n) right[i + 1] = 0;
+            try std.testing.expectEqual(std.mem.order(u8, left, right), orderPath(left, right));
+            try std.testing.expectEqual(std.mem.order(u8, right, left), orderPath(right, left));
+            @memset(right[i..], 0x80);
+        }
     }
 }

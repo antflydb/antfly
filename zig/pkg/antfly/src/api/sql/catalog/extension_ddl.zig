@@ -15,6 +15,7 @@
 
 //! SQL package lifecycle on the admitted native catalog transaction lane.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const ast = local.sql_ast;
@@ -39,7 +40,7 @@ pub fn execute(root: *execution.Adapter, allocators: catalog.DdlAllocators, ddl:
     private.setting_admin = true;
     const query: extensions.SnapshotRequest = .{ .database = root.database, .name = ddl.name.table, .namespace = schema };
     const snapshot_bytes = try root.server.source.systemCatalog(a, private, .{ .sql_extension_snapshot = query });
-    const snapshot = try std.json.parseFromSliceLeaky(extensions.Snapshot, a, snapshot_bytes, .{ .allocate = .alloc_always });
+    const snapshot = try record_reader.parseFromSliceLeaky(extensions.Snapshot, a, snapshot_bytes, .{ .allocate = .alloc_always });
     try snapshot.validate(query);
     const expected: ?extensions.Identity = if (snapshot.installed) |installed| .{ .id = installed.record.id, .generation = installed.record.generation } else null;
     if (ddl.action != .create and expected == null and !(ddl.action == .drop and ddl.conditional)) return error.SqlUndefinedExtension;
@@ -69,7 +70,7 @@ pub fn execute(root: *execution.Adapter, allocators: catalog.DdlAllocators, ddl:
     errdefer receipt.deinit(allocators.result);
     if (root.notice_sink) |sink| if (sink.reserve) |reserve| try reserve(sink.ptr, 1, 1024);
     try root.context.ensureActive();
-    const bytes = root.server.source.systemCatalog(a, private, .{ .sql_extension_mutate = request }) catch null;
+    const bytes = try common.journaledReply(root.server.source.systemCatalog(a, private, .{ .sql_extension_mutate = request }));
     var known = if (bytes) |value| recovery.decodeOutcome(a, value, observation, snapshot.revision) else null;
     if (known == null) known = recovery.observe(root.server, root.identity.*, root.context, a, observation, snapshot.revision);
     if (known) |outcome| {

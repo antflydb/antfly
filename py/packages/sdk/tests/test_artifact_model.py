@@ -8,6 +8,13 @@ from antfly.client_generated import errors
 from antfly.client_generated.api.index_management import replace_artifact_model as operation
 from antfly.client_generated.client import AuthenticatedClient
 from antfly.client_generated.models.artifact_model_replacement import ArtifactModelReplacement
+from antfly.client_generated.models.document_artifact_reprocess_retry import DocumentArtifactReprocessRetry
+from antfly.client_generated.models.document_artifact_reprocess_retry_reason import DocumentArtifactReprocessRetryReason
+from antfly.client_generated.models.document_artifact_reprocess_status import DocumentArtifactReprocessStatus
+from antfly.client_generated.models.document_artifact_reprocess_status_status import (
+    DocumentArtifactReprocessStatusStatus,
+)
+from antfly.client_generated.models.document_artifact_reprocess_worker import DocumentArtifactReprocessWorker
 from antfly.exceptions import AntflyResponseError
 
 
@@ -76,3 +83,20 @@ async def test_generated_model_replacement_has_one_bounded_reply(mode: str) -> N
             assert refusal.closed
             assert methods == ["PATCH"] * 6
             assert sync.follow_redirects and asynchronous.follow_redirects
+
+
+def test_reprocess_status_preserves_positional_worker_and_retry() -> None:
+    worker = DocumentArtifactReprocessWorker(10, 9, 11, False, True, False, True)
+    retry = DocumentArtifactReprocessRetry(DocumentArtifactReprocessRetryReason.TRANSIENT, 1200)
+    status = DocumentArtifactReprocessStatus(2, DocumentArtifactReprocessStatusStatus.PENDING, 11, worker, retry)
+    assert status.worker is worker
+    assert status.last_retry is retry
+    original = status.to_dict()
+    assert "error_code" not in original
+    assert DocumentArtifactReprocessStatus.from_dict(original) == status
+
+    failure = dict(original, status="failed", error_code="OcrEvidenceRegression")
+    rejected = DocumentArtifactReprocessStatus.from_dict(failure)
+    assert rejected.status == DocumentArtifactReprocessStatusStatus.FAILED
+    assert rejected.error_code == "OcrEvidenceRegression"
+    assert rejected.to_dict() == failure

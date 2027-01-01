@@ -24,6 +24,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -889,8 +890,11 @@ class MultiNodeScalingCluster:
         )
         self.data_command_prefix = (data_binary,) if data_binary else (binary, "data")
         self.process_env = dict(os.environ)
-        if backend == "quepaxa":
-            self.catalog_incarnation = secrets.token_hex(16)
+        # Raft learns its catalog incarnation from a live node. QuePaxa
+        # provisions the same public UUID on every voter, including restarts.
+        self._raft_incarnation: str | None = None
+        self._quepaxa_id = uuid.uuid4() if backend == "quepaxa" else None
+        if self._quepaxa_id is not None:
             self.process_env["ANTFLY_QUEPAXA_PEER_KEY"] = secrets.token_hex(32)
         self.host = "127.0.0.1"
         self.tempdir = tempfile.TemporaryDirectory(
@@ -936,6 +940,12 @@ class MultiNodeScalingCluster:
         except BaseException:
             self.stop(test_failed=True)
             raise
+
+    @property
+    def catalog_incarnation(self) -> str | None:
+        if self._quepaxa_id is not None:
+            return self._quepaxa_id.hex
+        return self._raft_incarnation
 
     @property
     def metadata_urls(self) -> list[str]:
@@ -1050,13 +1060,13 @@ class MultiNodeScalingCluster:
             command.extend(
                 ["--auth", "true", "--data-dir", str(self.root / f"metadata-{node_id}")]
             )
-        if self.backend == "quepaxa":
+        if self._quepaxa_id is not None:
             profile = self.root / f"metadata-{node_id}-quepaxa.json"
             profile.write_text(
                 json.dumps(
                     {
                         "group": (1 << 63) | 1,
-                        "incarnation": self.catalog_incarnation,
+                        "incarnation": self._quepaxa_id.hex,
                         "mode": "recover" if recover else "provision",
                         "initial_placement": True,
                         "initial_placement_backend": "quepaxa",
@@ -1238,18 +1248,47 @@ class MultiNodeScalingCluster:
         )
 
     def enroll_topology_voters(self, nodes) -> None:
-        if self.backend != "quepaxa":
-            return
-        from test_backup_restore import _enroll_internal_store_root, _store_root_proof
+        from store_root_fixture import enroll_internal_store_root, volume_store_proof
+
+        # Both statement engines require an enrolled verifier for every owner.
+        # Raft assigns the catalog incarnation during bootstrap. Pin that
+        # identity before signing and reuse it for subsequent scale-out.
+        if self.catalog_incarnation is None:
+
+            def read_incarnation():
+                for index in range(len(self.metadata_urls)):
+                    try:
+                        response = self.metadata_snapshot_response(
+                            index, request_timeout_s=3
+                        )
+                    except (requests.ConnectionError, requests.Timeout):
+                        continue
+                    if response.status_code == 503:
+                        continue
+                    response.raise_for_status()
+                    value = response.json()["status"]["metadata_incarnation"]
+                    if isinstance(value, str) and value.strip():
+                        return value
+                return None
+
+            self._raft_incarnation = wait_until(read_incarnation, timeout_s=30)
+            assert self.catalog_incarnation, self.debug_logs()
+
+        def authorities():
+            if self.backend == "quepaxa":
+                return self.metadata_urls
+            leader = metadata_quorum_leader_id(
+                [entry.get("status") for entry in self.metadata_statuses()],
+                cluster_size=len(self.metadata_urls),
+            )
+            return [] if leader is None else [self.metadata_urls[leader - 1]]
 
         cli = self.cli_binary
         for node in nodes:
-            proof = _store_root_proof(
+            proof = volume_store_proof(
                 cli, self.root, int(node["id"]), self.catalog_incarnation
             )
-            _enroll_internal_store_root(
-                proof, lambda: self.metadata_urls, self.debug_logs
-            )
+            enroll_internal_store_root(proof, authorities, self.debug_logs)
 
     def add_data_node(self) -> dict[str, int]:
         node = self._new_data_node(
@@ -1272,7 +1311,8 @@ class MultiNodeScalingCluster:
             max_timeout_s=60.0,
             label="Added data node public API",
         )
-        self.enroll_topology_voters([node])
+        if self.catalog_incarnation is not None:
+            self.enroll_topology_voters([node])
         return node
 
     def _wait_for_data_nodes_http(
@@ -1904,6 +1944,50 @@ class MultiNodeScalingCluster:
             self.tempdir.cleanup()
         if shutdown_error is not None:
             raise AssertionError(shutdown_error)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_scaling_catalog_profiles_use_only_the_provisioned_public_id(
+    tmp_path: Path, monkeypatch, backend
+):
+    # Exercise both provision and recovery without starting a process.
+    class Reservations:
+        ports = iter(range(41000, 41006))
+
+        def reserve(self):
+            return next(self.ports)
+
+        def handoff_to(self, ports, start):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(globals(), "LoopbackPortReservations", lambda _: Reservations())
+    monkeypatch.setattr(MultiNodeScalingCluster, "_start", lambda self: None)
+    cluster = MultiNodeScalingCluster(
+        "antfly", backend=backend, initial_data_node_count=0, root_parent=tmp_path
+    )
+    try:
+        provisioned = cluster.catalog_incarnation
+        observed = "f" * 32
+        cluster._raft_incarnation = observed
+        for node, recover in ((1, False), (2, False), (1, True)):
+            cluster._start_metadata_node(node - 1, recover=recover)
+            path = cluster.root / f"metadata-{node}-quepaxa.json"
+            if backend == "raft":
+                assert provisioned is None and cluster.catalog_incarnation == observed
+                assert not path.exists()
+                continue
+            profile = json.loads(path.read_bytes())
+            assert cluster.catalog_incarnation == provisioned == profile["incarnation"]
+            assert uuid.UUID(hex=provisioned).version == 4
+            assert profile["mode"] == ("recover" if recover else "provision")
+            assert (
+                cluster.process_env["ANTFLY_QUEPAXA_PEER_KEY"] not in path.read_text()
+            )
+    finally:
+        cluster.stop()
 
 
 def test_scaling_cluster_retries_data_node_after_bind_collision(tmp_path: Path):

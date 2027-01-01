@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const ProjectionBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
 const platform_clock = @import("antfly_platform").clock;
 const platform_time = @import("antfly_platform").time;
 const metadata_api = @import("api.zig");
@@ -49,7 +50,7 @@ pub const CatalogProjectionReader = struct {
                 ptr: *anyopaque,
                 alloc: std.mem.Allocator,
                 metadata_group_id: u64,
-                deadline_ns: ?u64,
+                budget: ProjectionBudget,
             ) anyerror!metadata_storage.CatalogProjectionSnapshot,
             execution_indexes: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64) anyerror![]u8 = null,
         };
@@ -66,9 +67,9 @@ pub const CatalogProjectionReader = struct {
             self: Source,
             alloc: std.mem.Allocator,
             metadata_group_id: u64,
-            deadline_ns: ?u64,
+            budget: ProjectionBudget,
         ) !metadata_storage.CatalogProjectionSnapshot {
-            return try self.vtable.capture_projection(self.ptr, alloc, metadata_group_id, deadline_ns);
+            return self.vtable.capture_projection(self.ptr, alloc, metadata_group_id, budget);
         }
     };
 
@@ -125,11 +126,17 @@ pub const CatalogProjectionReader = struct {
                 .ranges = value.ranges,
             }, budget);
             errdefer routing.release();
-            const planning = try @import("../api/join_planning.zig").Generation.create(alloc, .{
+            const planning = @import("../api/join_planning.zig").Generation.create(alloc, .{
                 .tables = value.tables,
                 .ranges = value.ranges,
                 .merged_group_statuses = @as([]const @import("reconciler.zig").MergedGroupStatus, &.{}),
-            }, .{ .clock = budget, .cancellation = budget.cancellation });
+            }, .{ .clock = budget, .cancellation = budget.cancellation }) catch |err| switch (err) {
+                // Planning uses RouteBudget. Publish the same cancellation and
+                // timeout signals as the rest of the projection builder.
+                error.Cancelled => return error.Canceled,
+                error.Timeout => return error.CatalogRoutingSnapshotTimeout,
+                else => return err,
+            };
             shared.* = .{ .alloc = alloc, .value = value, .routing = routing, .planning = planning };
             return shared;
         }
@@ -263,7 +270,7 @@ pub const CatalogProjectionReader = struct {
         // of turning ordinary catalog churn into an internal error.
         try ensureBeforeDeadline(deadline_ns);
         const before = source.catalogEpoch();
-        var fresh = try capture(alloc, metadata_group_id, source, deadline_ns);
+        var fresh = try capture(alloc, metadata_group_id, source, .{ .deadline_ns = deadline_ns });
         errdefer fresh.deinit(alloc);
         const after = source.catalogEpoch();
         try ensureBeforeDeadline(deadline_ns);
@@ -331,7 +338,7 @@ pub const CatalogProjectionReader = struct {
                     // A coalesced builder may have had a shorter deadline than
                     // this waiter. Retry under the waiter's own budget instead
                     // of leaking another request's timeout semantics.
-                    error.CatalogRoutingSnapshotTimeout, error.Canceled => {
+                    error.CatalogRoutingSnapshotTimeout, error.DeadlineExceeded, error.Canceled => {
                         try budget.checkpoint();
                         continue;
                     },
@@ -363,7 +370,7 @@ pub const CatalogProjectionReader = struct {
         // The projection source and the publication check use native monotonic time.
         const deadline_ns = (@import("../api/table_catalog.zig").RoutingBudget{}).deadlineFrom(budget);
         const before = source.catalogEpoch();
-        var fresh = capture(alloc, metadata_group_id, source, deadline_ns) catch |err| {
+        var fresh = capture(alloc, metadata_group_id, source, .{ .deadline_ns = deadline_ns, .cancellation = budget.cancellation }) catch |err| {
             if (err == error.CatalogRoutingSnapshotTimeout) _ = self.deadline_timeouts.fetchAdd(1, .monotonic);
             self.finishBuildFlight(flight, err);
             return err;
@@ -499,21 +506,26 @@ pub const CatalogProjectionReader = struct {
         };
     }
 
-    /// Clone only one table and its ranges from the shared immutable cache.
-    /// Indexed lookup is constant-time and allocation/copy cost scales with
-    /// the selected table rather than total tenant count.
     pub fn privacyPolicyBinding(self: *CatalogProjectionReader, alloc: std.mem.Allocator, metadata_group_id: u64, source: Source, table_name: []const u8, deadline_ns: ?u64) !metadata_api.PrivacyPolicyBinding {
-        var lease = try self.snapshotLease(alloc, metadata_group_id, source, deadline_ns);
+        return self.privacyPolicyBindingWithBudget(alloc, metadata_group_id, source, table_name, .{ .deadline_ns = deadline_ns });
+    }
+
+    /// Copy only the binding while its immutable projection is retained.
+    pub fn privacyPolicyBindingWithBudget(self: *CatalogProjectionReader, alloc: std.mem.Allocator, metadata_group_id: u64, source: Source, table_name: []const u8, budget: @import("../api/table_catalog.zig").RoutingBudget) !metadata_api.PrivacyPolicyBinding {
+        var lease = try self.snapshotLeaseWithBudget(alloc, metadata_group_id, source, budget);
         defer lease.deinit();
         const snapshot = lease.snapshot();
         const version = if (snapshot.table_name_indexes.get(table_name)) |index|
             snapshot.privacy_policy_versions[index] orelse return error.InvalidPrivacyCatalog
         else
             @as([64]u8, @splat(0));
-        try ensureBeforeDeadline(deadline_ns);
+        try budget.checkpoint();
         return .{ .metadata_group_id = metadata_group_id, .metadata_incarnation = snapshot.metadata_incarnation, .catalog_revision = snapshot.catalog_revision, .policy_version = version };
     }
 
+    /// Clone only one table and its ranges from the shared immutable cache.
+    /// Indexed lookup is constant-time and allocation/copy cost scales with
+    /// the selected table rather than total tenant count.
     pub fn tableRoutingSnapshot(
         self: *CatalogProjectionReader,
         alloc: std.mem.Allocator,
@@ -683,33 +695,39 @@ pub const CatalogProjectionReader = struct {
         alloc: std.mem.Allocator,
         metadata_group_id: u64,
         source: Source,
-        deadline_ns: ?u64,
+        budget: ProjectionBudget,
     ) !Snapshot {
-        try ensureBeforeDeadline(deadline_ns);
+        try budget.checkpoint();
         var snapshot: Snapshot = .{};
         errdefer snapshot.deinit(alloc);
-        const projected = try source.captureProjection(alloc, metadata_group_id, deadline_ns);
+        const projected = try source.captureProjection(alloc, metadata_group_id, budget);
         snapshot.metadata_incarnation = projected.metadata_incarnation;
         snapshot.catalog_revision = projected.catalog_revision;
         snapshot.tables = projected.tables;
         snapshot.ranges = projected.ranges;
-        try ensureBeforeDeadline(deadline_ns);
+        try budget.checkpoint();
         std.sort.pdq(metadata_table_manager.RangeRecord, snapshot.ranges, {}, rangeLessThan);
         // std.sort is not fallible, so stop immediately afterward rather than
         // performing another complete indexing pass for an expired caller.
-        try ensureBeforeDeadline(deadline_ns);
-        snapshot.index = try metadata_api.CatalogProjectionIndex.initUntil(
+        try budget.checkpoint();
+        snapshot.index = try metadata_api.CatalogProjectionIndex.initWithBudget(
             alloc,
             snapshot.tables,
             snapshot.ranges,
-            deadline_ns,
+            budget,
         );
         try snapshot.table_name_indexes.ensureTotalCapacity(alloc, @intCast(snapshot.tables.len));
         try snapshot.table_range_spans.ensureTotalCapacity(alloc, @intCast(snapshot.tables.len));
         snapshot.privacy_policy_versions = try alloc.alloc(?[64]u8, snapshot.tables.len);
         snapshot.execution_indexes_required = try alloc.alloc(bool, snapshot.tables.len);
         for (snapshot.tables, 0..) |table, index| {
-            if (index % 64 == 0) try ensureBeforeDeadline(deadline_ns);
+            try budget.checkpointIndex(index);
+            // This reader publishes the replicated metadata service's catalog.
+            // Check the full record once, before compact point routes can
+            // lose the distinction between SQL and implicit document schemas.
+            if (!table.requires_statement_timeline and
+                (table.statement_timeline != null or try metadata_table_manager.documentTimelineRequired(alloc, table)))
+                return error.InvalidCatalogProjection;
             snapshot.tables[index].routing_has_dag = try metadata_table_manager.tableRoutingHasDag(alloc, table);
             snapshot.execution_indexes_required[index] = try requiresExecutionIndexes(alloc, table);
             snapshot.privacy_policy_versions[index] = @import("antfly_local_sources").privacy_catalog.policyBinding(alloc, table.indexes_json) catch |err| switch (err) {
@@ -721,17 +739,17 @@ pub const CatalogProjectionReader = struct {
         }
         var first: usize = 0;
         while (first < snapshot.ranges.len) {
-            if (first % 64 == 0) try ensureBeforeDeadline(deadline_ns);
+            try budget.checkpointIndex(first);
             var end = first + 1;
             while (end < snapshot.ranges.len and snapshot.ranges[end].table_id == snapshot.ranges[first].table_id) : (end += 1) {
-                if (end % 64 == 0) try ensureBeforeDeadline(deadline_ns);
+                try budget.checkpointIndex(end);
             }
             const table_id = snapshot.ranges[first].table_id;
             if (!snapshot.index.table_indexes.contains(table_id)) return error.InvalidCatalogProjection;
             snapshot.table_range_spans.putAssumeCapacity(table_id, .{ .start = first, .len = end - first });
             first = end;
         }
-        try ensureBeforeDeadline(deadline_ns);
+        try budget.checkpoint();
         return snapshot;
     }
 };
@@ -892,14 +910,16 @@ test "catalog projection point reads materialize namespace execution at the rout
     const Fixture = struct {
         calls: usize = 0,
         changed: bool = false,
+        marked: bool = false,
         fn listen(_: *anyopaque) !void {}
         fn epoch(_: *anyopaque) u64 {
             return 1;
         }
-        fn capture(_: *anyopaque, a: std.mem.Allocator, _: u64, _: ?u64) !metadata_storage.CatalogProjectionSnapshot {
+        fn capture(ptr: *anyopaque, a: std.mem.Allocator, _: u64, _: ProjectionBudget) !metadata_storage.CatalogProjectionSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
             const tables = try a.alloc(metadata_table_manager.TableRecord, 1);
             errdefer a.free(tables);
-            tables[0] = try metadata_table_manager.cloneTable(a, .{ .table_id = 7, .name = "docs", .indexes_json = "{\"projection_only\":true}", .restore_backup_id = "backup-7", .restore_location = "object://private/backup-7" });
+            tables[0] = try metadata_table_manager.cloneTable(a, .{ .table_id = 7, .requires_statement_timeline = self.marked, .name = "docs", .indexes_json = "{\"projection_only\":true}", .restore_backup_id = "backup-7", .restore_location = "object://private/backup-7" });
             return .{ .metadata_incarnation = null, .catalog_revision = 9, .tables = tables, .ranges = &.{} };
         }
         fn execution(ptr: *anyopaque, a: std.mem.Allocator, group: u64, name: []const u8, revision: u64) ![]u8 {
@@ -917,6 +937,9 @@ test "catalog projection point reads materialize namespace execution at the rout
     var reader: CatalogProjectionReader = .{};
     defer reader.deinit(a);
     const source: CatalogProjectionReader.Source = .{ .ptr = &fixture, .vtable = &.{ .ensure_listener_registered = Fixture.listen, .catalog_epoch = Fixture.epoch, .capture_projection = Fixture.capture, .execution_indexes = Fixture.execution } };
+    try std.testing.expectError(error.InvalidCatalogProjection, reader.tableRoutingSnapshot(a, 1, source, "docs", null));
+    try std.testing.expectEqual(0, fixture.calls);
+    fixture.marked = true;
     var point = try reader.tableRoutingSnapshot(a, 1, source, "docs", null);
     defer reader.freeRoutingSnapshot(a, &point);
     try std.testing.expectEqualStrings("{\"projection_only\":false}", point.tables[0].indexes_json);
@@ -942,10 +965,10 @@ test "catalog projection point reads retain restore admission identity" {
         fn epoch(_: *anyopaque) u64 {
             return 1;
         }
-        fn capture(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: ?u64) !metadata_storage.CatalogProjectionSnapshot {
+        fn capture(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: ProjectionBudget) !metadata_storage.CatalogProjectionSnapshot {
             const tables = try alloc.alloc(metadata_table_manager.TableRecord, 1);
             errdefer alloc.free(tables);
-            tables[0] = try metadata_table_manager.cloneTable(alloc, .{ .table_id = 7, .name = "docs", .indexes_json = "{}" });
+            tables[0] = try metadata_table_manager.cloneTable(alloc, .{ .table_id = 7, .requires_statement_timeline = true, .name = "docs", .indexes_json = "{}" });
             errdefer metadata_table_manager.freeTable(alloc, tables[0]);
             const ranges = try alloc.alloc(metadata_table_manager.RangeRecord, 1);
             errdefer alloc.free(ranges);
@@ -1017,9 +1040,9 @@ test "catalog projection churn returns coherent snapshots and only caches stable
             ptr: *anyopaque,
             _: std.mem.Allocator,
             _: u64,
-            deadline_ns: ?u64,
+            input: ProjectionBudget,
         ) !metadata_storage.CatalogProjectionSnapshot {
-            try ensureBeforeDeadline(deadline_ns);
+            try input.checkpoint();
             const self = cast(ptr);
             self.captures += 1;
             self.revision += 1;
@@ -1103,7 +1126,7 @@ test "catalog projection cache rejects revision regression within one authority"
             ptr: *anyopaque,
             _: std.mem.Allocator,
             _: u64,
-            _: ?u64,
+            _: ProjectionBudget,
         ) !metadata_storage.CatalogProjectionSnapshot {
             const self = cast(ptr);
             return .{
@@ -1156,7 +1179,7 @@ test "catalog projection cache coalesces concurrent refreshes outside its mutex"
             ptr: *anyopaque,
             _: std.mem.Allocator,
             _: u64,
-            _: ?u64,
+            _: ProjectionBudget,
         ) !metadata_storage.CatalogProjectionSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             _ = self.captures.fetchAdd(1, .acq_rel);
@@ -1218,6 +1241,14 @@ test "catalog projection cache coalesces concurrent refreshes outside its mutex"
 }
 
 test "catalog projection waiter retries a shorter builder timeout" {
+    try checkProjectionWaiter(false);
+}
+
+test "catalog projection waiter recovers a canceled policy builder" {
+    try checkProjectionWaiter(true);
+}
+
+fn checkProjectionWaiter(cancel: bool) !void {
     const FakeSource = struct {
         captures: std.atomic.Value(u64) = .init(0),
         first_entered: std.Io.Event = .unset,
@@ -1239,7 +1270,7 @@ test "catalog projection waiter retries a shorter builder timeout" {
             ptr: *anyopaque,
             _: std.mem.Allocator,
             _: u64,
-            _: ?u64,
+            _: ProjectionBudget,
         ) !metadata_storage.CatalogProjectionSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const ordinal = self.captures.fetchAdd(1, .acq_rel);
@@ -1256,9 +1287,20 @@ test "catalog projection waiter retries a shorter builder timeout" {
         timeout_ns: u64,
         deadline_ns: u64 = 0,
         failure: ?anyerror = null,
+        stop: ?*const std.atomic.Value(bool) = null,
 
         fn run(self: *@This()) void {
             self.deadline_ns = platform_time.monotonicNs() + self.timeout_ns;
+            if (self.stop) |signal| {
+                _ = self.reader.privacyPolicyBindingWithBudget(std.testing.allocator, 91, self.source, "docs", .{
+                    .deadline_ns = self.deadline_ns,
+                    .cancellation = .fromAtomic(signal),
+                }) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+                return;
+            }
             var snapshot = self.reader.routingSnapshot(std.testing.allocator, 91, self.source, self.deadline_ns) catch |err| {
                 self.failure = err;
                 return;
@@ -1270,10 +1312,12 @@ test "catalog projection waiter retries a shorter builder timeout" {
     var fake: FakeSource = .{};
     var reader: CatalogProjectionReader = .{};
     defer reader.deinit(std.testing.allocator);
+    var stop = std.atomic.Value(bool).init(false);
     var short = Worker{
         .reader = &reader,
         .source = fake.source(),
-        .timeout_ns = std.time.ns_per_s,
+        .timeout_ns = if (cancel) 5 * std.time.ns_per_s else std.time.ns_per_s,
+        .stop = if (cancel) &stop else null,
     };
     var short_thread = try std.testing.io.concurrent(Worker.run, .{&short});
     defer {
@@ -1303,14 +1347,18 @@ test "catalog projection waiter retries a shorter builder timeout" {
         if (platform_time.monotonicNs() >= waiter_deadline) return error.TestUnexpectedResult;
         platform_clock.Clock.real().sleepMs(1);
     }
-    while (platform_time.monotonicNs() < short.deadline_ns) {
-        platform_clock.Clock.real().sleepMs(1);
+    if (cancel) {
+        stop.store(true, .release);
+    } else {
+        while (platform_time.monotonicNs() < short.deadline_ns) {
+            platform_clock.Clock.real().sleepMs(1);
+        }
     }
     fake.release_first.set(std.Options.debug_io);
     short_thread.await(std.testing.io);
     patient_thread.await(std.testing.io);
 
-    try std.testing.expectEqualStrings("CatalogRoutingSnapshotTimeout", @errorName(short.failure.?));
+    try std.testing.expectEqualStrings(if (cancel) "Canceled" else "CatalogRoutingSnapshotTimeout", @errorName(short.failure orelse return error.ExpectedBuilderFailure));
     try std.testing.expect(patient.failure == null);
     try std.testing.expectEqual(@as(u64, 2), fake.captures.load(.acquire));
     const diagnostics = reader.diagnostics();
@@ -1339,7 +1387,7 @@ test "catalog projection timeout does not publish a late build" {
             ptr: *anyopaque,
             _: std.mem.Allocator,
             _: u64,
-            _: ?u64,
+            _: ProjectionBudget,
         ) !metadata_storage.CatalogProjectionSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.entered.set(std.Options.debug_io);
@@ -1438,9 +1486,9 @@ test "catalog retained WAL replay preserves durable metadata while applied water
             return self.epoch.load(.acquire);
         }
 
-        fn captureProjection(ptr: *anyopaque, allocator: std.mem.Allocator, group: u64, deadline_ns: ?u64) !metadata_storage.CatalogProjectionSnapshot {
+        fn captureProjection(ptr: *anyopaque, allocator: std.mem.Allocator, group: u64, input: ProjectionBudget) !metadata_storage.CatalogProjectionSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.store.captureCatalogProjection(allocator, group, deadline_ns);
+            return self.store.captureCatalogProjectionWithBudget(allocator, group, input);
         }
     };
     var tmp = std.testing.tmpDir(.{});
@@ -1456,11 +1504,11 @@ test "catalog retained WAL replay preserves durable metadata while applied water
     });
     defer alloc.free(initialize);
     const old_table = try metadata_storage.encodeTransitionCommand(alloc, .{
-        .upsert_table = .{ .table_id = 7, .name = "retained-old", .schema_json = "{}", .indexes_json = "{}" },
+        .upsert_table = .{ .table_id = 7, .requires_statement_timeline = true, .name = "retained-old", .schema_json = "{}", .indexes_json = "{}" },
     });
     defer alloc.free(old_table);
     const new_table = try metadata_storage.encodeTransitionCommand(alloc, .{
-        .upsert_table = .{ .table_id = 7, .name = "retained-new", .schema_json = "{}", .indexes_json = "{}" },
+        .upsert_table = .{ .table_id = 7, .requires_statement_timeline = true, .name = "retained-new", .schema_json = "{}", .indexes_json = "{}" },
     });
     defer alloc.free(new_table);
     const entries = [_]raft.core.Entry{
@@ -1582,14 +1630,14 @@ test "privacy compact bindings exclude retained job bytes and refresh at semanti
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.epoch_value;
         }
-        fn capture(ptr: *anyopaque, alloc: std.mem.Allocator, _: u64, _: ?u64) !metadata_storage.CatalogProjectionSnapshot {
+        fn capture(ptr: *anyopaque, alloc: std.mem.Allocator, _: u64, _: ProjectionBudget) !metadata_storage.CatalogProjectionSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.captures += 1;
             const tables = try alloc.alloc(metadata_table_manager.TableRecord, 2);
             errdefer alloc.free(tables);
-            tables[0] = try metadata_table_manager.cloneTable(alloc, .{ .table_id = 7, .name = "docs", .schema_json = "{}", .indexes_json = self.indexes });
+            tables[0] = try metadata_table_manager.cloneTable(alloc, .{ .table_id = 7, .requires_statement_timeline = true, .name = "docs", .schema_json = "{}", .indexes_json = self.indexes });
             errdefer metadata_table_manager.freeTable(alloc, tables[0]);
-            tables[1] = try metadata_table_manager.cloneTable(alloc, .{ .table_id = 8, .name = "bad", .schema_json = "{}", .indexes_json = "{\"_privacy\":{}}" });
+            tables[1] = try metadata_table_manager.cloneTable(alloc, .{ .table_id = 8, .requires_statement_timeline = true, .name = "bad", .schema_json = "{}", .indexes_json = "{\"_privacy\":{}}" });
             return .{ .metadata_incarnation = @splat('1'), .catalog_revision = self.epoch_value, .tables = tables, .ranges = &.{} };
         }
     };
@@ -1600,6 +1648,24 @@ test "privacy compact bindings exclude retained job bytes and refresh at semanti
     const first = try reader.privacyPolicyBinding(a, 9, source, "docs", null);
     try std.testing.expectEqual(resource.policy_version, first.policy_version);
     try std.testing.expectEqual(@as(u64, 1), first.catalog_revision);
+
+    // Cancel only after the warm lease is retained. It must be released
+    // without delivering the result or disturbing later policy checks.
+    const AfterPin = struct {
+        reader: *const CatalogProjectionReader,
+        hits: u64,
+
+        fn canceled(ptr: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            return self.reader.cache_hits.load(.monotonic) != self.hits;
+        }
+    };
+    const stop = AfterPin{ .reader = &reader, .hits = reader.cache_hits.load(.monotonic) };
+    try std.testing.expectError(error.Canceled, reader.privacyPolicyBindingWithBudget(a, 9, source, "docs", .{
+        .cancellation = .{ .ptr = &stop, .is_cancelled_fn = AfterPin.canceled },
+    }));
+    try std.testing.expectEqual(@as(usize, 1), reader.cache.snapshot.?.refs.load(.acquire));
+
     var budget = @import("antfly_inference_work").BoundedInvocationAllocator.init(a, 0);
     for (0..100) |_| {
         const result = try reader.privacyPolicyBinding(budget.allocator(), 9, source, "docs", null);
@@ -1643,10 +1709,14 @@ test "catalog projection routing generation cancellation preserves shared flight
         fn epoch(_: *anyopaque) u64 {
             return 1;
         }
-        fn captureProjection(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: ?u64) !metadata_storage.CatalogProjectionSnapshot {
+        fn captureProjection(raw: *anyopaque, _: std.mem.Allocator, _: u64, input: ProjectionBudget) !metadata_storage.CatalogProjectionSnapshot {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.captures += 1;
-            if (self.cancel_capture) self.token.canceled = true;
+            if (self.cancel_capture) {
+                self.token.canceled = true;
+                if (!input.cancellation.isCancelled()) return error.MissingProjectionCancellation;
+            }
+            try input.checkpoint();
             return .{ .metadata_incarnation = null, .catalog_revision = 1, .tables = &.{}, .ranges = &.{} };
         }
         fn source(self: *@This()) CatalogProjectionReader.Source {
@@ -1662,6 +1732,17 @@ test "catalog projection routing generation cancellation preserves shared flight
     flight.* = .{ .alloc = a };
     reader.build_flight = flight;
     try std.testing.expectError(error.Canceled, reader.acquireRoutingGenerationWithBudget(a, 91, fake.source(), budget));
+    try std.testing.expectEqual(@as(usize, 1), flight.refs.load(.acquire));
+    const OnJoin = struct {
+        fn canceled(raw: *const anyopaque) bool {
+            const joined: *const CatalogProjectionReader.BuildFlight = @ptrCast(@alignCast(raw));
+            return joined.refs.load(.acquire) > 1;
+        }
+    };
+    try std.testing.expectError(error.Canceled, reader.privacyPolicyBindingWithBudget(a, 91, fake.source(), "docs", .{
+        .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s,
+        .cancellation = .{ .ptr = flight, .is_cancelled_fn = OnJoin.canceled },
+    }));
     try std.testing.expectEqual(@as(usize, 1), flight.refs.load(.acquire));
     try std.testing.expect(flight.failure == null and !flight.ready.isSet());
     reader.build_flight = null;

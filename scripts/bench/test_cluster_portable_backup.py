@@ -16,10 +16,13 @@
 import base64
 import hashlib
 import json
+import os
 import random
+import signal
 import subprocess
 from contextlib import nullcontext
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -210,7 +213,7 @@ def test_report_preserves_trial_settings_on_interruption(tmp_path, monkeypatch):
     args = SimpleNamespace(
         binary=binary,
         backend="quepaxa",
-        protect_quepaxa_replicas=True,
+        protect_replicas=True,
         rows=12,
         value_bytes=1024,
         trials=3,
@@ -375,6 +378,15 @@ def restore(tmp_path, receipt, backend="quepaxa", *, mode="afe"):
 
 # Pin the catalog middleware's wire response independently of the matcher.
 WORKER_REJECTION = b'API error 503: {"error":"metadata worker unavailable"}'
+STAGED_MANIFEST = b'{ "backup_id": "paired", "table_name": "restored" }\n'
+MANIFEST_PIN = hashlib.sha256(STAGED_MANIFEST).hexdigest()
+
+
+def stage_manifest(repository):
+    repository.mkdir()
+    path = repository / "paired-metadata.json"
+    path.write_bytes(STAGED_MANIFEST)
+    return path
 
 
 @pytest.mark.parametrize("mode", ["afe", "afb"])
@@ -387,6 +399,7 @@ def test_restore_owner_handoff_reuses_staged_input(tmp_path, monkeypatch, mode):
             {"cpu_seconds": 1, "peak_rss_bytes": 10 if len(calls) == 1 else 5}
         )
         if len(calls) == 1:
+            stage_manifest(tmp_path / "repository")
             stderr.write(WORKER_REJECTION + b"\n")
             raise subprocess.CalledProcessError(1, binary)
         stdout.write(b'{"job_id":"12"}')
@@ -404,7 +417,8 @@ def test_restore_owner_handoff_reuses_staged_input(tmp_path, monkeypatch, mode):
     assert first[first.index("--input") + 1] == tmp_path / f"copy.{mode}"
     assert ("--keyring" in first) == (mode == "afe")
     assert not {"--input", "--keyring", "--staging-dir"}.intersection(second)
-    assert first[first.index("--backup-id") : -1] == second[1:-1]
+    assert second[1:3] == ("--table-manifest-sha256", MANIFEST_PIN)
+    assert first[first.index("--backup-id") : -1] == second[3:-1]
     assert second[second.index("--idempotency-key") + 1] == "paired-restore"
     assert second[second.index("--wait") : -2] == ("--wait", "--wait-timeout", 30)
     assert second[-1] == "http://second"
@@ -455,6 +469,8 @@ def test_restore_owner_handoff_reuses_staged_input(tmp_path, monkeypatch, mode):
 def test_restore_owner_handoff_is_bounded(
     tmp_path, monkeypatch, message, receipt, backend, exit_code, count
 ):
+    stage_manifest(tmp_path / "repository")
+
     def reject(binary, *args, stdout, stderr, attempts):
         stderr.write(message)
         stdout.write(receipt)
@@ -468,10 +484,53 @@ def test_restore_owner_handoff_is_bounded(
     assert run.call_count == count
 
 
+@pytest.mark.parametrize("fault", ["missing", "wrong-target", "changed"])
+def test_restore_handoff_cannot_switch_manifests(tmp_path, monkeypatch, fault):
+    repository = tmp_path / "repository"
+    calls = []
+
+    def reject(binary, *args, stdout, stderr, attempts):
+        calls.append(args)
+        if len(calls) == 1 and fault != "missing":
+            path = stage_manifest(repository)
+            if fault == "wrong-target":
+                path.write_bytes(STAGED_MANIFEST.replace(b"restored", b"other"))
+        if len(calls) == 2:
+            assert args[1:3] == ("--table-manifest-sha256", MANIFEST_PIN)
+            (repository / "paired-metadata.json").write_bytes(STAGED_MANIFEST + b" ")
+        stderr.write(WORKER_REJECTION)
+        raise subprocess.CalledProcessError(1, binary)
+
+    monkeypatch.setattr(bench, "measure_cli", reject)
+    monkeypatch.setattr(bench, "coordinator_url", lambda *a, **kw: "http://second")
+    with pytest.raises(ValueError, match="staged restore manifest"):
+        restore(tmp_path, BytesIO())
+    assert len(calls) == (2 if fault == "changed" else 1)
+
+
+def test_partial_receipt_after_owner_handoff_stops_submission(tmp_path, monkeypatch):
+    def reject(binary, *args, stdout, stderr, attempts):
+        if "--input" in args:
+            stage_manifest(tmp_path / "repository")
+        else:
+            assert args[1:3] == ("--table-manifest-sha256", MANIFEST_PIN)
+            stdout.write(b'{"job_id":"12"')
+        stderr.write(WORKER_REJECTION)
+        raise subprocess.CalledProcessError(1, binary)
+
+    run = Mock(side_effect=reject)
+    monkeypatch.setattr(bench, "measure_cli", run)
+    monkeypatch.setattr(bench, "coordinator_url", lambda *a, **kw: "http://second")
+    with pytest.raises(subprocess.CalledProcessError):
+        restore(tmp_path, BytesIO())
+    assert run.call_count == 2
+
+
 @pytest.mark.parametrize("failure", [requests.ConnectionError(), requests.Timeout()])
-def test_restore_owner_skips_unreachable_metadata_node(monkeypatch, failure):
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_restore_owner_skips_unreachable_metadata_node(monkeypatch, failure, backend):
     cluster = SimpleNamespace(
-        backend="quepaxa",
+        backend=backend,
         metadata_public_urls=["http://a", "http://b"],
         metadata_admin_urls=["http://admin-a", "http://admin-b"],
     )
@@ -479,6 +538,51 @@ def test_restore_owner_skips_unreachable_metadata_node(monkeypatch, failure):
     monkeypatch.setattr(requests, "get", get)
     assert bench.coordinator_url(cluster, restore=True) == "http://admin-b"
     assert get.call_count == 2
+
+
+def data_voters():
+    killed = -signal.SIGKILL if os.name == "posix" else 1
+    return [Mock(**{"wait.return_value": killed}) for _ in range(3)]
+
+
+@pytest.fixture
+def crash_cluster():
+    return SimpleNamespace(
+        data_procs=data_voters(),
+        data_node_ids=range(4, 7),
+        assert_processes_alive=Mock(),
+    )
+
+
+def test_crash_injection_rejects_a_preexisting_process_exit(crash_cluster):
+    cluster = crash_cluster
+    cluster.assert_processes_alive.side_effect = AssertionError("data-4 exited")
+    with pytest.raises(AssertionError, match="data-4 exited"):
+        bench.stop_data_voters(cluster)
+    for process in cluster.data_procs:
+        process.kill.assert_not_called()
+
+
+@pytest.mark.parametrize("code", [0, 2])
+def test_crash_injection_reaps_all_voters_on_an_unexpected_exit(crash_cluster, code):
+    cluster = crash_cluster
+    cluster.data_procs[0].wait.return_value = code
+    with pytest.raises(RuntimeError, match=rf"unexpected data voter exit.*4: {code}"):
+        bench.stop_data_voters(cluster)
+    cluster.assert_processes_alive.assert_called_once_with()
+    for process in cluster.data_procs:
+        process.kill.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=30)
+
+
+def test_crash_injection_accepts_windows_terminate_process(crash_cluster, monkeypatch):
+    cluster = crash_cluster
+    for process in cluster.data_procs:
+        process.wait.return_value = 1
+    monkeypatch.setattr(bench, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(bench, "signal", SimpleNamespace())
+    bench.stop_data_voters(cluster)
+    cluster.assert_processes_alive.assert_called_once_with()
 
 
 @pytest.fixture
@@ -489,8 +593,8 @@ def paired_restore(tmp_path, monkeypatch):
     args = SimpleNamespace(
         binary=binary,
         backend="quepaxa",
-        protect_quepaxa_replicas=False,
-        protect_quepaxa_restore_replicas=False,
+        protect_replicas=False,
+        protect_restore_replicas=False,
         rows=64,
         value_bytes=7,
         trials=1,
@@ -510,13 +614,19 @@ def paired_restore(tmp_path, monkeypatch):
         submissions=[],
         observations=[],
         timeout_first=False,
+        first_observation={"job_id": "13"},
+        partial_receipt=None,
         complete={
             "job_id": "12",
+            "created_at_ms": 1000,
+            "attempt_id": 2,
+            "cancel_requested": False,
             "phase": "succeeded",
             "scope": "table",
             "table_name": "restored",
             "backup_id": "paired",
             "idempotency_key": "paired-restore",
+            "table_manifest_sha256": MANIFEST_PIN,
             "published_table_count": 1,
             "completed_table_count": 1,
             "durability_pending_table_count": 0,
@@ -541,9 +651,21 @@ def paired_restore(tmp_path, monkeypatch):
 
         cluster = SimpleNamespace(
             backend=_args.backend,
-            data_procs=[Mock() for _ in range(3)],
+            data_procs=data_voters(),
+            assert_processes_alive=Mock(),
             metadata_admin_urls=hosts,
-            last_metadata_snapshots=[{"ranges": ranges}],
+            data_node_ids=range(4, 7),
+            data_api_urls=hosts,
+            protect_replicas=protect_replicas,
+            refresh_table_identity=Mock(return_value=True),
+            last_metadata_snapshots=[
+                {
+                    "ranges": ranges,
+                    "merged_group_statuses": [
+                        {"group_id": g, "leader_store_id": g + 3} for g in (1, 2, 3)
+                    ],
+                }
+            ],
             fully_replicated_topology=Mock(return_value=(1, {1, 2, 3})),
             debug_logs=Mock(return_value=""),
             restart_crashed_nodes=restart,
@@ -584,16 +706,29 @@ def paired_restore(tmp_path, monkeypatch):
             host = option("--url")
             assert argv == ("--job-id", "12", "--url", host)
             trial.observations.append(host)
-            job = trial.complete if host == hosts[1] else {"job_id": "13"}
+            job = trial.complete.copy()
+            if host != hosts[1]:
+                job.update(trial.first_observation)
             stdout.write(json.dumps(job).encode())
         elif operation == "restore":
             archive = option("--input")
-            (archive.parent / "restored").mkdir()
+            stage_manifest(archive.parent / "restored")
             trial.submissions.append(archive.suffix[1:])
             assert option("--wait-timeout") == 30
             if trial.timeout_first and len(trial.submissions) == 1:
-                stdout.write(b'{"job_id":"12","phase":"running"}')
-                kwargs["stderr"].write(b"error: RestoreWaitTimeout\n")
+                if trial.partial_receipt is not None:
+                    stdout.write(trial.partial_receipt)
+                    kwargs["stderr"].write(WORKER_REJECTION)
+                else:
+                    admitted = dict(
+                        trial.complete,
+                        phase="running",
+                        attempt_id=1,
+                        published_table_count=0,
+                        completed_table_count=0,
+                    )
+                    stdout.write(json.dumps(admitted).encode())
+                    kwargs["stderr"].write(b"error: RestoreWaitTimeout\n")
                 raise subprocess.CalledProcessError(1, binary)
             stdout.write(json.dumps(trial.complete).encode())
         return {"seconds": 2, "cpu_seconds": 1, "peak_rss_bytes": 512}
@@ -640,16 +775,89 @@ def test_late_success_cannot_qualify_a_restore_or_contaminate_the_next_trial(
     assert sample["verified_replica_rows"] == 3 * args.rows
     assert sample["restore"]["peak_rss_bytes"] == 512
     assert sample["restore"]["server_rss_sampled_peak_bytes"] == 8192
+    assert sample["restore_job"] == {
+        "job_id": "12",
+        "created_at_ms": 1000,
+        "table_manifest_sha256": MANIFEST_PIN,
+    }
     assert "archive_operation_costs" not in report
+
+
+@pytest.mark.parametrize(
+    "partial",
+    [
+        b'{"job_id":"12"',
+        b'{"job_id":"12"}',
+        b'{"job_id":"13","job_id":"12"}',
+        b'{"job_id":"12","table_name":"\xc3',
+    ],
+)
+def test_partial_receipt_never_retries_or_observes_unbound_job(paired_restore, partial):
+    trial = paired_restore
+    trial.timeout_first = True
+    trial.partial_receipt = partial
+    with pytest.raises(SystemExit, match="1 restore trial"):
+        bench.run(trial.args, trial.root, trial.report)
+    assert trial.submissions == ["afe", "afb"] and not trial.observations
+    (failure,) = trial.report["failed_samples"]
+    assert "restore_job" not in failure
+    assert trial.report["samples"]["afe"] == []
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"created_at_ms": 2000},
+        {"backup_id": "other"},
+        {"idempotency_key": "other"},
+        {"table_manifest_sha256": "a" * 64},
+        {"table_name": "other"},
+    ],
+)
+def test_diagnostic_lookup_skips_other_admissions_with_same_id(paired_restore, wrong):
+    trial = paired_restore
+    trial.timeout_first = True
+    trial.first_observation = wrong
+    with pytest.raises(SystemExit, match="1 restore trial"):
+        bench.run(trial.args, trial.root, trial.report)
+    assert trial.observations == ["http://first", "http://second"]
+    (failure,) = trial.report["failed_samples"]
+    assert failure["restore_job"]["attempt_id"] == 2
+    assert trial.report["samples"]["afe"] == []
+
+
+def test_portable_receipt_can_omit_table_name_for_pinned_manifest(paired_restore):
+    trial = paired_restore
+    del trial.complete["table_name"]
+    trial.complete["job_id"] = "9999999999999999999"
+    bench.run(trial.args, trial.root, trial.report)
+    for mode in ("afe", "afb"):
+        (sample,) = trial.report["samples"][mode]
+        assert sample["restore_job"]["job_id"] == trial.complete["job_id"]
 
 
 @pytest.mark.parametrize(
     "field,value",
     [
+        ("job_id", "01"),
+        ("job_id", 12),
+        ("job_id", "1" * 20),
+        ("job_id", "1\u0662"),
+        ("created_at_ms", True),
+        ("scope", "cluster"),
+        ("table_name", "other"),
+        ("backup_id", "other"),
+        ("idempotency_key", "other"),
+        ("table_manifest_sha256", None),
+        ("table_manifest_sha256", "f" * 64),
+        ("cancel_requested", True),
         ("phase", "running"),
+        ("published_table_count", True),
         ("published_table_count", 0),
         ("completed_table_count", 0),
+        ("completed_table_count", 1.0),
         ("durability_pending_table_count", 1),
+        ("durability_pending_table_count", False),
     ],
 )
 def test_incomplete_restore_receipt_never_reaches_cold_reopen(
@@ -657,7 +865,7 @@ def test_incomplete_restore_receipt_never_reaches_cold_reopen(
 ):
     trial = paired_restore
     trial.complete[field] = value
-    with pytest.raises(AssertionError, match=field):
+    with pytest.raises(ValueError, match=field):
         bench.run(trial.args, trial.root, trial.report)
     assert trial.submissions == ["afe"] and not trial.observations
     assert len(trial.clusters) == 2 and not trial.clusters[1].restarted
@@ -665,28 +873,230 @@ def test_incomplete_restore_receipt_never_reaches_cold_reopen(
     assert "archive_operation_costs" not in trial.report
 
 
-def test_verified_store_counts_cover_each_voter_and_group():
-    groups = {71, 72, 73}
-    voters = (4, 5, 6)
-    stores = {f"directory-{n}": n for n in range(33)}
+def wal(backend, group, voter):
+    if backend == "raft":
+        return f"antfly/data-raft/wal/v1/{voter:032x}/{group}/{voter}"
+    return f"quepaxa-wal/{'af' * 32}/12/{group}/1/{voter}"
+
+
+def inventory(backend, groups, voters, offset=0):
+    stores = {f"directory-{n}": offset + n for n in range(33)}
     for group in groups:
         for voter in voters:
-            stores[f"quepaxa-wal/abcd/12/{group}/1/{voter}"] = len(stores)
-    assert bench.verified_store_counts(stores, groups, voters) == {
-        "consensus_wal": 9,
-        "other_directories": 33,
-    }
+            stores[wal(backend, group, voter)] = offset + len(stores)
+    return stores
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_verified_store_counts_cover_each_voter_and_group(backend):
+    groups = (71, 72, 73)
+    voters = (4, 5, 6)
+    stores = inventory(backend, groups, voters)
+
+    def count(owners):
+        return bench.verified_store_counts(owners, groups, voters, backend=backend)
+
+    assert count(stores) == {"consensus_wal": 9, "other_directories": 33}
     with pytest.raises(ValueError, match="duplicate protected"):
-        bench.verified_store_counts(stores | {"directory-1": 0}, groups, voters)
+        count(stores | {"directory-1": 0})
     del stores["directory-1"]
     with pytest.raises(ValueError, match="incomplete"):
-        bench.verified_store_counts(stores, groups, voters)
+        count(stores)
     stores["directory-1"] = 1
-    del stores["quepaxa-wal/abcd/12/71/1/4"]
+    del stores[wal(backend, 71, 4)]
     with pytest.raises(ValueError, match="missing consensus"):
-        bench.verified_store_counts(stores | {"other": 33}, groups, voters)
-    for wrong in ("71/2/4", "71/1/5", "74/1/4", "71/1/7"):
-        with pytest.raises(ValueError, match="unexpected or duplicate"):
-            bench.verified_store_counts(
-                stores | {f"quepaxa-wal/abcd/13/{wrong}": 33}, groups, voters
-            )
+        count(stores | {"other": 33})
+    other = "raft" if backend == "quepaxa" else "quepaxa"
+    for wrong in (
+        wal(backend, 74, 4),
+        wal(backend, 71, 7),
+        wal(other, 71, 4),
+        wal("raft", 71, 4).replace(f"{4:032x}", "e" * 32),
+        wal("quepaxa", 71, 4).replace("/1/4", "/2/4"),
+        wal("quepaxa", 71, 4).replace("/12/", "/13/"),
+        wal("quepaxa", 71, 4).replace("af" * 32, "ae" * 32),
+        wal(backend, 71, 4) + "/extra",
+    ):
+        with pytest.raises(ValueError):
+            count(stores | {wrong: 33})
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("source", [True, False])
+def test_protected_pair_audits_every_stopped_voter_before_and_after_restart(
+    paired_restore, monkeypatch, backend, source
+):
+    trial = paired_restore
+    trial.args.backend = backend
+    trial.args.protect_replicas = source
+    trial.args.protect_restore_replicas = not source
+    audits = []
+
+    def audit(cluster, groups, markers):
+        assert cluster.protect_replicas and len(markers) == 3
+        assert all(p.wait.called for p in cluster.data_procs)
+        audits.append((trial.clusters.index(cluster), cluster.restarted))
+        return inventory(backend, groups, cluster.data_node_ids, audits[-1][0] * 42)
+
+    monkeypatch.setattr(bench, "_assert_table_protection", audit)
+    report = trial.report
+    bench.run(trial.args, trial.root, report)
+    assert audits == ([(0, False)] if source else []) + [
+        (1, False),
+        (1, True),
+        (2, False),
+        (2, True),
+    ]
+    assert report["protected_replicas"] is source
+    assert report["protected_restore_replicas"] is True
+    assert report["protected_quepaxa_replicas"] is (source and backend == "quepaxa")
+    assert report["protected_quepaxa_restore_replicas"] is (backend == "quepaxa")
+    assert ("source_verified_store_counts" in report) is source
+    for mode in ("afe", "afb"):
+        (sample,) = report["samples"][mode]
+        assert sample["verified_directory_stores_after_restart"] == 42
+        assert sample["verified_store_counts_after_restart"] == {
+            "consensus_wal": 9,
+            "other_directories": 33,
+        }
+    for restored in trial.clusters[1:]:
+        assert restored.refresh_table_identity.call_count == (
+            1 if backend == "raft" else 0
+        )
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("fault", ["source-reuse", "owner-swap", "prior-restore-reuse"])
+def test_portable_restore_rejects_reused_or_reassigned_stores(
+    paired_restore, monkeypatch, backend, fault
+):
+    trial = paired_restore
+    trial.args.backend = backend
+    trial.args.protect_replicas = True
+
+    def audit(cluster, groups, _markers):
+        index = trial.clusters.index(cluster)
+        offset = index * 42
+        if fault == "source-reuse" and index == 1:
+            offset = 0
+        if fault == "prior-restore-reuse" and index == 2:
+            offset = 42
+        stores = inventory(backend, groups, cluster.data_node_ids, offset)
+        if fault == "owner-swap" and cluster.restarted:
+            a, b = wal(backend, 1, 4), wal(backend, 1, 5)
+            stores[a], stores[b] = stores[b], stores[a]
+        return stores
+
+    monkeypatch.setattr(bench, "_assert_table_protection", audit)
+    with pytest.raises(AssertionError, match="reused a previous|changed a restored"):
+        bench.run(trial.args, trial.root, trial.report)
+    assert "archive_operation_costs" not in trial.report
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_protected_cluster_uses_shared_voter_profile_and_private_keyrings(
+    monkeypatch, tmp_path, backend
+):
+    root = tmp_path.resolve()
+    binary = root / "antfly"
+    binary.touch()
+    monkeypatch.setattr(Path, "is_mount", lambda p: p == root)
+    args = bench.parse_args(
+        [
+            "--work-dir",
+            str(root),
+            "--binary",
+            str(binary),
+            "--backend",
+            backend,
+            "--protect-replicas",
+        ]
+    )
+    assert args.protect_replicas
+    cluster = Mock(backend=backend, data_backend=backend)
+    start = Mock(return_value=cluster)
+    audit = Mock()
+    monkeypatch.setattr(bench, "ThreeByThreeBackupCluster", start)
+    monkeypatch.setattr(bench, "_assert_owner_device", audit)
+    monkeypatch.setenv("ANTFLY_RAFT_WAL_KEYRING", "previous")
+    monkeypatch.setenv("ANTFLY_QUEPAXA_PRIMARY_KEYRING", "previous")
+    monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "4242")
+    monkeypatch.setenv("ANTFLY_E2E_PRESERVE_ROOT", "1")
+    monkeypatch.setenv("ANTFLY_E2E_PRESERVE_ROOT_ON_FAILURE", "1")
+
+    def check_cleanup():
+        assert "ANTFLY_E2E_PRESERVE_ROOT" not in os.environ
+        assert "ANTFLY_E2E_PRESERVE_ROOT_ON_FAILURE" not in os.environ
+
+    cluster.stop.side_effect = check_cleanup
+    with bench.running_cluster(args, root / "trial", protect_replicas=True):
+        assert os.environ["TMPDIR"] == str(root)
+        assert "ANTFLY_RAFT_WAL_KEYRING" not in os.environ
+        assert "ANTFLY_QUEPAXA_PRIMARY_KEYRING" not in os.environ
+        assert "ANTFLY_RAFT_CHECKPOINT_ENTRIES" not in os.environ
+    assert os.environ["ANTFLY_RAFT_WAL_KEYRING"] == "previous"
+    assert os.environ["ANTFLY_E2E_PRESERVE_ROOT"] == "1"
+    assert os.environ["ANTFLY_E2E_PRESERVE_ROOT_ON_FAILURE"] == "1"
+    start.assert_called_once_with(
+        str(binary), root_parent=root, **bench.VoterAdapter(backend).protected_options()
+    )
+    audit.assert_called_once_with(root, cluster)
+    cluster.stop.assert_called_once_with()
+
+
+def test_protected_cluster_disables_root_preservation_during_startup_failure(
+    monkeypatch, tmp_path
+):
+    args = SimpleNamespace(
+        binary=tmp_path / "antfly", backend="quepaxa", work_dir=tmp_path
+    )
+    monkeypatch.setenv("ANTFLY_E2E_PRESERVE_ROOT", "1")
+    monkeypatch.setenv("ANTFLY_E2E_PRESERVE_ROOT_ON_FAILURE", "1")
+
+    def fail_start(*args, **kwargs):
+        assert "ANTFLY_E2E_PRESERVE_ROOT" not in os.environ
+        assert "ANTFLY_E2E_PRESERVE_ROOT_ON_FAILURE" not in os.environ
+        raise RuntimeError("failed startup")
+
+    monkeypatch.setattr(bench, "ThreeByThreeBackupCluster", fail_start)
+    with (
+        pytest.raises(RuntimeError, match="failed startup"),
+        bench.running_cluster(args, tmp_path / "trial", protect_replicas=True),
+    ):
+        pytest.fail("cluster startup should have failed")
+    assert os.environ["ANTFLY_E2E_PRESERVE_ROOT"] == "1"
+    assert os.environ["ANTFLY_E2E_PRESERVE_ROOT_ON_FAILURE"] == "1"
+
+
+@pytest.mark.parametrize("flag", ["--protect-replicas", "--protect-restore-replicas"])
+def test_protected_flags_preserve_backend_and_mount_requirements(tmp_path, flag):
+    binary = tmp_path / "antfly"
+    binary.touch()
+    options = ["--binary", str(binary), "--work-dir", str(tmp_path)]
+    legacy = flag.replace("--protect-", "--protect-quepaxa-")
+    for setting in (flag, legacy):
+        with pytest.raises(SystemExit):
+            bench.parse_args([*options, "--backend", "raft", setting])
+        args = bench.parse_args([*options, "--backend", "quepaxa", setting])
+        assert args.protect_replicas is (flag == "--protect-replicas")
+        assert args.protect_restore_replicas is (flag == "--protect-restore-replicas")
+    for invalid in ("--identified-seed", "--exercise-restore-owner-handoff"):
+        with pytest.raises(SystemExit):
+            bench.parse_args([*options, "--backend", "raft", invalid])
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("status", [302, 403])
+def test_restore_owner_does_not_redirect_or_skip_denial(monkeypatch, backend, status):
+    cluster = SimpleNamespace(
+        backend=backend,
+        metadata_public_urls=["http://a", "http://b"],
+        metadata_admin_urls=["http://admin-a", "http://admin-b"],
+    )
+    get = Mock(side_effect=[response(status, ""), response(200, "[]")])
+    monkeypatch.setattr(requests, "get", get)
+    with pytest.raises(requests.HTTPError if status == 403 else ValueError):
+        bench.coordinator_url(cluster, restore=True)
+    get.assert_called_once_with(
+        "http://a/restore/jobs", timeout=2, allow_redirects=False
+    )

@@ -48,6 +48,7 @@ pub fn main(init: std.process.Init) !void {
     var config_path: ?[]const u8 = null;
     var import_mapping = std.StringArrayHashMapUnmanaged([]const u8){};
     var zig_type_mapping = std.StringArrayHashMapUnmanaged([]const u8){};
+    var decoder_module: ?[]const u8 = null;
     var external_types_module: ?[]const u8 = null;
 
     // Parse CLI args
@@ -106,6 +107,13 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
             try zig_type_mapping.put(arena, mapping[0..eq_pos], mapping[eq_pos + 1 ..]);
+        } else if (std.mem.eql(u8, arg, "--decoder-module")) {
+            i += 1;
+            if (i >= argv.len or argv[i].len == 0) {
+                std.debug.print("Error: --decoder-module requires a module name\n", .{});
+                std.process.exit(1);
+            }
+            decoder_module = argv[i];
         } else if (std.mem.eql(u8, arg, "--external-types-module")) {
             i += 1;
             if (i >= argv.len or argv[i].len == 0) {
@@ -219,6 +227,7 @@ pub fn main(init: std.process.Init) !void {
         .generate_extractors = gen.extractors,
         .import_mapping = import_mapping,
         .zig_type_mapping = zig_type_mapping,
+        .decoder_module = decoder_module,
         .external_types_module = external_types_module,
     });
 
@@ -284,6 +293,7 @@ fn printUsage() void {
         \\  --config <path>           Path to JSON config file
         \\  --import-mapping <spec=mod>  Map external $ref file path to Zig module name
         \\  --zig-type-mapping <name=type> Map semantic x-zig-type name to a Zig type expression
+        \\  --decoder-module <mod> Import a JSON decoder exposing openApi.parseFromSlice and its Leaky variant
         \\  --external-types-module <mod> Import existing schema types for server-only output
         \\  --help                    Show this help
         \\

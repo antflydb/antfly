@@ -16,6 +16,8 @@
 //! Derived publication membership indexes. The catalog Resource heads commit
 //! the exact sorted stamps, so a missing index cannot silently mean no capture.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const domain = local.system_catalog_domain;
 const records = local.system_catalog_logical_replication_catalog;
@@ -222,7 +224,7 @@ pub fn augment(a: A, view: storage.View, delta: domain.Delta) !domain.Delta {
     var iterator = ids.keyIterator();
     var index: usize = 0;
     while (iterator.next()) |logical| : (index += 1) ordered[index] = logical.*;
-    std.mem.sort(u64, ordered, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, ordered, {}, std.sort.asc(u64));
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     for (ordered) |logical| {
@@ -325,7 +327,7 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
             sql_publications: ?domain.PublicationMembership = null,
             sql_all_publications: ?domain.PublicationMembership = null,
         };
-        const resource = try std.json.parseFromSliceLeaky(Header, a, row.value, .{ .ignore_unknown_fields = true });
+        const resource = try record_reader.parseFromSliceLeaky(Header, a, row.value, .{ .ignore_unknown_fields = true });
         if (resource.sql_publications) |bound| {
             if (resource.kind != .table) return error.InvalidLogicalReplicationRecord;
             try bound.validate();
@@ -337,7 +339,7 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
             expected_heads = try std.math.add(u64, expected_heads, 1);
         }
         if (resource.kind != .publication) continue;
-        const full = try std.json.parseFromSliceLeaky(domain.Resource, a, row.value, .{ .allocate = .alloc_always });
+        const full = try record_reader.parseFromSliceLeaky(domain.Resource, a, row.value, .{ .allocate = .alloc_always });
         const canonical = try storage.recordKeyAlloc(a, group, .publication, resource.id);
         if (!std.mem.eql(u8, canonical, row.key)) return error.InvalidLogicalReplicationRecord;
         const publication = try records.decodePublication(a, full);

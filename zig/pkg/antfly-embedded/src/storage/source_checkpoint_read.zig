@@ -16,6 +16,7 @@
 //! Request-bound checkpoint evidence at one qualified native snapshot.
 //! Absence is unproven; local commitment is not global transaction completion.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const checkpoint = @import("source_checkpoint.zig");
 pub const completion = @import("transaction_completion.zig");
 const A = std.mem.Allocator;
@@ -114,7 +115,7 @@ pub const Reply = struct {
 pub fn decodeReply(a: A, request: Request, bytes: []const u8) !Reply {
     if (bytes.len > max_reply_bytes) return error.SourceAdmissionCorrupt;
     const Json = struct { version: u8, request_digest: checkpoint.Digest, cut: Cut, disposition: Disposition, head: ?[]const u8 = null, receipt: ?[]const u8 = null };
-    var parsed = std.json.parseFromSlice(Json, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromSlice(Json, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     const value = parsed.value;
     const result: Reply = .{ .version = value.version, .request_digest = value.request_digest, .cut = value.cut, .disposition = value.disposition, .head = if (value.head) |head| try Evidence.fromBase64(head) else null, .receipt = if (value.receipt) |receipt| try Evidence.fromBase64(receipt) else null };

@@ -15,6 +15,7 @@
 
 //! Authenticated forward and inverse coordinates for cross-file serving packs.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const state = @import("lake_index_native_state.zig");
 const artifacts = @import("lake_index_aggregate_artifact.zig");
 const stores = @import("../serverless/artifacts/store.zig");
@@ -171,7 +172,7 @@ fn encodePage(a: std.mem.Allocator, spans: []const Span) ![]u8 {
 }
 fn decodePageInto(a: std.mem.Allocator, bytes: []const u8, destination: []Span) !usize {
     if (!std.mem.startsWith(u8, bytes, compact_magic)) {
-        const page = try std.json.parseFromSliceLeaky(Page, a, bytes, .{ .allocate = .alloc_always });
+        const page = try record_reader.parseFromSliceLeaky(Page, a, bytes, .{ .allocate = .alloc_always });
         if (page.version != 1 or page.spans.len == 0 or page.spans.len > page_spans or page.spans.len > destination.len) return error.InvalidNativeLakeTextCorpus;
         @memcpy(destination[0..page.spans.len], page.spans);
         return page.spans.len;
@@ -180,7 +181,7 @@ fn decodePageInto(a: std.mem.Allocator, bytes: []const u8, destination: []Span) 
     const dictionary_len = std.mem.readInt(u32, bytes[8..12], .little);
     const count = std.mem.readInt(u32, bytes[12..16], .little);
     if (count == 0 or count > page_spans or count > destination.len or dictionary_len > bytes.len - 16 or bytes.len - 16 - dictionary_len != count * 16) return error.InvalidNativeLakeTextCorpus;
-    const sources = try std.json.parseFromSliceLeaky([]const Source, a, bytes[16..][0..dictionary_len], .{ .allocate = .alloc_always });
+    const sources = try record_reader.parseFromSliceLeaky([]const Source, a, bytes[16..][0..dictionary_len], .{ .allocate = .alloc_always });
     if (sources.len == 0 or sources.len > count) return error.InvalidNativeLakeTextCorpus;
     var used: [page_spans]bool = @splat(false);
     for (destination[0..count], 0..) |*span, i| {
@@ -280,7 +281,7 @@ const Interner = struct {
         const copy = if (own) |allocator| blk: {
             const bytes = try std.json.Stringify.valueAlloc(self.a, src, .{});
             defer self.a.free(bytes);
-            break :blk try std.json.parseFromSliceLeaky(Source, allocator, bytes, .{ .allocate = .alloc_always });
+            break :blk try record_reader.parseFromSliceLeaky(Source, allocator, bytes, .{ .allocate = .alloc_always });
         } else src;
         entry.value_ptr.* = @intCast(self.sources.items.len);
         try self.sources.append(self.a, copy);
@@ -458,7 +459,7 @@ pub fn loadView(a: std.mem.Allocator, store: stores.ArtifactStore, pages: []cons
         } else if (records) {
             if (bytes.len < 16 or (bytes.len - 16) % 16 != 0 or dictionary_offset == 0 or dictionary_offset != dictionary.len or std.mem.readInt(u32, bytes[8..12], .little) != count or std.mem.readInt(u32, bytes[12..16], .little) != range_offset) return error.InvalidNativeLakeTextCorpus;
             if (sources.len == 0) {
-                sources = try std.json.parseFromSliceLeaky([]Source, a, dictionary, .{ .allocate = .alloc_always });
+                sources = try record_reader.parseFromSliceLeaky([]Source, a, dictionary, .{ .allocate = .alloc_always });
                 if (sources.len != dictionary_count) return error.InvalidNativeLakeTextCorpus;
             }
             const n = (bytes.len - 16) / 16;
@@ -697,7 +698,7 @@ pub const Paged = struct {
             offset += data.len - 20;
         }
         if (offset != length or pages.len - n != std.math.divCeil(usize, count, (max_page_bytes - 16) / 16) catch unreachable) return error.InvalidNativeLakeTextCorpus;
-        const sources = try std.json.parseFromSliceLeaky([]Source, a, bytes, .{ .allocate = .alloc_always });
+        const sources = try record_reader.parseFromSliceLeaky([]Source, a, bytes, .{ .allocate = .alloc_always });
         if (sources.len != source_count) return error.InvalidNativeLakeTextCorpus;
         for (sources) |src| {
             try state.validate(&.{src.file}, domain);

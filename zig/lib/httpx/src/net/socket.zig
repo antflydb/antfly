@@ -1466,6 +1466,26 @@ fn waitForConnectReady(io: Io, fd: posix.socket_t, poller: anytype) !void {
 }
 
 fn connectPosix(addr: Address, io: Io) !Socket {
+    return connectWithLocalBackoff(addr, io, connectPosixOnce);
+}
+
+// A local source port can be temporarily unavailable under connection
+// churn. Retry only the dial, before handing a socket to any HTTP writer.
+// Each failed attempt closes its descriptor before the cancellable sleep.
+// Keep the caller's original connect watchdog across all attempts.
+fn connectWithLocalBackoff(addr: anytype, io: anytype, comptime dial: anytype) !Socket {
+    const delays_ms = [_]u32{ 2, 8, 32, 128 };
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        return dial(addr, io) catch |err| {
+            if (err != error.AddressUnavailable or attempt == delays_ms.len) return err;
+            try io.sleep(.fromMilliseconds(delays_ms[attempt]), .awake);
+            continue;
+        };
+    }
+}
+
+fn connectPosixOnce(addr: Address, io: Io) !Socket {
     try io.checkCancel();
     const family: posix.sa_family_t = switch (addr) {
         .ip4 => posix.AF.INET,
@@ -1527,6 +1547,34 @@ fn connectPosix(addr: Address, io: Io) !Socket {
     try io.checkCancel();
     _ = try socketFlags(fd, posix.F.SETFL, original, io);
     return .{ .handle = fd, .io = io, .native_timeouts = true };
+}
+
+test "TCP dial backs off only for unavailable local addresses and respects cancellation" {
+    const Fixture = struct {
+        calls: usize = 0,
+        waits: usize = 0,
+        cancel: bool = false,
+        fn dial(failures: usize, self: *@This()) !Socket {
+            self.calls += 1;
+            if (self.calls <= failures) return error.AddressUnavailable;
+            return error.ConnectionRefused;
+        }
+        fn sleep(self: *@This(), _: Io.Duration, _: Io.Clock) !void {
+            self.waits += 1;
+            if (self.cancel) return error.Canceled;
+        }
+    };
+    var fixture = Fixture{};
+    try std.testing.expectError(error.ConnectionRefused, connectWithLocalBackoff(1, &fixture, Fixture.dial));
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 1), fixture.waits);
+    fixture = .{ .cancel = true };
+    try std.testing.expectError(error.Canceled, connectWithLocalBackoff(10, &fixture, Fixture.dial));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    fixture = .{};
+    try std.testing.expectError(error.AddressUnavailable, connectWithLocalBackoff(10, &fixture, Fixture.dial));
+    try std.testing.expectEqual(@as(usize, 5), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 4), fixture.waits);
 }
 
 test "TCP connect readiness waits preserve cancellation without timer-only delays" {

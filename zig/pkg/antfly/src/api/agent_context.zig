@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const ant_json = @import("antfly-json");
 const api = @import("antfly_metadata_openapi");
 const g = @import("antfly_generating");
 const time = @import("antfly_platform").time;
@@ -66,8 +67,9 @@ pub fn prepareWithSources(a: std.mem.Allocator, runner: anytype, config: api.Age
         .summary_model = result.event.summary_model,
         .latency_ms = (time.monotonicNs() -| started) / std.time.ns_per_ms,
     }, .{ .emit_null_optional_fields = false });
-    const event = try std.json.parseFromSlice(api.AgentContextEvent, a, encoded, .{});
-    return .{ .messages = result.messages, .next = result.next, .event = event.value };
+    // The encoded event and prepared messages share the caller's request arena.
+    const event = try ant_json.openApi.parseFromSliceLeaky(api.AgentContextEvent, a, encoded, .{ .allocate = .alloc_if_needed });
+    return .{ .messages = result.messages, .next = result.next, .event = event };
 }
 
 /// Completed retrieval/research evidence remains data, with a separate live
@@ -80,33 +82,6 @@ pub fn completedEvidence(a: std.mem.Allocator, system: g.ChatMessage, evidence: 
         .{ .role = .tool, .tool_call_id = "antfly_context_evidence", .content = evidence.content },
         .{ .role = .assistant, .content = .{ .text = "Evidence collection is complete; continue with the requested task." } },
     });
-}
-
-pub const ErrorPayload = struct {
-    @"error": []const u8,
-    code: []const u8,
-    message: []const u8,
-    retryable: bool = false,
-};
-pub const Failure = struct {
-    status: u16,
-    message: []const u8,
-    /// One public error contract for JSON, buffered SSE and live transports.
-    pub fn payload(self: @This(), err: anyerror) ErrorPayload {
-        return .{ .@"error" = @errorName(err), .code = @errorName(err), .message = self.message };
-    }
-};
-pub fn failure(err: anyerror) ?Failure {
-    return switch (err) {
-        error.InvalidContextRequest => .{ .status = 400, .message = "context_management requires positive, bounded input/output budgets within the destination and summarizer context windows" },
-        error.ContextOutputReservationTooSmall => .{ .status = 400, .message = "increase context_management.reserved_output_tokens to cover every destination generator output limit" },
-        error.UnsupportedContextMedia, error.UnsupportedContextHistoryMetadata => .{ .status = 400, .message = "agent context management requires text-only public history; opaque provider metadata cannot be imported through this agent API" },
-        error.AgentContextBudgetExceeded, error.InsufficientContextReduction, error.MemoryLimitExceeded => .{ .status = 413, .message = "protected context and validated memory exceed target_input_tokens; increase the destination budget or reduce evidence/history" },
-        error.CompactionUnitTooLarge => .{ .status = 413, .message = "one complete exchange plus memory, instructions and schema exceeds the summarizer input budget; increase summarizer_context_window_tokens or reduce tool output" },
-        error.ContextCompactionBatchLimitExceeded => .{ .status = 422, .message = "max_summary_batches exhausted before context fit; increase the bounded limit or reduce history" },
-        error.InvalidContextSummary, error.ContextSummaryMissingCitation, error.ContextSummaryTruncated => .{ .status = 502, .message = "summarizer returned invalid, incomplete or unattributed memory; authoritative history was preserved; select a suitable summarizer or increase summary_output_tokens" },
-        else => null,
-    };
 }
 
 pub fn publicHistory(a: std.mem.Allocator, messages: ?[]const @import("antfly_generating_openapi").ChatMessage) ![]const g.ChatMessage {
@@ -154,7 +129,7 @@ fn toolSources(a: std.mem.Allocator, messages: []const g.ChatMessage) ![]const c
     var bindings: std.ArrayListUnmanaged(context.SourceBinding) = .empty;
     for (messages) |message| {
         if (message.role != .tool or message.tool_call_id == null or message.content == null or message.content.? != .text) continue;
-        const payload = std.json.parseFromSliceLeaky(std.json.Value, a, message.content.?.text, .{}) catch continue;
+        const payload = ant_json.parseFromSliceLeaky(std.json.Value, a, message.content.?.text, .{}) catch continue;
         if (payload != .object) continue;
         var ids = SourceIds{};
         if (payload.object.get("hits")) |hits| if (hits == .array) for (hits.array.items) |hit| {

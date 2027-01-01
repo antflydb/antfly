@@ -15,6 +15,7 @@
 
 //! Independent provider continuations in one durable mixed-feed receipt.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const control = @import("../metadata/changefeed_control.zig");
 const A = std.mem.Allocator;
 
@@ -61,7 +62,7 @@ pub const Context = struct {
         const len = decoder.calcSizeForSlice(encoded) catch return error.ChangefeedResynchronizationRequired;
         const bytes = try a.alloc(u8, len);
         decoder.decode(bytes, encoded) catch return error.ChangefeedResynchronizationRequired;
-        const context = std.json.parseFromSliceLeaky(Context, a, bytes, .{}) catch |err| switch (err) {
+        const context = record_reader.parseFromSliceLeaky(Context, a, bytes, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.ChangefeedResynchronizationRequired,
         };

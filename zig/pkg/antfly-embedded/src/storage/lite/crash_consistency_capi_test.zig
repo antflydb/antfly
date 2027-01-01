@@ -54,8 +54,17 @@ const db_mod = api.db_mod;
 pub const Scenario = crash.Scenario;
 pub const Checkpoint = crash.Checkpoint;
 pub const Expectation = crash.Expectation;
-pub const runCrashSweep = crash.runCrashSweep;
 pub const reportFailures = crash.reportFailures;
+
+pub fn runCrashSweep(allocator: Allocator, scenario: Scenario, options: crash.SweepOptions) !crash.SweepReport {
+    var relational = scenario;
+    relational.fault_diagnostic = schemaReadyDiagnostic;
+    return crash.runCrashSweep(allocator, relational, options);
+}
+
+fn schemaReadyDiagnostic(buffer: []u8, path: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "schema indexes ready but catalog state persistence failed path={s} err=OutcomeUnknown", .{path});
+}
 
 /// The full capi `Handle` plus the `.manual` `BackendRuntime` it needs,
 /// opened with injectable `io`. `capi/db.zig`'s `LiteResolvedOpenOptions`
@@ -201,19 +210,19 @@ fn checkViaSql(allocator: Allocator, path: []const u8, outcome: ?crash.CrashOutc
 /// INSERT item-0, INSERT item-1, UPDATE item-0 on a table with a UNIQUE
 /// constraint, autocommit throughout -- the exact scenario the earlier
 /// (unresolved, reverted) report concerned.
-fn runRelationalUniqueAutocommit(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runRelationalUniqueAutocommit(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *crash.Checkpoints) anyerror!void {
     var handle = try CapiHandle.open(allocator, path, io, true);
     defer handle.close();
 
     try sqlOk(handle.id, "{\"statement\":\"CREATE TABLE t (n BIGINT UNIQUE)\"}");
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "item-0", .before = null, .after = "100" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "item-0", .before = null, .after = "100" }} });
     try sqlOk(handle.id, "{\"statement\":\"INSERT INTO t (_id,n) VALUES ('item-0',100)\"}");
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "item-1", .before = null, .after = "200" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "item-1", .before = null, .after = "200" }} });
     try sqlOk(handle.id, "{\"statement\":\"INSERT INTO t (_id,n) VALUES ('item-1',200)\"}");
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "item-0", .before = "100", .after = "150" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "item-0", .before = "100", .after = "150" }} });
     try sqlOk(handle.id, "{\"statement\":\"UPDATE t SET n = 150 WHERE _id = 'item-0'\"}");
 }
 
@@ -235,7 +244,7 @@ test "crash sweep: relational unique autocommit two inserts and an update" {
 /// barrier this sweep finds is inside table creation or the COMMIT call
 /// itself -- exactly the fused single native commit this task adds.
 /// Both rows must land together or neither must, at every sync point.
-fn runRelationalSessionCommit(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runRelationalSessionCommit(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *crash.Checkpoints) anyerror!void {
     var handle = try CapiHandle.open(allocator, path, io, true);
     defer handle.close();
 
@@ -249,7 +258,7 @@ fn runRelationalSessionCommit(allocator: Allocator, path: []const u8, io: std.Io
     try sqlOk(handle.id, "{\"statement\":\"INSERT INTO t (_id,n) VALUES ('row-0',10)\",\"session_id\":1}");
     try sqlOk(handle.id, "{\"statement\":\"INSERT INTO t (_id,n) VALUES ('row-1',20)\",\"session_id\":1}");
 
-    try checkpoints.append(allocator, .{ .expectations = &.{
+    try checkpoints.append(.{ .expectations = &.{
         .{ .key = "row-0", .before = null, .after = "10" },
         .{ .key = "row-1", .before = null, .after = "20" },
     } });
@@ -407,7 +416,7 @@ fn checkViaSqlForeignKeyChild(allocator: Allocator, path: []const u8, outcome: ?
 /// commit; the parent's own `.attach` Reference rides along in the same
 /// fsync. Crashed at every sync point, a child row and its Reference must
 /// be all-or-nothing.
-fn runRelationalForeignKeyChildInsert(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(Checkpoint)) anyerror!void {
+fn runRelationalForeignKeyChildInsert(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *crash.Checkpoints) anyerror!void {
     var handle = try CapiHandle.open(allocator, path, io, true);
     defer handle.close();
 
@@ -415,10 +424,10 @@ fn runRelationalForeignKeyChildInsert(allocator: Allocator, path: []const u8, io
     try sqlOk(handle.id, "{\"statement\":\"CREATE TABLE children (id BIGINT, parent_id BIGINT REFERENCES parents (id))\"}");
     try sqlOk(handle.id, "{\"statement\":\"INSERT INTO parents (_id, id) VALUES ('parent-0', 0)\"}");
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "child-0", .before = null, .after = "0" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "child-0", .before = null, .after = "0" }} });
     try sqlOk(handle.id, "{\"statement\":\"INSERT INTO children (_id, id, parent_id) VALUES ('child-0', 0, 0)\"}");
 
-    try checkpoints.append(allocator, .{ .expectations = &.{.{ .key = "child-1", .before = null, .after = "0" }} });
+    try checkpoints.append(.{ .expectations = &.{.{ .key = "child-1", .before = null, .after = "0" }} });
     try sqlOk(handle.id, "{\"statement\":\"INSERT INTO children (_id, id, parent_id) VALUES ('child-1', 1, 0)\"}");
 }
 

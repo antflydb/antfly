@@ -16,6 +16,7 @@
 //! Iceberg REST client. The external service writes metadata. Requests never
 //! follow redirects or replay automatically; a remote intent fences retries.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const storage = @import("objectstore");
 const types = @import("types.zig");
@@ -199,7 +200,7 @@ pub const Rest = struct {
         defer if (existing) |*value| value.deinit(a);
         var intent: Intent = undefined;
         if (existing) |value| {
-            intent = (try std.json.parseFromSlice(Intent, scratch, value.body, .{ .allocate = .alloc_always })).value;
+            intent = (try record_reader.parseFromSlice(Intent, scratch, value.body, .{ .allocate = .alloc_always })).value;
             if (intent.format != 1 or intent.operation != operation or !std.mem.eql(u8, intent.id, c.id) or !std.mem.eql(u8, intent.request_hash, &types.commitHash(c))) return error.LakeCommitIdReused;
             if (try getReceipt(a, &client, journal.bucket, receipt_key, cancellation)) |table| return table;
             const outcome = try self.resolve(a, c.id, &types.commitHash(c));
@@ -301,7 +302,7 @@ pub const Rest = struct {
             };
             defer if (stored) |*value| value.deinit(a);
             if (stored) |value| {
-                var parsed = try std.json.parseFromSlice(Intent, a, value.body, .{});
+                var parsed = try record_reader.parseFromSlice(Intent, a, value.body, .{});
                 defer parsed.deinit();
                 if (!std.mem.eql(u8, parsed.value.id, id) or !std.mem.eql(u8, parsed.value.request_hash, hash)) return error.LakeCommitIdReused;
                 const key = try journalKey(a, journal, "receipts", id);
@@ -319,7 +320,7 @@ pub const Rest = struct {
                 };
                 defer if (rejected) |*proof| proof.deinit(a);
                 if (rejected) |proof| {
-                    var rejection = try std.json.parseFromSlice(Rejection, a, proof.body, .{});
+                    var rejection = try record_reader.parseFromSlice(Rejection, a, proof.body, .{});
                     defer rejection.deinit();
                     if (!std.mem.eql(u8, rejection.value.id, id) or !std.mem.eql(u8, rejection.value.request_hash, hash)) return error.LakeCommitIdReused;
                     return .not_committed;

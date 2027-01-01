@@ -1150,6 +1150,7 @@ const protectedSignatures = signatures({
     AntflySlice,
     PAntflyBufferOut,
   ],
+  protected_retired_file: [AntflySlice, AntflySlice, AntflySlice, PAntflyBufferOut],
   protected_rewrap_key: [AntflySlice, AntflySlice, AntflySlice, PAntflyBufferOut],
   protected_rekey_field: [AntflySlice, AntflySlice, AntflySlice, PAntflyBufferOut],
   protected_migrate_plaintext: [
@@ -1162,6 +1163,22 @@ const protectedSignatures = signatures({
   ],
   protected_stage_plaintext: [
     AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    PAntflyBufferOut,
+  ],
+  protected_stage_plaintext_page: [
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    PAntflyBufferOut,
+  ],
+  protected_finish_plaintext: [
     AntflySlice,
     AntflySlice,
     AntflySlice,

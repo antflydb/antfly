@@ -19,6 +19,7 @@
 //! without compiling DB, indexes, stored-document matching, or graph search.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const pattern_filter_contract = @import("../../../search/pattern_filter_contract.zig");
 
 const max_tree_depth: u8 = 64;
@@ -41,7 +42,7 @@ fn validateNode(alloc: std.mem.Allocator, value: std.json.Value, depth: u8, rema
     remaining_nodes.* -= 1;
 
     if (value.object.get("value")) |predicate| {
-        const spec = std.json.parseFromValueLeaky(@import("../../../search/value_query.zig").Spec, alloc, predicate, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidArgument;
+        const spec = record_reader.parseFromValueLeaky(@import("../../../search/value_query.zig").Spec, alloc, predicate, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidArgument;
         if (spec.field.len == 0 or !std.math.isFinite(spec.boost) or spec.boost <= 0) return error.InvalidArgument;
         return;
     }

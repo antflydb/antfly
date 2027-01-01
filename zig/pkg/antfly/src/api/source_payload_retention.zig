@@ -15,6 +15,7 @@
 
 //! Route-independent, checksum-addressed storage for frozen source plans.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const artifacts = @import("../serverless/artifacts/store.zig");
 const native = @import("antfly_local_sources").storage_source_plan_storage;
 pub const Store = artifacts.ArtifactStore;
@@ -234,7 +235,7 @@ fn exerciseSharedSpool(encrypted: bool) !void {
         const audit = @import("../serverless/artifacts/root_audit.zig");
         const report = try audit.run(a, io, path, namespace, current, .spool, std.math.maxInt(u64));
         defer a.free(report);
-        const parsed = try std.json.parseFromSlice(struct {
+        const parsed = try record_reader.parseFromSlice(struct {
             logical_bytes: u64,
             verified_object_count: u64,
         }, a, report, .{ .ignore_unknown_fields = true });

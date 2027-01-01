@@ -20,6 +20,7 @@
 //! graph. API query routing and serverless publication both use this policy.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const common_config = @import("antfly_local_sources").common_config;
 const common_secrets = @import("antfly_local_sources").common_secrets;
 const catalog_binding = @import("antfly_local_sources").serverless_external_source_catalog_binding;
@@ -128,7 +129,7 @@ pub const BindingObjectStoreOpenOptions = struct {
         if (self.authoritative_metadata) {
             const retained = self.retained_catalog_metadata orelse return error.InvalidQueryRequest;
             try context.ensureActive();
-            return std.json.parseFromSliceLeaky(lake_catalog.types.Table, alloc, try std.json.Stringify.valueAlloc(alloc, retained, .{}), .{ .allocate = .alloc_always });
+            return record_reader.parseFromSliceLeaky(lake_catalog.types.Table, alloc, try std.json.Stringify.valueAlloc(alloc, retained, .{}), .{ .allocate = .alloc_always });
         }
         var result = try executeLakeCatalogAlloc(alloc, source, self.*, context, .load);
         if (self.retained_catalog_metadata) |retained| {

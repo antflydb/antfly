@@ -18,6 +18,8 @@
 //! A single-entity read touches its redirect component and incident policy only.
 pub const routes = @import("resolver_namespace_routes.zig");
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const resolver = @import("antfly_resolver");
 const c = resolver.curation;
@@ -300,7 +302,7 @@ pub const Snapshot = struct {
     }
 };
 fn parse(comptime T: type, a: A, bytes: []const u8) !T {
-    return std.json.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always });
 }
 fn encode(a: A, value: anytype) ![]const u8 {
     return std.json.Stringify.valueAlloc(a, value, .{});
@@ -966,7 +968,7 @@ pub const Store = struct {
     fn freezeRoutes(a: A, builder: RoutingBuild) !query_context.Graph {
         const items = try a.alloc(query_context.Route, builder.routes.items.len);
         for (items, builder.routes.items) |*route, value| route.* = .{ .root = try a.dupe(u8, value.root), .component = try a.dupe(u8, value.component) };
-        std.mem.sort(query_context.Route, items, {}, struct {
+        stable_sort.sort(query_context.Route, items, {}, struct {
             fn less(_: void, left: query_context.Route, right: query_context.Route) bool {
                 const order = std.mem.order(u8, left.root, right.root);
                 return if (order == .eq) std.mem.lessThan(u8, left.component, right.component) else order == .lt;
@@ -3597,11 +3599,7 @@ pub const Store = struct {
             var boundaries: std.ArrayList([]const u8) = .empty;
             var it = changes.keyIterator();
             while (it.next()) |id| try boundaries.append(mutation.a, id.*);
-            std.mem.sort([]const u8, boundaries.items, {}, struct {
-                fn less(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.lessThan(u8, left, right);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(boundaries.items);
             try mutation.appendPinEdit(h.key_template, (if (previous) |old| try mutation.queryGraph(old) else graph).fingerprint, graph.fingerprint, boundaries.items, routing.items, routing_targets.items);
         }
         try mutation.putQueryGraph(h, graph.fingerprint, graph.bytes);
@@ -3861,11 +3859,7 @@ pub fn Transaction(comptime Txn: type) type {
             var keys: std.ArrayList([]const u8) = .empty;
             var it = self.staged.keyIterator();
             while (it.next()) |key| try keys.append(a, key.*);
-            std.mem.sort([]const u8, keys.items, {}, struct {
-                fn less(_: void, l: []const u8, r: []const u8) bool {
-                    return std.mem.lessThan(u8, l, r);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(keys.items);
             for (keys.items) |key| if (self.staged.get(key).?) |raw| try self.txn.put(key, raw) else self.txn.delete(key) catch |err| switch (err) {
                 error.NotFound => {},
                 else => return err,

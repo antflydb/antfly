@@ -1,0 +1,10 @@
+// Record fields borrow nothing from the HTTP response after decoding.
+noinline fn openApiRecordResponse(comptime api: type, allocator: std.mem.Allocator, resp: *httpx.Response, layout: *const api.RecordLayout, dest: [*]u8) !struct { arena: ?*std.heap.ArenaAllocator = null, failure: ?[]const u8 = null } {
+    defer resp.deinit();
+    const body = try openApiBody(allocator, resp);
+    const input = body.json orelse return .{ .failure = body.failure };
+    const arena = api.decodeOwnedRecord(layout, dest, allocator, input, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidApiResponse;
+    };
+    return .{ .arena = arena };
+}

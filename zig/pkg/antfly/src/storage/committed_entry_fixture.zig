@@ -15,6 +15,26 @@
 
 const std = @import("std");
 const client = @import("kernel_owner_client.zig");
+const visibility = @import("antfly_local_sources").storage_db_apply_receipts.visibility;
+
+/// Direct fixtures bypass installation recovery. A reopened owner's workers
+/// may briefly hold apply exclusive while verification tries the shared lock.
+/// Retry the same read-only probe, never reinstall or change its expected cut.
+pub fn verifyTimelineBaseline(held: client.Owner.Timeline, entry: visibility.Entry, instant: @FieldType(visibility.Progress, "closed"), bounds: [32]u8) !visibility.InstalledBaseline {
+    if (!@import("builtin").is_test) @compileError("timeline verification fixture is test-only");
+    const clock = @import("antfly_platform").time;
+    const deadline = clock.monotonicNs() +| 2 * std.time.ns_per_s;
+    while (true) {
+        return held.verifyOrderedTimelineBaseline(entry, instant, bounds) catch |err| switch (err) {
+            error.RaftApplyWriterUnavailable => {
+                if (clock.monotonicNs() >= deadline) return err;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+    }
+}
 
 /// Direct compiled-owner fixtures lack MultiRaft's retained-Ready driver.
 /// Mirror its transient admission classification while preserving exactly the

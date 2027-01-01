@@ -176,9 +176,9 @@ pub const IO = struct {
             .i32 => |data| if (shape.dtype != .i32 or data.len != bytes / 4) return error.InvalidBoundaryTrainingTransfer,
         }
         const next = try add(self.diagnostics.bytes.upload_bytes, bytes);
-        if (self.execution != .native and (next > self.admission.upper.upload_bytes or bytes > self.admission.largest_upload_bytes))
+        if (self.execution.isResident() and (next > self.admission.upper.upload_bytes or bytes > self.admission.largest_upload_bytes))
             return error.BoundaryTrainingTransferLimitExceeded;
-        const tensor = if (self.execution != .native) switch (values) {
+        const tensor = if (self.execution.isResident()) switch (values) {
             .f32 => |data| try self.cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = data, .shape = dims } }, self.primitive),
             .i32 => |data| try self.cb.residentTrainingPrimitive(&.{ .upload_i32 = .{ .values = data, .shape = dims } }, self.primitive),
         } else switch (values) {
@@ -187,7 +187,7 @@ pub const IO = struct {
         };
         errdefer self.cb.free(tensor);
         try self.check();
-        if (self.execution != .native) {
+        if (self.execution.isResident()) {
             self.diagnostics.bytes.upload_bytes = next;
             self.diagnostics.upload_calls += 1;
         }
@@ -196,7 +196,7 @@ pub const IO = struct {
     pub fn download(self: *IO, tensor: ops.CT, shape: ml.Shape, kind: Readback) ![]f32 {
         if (shape.dtype != .f32 or kind == .finite_control) return error.InvalidBoundaryTrainingTransfer;
         try self.check();
-        if (self.execution == .native) return self.cb.toFloat32(tensor, self.allocator);
+        if (!self.execution.isResident()) return self.cb.toFloat32(tensor, self.allocator);
         const bytes = try shapeBytes(shape);
         var next = self.diagnostics.bytes;
         switch (kind) {

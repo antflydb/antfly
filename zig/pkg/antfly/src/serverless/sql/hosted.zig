@@ -16,6 +16,7 @@
 //! Bound-client execution for hosted WASM. Only the trusted host supplies lanes,
 //! source bindings and owner identity; public callers never select credentials.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const storage = @import("objectstore");
 const runtime = @import("runtime.zig");
@@ -117,7 +118,7 @@ pub fn executeCached(a: A, client: storage.Client, io: std.Io, context: Context,
     return a.dupe(u8, result);
 }
 fn executeIn(a: A, client: storage.Client, io: std.Io, context: Context, raw: []const u8, builds: ?*@import("build_cache.zig").Cache) ![]u8 {
-    const request = try std.json.parseFromSliceLeaky(Request, a, raw, .{ .allocate = .alloc_always });
+    const request = try record_reader.parseFromSliceLeaky(Request, a, raw, .{ .allocate = .alloc_always });
     try request.config.artifacts.validate();
     if (request.config.artifacts.protocol != .s3 or request.config.task_memory < 1024 * 1024 or request.config.task_memory > 8 * 1024 * 1024 or request.owner.len == 0 or request.owner.len > 256) return error.InvalidSqlDeployment;
     var backend: Backend = .{ .client = client, .config = request.config };
@@ -128,7 +129,7 @@ fn executeIn(a: A, client: storage.Client, io: std.Io, context: Context, raw: []
     const service: runtime.Service = .{ .build_cache = builds, .a = a, .state_store = .{ .client = client, .bucket = request.config.state.bucket, .prefix = request.config.state.prefix, .now_ms = 0 }, .exchange_store = .{ .client = client, .bucket = request.config.exchange.bucket, .prefix = request.config.exchange.prefix }, .tenant = request.tenant, .poll_query_cancellation = true, .role = .query_only, .owner = request.owner, .context = context, .retention = host.retention(), .source = host.source(), .task_memory_ceiling = request.config.task_memory };
     return switch (request.op) {
         .sql_submit => blk: {
-            const spec = std.json.parseFromSliceLeaky(plan.Plan, a, request.raw_plan orelse return error.InvalidSqlDistributedPlan, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            const spec = record_reader.parseFromSliceLeaky(plan.Plan, a, request.raw_plan orelse return error.InvalidSqlDistributedPlan, .{ .allocate = .alloc_always }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidSqlDistributedPlan,
             };

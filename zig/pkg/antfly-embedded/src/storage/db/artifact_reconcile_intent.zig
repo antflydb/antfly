@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const inventory = @import("artifact_inventory.zig");
 pub const key = "__metadata__:artifact_reconcile_intent";
 pub const resolver_cursor_key = "__metadata__:artifact_reconcile_resolver_cursor";
@@ -26,7 +27,7 @@ pub fn load(alloc: std.mem.Allocator, txn: anytype) !?std.json.Parsed(Intent) {
         error.NotFound => return null,
         else => return err,
     };
-    const value = std.json.parseFromSlice(Intent, alloc, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const value = record_reader.parseFromSlice(Intent, alloc, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.ArtifactCatalogCorrupt,
     };

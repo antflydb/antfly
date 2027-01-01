@@ -16,13 +16,15 @@
 //! Private, validated projections. Nullness sentinels are licensed only by
 //! the compiler's demand proof and never replace inputs to authorization.
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const cypher = @import("cypher");
 const View = @import("json_view.zig").View;
 const Selector = @import("json_projection_plan.zig").Selector;
 const A = std.mem.Allocator;
 const Projection = cypher.read_fields.Projection;
 pub fn decode(a: A, encoded: []const u8) ![]const Projection {
-    return if (encoded.len == 0) &.{} else try std.json.parseFromSliceLeaky([]const Projection, a, encoded, .{ .allocate = .alloc_always });
+    return if (encoded.len == 0) &.{} else try record_reader.parseFromSliceLeaky([]const Projection, a, encoded, .{ .allocate = .alloc_always });
 }
 pub fn find(projection: []const Projection, name: []const u8) ?Projection {
     for (projection) |item| if (!item.root and std.mem.eql(u8, item.name, name)) return item;
@@ -277,7 +279,7 @@ fn memberNames(view: *View, node: *View.Node) ![]const []const u8 {
     var ordered: std.ArrayList(Named) = .empty;
     var iterator = node.object_index.iterator();
     while (iterator.next()) |entry| if (try view.field(node, entry.key_ptr.*) != null) try ordered.append(view.alloc, .{ .name = entry.key_ptr.*, .index = entry.value_ptr.* });
-    std.mem.sort(Named, ordered.items, {}, struct {
+    stable_sort.sort(Named, ordered.items, {}, struct {
         fn less(_: void, left: Named, right: Named) bool {
             return left.index < right.index;
         }
@@ -411,7 +413,7 @@ pub const EdgeProjection = struct {
     };
     spec: ?Spec = null,
     pub fn init(a: A, encoded: []const u8) !@This() {
-        return .{ .spec = if (encoded.len == 0) null else try std.json.parseFromSliceLeaky(Spec, a, encoded, .{}) };
+        return .{ .spec = if (encoded.len == 0) null else try record_reader.parseFromSliceLeaky(Spec, a, encoded, .{}) };
     }
     fn matches(headers: std.json.ObjectMap, name: []const u8, logical: []const u8, physical: ?[]const u8) bool {
         const value = headers.get(name) orelse return true;

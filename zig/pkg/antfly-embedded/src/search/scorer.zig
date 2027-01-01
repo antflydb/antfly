@@ -21,6 +21,7 @@
 //! to skip low-scoring blocks. Falls back to brute-force when absent.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const inverted = @import("../section/inverted.zig");
 
@@ -95,7 +96,7 @@ pub fn prepareHits(a: Allocator, hits: []ScoredHit, rank: ?TieRank) !void {
     }
 }
 pub fn sortScoredHitsWithRank(hits: []ScoredHit, rank: ?TieRank) void {
-    std.mem.sort(ScoredHit, hits, rank, struct {
+    stable_sort.sort(ScoredHit, hits, rank, struct {
         fn less(order: ?TieRank, l: ScoredHit, rr: ScoredHit) bool {
             return betterWithRank(l, rr, order);
         }
@@ -170,7 +171,7 @@ pub fn scoredHitLessThan(_: void, a: ScoredHit, b: ScoredHit) bool {
 }
 
 pub fn sortScoredHits(hits: []ScoredHit) void {
-    std.mem.sort(ScoredHit, hits, {}, scoredHitLessThan);
+    stable_sort.sort(ScoredHit, hits, {}, scoredHitLessThan);
 }
 
 fn scoredHitWorseThan(a: ScoredHit, b: ScoredHit) bool {

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const operation = @import("antfly_local_sources").api_operation;
 const schema_reader_wire = @import("../../schema_reader_wire.zig");
 const wire = @import("boot_wire.zig");
@@ -28,7 +29,7 @@ pub fn submitStandalone(store: anytype, alloc: std.mem.Allocator, group: u64, co
     try store.applyStandaloneCommand(group, .{ .apply_sql_relation_boot = bytes });
     const result = try store.sqlRelationBootJson(alloc, group, request.value.observationQuery());
     errdefer alloc.free(result);
-    var observed = try std.json.parseFromSlice(@import("boots.zig").Observation, alloc, result, .{});
+    var observed = try record_reader.parseFromSlice(@import("boots.zig").Observation, alloc, result, .{});
     defer observed.deinit();
     _ = try request.value.requireApplied(observed.value);
     return result;
@@ -58,7 +59,7 @@ pub fn submit(svc: anytype, alloc: std.mem.Allocator, context: operation.Request
     svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
     const result = store.sqlRelationBootJson(alloc, svc.metadata_group_id, request.value.observationQuery()) catch return error.MetadataMutationOutcomeUnknown;
     errdefer alloc.free(result);
-    var observed = try std.json.parseFromSlice(@import("boots.zig").Observation, alloc, result, .{});
+    var observed = try record_reader.parseFromSlice(@import("boots.zig").Observation, alloc, result, .{});
     defer observed.deinit();
     _ = try request.value.requireApplied(observed.value);
     return result;

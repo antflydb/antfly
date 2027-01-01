@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const platform_time = @import("antfly_platform").time;
 const httpx = @import("httpx");
@@ -746,7 +747,7 @@ fn rerankCloudflare(
     defer response.deinit();
     if (!response.ok()) return statusError(response.status.code);
     const Body = struct { success: bool, result: lib.cloudflare.wire.types.BgeRerankerBaseOutput };
-    var parsed = std.json.parseFromSlice(Body, a, response.body orelse return error.InvalidRerankerResponse, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Body, a, response.body orelse return error.InvalidRerankerResponse, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidRerankerResponse,
     };
@@ -809,7 +810,7 @@ fn rerankCohere(
             relevance_score: f32,
         } = &.{},
     };
-    var parsed = try std.json.parseFromSlice(Response, alloc, response.body orelse return error.EmptyResponse, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Response, alloc, response.body orelse return error.EmptyResponse, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return try scoresByIndexAlloc(alloc, documents.len, parsed.value.results);
 }

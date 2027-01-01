@@ -67,6 +67,7 @@ def mutate_owned_resource(
     assert method in {"POST", "DELETE"}
     deadline = time.monotonic() + timeout_s
     last = None
+    submission = None
 
     def remaining():
         assert_alive()
@@ -75,6 +76,7 @@ def mutate_owned_resource(
             "owned catalog mutation deadline exceeded",
             method,
             url,
+            {"submission": submission},
             last.status_code if last is not None else None,
             last.text if last is not None else None,
         )
@@ -107,10 +109,12 @@ def mutate_owned_resource(
             last = session.request(
                 method, url, json={} if method == "POST" else None, timeout=remaining()
             )
-        except (requests.Timeout, requests.ConnectionError):
+        except (requests.Timeout, requests.ConnectionError) as exc:
             # Delivery is unknown. Do not replay even if the next GET is absent.
+            submission = type(exc).__name__
             break
         outcome = last.headers.get(_OUTCOME)
+        submission = (last.status_code, outcome)
         if last.ok or (last.status_code in (409, 503) and outcome == "unknown-v1"):
             break
         if _not_admitted(last) or (
