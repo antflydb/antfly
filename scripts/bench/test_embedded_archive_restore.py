@@ -1189,6 +1189,83 @@ def test_restore_requires_both_specific_destination_denials(
     assert opened == (["closed"] if fault in ("plaintext", "archive_access") else [])
 
 
+def test_without_text_restore_accepts_no_indexes_or_vectors_only():
+    from types import SimpleNamespace
+    from embedded_archive_restore import DEFAULT_TEXT_INDEX, verify_index
+
+    indexes = []
+    db = SimpleNamespace(status=lambda: {"stats": {"indexes": indexes}})
+    assert verify_index(db, None) == 0
+    indexes.append({"name": "profiles", "kind": "dense_vector"})
+    assert verify_index(db, None) == 0
+    for name in (DEFAULT_TEXT_INDEX, "other"):
+        indexes.append({"name": name, "kind": "full_text"})
+        with pytest.raises(ValueError, match="unexpected restored text index"):
+            verify_index(db, None)
+        indexes.pop()
+
+
+@pytest.mark.parametrize(
+    ("name", "change"),
+    [
+        ("full_text_index_v0", {"text_active_segments": 0}),
+        ("full_text_index_v0", {"replay_target_sequence": 8}),
+        ("full_text_index_v0", {"catch_up_active": True}),
+        ("profiles", {"replay_applied_sequence": 6}),
+        ("profiles", {"replay_catch_up_required": True}),
+        ("terms", {"replay_target_sequence": 8}),
+        ("terms", {"catch_up_active": True}),
+    ],
+)
+def test_restore_needs_completed_replay_even_after_matching_searches(
+    monkeypatch, name, change
+):
+    import json
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import embedded_archive_restore as bench
+
+    info = dict(rows=4, value_bytes=2, index_searches=1, vector_dimensions=8)
+    definitions = bench.vector_indexes(8)
+    definitions[bench.DEFAULT_TEXT_INDEX] = ("full_text", {})
+    indexes = {
+        key: dict(
+            name=key,
+            kind=kind,
+            doc_count=4,
+            repair_degraded=False,
+            replay_applied_sequence=7,
+            replay_target_sequence=7,
+            replay_catch_up_required=False,
+            catch_up_active=False,
+        )
+        for key, (kind, _) in definitions.items()
+    }
+    indexes[bench.DEFAULT_TEXT_INDEX]["text_active_segments"] = 2
+    table = SimpleNamespace(
+        status=lambda: {"stats": {"indexes": list(indexes.values())}},
+        list_indexes=lambda: [
+            dict(name=key, kind=kind, config_json=json.dumps(config))
+            for key, (kind, config) in definitions.items()
+        ],
+        list_tables=lambda: ["default"],
+        lookup=dict(bench.indexed_rows(4, 2)).get,
+        check=lambda: {"valid": True},
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "antfly_embedded",
+        SimpleNamespace(open_readonly=lambda *a, **kw: nullcontext(table)),
+    )
+    monkeypatch.setattr(bench, "measure_index_reads", lambda *a, **kw: {})
+    monkeypatch.setattr(bench, "verify_table_rows", lambda db, keys: len(keys))
+    assert bench.verify_restored(None, None, info)["segments"] == [2]
+    indexes[name].update(change)
+    with pytest.raises(ValueError, match="incomplete reopened"):
+        bench.verify_restored(None, None, info)
+
+
 def test_term_only_projection_requires_exact_index_config():
     from embedded_archive_restore import DEFAULT_TEXT_INDEX, verify_term_projection
 
