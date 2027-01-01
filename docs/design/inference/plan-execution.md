@@ -26961,11 +26961,25 @@ as they are.
 ### Not done
 
 - A4B: the dead resident-decode kernels. Kernel choices gated on the
-  thread-local `antfly_metal_resident_decode_request` (paired hd256 local and
-  fixed hd512 split-32 decode attention, the fused heads-into-pages write,
-  resident norms, expert-run matmul) are never set on the served route. A
-  measurement of each, against the 1–3% decode gap, is queued. Each winner
-  gets keyed on its mechanism; the rest get deleted.
+  thread-local `antfly_metal_resident_decode_request` are never set on the
+  served route. Measured on, one at a time (served, resident, same texts in
+  every arm, decode ms a token over 128 tokens after 797 / 3,477 / 8,067
+  prompt tokens, two interleaved rounds):
+
+  | arm | 797 | 3,477 | 8,067 |
+  | --- | ---: | ---: | ---: |
+  | served route (base) | 9.88 | 10.52 | 10.66 |
+  | paired hd256 local decode attention | 9.92 | 10.44 | 11.01 |
+  | fixed hd512 split-32 global decode attention (its pipeline needs `ANTFLY_INFERENCE_METAL_GQA_HD512_SPLIT32`) | 9.91 | 10.61 | 11.09 |
+  | both | 9.95 | 10.50 | 10.77 |
+
+  Neither wins, so both go, with their switches. A first single-round pass
+  (64 tokens) also had the shared-QKV input, the fused heads-into-pages write
+  (its pipeline is never created) and every flag-gated path on at once; none
+  moved decode beyond run-to-run spread (±0.15 ms). The flag's other users
+  (resident norms at 870 rows, expert-run matmul, long-chunk rows 896/166,
+  shared resident prefill slots) are prefill shape pilots; they and the flag
+  go with gemma4_logits.
 - The A4B short-prompt re-check with the grid rule.
 - The KV growth transient, the E4B head without the proxy, and the
   short-prompt host heap.
