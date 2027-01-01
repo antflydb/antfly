@@ -158,6 +158,7 @@ EMBEDDED_RECOVERY_TESTS = (
     "index alias admission fences transitive group identity on retained graph inputs",
     "index alias admission binds grouped inputs across storage layouts and default text",
     "index alias standalone rejects live graph group replacement before publication",
+    "index alias standalone snapshot install preserves swaps receipts and stale CAS fences",
     "target index reconciliation retries reparenting only after an authorized consumer retirement",
     "target index reconciliation leaves withdrawn siblings to full producer catch-up",
     "target index reconciliation propagates a second producer refusal from a retained sibling",

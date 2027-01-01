@@ -22410,7 +22410,8 @@ test "index alias standalone snapshot install preserves swaps receipts and stale
     const root = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/alias-snapshot", .{tmp.sub_path});
     var source = try antfly.metadata.ApplyStore.init(a, .{ .root_dir = root });
     defer source.deinit();
-    const group: u64 = 21;
+    const group = group_ids.main_metadata_group_id;
+    try source.replaceStandaloneCatalog(group, 0, &.{}, &.{}, "{}");
     const ready = try std.json.parseFromSliceLeaky(std.json.Value, scratch, "{\"complete\":true}", .{});
     const request: aliases.Request = .{ .index = "a", .idempotency_key = "first" };
     const first: antfly.metadata.TableRecord = .{ .table_id = 42, .name = "docs", .indexes_json = try aliases.put(scratch, "{\"a\":{\"type\":\"full_text\"},\"b\":{\"type\":\"full_text\"}}", "live", request, ready, 1) };
@@ -22421,6 +22422,11 @@ test "index alias standalone snapshot install preserves swaps receipts and stale
     const snapshot = try source.snapshotBuilder().buildSnapshot(scratch, group);
     var restored = try antfly.metadata.ApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(scratch, "{s}-restored", .{root}) });
     defer restored.deinit();
+    // The receiving catalog owns standalone admission. A sender's alias
+    // snapshot cannot establish that authority on an uninitialized voter.
+    try std.testing.expectError(error.InvalidMetadataSnapshot, restored.snapshotBuilder().installSnapshot(scratch, group, 100, snapshot));
+    try std.testing.expect(try restored.tableByName(a, group, "docs") == null);
+    try restored.replaceStandaloneCatalog(group, 0, &.{}, &.{}, "{}");
     try std.testing.expect(try restored.snapshotBuilder().installSnapshot(scratch, group, 100, snapshot));
     const current = (try restored.tableByName(a, group, "docs")).?;
     defer antfly.metadata.table_manager.freeTable(a, current);
