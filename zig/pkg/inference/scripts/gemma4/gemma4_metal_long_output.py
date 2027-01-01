@@ -1738,10 +1738,6 @@ def collect_rows(
                 raise BenchmarkContractError(
                     f"baseline benchmark reported {draft_field}: {antfly_path}"
                 )
-        if "generate-setup: live whole-model executor skipped" not in antfly_log:
-            raise BenchmarkContractError(
-                f"Antfly did not enter the compiled generation pipeline: {antfly_log_path}"
-            )
         if "gen_debug: executePrefill whole-model fast path" not in antfly_log:
             raise BenchmarkContractError(
                 f"Antfly silently fell back from compiled whole-model prefill: {antfly_log_path}"
@@ -2077,16 +2073,10 @@ def collect_rows(
                 f"Q6_K LM-head routes={q6_rows.group(1)}, expected exactly {requested_tokens}: {antfly_log_path}"
             )
 
-        runtime = _mapping(
-            antfly.get("runtime"), "Antfly runtime counters", antfly_path
-        )
         decoder = _mapping(
             antfly.get("generation_decoder_runtime"),
             "Antfly generation decoder counters",
             antfly_path,
-        )
-        _exact_int(
-            runtime, "decode_greedy_calls", decode_frames, "runtime", antfly_path
         )
         _exact_int(
             decoder,

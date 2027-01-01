@@ -57,7 +57,7 @@ test "compiled backend registry returns enabled compiled backends" {
 
     if (build_options.enable_metal) {
         try std.testing.expect(find(.metal) != null);
-        try std.testing.expectEqual(compiled_backend.ModelRuntimeStrategy.direct_session, find(.metal).?.model_runtime_strategy);
+        try std.testing.expectEqual(compiled_backend.ModelRuntimeStrategy.none, find(.metal).?.model_runtime_strategy);
     } else {
         try std.testing.expect(find(.metal) == null);
     }

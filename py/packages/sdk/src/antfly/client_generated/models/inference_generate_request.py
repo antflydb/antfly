@@ -35,7 +35,8 @@ T = TypeVar("T", bound="InferenceGenerateRequest")
 class InferenceGenerateRequest:
     """
     Attributes:
-        model (str): Name of the generator model from models_dir/generators/ Example: google/gemma-3-1b-it.
+        model (str): Name of the generator model from models_dir/generators/ Example: google/gemma-4-E2B-it-
+            qat-q4_0-gguf.
         messages (list[InferenceChatMessage]): Conversation messages (OpenAI-compatible format). When
             `context_management.checkpoint` is supplied, this array is the active suffix;
             the archived prefix represented by the checkpoint is not resent.

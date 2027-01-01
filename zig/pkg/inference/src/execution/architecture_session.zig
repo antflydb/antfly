@@ -11517,7 +11517,7 @@ test "overlay gpt structural config keeps gguf gemma norm offset" {
 }
 
 test "overlay gpt structural config takes weight tying from gguf" {
-    // Gemma 3 config.json omits tie_word_embeddings, so the HF-derived config says false
+    // A config.json that omits tie_word_embeddings makes the HF-derived config say false
     // while the GGUF (which has no output.weight tensor) says true. Honoring config.json
     // sent the runtime looking for a lm_head.weight that is not in the file.
     var target: gpt_mod.Config = .{ .family = .gemma, .weight_tying = false };
@@ -13484,113 +13484,6 @@ test "owned decoder runtime retains actual Native model across executor and Load
         safety_open = false;
     }
     try std.testing.expect(model_retained);
-}
-
-fn retainedDecoderMetalFixtureSession(a: std.mem.Allocator) !Session {
-    try built.skipUnlessPayload(.gpt);
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
-    var native_weights = NativeData{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
-    defer native_weights.deinitOwned();
-    try @import("testing/decoder.zig").populate(&native_weights);
-    var hosted = GpuHostedData{ .allocator = a, .prefix = "", .lazy_weights = .empty };
-    errdefer @import("../backends/compute_factory.zig").closeMetalWeights(a, &hosted);
-    var iterator = native_weights.resident_weights.iterator();
-    while (iterator.next()) |entry| {
-        const key = try a.dupe(u8, entry.key_ptr.*);
-        errdefer a.free(key);
-        const reference_name = try a.dupe(u8, entry.key_ptr.*);
-        errdefer a.free(reference_name);
-        var value = try Tensor.initFloat32(a, key, entry.value_ptr.tensor.shape, entry.value_ptr.tensor.asFloat32());
-        errdefer value.deinit();
-        try hosted.lazy_weights.put(a, key, .{ .tensor_ref = .{ .name = reference_name }, .host_loaded = .{ .tensor = value } });
-    }
-    try @import("../backends/compute_factory.zig").initializeMetalWeightPrefetch(a, &hosted, false);
-    const owner = try a.create(ArchSession);
-    owner.* = .{ .allocator = a, .arch_config = .{ .gpt = @import("testing/decoder.zig").config() }, .backend_type = .metal, .backend_data = .{ .metal = hosted } };
-    owner.model_lifetime.prepareFinalResources() catch |err| {
-        a.destroy(owner);
-        return err;
-    };
-    return archSessionHandle(owner);
-}
-
-test "owned decoder ModelOutput retains actual Metal model after runtime and LoadedModel destruction" {
-    try built.skipUnlessPayload(.gpt);
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    try writeRetainedDecoderConfig(temporary.dir);
-    const path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", temporary.sub_path[0..] });
-    defer a.free(path);
-    var sessions = @import("../backends/backends.zig").SessionManager.init(a);
-    const model = try retainedDecoderFixtureModel(path, &sessions, try retainedDecoderMetalFixtureSession(a));
-    var model_open = true;
-    defer if (model_open) {
-        model.deinit();
-        a.destroy(model);
-    };
-    const lifetime = model.session.model_lifetime.?;
-    var source_compute = try getComputeBackendWithControl(model.session, a, .{ .native_call_policy = .in_process });
-    var source_compute_open = true;
-    defer if (source_compute_open) source_compute.deinit();
-    const before = lifetime.references.load(.acquire);
-    var executor = (try @import("model_candidate.zig").createSessionExecutor(a, model.session, .{ .kv_dtype = .f16 })).?;
-    var executor_open = true;
-    defer if (executor_open) executor.deinit();
-    var physical = try executor.createRuntime(a);
-    var physical_open = true;
-    defer if (physical_open) physical.deinit();
-    executor.deinit();
-    executor_open = false;
-    const safety = lifetime.retain();
-    var safety_open = true;
-    defer {
-        if (physical_open) {
-            physical.deinit();
-            physical_open = false;
-        }
-        if (safety_open) safety.release();
-    }
-    // The private cached runtime deliberately stores no request token. This
-    // fixture owns the actual Engine, so route its live capability explicitly
-    // through the request rather than trying to reacquire its provider gate.
-    var output = try physical.prefill(a, .{ .execution_control = .{ .native_call_policy = .in_process }, .backend_operation = source_compute.backend.operationToken(), .input_ids = &.{1}, .seq_len = 1, .query_seq_len = 1, .attention_mode = .paged_prefill });
-    var output_open = true;
-    defer if (output_open) output.deinit(a);
-    // Only a published resident output can prove the output-owner contract.
-    // A host fallback cannot substitute for retained device storage here.
-    if (output.device_logits == null and output.prepared_tail == null) return error.MetalRetainedOutputUnexpectedHostFallback;
-    if (output.owner == null) return error.MetalRetainedOutputMissingRuntimeOwner;
-    const retained_model = lifetime.references.load(.acquire) > before + 1;
-    physical.deinit();
-    physical_open = false;
-    source_compute.deinit();
-    source_compute_open = false;
-    model.deinit();
-    a.destroy(model);
-    model_open = false;
-    if (retained_model) {
-        safety.release();
-        safety_open = false;
-    }
-    const owner_before_failed_materialization = output.owner.?.ptr;
-    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, output.hostLogits(failing.allocator()));
-    if (output.owner == null) return error.MetalRetainedOutputLostOwnerOnFailedMaterialization;
-    if (output.owner.?.ptr != owner_before_failed_materialization) return error.MetalRetainedOutputChangedOwnerOnFailedMaterialization;
-    const logits = try output.takeHostLogits(a);
-    defer a.free(logits);
-    try std.testing.expectEqual(@as(usize, 2), logits.len);
-    for (logits) |value| try std.testing.expect(std.math.isFinite(value));
-    output.deinit(a);
-    output_open = false;
-    if (safety_open) {
-        safety.release();
-        safety_open = false;
-    }
-    if (!retained_model) return error.MetalRetainedOutputMissingModelPin;
 }
 
 const WhisperPendingObservationFixture = struct {

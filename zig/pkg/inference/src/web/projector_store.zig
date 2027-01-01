@@ -73,10 +73,6 @@ pub const ProjectorStore = struct {
 
 fn projectorFixtureBytes(allocator: std.mem.Allocator, kind: projector_format_mod.Kind) ![]u8 {
     const metadata: []const gguf_mod.format.MetadataEntry = switch (kind) {
-        .antfly_gemma3 => &[_]gguf_mod.format.MetadataEntry{
-            .{ .key = "general.architecture", .value = .{ .string = "antfly-projector" } },
-            .{ .key = "inference.projector.source_architecture", .value = .{ .string = "gemma3" } },
-        },
         .clip_qwen3vl_image => &[_]gguf_mod.format.MetadataEntry{
             .{ .key = "general.architecture", .value = .{ .string = "clip" } },
             .{ .key = "clip.projector_type", .value = .{ .string = "qwen3vl_merger" } },
@@ -104,20 +100,20 @@ fn projectorFixtureBytes(allocator: std.mem.Allocator, kind: projector_format_mo
     return allocator.dupe(u8, layout.header_bytes);
 }
 
-test "initOwnedBytes detects antfly projector and exposes compat store" {
+test "initOwnedBytes detects a CLIP projector and exposes compat store" {
     const allocator = std.testing.allocator;
-    const bytes = try projectorFixtureBytes(allocator, .antfly_gemma3);
+    const bytes = try projectorFixtureBytes(allocator, .clip_gemma4_image);
     defer allocator.free(bytes);
 
     const store = try ProjectorStore.initOwnedBytes(allocator, "fixture.mmproj.gguf", bytes);
     defer store.deinit();
 
-    try std.testing.expectEqual(projector_format_mod.Kind.antfly_gemma3, store.kind);
+    try std.testing.expectEqual(projector_format_mod.Kind.clip_gemma4_image, store.kind);
     try std.testing.expectEqualStrings("fixture.mmproj.gguf", store.name);
 
     var compat = store.asCompatGgufStore();
     try std.testing.expectEqualStrings("fixture.mmproj.gguf", compat.path.?);
-    try std.testing.expectEqual(projector_format_mod.Kind.antfly_gemma3, projector_format_mod.detectFile(&compat.parsed));
+    try std.testing.expectEqual(projector_format_mod.Kind.clip_gemma4_image, projector_format_mod.detectFile(&compat.parsed));
 }
 
 test "initOwnedBytes rejects unsupported projector metadata" {

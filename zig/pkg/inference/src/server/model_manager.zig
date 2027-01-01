@@ -3951,12 +3951,6 @@ pub const ModelManager = struct {
         self.load_lock.unlock();
     }
 
-    fn canPrewarmBeforeModelPublication(self: *ModelManager) bool {
-        self.lockLoadedModels();
-        defer self.unlockLoadedModels();
-        return modelCacheHasPublicationCapacity(self.loaded.count(), self.max_loaded_models);
-    }
-
     pub fn publicationForRequest(self: *ModelManager, model_dir: []const u8, control: ?InferenceExecutionControl) !?[32]u8 {
         if (control) |active| try active.check();
         const current = try managed_receipt.publicationGeneration(self.allocator, if (control) |active| active.io orelse self.session_manager.io orelse std.Options.debug_io else self.session_manager.io orelse std.Options.debug_io, model_dir);
@@ -5935,14 +5929,6 @@ pub const ModelManager = struct {
         // without exposing a transient loaded generation to other requests.
         if (control) |active| try active.update(.loading_model, 4, 4);
 
-        // Publication performs max-loaded eviction. When the cache is already
-        // full, prewarming first makes the incoming runtime compete with the
-        // still-resident eviction victim and emits a predictable resource
-        // warning. Skip that speculative work; generation prepares the runtime
-        // lazily after publication has reclaimed the victim.
-        if (self.canPrewarmBeforeModelPublication())
-            try model.prewarmWithControl(control);
-
         if (control) |active| try active.check();
         if (!std.meta.eql(model.managed_publication, try managed_receipt.publicationGeneration(self.allocator, sm.io orelse std.Options.debug_io, model_dir))) return error.ModelArtifactsChanging;
         try model.finishPrimaryConstruction();
@@ -6071,10 +6057,6 @@ pub const ModelManager = struct {
         self.allocator.destroy(model);
     }
 };
-
-fn modelCacheHasPublicationCapacity(loaded_count: usize, max_loaded_models: usize) bool {
-    return max_loaded_models == 0 or loaded_count < max_loaded_models;
-}
 
 const ModelLoadCachePolicy = struct {
     managed_publication: ?[32]u8 = null,
@@ -6323,13 +6305,6 @@ fn backendVariantCacheKey(
         );
     }
     return std.fmt.allocPrint(allocator, "{s}\nbackend={s}", .{ model_dir, @tagName(backend) });
-}
-
-test "model prewarm defers while max-loaded eviction is pending" {
-    try std.testing.expect(modelCacheHasPublicationCapacity(10, 0));
-    try std.testing.expect(modelCacheHasPublicationCapacity(0, 1));
-    try std.testing.expect(!modelCacheHasPublicationCapacity(1, 1));
-    try std.testing.expect(!modelCacheHasPublicationCapacity(2, 1));
 }
 
 test "A4B model and load-flight cache keys isolate every load policy field" {
@@ -9020,7 +8995,7 @@ test "native compatibility rejects an unrecognized GGUF projector format" {
     var man = manifest_mod.ModelManifest{
         .allocator = allocator,
         .model_type = .generator,
-        .config_model_arch = try allocator.dupe(u8, "gemma3"),
+        .config_model_arch = try allocator.dupe(u8, "llama"),
         .safetensors_path = try std.fs.path.join(allocator, &.{ root, "model.safetensors" }),
         .gguf_projector_path = try std.fs.path.join(allocator, &.{ root, "mmproj.gguf" }),
     };
@@ -9060,7 +9035,7 @@ test "native compatibility rejects a projector for a different decoder family" {
     var mismatched = manifest_mod.ModelManifest{
         .allocator = allocator,
         .model_type = .generator,
-        .config_model_arch = try allocator.dupe(u8, "gemma3"),
+        .config_model_arch = try allocator.dupe(u8, "llama"),
         .hidden_size = 4,
         .safetensors_path = try std.fs.path.join(allocator, &.{ root, "model.safetensors" }),
         .gguf_projector_path = try std.fs.path.join(allocator, &.{ root, "mmproj.gguf" }),
@@ -10501,7 +10476,7 @@ test "shouldPreferSentencePieceOverride still prefers sentencepiece for multimod
     });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "config.json",
-        .data = "{\n  \"model_type\": \"gemma3\"\n}\n",
+        .data = "{\n  \"model_type\": \"gemma4\"\n}\n",
     });
 
     var man = manifest_mod.ModelManifest{ .allocator = allocator };
@@ -10568,75 +10543,6 @@ test "sentencepiece tokenizer is owned before added-token failure" {
     };
 
     try std.testing.expectError(error.SyntaxError, Harness.run(allocator, dir_path, man));
-}
-
-test "loadSentencePieceAddedTokens overlays gemma special tokens from tokenizer json" {
-    const allocator = std.testing.allocator;
-    const model_dir = "models/google/gemma-3-4b-it";
-    if (!c_file.fileExistsInDir(allocator, model_dir, "tokenizer.model")) return error.SkipZigTest;
-    if (!c_file.fileExistsInDir(allocator, model_dir, "tokenizer.json")) return error.SkipZigTest;
-
-    const sp_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.model", .{model_dir});
-    defer allocator.free(sp_path);
-    var sp = try sentencepiece.Processor.initFromPath(allocator, sp_path);
-    defer sp.deinit();
-
-    try loadSentencePieceAddedTokens(model_dir, allocator, &sp);
-    try std.testing.expectEqual(@as(?i32, 105), sp.piece_map.get("<start_of_turn>"));
-    try std.testing.expectEqual(@as(?i32, 262144), sp.extra_reserved_map.get("<image_soft_token>"));
-    try std.testing.expectEqual("<start_of_turn>".len, sp.special_matcher.findPrefixLen("<start_of_turn>"));
-
-    const encoded = try sp.tokenizer().encodeForGenerationConfigured(allocator, "<start_of_turn>", 16, false);
-    defer {
-        var encoded_mut = encoded;
-        encoded_mut.deinit();
-    }
-    var found = false;
-    for (encoded.ids[0..encoded.attention_mask.len], 0..) |id, idx| {
-        if (encoded.attention_mask[idx] == 0) break;
-        if (id == 105) {
-            found = true;
-            break;
-        }
-    }
-    try std.testing.expect(found);
-}
-
-test "gemma sentencepiece prompt parity against hf tokenizer" {
-    const allocator = std.testing.allocator;
-    const model_dir = "models/google/gemma-3-4b-it";
-    if (!c_file.fileExistsInDir(allocator, model_dir, "tokenizer.model")) return error.SkipZigTest;
-    if (!c_file.fileExistsInDir(allocator, model_dir, "tokenizer.json")) return error.SkipZigTest;
-
-    const prompt =
-        "<bos><start_of_turn>user\n" ++
-        "<start_of_image>Describe this image.<end_of_turn>\n" ++
-        "<start_of_turn>model\n";
-
-    const sp_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.model", .{model_dir});
-    defer allocator.free(sp_path);
-    var sp = try sentencepiece.Processor.initFromPath(allocator, sp_path);
-    defer sp.deinit();
-    try loadSentencePieceAddedTokens(model_dir, allocator, &sp);
-
-    const tokenizer_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{model_dir});
-    defer allocator.free(tokenizer_path);
-    const tokenizer_bytes = try c_file.readFile(allocator, tokenizer_path);
-    defer allocator.free(tokenizer_bytes);
-    var hf = try hf_tokenizer.HfTokenizer.loadFromBytes(allocator, tokenizer_bytes);
-    defer hf.deinitSelf();
-
-    var sp_encoded = try sp.tokenizer().encodeForGenerationConfigured(allocator, prompt, 512, false);
-    defer sp_encoded.deinit();
-    var hf_encoded = try hf.tokenizer().encodeForGenerationConfigured(allocator, prompt, 512, false);
-    defer hf_encoded.deinit();
-
-    var sp_count: usize = 0;
-    while (sp_count < sp_encoded.attention_mask.len and sp_encoded.attention_mask[sp_count] != 0) : (sp_count += 1) {}
-    var hf_count: usize = 0;
-    while (hf_count < hf_encoded.attention_mask.len and hf_encoded.attention_mask[hf_count] != 0) : (hf_count += 1) {}
-    try std.testing.expectEqual(sp_count, hf_count);
-    try std.testing.expectEqualSlices(i32, sp_encoded.ids[0..sp_count], hf_encoded.ids[0..hf_count]);
 }
 
 fn writeTinyDebertaEncoderGgufForModelManagerTest(
@@ -10760,7 +10666,6 @@ fn writeTinyHeadGgufWithTensorTypeForModelManagerTest(
 }
 
 const TestProjectorKind = enum {
-    gemma3,
     gemma4_image,
 };
 
@@ -10771,11 +10676,6 @@ fn writeTinyProjectorGgufForModelManagerTest(
     kind: TestProjectorKind,
 ) !void {
     const metadata: []const gguf_format.MetadataEntry = switch (kind) {
-        .gemma3 => &[_]gguf_format.MetadataEntry{
-            .{ .key = "general.architecture", .value = .{ .string = "antfly-projector" } },
-            .{ .key = "inference.projector.source_architecture", .value = .{ .string = "gemma3" } },
-            .{ .key = "general.alignment", .value = .{ .u32 = @intCast(gguf_format.default_alignment) } },
-        },
         .gemma4_image => &[_]gguf_format.MetadataEntry{
             .{ .key = "general.architecture", .value = .{ .string = "clip" } },
             .{ .key = "clip.vision.projector_type", .value = .{ .string = "gemma4uv" } },

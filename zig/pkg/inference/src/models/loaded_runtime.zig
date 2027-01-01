@@ -724,35 +724,6 @@ pub const Runtime = struct {
         return model;
     }
 
-    pub fn prewarmWithControl(self: *Runtime, control: ?InferenceExecutionControl) !void {
-        const qualification = @import("memorilla_qualification.zig");
-        if (self.manifest.memorilla_profile) |profile| {
-            if (qualification.researchBf16Matrices() or qualification.metalQ4Decoder(profile)) return;
-        }
-        if (comptime !@import("build_options").enable_metal) return;
-        const session = self.session;
-        if (@import("../execution/model_candidate.zig").prefersSpecializedSession(session)) {
-            if (session_factory.getGptConfig(session)) |gpt_config| {
-                if (graph_mod.metal_executor.supportsSession(session)) {
-                    _ = graph_mod.metal_executor.prewarmSharedDecoderRuntimeWithControl(self.allocator, session, gpt_config, control) catch |err| {
-                        if (control) |active| try active.check();
-                        switch (err) {
-                            error.Canceled,
-                            error.Cancelled,
-                            error.Timeout,
-                            error.ProcessIsolationRequired,
-                            error.HardCancellationWatchdogNotStarted,
-                            error.InferenceWorkerShuttingDown,
-                            => return err,
-                            else => {},
-                        }
-                        std.log.warn("metal decoder-runtime prewarm failed for {s}: {s}", .{ self.model_dir, @errorName(err) });
-                    };
-                }
-            }
-        }
-    }
-
     const PrimaryConstruction = struct {
         io: std.Io,
         publication: @import("../registry/publication_lease.zig").Lease,

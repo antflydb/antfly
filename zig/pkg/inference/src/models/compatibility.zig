@@ -400,13 +400,13 @@ fn assessGenerator(
         );
     }
 
+    if (stringIn(architecture, &.{ "gemma", "gemma2", "gemma3", "gemma3_text" })) {
+        return makeIncompatible(architecture, .unknown_architecture, "Gemma 1, 2 and 3 are not supported; use Gemma 4");
+    }
+
     if (stringIn(architecture, &.{
         "llama",
         "qwen3",
-        "gemma",
-        "gemma2",
-        "gemma3",
-        "gemma3_text",
         "gemma4",
         "gemma4_text",
         "gemma4_assistant",
@@ -571,6 +571,18 @@ test "known unsafe generators cannot be enabled by unknown opt in" {
     const result = assess(&man, "deepseek4");
     try std.testing.expectEqual(Level.incompatible, result.level);
     try std.testing.expect(!result.allowed(true));
+}
+
+test "Gemma 1, 2 and 3 are refused as unsupported architectures" {
+    var man = manifest_mod.ModelManifest{ .allocator = std.testing.allocator };
+    man.model_type = .generator;
+    for ([_][]const u8{ "gemma", "gemma2", "gemma3", "gemma3_text" }) |architecture| {
+        const result = assess(&man, architecture);
+        try std.testing.expectEqual(Level.incompatible, result.level);
+        try std.testing.expectEqual(Code.unknown_architecture, result.code);
+        try std.testing.expect(!result.allowed(true));
+    }
+    try std.testing.expectEqual(Level.compatible, assess(&man, "gemma4").level);
 }
 
 test "artifact architecture remains authoritative over a supported sidecar family" {

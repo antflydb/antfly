@@ -588,7 +588,7 @@ reduce to the capability or preset they defaulted to:
 | (d) dead names | about 15 | deleted |
 | (a) diagnostics | 113 | kept (list below) |
 | Not environment variables | 21 | kept: `QUANT_FORMAT_*`, `GENERATED_QUANT_EPILOGUE_*`, JIT slot names, `DEPLOYMENT_TARGET`, test fixtures |
-| Out of scope | 77 | kept: the whole-model route and live executor (`decoder_*_runtime.zig`, `gemma4_runtime.zig`, `graph/metal_executor.zig`, `native_generate.zig`'s live-executor switches, `DISABLE_LIVE_WHOLE_MODEL_EXECUTOR`), and the A4B residency and schedule switches (`*A4B*`, `RESIDENCY_KEEP_ALIVE_S`) A4B still uses. These go when the whole-model route is deleted. |
+| Out of scope | 77 | kept then: the whole-model route and live executor (`decoder_*_runtime.zig`, `gemma4_runtime.zig`, `graph/metal_executor.zig`, `native_generate.zig`'s live-executor switches, `DISABLE_LIVE_WHOLE_MODEL_EXECUTOR`), and the A4B residency and schedule switches (`*A4B*`, `RESIDENCY_KEEP_ALIVE_S`) A4B still uses. The live executor and its switches went on 2027-01-01 ("The Metal live whole-model executor is deleted" below); `ANTFLY_METAL_PREFILL_TRACE` and `ANTFLY_METAL_PREPARE_TRACE` stay as diagnostics other runtimes read. |
 | Measured | 5 | see below |
 
 In total, 525 of the 737 literals are gone from the source. The split between
@@ -19980,7 +19980,8 @@ its cosine deficit.
 - Image size as a plan bound (`setArenaScope` with bucketed row bounds) once
   that lands on plan-2106, measured just above bucket edges.
 - Gemma 4, EmbeddingGemma 2 and DiffusionGemma towers onto the block (a
-  separate agent, started), then Qwen3-VL's DeepStack towers and Gemma 3.
+  separate agent, started), then Qwen3-VL's DeepStack towers (Gemma 3's
+  tower went with Gemma 3 support).
 - Metal BF16 attention tiles for the block (lib/tile `simd_rows` d64 landed
   on plan-2106-tilemove), segment masks for packed images.
 
@@ -22377,7 +22378,7 @@ and replaces `decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings`.
 - `gpt.plainKvPrefill` takes a `PlainKvPrefillInput`: either token ids, or
   a chunk of the prompt's assembled rows. Those rows are the text embeddings
   with the projected image, video or audio rows already in place
-  (`gemma3_mm.PreparedPrompt.input_embeddings`), plus each row's per-layer
+  (`media_prompt.PreparedPrompt.input_embeddings`), plus each row's per-layer
   embedding id. A model without per-layer embeddings ignores the ids.
 - `plannedPrefillChunk` slices the chunk's rows and adopts them under one
   role (`gpt-plain-prefill-rows`). Equal chunks of any prompt therefore
@@ -27403,6 +27404,78 @@ length. Decode and texts are the same.
 
 All planned. Decode remains 2 to 4% behind llama.cpp this session. Per-kernel
 attribution is left to the successor.
+
+## The Metal live whole-model executor is deleted, and Gemma 1, 2 and 3 with it, 2027-01-01
+
+Branch plan-2106-gemma-metal-exec. What reached the old non-plan executor
+(`graph/metal_executor.zig`) and where it goes now:
+
+| Caller | Before | After |
+| --- | --- | --- |
+| Gemma checkpoints other than E2B, E4B and 26B-A4B (31B dense; Gemma 1 to 3) on Metal, CLI and server | live executor (`liveExecutorServes`) | 31B: planned steps (`plannedStepsRequested` now asks for every Gemma 4 layout `gpt.plainKvServes` serves on Metal). Gemma 1 to 3: refused at load |
+| `--mode compiled --compiled-target whole_model` (CLI), `compiled_partition_backend=metal` (server): Qwen3, Qwen3-VL, llama | live executor through `compiled_metal`'s whole-model runtime | the eager pipeline's planned route: `GenerationRoute.select` and `parseGenerateBackendSelection` turn the Metal whole-model target into the default route. `compiled_metal` keeps only its partition executors |
+| `createSessionExecutor` on a Metal session (`gemma4_logits`, `bench/unified_execution`, tests) | the executor where it supported the session | the generic live executor (`execution/live_model_executor.zig`) |
+| Server model load | `prewarmSharedDecoderRuntime` for executor sessions | nothing (the planned route prepares what it uses) |
+
+Deleted with it: the CLI and server live-executor branches and their
+re-admission fallback, the load-time decoder-runtime prewarm, the gated,
+tail and RMS runtime entry points only the executor called
+(`forwardResidentSampledToken`, `preplanPrefillFrame`,
+`prewarmPleTokenEmbedding`, `forwardSampledTokenPipelinedArm/Step`,
+`pipelinedAwaitToken` and their helpers), the `metal_runtime` family
+forwards behind them, and the switches
+`ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR`,
+`ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR`,
+`ANTFLY_METAL_DISABLE_DECODER_RUNTIME_EXECUTOR`,
+`ANTFLY_METAL_PREFILL_DIRECT_AFTER_PREPARE`,
+`ANTFLY_METAL_DISABLE_DEVICE_KV_RESERVE`, `ANTFLY_METAL_EXECUTOR_REUSE_PROBE`
+and `ANTFLY_METAL_TEACHER_FORCE_TOKEN_IDS` (teacher forcing was wired only
+into the executor). `tryBackendOwnedSampledToken` and
+`pipelinedCancelPending` stay: the eager pending and sampled decode call
+them. The CLI's JSON timing line loses its `runtime` object (executor-only
+counters); the Gemma 4 benchmark scripts no longer check it or the
+`live whole-model executor skipped` marker.
+
+`gemma4_logits` (the teacher-forced A4B prefill-logits dump for KL
+divergence) is deleted rather than moved. It had already lost its executor:
+`supportsSession` declined qualified A4B checkpoints, so it ran the generic
+live executor, and its `--grouped-flash` setter only accepted the deleted
+executor's runtime. Moving it to plans needs an all-row-logits planned
+prefill, which does not exist. `kl_divergence.py` still reads the
+`G4LOGIT1` files earlier runs wrote.
+
+Gemma 1, 2 and 3 are removed on every backend (nothing used them). Their
+model types no longer map to a family; load returns
+`UnsupportedModelArchitecture` for them (HF `model_type` and GGUF
+`general.architecture`) and compatibility reports them incompatible. They
+had no decode path of their own, so what went is the Gemma 3 image path
+(SigLIP tower, the `antfly-projector` format and its patch encoder), the GGUF
+export's `antfly-projector` synthesis and `--projector-format` option (a
+multimodal export now needs its companion CLIP projector), and the WASM
+Gemma 3 vision and multimodal exports with their browser paths. The media
+prompt container Gemma 4 media and Qwen 3.5 images share moved to
+`pipelines/media_prompt.zig`.
+
+Output check (Debug, stinkbug, M4 Max; 48 greedy tokens with EOS ignored, one
+short prompt; the old binary is the parent commit 82934202e2):
+
+| Model (Metal) | Old: `--mode compiled --compiled-target whole_model` (live executor) | Old: default route (planned) | New: same whole-model command (planned) | New: default route (planned) |
+| --- | --- | --- | --- | --- |
+| SmolLM2-135M-Instruct (llama, BF16 safetensors) | wrong: 10 of 48 ids match, first difference at token 2 | 48 of 48 | 48 of 48 | reference |
+| Qwen3-0.6B Q4_K_M | 48 of 48 | 48 of 48 | 48 of 48 | reference |
+| Qwen3-VL-2B Q4_K_M, text prompt | failed: `MissingCompiledModelRuntime` | 48 of 48 | 48 of 48 | reference |
+| Qwen3-VL-2B Q4_K_M, one JPEG | failed: `MissingCompiledModelRuntime` | 48 of 48 | 48 of 48 | reference |
+
+The planned SmolLM2 ids also equal the native CPU backend's 48 ids, so the
+old executor's llama output was the wrong one. Both binaries are Debug
+`dev-cli` builds with a local, uncommitted `--whole-model` flag that forwards
+the compiled whole-model arguments (the dev CLI does not pass `--mode`).
+
+Gemma 4 31B dense does not fit any Metal host's disk now, so it is verified
+only by unit tests (`plannedStepsRequested` and `plainKvServes` for the dense
+layout); its planned route is the E2B/E4B plain-KV step without shared KV.
+No speed work was done for these models.
+
 
 ## Gemma 4 on Metal: the prefill grid by shape, served memory at depth, the greedy head on E2B, 2027-01-01
 

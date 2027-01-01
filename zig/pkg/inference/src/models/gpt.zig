@@ -1468,7 +1468,7 @@ fn parseBackboneGgufMetadata(view: gguf_metadata.View, arch: []const u8, family:
     };
     applyFamilyDefaults(&config);
     if (config.family == .gemma) {
-        // llama.cpp's Gemma/Gemma3 GGUF conversion already bakes the RMSNorm
+        // llama.cpp's Gemma GGUF conversion already bakes the RMSNorm
         // +1 shift into *.norm.weight tensors, so native runtime should not
         // apply the HF safetensors-time offset again.
         config.norm_weight_offset = 0.0;
@@ -1903,10 +1903,8 @@ pub fn detectFamily(model_type: []const u8) ModelFamily {
         // GGUF is recognized, which left the whole deepseek_v4 implementation
         // unreachable from the format it was written for.
         .{ "deepseek4", ModelFamily.deepseek_v4 },
-        .{ "gemma", ModelFamily.gemma },
-        .{ "gemma2", ModelFamily.gemma },
-        .{ "gemma3", ModelFamily.gemma },
-        .{ "gemma3_text", ModelFamily.gemma },
+        // Gemma 1, 2 and 3 ("gemma", "gemma2", "gemma3", "gemma3_text") are
+        // not supported and stay unrecognized.
         .{ "gemma4", ModelFamily.gemma },
         .{ "gemma4_text", ModelFamily.gemma },
         .{ "gemma4_unified", ModelFamily.gemma },
@@ -2017,6 +2015,15 @@ fn applyFamilyDefaults(config: *Config) void {
 }
 
 /// Detect if a model_type string is a decoder-only generative model.
+/// Gemma 1, 2 and 3 model types (HF `model_type` or GGUF
+/// `general.architecture`), which load refuses as unsupported.
+pub fn isUnsupportedGemmaModelType(model_type: []const u8) bool {
+    for ([_][]const u8{ "gemma", "gemma2", "gemma3", "gemma3_text" }) |name| {
+        if (std.mem.eql(u8, model_type, name)) return true;
+    }
+    return false;
+}
+
 pub fn isGenerativeModel(model_type: []const u8) bool {
     if (std.mem.eql(u8, model_type, "jina_embeddings_v5")) return false;
     return detectFamily(model_type) != .other;
@@ -2312,122 +2319,6 @@ test "parse jina embeddings v5 config as qwen3 backbone" {
     try std.testing.expectEqual(PositionEncoding.rope, config.position_encoding);
     try std.testing.expectApproxEqAbs(@as(f32, 3_500_000.0), config.rope_theta, 1.0);
     try std.testing.expect(config.weight_tying);
-}
-
-test "parse gemma3 multimodal config" {
-    try built_architectures.skipUnless(.gpt);
-    const allocator = std.testing.allocator;
-    const json =
-        \\{
-        \\  "model_type": "gemma3",
-        \\  "image_token_index": 262144,
-        \\  "boi_token_index": 255999,
-        \\  "eoi_token_index": 256000,
-        \\  "mm_tokens_per_image": 256,
-        \\  "text_config": {
-        \\    "hidden_size": 2560,
-        \\    "num_hidden_layers": 34,
-        \\    "num_attention_heads": 8,
-        \\    "intermediate_size": 10240
-        \\  },
-        \\  "vision_config": {
-        \\    "hidden_size": 1152,
-        \\    "num_hidden_layers": 27,
-        \\    "num_attention_heads": 16,
-        \\    "intermediate_size": 4304,
-        \\    "image_size": 896,
-        \\    "patch_size": 14
-        \\  }
-        \\}
-    ;
-    const config = try parseConfig(allocator, json);
-    try std.testing.expectEqual(ModelFamily.gemma, config.family);
-    try std.testing.expect(!config.usesGemma4Channels());
-    try std.testing.expectEqual(@as(i32, 262144), config.image_token_index);
-    try std.testing.expectEqual(@as(i32, 255999), config.boi_token_index);
-    try std.testing.expectEqual(@as(i32, 256000), config.eoi_token_index);
-    try std.testing.expectEqual(@as(u32, 256), config.mm_tokens_per_image);
-    try std.testing.expectEqual(@as(u32, 1152), config.vision_hidden_size);
-    try std.testing.expectEqual(@as(u32, 27), config.vision_num_hidden_layers);
-    try std.testing.expectEqual(@as(u32, 16), config.vision_num_attention_heads);
-    try std.testing.expectEqual(@as(u32, 4304), config.vision_intermediate_size);
-    try std.testing.expectEqual(@as(u32, 896), config.vision_image_size);
-    try std.testing.expectEqual(@as(u32, 14), config.vision_patch_size);
-    try std.testing.expect(config.isMultimodal());
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), config.norm_weight_offset, 1e-6);
-}
-
-test "parse gemma3 sliding rope defaults" {
-    try built_architectures.skipUnless(.gpt);
-    const allocator = std.testing.allocator;
-    const json =
-        \\{
-        \\  "model_type": "gemma3",
-        \\  "text_config": {
-        \\    "hidden_size": 2560,
-        \\    "num_hidden_layers": 34,
-        \\    "num_attention_heads": 8,
-        \\    "intermediate_size": 10240,
-        \\    "sliding_window": 1024
-        \\  }
-        \\}
-    ;
-    const config = try parseConfig(allocator, json);
-    try std.testing.expectApproxEqAbs(@as(f32, 1_000_000.0), config.rope_theta, 1e-3);
-    try std.testing.expectApproxEqAbs(@as(f32, 10_000.0), config.rope_local_theta, 1e-3);
-    try std.testing.expect(config.layerUsesSlidingAttention(0));
-    try std.testing.expect(config.layerUsesSlidingAttention(4));
-    try std.testing.expect(!config.layerUsesSlidingAttention(5));
-    try std.testing.expectApproxEqAbs(@as(f32, 10_000.0), config.layerRopeTheta(0), 1e-3);
-    try std.testing.expectApproxEqAbs(@as(f32, 1_000_000.0), config.layerRopeTheta(5), 1e-3);
-}
-
-test "parse functiongemma gemma3_text config" {
-    try built_architectures.skipUnless(.gpt);
-    const allocator = std.testing.allocator;
-    const json =
-        \\{
-        \\  "model_type": "gemma3_text",
-        \\  "hidden_size": 640,
-        \\  "num_hidden_layers": 18,
-        \\  "num_attention_heads": 4,
-        \\  "num_key_value_heads": 1,
-        \\  "intermediate_size": 2048,
-        \\  "vocab_size": 262144,
-        \\  "sliding_window": 512,
-        \\  "rope_theta": 1000000.0,
-        \\  "rms_norm_eps": 0.000001
-        \\}
-    ;
-    const config = try parseConfig(allocator, json);
-    try std.testing.expectEqual(ModelFamily.gemma, config.family);
-    try std.testing.expect(!config.usesGemma4Channels());
-    try std.testing.expectEqual(@as(u32, 18), config.num_hidden_layers);
-    try std.testing.expectEqual(@as(u32, 4), config.num_attention_heads);
-    try std.testing.expectEqual(@as(u32, 1), config.num_key_value_heads);
-}
-
-test "parse gemma3 ignores generic linear rope freq scaling factor" {
-    try built_architectures.skipUnless(.gpt);
-    const allocator = std.testing.allocator;
-    const json =
-        \\{
-        \\  "model_type": "gemma3",
-        \\  "text_config": {
-        \\    "hidden_size": 2560,
-        \\    "num_hidden_layers": 34,
-        \\    "num_attention_heads": 8,
-        \\    "intermediate_size": 10240,
-        \\    "sliding_window": 1024,
-        \\    "rope_scaling": {
-        \\      "rope_type": "linear",
-        \\      "factor": 8.0
-        \\    }
-        \\  }
-        \\}
-    ;
-    const config = try parseConfig(allocator, json);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), config.rope_freq_scale, 1e-6);
 }
 
 test "parse mixtral config" {
@@ -2811,7 +2702,7 @@ test "parse gguf metadata for mixtral config" {
     try std.testing.expect(config.usesMoe());
 }
 
-test "parse gguf metadata for gemma ignores generic rope scaling factor" {
+test "parse gguf metadata for gemma4 ignores generic rope scaling factor" {
     try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var data = std.ArrayListUnmanaged(u8).empty;
@@ -2822,17 +2713,17 @@ test "parse gguf metadata for gemma ignores generic rope scaling factor" {
     try appendLe(u64, allocator, &data, 0);
     try appendLe(u64, allocator, &data, 10);
 
-    try appendMetadataString(allocator, &data, "general.architecture", "gemma");
-    try appendMetadataU32(allocator, &data, "gemma.embedding_length", 2560);
-    try appendMetadataU32(allocator, &data, "gemma.block_count", 34);
-    try appendMetadataU32(allocator, &data, "gemma.attention.head_count", 8);
-    try appendMetadataU32(allocator, &data, "gemma.attention.head_count_kv", 4);
-    try appendMetadataU32(allocator, &data, "gemma.feed_forward_length", 10240);
-    try appendMetadataU32(allocator, &data, "gemma.context_length", 32768);
-    try appendMetadataU32(allocator, &data, "gemma.attention.sliding_window", 1024);
-    try appendMetadataF32(allocator, &data, "gemma.rope.freq_base", 1000000.0);
-    try appendMetadataF32(allocator, &data, "gemma.rope.scaling.factor", 8.0);
-    try appendMetadataF32(allocator, &data, "gemma.attention.layer_norm_rms_epsilon", 0.000001);
+    try appendMetadataString(allocator, &data, "general.architecture", "gemma4");
+    try appendMetadataU32(allocator, &data, "gemma4.embedding_length", 2560);
+    try appendMetadataU32(allocator, &data, "gemma4.block_count", 34);
+    try appendMetadataU32(allocator, &data, "gemma4.attention.head_count", 8);
+    try appendMetadataU32(allocator, &data, "gemma4.attention.head_count_kv", 4);
+    try appendMetadataU32(allocator, &data, "gemma4.feed_forward_length", 10240);
+    try appendMetadataU32(allocator, &data, "gemma4.context_length", 32768);
+    try appendMetadataU32(allocator, &data, "gemma4.attention.sliding_window", 1024);
+    try appendMetadataF32(allocator, &data, "gemma4.rope.freq_base", 1000000.0);
+    try appendMetadataF32(allocator, &data, "gemma4.rope.scaling.factor", 8.0);
+    try appendMetadataF32(allocator, &data, "gemma4.attention.layer_norm_rms_epsilon", 0.000001);
 
     var parsed = try @import("../gguf/format.zig").parse(allocator, data.items);
     defer parsed.deinit(allocator);
@@ -2841,6 +2732,16 @@ test "parse gguf metadata for gemma ignores generic rope scaling factor" {
     const config = parseGgufMetadata(view).?;
     try std.testing.expectEqual(ModelFamily.gemma, config.family);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), config.rope_freq_scale, 1e-6);
+}
+
+test "Gemma 1, 2 and 3 model types are not recognized" {
+    for ([_][]const u8{ "gemma", "gemma2", "gemma3", "gemma3_text" }) |model_type| {
+        try std.testing.expectEqual(ModelFamily.other, detectFamily(model_type));
+        try std.testing.expect(!isGenerativeModel(model_type));
+        try std.testing.expect(isUnsupportedGemmaModelType(model_type));
+    }
+    try std.testing.expect(!isUnsupportedGemmaModelType("gemma4"));
+    try std.testing.expectEqual(ModelFamily.gemma, detectFamily("gemma4"));
 }
 
 test "parse gemma4 config with shared kv and per-layer gqa" {
