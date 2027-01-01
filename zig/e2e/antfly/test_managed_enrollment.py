@@ -1276,12 +1276,22 @@ def _startup_admission_refused(error):
         return False
     read = "A consistent SQL statement read is temporarily unavailable."
     command = "The metadata group could not admit the SQL command."
-    return primary.strip() in {
-        read,
-        read + " Retry the complete statement after a bounded delay.",
-        command,
-        command + " No SQL statement was executed. Retry after a bounded delay.",
-    }
+    busy = "The database was busy with competing work; the statement was not applied."
+    # Direct quorum loss has a different SQLSTATE from a login settings
+    # read or a command refused before proposal. libpq may drop SQLSTATE
+    # during startup, but a supplied one must match the entire diagnostic.
+    retry = " Retry the complete statement after a bounded delay."
+    refused = " No SQL statement was executed. Retry after a bounded delay."
+    expected = {
+        "The database is temporarily unavailable for new connections.": "57P03",
+        read: "53300",
+        read + retry: "53300",
+        command: "53300",
+        command + refused: "53300",
+        busy: "55P03",
+        busy + retry: "55P03",
+    }.get(primary.strip())
+    return expected is not None and error.sqlstate in (None, expected)
 
 
 def _connect_after_publication(connect, *args):
@@ -1298,8 +1308,8 @@ def _connect_after_publication(connect, *args):
         except psycopg.OperationalError as exc:
             timed_out = (
                 isinstance(exc, psycopg.errors.ConnectionTimeout)
-                and "ERROR:" not in str(exc)
-                and "DETAIL:" not in str(exc)
+                and exc.sqlstate is None
+                and str(exc).strip() in ("", "connection timeout expired")
             )
             if not (timed_out or _startup_admission_refused(exc)):
                 raise
@@ -1313,38 +1323,66 @@ def _connect_after_publication(connect, *args):
 
 
 @pytest.mark.parametrize(
-    "diagnostic",
+    ("diagnostic", "sqlstate"),
     [
-        None,
-        "A consistent SQL statement read is temporarily unavailable.",
-        "The metadata group could not admit the SQL command.",
-        "A consistent SQL statement read is temporarily unavailable. "
-        "Retry the complete statement after a bounded delay.",
-        "The metadata group could not admit the SQL command. "
-        "No SQL statement was executed. Retry after a bounded delay.",
+        (None, None),
+        ("The database is temporarily unavailable for new connections.", "57P03"),
+        ("A consistent SQL statement read is temporarily unavailable.", "53300"),
+        ("The metadata group could not admit the SQL command.", "53300"),
+        (
+            "A consistent SQL statement read is temporarily unavailable. "
+            "Retry the complete statement after a bounded delay.",
+            "53300",
+        ),
+        (
+            "The metadata group could not admit the SQL command. "
+            "No SQL statement was executed. Retry after a bounded delay.",
+            "53300",
+        ),
+        (
+            "The database was busy with competing work; the statement was not applied.",
+            "55P03",
+        ),
+        (
+            "The database was busy with competing work; the statement was not applied. "
+            "Retry the complete statement after a bounded delay.",
+            "55P03",
+        ),
     ],
 )
 def test_managed_pgwire_startup_retries_only_before_a_session_exists(
-    monkeypatch, diagnostic
+    monkeypatch, diagnostic, sqlstate
 ):
     psycopg = pytest.importorskip("psycopg")
     connection = object()
-    refusal = (
-        psycopg.errors.ConnectionTimeout()
-        if diagnostic is None
-        else psycopg.OperationalError(
+    if diagnostic is None:
+        refusals = [psycopg.errors.ConnectionTimeout("connection timeout expired")]
+    else:
+        message = (
             'connection failed: connection to server at "127.0.0.1", port 5000 failed: '
             f'ERROR:  {diagnostic}\nDETAIL:  {{"retryable":true}}'
         )
-    )
-    connect = Mock(side_effect=[refusal, connection])
-    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 135, 135.25]))
+        refusals = [
+            psycopg.OperationalError(message),
+            psycopg.errors.lookup(sqlstate)(message),
+        ]
     monkeypatch.setattr(time, "sleep", Mock())
-    assert _connect_after_publication(connect, 1) is connection
-    assert connect.call_args_list == [
-        call(1, connect_timeout=35),
-        call(1, connect_timeout=9),
-    ]
+    for refusal in refusals:
+        connect = Mock(side_effect=[refusal, connection])
+        monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 135, 135.25]))
+        assert _connect_after_publication(connect, 1) is connection
+        assert connect.call_args_list == [
+            call(1, connect_timeout=35),
+            call(1, connect_timeout=9),
+        ]
+    if diagnostic is not None:
+        for conflict in ("40003", "53300" if sqlstate != "53300" else "57P03"):
+            failure = psycopg.errors.lookup(conflict)(message)
+            connect = Mock(side_effect=[failure, connection])
+            monkeypatch.setattr(time, "monotonic", Mock(return_value=100))
+            with pytest.raises(type(failure)):
+                _connect_after_publication(connect, 1)
+            connect.assert_called_once_with(1, connect_timeout=35)
 
 
 @pytest.mark.parametrize(
@@ -1363,6 +1401,10 @@ def test_managed_pgwire_startup_retries_only_before_a_session_exists(
         'DETAIL:  {"retryable":true}\nDETAIL:  {"transaction_id":"pending"}',
         "ERROR:  The metadata group could not admit the SQL command. "
         'Reconcile the supplied enrollment receipt.\nDETAIL:  {"retryable":true}',
+        "ERROR:  The database is temporarily unavailable for new connections.\n"
+        'DETAIL:  {"retryable":true,"transaction_id":"pending"}',
+        "ERROR:  The database was busy with competing work; the statement was not applied.\n"
+        'DETAIL:  {"retryable":false}',
     ],
 )
 def test_managed_pgwire_startup_propagates_unproven_refusals(diagnostic):
@@ -1376,21 +1418,26 @@ def test_managed_pgwire_startup_propagates_unproven_refusals(diagnostic):
 
 
 @pytest.mark.parametrize(
-    "elapsed,diagnostic",
+    "elapsed,diagnostic,sqlstate",
     [
-        (43, "connection timeout expired"),
+        (43, "connection timeout expired", None),
+        (1, "connection timeout expired", "40003"),
+        (1, "connection timeout expired\ntransaction receipt", None),
         # A timeout class cannot override an explicit server diagnostic.
         (
             1,
             'ERROR:  The connection enrollment outcome is unknown.\nDETAIL:  {"retryable":false}',
+            None,
         ),
     ],
 )
 def test_managed_pgwire_startup_does_not_extend_connection_budget(
-    monkeypatch, elapsed, diagnostic
+    monkeypatch, elapsed, diagnostic, sqlstate
 ):
     psycopg = pytest.importorskip("psycopg")
-    connect = Mock(side_effect=psycopg.errors.ConnectionTimeout(diagnostic))
+    failure = psycopg.errors.ConnectionTimeout(diagnostic)
+    failure.sqlstate = sqlstate
+    connect = Mock(side_effect=failure)
     monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 100 + elapsed]))
     delay = Mock()
     monkeypatch.setattr(time, "sleep", delay)
