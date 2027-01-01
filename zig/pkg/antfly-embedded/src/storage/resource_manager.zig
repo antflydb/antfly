@@ -2256,7 +2256,12 @@ pub const ResourceManager = struct {
     /// never runs reclaimers or publishes a foreground write deadline.
     pub fn noteDenseReplayAdvance(self: *ResourceManager, through: u64, target: u64) void {
         if (!self.post_replay_reclaim or !self.post_ingest_reclaim or target == 0 or through < target) return;
-        _ = self.replay_trim_epoch.fetchMax(self.quietWindowNowNs(), .release);
+        // A foreground write publishes a future quiet deadline. If
+        // replay catches up inside that window, coalesce with that deadline
+        // so the idle worker still sees the catch-up pass. A later write
+        // must supersede the pass, so sample the deadline first.
+        const write = self.foreground_write_quiet_until_ns.load(.acquire);
+        _ = self.replay_trim_epoch.fetchMax(@max(write, self.quietWindowNowNs()), .release);
     }
 
     fn trimEpoch(self: *const ResourceManager) u64 {
@@ -7567,8 +7572,21 @@ test "post-ingest trim shares one cold block budget across idle and active servi
     defer manager.unregisterReclaimer(key);
     manager.observeUsage(.lsm_block_table_cache, &owner.bytes, 16 * step);
     defer manager.observeUsage(.lsm_block_table_cache, &owner.bytes, 0);
+    // Simulate replay completing inside the last write's quiet window.
+    // Only the pending deadline matters, so leave enough room for slow CI.
+    const deadline = manager.quietWindowNowNs() + 60 * std.time.ns_per_s;
+    manager.foreground_write_quiet_until_ns.store(deadline, .release);
+    manager.noteDenseReplayAdvance(14, 15);
+    try std.testing.expectEqual(0, manager.replay_trim_epoch.load(.acquire));
     manager.noteDenseReplayAdvance(15, 15);
+    try std.testing.expectEqual(deadline, manager.trimEpoch());
+    try std.testing.expectEqual(deadline, manager.replay_trim_epoch.load(.acquire));
     const due = manager.trimEpoch() + ResourceManager.trim_idle_ns;
+    // An actual new write still blocks the callback. Restore the
+    // unblocked test clock before advancing the simulated idle time.
+    manager.foreground_write_quiet_until_ns.store(deadline + 1, .release);
+    try std.testing.expect(manager.trimBusy(deadline));
+    manager.foreground_write_quiet_until_ns.store(0, .release);
     try std.testing.expectEqual(step, manager.trimAfterIngestAt(due));
     manager.observeUsage(.lsm_block_table_cache, &owner.bytes, 16 * step);
     manager.beginForegroundQuery();
