@@ -4110,6 +4110,21 @@ pub fn encodePublicFilterQueryErrorBodyAlloc(
     };
     const value = request.get(field) orelse
         return encodePublicFilterQueryErrorDetailsAlloc(alloc, field, kind, "unknown");
+    if (kind == .invalid) {
+        validatePublicQueryTraversalBudgetAlloc(alloc, value) catch |err| switch (err) {
+            error.InvalidQueryRequest => return encodePublicFilterQueryErrorMessageAlloc(
+                alloc,
+                field,
+                kind,
+                publicFilterQueryNodeName(value),
+                std.fmt.comptimePrint(
+                    "query filter is too large: at most {d} JSON values and {d} levels of nesting are allowed",
+                    .{ public_query_max_tree_nodes, public_query_max_tree_depth },
+                ),
+            ),
+            else => |other| return other,
+        };
+    }
     const offending_node = try findPublicFilterQueryOffendingNodeAlloc(
         alloc,
         value,
@@ -4129,6 +4144,22 @@ fn encodePublicFilterQueryErrorDetailsAlloc(
     kind: PublicFilterQueryErrorKind,
     offending_node: []const u8,
 ) ![]u8 {
+    return encodePublicFilterQueryErrorMessageAlloc(
+        alloc,
+        field,
+        kind,
+        offending_node,
+        if (kind == .invalid) "invalid query filter" else "unsupported query filter",
+    );
+}
+
+fn encodePublicFilterQueryErrorMessageAlloc(
+    alloc: std.mem.Allocator,
+    field: []const u8,
+    kind: PublicFilterQueryErrorKind,
+    offending_node: []const u8,
+    message: []const u8,
+) ![]u8 {
     const status = publicFilterQueryErrorStatus(kind);
     return try std.json.Stringify.valueAlloc(alloc, .{
         .status = status,
@@ -4136,10 +4167,7 @@ fn encodePublicFilterQueryErrorDetailsAlloc(
             "invalid_query_request"
         else
             "unsupported_query_request",
-        .message = if (kind == .invalid)
-            "invalid query filter"
-        else
-            "unsupported query filter",
+        .message = message,
         .field = field,
         .offending_node = offending_node,
         .retryable = false,
@@ -19690,6 +19718,51 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings("filter_query", parsed.value.field);
             try std.testing.expectEqualStrings("query_string", parsed.value.offending_node);
             try std.testing.expect(!parsed.value.retryable);
+        }
+
+        test "api query contract reports the size limit of a filter" {
+            const alloc = std.testing.allocator;
+            const Check = struct {
+                fn message(field: []const u8, filter: []const u8, too_large: bool) !void {
+                    const body = try std.fmt.allocPrint(alloc, "{{\"{s}\":{s}}}", .{ field, filter });
+                    defer alloc.free(body);
+                    const encoded = try encodePublicFilterQueryErrorBodyAlloc(alloc, body, field, .invalid);
+                    defer alloc.free(encoded);
+                    const Parsed = struct { status: u16, message: []const u8, field: []const u8 };
+                    var parsed = try std.json.parseFromSlice(Parsed, alloc, encoded, .{ .ignore_unknown_fields = true });
+                    defer parsed.deinit();
+                    try std.testing.expectEqual(@as(u16, 400), parsed.value.status);
+                    try std.testing.expectEqualStrings(field, parsed.value.field);
+                    try std.testing.expectEqualStrings(if (too_large)
+                        "query filter is too large: at most 16384 JSON values and 64 levels of nesting are allowed"
+                    else
+                        "invalid query filter", parsed.value.message);
+                }
+
+                fn terms(count: usize) ![]u8 {
+                    var out = std.ArrayListUnmanaged(u8).empty;
+                    errdefer out.deinit(alloc);
+                    try out.appendSlice(alloc, "{\"terms\":{\"id\":[1");
+                    for (1..count) |_| try out.appendSlice(alloc, ",1");
+                    try out.appendSlice(alloc, "]}}");
+                    return out.toOwnedSlice(alloc);
+                }
+            };
+
+            // The root, `terms` and `id` count too.
+            const largest = try Check.terms(public_query_max_tree_nodes - 3);
+            defer alloc.free(largest);
+            const over = try Check.terms(public_query_max_tree_nodes - 2);
+            defer alloc.free(over);
+            const open: [public_query_max_tree_depth + 1]u8 = @splat('[');
+            const close: [public_query_max_tree_depth + 1]u8 = @splat(']');
+            const nested = open ++ "1" ++ close;
+            for ([_][]const u8{ "filter_query", "exclusion_query" }) |field| {
+                try Check.message(field, largest, false);
+                try Check.message(field, over, true);
+                try Check.message(field, nested, true);
+                try Check.message(field, "{\"disjuncts\":[]}", false);
+            }
         }
 
         test "api query contract classifies typed filter errors as validation errors" {
