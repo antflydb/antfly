@@ -269,6 +269,7 @@ pub fn topologyActivationDecoder(version: u16) ?u16 {
     else if (version <= restore_topology_version)
         restore_activation_decoder_version
     else switch (version) {
+        topology_protocol.sql_selinux_approval_version => version,
         topology_protocol.split_vector_bootstrap_version, topology_protocol.index_command_fence_version, topology_protocol.lost_native_settlement_version => version,
         topology_protocol.graph_publication_journal_version, topology_protocol.relational_retirement_retry_version => version,
         graph_topology_version => topology_protocol.quepaxa_graph_registry_version,

@@ -4018,7 +4018,7 @@ test "relation mutation admission separates catalog envelope revisions from cons
     const a = std.testing.allocator;
     const protocol = metadata_topology_protocol;
     const Command = metadata_storage.raft_apply_store.SystemCatalogCommand;
-    for (1..Command.max_envelope_version + 1) |version| {
+    for (1..Command.last_ordinary_version + 1) |version| {
         const plain = try std.json.Stringify.valueAlloc(a, .{ .version = version, .constraint_name_admission = @as(?u64, null) }, .{});
         defer a.free(plain);
         try std.testing.expect(try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = plain }) < protocol.constraint_occupancy_decoder_version);
@@ -4134,7 +4134,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
             // version of a foreign-key plan. Project the naming proof directly
             // while reading the header and fail closed on unknown envelopes.
             const CatalogCommand = metadata_storage.raft_apply_store.SystemCatalogCommand;
-            if (parsed.value.version == 0 or parsed.value.version > CatalogCommand.max_envelope_version)
+            if (!CatalogCommand.supportsEnvelopeVersion(parsed.value.version, parsed.value.sql_security_label != null))
                 return metadata_topology_protocol.current_version;
             if (parsed.value.constraint_name_admission != null)
                 required = @max(required, metadata_topology_protocol.constraint_occupancy_decoder_version);
@@ -4319,16 +4319,28 @@ test "scoped index admission requires its decoder independently of table feature
 test "SELinux approvals and authority updates require the ML-DSA-87 decoder" {
     const a = std.testing.allocator;
     const version = metadata_topology_protocol.sql_selinux_approval_version;
+    const label_version = @import("../system_catalog/security_labels.zig").command_version;
+    const ordinary = metadata_storage.raft_apply_store.SystemCatalogCommand.last_ordinary_version;
+    for (ordinary + 1..label_version + 1) |revision| {
+        const other = try std.json.Stringify.valueAlloc(a, .{ .version = revision }, .{});
+        defer a.free(other);
+        try std.testing.expectEqual(metadata_topology_protocol.current_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = other }));
+    }
+    for ([_]u16{ 0, ordinary, label_version - 1, label_version + 1 }) |revision| {
+        const unknown = try std.json.Stringify.valueAlloc(a, .{ .version = revision, .sql_security_label = .{ .selinux_approval = @as(?u16, null) } }, .{});
+        defer a.free(unknown);
+        try std.testing.expectEqual(metadata_topology_protocol.current_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = unknown }));
+    }
     try std.testing.expect(version > metadata_topology_protocol.consensus_proof_version);
     try std.testing.expectEqual(version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .update_sql_selinux_authority = "{}" }));
     for ([_][]const u8{
-        \\{"sql_security_label":{"selinux_approval":{"signature":[1]}}}
+        \\{"version":13,"sql_security_label":{"selinux_approval":{"signature":[1]}}}
         ,
-        \\{"sql_collation_ddl":{},"sql_security_label":{"selinux_approval":{}}}
+        \\{"version":13,"sql_collation_ddl":{},"sql_security_label":{"selinux_approval":{}}}
         ,
     }) |bytes| try std.testing.expectEqual(version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = bytes }));
     try std.testing.expectEqual(metadata_topology_protocol.sql_security_labels_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog =
-        \\{"sql_security_label":{"selinux_approval":null}}
+        \\{"version":13,"sql_security_label":{"selinux_approval":null}}
     }));
 }
 

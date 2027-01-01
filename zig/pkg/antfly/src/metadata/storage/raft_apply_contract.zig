@@ -311,8 +311,15 @@ pub const ColumnDescriptionCommand = struct {
 
 pub const SystemCatalogCommand = struct {
     pub const creation_sources_version: u16 = 8;
-    /// Highest envelope revision understood by catalog admission and apply.
-    pub const max_envelope_version: u16 = 9;
+    pub const last_ordinary_version: u16 = 9;
+
+    /// Security labels have a distinct envelope. Its higher revision does
+    /// not admit the gaps in between, or authorize a different payload.
+    pub fn supportsEnvelopeVersion(revision: u16, security_label: bool) bool {
+        if (security_label) return revision == @import("../../system_catalog/security_labels.zig").command_version;
+        return revision >= 1 and revision <= last_ordinary_version;
+    }
+
     version: u16 = 1,
     expected_revision: u64,
     mutation: system_catalog.Mutation,

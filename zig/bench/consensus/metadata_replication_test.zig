@@ -930,6 +930,85 @@ test "QuePaxa HTTP named-type retry uses its catalog journal after voter recover
     try std.testing.expectEqual(null, try compacted.committedRequest(3));
 }
 
+test "QuePaxa HTTP security labels activate on a fresh catalog before the journal proposal" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const Call = adapter.TestDriver.catalogCall;
+    const group = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('e'));
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/labels", .{cluster.dir.sub_path});
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var first = try Catalog.open(&cluster.peers[0], &store, .enroll);
+    try first.activate();
+    const source = adapter.adminSource(&first);
+    const call = source.vtable.system_catalog.?;
+    var submitted = false;
+    const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .sql_completion_submission = &submitted };
+    const prepare: Call = .{ .sql_catalog_prepare = .{
+        .nonce = @splat(31),
+        .request = .{ .mutation = .{ .kind = .namespace, .action = .alter, .database = "default", .namespace = "public", .name = "public" } },
+        .security_label = .{
+            .target = .{ .database = "default", .namespace = "public", .table = "public" },
+            .class = .namespace,
+            .provider = "antfly",
+            .label = "internal",
+            .actor = .{ .session_user = .bootstrap, .credential = "" },
+            .native_administrator = true,
+        },
+    } };
+    try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, prepare));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, context, prepare));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqual(@as(u64, 0), first.system_catalog_proposals.snapshot().committed);
+    for (&cluster.peers) |*peer| {
+        peer.mutex.lockUncancelable(peer.io);
+        defer peer.mutex.unlock(peer.io);
+        peer.config.decoder_version = catalog.restore_activation_decoder_version;
+    }
+
+    const prepared = try call(source.ptr, tmp, context, prepare);
+    const mutation: Call = .{ .sql_catalog_mutate = try std.json.parseFromSliceLeaky(@FieldType(Call, "sql_catalog_mutate"), tmp, prepared, .{}) };
+    try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, mutation));
+    const created = try call(source.ptr, tmp, context, mutation);
+    try std.testing.expect(submitted);
+    const active = (try store.topologyActivation(group)).?;
+    try std.testing.expect(active.satisfies(first.topologyActivation(antfly.metadata.topology_protocol.sql_security_labels_version)));
+    const result = try std.json.parseFromSliceLeaky(adapter.TestDriver.catalogJournal.Outcome, tmp, created, .{});
+    const identity = (try result.result()).identity orelse return error.MissingSecurityLabelIdentity;
+    try std.testing.expectEqual(mutation.sql_catalog_mutate.sql_security_label.?.object.id, identity.id);
+    submitted = false;
+    const cut = try first.readCut();
+    try std.testing.expectEqualStrings(created, try call(source.ptr, tmp, context, mutation));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqualDeep(cut, try first.readCut());
+    try std.testing.expectEqual(@as(u64, 1), first.system_catalog_proposals.snapshot().committed);
+
+    // Trust is installed by the deployment. Decoder activation must guard
+    // the read even when no signing authority has been configured.
+    var kernel = prepare;
+    kernel.sql_catalog_prepare.nonce = @splat(32);
+    kernel.sql_catalog_prepare.security_label.?.provider = "selinux";
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, context, kernel));
+    const approval = antfly.metadata.topology_protocol.sql_selinux_approval_version;
+    for (&cluster.peers) |*peer| {
+        peer.mutex.lockUncancelable(peer.io);
+        defer peer.mutex.unlock(peer.io);
+        peer.config.decoder_version = approval;
+    }
+    try std.testing.expectError(error.SecurityLabelProviderNotLoaded, call(source.ptr, tmp, context, kernel));
+    try std.testing.expect((try store.topologyActivation(group)).?.satisfies(first.topologyActivation(approval)));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqual(@as(u64, 1), first.system_catalog_proposals.snapshot().committed);
+}
+
 test "QuePaxa HTTP catalog recovers logical replication DDL and slot outcomes" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
