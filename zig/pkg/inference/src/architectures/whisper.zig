@@ -1294,9 +1294,80 @@ pub const DecodeCache = struct {
         return initPrepared(cb, allocator, config, encoder_hidden, enc_seq, &prepared);
     }
 
+    /// `init` with the cross-attention K/V projections run as a keyed
+    /// forward of `plan`, the decoder's step plan over `cb`
+    /// (`decoderPlanOptions`): the encoder output and the weights enter it
+    /// as foreign tensors and the projections come back as `cb`'s tensors.
+    pub fn initPlanned(plan: *plan_mod.PlanCompute, cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoder_hidden: CT, enc_seq: usize) !DecodeCache {
+        _ = try CacheGeometry.init(config, enc_seq);
+        var prepared = try PreparedDecoderWeights.init(cb, allocator, config, false);
+        defer prepared.deinit();
+        return initWith(cb, allocator, config, encoder_hidden, enc_seq, &prepared, plan);
+    }
+
     /// Consumption is explicit: on error the caller still owns all cold weights.
     /// Numerical encoder projections remain at the original execution boundary.
     pub fn initPrepared(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoder_hidden: CT, enc_seq: usize, prepared: *PreparedDecoderWeights) !DecodeCache {
+        return initWith(cb, allocator, config, encoder_hidden, enc_seq, prepared, null);
+    }
+
+    fn crossLinears(prepared: *PreparedDecoderWeights, cb: *const ComputeBackend, layer: usize) !PreparedDecoderWeights.Cross {
+        if (prepared.cross) |values| return values[layer];
+        prepared.fetcher.cb = cb;
+        var buf: [256]u8 = undefined;
+        return .{
+            .k = try prepared.fetcher.linear(layer, "encoder_attn.k_proj", &buf),
+            .v = try prepared.fetcher.linear(layer, "encoder_attn.v_proj", &buf),
+        };
+    }
+
+    /// Every layer's cross K and V projection (`[2 * layers]`, K then V) as
+    /// one forward of `plan`, handed back as `cb`'s tensors. A forward that
+    /// diverged from its key's recording runs once more, unguided.
+    fn crossThroughPlan(plan: *plan_mod.PlanCompute, cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoder_hidden: CT, enc_seq: usize, prepared: *PreparedDecoderWeights) ![]CT {
+        const out = try allocator.alloc(CT, 2 * config.decoder_layers);
+        errdefer allocator.free(out);
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            crossForward(plan, cb, config, encoder_hidden, enc_seq, prepared, out) catch |err| {
+                if (err == error.PlanDiverged and attempt == 0) continue;
+                return err;
+            };
+            return out;
+        }
+    }
+
+    fn crossForward(plan: *plan_mod.PlanCompute, cb: *const ComputeBackend, config: Config, encoder_hidden: CT, enc_seq: usize, prepared: *PreparedDecoderWeights, out: []CT) !void {
+        const d_model = config.d_model;
+        var forward = plan.backend();
+        forward.execution_control = cb.execution_control;
+        var made: usize = 0;
+        var detached: usize = 0;
+        var open = true;
+        plan.begin(plan_mod.key("whisper-cross", &.{enc_seq}));
+        errdefer {
+            for (out[0..detached]) |tensor| cb.free(tensor);
+            for (out[detached..made]) |tensor| forward.free(tensor);
+            if (open) plan.abandon();
+        }
+        for (0..config.decoder_layers) |layer| {
+            try cb.checkExecutionControl();
+            const cross = try crossLinears(prepared, cb, layer);
+            out[made] = try cross.k.apply(&forward, encoder_hidden, enc_seq, d_model, d_model);
+            made += 1;
+            out[made] = try cross.v.apply(&forward, encoder_hidden, enc_seq, d_model, d_model);
+            made += 1;
+        }
+        // The first detach runs every pending projection as one segment.
+        for (out) |*tensor| {
+            tensor.* = try plan.detach(tensor.*);
+            detached += 1;
+        }
+        open = false;
+        try plan.end();
+    }
+
+    fn initWith(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoder_hidden: CT, enc_seq: usize, prepared: *PreparedDecoderWeights, plan: ?*plan_mod.PlanCompute) !DecodeCache {
         try cb.checkExecutionControl();
         if (cb.ptr != prepared.backend.ptr or cb.vtable != prepared.backend.vtable or prepared.weights.layers.len != config.decoder_layers) return error.PreparedDecoderWeightOwnerChanged;
         const geometry = try CacheGeometry.init(config, enc_seq);
@@ -1313,23 +1384,37 @@ pub const DecodeCache = struct {
             }
             allocator.free(layers);
         }
+        // With a plan the projections run as one planned forward;
+        // `consumed` of them have moved into `layers`.
+        const planned: ?[]CT = if (plan) |active| try crossThroughPlan(active, cb, allocator, config, encoder_hidden, enc_seq, prepared) else null;
+        var consumed: usize = 0;
+        defer if (planned) |values| {
+            for (values[consumed..]) |tensor| cb.free(tensor);
+            allocator.free(values);
+        };
         // The cross projections are one batched pass over the encoder
         // output; on Metal they share a single submission.
         var frame = try beginWhisperMetalFrame(cb, .prefill, false, false);
         errdefer frame.deinit();
         for (0..config.decoder_layers) |layer| {
             try cb.checkExecutionControl();
-            prepared.fetcher.cb = cb;
-            var buf: [256]u8 = undefined;
-            const cross = if (prepared.cross) |values| values[layer] else PreparedDecoderWeights.Cross{
-                .k = try prepared.fetcher.linear(layer, "encoder_attn.k_proj", &buf),
-                .v = try prepared.fetcher.linear(layer, "encoder_attn.v_proj", &buf),
+            const projected_k, const projected_v = if (planned) |values| pair: {
+                consumed += 2;
+                break :pair .{ values[2 * layer], values[2 * layer + 1] };
+            } else pair: {
+                const cross = try crossLinears(prepared, cb, layer);
+                const k = try cross.k.apply(cb, encoder_hidden, enc_seq, d_model, d_model);
+                errdefer cb.free(k);
+                break :pair .{ k, try cross.v.apply(cb, encoder_hidden, enc_seq, d_model, d_model) };
             };
             // Every later step reads these from the device; keep them there
             // rather than re-uploading megabytes per layer per token.
-            var k_cross = try residentProjection(cb, try cross.k.apply(cb, encoder_hidden, enc_seq, d_model, d_model));
+            var k_cross = residentProjection(cb, projected_k) catch |err| {
+                cb.free(projected_v);
+                return err;
+            };
             errdefer cb.free(k_cross);
-            var v_cross = try residentProjection(cb, try cross.v.apply(cb, encoder_hidden, enc_seq, d_model, d_model));
+            var v_cross = try residentProjection(cb, projected_v);
             errdefer cb.free(v_cross);
             // The half caches' split attention stages are for 64-wide heads.
             if (config.decoderHeadDim() == 64) {
@@ -2369,6 +2454,42 @@ test "CUDA Whisper decode steps through a plan with the legacy cross schedule ma
     try checkCudaPlannedWhisperSteps(.legacy);
 }
 
+test "Whisper cross-attention projections through the decoder plan match the direct cache" {
+    try built_architectures.skipUnless(.whisper);
+    const native = @import("../ops/native_compute.zig");
+    const fixture = @import("../execution/testing/incremental_encoder_decoder.zig");
+    const a = std.testing.allocator;
+    var weights = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer weights.deinitOwned();
+    try fixture.populate(&weights);
+    var compute = native.NativeCompute.init(a, &weights, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const config = fixture.config;
+    const encoder = [_]f32{ 0.2, 0.5, -0.1, 0.4, 0.3, -0.2, 0.7, 0.1 };
+    const operand = try fixture.encoderOperand(&cb, &encoder, 2, config.d_model);
+    defer cb.free(operand);
+    var direct = try DecodeCache.init(&cb, a, config, operand, 2);
+    defer direct.deinit(&cb);
+    const plan = try plan_mod.PlanCompute.create(a, cb, decoderPlanOptions(&cb));
+    defer plan.destroy();
+    // The first request records the projections, the second replays them.
+    for (0..2) |_| {
+        var planned = try DecodeCache.initPlanned(plan, &cb, a, config, operand, 2);
+        defer planned.deinit(&cb);
+        for (direct.layers, planned.layers) |want, got| {
+            inline for (.{ "k_cross", "v_cross" }) |field| {
+                const expected = try cb.toFloat32(@field(want, field), a);
+                defer a.free(expected);
+                const actual = try cb.toFloat32(@field(got, field), a);
+                defer a.free(actual);
+                try std.testing.expectEqualSlices(f32, expected, actual);
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 2), plan.stats.forwards);
+}
+
 fn checkCudaPlannedWhisperSteps(schedule: @import("../ops/cuda/runtime_policy.zig").Seq2seq.CrossSchedule) !void {
     try built_architectures.skipUnless(.whisper);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
@@ -2400,13 +2521,12 @@ fn checkCudaPlannedWhisperSteps(schedule: @import("../ops/cuda/runtime_policy.zi
     defer cb.free(operand);
     var eager_cache = try DecodeCache.init(&cb, a, config, operand, rows);
     defer eager_cache.deinit(&cb);
-    var planned_cache = try DecodeCache.init(&cb, a, config, operand, rows);
+    const plan = try plan_mod.PlanCompute.create(a, cb, decoderPlanOptions(&cb));
+    defer plan.destroy();
+    // The planned cache's cross projections run through the step plan.
+    var planned_cache = try DecodeCache.initPlanned(plan, &cb, a, config, operand, rows);
     defer planned_cache.deinit(&cb);
     if (!planned_cache.preallocated()) return error.SkipZigTest;
-    var options = plan_mod.optionsFor(&cb);
-    options.adopt_foreign = true;
-    const plan = try plan_mod.PlanCompute.create(a, cb, options);
-    defer plan.destroy();
     const forward = plan.backend();
     const suppress = [_]i32{ 3, 17 };
     const request = StatsRequest{ .params = .{ .out_dim = 64, .suppress_count = suppress.len, .ts_begin = 64, .text_allowed = 1, .ts_min = 64, .ts_max = 64, .eot = 63, .probe_id = 64 }, .suppress = &suppress };

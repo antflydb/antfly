@@ -201,12 +201,14 @@ pub fn createRequest(
     var cb = model.compute.computeBackend();
     const encoded = try encodeTensor(&cb, allocator, model, config, mel_features, 1, time_steps);
     defer cb.free(encoded);
-    var cache = try whisper_arch.DecodeCache.init(&cb, allocator, config, encoded, enc_seq);
-    errdefer cache.deinit(&cb);
-    // Steps run only through the plan, which needs preallocated cache rows.
-    if (!cache.preallocated()) return error.PlanUnsupportedOp;
+    // The cache's cross-attention projections and every step run through
+    // the decoder's plan; steps need preallocated cache rows.
     const plans = try model.whisperPlans();
     const plan = try plans.checkout(whisper_arch.decoderPlanKey(), cb, whisper_arch.decoderPlanOptions(&cb));
+    errdefer plans.discard(plan);
+    var cache = try whisper_arch.DecodeCache.initPlanned(plan, &cb, allocator, config, encoded, enc_seq);
+    errdefer cache.deinit(&cb);
+    if (!cache.preallocated()) return error.PlanUnsupportedOp;
     const id = runtime.next_whisper_request;
     runtime.next_whisper_request +%= 1;
     model.whisper_request = .{ .id = id, .cache = cache, .plan = plan };

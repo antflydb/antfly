@@ -5621,6 +5621,32 @@ fn whisperPlanCache(session: Session) ?*plan_mod.Cache {
     return planCache(self) catch null;
 }
 
+/// A new decoder's cache, its cross-attention K/V projections run through
+/// the decoder's step plan (`DecodeCache.initPlanned`), checked out of the
+/// model's plan cache first. The plan stays with the decoder when its steps
+/// run planned (plans requested, a preallocated cache); otherwise it goes
+/// back to the cache.
+const PlannedWhisperCache = struct {
+    cache: whisper_arch.DecodeCache,
+    plan: ?*plan_mod.PlanCompute,
+
+    fn init(session: Session, backend: *const ops.ComputeBackend, allocator: std.mem.Allocator, config: whisper_mod.Config, encoder_hidden: ops.CT, enc_seq: usize) !PlannedWhisperCache {
+        const plan_cache = whisperPlanCache(session);
+        const options = whisper_arch.decoderPlanOptions(backend);
+        const plan = if (plan_cache) |cache|
+            try cache.checkout(whisper_arch.decoderPlanKey(), backend.*, options)
+        else
+            try plan_mod.PlanCompute.create(allocator, backend.*, options);
+        const cache = whisper_arch.DecodeCache.initPlanned(plan, backend, allocator, config, encoder_hidden, enc_seq) catch |err| {
+            if (plan_cache) |owner| owner.discard(plan) else plan.destroy();
+            return err;
+        };
+        if (plan_mod.requested() and cache.preallocated()) return .{ .cache = cache, .plan = plan };
+        if (plan_cache) |owner| owner.checkin(whisper_arch.decoderPlanKey(), plan) else plan.destroy();
+        return .{ .cache = cache, .plan = null };
+    }
+};
+
 pub const WhisperNativeDecoder = struct {
     allocator: std.mem.Allocator,
     cb: ManagedComputeBackend,
@@ -6664,9 +6690,9 @@ fn finishResidentIncrementalDecoder(session: Session, allocator: std.mem.Allocat
     const owned = try input.upload(allocator, &cb.backend, rows, config.d_model, control, .{ .boundary = if (cleanup) |owner| owner.boundary() else null });
     defer if (owned) |tensor| cb.backend.freeWithBoundary(tensor, if (cleanup) |owner| owner.boundary() else null);
     const encoder_ct = owned orelse source.value;
-    const cache = try whisper_arch.DecodeCache.init(&cb.backend, allocator, config, encoder_ct, rows);
+    const planned = try PlannedWhisperCache.init(session, &cb.backend, allocator, config, encoder_ct, rows);
     if (copied_bytes) |out| out.* = ops.physical_storage.backingBytes(cb.backend, encoder_ct) catch null;
-    return .{ .allocator = allocator, .cb = cb, .config = config, .cache = cache, .gate = gate, .source_resources = source.resources, .receiver_cleanup = if (cleanup) |owner| owner.* else null, .destination_model = destination_model, .base_permit = base, .cache_permit = cache_permit, .diagnostics_binding = session.invocation_diagnostics, .plan_cache = whisperPlanCache(session) };
+    return .{ .allocator = allocator, .cb = cb, .config = config, .cache = planned.cache, .plan = planned.plan, .gate = gate, .source_resources = source.resources, .receiver_cleanup = if (cleanup) |owner| owner.* else null, .destination_model = destination_model, .base_permit = base, .cache_permit = cache_permit, .diagnostics_binding = session.invocation_diagnostics, .plan_cache = whisperPlanCache(session) };
 }
 
 /// Open an incremental decoder over `encoder_hidden` (host f32,
@@ -6780,12 +6806,13 @@ fn finishHostIncrementalDecoder(session: Session, allocator: std.mem.Allocator, 
     defer cb.backend.freeWithBoundary(encoder_ct, cleanup.boundary());
     var cache_permit = try incrementalCachePermit(session, &base_permit, geometry, &cb.backend);
     errdefer if (cache_permit) |*permit| permit.deinit();
-    const cache = try whisper_arch.DecodeCache.init(&cb.backend, allocator, cfg, encoder_ct, enc_seq);
+    const planned = try PlannedWhisperCache.init(session, &cb.backend, allocator, cfg, encoder_ct, enc_seq);
     return .{
         .allocator = allocator,
         .cb = cb,
         .config = cfg,
-        .cache = cache,
+        .cache = planned.cache,
+        .plan = planned.plan,
         .gate = gate,
         .destination_model = destination_model,
         .receiver_cleanup = cleanup.*,
