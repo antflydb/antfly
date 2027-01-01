@@ -909,9 +909,13 @@ Cancellation can arrive during the last application step. The
 [peer](../../pkg/antfly/src/quepaxa/peer.zig) checks the durable cursor
 while the operation is protected and returns when it reaches the target.
 It still releases the lock and observes cancellation between entries.
-If an ordinary anonymous write knows its chosen slot and the apply wait
-was interrupted, the caller joins the task and tries the replica lock
-once. The [checkpoint](../../pkg/antfly/src/quepaxa/checkpoint.zig)
+After an interrupted row proposal or apply wait, the caller joins the
+task and tries the replica lock once. An interrupted proposal can check
+only the next slot after its admitted prefix. During apply the writer
+checks the slot it already won. This covers fresh queued rows and
+identified row requests. A windowed key must also have a live receipt
+at that slot in the same group and incarnation.
+The [checkpoint](../../pkg/antfly/src/quepaxa/checkpoint.zig)
 must cover that slot. The [journal](../../pkg/antfly/src/quepaxa/results.zig)
 must match its history prefix and the digest of the original request ID
 and command bytes. This lookup can return a success or a deterministic
@@ -2185,7 +2189,7 @@ follower applies both entries in order.
 
 A [table writer](../../pkg/antfly/src/data/quepaxa_table.zig) waiting for
 a chosen slot uses the same delays within the original batch deadline.
-A canceled fresh row can return its completed result only when a
+An interrupted row write can return its completed result only when a
 nonblocking lookup proves the exact request, slot and command. Otherwise
 the caller must treat the outcome as unknown.
 

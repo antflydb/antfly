@@ -943,6 +943,12 @@ test "QuePaxa HTTP recovers scoped windowed writes and rejects expired retries" 
     try std.testing.expect(try second.catchUp(0, base + 2));
     cluster.stop(0);
     try std.testing.expectError(error.RequestExpired, second.committedWindowedRequest(a, expired));
+    const NoProbe = struct {
+        pub fn commandResult(_: @This(), _: u64, _: u64, _: u256, _: [32]u8) !antfly.common.replicated_write.CommandResult {
+            unreachable;
+        }
+    };
+    try std.testing.expectError(error.RequestExpired, second.tryWindowedCommandResult(base + 1, expired, command, NoProbe{}));
     try std.testing.expectError(error.RequestExpired, second.submitWindowedAfter(base + 2, expired, command, random, 32));
     const original = (try second.committedWindowedRequest(a, live)).?;
     try std.testing.expectEqual(base + 2, original.index);
@@ -3735,6 +3741,11 @@ fn exerciseTableSnapshot(incarnation: ?[32]u8) !void {
     }
     try Cursor.restoreSnapshot(io, target.dir, peer.log, state, observer, bytes, key, limit, installer);
     try std.testing.expectEqual(3, app.installs);
+    const window: ?@import("quepaxa").WindowedKey = if (incarnation) |scope| .{
+        .group = group_id,
+        .incarnation = scope,
+        .request = Log.windowedRequest(5, 21),
+    } else null;
     {
         var advanced = try Cursor.openWithResults(io, target.dir, peer.log, state, .recover, observer);
         defer advanced.deinit();
@@ -3753,6 +3764,11 @@ fn exerciseTableSnapshot(incarnation: ?[32]u8) !void {
         try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(3, 73, "different", &advanced));
         try std.testing.expectEqual(4, try peer.submitSlotBoundResultAfter(3, 11, "success", random.random(), 32, &advanced, 1));
         try std.testing.expectError(error.IntentConflict, peer.submitSlotBoundResultAfter(4, 12, "reject", random.random(), 32, &advanced, 1));
+        if (window) |request| {
+            try std.testing.expectEqual(6, try peer.submitWindowedAfter(5, request, "success", random.random(), 32));
+            try std.testing.expectError(error.ApplicationResultPending, peer.tryWindowedCommandResult(6, request, "success", &advanced));
+            try peer.applyThrough(6, &advanced, 1);
+        }
     }
     // Recover lost replies from exact slot, nonce and command bytes. A busy
     // peer must not delay observation or turn a miss into a resubmission.
@@ -3764,9 +3780,20 @@ fn exerciseTableSnapshot(incarnation: ?[32]u8) !void {
     try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(4, 11, "different", &reopened));
     const rejected = try peer.trySlotBoundCommandResult(5, 12, "reject", &reopened);
     try std.testing.expectError(error.IntentConflict, rejected.requireSuccess());
+    if (window) |request| {
+        const result = try peer.tryWindowedCommandResult(6, request, "success", &reopened);
+        try std.testing.expectEqual(6, try result.requireSuccess());
+        try std.testing.expectError(error.WrongApplicationResult, peer.tryWindowedCommandResult(5, request, "success", &reopened));
+        try std.testing.expectError(error.WrongApplicationResult, peer.tryWindowedCommandResult(6, request, "changed", &reopened));
+        try std.testing.expectError(error.WrongApplicationResult, peer.tryCommandResult(6, request.request, "success", &reopened));
+        var other = request;
+        other.incarnation[0] ^= 1;
+        try std.testing.expectError(error.WrongRequestScope, peer.tryWindowedCommandResult(6, other, "success", &reopened));
+    }
     try peer.mutex.lock(io);
     defer peer.mutex.unlock(io);
     try std.testing.expectError(error.ReadUnavailable, peer.trySlotBoundCommandResult(4, 11, "success", &reopened));
+    if (window) |request| try std.testing.expectError(error.ReadUnavailable, peer.tryWindowedCommandResult(6, request, "success", &reopened));
 }
 
 test "QuePaxa HTTP native snapshots resume installation against independently retained history" {

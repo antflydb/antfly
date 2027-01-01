@@ -1693,6 +1693,18 @@ pub fn Peer(comptime Log: type) type {
             return self.tryCommandResultByDigest(index, Log.digest(request_id, bytes), sink);
         }
 
+        /// A windowed request also needs its live receipt. An archived
+        /// application result cannot extend the retry window or cross an
+        /// incarnation, even if the request ID and payload happen to match.
+        pub fn tryWindowedCommandResult(self: *Self, index: u64, key: WindowedKey, bytes: []const u8, sink: anytype) !replicated.CommandResult {
+            const digest = Log.windowedDigest(key.request, bytes);
+            if (!self.mutex.tryLock()) return error.ReadUnavailable;
+            defer self.mutex.unlock(self.io);
+            const receipt = (try self.log.scopedWindowedReceipt(key)) orelse return error.ApplicationResultPending;
+            if (receipt.index != index or receipt.value != digest) return error.WrongApplicationResult;
+            return self.commandResultLocked(index, digest, sink);
+        }
+
         pub fn trySlotBoundCommandResult(self: *Self, index: u64, nonce: u64, bytes: []const u8, sink: anytype) !replicated.CommandResult {
             const value = Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes);
             return self.tryCommandResultByDigest(index, value, sink);
