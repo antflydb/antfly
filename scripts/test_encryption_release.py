@@ -19,13 +19,16 @@ import hashlib
 import json
 import shlex
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from recovery import encryption_qualification as migration
 from recovery import encryption_release as gate
+from recovery import evidence, operation_control
 from recovery.zig_evidence import require_passes
 from test_local_transport import (
     _ACTIVATION_SCALE,
@@ -901,6 +904,58 @@ def test_release_admits_only_bound_nonoverlapping_drills(
         assert list(completed) == [migration.FOCUS, migration.TAKEOVER_FOCUS]
 
 
+@pytest.mark.parametrize(
+    "change",
+    ["binary", "components", "driver", "cancelled", "expired", "extra-fields"],
+)
+def test_release_rechecks_original_authority_before_next_drill(
+    tmp_path, monkeypatch, change
+):
+    binary, log = _release_drills(tmp_path, monkeypatch)
+    files = {"binary": binary, "components": log, "driver": gate.rolling.DRIVER}
+    run = gate.local.qualify_focused
+    completed = []
+    deadline = time.monotonic() + 60
+
+    def focused(candidate, focus):
+        if focus == gate.local.QUEPAXA_DERIVED_FOCUS:
+            pytest.fail("started another drill after losing release authority")
+        result = run(candidate, focus)
+        completed.append(focus)
+        if focus == gate.local.RAFT_DERIVED_FOCUS:
+            if change in files:
+                target = files[change]
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(target.read_bytes())
+                replacement.replace(target)
+            elif change == "expired":
+                # Advance only the deadline clock, never the receipt timestamps.
+                monkeypatch.setattr(
+                    evidence, "time", SimpleNamespace(monotonic=lambda: deadline)
+                )
+            elif change == "extra-fields":
+                result["complete"] = False
+        return result
+
+    def cancelled():
+        return change == "cancelled" and gate.local.RAFT_DERIVED_FOCUS in completed
+
+    monkeypatch.setattr(gate.local, "qualify_focused", focused)
+    fault, reason = {
+        "cancelled": (InterruptedError, "operation withdrawn"),
+        "expired": (evidence.RecoveryDeadlineExceeded, "deadline exceeded"),
+        "extra-fields": (ValueError, "unexpected release evidence fields"),
+    }.get(change, (ValueError, "inputs changed during verification"))
+    limits = dict(max_rows=1, max_bytes=16 << 20, memory_bytes=64 << 20, concurrency=1)
+    with (
+        pytest.raises(fault, match=reason),
+        operation_control.admitted(deadline, limits, cancelled=cancelled),
+    ):
+        gate.qualify(binary, log)
+        pytest.fail("returned evidence for a withdrawn or mismatched release")
+    assert completed[-1] == gate.local.RAFT_DERIVED_FOCUS
+
+
 @pytest.fixture
 def release(tmp_path, monkeypatch):
     binary, log = _release_drills(tmp_path, monkeypatch)
@@ -919,6 +974,15 @@ def _save_report(path, report):
     # Pin the exact bytes independently, including non-canonical whitespace.
     path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("name", [name for name, _, _ in gate._DRILLS])
+def test_release_audit_rejects_unknown_evidence_in_every_drill(release, name):
+    binary, log, path, report = release
+    report[name]["status"] = "failed"
+    digest = _save_report(path, report)
+    with pytest.raises(ValueError, match="unexpected release evidence fields"):
+        gate.audit(binary, log, path, digest, 3600)
 
 
 def test_release_audit_reconciles_report_and_all_inputs_without_dispatch(
