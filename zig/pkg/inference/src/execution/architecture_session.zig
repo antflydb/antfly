@@ -9384,6 +9384,7 @@ const plan_safe_architectures = [_]PlanSafeArchitecture{
     // all-MiniLM-L6-v2 on an M4 Max: bit-identical embeddings, 7.1 against
     // 7.8 ms warm for 32 texts, 3.6 against 3.6 for one, cold even.
     .{ .arch = "bert", .backend = .metal },
+    .{ .arch = "bert", .backend = .cuda },
 };
 
 /// On the built-in list for this backend (resident encoder forward only),
@@ -9397,7 +9398,7 @@ fn planSafeByDefault(self: *const ArchSession) bool {
             // The rewrites take F16 mirrors; a BERT the eager encoder runs
             // another way (BGE-M3's exact F32, an environment override,
             // mirrors past their budget) stays eager.
-            .bert => |cfg| bert_arch.metalPlannedSlotsMatchEager(cfg),
+            .bert => |cfg| self.backend_type != .metal or bert_arch.metalPlannedSlotsMatchEager(cfg),
             else => true,
         };
     }

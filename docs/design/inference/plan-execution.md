@@ -1005,9 +1005,10 @@ Decisions by region:
 - The resident encoder paths (BERT, ModernBERT, NomicBERT, EmbeddingGemma 2)
   can run through `plan.runDetached`. `plan_safe_architectures` in
   `architecture_session.zig` lists architecture and backend pairs planned
-  by default (BERT on Metal, see Tier 1 encoders on plans); any other
-  encoder is planned only when `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` or
-  `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES` names it. Their plans are kept
+  by default (BERT on Metal, see Tier 1 encoders on plans), for every
+  forward of the architecture (2026-12-31); any other encoder stays eager
+  until it is measured and listed (the environment lists that named
+  architectures for trials are gone). Their plans are kept
   between requests in the model's `plan.Cache`. The encoder output is
   detached back to the request's own backend (`PlanCompute.detach`), so the
   resident handoff to projection sessions is unchanged.
@@ -13188,9 +13189,9 @@ relaunch keys and the slots its rewrites resolved.
   partition executor already checks). A backend without the entry is asked
   every time.
 - **Bounds.** At most 8 idle plans per model and 32 MiB of host memory for
-  all of them (`ANTFLY_INFERENCE_PLAN_CACHE_ENTRIES`,
-  `ANTFLY_INFERENCE_PLAN_CACHE_MB`; 0 entries makes a plan per request as
-  before); a plan above 8 MiB has its arenas freed before it is kept; the
+  all of them (`plan.Cache.Limits`; the environment variables first
+  documented here were never read and are gone); a plan above 8 MiB has its
+  arenas freed before it is kept; the
   least recently used plan goes first. `Guides` now keeps at most 64
   recorded sequences (least recently used out) and frees a replaced one at
   once, because a plan copies the sequence it follows when its forward
@@ -13208,8 +13209,8 @@ relaunch keys and the slots its rewrites resolved.
   default.
 
 Retaining the plan itself bought little on Metal: with the slot and
-schedule fixes, `ANTFLY_INFERENCE_PLAN_CACHE_ENTRIES=0` (a plan per
-request, the slot memo lost with it) measured within 0.1 ms of the kept
+schedule fixes, a cache of 0 entries (a plan per request, the slot memo
+lost with it) measured within 0.1 ms of the kept
 plan, because the provider answers slot lookups cheaply once the norms are
 on it. The cache is what lets a backend relaunch or replay what an earlier
 request recorded without depending on the backend's own caches; on Metal
