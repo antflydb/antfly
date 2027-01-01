@@ -653,9 +653,15 @@ def released_transfer_profile(
     rolling = order != "direct"
     # Only the rolling document source owns an additional control table
     # on each voter. Only the requested table is restored.
-    source_tables = 2 if rolling and kind == "document" else 1
-    # Rolling retains two seeds, six distinct writes, one overwritten progress
-    # row and a final write per shard. Each restore adds one more before restart.
+    document_control = rolling and kind == "document"
+    source_tables = 2 if document_control else 1
+    # Each shard retains two control seeds, six distinct writes, one
+    # overwritten progress row and a final write. The document archive
+    # contributes two original rows, exactly one of which the control
+    # upserts. Every destination gets one more write before cold restart.
+    rows_per_shard = 10 if rolling else 1
+    if document_control:
+        rows_per_shard += 1
     return {
         "roll_order": order,
         "backend": backend,
@@ -666,7 +672,7 @@ def released_transfer_profile(
         "plaintext_primaries": 3 * shards * source_tables,
         "verified_data_stores": stores if protection == "primary" else 2 * stores,
         "restarted_processes": 6,
-        "cold_rows_per_voter": (10 if rolling else 1) * shards + 1,
+        "cold_rows_per_voter": rows_per_shard * shards + 1,
         # All three data voters must reject precommit while every metadata
         # voter is still on the release. Otherwise only the first two do.
         "rejected_rows_per_voter": shards * (3 if order == "data-first" else 2)

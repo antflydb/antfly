@@ -5914,11 +5914,11 @@ def test_released_transfer_reconciles_cold_roster_and_rows(tmp_path):
     assert set(receipts) == cases
     rolling = [r for r in receipts.values() if r["roll_order"] != "direct"]
     assert len(rolling) == 8
-    assert {r["cold_rows_per_voter"] for r in rolling} == {31}
-    assert {(r["storage_mode"], r["plaintext_primaries"]) for r in rolling} == {
-        ("document", 18),
-        ("relational", 9),
-    }
+    for row in rolling:
+        assert (row["plaintext_primaries"], row["cold_rows_per_voter"]) == {
+            "document": (18, 34),
+            "relational": (9, 31),
+        }[row["storage_mode"]]
     for row in receipts.values():
         if row["roll_order"] == "direct":
             assert row["plaintext_primaries"] == 3 * row["shards"]
@@ -5963,6 +5963,8 @@ def test_released_transfer_reconciles_cold_roster_and_rows(tmp_path):
         {"unchanged_envelopes": 41},
         {"restarted_processes": 3},
         {"cold_rows_per_voter": 30},
+        {"cold_rows_per_voter": 31},  # Drops the untouched v0.3.12 rows.
+        {"cold_rows_per_voter": 37},  # Counts both originals despite the upsert.
         {"rejected_rows_per_voter": 6},
         {"shards": 3.0},
     ],
