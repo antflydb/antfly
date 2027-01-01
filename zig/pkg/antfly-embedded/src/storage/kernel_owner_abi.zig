@@ -132,7 +132,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // when the two ranges inherited one document identity namespace.
 // Version 180 provides a local ordinary BEGIN proof from the same
 // storage snapshot as the participant roster. Peer replies are unchanged.
-pub const abi_version: u32 = 180;
+// Version 181 binds initial foreign-key preflight to the expected
+// publication. No new fields are stored or sent between voters.
+pub const abi_version: u32 = 181;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;

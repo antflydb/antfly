@@ -26,7 +26,12 @@ const topology_protocol = @import("../topology_protocol.zig");
 /// Result of an aborting owner-side initial-FK admission transaction. Keep
 /// expected CAS conflicts out of generic storage error statuses so the
 /// storage-free control process can return a definite non-admission result.
-pub const InitialFkPreflight = enum { ready, generation_changed, catalog_exists, table_transition_active };
+pub const InitialFkPreflight = union(enum) {
+    ready: [32]u8,
+    generation_changed,
+    catalog_exists,
+    table_transition_active,
+};
 
 pub const AppliedMetadataCheckpoint = struct {
     commit_index: u64,

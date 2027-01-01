@@ -2573,13 +2573,13 @@ pub fn metadataApplyStoreProjection(
         .fk_initial_create_preflight => blk: {
             if (request.key.len == 0 or request.key.len > 2 * 1024 * 1024) break :blk .invalid_argument;
             const result: antfly.capi_dependencies.metadata_storage_raft_apply_contract.InitialFkPreflight = result: {
-                handle.store.preflightFkInitialCreateCommand(request.group_id, request.key.slice()) catch |err| break :result switch (err) {
+                const expected = handle.store.preflightFkInitialCreateCommand(request.group_id, request.key.slice()) catch |err| break :result switch (err) {
                     error.GenerationPublicationChanged => .generation_changed,
                     error.CatalogAlreadyExists => .catalog_exists,
                     error.TableTransitionActive => .table_transition_active,
                     else => break :blk storageOwnerStatusFromError(err),
                 };
-                break :result .ready;
+                break :result .{ .ready = expected.digest };
             };
             break :blk metadataProjectionJson(alloc, out_json, result);
         },

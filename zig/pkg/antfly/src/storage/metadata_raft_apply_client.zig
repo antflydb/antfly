@@ -1677,14 +1677,14 @@ pub const RaftApplyStore = struct {
         const ready = try self.catalogProjection(bool, self.alloc, group_id, .{ .fk_generation_name_admission = plan });
         if (!ready) return error.InvalidCatalogRecord;
     }
-    pub fn preflightFkInitialCreateCommand(self: *RaftApplyStore, group_id: u64, bytes: []const u8) !void {
+    pub fn preflightFkInitialCreateCommand(self: *RaftApplyStore, group_id: u64, bytes: []const u8) !fk_generation_publication.InitialConfirmation {
         const result = try self.projection(contract.InitialFkPreflight, .{
             .kind = .fk_initial_create_preflight,
             .group_id = group_id,
             .key = .fromSlice(bytes),
         });
         return switch (result) {
-            .ready => {},
+            .ready => |digest| .{ .digest = digest },
             .generation_changed => error.GenerationPublicationChanged,
             .catalog_exists => error.CatalogAlreadyExists,
             .table_transition_active => error.TableTransitionActive,

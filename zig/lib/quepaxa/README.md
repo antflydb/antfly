@@ -870,6 +870,16 @@ A caller binds a `GroupWriter` to a mounted group and requests a minimum guarant
 
 The shared `RoutedBatchWriter` bounds participant writes by the earlier of the caller’s deadline and the forwarding budget. Local callbacks preserve cancellation and carry that absolute deadline through nested operations, including DAG source fencing. When forwarding over HTTP, the client caps both the forwarding and catalog admission headers at the remaining transport timeout. A zero budget or a catalog route for a different group fails before dispatch. The existing `RoutedRaftBatchWriter` name remains an alias for callers of the same callback interface. [Routed participant writes](../../pkg/antfly/src/api/internal_group_operations.zig)
 
+Two proposals for the same foreign key plan can target the same revision.
+For example, provisioning a child and canceling it can both pass validation
+before either commits. The losing entry applies as a no-op. For an initial
+foreign key, the [catalog](../../pkg/antfly/src/system_catalog/operations.zig)
+compares the stored publication with a digest of the exact bytes produced
+by the [preflight transaction](../../pkg/antfly/src/metadata/storage/apply_store.zig).
+A later or different publication leaves the outcome unknown. Subsequent
+changes to a populated table must match the action and owner receipt where
+one is required. Standalone and replicated catalogs use the same checks.
+
 During public batch preparation, a new table can be visible before the
 catalog publishes its foreign key directory. Both engines can repeat the
 [read](../../pkg/antfly/src/api/status_source.zig) on

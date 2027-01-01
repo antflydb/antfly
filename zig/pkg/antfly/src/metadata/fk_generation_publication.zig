@@ -1416,6 +1416,24 @@ pub const InitialCommand = struct {
     }
 };
 
+/// A committed initial FK command can be a stale no-op. Bind the reply
+/// to the complete publication produced by its aborting preflight. The
+/// owner returns the stored bytes unchanged, including across its ABI.
+pub const InitialConfirmation = struct {
+    digest: Digest,
+
+    pub fn capture(bytes: []const u8) InitialConfirmation {
+        var result: InitialConfirmation = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &result.digest, .{});
+        return result;
+    }
+
+    pub fn requireObserved(self: InitialConfirmation, observed: []const u8) !void {
+        const actual = capture(observed);
+        if (!std.mem.eql(u8, &self.digest, &actual.digest)) return error.MetadataMutationOutcomeUnknown;
+    }
+};
+
 pub const InitialPublication = struct {
     // A parent can lose its boot while the signed private child is live.
     // Keep the original receipt frontier and the exact root for terminal GC.
@@ -2271,6 +2289,16 @@ pub const Command = struct {
     source_receipt: ?@import("../api/relational_fk_generation_publication.zig").SourceReceipt = null,
     parent_receipt: ?@import("../api/relational_fk_generation_publication.zig").Receipt = null,
     catalog_coverage: CatalogCoverage = .legacy,
+
+    pub fn requireObserved(self: Command, alloc: std.mem.Allocator, observed: []const u8) !void {
+        var parsed = record_reader.parseFromSlice(Publication, alloc, observed, .{}) catch return error.MetadataMutationOutcomeUnknown;
+        defer parsed.deinit();
+        if (!parsed.value.commandObserved(self)) return error.MetadataMutationOutcomeUnknown;
+        if (self.plan) |plan| {
+            const expected_digest = plan.digest(alloc) catch return error.MetadataMutationOutcomeUnknown;
+            if (!std.mem.eql(u8, &parsed.value.plan_digest, &expected_digest)) return error.MetadataMutationOutcomeUnknown;
+        }
+    }
 
     pub fn jsonStringify(self: Command, writer: anytype) !void {
         try writeCoverageFields(self, writer);
@@ -3841,22 +3869,25 @@ test "SQL drop retirement command observations require exact durable owner recei
     const state: Publication = .{
         .plan = .{ .id = @splat(1), .child_before = .{ .table_id = 7, .name = "child" }, .child_after = .{ .table_id = 7, .name = "child" }, .child_catalog_before_b64 = "", .child_ranges = &.{}, .child_fences = &.{}, .parents = &.{} },
         .plan_digest = @splat(2),
-        .child_identity = undefined,
+        .child_identity = std.mem.zeroes(Plan.ChildIdentity),
         .revision = 2,
         .phase = .staging_parents,
         .child_fenced = &stored,
     };
     var command: Command = .{ .plan_id = @splat(1), .child_table_id = 7, .expected_revision = 1, .action = .child_fenced, .source_receipt = receipt };
-    try std.testing.expect(state.commandObserved(command));
+    const alloc = std.testing.allocator;
+    const observed = try std.json.Stringify.valueAlloc(alloc, state, .{});
+    defer alloc.free(observed);
+    try command.requireObserved(alloc, observed);
     receipt.applied_index = 2;
     command.source_receipt = receipt;
-    try std.testing.expect(!state.commandObserved(command));
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, command.requireObserved(alloc, observed));
     command.source_receipt.?.applied_index = 1;
     command.plan_id[0] ^= 1;
-    try std.testing.expect(!state.commandObserved(command));
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, command.requireObserved(alloc, observed));
     command.plan_id[0] ^= 1;
     command.expected_revision = 2;
-    try std.testing.expect(!state.commandObserved(command));
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, command.requireObserved(alloc, observed));
 }
 
 test "schema validation publication initial partition parent binds allocated identity and reader floor" {
