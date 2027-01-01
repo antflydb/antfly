@@ -62,6 +62,7 @@ from test_context_sources import (  # noqa: F401 - pytest fixtures
     _statement_from_row,
     echo_generator,
 )
+from test_tenant_failover import _quepaxa_case, tenant_cluster  # noqa: F401 - pytest fixture
 
 NUM_SHARDS = 3
 
@@ -82,7 +83,7 @@ class _EncryptedArtifactApi(AuthApi):
         return result
 
 
-class _QuePaxaArtifactApi(_EncryptedArtifactApi):
+class _ReplicatedArtifactApi(_EncryptedArtifactApi):
     def __init__(self, cluster):
         super().__init__(cluster, api_url=cluster.data_api_urls[0])
 
@@ -187,7 +188,7 @@ class _ProjectionTable:
         self.shards = shards
         self.populated = populated
         definition = {"num_shards": shards}
-        if isinstance(api, _QuePaxaArtifactApi):
+        if isinstance(api, _ReplicatedArtifactApi):
             api.create_table(name, definition, empty=not populated)
         else:
             assert not populated
@@ -264,7 +265,7 @@ def _probe_coverage_complete(status, shards):
 
 
 def _restart_artifact_cluster(api):
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         api.restart()
     else:
         api._server.restart()
@@ -430,7 +431,7 @@ def _projection_status(api, table, index, *, response=None):
         progress[section] = {
             k: summary[k] for k in keys if type(summary.get(k)) in (int, bool)
         }
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         # Only report known runtime categories, never log text or row keys.
         progress["worker_errors"] = [
             _worker_error_counts(path) for path in api._server.data_log_paths
@@ -442,7 +443,7 @@ def _projection_status(api, table, index, *, response=None):
 def test_populated_projection_waits_for_all_skips_before_next_index(sparse):
     from unittest.mock import Mock, patch
 
-    api = Mock(spec=_QuePaxaArtifactApi)
+    api = Mock(spec=_ReplicatedArtifactApi)
     api._server = Mock(data_log_paths=())
     table = _ProjectionTable(api, "outputs", NUM_SHARDS, populated=True)
     coverage = dict(
@@ -620,7 +621,7 @@ def test_projection_error_counts_exclude_unrecognized_log_data(tmp_path):
 
 
 def _artifact_metadata(api):
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         snapshot = api._server.metadata_snapshot_response(0, request_timeout_s=5)
     else:
         snapshot = requests.get(
@@ -716,7 +717,7 @@ def derived_artifact_auth_api(request, monkeypatch, tmp_path):
             protect_quepaxa_replica=True,
         )
         try:
-            api = _QuePaxaArtifactApi(cluster)
+            api = _ReplicatedArtifactApi(cluster)
             yield api
             groups = _wait_until(api.audit_groups, timeout=30)
             assert groups, "metadata voters did not agree on groups for storage audit"
@@ -1673,12 +1674,12 @@ def test_artifact_row_filter_checks_bound_source_image(
 
     def replace_source(layout):
         payload = {"inserts": {"source:1": {**source, "layout": layout}}}
-        if isinstance(api, _QuePaxaArtifactApi):
+        if isinstance(api, _ReplicatedArtifactApi):
             # Fence the replicated source projection before testing the
             # first authorized read of the still-bound output.
             payload["sync_level"] = "full_index"
         api.batch_write("row_sources", payload)
-        if isinstance(api, _QuePaxaArtifactApi):
+        if isinstance(api, _ReplicatedArtifactApi):
             current = api.get(
                 "/tables/row_sources/documents/source%3A1?read_consistency=read_index"
             )
@@ -1923,7 +1924,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
 
     def create_ranked_table(name, index, field):
         definition = {"type": "full_text", "field": field}
-        if isinstance(api, _QuePaxaArtifactApi):
+        if isinstance(api, _ReplicatedArtifactApi):
             # An uncertain create can only be reconciled against observable
             # table options. Admit the physical index separately.
             _ProjectionTable(api, name, 1, False).create_index(index, definition)
@@ -3991,7 +3992,7 @@ def test_artifact_vector_search_requires_source_access(
         # index readiness. Only the first public control may wait, and
         # only before the reranker has received a request.
         phase = "cold" if cold else "warm"
-        can_wait = cold and isinstance(api, _QuePaxaArtifactApi)
+        can_wait = cold and isinstance(api, _ReplicatedArtifactApi)
         pending = {}
         before = inference_reranker_server.requests_received
         public_parent = {**parent_rerank, "reranker": reranked["reranker"]}
@@ -4661,7 +4662,7 @@ def _check_statement_artifact_withdrawal(
     assert primary.status_code == 200 and primary.json()["title"] == "Alpha Silver"
     denied = issuer.request_raw("GET", f"/tables/memberships{path}", headers=bearer)
     assert denied.status_code == 404
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         log = api._server.data_log_paths[worker]
         reason = (
             "Forbidden"
@@ -4845,7 +4846,7 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
     )
     issuer = api
     prefix = "person:"
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         cluster = api._server
         worker, prefix, worker_generation = _statement_recipient(cluster, 0)
         # Prefer the normal gateway. If it owns every range, issue from
@@ -4905,7 +4906,7 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
         assert registered["context_sources"]["orgs"]["reason"] == language
 
     _as(issuer, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         remote = AuthApi(cluster.data_api_urls[worker], cluster)
         with remote.s:
             _as(remote, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -4913,7 +4914,7 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
         assert absent.status_code == 404
 
     listeners = [api]
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         assert len(cluster.data_api_urls) == len(set(cluster.data_api_urls)) == 3
         for url in cluster.data_api_urls[1:]:
             listener = AuthApi(url, cluster)
@@ -4974,7 +4975,7 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
             matched = sum(expected in item for item in prompts)
             forbidden = sum(denied in item or "Beta" in item for item in prompts)
             workers = []
-            if isinstance(api, _QuePaxaArtifactApi):
+            if isinstance(api, _ReplicatedArtifactApi):
                 worker_generation()
                 workers = [
                     _worker_error_counts(path) for path in cluster.data_log_paths
@@ -4989,22 +4990,22 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
         _check_statement_readers(readers, key, expected_key, expected)
 
     check(prefix + "1", "Alpha Gold", "Alpha Silver")
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         worker_generation()
     issuer.put(policy, {"term": {"tier": "silver"}})
     _restart_artifact_cluster(api)
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         worker, prefix, worker_generation = _statement_recipient(cluster, issuer_index)
     check(prefix + "2", "Alpha Silver", "Alpha Gold")
     _check_statement_artifact_withdrawal(
         api,
         issuer,
         key,
-        worker if isinstance(api, _QuePaxaArtifactApi) else None,
+        worker if isinstance(api, _ReplicatedArtifactApi) else None,
         prefix + "projection",
         echo_generator,
     )
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         generation = worker_generation()
         _check_statement_key_withdrawal(
             api,
@@ -5528,7 +5529,24 @@ def test_context_sources_honor_auth_and_row_policies(
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811 - imported pytest fixtures
 ):
-    api = derived_artifact_auth_api
+    _exercise_source_policies(derived_artifact_auth_api, echo_generator)
+
+
+@pytest.mark.parametrize(
+    "tenant_cluster",
+    ["raft-protected", _quepaxa_case("quepaxa-protected")],
+    indirect=True,
+)
+def test_protected_voter_artifact_policies(
+    tenant_cluster,  # noqa: F811 - imported pytest fixtures
+    echo_generator,  # noqa: F811
+):
+    # The disk-audit variants above have different deployment shapes.
+    # Use three metadata and three data voters on each side here.
+    _exercise_source_policies(_ReplicatedArtifactApi(tenant_cluster), echo_generator)
+
+
+def _exercise_source_policies(api, generator):
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     _ProjectionTable(api, "orgs", NUM_SHARDS, populated=False)
     _ProjectionTable(api, "people", NUM_SHARDS, populated=False)
@@ -5571,7 +5589,7 @@ def test_context_sources_honor_auth_and_row_policies(
     _as(api, "writer", "writer")
     registered = api.put(
         "/tables/people/artifacts/brief/enrichment",
-        _enrichment(echo_generator, peers),
+        _enrichment(generator, peers),
     )
     assert registered["context_sources"]["peers"] == {
         "kind": "query",
@@ -5584,7 +5602,7 @@ def test_context_sources_honor_auth_and_row_policies(
         "PUT",
         "/tables/people/artifacts/org_card/enrichment",
         json=_enrichment(
-            echo_generator,
+            generator,
             {
                 "org": {
                     "document": {"table": "orgs", "key_from": "/org_key"},
@@ -5610,13 +5628,13 @@ def test_context_sources_honor_auth_and_row_policies(
         },
     )
 
-    _check_policy_projection(api, people_id, "person:1", "brief", echo_generator)
+    _check_policy_projection(api, people_id, "person:1", "brief", generator)
     assert _artifact_row_manifest(owner_url, "person:1", "brief") is not None
 
     # Existing rows must gain each producer under its own declarer's policy
     # before a foreground write exercises the new layout.
     def check_backfill(name):
-        _check_policy_projection(api, people_id, "person:1", name, echo_generator)
+        _check_policy_projection(api, people_id, "person:1", name, generator)
 
     # A Cypher source runs as its declarer too: graph execution applies the
     # writer's row policy, so the silver org is never a member.
@@ -5628,7 +5646,7 @@ def test_context_sources_honor_auth_and_row_policies(
     registered = api.put(
         "/tables/people/artifacts/org_card/enrichment",
         _enrichment(
-            echo_generator,
+            generator,
             {
                 "orgs": {
                     "query": {
@@ -5659,7 +5677,7 @@ def test_context_sources_honor_auth_and_row_policies(
         },
     )
 
-    _check_policy_projection(api, people_id, "person:2", "org_card", echo_generator)
+    _check_policy_projection(api, people_id, "person:2", "org_card", generator)
 
     # So does a SQL source: the writer's row policy on `orgs` applies to
     # the statement, so the silver org's `_id` is never returned.
@@ -5667,7 +5685,7 @@ def test_context_sources_honor_auth_and_row_policies(
     registered = api.put(
         "/tables/people/artifacts/org_rows/enrichment",
         _enrichment(
-            echo_generator,
+            generator,
             {
                 "orgs": {
                     "query": {
@@ -5690,7 +5708,7 @@ def test_context_sources_honor_auth_and_row_policies(
         },
     )
 
-    _check_policy_projection(api, people_id, "person:3", "org_rows", echo_generator)
+    _check_policy_projection(api, people_id, "person:3", "org_rows", generator)
 
     def current_deps():
         response = api.request_raw(
@@ -5737,7 +5755,7 @@ def test_context_sources_honor_auth_and_row_policies(
     api.put(
         "/tables/people/artifacts/missing_card/enrichment",
         _enrichment(
-            echo_generator,
+            generator,
             {
                 "org": {
                     "document": {"table": "orgs", "key_from": "/org_key"},
@@ -7091,7 +7109,7 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
     api.put(policy, {"term": {"org": "beta"}})
     denied_anchor(inherited)
     denied_anchor(limited)
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         api.restart()
         denied_anchor(limited)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -7479,7 +7497,7 @@ def test_graph_target_rechecks_its_own_artifact_sources(
     junction(True)
     check_key(False)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         # The producer may still rebuild while this reader has no source
         # grant. Require the recovered notice path to replace the old
         # publication before testing both forms of access again.
@@ -7591,7 +7609,7 @@ def test_implicit_asset_rechecks_generated_answer_grants(
 def _retrieval_ingress(api):
     # Basic accounts and their policies belong to the serving listener.
     # Write the source through voter 4, then exercise voter 5's reader.
-    if isinstance(api, _QuePaxaArtifactApi):
+    if isinstance(api, _ReplicatedArtifactApi):
         ingress = AuthApi(api._server.data_api_urls[1], api._server)
         _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
         return ingress
@@ -7963,7 +7981,7 @@ def _exercise_retrieval_revocation(
         },
     )
     if ranked:
-        if isinstance(api, _QuePaxaArtifactApi):
+        if isinstance(api, _ReplicatedArtifactApi):
             # Observe the replicated statement at the second ingress before
             # checking the independent local full-text projection.
             assert _wait_until(
@@ -7991,7 +8009,7 @@ def _exercise_retrieval_revocation(
             return hits
 
         hits = _wait_until(published)
-        if not hits and isinstance(api, _QuePaxaArtifactApi):
+        if not hits and isinstance(api, _ReplicatedArtifactApi):
             import re
 
             # Keep source rows, prompts and credentials out of test diagnostics.

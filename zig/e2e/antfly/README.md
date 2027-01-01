@@ -531,6 +531,13 @@ The catalog lifecycle scenario requires seven metadata operations and four
 data gateway operations on both engines. Exercising a route only through
 one listener cannot satisfy the other listener's check.
 
+The [protected artifact scenario](test_context_sources_auth.py) runs the same
+row policies on three metadata and three data voters per engine. The report
+must show successful batch writes, enrichment registration, dependency
+lookups and impact queries on both data gateways. The scenario also checks
+that callers cannot learn filtered keys or versions from dependency errors.
+The separate storage checks retain their original deployment layouts.
+
 The [graph and resolution scenarios](test_resolution.py) run ranked graph
 queries through every data gateway on one and three shards. Only one
 document has a vector. The text list in the hybrid query matches only

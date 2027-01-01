@@ -143,6 +143,14 @@ _RECOVERY_CASES = (
 )
 RECOVERY_ROLES = {
     # A successful setup request alone cannot qualify a recovery workflow.
+    "test_context_sources_auth.py::test_protected_voter_artifact_policies[{engine}-protected]": {
+        "data": (
+            _BATCH,
+            f"PUT {_TABLE}/artifacts/{{artifactName}}/enrichment",
+            f"GET {_TABLE}/documents/{{key}}/artifacts/{{artifactName}}/dependencies",
+            f"POST {_TABLE}/dependencies/impact",
+        ),
+    },
     _ARTIFACT_REPLAY
     + "maintenance_jobs_reject_recreated_table_after_issuer_restart[{engine}]": {
         "data": (
