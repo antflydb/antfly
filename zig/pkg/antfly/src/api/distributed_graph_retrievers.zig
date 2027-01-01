@@ -168,13 +168,14 @@ pub fn postFusionRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchReq
     return copy;
 }
 
-/// Rank text and dense arms on the same pinned readers. Keep each
+/// Rank text and dense arms or a single named sparse seed on pinned readers. Keep each
 /// arm's candidate window until traversal and global fusion. The page
 /// offset and graph weights apply only to the final list.
 pub fn statementRankedPage(req: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
     const texts = if (control_contract.hasStatementText(req)) @max(req.full_text_queries.len, 1) else 0;
     const count = search_exec.composedListCount(req);
-    if (count == 0 or count != texts + req.dense_queries.len) return null;
+    const sparse_seed = count == 1 and req.sparse_queries.len == 1 and control_contract.singleSparseStatement(req);
+    if (count == 0 or (!sparse_seed and count != texts + req.dense_queries.len)) return null;
     if (req.full_text != null and req.full_text.? == .match_all) return null;
     if (req.full_text_queries.len == 1 and req.full_text_queries[0].query == .match_all) return null;
     var rows = req;
@@ -184,6 +185,8 @@ pub fn statementRankedPage(req: db_mod.types.SearchRequest) ?db_mod.types.Search
         const paging = control_contract.componentPaging(req);
         rows.limit = if (count == 1 and req.dense_queries.len == 1)
             control_contract.scoreOrderCandidateWindowK(req.dense_queries[0].query.k, paging)
+        else if (sparse_seed)
+            control_contract.scoreOrderCandidateWindowK(req.sparse_queries[0].query.k, paging)
         else
             control_contract.pagingCandidateWindow(paging);
         rows.offset = 0;

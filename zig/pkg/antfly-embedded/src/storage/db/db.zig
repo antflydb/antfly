@@ -69102,12 +69102,12 @@ pub const DB = struct {
     // postings cannot prove membership, especially for exclusions. Retain
     // only fully lowered operands, otherwise use the paired row reader.
     fn resolveStatementVectorFilterAlloc(self: *DB, req: types.SearchRequest, revision: u64, txn: *docstore_mod.DocStore.Txn) !?AlgebraicDocFilterRequest {
-        return self.resolveStatementVectorFilterAtCutAlloc(req, revision, txn, null);
+        return self.resolveStatementFilterAtCutAlloc(req, revision, txn, null);
     }
 
     // A cached vector reader can predate the most recent apply. Only
     // a sample obtained before opening this transaction can certify it.
-    fn resolveStatementVectorFilterAtCutAlloc(self: *DB, req: types.SearchRequest, revision: u64, txn: *docstore_mod.DocStore.Txn, before_pin: ?u64) !?AlgebraicDocFilterRequest {
+    fn resolveStatementFilterAtCutAlloc(self: *DB, req: types.SearchRequest, revision: u64, txn: *docstore_mod.DocStore.Txn, before_pin: ?u64) !?AlgebraicDocFilterRequest {
         if (revision != self.core.nextDerivedSequence() or
             try self.core.store.lastReplaySequenceFromTxn(txn, 0) != revision) return null;
         var store = txn.borrowStatementStore() catch |err| switch (err) {
@@ -69775,7 +69775,7 @@ pub const DB = struct {
             if ((scoped.include_stored and hit.stored_data == null) or hit.chunk_hits.len != 0)
                 return error.IndexRebuilding;
             const ordinal = hit.doc_ordinal orelse return error.UnsupportedQueryRequest;
-            if (self.mixed_members) {
+            if (self.mixed_members or (self.needs_visibility and scoped.hierarchy_group_level == .source)) {
                 // Descendants replace the original predicate with one ordinal.
                 // Bind that ordinal to the admitted source before doing so.
                 const actual = try doc_identity.lookupLiveOrdinalTxn(a, &self.txn, hit.id) orelse return error.IndexRebuilding;
@@ -70528,7 +70528,12 @@ pub const DB = struct {
                 access.parsed_filter = null;
                 access.parsed_filters = null;
                 access.doc_filter_bindings = &.{};
-                const source = if (reader.source != null and (reader.peers.len == 0 or hasBackgroundAnchor(req))) reader.primaryReader() else null;
+                const source = if (statement.sparse_pin != null and reader.parent_source != null)
+                    reader
+                else if (reader.source != null and (reader.peers.len == 0 or hasBackgroundAnchor(req)))
+                    reader.primaryReader()
+                else
+                    null;
                 statement.graph_authority = try resolveFilter(statement.arena.allocator(), reader.db, &reader.txn, access, reader.generation, reader.needs_visibility, source, statement.owner_range, true, &.{});
             }
             const filter = &statement.graph_authority.?;
@@ -71484,6 +71489,32 @@ pub const DB = struct {
             return encoded;
         }
 
+        // MATCH must enumerate the complete anchor relation. The owner has
+        // already validated the inline grant. Freeze the full conjunction on
+        // this transaction before releasing the index catalog. Only native
+        // identity predicates can still resolve without algebraic coverage.
+        fn capturePrimaryScope(a: Allocator, db: *DB, txn: *docstore_mod.DocStore.Txn, req: types.SearchRequest, seq: u64, before_pin: ?u64, needs_visibility: bool, bounds: types.ByteRange) !doc_set.ResolvedDocFilter {
+            if (req.filter_text != null or req.exclusion_text != null or req.resolved_doc_filter != null)
+                return error.UnsupportedQueryRequest;
+            const generation = req.identity_read_generation.?;
+            // A key owned by another range is absent here. Preserve the
+            // primary ordinal resolver's empty set instead of converting it
+            // to a legacy key-list operand in the generic filter planner.
+            if (resolveFilter(a, db, txn, req, generation, needs_visibility, null, bounds, true, &BindingMap.empty)) |native|
+                return native
+            else |err| if (err != error.UnsupportedQueryRequest) return err;
+            var lowered = (try db.resolveStatementFilterAtCutAlloc(req, seq, txn, before_pin)) orelse
+                return error.UnsupportedQueryRequest;
+            defer lowered.deinit();
+            const filter = lowered.resolved_doc_filter orelse return error.UnsupportedQueryRequest;
+            if (filter.hasLegacy() or filter.include == .doc_keys or filter.exclude == .doc_keys or
+                lowered.req.filter_query_json.len != 0 or lowered.req.exclusion_query_json.len != 0 or
+                lowered.req.filter_doc_ids_positive or lowered.req.filter_doc_ids.len != 0 or lowered.req.exclude_doc_ids.len != 0 or
+                lowered.req.doc_filter_bindings.len != 0) return error.UnsupportedQueryRequest;
+            const hidden = try exclusions(a, db, txn, req, generation, needs_visibility, bounds);
+            return (try doc_set.intersectFiltersAlloc(a, filter, &.{ .exclude = hidden })) orelse error.UnsupportedQueryRequest;
+        }
+
         fn collectPrimaryRows(statement: *@This(), a: Allocator, histograms: ?*aggregations_mod.ExactDateHistograms, trace: ReductionTrace) !SearchWithCapturedRequestResult {
             const view = &statement.reader;
             const input: PrimaryScan = .{
@@ -71500,6 +71531,7 @@ pub const DB = struct {
                 .policy = if (statement.policy) |*lease| lease else null,
                 .temporal_planned = statement.temporal_planned,
                 .primary_privacy = statement.primary_privacy,
+                .exact_scope = statement.scope,
             };
             return collectPinnedRows(&input, a, histograms, trace);
         }
@@ -71520,6 +71552,7 @@ pub const DB = struct {
             policy: ?*const row_policy_gate_mod.Gate.Lease = null,
             temporal_planned: bool = false,
             primary_privacy: ?[64]u8 = null,
+            exact_scope: ?doc_set.ResolvedDocFilter = null,
             parent_scope: ?doc_set.ResolvedDocFilter = null,
             ordinal_sink: ?*@import("../../encoding/roaring.zig").RoaringBitmap = null,
 
@@ -71580,7 +71613,7 @@ pub const DB = struct {
             const arena = scan_arena.allocator();
             // Resolve rewritten doc_id leaves against the same ordinal domain
             // as the rows. Mixed row predicates still use the stored matcher.
-            const ordinal_scope: ?doc_set.ResolvedDocFilter = if (reader.ordinal_sink == null and membership and req.filter_text == null and req.exclusion_text == null)
+            const ordinal_scope: ?doc_set.ResolvedDocFilter = if (reader.exact_scope) |captured| captured else if (reader.ordinal_sink == null and membership and req.filter_text == null and req.exclusion_text == null)
                 resolveFilter(arena, reader.db, reader.txn, req, reader.generation, reader.needs_visibility, null, reader.owner_range, true, &BindingMap.empty) catch |err| switch (err) {
                     error.UnsupportedQueryRequest => if (req.require_algebraic_filter_resolution) return err else null,
                     else => return err,
@@ -72322,7 +72355,7 @@ pub const DB = struct {
             input.filter_doc_ids = &.{};
             input.filter_doc_ids_positive = false;
             input.exclude_doc_ids = &.{};
-            var lowered = (try db.resolveStatementVectorFilterAtCutAlloc(input, seq, txn, before_pin)) orelse return;
+            var lowered = (try db.resolveStatementFilterAtCutAlloc(input, seq, txn, before_pin)) orelse return;
             defer lowered.deinit();
             const filter = lowered.resolved_doc_filter orelse return;
             if (filter.hasLegacy() or filter.include == .doc_keys or filter.exclude == .doc_keys or
@@ -72337,6 +72370,47 @@ pub const DB = struct {
             owned.filter.deinit(owned.alloc);
             owned.alloc.destroy(owned.filter);
             pin.predicate = null;
+        }
+
+        // A named sparse list is the only scorer. A match predicate on its
+        // parent still needs the primary analyzer and postings. Keep those
+        // as the statement's predicate source, never as another ranked list.
+        fn bindPredicateSource(pin: *const @This(), a: Allocator, arena: *std.heap.ArenaAllocator, reader: *TextStatement) !void {
+            const req = reader.request;
+            const predicates = [_][]const u8{
+                if (pin.predicate == null) req.filter_query_json else "",
+                if (pin.predicate == null) req.exclusion_query_json else "",
+                req.authorization_filter_query_json,
+            };
+            for (predicates) |json| {
+                if (json.len == 0) continue;
+                try db_query_search.checkSearchRequestDeadline(req);
+                var scratch = std.heap.ArenaAllocator.init(a);
+                defer scratch.deinit();
+                const cached = filter_predicate.cachedFor(req.parsed_filter, req.parsed_exclusion, json);
+                const tree = try filter_predicate.treeFor(scratch.allocator(), cached, json);
+                if (!try db_query_search.patternFilterContainsMatch(tree, 0)) continue;
+                // Match the coordinator's explicit, singleton and default
+                // text lookup, then check the actual two selected owners.
+                const owner = (try db_query_search.resolveFilterTextIndexEntry(
+                    .{ .ctx = reader.db, .text_index_entry = textIndexEntryCallback },
+                    req.primary_text_index_name,
+                    req.index_name,
+                )) orelse return error.UnsupportedQueryRequest;
+                if (req.index_alias_fences.len != 0) {
+                    var text_bound = false;
+                    var sparse_bound = false;
+                    for (req.index_alias_fences) |binding| {
+                        if (std.mem.eql(u8, binding.name, owner.config.name)) text_bound = true;
+                        if (std.mem.eql(u8, binding.name, pin.entry.config.name)) sparse_bound = true;
+                    }
+                    if (!text_bound or !sparse_bound) return error.UnsupportedQueryRequest;
+                }
+                try db_query_search.checkSearchRequestDeadline(req);
+                try reader.db.bindStatementParentLocked(a, arena, req, reader, owner.config.name);
+                try db_query_search.checkSearchRequestDeadline(req);
+                return;
+            }
         }
 
         fn deinit(pin: *@This()) void {
@@ -72484,7 +72558,8 @@ pub const DB = struct {
                 residual.parsed_exclusion = null;
                 residual.parsed_filters = null;
             }
-            const filter = RankedStatement.resolveFilter(scratch.allocator(), db, &reader.txn, residual, reader.generation, reader.needs_visibility, null, statement.owner_range, statement.scope_bound, try statement.namedPredicates()) catch |err| switch (err) {
+            const predicate_reader = if (reader.parent_source != null) reader else null;
+            const filter = RankedStatement.resolveFilter(scratch.allocator(), db, &reader.txn, residual, reader.generation, reader.needs_visibility, predicate_reader, statement.owner_range, statement.scope_bound, try statement.namedPredicates()) catch |err| switch (err) {
                 error.UnsupportedQueryRequest => try statement.storedRowScope(scratch.allocator(), residual),
                 else => return err,
             };
@@ -72576,6 +72651,12 @@ pub const DB = struct {
                 if (source.kind != .chunk or !std.mem.eql(u8, source.name, chunk)) return false;
             }
         } else if (req.full_text != null or req.full_text_queries.len != 0) return false;
+        // A named document embedding maps each permitted ordinal to at
+        // most one posting on the pinned primary. Chunk and unit members
+        // need a separate one-to-many mapping before accepting predicates.
+        const document_filter = frontier.fenced and !entry.memberBacked() and entry.embedding_names.len == 1 and
+            req.full_text == null and req.full_text_queries.len == 0 and req.sparse_queries.len == 0 and
+            req.sparse == null and req.query == .match_all and req.aggregations_json.len == 0;
         return !entry.has_pdf_page_members and entry.embedding_names.len <= 1 and req.dense_queries.len == 1 and
             ((req.return_mode == .member and !req.hierarchy_grouped_matches and req.hierarchy_group_level == .source) or
                 (entry.chunk_name != null and reader == null and @import("query/control_contract.zig").pinnedVectorUnits(req))) and
@@ -72584,9 +72665,9 @@ pub const DB = struct {
             // can fold those typed members once across all participating ranges.
             (req.aggregations_json.len == 0 or (frontier.fenced and req.return_mode == .member and
                 req.include_stored and req.include_all_fields and req.fields.len == 0)) and
-            req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0 and
+            (document_filter or (req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0 and !hasNativeDocIdConstraints(req))) and
             req.filter_text == null and req.exclusion_text == null and req.resolved_doc_filter == null and
-            !hasNativeDocIdConstraints(req) and req.list_filters.len == 0 and req.doc_filter_bindings.len == 0;
+            req.list_filters.len == 0 and req.doc_filter_bindings.len == 0;
     }
 
     fn captureStatementVectors(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, selected: ?[]const u8, term: types.TextQuery, frontier: *VectorFrontier) ![]VectorPin {
@@ -72838,9 +72919,8 @@ pub const DB = struct {
         if (reader.revision > sequence or reader.target != sequence or (reader.revision < sequence and reader.publication == null)) return error.IndexRebuilding;
     }
 
-    /// A retained ANN reader can hydrate an explicit embedding from its
-    /// own primary cut. Wildcards, unrelated producers and artifact members
-    /// need additional authority and are not ordinary primary fields.
+    /// Check the complete field mask and the recorded grant before pinning.
+    /// A producer's name need not be its consuming index's name.
     fn namedVectorProjection(req: types.SearchRequest) !bool {
         if (!req.include_stored) return false;
         const special = db_query_projection.buildSearchFieldSelectionPlan(req).special;
@@ -72855,12 +72935,37 @@ pub const DB = struct {
                 const prefix = "_embeddings.";
                 if (name.len == 0 or !std.mem.startsWith(u8, field, prefix) or field.len != prefix.len + name.len)
                     return error.UnsupportedQueryRequest;
-                for (req.dense_queries) |list| {
-                    if (std.mem.eql(u8, list.index_name, name)) break;
-                } else return error.UnsupportedQueryRequest;
             } else if (!RelationalProjectionPlan.supports(&.{field}, false)) return error.UnsupportedQueryRequest;
         }
         return true;
+    }
+
+    /// Resolve only against the readers retained for this statement. The
+    /// index name is the producer for external vectors. A sources-based
+    /// posting instead carries the exact name of its document embedding.
+    fn requirePinnedEmbeddingProjection(req: types.SearchRequest, pins: []const VectorPin) !void {
+        for (pins) |*pin| {
+            const entry = pin.entry;
+            if (entry.memberBacked()) return error.UnsupportedQueryRequest;
+            if (entry.external) {
+                if (entry.embedding_names.len != 0 or !std.mem.eql(u8, entry.embedding_name orelse entry.config.name, entry.config.name))
+                    return error.UnsupportedQueryRequest;
+            } else if (entry.embedding_names.len != 1 or pins.len != 1 or req.dense_queries.len != 1 or
+                req.sparse_queries.len != 0 or req.sparse != null) return error.UnsupportedQueryRequest;
+        }
+        const special = db_query_projection.buildSearchFieldSelectionPlan(req).special;
+        for (req.fields) |field| {
+            const name = db_query_projection.projectedProducer(special, field) orelse continue;
+            var matched = false;
+            for (pins) |*pin| {
+                const entry = pin.entry;
+                const producer = if (entry.external) entry.config.name else entry.embedding_names[0];
+                if (!std.mem.eql(u8, name, producer)) continue;
+                if (matched) return error.UnsupportedQueryRequest;
+                matched = true;
+            }
+            if (!matched) return error.UnsupportedQueryRequest;
+        }
     }
 
     fn requireRankedProjection(req: types.SearchRequest, fields: []const []const u8) !void {
@@ -73220,8 +73325,7 @@ pub const DB = struct {
             }
             try self.requireRankedAudience(req, &input.reader, input.pins, if (sparse_pin != null) .sparse else .scored);
             if (named_vectors) {
-                for (input.pins) |*pin| if (!pin.entry.external or !supportsParentVectorPin(pin.entry))
-                    return error.UnsupportedQueryRequest;
+                try requirePinnedEmbeddingProjection(req, input.pins);
                 // An ordinary full primary row omits the selected sidecars.
                 // Project here while the authenticated transaction is alive.
                 input.reader.request.defer_stored_projection = false;
@@ -73233,6 +73337,8 @@ pub const DB = struct {
         var projection: ?@import("../query.zig").TemporalProjection = null;
         var decline: @import("../../api/query_execution_contract.zig").TemporalDecline = .scan_missing_temporal_index;
         var primary_privacy: ?[64]u8 = null;
+        const owner_range = try self.captureOwnerRange(arena.allocator());
+        var primary_scope: ?doc_set.ResolvedDocFilter = null;
         var reader = if (primary) blk: {
             // Zero scoring components. Use the same native primary, schema,
             // identity and policy ownership as a ranked statement.
@@ -73274,9 +73380,13 @@ pub const DB = struct {
             }
             // Structural publication needs the catalog exclusively. A worker
             // updating cells under shared ownership can run while we pin.
+            const exact = membership and request.require_algebraic_filter_resolution and
+                request.authorization_filter_query_json.len == 0 and
+                (request.filter_query_json.len != 0 or request.exclusion_query_json.len != 0);
             const catalog = &self.core.index_manager.catalog_mutex;
             if (constraints != null) catalog.lockShared();
-            defer if (constraints != null) catalog.unlockShared();
+            if (exact and constraints == null and !catalog.tryLockShared()) return error.Backpressured;
+            defer if (constraints != null or exact) catalog.unlockShared();
             const entry = if (constraints != null) switch (aggregations_mod.selectTemporalAlgebraicIndexAssumeCatalog(self.core.index_manager, req.index_name)) {
                 .ready => |ready| ready,
                 .decline => |reason| unaccelerated: {
@@ -73297,8 +73407,8 @@ pub const DB = struct {
             // root without invalidating this one.
             const live = if (entry) |idx| self.executor.appliedSequence(idx.config.name) else null;
             // FULL_INDEX can publish facts before their coalesced progress
-            // record. The sparse catalog lease covers this entire interval.
-            const facts = if (sparse_pin != null and (request.filter_query_json.len != 0 or request.exclusion_query_json.len != 0))
+            // record. Keep the catalog stable across the sample and pin.
+            const facts = if (exact or (sparse_pin != null and (request.filter_query_json.len != 0 or request.exclusion_query_json.len != 0)))
                 self.core.index_manager.servingAlgebraicIndex(null)
             else
                 null;
@@ -73306,7 +73416,9 @@ pub const DB = struct {
             var txn = try self.core.store.beginReadTxn();
             errdefer txn.abort();
             if (try self.core.store.lastReplaySequenceFromTxn(&txn, 0) != seq) return error.CatalogGenerationChanged;
-            if (facts != null) try sparse_pin.?.capturePredicate(self, request, seq, &txn, before_pin);
+            if (exact) {
+                primary_scope = try RankedStatement.capturePrimaryScope(arena.allocator(), self, &txn, request, seq, before_pin, needs_visibility, owner_range);
+            } else if (facts != null) try sparse_pin.?.capturePredicate(self, request, seq, &txn, before_pin);
             // Only the pinned durable prefix can bound a correction.
             // Validate its changed rows after releasing the capture fence.
             if (entry) |idx| {
@@ -73363,6 +73475,7 @@ pub const DB = struct {
             break :blk try self.beginTextStatementLocked(a, &arena, owner, selected, term, background, fence != null);
         };
         errdefer reader.release();
+        if (sparse_only and fence != null) try sparse_pin.?.bindPredicateSource(a, &arena, &reader);
         if ((mixed_ancestor or mixed_unit) and !reader.mixed_members) return error.UnsupportedQueryRequest;
         if (mixed_fields and !reader.mixed_members and !(fenced_groups and reader.asset != null and reader.passages))
             return error.UnsupportedQueryRequest;
@@ -73391,7 +73504,6 @@ pub const DB = struct {
             reader.discardReservations();
         }
         try self.requireRankedAudience(req, &reader, vectors, if (sparse_pin != null) .sparse else if (graph_membership) .graph_membership else .scored);
-        const owner_range = try self.captureOwnerRange(arena.allocator());
         // One verification budget cannot be spent independently per range.
         if (extraction_value and (!reader.extractionMembers() or owner_range.start.len != 0 or owner_range.end.len != 0))
             return error.UnsupportedQueryRequest;
@@ -73413,7 +73525,7 @@ pub const DB = struct {
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.captured = platform_time.monotonicNs();
         };
-        return .{ .retention = .capture(self), .sparse_pin = sparse_pin, .reserved_vectors = reserved_vectors, .primary_privacy = primary_privacy, .temporal_planned = constraints != null, .temporal = projection, .temporal_decline = decline, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
+        return .{ .retention = .capture(self), .sparse_pin = sparse_pin, .reserved_vectors = reserved_vectors, .primary_privacy = primary_privacy, .scope = primary_scope, .temporal_planned = constraints != null, .temporal = projection, .temporal_decline = decline, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
     }
 
     const RankedExecution = enum { one_shot, retained, defer_matches };
@@ -73680,7 +73792,7 @@ pub const DB = struct {
         const name = ranked.config.name;
         const unit = req.hierarchy_group_level == .unit;
         if (unit and !self.core.textIndexSupportsUnitGrouping(name)) return error.UnsupportedHierarchyGrouping;
-        if (!try self.core.textIndexIsChunkBacked(a, name)) {
+        if (!self.core.index_manager.textEntryIsChunkBacked(ranked)) {
             if ((req.list_filters.len != 0 or req.doc_filter_bindings.len != 0 or (req.order_by.len != 0 and term == .match_all)) and
                 (!ranked.coversPrimaryDocuments() or ranked.isPrivacyProjection())) return error.UnsupportedQueryRequest;
             const primary = req.primary_text_index_name orelse return self.captureTextReaderLocked(a, arena, req, name, term, .primary);
@@ -73779,7 +73891,9 @@ pub const DB = struct {
             if (!asset_producer_mod.supportsScalarTextProjection(producer.type, config.content_type)) return error.UnsupportedQueryRequest;
         }
         if (self.enrichment_runtime == null) return error.UnsupportedQueryRequest;
-        var statement = try self.captureTextReaderLocked(a, arena, req, name, term, .asset);
+        var statement = try self.captureTextReaderLocked(a, arena, req, name, term, .{
+            .asset = if (fenced and passages and !unit) .source_passages else .strict,
+        });
         errdefer statement.release();
         statement.asset = try arena.allocator().dupe(u8, asset);
         statement.passages = passages;
@@ -73800,7 +73914,7 @@ pub const DB = struct {
     fn bindStatementParentLocked(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, statement: *TextStatement, primary: []const u8) !void {
         if (primary.len == 0) return error.UnsupportedQueryRequest;
         const entry = self.core.textIndexEntry(primary) orelse return error.UnsupportedQueryRequest;
-        if (entry.isPrivacyProjection() or !entry.coversPrimaryDocuments() or try self.core.textIndexIsChunkBacked(a, entry.config.name)) return error.UnsupportedQueryRequest;
+        if (entry.isPrivacyProjection() or !entry.coversPrimaryDocuments() or self.core.index_manager.textEntryIsChunkBacked(entry)) return error.UnsupportedQueryRequest;
         // Ordinary document readers can apply the identity visibility mask.
         // Generated postings additionally require the exact enriched prefix.
         const frontier: TextReaderFrontier = if (statement.asset == null) .primary else .{ .parent = statement.revision };
@@ -73815,7 +73929,7 @@ pub const DB = struct {
     const TextReaderFrontier = union(enum) {
         primary,
         hybrid: *index_manager_mod.IndexManager.TextCut,
-        asset,
+        asset: enum { strict, source_passages },
         mixed,
         parent: u64,
     };
@@ -73839,13 +73953,18 @@ pub const DB = struct {
 
     fn captureTextReaderLocked(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, selected: ?[]const u8, term: types.TextQuery, frontier: TextReaderFrontier) !TextStatement {
         const request = try self.searchRequestAtCurrentIdentityGeneration(req);
-        // An empty owner can have no summary. The pinned identity
-        // transaction remains authoritative for exclusions in that case.
-        const needs_visibility = if (self.core.identity_visibility.summary) |summary|
+        var needs_visibility = if (self.core.identity_visibility.summary) |summary|
             !doc_identity.allVisibleFromSummary(summary, request.identity_read_generation)
         else
             true;
-        if (needs_visibility and (frontier == .asset or frontier == .parent)) return error.UnsupportedQueryRequest;
+        // Source-grouped passages carry the primary ordinal. The fenced
+        // reader and its optional predicate index can use the same mask for
+        // collection statistics, ranking and descendant expansion. Never
+        // treat a table with deleted parents as a pristine owner.
+        const generated_visibility = needs_visibility and (frontier == .asset or frontier == .parent);
+        const prove_empty = generated_visibility and self.core.identity_visibility.summary == null;
+        const mask_parents = generated_visibility and !prove_empty;
+        if (mask_parents and frontier == .asset and frontier.asset != .source_passages) return error.UnsupportedQueryRequest;
         const entry = try self.statementTextEntry(selected);
         const name = try arena.allocator().dupe(u8, entry.config.name);
         try self.failIfIndexQuarantined(name);
@@ -73926,6 +74045,8 @@ pub const DB = struct {
         var resolved = request;
         if (previous) |cut| {
             if (frontier == .parent and cut.revision != frontier.parent) return error.IndexRebuilding;
+            if (prove_empty and (cut.revision != seq or cut.identity != request.identity_read_generation.?)) return error.UnsupportedQueryRequest;
+            if (mask_parents and (cut.revision != seq or cut.identity != request.identity_read_generation.?)) return error.IndexRebuilding;
             if (seq -| cut.revision > index_manager_mod.IndexManager.max_text_cut_lag or pressured) {
                 entry.retireCutBefore(cut.revision +| 1);
                 return error.IndexRebuilding;
@@ -73978,6 +74099,35 @@ pub const DB = struct {
                 else => return err,
             }, .selected_field = field, .text_analysis = analysis, .runtime_schema = null, .value_projection_scope = value_scope };
             errdefer pin.deinit();
+            if (prove_empty) {
+                // Prove both sides of the paired cut. A zero range count
+                // alone cannot exclude residual identity mappings after a
+                // split, and deleted postings still affect collection stats.
+                if (!(try doc_identity.readVisibilityProofTxn(&txn)).pristine or
+                    ((try range_cardinality.loadFromTxn(&txn)) orelse 0) != 0 or
+                    pin.snapshot.scoringDocCount() != 0) return error.UnsupportedQueryRequest;
+                for (pin.snapshot.segments) |*segment| if (segment.reader.doc_count != 0) return error.UnsupportedQueryRequest;
+                needs_visibility = false;
+            } else if (mask_parents) {
+                // The visibility cache alone cannot certify a retained cut.
+                // Verify the durable ordinal domain and range count here,
+                // leaving the bounded exclusion set to scopedRequest.
+                const current = self.core.identity_visibility.summary.?;
+                const pinned = try doc_identity.fastStatsFromTxn(&txn);
+                if (pinned.tombstone_ordinals == 0 or pinned.tombstone_ordinals != current.tombstone_ordinals or
+                    pinned.live_ordinals != current.live_ordinals or pinned.max_created_generation != current.max_created_generation or
+                    pinned.min_deleted_generation != current.min_deleted_generation or pinned.max_deleted_generation != current.max_deleted_generation or
+                    pinned.allocated_ordinals != pinned.live_ordinals +| pinned.tombstone_ordinals or
+                    doc_identity.latestGenerationFromSummary(current) > resolved.identity_read_generation.? or
+                    ((try range_cardinality.loadFromTxn(&txn)) orelse return error.UnsupportedQueryRequest) != pinned.live_ordinals or
+                    !try pin.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
+            }
+            // Fresh and cached cuts have both proved textCutCovered in
+            // their paired primary transaction. A partial, private or
+            // generated projection still needs actual field postings.
+            if ((frontier == .primary or frontier == .parent) and entry.coversPrimaryDocuments() and
+                !entry.isPrivacyProjection() and !self.core.index_manager.textEntryIsChunkBacked(entry))
+                pin.predicate_coverage = .complete_projection;
             if (entry.runtime_schema) |runtime| {
                 if (schema != null and runtime.version == schema.?.version()) {
                     pin.runtime_schema = schema.?.tableSchema().*;
@@ -74160,7 +74310,7 @@ pub const DB = struct {
         }
         fn vectorId(ctx: ?*anyopaque, _: []const u8, document: []const u8) anyerror!?u64 {
             try from(ctx).control.check();
-            return from(ctx).snapshot.lookupScopedVectorId(document);
+            return from(ctx).snapshot.lookupScopedParentVectorId(document);
         }
         fn ordinalIds(ctx: ?*anyopaque, alloc: Allocator, _: []const u8, ordinals: []const u32) anyerror![]u64 {
             return from(ctx).snapshot.lookupOrdinalMembersControlled(alloc, ordinals, from(ctx).control);
@@ -116516,6 +116666,12 @@ test "storage.db snapshot admission binds sparse document embeddings to one prod
         .ttl_cleanup = .{ .enabled = false },
     });
     defer db.close();
+    // The graph seed's filter uses the primary, not an earlier generated
+    // full-text index or the sparse index selected for scoring.
+    try db.addEnrichment(.{ .name = "parts", .kind = .chunk, .field = "body", .chunk_size = 64 });
+    try db.addIndex(.{ .name = "part_text", .kind = .full_text, .config_json = "{\"chunk_name\":\"parts\"}" });
+    try db.addIndex(.{ .name = "full_text_index_v0", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "relations", .kind = .graph, .config_json = "{}" });
     try db.addIndex(.{ .name = "generated", .kind = .sparse_vector, .config_json =
         \\{"field":"sparse","generator":{"kind":"sparse_embedding","source_field":"body","embedding_name":"terms"}}
     });
@@ -116542,6 +116698,66 @@ test "storage.db snapshot admission binds sparse document embeddings to one prod
     };
     var pin = try TestSparseStatement.capture(&db, req);
     defer pin.deinit();
+    try t.expect(pin.reader.parent_source == null);
+    var seed = req;
+    seed.index_name = null;
+    seed.sparse = null;
+    seed.sparse_queries = &.{.{ .name = "lexical", .index_name = "lexical", .query = req.sparse.? }};
+    seed.filter_query_json = "{\"match\":{\"field\":\"body\",\"text\":\"topaz\"}}";
+    const fences = [_]types.IndexAliasFence{
+        .{ .name = "lexical", .incarnation = db.core.index_manager.coverageIdentityForIndex("lexical").?.generation },
+        .{ .name = "relations", .incarnation = db.core.index_manager.coverageIdentityForIndex("relations").?.generation },
+        .{ .name = "full_text_index_v0", .incarnation = db.core.index_manager.coverageIdentityForIndex("full_text_index_v0").?.generation },
+    };
+    seed.index_alias_fences = fences[0..2];
+    try t.expectError(error.UnsupportedQueryRequest, TestSparseStatement.capture(&db, seed));
+    seed.index_alias_fences = fences[1..];
+    try t.expectError(error.UnsupportedQueryRequest, TestSparseStatement.capture(&db, seed));
+    seed.index_alias_fences = &fences;
+    var permitted = try TestSparseStatement.capture(&db, seed);
+    defer permitted.deinit();
+    try t.expect(permitted.reader.source == null);
+    try t.expectEqualStrings("full_text_index_v0", permitted.reader.parent_source.?.name);
+    var excluded = seed;
+    excluded.exclusion_query_json = seed.filter_query_json;
+    var blocked = try TestSparseStatement.capture(&db, excluded);
+    defer blocked.deinit();
+    // Another shard can have documents but no value for this field.
+    // Match and exclusion must still produce exact, complementary results.
+    const absent = "{\"match\":{\"field\":\"elsewhere\",\"text\":\"topaz\"}}";
+    {
+        var other = seed;
+        other.filter_query_json = absent;
+        var reader = try TestSparseStatement.capture(&db, other);
+        defer reader.deinit();
+        var missing = try reader.searchShard(a, &.{});
+        defer missing.result.deinit();
+        try t.expectEqual(0, missing.result.total_hits);
+        var unproven = reader.reader.parent_source.?;
+        unproven.predicate_coverage = .require_postings;
+        try t.expectError(error.UnsupportedQueryRequest, db_query_search.pinnedParentOrdinals(a, other, &unproven, absent));
+    }
+    {
+        var other = seed;
+        other.exclusion_query_json = absent;
+        var reader = try TestSparseStatement.capture(&db, other);
+        defer reader.deinit();
+        var included = try reader.searchShard(a, &.{});
+        defer included.result.deinit();
+        try t.expectEqual(1, included.result.hits.len);
+        try t.expectEqualStrings("parent", included.result.hits[0].id);
+    }
+    // A graph rewrite cannot discard a grant that independently requires
+    // the parent postings. The only matching title has no sparse member.
+    var grant = seed;
+    grant.filter_query_json = "";
+    grant.authorization_filter_query_json = "{\"match\":{\"field\":\"title\",\"text\":\"skipped\"}}";
+    var restricted = try TestSparseStatement.capture(&db, grant);
+    defer restricted.deinit();
+    const visible = try restricted.authorizeGraphKeys(a, &.{ "parent", "unrelated" });
+    defer a.free(visible);
+    try t.expectEqualSlices(bool, &.{ false, true }, visible);
+    try restricted.bindScope(.{});
     const wrong = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, "parent", "other");
     defer a.free(wrong);
     var mask = DB.SparsePin.Selection{ .a = a, .pin = &pin.sparse_pin.?, .reader = &pin.reader, .filter = .{} };
@@ -116560,7 +116776,8 @@ test "storage.db snapshot admission binds sparse document embeddings to one prod
         try t.expectEqual(0, missing.result.hits.len);
         try t.expectEqual(0, missing.result.total_hits);
     }
-    try db.batch(.{ .writes = &.{.{ .key = "parent", .value = "{\"body\":\"topaz\",\"title\":\"changed\"}" }}, .sync_level = .write });
+    try db.batch(.{ .writes = &.{.{ .key = "parent", .value = "{\"body\":\"quartz\",\"title\":\"skipped\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
     var page = try pin.searchShard(a, &.{});
     defer page.result.deinit();
     try t.expectEqual(1, page.result.hits.len);
@@ -116572,7 +116789,26 @@ test "storage.db snapshot admission binds sparse document embeddings to one prod
     try t.expectEqualStrings("terms", ref.name);
     try t.expectEqualStrings("parent", ref.document_id);
     try t.expectEqualStrings("{\"title\":\"original\"}", hit.stored_data orelse return error.MissingStoredData);
+    var filtered = try permitted.searchShard(a, &.{});
+    defer filtered.result.deinit();
+    try t.expectEqual(1, filtered.result.hits.len);
+    try t.expectEqualStrings("parent", filtered.result.hits[0].id);
+    try t.expectEqualStrings("{\"title\":\"original\"}", filtered.result.hits[0].stored_data orelse return error.MissingStoredData);
+    var empty = try blocked.searchShard(a, &.{});
+    defer empty.result.deinit();
+    try t.expectEqual(0, empty.result.hits.len);
+    var denied = try restricted.searchShard(a, &.{});
+    defer denied.result.deinit();
+    try t.expectEqual(0, denied.result.total_hits);
+    try t.expectEqual(0, denied.result.hits.len);
+    try permitted.validateDelivery(a);
+    try blocked.validateDelivery(a);
+    try restricted.validateDelivery(a);
     try TestAudiencePublication.record(&db, "terms", "t:2");
+    try t.expectError(error.Forbidden, restricted.validateDelivery(a));
+    try t.expectError(error.Forbidden, permitted.validateDelivery(a));
+    try t.expectError(error.Forbidden, blocked.validateDelivery(a));
+    try t.expectError(error.Forbidden, TestSparseStatement.capture(&db, seed));
     try t.expectError(error.Forbidden, pin.validateDelivery(a));
     try t.expectError(error.Forbidden, pin.searchShard(a, &.{}));
 }
@@ -160701,6 +160937,73 @@ test "statement repair local provider pins bounded hydration and metric publicat
     children.graph_metric_queries = &.{};
     children.full_text = .{ .match_all = {} };
     try std.testing.expect(!DB.directProjection(children));
+}
+
+test "statement repair pins exact graph MATCH anchors and their row grant on the primary cut" {
+    const T = StatementTemporalCoverageTest;
+    var tmp = try TestDirectory.init("statement-graph-grant");
+    defer tmp.cleanup();
+    var db = try DB.open(T.a, tmp.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const request = types.SearchRequest{
+        .query = .match_all,
+        .include_stored = false,
+        .include_all_fields = false,
+        .order_by = &.{.{ .field = "_id" }},
+        .limit = 10,
+        .require_algebraic_filter_resolution = true,
+        .filter_query_json =
+        \\{"conjuncts":[{"doc_id":["a","b"]},{"term":{"org":"alpha"}}]}
+        ,
+    };
+    // A key-only anchor can run with no tenant index, including a shard
+    // that owns none of the selected keys. The combined grant cannot.
+    {
+        var keys = request;
+        keys.filter_query_json = "{\"doc_id\":[\"elsewhere\"]}";
+        var empty = try T.capture(&db, keys);
+        defer empty.deinit();
+        var page = try empty.searchShard(T.a, &.{});
+        defer page.result.deinit();
+        try std.testing.expectEqual(0, page.result.hits.len);
+    }
+    try std.testing.expectError(error.UnsupportedQueryRequest, T.capture(&db, request));
+    try db.addIndex(.{ .name = "tenants", .kind = .algebraic, .config_json =
+        \\{"version":1,"table":"docs","group_fields":[{"name":"org","path":"org","type":"string"}],
+        \\ "materializations":[{"name":"counts","op":"count","group_by":["org"]}]}
+    });
+    const alpha = "{\"org\":\"alpha\"}";
+    const beta = "{\"org\":\"beta\"}";
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = alpha },
+        .{ .key = "b", .value = beta },
+        .{ .key = "outside", .value = alpha },
+    }, .sync_level = .full_index });
+    var unresolved = request;
+    unresolved.exclusion_query_json = "{\"term\":{\"unindexed\":\"value\"}}";
+    try std.testing.expectError(error.UnsupportedQueryRequest, T.capture(&db, unresolved));
+    var pin = try T.capture(&db, request);
+    defer pin.deinit();
+    try std.testing.expectError(error.RetainedReadSequenceMismatch, pin.bindScope(.{ .filter_query_json = "{\"match_all\":{}}" }));
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = beta },
+        .{ .key = "b", .value = alpha },
+    }, .sync_level = .full_index });
+    var fresh = try T.capture(&db, request);
+    defer fresh.deinit();
+    for ([_]*DB.RankedStatement{ &pin, &fresh }, [_][]const u8{ "a", "b" }) |reader, expected| {
+        var page = try reader.searchShard(T.a, &.{});
+        defer page.result.deinit();
+        try reader.validateDelivery(T.a);
+        try std.testing.expectEqual(1, page.result.total_hits);
+        try std.testing.expectEqual(1, page.result.hits.len);
+        try std.testing.expectEqualStrings(expected, page.result.hits[0].id);
+        try std.testing.expect(page.result.hits[0].stored_data == null);
+    }
 }
 
 test "statement repair hydrates only requested primary IDs from the original fence" {
@@ -215380,25 +215683,79 @@ test "storage.db snapshot admission binds dense members and aggregation inputs t
     var plain = req;
     plain.dense_queries = &.{.{ .name = "public_vectors", .index_name = "public_vectors", .query = .{ .vector = vector, .k = 5 } }};
     plain.recorded_context_audience = .{ .artifacts = &.{"public_dense"}, .allowed_source_ids = &.{"t:1"} };
-    var document = try Capture.open(&db, plain);
+    var projected = plain;
+    projected.fields = &.{ "body", "_embeddings.public_dense" };
+    projected.include_all_fields = false;
+    projected.defer_stored_projection = true;
+    var wrong_grant = projected;
+    wrong_grant.recorded_context_audience = audience;
+    try t.expectError(error.Forbidden, Capture.open(&db, wrong_grant));
+    var wrong_name = projected;
+    wrong_name.fields = &.{"_embeddings.public_vectors"};
+    wrong_name.recorded_context_audience = .{ .artifacts = &.{ "public_dense", "public_vectors" }, .allowed_source_ids = &.{"t:1"} };
+    try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, wrong_name));
+    var chunk_projection = named;
+    chunk_projection.include_all_fields = false;
+    chunk_projection.fields = &.{"_embeddings.dense_chunks"};
+    try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, chunk_projection));
+    var ambiguous_projection = projected;
+    ambiguous_projection.dense_queries = &.{ plain.dense_queries[0], named.dense_queries[0] };
+    ambiguous_projection.recorded_context_audience = .{ .artifacts = &.{ "dense_chunks", "public_dense" }, .allowed_source_ids = &.{"t:1"} };
+    try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, ambiguous_projection));
+    var document = try Capture.open(&db, projected);
     defer document.deinit();
+    // A graph traversal can rank a filtered embedding list before it
+    // expands the edge projection. The predicate is on the parent, while
+    // the posting is keyed by the selected producer.
+    var seed = plain;
+    seed.index_name = "body_text";
+    seed.primary_text_index_name = "body_text";
+    seed.filter_query_json = "{\"match\":{\"field\":\"body\",\"text\":\"topaz\"}}";
+    var granted = try Capture.open(&db, seed);
+    defer granted.deinit();
+    var excluded = seed;
+    excluded.exclusion_query_json = seed.filter_query_json;
+    var blocked = try Capture.open(&db, excluded);
+    defer blocked.deinit();
+    var ambiguous = named;
+    ambiguous.primary_text_index_name = seed.primary_text_index_name;
+    ambiguous.filter_query_json = seed.filter_query_json;
+    try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, ambiguous));
     const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, "parent", "public_dense");
     defer a.free(key);
     try db.core.store.delete(key);
     {
-        var fresh = try Capture.open(&db, plain);
+        var fresh = try Capture.open(&db, projected);
         defer fresh.deinit();
         var missing = try fresh.searchShard(a, &.{});
         defer missing.result.deinit();
         try t.expectEqual(0, missing.result.hits.len);
         try t.expectEqual(0, missing.result.total_hits);
+        var original = try granted.searchShard(a, &.{});
+        defer original.result.deinit();
+        try t.expectEqual(1, original.result.hits.len);
+        try t.expectEqualStrings("parent", original.result.hits[0].id);
+        try t.expectEqualStrings("public_dense", original.result.hits[0].artifact_ref.?.name);
+        var empty = try blocked.searchShard(a, &.{});
+        defer empty.result.deinit();
+        try t.expectEqual(0, empty.result.hits.len);
+        try granted.validateDelivery(a);
+        try blocked.validateDelivery(a);
     }
     var page = try document.searchShard(a, &.{});
     defer page.result.deinit();
     try t.expectEqual(1, page.result.hits.len);
     const hit = page.result.hits[0];
     try t.expectEqualStrings("parent", hit.id);
-    try t.expect(hit.stored_data != null);
+    const stored = try std.json.parseFromSlice(struct {
+        body: []const u8,
+        _embeddings: struct { public_dense: [3]f32 },
+    }, a, hit.stored_data orelse return error.MissingProjectedFields, .{});
+    defer stored.deinit();
+    try t.expectEqualStrings("topaz", stored.value.body);
+    const expected = try dense.interface().embedDense(a, "public_dense", "topaz", 3);
+    defer a.free(expected);
+    try t.expectEqualSlices(f32, expected, &stored.value._embeddings.public_dense);
     const ref = hit.artifact_ref orelse return error.MissingArtifactRef;
     try t.expect(ref.kind == .embedding);
     try t.expectEqualStrings("public_dense", ref.name);
@@ -215424,6 +215781,11 @@ test "storage.db snapshot admission binds dense members and aggregation inputs t
     try document.validateDelivery(a);
     try TestAudiencePublication.record(&db, "public_dense", "t:2");
     try t.expectError(error.Forbidden, document.validateDelivery(a));
+    try t.expectError(error.Forbidden, document.searchShard(a, &.{}));
+    try t.expectError(error.Forbidden, Capture.open(&db, projected));
+    try t.expectError(error.Forbidden, granted.validateDelivery(a));
+    try t.expectError(error.Forbidden, blocked.validateDelivery(a));
+    try t.expectError(error.Forbidden, Capture.open(&db, seed));
     try t.expectError(error.Forbidden, Capture.open(&db, req));
     try t.expectError(error.Forbidden, Capture.open(&db, plain));
 }
@@ -215487,6 +215849,189 @@ test "storage.db snapshot admission rechecks mixed member source grants at deliv
     try db.requirePublicationAudienceAt(&pin.reader.txn, audience);
     try std.testing.expectError(error.Forbidden, db.requireRecordedContextAudience(audience));
     try std.testing.expectError(error.Forbidden, pin.validateDelivery(a));
+}
+
+test "storage.db snapshot admission proves a pristine grouped passage owner and rechecks its grants" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Capture = struct {
+        fn open(db: *DB, request: types.SearchRequest) !DB.RankedStatement {
+            var fence = (try db.tryRankedStatementReadFence()) orelse return error.MissingStatementFence;
+            defer fence.release();
+            return db.captureRankedStatementAtFence(std.testing.allocator, request, &fence);
+        }
+    };
+    var tmp = try TestDirectory.init("passage-empty-grants");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{
+        .enrichment = .{ .owner_id = "worker", .enable_without_producers = true },
+        .start_index_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "passages", .kind = .chunk, .field = "text", .chunk_size = 64 });
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "named", .kind = .full_text, .config_json =
+        \\{"sources":[{"artifact":"passages","field":"text"}]}
+    });
+    try TestAudiencePublication.record(&db, "passages", "t:1");
+    const req = types.SearchRequest{
+        .index_name = "named",
+        .full_text = .{ .match = .{ .field = "text", .text = "topaz" } },
+        .fields = &.{"text"},
+        .include_all_fields = false,
+        .include_stored = true,
+        .return_mode = .parent_with_chunks,
+        .hierarchy_grouped_matches = true,
+        .hierarchy_omit_implicit_source_ancestor_document = true,
+        .max_chunks_per_parent = 1,
+        .hierarchy_match_include_all_fields = false,
+        .hierarchy_match_fields = &.{"text"},
+        .limit = 1,
+        .recorded_context_audience = .{ .artifacts = &.{"passages"}, .allowed_source_ids = &.{"t:1"} },
+    };
+    try db.core.store.putBatch(&.{}, &.{ &internal_keys.identity_visibility_summary_key, &internal_keys.range_document_count_key });
+    db.core.identity_visibility.summary = .{ .tombstone_ordinals = 1 };
+    try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, req));
+    db.core.identity_visibility.summary = null;
+    try db.core.store.put(&internal_keys.range_document_count_key, "invalid");
+    try t.expectError(error.InvalidRangeDocumentCount, Capture.open(&db, req));
+    var count: [8]u8 = undefined;
+    std.mem.writeInt(u64, &count, 1, .little);
+    try db.core.store.put(&internal_keys.range_document_count_key, &count);
+    try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, req));
+    const key = try internal_keys.documentKeyAlloc(a, "untracked");
+    defer a.free(key);
+    try db.core.store.put(key, "{}");
+    try db.core.store.delete(&internal_keys.range_document_count_key);
+    try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, req));
+    try db.core.store.delete(key);
+
+    var pin = try Capture.open(&db, req);
+    defer pin.deinit();
+    try t.expect(!pin.reader.needs_visibility);
+    const stats = try pin.componentStats(a, 0);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+    var page = try pin.searchShard(a, &.{stats});
+    defer page.result.deinit();
+    try t.expectEqual(0, page.result.hits.len);
+    try pin.validateDelivery(a);
+
+    var filtered = req;
+    filtered.filter_query_json = "{\"term\":{\"org\":\"one\"}}";
+    filtered.primary_text_index_name = "primary";
+    var paired = try Capture.open(&db, filtered);
+    defer paired.deinit();
+    try t.expectEqualStrings("primary", paired.reader.parent_source.?.name);
+    try t.expect(!paired.reader.needs_visibility);
+
+    try TestAudiencePublication.record(&db, "passages", "t:2");
+    try t.expectError(error.Forbidden, pin.validateDelivery(a));
+    try t.expectError(error.Forbidden, paired.validateDelivery(a));
+    try t.expectError(error.Forbidden, Capture.open(&db, req));
+}
+
+test "storage.db snapshot admission masks deleted parents before grouped passage statistics and expansion" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Capture = struct {
+        fn open(db: *DB, request: types.SearchRequest) !DB.RankedStatement {
+            var fence = (try db.tryRankedStatementReadFence()) orelse return error.MissingStatementFence;
+            defer fence.release();
+            return db.captureRankedStatementAtFence(std.testing.allocator, request, &fence);
+        }
+    };
+    var tmp = try TestDirectory.init("passage-deleted-parent");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{
+        .enrichment = .{ .owner_id = "worker", .enable_without_producers = true },
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    // A shard that deletes its last row before index creation still has a
+    // real ordinal domain. A later parent gets a different ordinal.
+    try db.batch(.{ .writes = &.{.{ .key = "probe", .value = "{\"text\":\"old\"}" }}, .sync_level = .write });
+    const deleted = blk: {
+        var txn = try db.core.store.beginReadTxn();
+        defer txn.abort();
+        break :blk try doc_identity.lookupLiveOrdinalTxn(a, &txn, "probe") orelse return error.MissingOrdinal;
+    };
+    try db.batch(.{ .deletes = &.{"probe"}, .sync_level = .write });
+    try db.addEnrichment(.{ .name = "passages", .kind = .chunk, .field = "text", .chunk_size = 64 });
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "named", .kind = .full_text, .config_json =
+        \\{"sources":[{"artifact":"passages","field":"text"}]}
+    });
+    try db.runUntilIdle();
+    try TestAudiencePublication.record(&db, "passages", "t:1");
+    const req = types.SearchRequest{
+        .index_name = "named",
+        .full_text = .{ .match = .{ .field = "text", .text = "topaz" } },
+        .fields = &.{"text"},
+        .include_all_fields = false,
+        .include_stored = true,
+        .return_mode = .parent_with_chunks,
+        .hierarchy_grouped_matches = true,
+        .hierarchy_omit_implicit_source_ancestor_document = true,
+        .max_chunks_per_parent = 1,
+        .hierarchy_match_include_all_fields = false,
+        .hierarchy_match_fields = &.{"text"},
+        .limit = 1,
+        .recorded_context_audience = .{ .artifacts = &.{"passages"}, .allowed_source_ids = &.{"t:1"} },
+    };
+    var empty = try Capture.open(&db, req);
+    defer empty.deinit();
+    try t.expect(empty.reader.needs_visibility);
+    {
+        const stats = try empty.componentStats(a, 0);
+        defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+        try t.expect(empty.scope.?.exclude.containsOrdinal(deleted));
+        var page = try empty.searchShard(a, &.{stats});
+        defer page.result.deinit();
+        try t.expectEqual(0, page.result.hits.len);
+    }
+    try db.batch(.{ .writes = &.{.{ .key = "parent", .value = "{\"text\":\"topaz\"}" }}, .sync_level = .enrichments });
+    try db.runUntilIdle();
+    {
+        const summary = db.core.identity_visibility.summary.?;
+        defer db.core.identity_visibility.summary = summary;
+        db.core.identity_visibility.summary.?.tombstone_ordinals += 1;
+        try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, req));
+    }
+    var pin = try Capture.open(&db, req);
+    defer pin.deinit();
+    const stats = try pin.componentStats(a, 0);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+    try t.expect(pin.scope.?.exclude.containsOrdinal(deleted));
+    try t.expectEqual(1, stats.len);
+    try t.expectEqual(1, stats[0].global_doc_count);
+    var page = try pin.searchShard(a, &.{stats});
+    defer page.result.deinit();
+    try t.expectEqual(1, page.result.hits.len);
+    const winner = &page.result.hits[0];
+    try t.expectEqualStrings("parent", winner.id);
+    const live = winner.doc_ordinal orelse return error.MissingOrdinal;
+    try t.expect(live != deleted);
+    winner.doc_ordinal = deleted;
+    try t.expectError(error.CatalogGenerationChanged, pin.expandShardWinner(a, winner, &.{stats}));
+    winner.doc_ordinal = live;
+    try pin.expandShardWinner(a, winner, &.{stats});
+    try t.expectEqual(1, winner.chunk_hits.len);
+    var filtered = req;
+    filtered.filter_query_json = "{\"doc_id\":[\"absent\"]}";
+    filtered.primary_text_index_name = "primary";
+    var excluded = try Capture.open(&db, filtered);
+    defer excluded.deinit();
+    try t.expect(excluded.reader.parent_source != null);
+    const scoped = try excluded.componentStats(a, 0);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, scoped);
+    try t.expectEqual(1, scoped.len);
+    try t.expectEqual(0, scoped[0].global_doc_count);
+    try TestAudiencePublication.record(&db, "passages", "t:2");
+    try t.expectError(error.Forbidden, empty.validateDelivery(a));
+    try t.expectError(error.Forbidden, pin.validateDelivery(a));
+    try t.expectError(error.Forbidden, excluded.validateDelivery(a));
+    try t.expectError(error.Forbidden, Capture.open(&db, req));
 }
 
 test "storage.db snapshot admission binds named passage highlights and ancestors to one granted cut" {

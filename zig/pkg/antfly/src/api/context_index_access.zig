@@ -274,6 +274,39 @@ const GeneratedProjections = struct {
     requested: bool = false,
     wildcard: bool = false,
 
+    // A live document statement reads this value from the same pinned
+    // posting that supplied the hit. Only that producer's lineage is needed.
+    // The owner rechecks the physical index incarnation, producer name and
+    // recorded audience. Other readers can hydrate a whole collection.
+    fn pinnedEmbedding(self: *const @This(), active: bool, request: db.SearchRequest, catalog: std.json.Value) bool {
+        if (!tables_api.liveDocumentStatement(active, request) or self.roots.count() != 1 or
+            !request.include_stored or request.include_all_fields or request.dense_queries.len != 1 or
+            request.highlight != null or request.aggregations_json.len != 0 or
+            request.hierarchy_grouped_matches or request.hierarchy_include_source or request.hierarchy_include_unit or
+            request.hierarchy_source_fields.len != 0 or request.hierarchy_match_fields.len != 0 or
+            request.hierarchy_unit_fields.len != 0) return false;
+        const direct = local.storage_db_query_control_contract.directSingleVectorRequest(request) orelse return false;
+        const name = direct.index_name orelse return false;
+        const config = catalog.object.get(name) orelse return false;
+        if (config != .object or indexes.inferIndexType(name, config) != .embeddings or
+            local.api_coverage_policy.incarnation(config) == null) return false;
+        if (config.object.get("sparse")) |sparse| if (sparse != .bool or sparse.bool) return false;
+        const sources = config.object.get("sources") orelse return false;
+        if (sources != .array or sources.array.items.len != 1 or sources.array.items[0] != .object) return false;
+        const producer = sources.array.items[0].object.get("artifact") orelse return false;
+        if (producer != .string or !same(producer.string, self.roots.keys()[0])) return false;
+
+        const special = generatedSelection(request.fields);
+        if (!special.all_embeddings or special.all_artifacts or special.all_chunks) return false;
+        for (request.fields) |field| {
+            const selected = projectedProducer(special, field) orelse continue;
+            const prefix = "_embeddings.";
+            if (!std.mem.startsWith(u8, field, prefix) or field.len != prefix.len + selected.len or
+                !same(selected, producer.string)) return false;
+        }
+        return true;
+    }
+
     fn collect(self: *@This(), a: Allocator, fields: []const []const u8) !void {
         // Retain explicit names for historical audience checks even when
         // declarations have disappeared. Wildcards require all declarations.
@@ -428,7 +461,7 @@ pub fn selectForStatementAlloc(a: Allocator, indexes_json: []const u8, request: 
     try collectMembershipIndexes(a, &membership, request.exclusion_query_json);
     for (request.doc_filter_bindings) |binding| try collectMembershipIndexes(a, &membership, binding.filter_query_json);
     for (request.list_filters) |entry| try collectMembershipIndexes(a, &membership, entry.filter_query_json);
-    if (scans_all_children or generated.requested) {
+    if (all_artifacts or (generated.requested and !generated.pinnedEmbedding(active, request, catalog))) {
         const declarations = try indexes.collectArtifactEnrichmentsFromTableIndexesJson(a, indexes_json);
         for (declarations) |config| try roots.put(a, config.name, {});
     }
@@ -1103,6 +1136,71 @@ test "auth row filter search scopes follow generated fields on grouped matches, 
         .hierarchy_unit_fields = &.{"page"},
     });
     try std.testing.expectEqual(0, ordinary.roots.len);
+}
+
+test "auth row filter search scopes isolate only a pinned named document embedding" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var declaration = try ctx.parsePublicJson(a,
+        \\{"peer":{"document":{"table":"inputs","key_from":"/source"},"fields":["body"]}}
+    , "");
+    defer declaration.deinit();
+    @constCast(&declaration.sources[0]).table_id = "srv:20";
+    const stored = try declaration.canonicalJsonAlloc(a);
+    const catalog = try std.fmt.allocPrint(a,
+        \\{{"public_vectors":{{"type":"embeddings","_index_incarnation":7,"sources":[{{"artifact":"public_dense"}}]}},
+        \\"semantic":{{"type":"embeddings","_index_incarnation":8,"sources":[{{"artifact":"dense"}}]}},
+        \\"enrichments":[{{"name":"public_dense","kind":"asset","field":"body"}},
+        \\{{"name":"dense","kind":"asset","field":"body","source_artifact_name":"brief"}},
+        \\{{"name":"brief","kind":"asset","field":"body","context_sources_json":{f}}}]}}
+    , .{std.json.fmt(stored, .{})});
+    const table: context_host.TableInfo = .{ .table_id = 10, .name = "docs", .indexes_json = catalog };
+    const peer: context_host.TableInfo = .{ .table_id = 20, .name = "inputs", .indexes_json = "{}" };
+    var parsed = try local.api_query_contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"embeddings":{"public_vectors":[1.0,0.0,0.0]},"indexes":["public_vectors"],"fields":["body","_embeddings.public_dense"],"limit":5}
+    );
+    defer parsed.deinit(a);
+    const selected = try selectForStatementAlloc(a, catalog, parsed.req, true);
+    try t.expect(!selected.all_artifacts);
+    try t.expectEqualDeep(@as([]const db.IndexAliasFence, &.{.{ .name = "public_vectors", .incarnation = 7 }}), selected.index_fences);
+    const scope = try producerScopeAlloc(a, &.{ table, peer }, table, selected.roots);
+    try t.expectEqualDeep(@as([]const []const u8, &.{"public_dense"}), scope.owner_artifacts);
+    try t.expectEqual(0, scope.source_tables.len);
+    const audience: db.RecordedContextAudience = .{ .artifacts = scope.owner_artifacts, .allowed_source_ids = &.{} };
+    try requireProjectionAudience(parsed.req.fields, audience);
+    try t.expectError(error.Forbidden, requireProjectionAudience(parsed.req.fields, .{ .artifacts = &.{"dense"}, .allowed_source_ids = &.{} }));
+    var stale = parsed.req;
+    stale.index_alias_fences = &.{.{ .name = "public_vectors", .incarnation = 6 }};
+    try t.expectError(error.CatalogGenerationChanged, selectForStatementAlloc(a, catalog, stale, true));
+
+    // Recompute lineage from the catalog even for a cold reader. Selecting
+    // the protected posting still requires the original upstream grant.
+    var private = try local.api_query_contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"embeddings":{"semantic":[1.0,0.0,0.0]},"indexes":["semantic"],"fields":["body","_embeddings.dense"],"limit":5}
+    );
+    defer private.deinit(a);
+    const protected = try selectForStatementAlloc(a, catalog, private.req, true);
+    try t.expectEqualDeep(@as([]const []const u8, &.{"dense"}), protected.roots);
+    try t.expectError(error.ContextSourceTableUnavailable, producerScopeAlloc(a, &.{table}, table, protected.roots));
+    const required = try producerScopeAlloc(a, &.{ table, peer }, table, protected.roots);
+    try t.expectEqualDeep(@as([]const []const u8, &.{ "brief", "dense" }), required.owner_artifacts);
+    try t.expectEqualDeep(@as([]const []const u8, &.{"inputs"}), required.source_tables);
+    for ([_][]const []const u8{
+        &.{"_embeddings.dense"},
+        &.{ "_embeddings.public_dense", "_embeddings.dense" },
+        &.{ "_embeddings.public_dense", "*" },
+        &.{"_embeddings.*"},
+    }) |fields| {
+        var widened = parsed.req;
+        widened.fields = fields;
+        try t.expectError(error.Forbidden, requireProjectionAudience(fields, audience));
+        const expanded = try selectForStatementAlloc(a, catalog, widened, true);
+        try t.expectError(error.ContextSourceTableUnavailable, producerScopeAlloc(a, &.{table}, table, expanded.roots));
+    }
+    const legacy = try selectAlloc(a, catalog, parsed.req);
+    try t.expectError(error.ContextSourceTableUnavailable, producerScopeAlloc(a, &.{table}, table, legacy.roots));
 }
 
 test "auth row filter search scopes cover snippets and retained named projections" {

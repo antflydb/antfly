@@ -186,16 +186,33 @@ pub const Stamp = struct {
     /// header is internal to a capability-gated Raft entry. It is never an
     /// optional extension of an ordinary public batch.
     pub fn encode(fence: *const Fence, payload: Payload) !Bytes {
-        const timeline = try requireRange(fence);
+        return encodeBound(try Route.capture(fence), payload);
+    }
+
+    /// Copy the logical identity once when a mounted route will outlive its
+    /// descriptor lease. The ordinary encoder and the replay reader share
+    /// the same canonical header. There are no borrowed catalog fields.
+    pub const Route = struct {
+        header: [88]u8,
+
+        pub fn capture(fence: *const Fence) !Route {
+            const timeline = try requireRange(fence);
+            var b: [88]u8 = @splat(0);
+            @memcpy(b[0..4], magic);
+            const ns = fence.route.identity_namespace;
+            @memcpy(b[8..24], &timeline.lineage);
+            const keys = [_]u64{ timeline.activation_epoch, fence.metadata_group_id, fence.table_id, fence.topology_epoch, fence.route.group_id, fence.route.range_id, ns.shard_id, ns.range_id };
+            for (keys, 0..) |key, n| std.mem.writeInt(u64, b[24 + n * 8 ..][0..8], key, .big);
+            return .{ .header = b };
+        }
+    };
+
+    fn encodeBound(route: Route, payload: Payload) !Bytes {
         var b: Bytes = @splat(0);
-        @memcpy(b[0..4], magic);
-        const ns = fence.route.identity_namespace;
-        @memcpy(b[8..24], &timeline.lineage);
-        const keys = [_]u64{ timeline.activation_epoch, fence.metadata_group_id, fence.table_id, fence.topology_epoch, fence.route.group_id, fence.route.range_id, ns.shard_id, ns.range_id };
-        for (keys, 0..) |key, n| std.mem.writeInt(u64, b[24 + n * 8 ..][0..8], key, .big);
+        @memcpy(b[0..route.header.len], &route.header);
         switch (payload) {
             .rows => |clock| {
-                if (!std.meta.eql(clock.lineage, timeline.lineage)) return error.IncompatibleTimeline;
+                if (!std.meta.eql(clock.lineage, route.header[8..24].*)) return error.IncompatibleTimeline;
                 if (clock.physical == 0 or @backingInt(clock.dependency) >= std.math.maxInt(u128) - 1) return error.InvalidInstant;
                 b[4] = 1;
                 std.mem.writeInt(u64, b[88..96], clock.physical, .big);
@@ -273,6 +290,10 @@ pub const Stamp = struct {
     /// Use the replicated route for this position, never an HTTP header
     /// or the most recent routing cache after a split.
     pub fn decode(bytes: []const u8, expected: *const Fence) !Payload {
+        return decodeBound(bytes, try Route.capture(expected));
+    }
+
+    pub fn decodeBound(bytes: []const u8, expected: Route) !Payload {
         if (bytes.len != @sizeOf(Bytes) or !std.mem.eql(u8, bytes[0..4], magic) or
             std.mem.readInt(u64, bytes[120..128], .big) != std.hash.XxHash64.hash(0, bytes[0..120]))
             return error.InvalidTimelineRecord;
@@ -291,7 +312,7 @@ pub const Stamp = struct {
         };
         // Re-encoding checks all reserved fields, the complete route and
         // the logical epoch even when the table name has been reused.
-        if (!std.mem.eql(u8, bytes, &try encode(expected, payload))) return error.IncompatibleTimeline;
+        if (!std.mem.eql(u8, bytes, &try encodeBound(expected, payload))) return error.IncompatibleTimeline;
         return payload;
     }
 };

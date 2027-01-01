@@ -5332,6 +5332,11 @@ class HybridProofPolicy(unittest.TestCase):
         limit = function_flow(group, "learnerCompactionLimit")
         self.assertIn("!self.snapshotTransferAdmitted()", limit)
         self.assertIn("@max(floor,peer.match_index)", limit)
+        self.assertIn("@min(acknowledged,retained)", limit)
+        grant = function_flow(group, "grantSnapshotTransfer")
+        self.assertIn("cut<self.pending_compact_index", grant)
+        self.assertIn("error.SnapshotRetentionConflict", grant)
+        self.assertIn("!conf.eql(current.conf_state)", grant)
         ready = function_flow(group, "learnerReadyForPromotion")
         for condition in (
             "state.applied_index!=through",
@@ -5489,17 +5494,38 @@ class HybridProofPolicy(unittest.TestCase):
         ):
             self.assertIn(binding, capture)
         installed = function_flow(receipt, "requireInstalled")
-        self.assertIn("!self.covers(observed)", installed)
+        self.assertIn("!self.covers(observed,route.installed)", installed)
+        cover = function_flow(receipt, "covers")
+        self.assertIn("installed.index<=self.applied", cover)
+        self.assertIn("installed.term<=self.term", cover)
+        self.assertIn("head.seal==null", cover)
+        self.assertIn("Stamp.Route.capture(&route.fence)", installed)
         self.assertIn("!protocol.isMountedStatementFloor(", installed)
         self.assertIn("route.target().admissionDigest(a)", installed)
         stable = function_flow(receipt, "current")
         self.assertIn("status.hard.commit_index!=applied", stable)
         self.assertIn("core.log.stable_index<applied", stable)
         suffix = function_flow(receipt, "matches")
+        active = function_flow(receipt.split("const Budget = struct", 1)[1], "active")
+        self.assertIn("background_jobs_shutdown.load(.acquire)", active)
+        self.assertIn(
+            "dataRaftProtocolProbeActive(self.deadline,self.cancellation)", active
+        )
+        self.assertLess(
+            suffix.index("!budget.active()"),
+            suffix.index("continuesAppliedRoute(entry.data,route)"),
+        )
+        self.assertIn("returnadded==(learner!=null)andbudget.active()", suffix)
         self.assertIn("self.receipt.applied<base", suffix)
         self.assertIn("head.term!=self.head_term", suffix)
         self.assertIn("self.head_index==baseandself.head_term!=base_term", suffix)
         self.assertIn("entry.entry_type==.normalandentry.data.len==0", suffix)
+        self.assertIn("entry.index<=self.head_index", suffix)
+        self.assertIn("continuesAppliedRoute(entry.data,route)", suffix)
+        entries = (ROOT / "antfly/src/data/statement_entry.zig").read_text()
+        continuation = function_flow(entries, "continuesAppliedRoute")
+        self.assertIn("Stamp.decodeBound(&stamp,route)", continuation)
+        self.assertIn(".seal,.topology,.owner_control,.merge_copy=>false", continuation)
         self.assertIn("Addition.canonicalEntry(", suffix)
         addition = runtime.split("const StatementAddition = struct", 1)[1]
         self.assertIn("!source.current(", function_flow(addition, "current"))
@@ -5515,7 +5541,13 @@ class HybridProofPolicy(unittest.TestCase):
         )
         self.assertIn("self.dataRaftBatchProtocolPreflight(", compact)
         self.assertLess(
-            compact.index("!source.current(group,applied,conf.learners[0])"),
+            compact.index("!source.current(group,applied,conf.learners[0],budget)"),
+            compact.index(
+                "group.admitLearnerSnapshotTransfer(term,conf,source.receipt.applied)"
+            ),
+        )
+        self.assertLess(
+            compact.index("!source.current(group,applied,conf.learners[0],budget)"),
             compact.index("group.admitSnapshotTransfer("),
         )
 
@@ -6973,6 +7005,10 @@ class EncryptionQualificationPolicy(unittest.TestCase):
             "antfly-storage-owner-test",
             "antfly-api-restore-owner-test",
             "antfly-retained-graph-db-test",
+            "antfly-api-mcp-auth-test",
+            "antfly-raft-storage-test",
+            '-Dtest-filter="QuePaxa slot admission rejects replaced successor"',
+            '-Dtest-filter="QuePaxa inherited statement replay"',
             "capi-cypher-test",
             "docstore-row-heap-test",
             "antfly-common-secrets-test",
@@ -7031,6 +7067,21 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         restore = build.split("const restore_owner_tests = b.addTest(", 1)[1].split(
             'b.step("antfly-api-restore-owner-test"', 1
         )[0]
+        data = (ROOT / "antfly/build/data_tests.zig").read_text()
+        defaults = data.split("const lib_data_runtime_default_filters =", 1)[1].split(
+            "const lib_data_runtime_tests =", 1
+        )[0]
+        for name in (
+            "QuePaxa inherited statement replay",
+            "QuePaxa slot admission rejects replaced successor",
+            "raft model encrypted statement replacement",
+        ):
+            self.assertIn(f'"{name}"', defaults)
+        api = (ROOT / "antfly/build/api_tests.zig").read_text()
+        auth = api.split("const mcp_auth_filters =", 1)[1].split(";", 1)[0]
+        self.assertIn('"MCP restore forwards destination policy"', auth)
+        adapter = ROOT / "antfly/src/api_http_runtime_test_root.zig"
+        self.assertIn('@import("api/protocol_adapters.zig")', adapter.read_text())
         self.assertIn('"restore owner canceled empty voter"', restore)
 
 
@@ -14199,7 +14250,16 @@ class StorageKeyPolicy(unittest.TestCase):
             projection,
         )
         self.assertIn("field.len!=prefix.len+name.len", projection)
-        self.assertIn("std.mem.eql(u8,list.index_name,name)", projection)
+        pinned = function_flow(db, "requirePinnedEmbeddingProjection")
+        for check in (
+            "if(entry.memberBacked())returnerror.UnsupportedQueryRequest",
+            "entry.embedding_names.len!=1orpins.len!=1orreq.dense_queries.len!=1",
+            "if(entry.external)entry.config.nameelseentry.embedding_names[0]",
+            "if(!std.mem.eql(u8,name,producer))continue",
+            "if(matched)returnerror.UnsupportedQueryRequest",
+            "if(!matched)returnerror.UnsupportedQueryRequest",
+        ):
+            self.assertIn(check, pinned)
         capture = function_flow(db, "captureRankedStatement")
         self.assertIn("constvector_only=fence!=nullandhybrid", capture)
         self.assertIn(
@@ -14210,6 +14270,10 @@ class StorageKeyPolicy(unittest.TestCase):
             capture.index(
                 "tryself.requireRankedAudience(req,&input.reader,input.pins,"
             ),
+            capture.index("tryrequirePinnedEmbeddingProjection(req,input.pins)"),
+        )
+        self.assertLess(
+            capture.index("tryrequirePinnedEmbeddingProjection(req,input.pins)"),
             capture.index("input.reader.request.defer_stored_projection=false"),
         )
         self.assertLess(

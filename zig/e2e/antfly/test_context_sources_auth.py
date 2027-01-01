@@ -290,9 +290,9 @@ def _setup_unavailable(response):
     return None
 
 
-def _public_graph_control(read, *, cold=False, initial=False):
-    # Registration can precede distributed read readiness. Initial manual
-    # edge backfill has a different transient. Neither applies to warm reads.
+def _public_projection_control(read, *, cold=False, initial=False):
+    # Registration can precede distributed read readiness. Initial index
+    # backfill has a different transient. Neither applies to warm reads.
     assert not (cold and initial)
     pending = "index_rebuilding" if initial else "distributed_query_unavailable"
 
@@ -304,7 +304,7 @@ def _public_graph_control(read, *, cold=False, initial=False):
         return response
 
     response = _wait_until(probe, timeout=30) if cold or initial else probe()
-    assert response is not None, f"public graph control unavailable: {pending}"
+    assert response is not None, f"public projection control unavailable: {pending}"
     return response
 
 
@@ -329,7 +329,7 @@ def test_public_graph_control_only_waits_for_matching_readiness(phase):
     unavailable.json.return_value = pending
     success = Mock(status_code=200)
     read = Mock(side_effect=[unavailable, success])
-    assert _public_graph_control(read, **{phase: True}) is success
+    assert _public_projection_control(read, **{phase: True}) is success
     for wait, status, body in (
         (False, 503, pending),
         (True, 503, other),
@@ -342,7 +342,7 @@ def test_public_graph_control_only_waits_for_matching_readiness(phase):
         failure.json.return_value = body
         read = Mock(side_effect=[failure, success])
         with pytest.raises(AssertionError):
-            _public_graph_control(read, **{phase: wait})
+            _public_projection_control(read, **{phase: wait})
         read.assert_called_once_with()
 
 
@@ -3770,6 +3770,12 @@ def test_artifact_vector_search_requires_source_access(
         "indexes": ["public_vectors", "lexical"],
         "limit": 5,
     }
+    public_projection = {
+        "embeddings": {"public_vectors": [1.0, 0.0, 0.0]},
+        "indexes": ["public_vectors"],
+        "fields": ["body", "_embeddings.public_dense"],
+        "limit": 5,
+    }
     # Parent buckets disclose membership in the protected chunk window,
     # including when a public vector also contributes to the ranking.
     facets = {"owners": {"type": "terms", "field": "_parent_doc_key", "size": 10}}
@@ -3907,10 +3913,11 @@ def test_artifact_vector_search_requires_source_access(
         assert combined["body"] == "public owner", combined
         assert combined["_embeddings"]["public_dense"], combined
         assert "public_dense" in combined["_artifacts"], combined
-        assert api.get(path + "_embeddings.public_dense") == {
+        expected = {
             "body": "public owner",
             "_embeddings": {"public_dense": combined["_embeddings"]["public_dense"]},
         }
+        assert api.get(path + "_embeddings.public_dense") == expected
         # Seed export includes the actual per-chunk vectors.
         seed = api.get(seed_path)
         if allowed:
@@ -3935,6 +3942,16 @@ def test_artifact_vector_search_requires_source_access(
                     assert "Protected vector input" in json.dumps(result[field]), result
             if not allowed:
                 assert named == {"body": "public owner"}, named
+        return expected
+
+    def assert_named_vector(expected):
+        # The index name and the selected producer differ. Only the named
+        # whole-document projection can accompany this ranked result.
+        response = api.request_raw("POST", query_path, json=public_projection)
+        assert response.status_code == 200, response.status_code
+        (hit,) = response.json()["responses"][0]["hits"]["hits"]
+        assert hit["_id"] == "generated"
+        assert hit["_source"] == expected
 
     def assert_search_denied(*, cold=False):
         # Registration and a point lookup can both precede distributed
@@ -3971,7 +3988,7 @@ def test_artifact_vector_search_requires_source_access(
             public_ready()
         assert inference_reranker_server.requests_received > before
         before = inference_reranker_server.requests_received
-        assert_projections(allowed=False)
+        assert_named_vector(assert_projections(allowed=False))
         similar = {
             "query": {
                 "bool": {
@@ -3998,6 +4015,7 @@ def test_artifact_vector_search_requires_source_access(
             hybrid,
             hybrid_count,
             similar,
+            {**public_projection, "fields": ["body", "_embeddings.dense"]},
             *nested,
             *aggregated,
             reranked,
@@ -4021,7 +4039,7 @@ def test_artifact_vector_search_requires_source_access(
         assert statement.startswith(generated_marker)
         if isinstance(api, _EncryptedArtifactApi):
             api.markers.add(generated_marker.encode())
-        assert_projections(allowed=True)
+        public_fields = assert_projections(allowed=True)
         assert vector_ready(semantic), api.post(query_path, semantic)
         for query in sparse_queries:
             ranked_sparse = _wait_until(lambda: vector_ready(query), timeout=20)
@@ -4040,6 +4058,7 @@ def test_artifact_vector_search_requires_source_access(
                 "hits"
             ]
             assert total["hits"] == [] and total["total"]["value"] > 0, total
+        assert_named_vector(public_fields)
         for query in aggregated:
             result = api.post(query_path, query)["responses"][0]
             buckets = result["aggregations"]["owners"].get("buckets", [])
@@ -4071,8 +4090,20 @@ def test_artifact_vector_search_requires_source_access(
         else:
             assert total == hybrid_hits["total"]
         assert combined_count["hits"] == []
-        for query in (ordinary, *nested):
-            assert vector_ready(query), (query, api.post(query_path, query))
+        if populated:
+            # Dense publication and source grouping have separate cuts. Use
+            # only public text to observe the first grouped cut. No protected
+            # field, model call or revision-sensitive query is replayed here.
+            before = inference_reranker_server.requests_received
+            control = ranked(parent_rerank["hierarchy"])
+            response = _public_projection_control(
+                lambda: api.request_raw("POST", query_path, json=control),
+                initial=True,
+            )
+            assert has_generated_parent(response.json()["responses"][0]["hits"])
+            assert inference_reranker_server.requests_received == before
+        for index, query in enumerate((ordinary, *nested)):
+            assert vector_ready(query), (index, vector_observations)
         counted = api.post(query_path, count)
         count_hits = counted["responses"][0]["hits"]
         current = vector_ready(search)
@@ -6305,7 +6336,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             if initial and projection is manual_public:
                 # The generated relations graph can be ready before the
                 # separate manual edge index has finished backfilling.
-                result = _public_graph_control(
+                result = _public_projection_control(
                     lambda: api.request_raw("POST", query_path, json=manual_public),
                     initial=True,
                 ).json()
@@ -6385,7 +6416,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         else:
             api.s.headers["Authorization"] = f"Bearer {key['encoded']}"
 
-        response = _public_graph_control(
+        response = _public_projection_control(
             lambda: api.request_raw("POST", query_path, json=manual_public, timeout=10),
             cold=cold,
         )
@@ -7097,7 +7128,7 @@ def test_graph_target_rechecks_its_own_artifact_sources(
 
     def check(allowed, *, cold=False):
         _as(api, reader, reader)
-        public = _public_graph_control(lambda: walk(["body"]), cold=cold)
+        public = _public_projection_control(lambda: walk(["body"]), cold=cold)
         assert "public destination" in public.text and marker not in public.text, (
             public.text
         )

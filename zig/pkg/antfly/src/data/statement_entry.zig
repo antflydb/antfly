@@ -2738,19 +2738,51 @@ pub fn looksLikeEntry(bytes: []const u8) bool {
     const tagged = request_identity.Statement.decode(bytes) catch return false;
     const data = if (tagged) |identity| identity.fields else if (bytes.len > 0 and bytes[0] == '{') bytes[1..] else return false;
     if (tagged != null and std.mem.startsWith(u8, data, GraphClaim.prefix)) return tagged.?.id != null;
+    return stampFields(data) != null;
+}
+
+fn stampFields(data: []const u8) ?[]const u8 {
     const prefix = "\"table\":\"";
-    if (!std.mem.startsWith(u8, data, prefix)) return false;
+    const field = ",\"batch\":null,\"statement_v1\":";
+    if (!std.mem.startsWith(u8, data, prefix)) return null;
     // At most six encoded bytes per byte of a validated table name.
     // A nested lookalike in a legacy row never selects this dispatcher.
     var i = prefix.len;
     while (i < @min(data.len, prefix.len + 6 * 1024 + 1)) : (i += 1) {
         switch (data[i]) {
             '\\' => i += 1,
-            '"' => return std.mem.startsWith(u8, data[i + 1 ..], ",\"batch\":null,\"statement_v1\":"),
+            '"' => {
+                const fields = data[i + 1 ..];
+                if (!std.mem.startsWith(u8, fields, field)) return null;
+                return fields[field.len..];
+            },
             else => {},
         }
     }
-    return false;
+    return null;
+}
+
+/// Classify only a committed slot already checked by the projection and
+/// native apply. This cannot validate a new proposal or authenticate a log.
+/// Decode just the fixed stamp under the Raft owner lock, independent of the
+/// size of the document, client receipt or catalog in the original command.
+pub fn continuesAppliedRoute(bytes: []const u8, route: Stamp.Route) bool {
+    if (bytes.len < 2 or bytes.len > max_bytes or bytes[0] != '{' or bytes[bytes.len - 1] != '}') return false;
+    const tagged = request_identity.Statement.decode(bytes) catch return false;
+    const fields = if (tagged) |identity| identity.fields else bytes[1..];
+    const value = stampFields(fields) orelse return false;
+    // Stringify emits a string for UTF-8 (up to six bytes per escape)
+    // and a decimal array otherwise. Bound both forms before decoding.
+    const boundary = ",\"descriptor_json\":";
+    const end = std.mem.indexOf(u8, value[0..@min(value.len, @sizeOf(Stamp.Bytes) * 6 + 2 + boundary.len)], boundary) orelse return false;
+    var scratch: [1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    const stamp = record_reader.parseFromSliceLeaky(Stamp.Bytes, fixed.allocator(), value[0..end], .{}) catch return false;
+    const kind = Stamp.decodeBound(&stamp, route) catch return false;
+    return switch (kind) {
+        .rows, .close, .participant, .registry => true,
+        .seal, .topology, .owner_control, .merge_copy => false,
+    };
 }
 
 pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {

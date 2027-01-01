@@ -12025,6 +12025,13 @@ Run the packaged managed replica rotation drill from the repository root.
 It runs once with Raft and once with QuePaxa for the catalog and ordinary
 data routes. Both cases rotate the independently replicated managed Raft
 cohort and require its quorum before reopening the protected replicas.
+After each cold start the fixture checks the backend flags of the six
+processes, the store IDs and the selected recovery profiles. For each
+managed voter it records the catalog incarnation digest, cut, applied
+position and digests of the checkpoint root, capture, physical generation
+and audited cold inventory. The verifier rejects reused evidence across
+voters and host configurations. These receipts cover the managed Raft
+cohort on both hosts. Qualify native QuePaxa replacement independently.
 The focused runner requires an encrypted volume marker from the test
 and records the binary digest, operating system kernel and filesystem.
 
@@ -19161,6 +19168,14 @@ same policy ID as `destinationPrimaryKeyPolicyId` (32 lowercase hexadecimal
 digits, excluding the all-zero ID). Pass only the ID. The server resolves the
 key material. Omit `routineMappings` for encrypted document restores. The
 server rejects nonempty mappings for these archives.
+
+For an independent portable table restore, pass the exact manifest
+digest in `table_manifest_sha256` over HTTP or `tableManifestSha256` in
+MCP. Use 64 lowercase hexadecimal digits. The MCP adapter forwards the
+digest to the same restore admission path. A malformed digest or a
+request that also selects a native destination policy fails before the
+restore starts. This digest selects a specific generation and supplies
+no decryption authority.
 
 Encrypted restore requires table
 administration permission and a configured `restore.read` connection. Supply

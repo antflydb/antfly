@@ -52,7 +52,7 @@ if [[ "$stage" == release ]]; then
         antfly-storage-owner-source-test
         antfly-api-transactions-test antfly-metadata-sql-prepared-test antfly-metadata-graph-logical-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
-        antfly-api-restore-owner-test antfly-native-fk-generation-test
+        antfly-api-restore-owner-test antfly-api-mcp-auth-test antfly-native-fk-generation-test
         antfly-storage-db-restore-managed-test
         antfly-storage-protection-test antfly-metadata-relational-topology-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
@@ -104,6 +104,10 @@ if [[ "$stage" == release ]]; then
         "retained read client search cohort keeps the row and artifact grants on remote MATCH anchors"
         "retained read client search cohort binds graph identity and reachability to the primary owner without incidental text"
         "retained read client search cohort skips a reachable rebuilding worker only before fresh admission"
+        "storage.db snapshot admission proves a pristine grouped passage owner and rechecks its grants"
+        "storage.db snapshot admission masks deleted parents before grouped passage statistics and expansion"
+        "statement repair pins exact graph MATCH anchors and their row grant on the primary cut"
+        "retained read client search cohort preserves filtered sparse graph seed grants on the owner wire"
         "retained read client search cohort only certifies exhausted single vector windows"
         "retained read client search cohort reserves one unambiguous text source beside a sparse list"
         "storage.db snapshot admission binds dense members and aggregation inputs to source grants"
@@ -153,6 +157,9 @@ if [[ "$stage" == release ]]; then
         "storage.hot_standby lost switch receipt fences adoption until progress recovers"
         "raft model encrypted statement replacement requires the original applied cut through compacted replay and promotion"
         "raft model encrypted statement replacement probes every reader and limits loss to the confirmed drain"
+        "raft model encrypted statement replacement validates missed writes against the original mounted route"
+        "raft model encrypted statement replacement interrupts long suffix walks and rechecks at the cut"
+        "MCP restore forwards destination policy alternatives and rejects unbound manifest pins"
         "native backup origin releases the encoded protected manifest before restore"
         "native backup origin releases a repair name if growing the repair list fails"
         "restore materialization streams a pinned manifest and preserves the last verified copy on interruption"
@@ -197,6 +204,7 @@ if [[ "$stage" == release ]]; then
         "SQL prepared transaction named lock participant survives bounded cold handoff and resolution without its source"
         "api http mandatory row filters admit vector query text producers before dispatch"
         "auth row filter search scopes bind the combined grouped reranker projection"
+        "auth row filter search scopes isolate only a pinned named document embedding"
         "backup export deadline is restricted to local archive output"
         "restore input staging checkpoint preserves cancellation and deadline status across the private bridge"
         "encrypted backup stream transforms stop between frames and retry from immutable input"
@@ -595,11 +603,12 @@ if [[ "$stage" == release ]]; then
         -Dstatement-terminal-trace=true \
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/maintenance.log"
     # Exercise unfiltered recovery and scheduler suites before fault injection.
-    "${build[@]}" lib-raft-test antfly-raft-snapshot-publication-test \
+    "${build[@]}" lib-raft-test antfly-raft-snapshot-publication-test antfly-raft-storage-test \
         -Dstatement-terminal-trace=true \
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recovery.log"
     require_tests_passed "$reports/recovery.log" \
         "admitted learner keeps its acknowledged suffix through checkpoint refresh and promotion" \
+        "multi raft replacement retains the voter suffix through a newer checkpoint and restart" \
         "multi raft learner retries do not rematerialize an immutable checkpoint above the retained tail" \
         "multi raft pending snapshot keeps its payload through a leader change" \
         "leader defers a busy snapshot read without consuming a transfer attempt" \
@@ -661,6 +670,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="statement proof decoder cannot be inferred" \
     -Dtest-filter="QuePaxa policy installs reject" \
     -Dtest-filter="QuePaxa inherited statement replay" \
+    -Dtest-filter="QuePaxa slot admission rejects replaced successor" \
     -Dtest-filter="QuePaxa successor work reasserts" \
     -Dtest-filter="raft DAG" \
     -Dtest-filter="Raft logical publication rejects" \

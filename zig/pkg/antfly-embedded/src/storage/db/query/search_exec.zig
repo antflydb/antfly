@@ -114,10 +114,16 @@ pub const SearchTextDispatcher = struct {
     ) anyerror!types.SearchResult,
 };
 
+/// Only a primary projection pinned to its covered statement cut can
+/// treat absent analyzed postings as an exact empty match. Other sources
+/// must show postings for every field the predicate reads.
+pub const TextPredicateCoverage = enum { require_postings, complete_projection };
+
 /// One immutable corpus with native global BM25 statistics. Providers retain
 /// their publication lease and immutable analysis/schema until release; query
 /// execution is independent of the segment's local or remote storage owner.
 pub const PinnedTextSource = struct {
+    predicate_coverage: TextPredicateCoverage = .require_postings,
     read_context: ?*anyopaque = null,
     snapshot: *index_mod.IndexSnapshot,
     name: []const u8,
@@ -13966,7 +13972,7 @@ pub fn pinnedParentOrdinals(alloc: Allocator, req: types.SearchRequest, parent: 
 pub fn pinnedTextPredicate(alloc: Allocator, req: types.SearchRequest, source: *const PinnedTextSource, json: []const u8) !IndexedTextPredicate {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const filter = (try exactTextFilter(arena.allocator(), req, source.snapshot, source.text_analysis, source.runtime_schema, json, .require_postings)) orelse return error.UnsupportedQueryRequest;
+    const filter = (try exactTextFilter(arena.allocator(), req, source.snapshot, source.text_analysis, source.runtime_schema, json, source.predicate_coverage)) orelse return error.UnsupportedQueryRequest;
     return .{ .bitmap = try source.snapshot.executeFilterBitmap(alloc, filter) };
 }
 
@@ -13977,7 +13983,7 @@ pub fn exactTextFilter(
     analysis: introducer_mod.TextAnalysisConfig,
     schema: ?runtime_schema_mod.TableSchema,
     filter_query_json: []const u8,
-    coverage: enum { require_postings, complete_projection },
+    coverage: TextPredicateCoverage,
 ) !?query_mod.Filter {
     const cached = filter_predicate.cachedFor(req.parsed_filter, req.parsed_exclusion, filter_query_json);
     const parsed = filter_predicate.patternTreeFor(arena_alloc, cached, filter_query_json) catch |err| switch (err) {

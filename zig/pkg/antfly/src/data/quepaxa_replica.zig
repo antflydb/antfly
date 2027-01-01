@@ -124,44 +124,6 @@ fn replaySuccessor(
     }
 }
 
-test "QuePaxa slot admission rejects replaced successor snapshots through replay and cleanup" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const t = std.testing;
-    const io = t.io;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = tmp.dir;
-    const partial = try snapshot_files.create(io, dir, "partial", .exclusive);
-    defer partial.close(io);
-    try partial.writeStreamingAll(io, "original");
-    const selected = try snapshot_files.pinStaging(io, dir, "partial", partial);
-    const staged = try snapshot_files.moveStaging(io, dir, selected, dir, "stage", .replace);
-    try staged.requireCurrent(io, dir);
-    // Simulate interruption during replay followed by a same-size retry.
-    const other = try snapshot_files.create(io, dir, "retry", .exclusive);
-    defer other.close(io);
-    try other.writeStreamingAll(io, "replaced");
-    try dir.rename("retry", dir, "stage", io);
-    try t.expectError(error.SourceFileChanged, finishSuccessorSnapshot(io, dir, staged, "archive"));
-    try t.expectError(error.SourceFileChanged, finishSuccessorSnapshot(io, dir, staged, null));
-    // A canceled producer's deferred partial cleanup has no authority
-    // over a replacement, even though it still holds the old descriptor.
-    snapshot_files.discardStaging(io, dir, "stage", partial);
-    try t.expectError(error.FileNotFound, dir.access(io, "archive", .{}));
-    const retry = try snapshot_files.pinStaging(io, dir, "stage", other);
-    try finishSuccessorSnapshot(io, dir, retry, "archive");
-    const bytes = try dir.readFileAlloc(io, "archive", t.allocator, .limited(16));
-    defer t.allocator.free(bytes);
-    try t.expectEqualStrings("replaced", bytes);
-    const current = try snapshot_files.pinStaging(io, dir, "archive", other);
-    try finishSuccessorSnapshot(io, dir, current, null);
-    try t.expectError(error.FileNotFound, dir.access(io, "archive", .{}));
-    const interrupted = try snapshot_files.create(io, dir, "partial", .exclusive);
-    defer interrupted.close(io);
-    snapshot_files.discardStaging(io, dir, "partial", interrupted);
-    try t.expectError(error.FileNotFound, dir.access(io, "partial", .{}));
-}
-
 test "QuePaxa slot admission distinguishes successor progress from writer retries" {
     const Replay = struct {
         index: u64 = 7,
@@ -269,6 +231,44 @@ test "QuePaxa slot admission distinguishes sealed history from live placement ac
 
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "QuePaxa slot admission rejects replaced successor snapshots through replay and cleanup" {
+        if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+        const t = std.testing;
+        const io = t.io;
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = tmp.dir;
+        const partial = try snapshot_files.create(io, dir, "partial", .exclusive);
+        defer partial.close(io);
+        try partial.writeStreamingAll(io, "original");
+        const selected = try snapshot_files.pinStaging(io, dir, "partial", partial);
+        const staged = try snapshot_files.moveStaging(io, dir, selected, dir, "stage", .replace);
+        try staged.requireCurrent(io, dir);
+        // Simulate interruption during replay followed by a same-size retry.
+        const other = try snapshot_files.create(io, dir, "retry", .exclusive);
+        defer other.close(io);
+        try other.writeStreamingAll(io, "replaced");
+        try dir.rename("retry", dir, "stage", io);
+        try t.expectError(error.SourceFileChanged, finishSuccessorSnapshot(io, dir, staged, "archive"));
+        try t.expectError(error.SourceFileChanged, finishSuccessorSnapshot(io, dir, staged, null));
+        // A canceled producer's deferred partial cleanup has no authority
+        // over a replacement, even though it still holds the old descriptor.
+        snapshot_files.discardStaging(io, dir, "stage", partial);
+        try t.expectError(error.FileNotFound, dir.access(io, "archive", .{}));
+        const retry = try snapshot_files.pinStaging(io, dir, "stage", other);
+        try finishSuccessorSnapshot(io, dir, retry, "archive");
+        const bytes = try dir.readFileAlloc(io, "archive", t.allocator, .limited(16));
+        defer t.allocator.free(bytes);
+        try t.expectEqualStrings("replaced", bytes);
+        const current = try snapshot_files.pinStaging(io, dir, "archive", other);
+        try finishSuccessorSnapshot(io, dir, current, null);
+        try t.expectError(error.FileNotFound, dir.access(io, "archive", .{}));
+        const interrupted = try snapshot_files.create(io, dir, "partial", .exclusive);
+        defer interrupted.close(io);
+        snapshot_files.discardStaging(io, dir, "partial", interrupted);
+        try t.expectError(error.FileNotFound, dir.access(io, "partial", .{}));
+    }
+
     test "QuePaxa inherited statement replay requires the verified successor log and ends before mount" {
         try replayInheritedStatement(false);
     }

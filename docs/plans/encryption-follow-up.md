@@ -168,6 +168,120 @@ The QuePaxa learner and standby promotion paths retain their separate
 admission rules. Recheck the lost-volume and outage scenarios with a
 binary containing this change and the runtime changes from #2337.
 
+### Replacement and query follow-up
+
+The `811f56952294` CLI passed the three clustered managed SQL cases in
+1,033.78 seconds. All four QuePaxa drain and outage cases with generated
+and chunked indexes passed in 113.69 seconds. A separate twelve-case run
+recorded four passes and eight failures. The Raft mixed chain passed,
+as did the QuePaxa generated, chunked and LEANN volume losses. The other
+cases exposed gaps in visibility of the final voter report, setup after
+an uncertain batch, recovered LEANN publication and historical QuePaxa
+installation replay.
+
+Both stripped Debug packages at `6427cb43a9` and `e280884038` built in
+108 steps each. With the former CLI `bb4901754517`, Raft LEANN and
+generated-index volume loss passed. The single- and two-shard Raft
+tests that write after an outage stalled at membership admission.
+Five of thirteen previously failing QuePaxa grant cases passed. Profiled
+requests identified separate failures in grouped text reads on pristine
+owners, graph traversal from filtered embeddings and enumeration of
+MATCH anchors with a row grant.
+
+The Raft handoff must distinguish the installed route from the current
+write position. To replace a disconnected voter, the original report must
+cover the same installed statement route. Confirm the current applied
+head, catalog identity, protocol and original membership independently.
+Check all retained entries after the report through the committed head
+against the same statement stamp. A new installation, changed route,
+missing log interval, seal or unrecognized operation blocks this path.
+A new learner checkpoint may include newer writes. Keep the log after
+the report until promotion or removal so a new leader can repeat the
+check. A restart still requires renewed admission.
+
+On QuePaxa, a successor can replay a historical installation at a reused
+voter ordinal only while replaying the certified predecessor log. Check
+the installer, group, epoch, replacement identities and exact command at
+its original position. The live signer and ordinary mount continue to
+require their own placement. An encrypted LEANN transfer must verify
+the same source cut, full vector bindings and publication authority
+before sealing the receiver's private rebuilt index.
+
+For a setup batch with an uncertain response, verify the new document
+IDs and exact packed embeddings through read-index. Also wait for
+fresh index counts, boundary rankings and any generated skip coverage.
+Never resubmit the batch. The later majority-write step still requires
+its original acknowledgement.
+
+### Replacement, key retirement and declared coverage
+
+The stripped Debug package at `e280884038` (CLI `070d562bcd4d`,
+library `b84d518260d9`) passed the following checks on local encrypted
+volumes. Each row records a separate run.
+
+| Check | Result | Elapsed |
+| --- | --- | --- |
+| QuePaxa chained replacement and three mixed vector volume losses | 4 passed | 663.18 s |
+| Raft mixed, buffered and chunked volume loss plus two outage cases | 3 passed, 2 failed | 852.13 s |
+| Statement recovery | 4 passed | 76.63 s |
+| Retirement quorum | 2 passed | 23.17 s |
+| Managed Raft rotation on the Raft and QuePaxa hosts | 2 passed | 328.69 s |
+
+The two Raft failures were the generated and chunked indexes after a
+majority write during the outage. The replacement checks now verify the
+retained statement stamps and preserve the log after the reporter's cut.
+The same verifier checks its deadline during long walks and before
+accepting even an empty suffix. The native run at that revision recorded
+1,822 passes and one failure. A cancellation assertion expected a
+different error spelling. The correction is in `b8e5ae6520`.
+
+The CLI and library at `8d356f079d` built in 108 steps. The generated
+source checks now cover the manifest digest in MCP restore, the query
+consistency field, the shared TLS ClientHello prefix, the combined source
+catalog and the current error names. Ten MCP schema tests and five
+targeted storage and authorization checks passed. The release runner
+must execute each named case. The focused QuePaxa runtime filter now
+selects both inherited replay tests. The recovery selection includes
+the Raft file snapshot tests.
+
+### Upgrades, voter loss and ranked reads
+
+The v0.3.12 CLI `d9c0ce1e605d` wrote the released stores below. Each
+stripped Debug reader used its own fixed replication backend. The
+volume checks used encrypted APFS on Darwin arm64. Each digest prefix
+identifies the local report for its own run.
+
+| Reader | Check | Passed | Seconds | Report SHA-256 prefix |
+| --- | --- | ---: | ---: | --- |
+| `070d562bcd4d` | Rolling Raft upgrades from v0.3.12 | 32 | 1,888.22 | `12e1bcb25335` |
+| `cb83377ba091` | Standby upgrades from v0.3.12 with two cold remounts | 2 | 35.77 | `e4ed1dd34fe2` |
+| `cb83377ba091` | Indexed Raft upgrades from v0.3.12, document and relational with two remounts | 2 | 239.27 | `7086a2f3f4ed` |
+| `722529ef08c2` | v0.3.12 auth and workflow directory enrollment offline and after restart | 4 | 35.42 | `476eeaeaa5d4` |
+| `070d562bcd4d` | Raft and QuePaxa statement paging across 65 groups | 2 | 137.94 | `7845244d3a2b` |
+| `cb83377ba091` | Raft writes during voter loss for one and two shards, generated and chunked indexes | 4 | 231.23 | `5068166c66fc` |
+| `cb83377ba091` | Row grants on encrypted split recovery | 1 | 147.28 | `0bca22bc14cd` |
+
+The rebuilt CLI `722529ef08c2` and library `9afff8fcd115` came from
+`c4a6b6ed17`. The directory case verifies the released job before
+enrollment. Afterward, both starts must hide an unbound repair job,
+preserve its counter and return the same new, owner-bound job. The
+fixture checks that the table name and new cursor are absent from the
+encrypted directory. See [standalone workflows](#standalone-workflow-directories).
+
+The four Raft outage cases include both previously failing writers.
+In a separate QuePaxa run, both graph row-grant cases passed. Six
+ranked and generated projection cases failed. The trace reached the
+sparse seed after the dense seed succeeded. The sparse filter needs
+the primary text postings from its own statement. A grouped passage
+reader must also apply the retained identity mask when the last parent
+is deleted on a shard.
+
+At `c06e4d947b`, all 481 focused native cases passed without skips
+or leaks. They include the sparse predicate, deleted-parent visibility
+and named embedding grant tests. Two additional test inventories had
+duplicate owners at `867fb08e01`. Each moved into its existing consumer
+suite at `c4a6b6ed17`. Those tests still require a separate execution.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
@@ -192,7 +306,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-216 engine regressions. They include separate 4,096-range proof recovery
+227 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -201,17 +315,20 @@ scoped public filters before managed aggregation, journal proof floors
 for split delivery and QuePaxa, interrupted QuePaxa learner
 transfers, graph filters with row grants, primary graph membership without
 an unrelated text producer and active table replacement
-fences. The gates also cover voter journal and checkpoint publication,
+fences. Grouped passage scoring and expansion must exclude deleted
+parents. A named embedding read must pin the selected producer and
+recheck its dependencies and incarnation. The gates also cover voter journal and checkpoint publication,
 rewrap cleanup, graph denials at cutover, canceled point reads and
 native restore evidence across cold reopen. Five hot standby checks
 require the promoted primary to preserve its log through two restarts and
 a key rewrap, refuse a substituted slot store, reject malformed ownership
 records and preserve any suffix whose ownership is uncertain. A switch
 without a progress receipt must prevent adoption until a cold reopen
-reconciles the two logs. Two Raft tests cover a draining voter whose
+reconciles the two logs. Four Raft tests cover a draining voter whose
 last reported applied position can still be checked against the mounted
-statement, compacted boundary and exact learner entry. Every surviving
-peer and the learner must still answer a fresh decoder probe. A ranked
+statement, compacted boundary and exact learner entry. The MCP
+restore check requires a supplied manifest digest to reach restore
+admission and rejects conflicting policies. Every surviving peer and the learner must still answer a fresh decoder probe. A ranked
 read that receives a temporary index readiness error may select another
 voter only before publication, under its original read and permission
 fences. Three native restore tests cover release of the encoded buffer,
@@ -5182,6 +5299,12 @@ directory. Retain the original until the migrated generation has been
 independently verified and selected. Local pgwire slots can share this
 root. Their logical spool identity survives copying while the new
 artifact namespace identifies the new payload key.
+
+The [maintenance job ownership checks](../../zig/ENCRYPTION.md#who-can-read-maintenance-jobs)
+also apply after an encrypted enrollment. A v0.3.12 repair job has no
+owner table ID. The current server preserves the directory and its ID
+counter but returns HTTP 404 for an unbound job. Confirm the original
+table and outstanding work before issuing a new job against that table.
 
 For per-directory rewrap use the session owner directly for
 `api-transaction-sessions`. For the four other directories pass that

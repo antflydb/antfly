@@ -132,7 +132,13 @@ pub const Group = struct {
     raw_node: core.RawNode,
     // An embedding with a transport capability handshake can admit one
     // leader and one exact configuration beyond the single-node default.
-    snapshot_grant: ?struct { term: u64, conf: core.types.ConfState } = null,
+    snapshot_grant: ?struct {
+        term: core.types.Term,
+        conf: core.types.ConfState,
+        retain_after: ?core.types.Index,
+    } = null,
+    // Submitted asynchronous publication cannot be revoked by a new grant.
+    pending_compact_index: core.types.Index = 0,
 
     tracked_proposal_receipts: std.AutoHashMapUnmanaged(ProposalReceiptKey, ProposalReceiptProof) = .empty,
 
@@ -182,7 +188,9 @@ pub const Group = struct {
         if (learners.len != 1 or !self.snapshotTransferAdmitted()) return null;
         const floor = raft.log.firstIndex() - 1;
         const peer = self.peerProgress(learners[0]) orelse return floor;
-        return @max(floor, peer.match_index);
+        const acknowledged = @max(floor, peer.match_index);
+        const retained = self.snapshot_grant.?.retain_after orelse return acknowledged;
+        return @min(acknowledged, retained);
     }
 
     /// Check under the same owner lock as the promotion append. The
@@ -196,12 +204,40 @@ pub const Group = struct {
     }
 
     pub fn admitSnapshotTransfer(self: *Group, term: u64, conf: core.types.ConfState) !void {
+        try self.grantSnapshotTransfer(term, conf, null);
+    }
+
+    /// Keep every entry after a verified voter cut until this learner is
+    /// promoted or removed. The transfer image may cover a later applied
+    /// index. A replacement leader or reopened group must revalidate the cut.
+    pub fn admitLearnerSnapshotTransfer(self: *Group, term: core.types.Term, conf: core.types.ConfState, retain_after: core.types.Index) !void {
+        try self.grantSnapshotTransfer(term, conf, retain_after);
+    }
+
+    fn grantSnapshotTransfer(self: *Group, term: core.types.Term, conf: core.types.ConfState, retain_after: ?core.types.Index) !void {
         const current = self.status();
         if (current.soft.role != .leader or current.soft.leader_id != current.id or
             current.hard.current_term != term or !conf.eql(current.conf_state)) return error.NotLeader;
+        if (retain_after) |cut| {
+            if (conf.learners.len != 1 or conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners_next.len != 0 or
+                cut == 0 or cut > current.applied_index or cut < self.raw_node.raft.log.firstIndex() - 1 or
+                cut < self.pending_compact_index) return error.InvalidSnapshotRetention;
+        }
+        if (self.snapshotTransferAdmitted()) {
+            const previous = self.snapshot_grant.?.retain_after;
+            if (previous == retain_after) return;
+            if (previous) |cut| {
+                if (retain_after == null or retain_after.? > cut) return error.SnapshotRetentionConflict;
+            }
+        }
         const owned = try conf.clone(self.alloc);
-        if (self.snapshot_grant) |*previous| previous.conf.deinit(self.alloc);
-        self.snapshot_grant = .{ .term = term, .conf = owned };
+        self.clearSnapshotGrant();
+        self.snapshot_grant = .{ .term = term, .conf = owned, .retain_after = retain_after };
+    }
+
+    fn clearSnapshotGrant(self: *Group) void {
+        if (self.snapshot_grant) |*grant| grant.conf.deinit(self.alloc);
+        self.snapshot_grant = null;
     }
 
     pub fn validateConfig(cfg: GroupConfig) !void {
@@ -231,7 +267,7 @@ pub const Group = struct {
     }
 
     pub fn deinit(self: *Group) void {
-        if (self.snapshot_grant) |*grant| grant.conf.deinit(self.alloc);
+        self.clearSnapshotGrant();
         self.tracked_proposal_receipts.deinit(self.alloc);
         self.raw_node.deinit();
         if (self.cfg.raft_config.peers.len > 0) self.alloc.free(self.cfg.raft_config.peers);
@@ -417,7 +453,12 @@ pub const Group = struct {
                     _ = try self.raw_node.applyConfChangeV2(conf_change);
                     changed = true;
                 },
-                .normal => {},
+                .normal => continue,
+            }
+            // A rollback and re-add can recreate the same roster in one
+            // term. The old leader grant cannot authorize that new learner.
+            if (self.snapshot_grant) |grant| {
+                if (!grant.conf.eql(self.raw_node.raft.conf_state)) self.clearSnapshotGrant();
             }
         }
         return changed;

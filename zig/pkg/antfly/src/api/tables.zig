@@ -2437,6 +2437,15 @@ pub fn routeQueryRequestToActiveReadIndex(
     // The graph coordinator must make the same choice after admission.
     const primary = timelinePrimaryRows(table, req.*) or
         graphPrimaryPage(hasDocumentStatementOwner(table), req.*) != null;
+    if (req.graph_queries.len != 0 and req.sparse_queries.len == 1) {
+        // The graph coordinator owns the traversal. Route its named sparse
+        // seed exactly like the same filtered list without a traversal.
+        // An explicit text binding still requires a text-capable owner.
+        var seed = req.*;
+        seed.clearGraphQueries();
+        if (timelineDocumentStatement(table, seed) and
+            @import("antfly_local_sources").storage_db_query_control_contract.singleSparseStatement(seed)) return;
+    }
     if (!primary and (@import("antfly_local_sources").api_local_query_contract.primaryReduction(req.*) or try primaryReachablePage(alloc, req.*))) return;
     const hybrid_background = !primary and try needsHybridBackground(alloc, req.*);
     if (!hybrid_background and !queryNeedsPrimaryTextIndex(req.*)) return;

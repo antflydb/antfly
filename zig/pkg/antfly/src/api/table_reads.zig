@@ -663,27 +663,6 @@ const ReadDelivery = struct {
     }
 };
 
-test "provisioned routed searches check cancellation and lookup timeout even without a standby gate" {
-    const Cancelled = struct {
-        fn cancelled(_: *const anyopaque) bool {
-            return true;
-        }
-    };
-    var marker: u8 = 0;
-    const cancel: db_mod.types.CancellationToken = .{ .ptr = &marker, .is_cancelled_fn = Cancelled.cancelled };
-    const alloc = std.testing.allocator;
-    const delivery = ReadDelivery{};
-    const found: ?LookupResponse = .{ .json = try alloc.dupe(u8, "{}"), .version = 1 };
-    try std.testing.expectError(error.Cancelled, delivery.finish(alloc, db_mod.types.LookupOptions{ .cancellation = cancel }, found));
-    try std.testing.expectError(error.Timeout, delivery.finish(alloc, db_mod.types.LookupOptions{ .execution_deadline_ns = 0 }, @as(?LookupResponse, null)));
-    const opts: db_mod.types.ScanOptions = .{ .cancellation = cancel };
-    var stream = ScanStartOnce{ .downstream = undefined, .options = &opts };
-    try std.testing.expectError(error.Canceled, stream.sink().start());
-    try std.testing.expect(!stream.started);
-    stream.started = true;
-    try std.testing.expectError(error.Canceled, stream.sink().write("hidden"));
-}
-
 const ScanStartOnce = struct {
     downstream: ScanStreamSink,
     delivery: ReadDelivery = .{},
@@ -12574,8 +12553,9 @@ fn graphStatementRows(active: bool, req: db_mod.types.SearchRequest) ?db_mod.typ
     }
     if (tables_api.graphPrimaryPage(active, req)) |page| return page;
     if (!active or (!req.fusion_union and req.graph_queries.len == 0)) return null;
-    var rows = distributed_graph_retrievers.statementRankedPage(req) orelse return null;
+    var rows = req;
     rows.clearGraphQueries();
+    rows = distributed_graph_retrievers.statementRankedPage(rows) orelse return null;
     if (!tables_api.liveDocumentStatement(true, rows) or rows.aggregations_json.len != 0 or
         rows.relation_aggregations_json.len != 0 or statementNeedsSource(rows) or coordinatorScoresHits(rows)) return null;
     // The coordinator retains the edge clock and foreign-table permission
@@ -13852,6 +13832,65 @@ test "retained read client search cohort keeps scoped member count authority on 
     try std.testing.expectError(error.UnsupportedQueryRequest, textCountShardRequest(scratch, parent));
     req.filter_query_json = "";
     try std.testing.expectError(error.Forbidden, directRankedShardRequest(scratch, true, req));
+}
+
+test "retained read client search cohort preserves filtered sparse graph seed grants on the owner wire" {
+    const t = std.testing;
+    const a = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const table = metadata_table_manager.TableRecord{
+        .table_id = 7,
+        .name = "docs",
+        .schema_json = tables_api.default_schema_json,
+        .indexes_json =
+        \\{"full_text_index_v0":{"type":"full_text","_index_incarnation":11},
+        \\ "terms":{"type":"embeddings","sparse":true,"_index_incarnation":12,"sources":[{"artifact":"seed"}]},
+        \\ "relations":{"type":"graph","_index_incarnation":42,"source":{"artifact":"brief"}}}
+        ,
+        .statement_timeline = .{ .lineage = @splat(1), .activation_epoch = 1 },
+    };
+    var parsed = try query_api.parsePublicQueryRequest(a, null, "docs",
+        \\{"embeddings":{"terms":{"indices":[7,42],"values":[1.0,0.5]}},"indexes":["terms"],
+        \\ "filter_query":{"query":"body:public"},"limit":10,
+        \\ "graph_queries":{"walk":{"index":"relations","traverse":{"start":{"result_ref":"$query_results","limit":1},"max_depth":1}}}}
+    );
+    defer parsed.deinit(a);
+    var req = parsed.req;
+    try tables_api.routeQueryRequestToActiveReadIndex(scratch, &table, &req);
+    try t.expect(req.primary_text_index_name == null);
+    const access = @import("context_index_access.zig");
+    const selected = try access.selectForStatementAlloc(scratch, table.indexes_json, req, true);
+    try t.expectEqual(2, selected.roots.len);
+    try t.expectEqual(3, selected.index_fences.len);
+    req.index_alias_fences = selected.index_fences;
+    req.recorded_context_audience = .{ .artifacts = selected.roots, .allowed_source_ids = &.{"t:1"} };
+    req.authorization_filter_query_json = req.filter_query_json;
+    try distributed_graph.requireArtifactTraversal(a, req);
+    const rows = graphStatementRows(true, req) orelse return error.MissingRankedPage;
+    try t.expect(singleSparseStatement(rows));
+    try t.expect(rows.filter_query_json.len != 0);
+    var owner = (try scopedRankedShardRequest(scratch, rows, true)) orelse return error.MissingRankedPage;
+    var missing = owner;
+    missing.filter_query_json = "";
+    try t.expectError(error.Forbidden, prepareInlineAuthority(scratch, &missing));
+    try prepareInlineAuthority(scratch, &owner);
+    const wire = try local_query_contract.encodeQueryRequestWithOptions(a, owner, true, true);
+    defer a.free(wire);
+    var remote = try query_api.parseQueryRequest(a, null, "docs", wire);
+    defer remote.deinit(a);
+    try t.expect(singleSparseStatement(remote.req));
+    try t.expectEqualDeep(req.index_alias_fences, remote.req.index_alias_fences);
+    try t.expectEqualDeep(req.recorded_context_audience, remote.req.recorded_context_audience);
+    try t.expectEqualStrings(req.filter_query_json, remote.req.filter_query_json);
+    try t.expectEqualDeep(req.sparse_queries, remote.req.sparse_queries);
+    var ambiguous = req;
+    ambiguous.sparse_queries = &.{ req.sparse_queries[0], req.sparse_queries[0] };
+    try t.expect(graphStatementRows(true, ambiguous) == null);
+    ambiguous = req;
+    ambiguous.primary_text_index_name = "full_text_index_v0";
+    try t.expect(graphStatementRows(true, ambiguous) == null);
 }
 
 test "retained read client search cohort binds graph identity and reachability to the primary owner without incidental text" {
@@ -26917,6 +26956,27 @@ fn consumerTests() type {
             try preferProjectionOwner(router, alloc, 7, .read_index, &route);
             try preferProjectionOwner(router, alloc, 8, .read_index, &route);
             try std.testing.expectEqual(@as(u64, 2), route.remote.node_id);
+        }
+
+        test "provisioned routed searches check cancellation and lookup timeout even without a standby gate" {
+            const Cancelled = struct {
+                fn cancelled(_: *const anyopaque) bool {
+                    return true;
+                }
+            };
+            var marker: u8 = 0;
+            const cancel: db_mod.types.CancellationToken = .{ .ptr = &marker, .is_cancelled_fn = Cancelled.cancelled };
+            const alloc = std.testing.allocator;
+            const delivery = ReadDelivery{};
+            const found: ?LookupResponse = .{ .json = try alloc.dupe(u8, "{}"), .version = 1 };
+            try std.testing.expectError(error.Cancelled, delivery.finish(alloc, db_mod.types.LookupOptions{ .cancellation = cancel }, found));
+            try std.testing.expectError(error.Timeout, delivery.finish(alloc, db_mod.types.LookupOptions{ .execution_deadline_ns = 0 }, @as(?LookupResponse, null)));
+            const opts: db_mod.types.ScanOptions = .{ .cancellation = cancel };
+            var stream = ScanStartOnce{ .downstream = undefined, .options = &opts };
+            try std.testing.expectError(error.Canceled, stream.sink().start());
+            try std.testing.expect(!stream.started);
+            stream.started = true;
+            try std.testing.expectError(error.Canceled, stream.sink().write("hidden"));
         }
 
         test "provisioned routed searches propagate cancellation into native catalog acquisition" {

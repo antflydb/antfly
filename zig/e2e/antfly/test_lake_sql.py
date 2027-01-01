@@ -8339,31 +8339,33 @@ def test_released_workflow_directory_enrollment(
         url = server.api_url + "/tables/" + name
         response = requests.post(url, json={"num_shards": 1}, timeout=30)
         response.raise_for_status()
+        jobs = url + "/repair/jobs"
         job = requests.post(
-            url + "/repair/jobs", json={"target": "index", "advance": False}, timeout=30
+            jobs, json={"target": "index", "advance": False}, timeout=30
         )
         assert job.ok, job.text
-        assert job.json()["job_id"]
+        legacy_id = job.json()["job_id"]
+        assert legacy_id > 0
+        legacy_url = f"{jobs}/{legacy_id}"
         server.pause()
         root = server.replica_root / "api-repair-jobs"
         marker = root / "directory.key"
         assert root.is_dir() and not marker.exists()
 
-        def contains_job():
-            return any(
-                name.encode() in path.read_bytes()
-                for path in root.rglob("*")
-                if path.is_file()
-            )
+        def contains_job(*markers):
+            for path in root.rglob("*"):
+                if path.is_file():
+                    data = path.read_bytes()
+                    if any(value.encode() in data for value in markers):
+                        return True
+            return False
 
         # A compressed LSM record need not contain the literal table name.
         # Confirm durability by asking the released service after a cold restart.
         server.resume()
-        restored = requests.get(
-            url + "/repair/jobs/" + str(job.json()["job_id"]), timeout=30
-        )
+        restored = requests.get(legacy_url, timeout=30)
         assert restored.ok, restored.text
-        assert restored.json()["job_id"] == job.json()["job_id"]
+        assert restored.json()["job_id"] == legacy_id
         assert name in restored.text
         server.pause()
         old, new = tmp_path / "old.json", tmp_path / "new.json"
@@ -8404,7 +8406,7 @@ def test_released_workflow_directory_enrollment(
         encrypt = ("encrypt-workflow-store", root, session, "repair")
         evidence = storage(*encrypt, old)
         assert inventory["stores"]["api-repair-jobs"] == evidence
-        assert not contains_job()
+        assert not contains_job(name)
         assert storage(*encrypt, old) == evidence
         verify = ("verify-directory-key", marker, session)
         assert storage(*verify, old, "--workflow", "repair") == evidence
@@ -8510,15 +8512,47 @@ def test_released_workflow_directory_enrollment(
         if restart:
             monkeypatch.setenv("ANTFLY_STANDALONE_WORKFLOW_KEYRING", str(new))
             server.binary = binary
+            cursor = "encrypted_" + os.urandom(24).hex()
+            bound = None
             for _ in range(2):
                 server.resume()
+                # v0.3.12 persisted only the table name. An upgraded catalog
+                # must never grant ownership of that job by name alone.
+                for method, suffix in (
+                    ("GET", ""),
+                    ("POST", "/advance"),
+                    ("POST", "/cancel"),
+                ):
+                    denied = requests.request(
+                        method, legacy_url + suffix, allow_redirects=False, timeout=30
+                    )
+                    assert denied.status_code == 404
+                    assert denied.content == b"not found"
+
+                # The encrypted store must retain the standalone allocator.
+                # Issue one bound job and read it back across a cold restart.
+                if bound is None:
+                    queued = requests.post(
+                        jobs,
+                        json={"target": "index", "advance": False, "cursor": cursor},
+                        allow_redirects=False,
+                        timeout=30,
+                    )
+                    assert queued.status_code == 202
+                    bound = queued.json()
+                    assert bound["job_id"] == legacy_id + 1
+                    assert bound["table_name"] == name
+                    assert bound["phase"] == "queued"
+                    assert bound["target"] == "index"
+                    assert bound["cursor"] == cursor
+                    assert "owner_table_id" not in bound
                 response = requests.get(
-                    url + "/repair/jobs/" + str(job.json()["job_id"]), timeout=30
+                    f"{jobs}/{bound['job_id']}", allow_redirects=False, timeout=30
                 )
-                assert response.ok, response.text
-                assert response.json()["job_id"] == job.json()["job_id"]
-                assert name in response.text
+                assert response.status_code == 200
+                assert response.json() == bound
                 server.pause()
+                assert not contains_job(name, cursor)
                 assert storage(*enroll, new)["stores"] == replacement["stores"]
     finally:
         server.stop()

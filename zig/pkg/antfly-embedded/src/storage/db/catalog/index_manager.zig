@@ -22289,7 +22289,11 @@ pub const IndexManager = struct {
         else
             null;
         const resolved = entry orelse return false;
-        return textEntryHasExplicitArtifactSources(resolved) or self.cached_default_text_members.load(.acquire);
+        return self.textEntryIsChunkBacked(resolved);
+    }
+
+    pub fn textEntryIsChunkBacked(self: *const IndexManager, entry: *const TextIndex) bool {
+        return textEntryHasExplicitArtifactSources(entry) or self.cached_default_text_members.load(.acquire);
     }
 
     fn assetGroupRoot(self: *const IndexManager, name: []const u8) []const u8 {
@@ -23348,10 +23352,30 @@ pub const IndexManager = struct {
                 if (try self.memberMatches(preferred, document)) return preferred;
                 return null;
             };
-            const key = (try manager.lookupDenseDocKeyByVectorIdTxn(txn, name, id)) orelse return error.DenseSnapshotNeedsPrimary;
+            try self.requireScopedMapping(document, id);
+            return id;
+        }
+        fn requireScopedMapping(self: *@This(), document: []const u8, id: u64) !void {
+            const manager = self.source.context.manager;
+            const key = (try manager.lookupDenseDocKeyByVectorIdTxn(try self.documentReadTxn(), self.entry.config.name, id)) orelse return error.DenseSnapshotNeedsPrimary;
             defer manager.alloc.free(key);
             if (!std.mem.eql(u8, key, document)) return error.DenseSnapshotNeedsPrimary;
             if (!try self.memberMatches(id, document)) return error.DenseSnapshotNeedsPrimary;
+        }
+        /// A filter selects primary rows, whereas a named whole-document
+        /// producer stores the typed embedding key in the ANN generation.
+        /// Resolve the exact producer on this pin before applying top-k.
+        pub fn lookupScopedParentVectorId(self: *@This(), document: []const u8) !?u64 {
+            if (self.entry.embedding_names.len == 0) return self.lookupScopedVectorId(document);
+            if (self.entry.memberBacked() or self.entry.embedding_names.len != 1) return error.DenseSnapshotNeedsPrimary;
+            const a = self.source.context.manager.alloc;
+            const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, document, self.entry.embedding_names[0]);
+            defer a.free(key);
+            const txn = try self.documentReadTxn();
+            if (!try txn.contains(key)) return null;
+            // Never infer a posting ID from the parent's ordinal.
+            const id = (try self.source.context.manager.lookupDenseVectorIdTxn(txn, self.entry.config.name, key)) orelse return error.DenseSnapshotNeedsPrimary;
+            try self.requireScopedMapping(key, id);
             return id;
         }
         fn memberMatches(self: *@This(), id: u64, document: []const u8) !bool {
@@ -23388,6 +23412,24 @@ pub const IndexManager = struct {
             errdefer alloc.free(ids);
             const txn = try self.documentReadTxn();
             const manager = self.source.context.manager;
+            if (self.entry.embedding_names.len != 0) {
+                // The ordinary ordinal cache describes document IDs, not
+                // producer identities. Verify the full chain on this cut.
+                var matched: usize = 0;
+                for (ordinals) |ordinal| {
+                    try control.check();
+                    const state = try doc_identity.lookupStateTxn(txn, ordinal) orelse return error.DenseSnapshotNeedsPrimary;
+                    if (!state.isLive()) continue;
+                    const key = (try doc_identity.lookupDocIdTxn(alloc, txn, ordinal)) orelse return error.DenseSnapshotNeedsPrimary;
+                    defer alloc.free(key);
+                    if ((try doc_identity.lookupLiveOrdinalTxn(alloc, txn, key)) != ordinal) return error.DenseSnapshotNeedsPrimary;
+                    ids[matched] = (try self.lookupScopedParentVectorId(key)) orelse continue;
+                    matched += 1;
+                }
+                try control.check();
+                self.ordinal_lookups += ordinals.len;
+                return if (matched == ids.len) ids else try alloc.realloc(ids, matched);
+            }
             if (manager.resource_manager) |rm| if (rm.dense_snapshot_ordinal_ranges) {
                 var reader = SnapshotOrdinalReader{ .alloc = alloc, .txn = txn, .index_name = self.entry.config.name, .control = control };
                 defer reader.close();
