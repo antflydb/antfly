@@ -520,6 +520,27 @@ A direct job that already recorded an ordinal completes its existing
 protocol. The migration test still requires cancellation before publication,
 a crash, a higher execution attempt on the same job and a cold reopen.
 
+### January 1 UTC strict loopback checks and release gates
+
+The GCS proxy initially exited before startup. The cached helper lacked
+its GCS flag. With the fixture rebuilt on Go 1.27.5 (`7ba1f7ee9214`),
+CLI `016167cd0a44` passed the following checks. These runs used local
+emulators and disposable certificates.
+
+| Local transport | Cases passed | Seconds | Report SHA-256 prefix |
+| --- | ---: | ---: | --- |
+| OAuth issuer | 18 | 402.03 | `56f8afa61ffc` |
+| S3 | 1 | 77.23 | `cfd1501d4764` |
+| GCS | 1 | 82.43 | `6f312d1bd667` |
+
+The offline run started at `66a9dd905a` passed 9,353 checks in
+1,038.36 seconds (log `6d062c1837ca`). The release controller and
+transport checks also passed 2,344 tests (`b165f2b0b7a7`). The subsequent
+254-check contract passed 324 offline tests. The sets overlap. The
+packaged release requires a fresh, complete native build log. A partial
+native run on `38aa51c0e6` found a physical database fixture in the
+interface-only target and an uninitialized Snowball submodule.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
