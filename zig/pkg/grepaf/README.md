@@ -2301,10 +2301,18 @@ Refresh defaults to conservative discovery, reads and hashing. Opt in with
 or inotify (Linux) witnesses skip unchanged content reads. Witness state is
 allocated only when explicitly enabled. A bounded discovery journal covers
 visited directories, their ancestors, optional/missing ignore/config inputs, Git
-includes/HEAD/gitdir dependencies, and canonical symlink-target ancestors. While
-that coverage remains complete and clean, refresh can reuse discovery membership
-and skip opens for intact source witnesses. With no source or dependency events,
-it republishes the same owned generation without an O(file-count) inventory walk.
+includes/HEAD/gitdir dependencies, and canonical symlink-target ancestors.
+Discovery reads ignore rules from the same file descriptor it watches. For a
+missing rule it watches the nearest existing parent and checks the first
+missing path component. Refresh checks symlinked rule inputs by device and
+inode even if the link's parent received no event. An unrelated sibling
+change can leave discovery reusable once all affected paths and rule
+dependencies check out.
+
+While coverage remains complete and clean, refresh can reuse discovery
+membership and skip opens for intact source witnesses. With no source or
+dependency events, it republishes the same owned generation without an
+O(file-count) inventory walk.
 Otherwise uncertified paths use open/stat/device/inode/timestamp checks and normal
 reads; incomplete namespace coverage uses ordinary discovery. Subscriptions
 are bounded (at most 4096 inode witnesses per owner, further capped at one
