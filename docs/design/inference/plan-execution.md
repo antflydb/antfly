@@ -3548,7 +3548,7 @@ schedules the resident serving decoder turns on (`useServingSchedules`).
 A 131-token prompt spent its time in the scalar
 `antfly_routed_block_scaled_bf16_grouped_wide` (13 to 21 ms a call, 72
 calls), and one-row decode took the generic per-route kernel instead of
-`antfly_routed_block_scaled_bf16_nvfp4_vector16`. Fix (2544085319):
+`antfly_routed_block_scaled_bf16_nvfp4_vector16`. Fix (78afbdec0a):
 `routedExpertsBlockScaled` sets `tuned_packed` on the resident's capability
 check (`appleSimdgroupDeviceDefault`). Calls of up to 64 routes (eight rows)
 all take the per-route vector kernel, so a row's outputs still do not
@@ -3567,20 +3567,59 @@ prompt, 64 tokens, warm passes of one process, quiet laptop; path: plan):
 | + tuned experts | 440 | 30.1–30.5 | 18,472 |
 | + interleaved Q8_0 | 442 | 32.5–32.7 | 17,933 |
 
-Resident session, served, the same laptop and a quiet window (non-plan):
-404 ms first token and 31.9 ms a token (31.3 tok/s) at 136 tokens, 12.8 s and
-34.6 ms at 3,859 tokens, 18,436 MiB. llama.cpp 1.2.0 served with
-`--load-mode none` (weights resident, as ours are): 655 ms and 32.6 ms at
-134 tokens, 18,432 MiB; its deeper rows overlapped other builds and are not
-used. The resident's 35k request was refused by live-memory admission
-(6.5 GB available, 5.8 GB reserve): on this laptop both servers need
-`--process-memory-budget-mb 23500 --backend-budget-mb 23000
---combined-budget-mb 23500`, because the dynamic reserve refuses a 21 GB
-load with 24 to 30 GB free (a finding, not fixed).
+A fourth change (bb4b52e5c2): `Bf16LinearRequest.throughput_rows` lets a
+backend take its throughput schedule for rows that need not round as a
+one-row call does. Inkling's wide appends set it and Metal then takes its
+matrix tiles for BF16 prompt projections (the resident's `prefer_matrix`).
+Decode and verification steps leave it off. It moved the 3,859-token first
+token by less than the session's noise.
 
-Not done: the served A/B (ops against resident at 136 / 3,859 / 35k and on
-images) and the default flip, the DSpark timing on Metal, and the pruned
-Debug test run of the new test on a Metal host.
+Served (`inkling2/reference.sh depth`, 64 greedy tokens, medians of three,
+one quiet window, arms in the order below; ops = the ops session on the
+interleaved build, then on bb4b52e5c2; resident = the non-plan default of
+the same base; device column is `footprint`):
+
+| Prompt tokens | Arm | Path | First token ms | Decode ms a token | Device MiB |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 136 | ops (1682851dcc) | plan | 602 | 31.6 | 19,460 |
+| 136 | resident | non-plan | 488 | 34.0 | 18,436 |
+| 136 | resident (second window) | non-plan | 428 | 32.4 | 18,436 |
+| 136 | ops (bb4b52e5c2, second window) | plan | 536 | 32.1 | 19,460 |
+| 3,859 | ops (1682851dcc) | plan | 13,939 | 35.0 | 21,508 |
+| 3,859 | resident | non-plan | 14,104 | 34.7 | 18,436 |
+| 3,859 | resident (second window) | non-plan | 13,027 | 33.8 | 18,436 |
+| 3,859 | ops (bb4b52e5c2, second window) | plan | 14,092 | 36.8 | 21,508 |
+
+The laptop's speed moves by up to 30% between windows (the resident arm
+alone: 357 ms and 27.2 ms at 136 tokens in a third window, 9,580 ms and 30.2
+ms at 3,859), so only rows of one window compare. The ops session now
+decodes at the resident's speed at 136 tokens and within 9% at 3,859, and
+its first token is 8% slower at 3,859 and about 110 ms slower at 136 tokens.
+The CLI's first token at 131 tokens is 440 ms, so most of the 136-token gap
+is per-request work in the served session (read in code, not measured: off
+CUDA a sequence has no device zero fill and uploads each of its several
+hundred zeroed tensors on its own). Device memory is 6% over the resident at
+136 tokens and 17% over at 3,859: the 2,304-row append's workspace
+(2 MiB a row) against the resident's 256-row chunks. llama.cpp 1.2.0
+(`--load-mode none`, weights resident as ours are) measured 655 ms and 32.6
+ms at 134 tokens with 18,432 MiB, and 20,480 MiB at 3,857 tokens, so the ops
+session is 6% and 5% over llama.cpp's memory; llama.cpp's 3,857 and 35k
+timings overlapped other builds and are not used.
+
+Live-memory admission on this laptop: the 35k resident request was refused
+with 6.5 GB available (5.8 GB reserve), and a 21 GB load is refused with 24
+to 30 GB free. Both servers need `--process-memory-budget-mb 23500
+--backend-budget-mb 23000 --combined-budget-mb 23500` here (the explicit
+envelope's 512 MiB reserve). The dynamic reserve is too conservative for a
+36 GB machine (a finding, not fixed).
+
+Not done: 35k and images served on both arms, the default flip (held until
+the ops session is at least as fast everywhere; the flip commit, with the
+direct and batch generation routes moved to the ops session, is kept aside),
+a Metal device zero fill for sequence setup, a narrower Metal append to
+bring 3,859-token memory inside 15% of the resident, the Debug run of the
+new NVFP4 row-invariance test (Metal tests of Inkling shapes run only on the
+laptop, whose disk was under its floor), and the DSpark timing on Metal.
 
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
