@@ -125,9 +125,24 @@ REPLICA_RETRY_TESTS = (
     "remote metadata source backs off between complete catalog passes while polling cancellation",
 )
 
+# Directory markers, decoder advertisements and published receipt sets
+# carry different authority. Require the storage and consensus decisions
+# from the same package as the live migration drills.
+CHECKPOINT_HANDOFF_TESTS = (
+    "QuePaxa mounted protected compaction preserves backend markers after live transfer admission",
+    "statement proof decoder cannot be inferred from an activated storage marker",
+    "data raft apply store verifies transfer keys against durable directory markers and exact handoff floors",
+    "data raft apply store accepts an unframed directory body only at its verified native return floor",
+    "data raft apply store verifies transfer keys against the returned checkpoint receipt set",
+    "data raft apply store verifies transfer keys only after the complete scoped payload",
+    "data raft apply store verifies transfer keys and pins Raft and QuePaxa journals through publication",
+    "data raft apply store managed snapshot seals spool and logical export for an independent recipient",
+)
+
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
+    *CHECKPOINT_HANDOFF_TESTS,
     "retained read client search cohort preserves idle close slices across lookup timeouts",
     "retained read client search cohort reuses local admission only before pinning",
     *REPLICA_RETRY_TESTS,

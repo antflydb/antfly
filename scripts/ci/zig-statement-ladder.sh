@@ -695,6 +695,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" antfly-data-storage-test "${flags[@]}" \
     -Dtest-filter="membership reducer" \
+    -Dtest-filter="data raft apply store accepts an unframed directory body" \
     -Dtest-filter="data raft apply store verifies transfer keys" \
     -Dtest-filter="data raft apply store managed snapshot seals spool" \
     -Dtest-filter="shard state snapshot recovers the installed statement route after owner replacement" \
@@ -1194,9 +1195,14 @@ require_tests_passed "$reports/component.log" \
     "QuePaxa inherited statement replay requires the verified successor log and ends before mount" \
     "QuePaxa inherited statement replay binds a replaced voter ordinal to its certified installation" \
     "QuePaxa successor work reasserts only the unsealed close at its exact parent cut" \
+    "QuePaxa mounted protected compaction preserves backend markers after live transfer admission" \
     "statement proof decoder cannot be inferred from an activated storage marker" \
     "docstore statement timeline native mount verifies the donor and moves sealed receipts across pages" \
     "storage.db snapshot admission rechecks scan authority at progress rows and completion" \
+    "data raft apply store verifies transfer keys against durable directory markers and exact handoff floors" \
+    "data raft apply store accepts an unframed directory body only at its verified native return floor" \
+    "data raft apply store verifies transfer keys against the returned checkpoint receipt set" \
+    "data raft apply store verifies transfer keys only after the complete scoped payload" \
     "data raft apply store verifies transfer keys and pins Raft and QuePaxa journals through publication" \
     "data raft apply store managed snapshot seals spool and logical export for an independent recipient" \
     "storage.db snapshot admission pins named embedding values and rechecks their source grants" \

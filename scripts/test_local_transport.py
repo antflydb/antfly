@@ -7433,7 +7433,7 @@ def test_encryption_release_executes_every_shared_engine_case():
     ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
     missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
     assert not missing
-    assert len(_engine_results()) == 292
+    assert len(_engine_results()) == 300
 
 
 def test_encryption_release_requires_replication_evidence_from_both_ladder_stages():
@@ -7450,8 +7450,14 @@ def test_encryption_release_requires_replication_evidence_from_both_ladder_stage
     checks = _engine_results()
     summary = "Build Summary: 367/367 steps succeeded\n"
     # The scale counters alone cannot attest historical verification,
-    # enrolled voter approvals or resumed activation after a cold open.
-    proof_families = (
+    # voter approvals, resumed activation or the protocol and journal
+    # checks needed before a protected checkpoint can change owners.
+    required_families = (
+        "QuePaxa mounted protected compaction ",
+        "statement proof decoder cannot be inferred ",
+        "data raft apply store verifies transfer keys ",
+        "data raft apply store accepts an unframed directory body ",
+        "data raft apply store managed snapshot seals spool ",
         "detached proof families ",
         "initial FK retirement ACK signature verifies frozen ",
         "initial child physical attestation verifies frozen ",
@@ -7469,7 +7475,7 @@ def test_encryption_release_requires_replication_evidence_from_both_ladder_stage
             for name in shlex.split(stage)
             if "storage.hot_standby " in name
             or name.startswith("opaque protected ")
-            or name.startswith(proof_families)
+            or name.startswith(required_families)
             or (
                 name.startswith("retained read client search cohort ")
                 and "standby" in name

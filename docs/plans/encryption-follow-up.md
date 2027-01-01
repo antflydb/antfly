@@ -26,11 +26,18 @@ The dated entries below record observations on specific builds. The
 
 ### Current follow-up checks
 
-The release verifier requires 292 named checks. Two new results cover
-buffered delivery after a grant change and global distance bounds on
-worker requests. The retained embedding test now keeps both a positive
-result and an empty distance band across a write and revocation. The CLI
-below predates those changes.
+The release verifier requires 300 named checks. Eight
+[checkpoint handoff checks](../../scripts/recovery/encryption_qualification.py)
+cover the distinction between a decoder and a durable marker, QuePaxa
+compaction, transfer keys, return receipts, payload completion, journal
+pinning and protected export. The release tests passed 408 cases in
+43.64 s (log `29745cded8d4`). The named results still require a matching
+component log from the candidate.
+
+Two further checks cover buffered delivery after a grant change and
+global distance bounds on worker requests. The retained embedding test
+keeps both a positive result and an empty distance band across a write
+and revocation. The CLI below predates those changes.
 
 | Build or input | Result | Evidence SHA-256 prefix |
 | --- | --- | --- |
@@ -39,7 +46,7 @@ below predates those changes.
 | Same CLI, v0.3.12 writer `d9c0ce1e605d` | Both Lite upgrades passed in 7.28 s on encrypted APFS. The source export `8064f0368b13` and the updated file `b8d80a849ce8` survived two separate remounts. | Report `f08e936102bb` |
 | Additional offline coverage | 4,991 checks and 345 subtests in 109.86 s across recovery providers, retirement evidence, benchmarks, SDKs and local Kubernetes fixtures. | Log `3f8b82eba25b` |
 | Release and query guards | 403 verifier tests in 13.33 s and 379 offline CI cases in 26.59 s. The denial cases reject stale `Location` and `Retry-After` headers on 401 and 403 responses. | Logs `48490cad3ec4` and `30f34668288b` |
-| Architecture, lifecycle and recovery | All 9,542 cases passed in 842.99 s. This run used CLI `83bf18629f8b` and the current release inventory. | Log `04f6e4dfc3c4` |
+| Architecture, lifecycle and recovery | All 9,542 cases passed in 842.99 s. This run used CLI `83bf18629f8b` and the earlier 292-check release inventory. | Log `04f6e4dfc3c4` |
 | SQL owners on CLI `83bf18629f8b` | All 33 passed together on encrypted APFS in 1,479.31 s. This includes 28 boot and foreign-key cases and five restore-successor cases. | Report `6c66c72cba10` |
 | Owner observation changes in `c518b737db` | 375 offline checks passed in 16.24 s. Seven cases exercised short deadlines, stale responses, denials, a changed key and a recovering owner. | Log `c360d1698a4c` |
 
@@ -1004,7 +1011,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-292 engine regressions and ten packaged drills. The query builder must
+300 engine regressions and ten packaged drills. The query builder must
 recheck the original grant before returning a buffered reply, including
 an overload response. Distance bounds must survive worker transport.
 Five other agent checks cover revocation, queue cancellation, prior
