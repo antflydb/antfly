@@ -7736,9 +7736,11 @@ def test_encryption_release_executes_every_shared_engine_case():
     # Keep the standalone qualification gate and the release runner in
     # agreement, including additions outside the replication fixture.
     ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
-    missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
+    checks = _engine_results()
+    missing = [test for test in checks if f'"{test}"' not in ladder]
     assert not missing
-    assert len(_engine_results()) == 367
+    # Count distinct evidence records independently of the Zig build step count.
+    assert len(checks) == 369
 
 
 def test_encryption_release_requires_replication_evidence_from_both_ladder_stages():
