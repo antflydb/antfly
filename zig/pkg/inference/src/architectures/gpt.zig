@@ -14444,8 +14444,8 @@ fn tryDenseSiluFfnBlock(cb: *const ComputeBackend, config: Config, input: CT, ro
 /// The whole FFN sublayer of a several-row dense SiLU prefill as one backend
 /// request: RMSNorm(input) through the gated FFN plus the input
 /// (`GatedFfnNoBiasRequest.preNormResidual`). Offered on CUDA, where BF16
-/// projection sessions take it (the norm writes the GEMMs' BF16 input and the
-/// down GEMM adds the residual in its epilogue); null keeps the separate
+/// projection sessions take it (the norm's rows narrowed once for the GEMMs,
+/// the residual added in the down GEMM's epilogue); null keeps the separate
 /// norm, FFN and residual.
 fn tryPreNormGatedFfn(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input: CT, rows: usize, layer: usize, name_buf: *[256]u8, decode_context: ?*const DecodeContext) !?CT {
     if (cb.kind() != .cuda or rows <= 1 or isDecodeStep(decode_context) or config.activation != .silu or config.usesMoe() or config.norm_type != .rms_norm) return null;

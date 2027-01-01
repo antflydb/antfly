@@ -10206,7 +10206,7 @@ test "CUDA BF16-projection gated FFN rounds its SiLU product to BF16 once, and i
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
     defer compute.deinit();
-    if (!cudaTensorCoreQuantAvailable(&compute) or compute.cublaslt == null or compute.kernels.rms_norm_f32_bf16 == null) return error.SkipZigTest;
+    if (!cudaTensorCoreQuantAvailable(&compute) or compute.cublaslt == null) return error.SkipZigTest;
     const cb = compute.computeBackend();
     const hidden = 256;
     const inter = 512;
@@ -12801,15 +12801,15 @@ fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequ
 /// |d| 0.049 to 0.055). Plans every GEMM before any launch, so a decline runs nothing; every
 /// buffer comes from the ordinary allocator (the plan arena in a planned
 /// forward) in a fixed order. With a pre-norm (`preNormResidual`, the whole
-/// FFN sublayer) the RMS norm writes the BF16 activation itself and the down
-/// GEMM adds the input in its epilogue: no separate norm staging and no
+/// FFN sublayer) the RMS norm's rows are narrowed once into the BF16
+/// activation and the down GEMM adds the input in its epilogue: no separate
 /// residual pass.
 fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBiasRequest) !?CT {
     if (request.rows <= 1 or request.activation != .silu) return null;
     if (!cudaCublasLtEnabled() or self.cublaslt == null or self.ctx.info.compute_major < 8) return null;
     const pre_norm = request.preNormResidual();
     if (pre_norm) |norm| {
-        if (norm.offset != 0 or self.kernels.rms_norm_f32_bf16 == null) return null;
+        if (norm.offset != 0) return null;
         const norm_weight = tensorFromCt(norm.weight);
         if (norm_weight.dtype != .f32 or norm_weight.elem_count != request.hidden_size) return null;
     }
@@ -12861,9 +12861,13 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
     var operation_profile = beginOperationProfile(self, .bf16_projection, .bf16_projection, rows);
     defer if (operation_profile) |*scope| scope.end();
     if (pre_norm) |norm| {
-        try self.kernels.launchRmsNormF32Bf16(&self.ctx, normed, normed_bf16, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps);
+        // The ordinary F32 norm narrowed once, so the GEMMs read exactly what
+        // staging the separate norm's output would give them.
+        try self.kernels.launchRmsNormF32(&self.ctx, normed, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps);
+        try self.kernels.launchF32ToBf16(&self.ctx, normed_bf16, normed, narrow_count);
         self.stats.launch_norm += 1;
         self.stats.launch_norm_rms += 1;
+        self.stats.bf16_cublaslt_activation_staging_calls += 1;
     } else try convertBf16ActivationForCublasLt(self, input, activation, rows);
     try gate_plan.submit(self);
     try up_plan.submit(self);
@@ -27805,7 +27809,7 @@ fn rmsNormWithDestination(ctx: *anyopaque, input: CT, weight: CT, dim: usize, ep
         tensorFromCt(result).owns_buffer = destination == null;
         return result;
     }
-    if (((self.memorilla_research_bf16_mirror or self.q8_bf16_projections) and geometry.width >= 1024 and geometry.rows > 1 and self.kernels.rms_norm_f32_bf16 != null and cudaCublasLtEnabled() and self.ctx.info.compute_major >= 8 and self.cublaslt != null)) {
+    if ((self.memorilla_research_bf16_mirror and geometry.width >= 1024 and geometry.rows > 1 and self.kernels.rms_norm_f32_bf16 != null and cudaCublasLtEnabled() and self.ctx.info.compute_major >= 8 and self.cublaslt != null)) {
         var bf16_mirror = mirror_destination orelse allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(u16)) catch buffer_mod.DeviceBuffer{};
         if (bf16_mirror.ptr != 0) {
             const launched_mirror = blk: {
@@ -27833,6 +27837,22 @@ fn rmsNormWithDestination(ctx: *anyopaque, input: CT, weight: CT, dim: usize, ep
     try self.kernels.launchRmsNormF32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, geometry.rows, geometry.width, eps);
     self.stats.launch_norm += 1;
     self.stats.launch_norm_rms += 1;
+    // BF16-projection sessions narrow a several-row norm once, beside its
+    // F32 rows, for the projections that read it (Q, K and V each staged it
+    // again). The copy is the F32 rows rounded as the staging rounds them,
+    // so the projections read the same values. The fused `rms_norm_f32_bf16`
+    // reduces in another order and moved the 0.6B reranker's scores.
+    if (self.q8_bf16_projections and mirror_destination == null and geometry.rows > 1 and geometry.width >= 1024 and
+        cudaCublasLtEnabled() and self.ctx.info.compute_major >= 8 and self.cublaslt != null)
+    {
+        var bf16_mirror = try allocDeviceBuffer(self, try checkedMul(input_tensor.elem_count, @sizeOf(u16)));
+        errdefer discardUnpublishedDeviceBuffer(self, &bf16_mirror);
+        try self.kernels.launchF32ToBf16(&self.ctx, bf16_mirror, device, input_tensor.elem_count);
+        self.stats.bf16_cublaslt_activation_staging_calls += 1;
+        const result = try createTensorWithDTypeAndBf16Mirror(self, device, bf16_mirror, shape, input_tensor.elem_count, .f32);
+        tensorFromCt(result).owns_buffer = destination == null;
+        return result;
+    }
     const result = try createTensor(self, device, shape, input_tensor.elem_count);
     tensorFromCt(result).owns_buffer = destination == null;
     return result;
@@ -27907,7 +27927,7 @@ fn rmsNormAddTensor(ctx: *anyopaque, input: CT, weight: CT, residual: CT, dim: u
     var norm_profile_scope = beginPrefillProfile(self, .norm, input_tensor.elem_count / dim);
     defer if (norm_profile_scope) |*scope| scope.end();
     if (try tryRmsQ8Mirror(self, .add, device, shape, input_tensor, weight_tensor, residual_tensor, null, dim, eps)) |result| return result;
-    if (input_tensor.elem_count / dim > 1 and ((self.memorilla_research_bf16_mirror or self.q8_bf16_projections) and dim >= 1024) and cudaCublasLtEnabled() and self.ctx.info.compute_major >= 8 and self.cublaslt != null) {
+    if (input_tensor.elem_count / dim > 1 and ((self.memorilla_research_bf16_mirror and dim >= 1024)) and cudaCublasLtEnabled() and self.ctx.info.compute_major >= 8 and self.cublaslt != null) {
         var bf16_mirror = allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(u16)) catch buffer_mod.DeviceBuffer{};
         if (bf16_mirror.ptr != 0) {
             const launched_mirror = blk: {
