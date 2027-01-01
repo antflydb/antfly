@@ -27166,14 +27166,14 @@ export interface components {
             start_ms: number;
             end_ms: number;
         };
-        /** @description One phrase bracketed by Whisper timestamp tokens (about 20 ms resolution). */
+        /** @description One phrase of the transcript. Whisper brackets phrases with its timestamp tokens (about 20 ms resolution); Parakeet ends a phrase at a sentence mark or a pause of 0.8 s. */
         InferenceDictationSegment: {
             text: string;
             /** @description Phrase start offset in the clip, in milliseconds. */
             start_ms: number;
             /** @description Phrase end offset in the clip, in milliseconds. */
             end_ms: number;
-            /** @description Word spans estimated inside the phrase by distributing its duration over word lengths. */
+            /** @description Word spans inside the phrase. Parakeet measures each word from the frames its first and last tokens were emitted at; Whisper estimates them by distributing the phrase's duration over word lengths. */
             words: components["schemas"]["InferenceDictationWord"][];
             /** @description Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio. */
             speaker?: string;

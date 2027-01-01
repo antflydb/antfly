@@ -1005,9 +1005,10 @@ Decisions by region:
 - The resident encoder paths (BERT, ModernBERT, NomicBERT, EmbeddingGemma 2)
   can run through `plan.runDetached`. `plan_safe_architectures` in
   `architecture_session.zig` lists architecture and backend pairs planned
-  by default (BERT on Metal, see Tier 1 encoders on plans); any other
-  encoder is planned only when `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` or
-  `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES` names it. Their plans are kept
+  by default (BERT on Metal and CUDA, see Tier 1 encoders on plans), for every
+  forward of the architecture (2026-12-31); any other encoder stays eager
+  until it is measured and listed (the environment lists that named
+  architectures for trials are gone). Their plans are kept
   between requests in the model's `plan.Cache`. The encoder output is
   detached back to the request's own backend (`PlanCompute.detach`), so the
   resident handoff to projection sessions is unchanged.
@@ -13188,9 +13189,9 @@ relaunch keys and the slots its rewrites resolved.
   partition executor already checks). A backend without the entry is asked
   every time.
 - **Bounds.** At most 8 idle plans per model and 32 MiB of host memory for
-  all of them (`ANTFLY_INFERENCE_PLAN_CACHE_ENTRIES`,
-  `ANTFLY_INFERENCE_PLAN_CACHE_MB`; 0 entries makes a plan per request as
-  before); a plan above 8 MiB has its arenas freed before it is kept; the
+  all of them (`plan.Cache.Limits`; the environment variables first
+  documented here were never read and are gone); a plan above 8 MiB has its
+  arenas freed before it is kept; the
   least recently used plan goes first. `Guides` now keeps at most 64
   recorded sequences (least recently used out) and frees a replaced one at
   once, because a plan copies the sequence it follows when its forward
@@ -13208,8 +13209,8 @@ relaunch keys and the slots its rewrites resolved.
   default.
 
 Retaining the plan itself bought little on Metal: with the slot and
-schedule fixes, `ANTFLY_INFERENCE_PLAN_CACHE_ENTRIES=0` (a plan per
-request, the slot memo lost with it) measured within 0.1 ms of the kept
+schedule fixes, a cache of 0 entries (a plan per request, the slot memo
+lost with it) measured within 0.1 ms of the kept
 plan, because the provider answers slot lookups cheaply once the norms are
 on it. The cache is what lets a backend relaunch or replay what an earlier
 request recorded without depending on the backend's own caches; on Metal
@@ -26504,6 +26505,234 @@ The GGUF bundle takes two routes that the BF16 checkpoint does not:
   result was identical text on 40 pages and 1% faster.
 - The 0.8B repetition on long outputs and the 4,096-row projector cap were
   not investigated.
+
+## Tier 1 encoders on plans only, 2026-12-31
+
+Branch `plan-2106-encoders` from 6977962b81. Goal: every tier 1 encoder
+(GLiNER2.5, the BERT family, Parakeet, the Nemotron 3 diarizer) runs on plans
+only, at least as fast as the old route and the reference, with memory within
+10 to 15%, and the non-plan routes and environment switches go.
+
+### What changed
+
+- **A busy plan queues instead of running eagerly.** `plan.Session.run` ran a
+  forward that found the plan's lock taken on the wrapped backend
+  (`concurrent_eager`). It now waits for the lock. Parakeet's encoder forwards
+  already run under the model's device gate and the served diarizer under its
+  session gate, so on the served paths the eager branch was unreachable in
+  practice; the change removes it without a measured cost. A forward must not
+  call `run` on its own session (it would wait for itself); the test that did
+  so is replaced by one where a second thread queues behind a held plan and
+  then runs through it.
+- **GLiNER's hidden-state forward is planned.** The generic task of a
+  `gliner`/DeBERTa `gliner_boundary` model called `archProgramForward`
+  directly. It now runs through `plan.runOnce` from the model's plan cache,
+  regions hidden, copying the outputs to the host inside the forward (as the
+  served extraction path does). When plans cannot represent the forward the
+  request fails with `PlanUnsupportedOp`; there is no eager branch.
+- **Every BERT forward is planned where its encoder is.** The classifier,
+  extractor and raw hidden-state forwards (`archRunImpl`) used a plan only
+  when `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` or
+  `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES` named the architecture. Both
+  lists are gone: an architecture on `plan_safe_architectures` runs all of
+  its forwards through plans, with regions hidden.
+- **Environment switches removed** (the default route kept):
+  `ANTFLY_INFERENCE_PLAN_CACHE_ENTRIES`/`_MB` (documented, never read;
+  `Cache.Limits.fromEnv` went with them), the two plan architecture lists,
+  `ANTFLY_PARAKEET_DEFERRED_RESIDENCY`, `_FLAT_RELU`, `_POINTWISE_LINEAR`,
+  `_FRAME_SCRATCH_MB`, `_FRAME_SCRATCH_RESIDENT`, `_DEVICE_FRONTEND`,
+  `_ENCODER_BATCH`, `_ENCODE_AHEAD`, `ANTFLY_DIARIZATION_CUDA_TF32`,
+  `_DEVICE_FRONTEND`, `_TILE_ATTENTION` and `_TILE_ATTENTION_MIN_ROWS`.
+  Diagnostics (`ANTFLY_PARAKEET_TDT_TRACE`, `ANTFLY_DIARIZATION_STAGE_TRACE`,
+  `ANTFLY_INFERENCE_PLAN_STATS`) and the global `ANTFLY_INFERENCE_PLAN=0`
+  stay.
+- **Parakeet F16 exports.** `antfly inference quantize <parakeet dir>` sends a
+  Parakeet checkpoint to its GGUF export whatever `--target` says (the default
+  ONNX target answered `UnsupportedQuantizationFormat`). An F16 export keeps
+  `decoder.*`, `joint.*` and `encoder_projector.*` in F32 (20 MB), because F16
+  decode weights changed one window of the 60 min speaker mix (2026-12-27).
+  The dev CLI gained `parakeet export <f16|q8_0|q4_0|q4_k>`.
+- **API wording.** `DictationSegment.words` described every word span as
+  estimated. Parakeet's are measured from the frames of their tokens; only
+  Whisper's are estimated. Regenerated with `make generate`. Its
+  model-explorer step failed on two GLiNER Metal flags the runtime no longer
+  has (`ANTFLY_METAL_DISABLE_DEBERTA_FUSED_EMBEDDINGS`,
+  `ANTFLY_METAL_DISABLE_GLINER_HEAD_CUSTOM_MLP2`); they were dropped from the
+  curated spec.
+
+### Parakeet F16 on Metal
+
+stinkbug (M4 Max, 36 GB), ReleaseFast `-Dstrip=true` pruned dev CLI
+(`parakeet transcribe --backend metal --max-chunk-seconds 30`), plan path in
+both columns, F32 = `model.safetensors`, F16 = `model.F16.gguf` (1.29 GB,
+encoder linears F16, decoder F32). Medians of the warm repeats in ms, two
+rounds interleaved F32/F16 in one session; peak = the process's
+`peak memory footprint` (`/usr/bin/time -l`, load included). The 60 min
+speaker mix is sent as FLAC (the CLI rejects the 115 MB WAV).
+
+| Recording | F32 ms | F16 ms | F32 peak MB | F16 peak MB | Transcript |
+|-----------|--------|--------|-------------|-------------|------------|
+| 4.8 s | 24.9 / 24.5 | 25.9 / 26.0 | 2,917 | 1,681 | identical |
+| 29.4 s | 101.1 / 99.9 | 101.2 / 101.2 | 3,284 | 2,004 | identical |
+| 164 s | 397.8 / 397.7 | 385.9 / 386.8 | 3,479 | 2,272 | identical |
+| 595 s | 1,394 / 1,386 | 1,356 / 1,358 | 3,691 | 2,484 | identical |
+| 1,798 s | 4,247 / 4,229 | 4,115 / 4,141 | 3,958 | 2,750 | identical |
+| 3,585 s (FLAC) | 8,391 / 8,397 | 8,144 / 8,130 | 4,346 | 3,137 | one word: F16 has "expanded", as the corpus does; F32 drops it |
+| 2 speakers, 180 s | 445.0 / 442.6 | 431.6 / 435.6 | 3,520 | 2,309 | identical |
+| 4 speakers, 180 s | 443.8 / 443.0 | 437.7 / 433.7 | 3,521 | 2,310 | identical |
+| 4 speakers, 60 s | 284.0 / 167.6 | 165.6 / 165.3 | 3,356 | 2,136 | identical |
+| 4 speakers, 600 s | 1,412 / 1,407 | 1,378 / 1,378 | 3,688 | 2,477 | identical |
+| 4 speakers, 60 min | 8,347 / 8,348 | 8,108 / 8,114 | 4,350 | 3,137 | identical |
+
+F16 takes 1.21 GB off every peak, half of the encoder's 2.4 GB of F32
+linears, so the Metal linears read the F16 weights in place rather than
+widening them (inferred from the footprint; the dense-prepare trace was not
+run). It is 2 to 3% faster from 164 s up, level at 30 s and 1 ms slower at
+5 s. The 60 min speaker mix, the recording F16 decode weights changed, is
+word for word the F32 transcript. whisper.cpp with float16 weights peaked at
+1,427 to 2,896 MB over the same recordings (2026-12-24, wolfspider; its
+`parakeet-cli` is not built on stinkbug, so it was not rerun): F16 brings
+ours from 40 to 80% over it to within about 8% at 60 min and 18% at 5 s,
+where F32 was 2.0 times.
+
+### BERT on CUDA plans
+
+all-MiniLM-L6-v2 (embed) and ms-marco-MiniLM-L-6-v2 (rerank, the classifier
+task) on the GB10 (glowworm), ReleaseFast `-Dstrip=true`, warm server per
+arm, interleaved head (BERT eager on CUDA) and planned (BERT on
+`plan_safe_architectures` for CUDA), exclusive GPU lock, medians of 20 warm
+requests in ms, two rounds. The response hash is the same in both arms for
+every shape (bit-identical embeddings and scores).
+
+| Request | Eager | Planned |
+|---------|-------|---------|
+| embed, 32 texts | 7.03 / 7.38 | 9.17 / 6.53 |
+| embed, 8 x 56 tokens | 6.45 / 6.32 | 6.53 / 5.93 |
+| embed, 1 text | 4.11 / 3.82 | 3.67 / 3.67 |
+| embed, 8 x 512 tokens | 17.11 / 17.33 | 16.46 / 16.73 |
+| rerank, 32 documents | 4.86 / 4.87 | 4.89 / 4.94 |
+| rerank, 8 x 56 tokens | 4.58 / 4.70 | 4.57 / 4.30 |
+| rerank, 1 document | 2.64 / 2.73 | 3.04 / 2.57 |
+| rerank, 8 x 512 tokens | 15.11 / 15.10 | 14.46 / 14.20 |
+
+The 2026-12-26 finding that BERT's guided CUDA segments ran unframed no
+longer holds on this head: with `ANTFLY_INFERENCE_PLAN_STATS=1` the guided
+embedding forwards go as one submission and relaunch their recorded frames
+(`cuda plan frames: relaunchable executable of 101 nodes; 4 of 4 relaunchable
+frames hold one`). The 32-text rerank forward still splits into three
+segments around three eager calls and is not framed. Planned is level on
+that row (+1%) and level or faster on the others, so BERT on CUDA is now on
+the list for every forward. First requests are level (446 to 460 ms for the
+model's first forward in both arms).
+
+Memory over the same requests (one round each, shared GPU lane, the
+inference worker's processes): eager 501 MiB device and 637 MiB RSS, planned
+529 and 570, so 28 MiB more device memory (5.6%) and 39 MiB less in all.
+
+### CUDA references (sweep, GB10)
+
+`scripts/reference/sweep/sweep.py --groups parakeet,diarizer,gliner25`,
+ours (ReleaseFast `-Dstrip=true` of this branch before the plan-2106 merge
+at e1b8a8a8db, so without the audio branch's conformer and Sortformer cache
+changes), PyTorch 2.14 f32 and bf16 in process, each group under one
+priority GPU hold. NeMo is not installed on the host, so the NeMo runtime
+was not measured. Medians in ms.
+
+| Parakeet | Ours | PyTorch f32 | PyTorch bf16 | Ours / fastest |
+|---|---|---|---|---|
+| 10 s | 65.2 | 104 | 79.2 | 0.82 |
+| 60 s | 210 | 338 | 308 | 0.68 |
+| 180 s | 563 | 1,240 | 999 | 0.56 |
+| 30 s, one | 127 | 176 | 178 | 0.72 |
+| 30 s, four at once | 448 | 379 | 248 | 1.80 |
+| 30 s, eight at once | 796 | 658 | 353 | 2.26 |
+
+Words agree with both references on 100% at 10 s and 30 s, 98.8% at 60 s and
+97.4% at 180 s (PyTorch runs one pass). Peaks: ours 3,870 MiB device and
+2,900 MiB RSS, PyTorch f32 5,829 / 3,372, bf16 3,085 / 4,723.
+
+| Diarizer | Ours | PyTorch f32 | PyTorch bf16 | Ours / fastest |
+|---|---|---|---|---|
+| 10 s | 17.6 | 26.0 | 63.5 | 0.68 |
+| 60 s | 61.0 | 87.5 | 52.9 | 1.15 |
+| 180 s | 168 | 220 | 121 | 1.39 |
+| 300 s | 356 | 355 | 210 | 1.70 |
+| 600 s | 759 | 692 | 577 | 1.32 |
+
+Diarization error against the turns: 6.5 to 9.3% for all three arms, equal
+to 0.01 points. Peaks: ours 689 MiB device, 677 MiB RSS; PyTorch f32 821 /
+2,379; bf16 555 / 2,472.
+
+| GLiNER2.5 base (served extraction) | Ours | PyTorch f32 | PyTorch bf16 | Ours / fastest |
+|---|---|---|---|---|
+| 80 words, 4 labels | 5.9 | 12.5 | 8.7 | 0.67 |
+| 384 words, 32 labels | 13.5 | 34.0 | 18.0 | 0.75 |
+| 4,096 words, 4 labels | 200 | 2,195 | 1,359 | 0.15 |
+| 8 x 384 words | 96.9 | 226 | 108 | 0.90 |
+
+Entities equal PyTorch f32's on every case (F1 1.000); bf16 differs by one
+entity on two. Peaks: ours 1,176 MiB device and 847 MiB RSS, PyTorch f32
+7,943 / 1,998, bf16 4,951 / 2,059.
+
+Concurrent Parakeet requests and the diarizer from 60 s up trail PyTorch
+bfloat16 on CUDA: both are F32 encoders against bfloat16 tensor cores, and
+the four- and eight-request rows are slower than the 2026-12-27 F16-decode,
+captured-segment runs (343 and 638 ms). The diarizer rows predate the
+Sortformer cache warming merged at e1b8a8a8db, which removed plan re-records
+as the speaker cache filled. Rerun on the merged head (ReleaseFast of
+64f2268882 plus BERT on CUDA), same protocol, the next day:
+
+| Diarizer, merged head | Ours | PyTorch f32 | PyTorch bf16 | Ours / fastest |
+|---|---|---|---|---|
+| 10 s | 16.4 | 23.5 | 20.4 | 0.80 |
+| 60 s | 52.5 | 77.1 | 51.3 | 1.02 |
+| 180 s | 158 | 198 | 115 | 1.37 |
+| 300 s | 268 | 327 | 189 | 1.42 |
+| 600 s | 557 | 632 | 365 | 1.52 |
+
+Ours is now ahead of PyTorch f32 at every length (600 s 759 → 557 ms) and
+still behind bfloat16 from 60 s up. Diarization error and peaks are
+unchanged.
+
+Sixty-second windows (`--max-chunk-seconds 60`) on the 60 min recording
+finish on CUDA on the merged head (9,685 words against 9,187 with 30 s
+windows; the corpus has 9,811); they failed with `UnsupportedOperation`
+before 82828258eb. Not retested on Metal.
+
+### Tests
+
+CUDA Debug `-Dstrip=true` test binary of 64f2268882 on glowworm, shared
+GPU lane: `transducer`, `lstm step`, `diariz`, `plan compute`, `bert`: 228
+selected, 208 passed, 20 skipped, none failed. `arakeet`: 161 passed and 2
+skipped before the 55 min job limit, which a Debug native Parakeet decode
+test (`biased device TDT decoder gives the eager native decoder's tokens`)
+reached. `gliner`: 308 passed before I stopped it on the CPU-bound native
+full-context tests. `zig build check -Dstrip=true` passes with
+`-Dcuda=true` and `-Dcuda=false` on 25cada83c0 (Linux, so without Metal);
+`scripts/check_pruned_builds.sh --jobs 2`: 68 of 68 on 5b8c586616. The Metal
+check and Metal tests did not run: the Mac hosts were out of disk.
+
+### Not done
+
+- Parakeet's default format: F16 meets the memory bar with identical or
+  better transcripts and no slower, but `antfly inference pull` and the
+  served manifest still select `model.safetensors`. Flipping the default is
+  a pull/manifest change, proposed and not made.
+- Concurrent Parakeet requests and the diarizer from 60 s up on CUDA trail
+  PyTorch bfloat16 (F32 encoder against bfloat16 tensor cores).
+- The eager Parakeet chunk loop (`transcribeFeaturesWithOptions`, taken
+  when plans are off or the native dev CLI profiles sections) and the
+  diarizer's eager fallbacks are not deleted. The conformer code moved
+  under the audio branch during this round.
+- NomicBERT on Metal (`forwardEmbeddingCT`) is not wrapped in a plan: no
+  checkpoint fit on the Metal host's disk.
+- DeviceDecoder's device copies of the LSTM and projector weights (about
+  21 MB) are kept; the eager `PositionCache` holds nothing while plans run
+  (it fills only on the eager route).
+- Parakeet's lead over whisper.cpp at 10 s, the 180 s drift between
+  sessions and the diarizer's clock state between short requests (Metal)
+  were not measured: whisper.cpp's `parakeet-cli` is not built on stinkbug,
+  and Metal timing stopped when the hosts ran out of disk.
 
 ## Gemma 4 on CUDA against the BF16 oracle, 2027-01-01
 

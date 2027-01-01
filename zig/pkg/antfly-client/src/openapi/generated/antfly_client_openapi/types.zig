@@ -33954,14 +33954,14 @@ pub const InferenceDictationEvent = struct {
     }
 };
 
-/// One phrase bracketed by Whisper timestamp tokens (about 20 ms resolution).
+/// One phrase of the transcript. Whisper brackets phrases with its timestamp tokens (about 20 ms resolution); Parakeet ends a phrase at a sentence mark or a pause of 0.8 s.
 pub const InferenceDictationSegment = struct {
     text: []const u8,
     /// Phrase start offset in the clip, in milliseconds.
     start_ms: i64,
     /// Phrase end offset in the clip, in milliseconds.
     end_ms: i64,
-    /// Word spans estimated inside the phrase by distributing its duration over word lengths.
+    /// Word spans inside the phrase. Parakeet measures each word from the frames its first and last tokens were emitted at; Whisper estimates them by distributing the phrase's duration over word lengths.
     words: []const InferenceDictationWord,
     /// Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio.
     speaker: ?[]const u8 = null,
