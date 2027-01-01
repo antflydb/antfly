@@ -1061,6 +1061,7 @@ test "QuePaxa HTTP cancellation finishes the current local application before th
         cursor: u64 = 0,
 
         pub fn appliedIndex(self: *@This(), group: u64) !u64 {
+            try std.testing.io.checkCancel();
             try std.testing.expectEqual(group_id, group);
             return self.cursor;
         }
@@ -1085,6 +1086,11 @@ test "QuePaxa HTTP cancellation finishes the current local application before th
             defer self.entered.set(std.testing.io);
             while (try voter.applyOne(self)) {}
         }
+
+        fn through(self: *@This(), voter: *Group, target: u64) !void {
+            defer self.entered.set(std.testing.io);
+            try voter.applyThrough(target, self, 2);
+        }
     };
     var sink: Sink = .{};
     var task = try std.testing.io.concurrent(Sink.run, .{ &sink, peer });
@@ -1094,6 +1100,18 @@ test "QuePaxa HTTP cancellation finishes the current local application before th
     try std.testing.expect(try peer.applyOne(&sink));
     try std.testing.expectEqual(2, sink.cursor);
     try std.testing.expectEqual(2, sink.effects);
+
+    // A canceled waiter may already have completed its target under
+    // protection. It must still stop before advancing a second slot.
+    for ([_]u64{ 1, 2 }) |target| {
+        var target_sink: Sink = .{};
+        var through = try std.testing.io.concurrent(Sink.through, .{ &target_sink, peer, target });
+        target_sink.entered.waitUncancelable(std.testing.io);
+        const result = through.cancel(std.testing.io);
+        if (target == 1) try result else try std.testing.expectError(error.Canceled, result);
+        try std.testing.expectEqual(1, target_sink.cursor);
+        try std.testing.expectEqual(1, target_sink.effects);
+    }
 }
 
 test "QuePaxa HTTP transports quorum writes and recovers a shard through Antfly apply" {
@@ -3313,6 +3331,14 @@ fn exerciseTypedOutcome(compact: bool) !void {
         first = capture.proof;
         const result = try p.submitAtPrefix(first, 1, "success", rng.random(), 32, &sink, 2);
         try std.testing.expectEqual(@as(u64, 1), result.cut.index);
+        try std.testing.expectEqual(1, try (try p.tryCommandResult(1, 1, "success", &sink)).requireSuccess());
+        try std.testing.expectError(error.WrongApplicationResult, p.tryCommandResult(1, 2, "success", &sink));
+        try std.testing.expectError(error.WrongApplicationResult, p.tryCommandResult(1, 1, "changed", &sink));
+        {
+            p.mutex.lockUncancelable(io);
+            defer p.mutex.unlock(io);
+            try std.testing.expectError(error.ReadUnavailable, p.tryCommandResult(1, 1, "success", &sink));
+        }
         try std.testing.expectEqual(@as(u64, 1), try p.readSnapshot(&sink, rng.random(), 2, 32, &capture));
         second = capture.proof;
         try std.testing.expectEqualDeep(result, second);
@@ -3352,6 +3378,7 @@ fn exerciseTypedOutcome(compact: bool) !void {
     {
         var sink = try Cursor.openWithResults(io, dir, p.log, dst, .recover, observer);
         defer sink.deinit();
+        try std.testing.expectError(error.ApplicationResultPending, p.tryCommandResult(2, 2, "reject", &sink));
         try std.testing.expectError(error.ApplicationResultPending, sink.checkResult(group_id, 2, Log.digest(2, "reject"), try p.log.prefixHash(2)));
         const writes = antfly.common.replicated_write;
         var mount = Group.Writer(Cursor){ .peer = p, .sink = &sink, .max_rounds = 32, .max_entries = 1 };
@@ -3363,6 +3390,7 @@ fn exerciseTypedOutcome(compact: bool) !void {
         try std.testing.expectEqual(@as(?anyerror, error.IntentConflict), result.rejection);
         try std.testing.expect(result.primary_effect_absent);
         try std.testing.expectError(error.IntentConflict, result.requireSuccess());
+        try std.testing.expectEqualDeep(result, try p.tryCommandResult(2, 2, "reject", &sink));
         try std.testing.expectEqual(2, watch.applications);
         const applied_cut = try sink.raftReturnAppliedCut(group_id, 48);
         try std.testing.expectEqual(@as(u64, 2), applied_cut.index);
