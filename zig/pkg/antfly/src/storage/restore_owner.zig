@@ -41,6 +41,10 @@ pub const Environment = struct {
     cache_path: []const u8,
     source_byte_budget: usize = @import("../api/restore_materialization.zig").chunk_bytes,
     proposer: Proposer,
+    /// The target stays at its current address until it is closed. A hidden
+    /// restore owner never starts the workers that set `stable_address`, so
+    /// its caller must say so for the decoder to be kept between pages.
+    target_at_final_address: bool = false,
 
     fn sourceLocation(self: Environment) SourceLocation {
         return .{ .io = self.io, .runtime = self.runtime, .cache_path = self.cache_path };
@@ -888,7 +892,7 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
                     };
                     decoder.* = try openSourceDecoder(target.alloc, env, target, input, protection, env.cache_path, &directory_owner);
                     opened = true;
-                    if (!try cache.installLocked(target.alloc, env.io, env.runtime, target.core.index_manager.resource_manager, cache_key, decoder, directory_owner, target.stable_address)) {
+                    if (!try cache.installLocked(target.alloc, env.io, env.runtime, target.core.index_manager.resource_manager, cache_key, decoder, directory_owner, target.stable_address or env.target_at_final_address)) {
                         // No idle timer on this stable owner: preserve bounded
                         // lease lifetime by using the verified decoder once.
                         // Keep it alive through Raft proposal: prepared batch
@@ -1911,8 +1915,12 @@ fn testInterruptedRelease(alloc: std.mem.Allocator, env: Environment, target: *d
     const spool = @import("../api/restore_spool.zig");
     var scoped_owner: [64]u8 = undefined;
     const key = restoreSpoolKey(target, scope, &scoped_owner) orelse return error.TestUnexpectedResult;
+    // Retired files are deleted inline, so their absence can be asserted.
+    var inline_runtime = try db.background_runtime.BackendRuntime.init(alloc, .{ .backend = .manual, .filesystem_io = env.io });
+    defer inline_runtime.deinit();
     for ([_]bool{ true, false }) |prepared| {
         var work = env.sourceLocation();
+        work.runtime = &inline_runtime;
         const root = try std.fmt.allocPrint(alloc, "{s}.release-{s}", .{ env.cache_path, if (prepared) "prepared" else "committed" });
         defer alloc.free(root);
         work.cache_path = root;
@@ -1924,7 +1932,7 @@ fn testInterruptedRelease(alloc: std.mem.Allocator, env: Environment, target: *d
             try source.file.sync(env.io);
         }
         const retired = interrupted: {
-            var transition = try generation.beginProcessExclusiveWithRuntimeAndIo(root, env.runtime, env.io);
+            var transition = try generation.beginProcessExclusiveWithRuntimeAndIo(root, work.runtime, env.io);
             defer transition.deinit();
             var candidate = try transition.beginStaging();
             defer candidate.deinit();
@@ -2258,8 +2266,11 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     defer alloc.free(target_path);
     const cache_path = try std.fmt.allocPrint(alloc, "{s}/decoder", .{root});
     defer alloc.free(cache_path);
-    var runtime = try db.background_runtime.BackendRuntime.init(alloc, .{ .backend = .manual, .filesystem_io = std.testing.io });
+    var runtime = try db.background_runtime.BackendRuntime.init(alloc, .{ .backend = .io_threaded, .filesystem_io = std.testing.io });
     defer runtime.deinit();
+    // The decoder is kept between pages only with a manager and an idle timer.
+    var resources = @import("antfly_local_sources").storage_resource_manager.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
     const source_namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace = .{ .table_id = 11, .shard_id = 101, .range_id = 101 };
     const target_namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace = .{ .table_id = 12, .shard_id = 102, .range_id = 102 };
     const keyring_path = try std.fs.path.join(alloc, &.{ root, "keys.json" });
@@ -2396,7 +2407,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     defer integrity.deinit(alloc);
     var artifact_digest: [32]u8 = undefined;
     _ = try std.fmt.hexToBytes(&artifact_digest, integrity.sha256);
-    var target_options: db.OpenOptions = .{ .backend_runtime = &runtime, .identity_namespace = target_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false };
+    var target_options: db.OpenOptions = .{ .backend_runtime = &runtime, .resource_manager = &resources, .identity_namespace = target_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false };
     if (encrypted) target_options.primary_backend.lsm.directory_key = .{ .io = std.testing.io, .provider = target_keys.provider(), .owner = "destination-primary", .index_format = .graph };
     var target = try db.DB.open(alloc, target_path, target_options);
     var target_open = true;
@@ -2432,7 +2443,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         }
     };
     var apply: Apply = .{ .target = &target };
-    const env: Environment = .{ .io = std.testing.io, .runtime = &runtime, .location_options = .{ .filesystem_io = std.testing.io }, .cache_path = cache_path, .proposer = .{ .ptr = &apply, .propose = Apply.propose } };
+    const env: Environment = .{ .target_at_final_address = true, .io = std.testing.io, .runtime = &runtime, .location_options = .{ .filesystem_io = std.testing.io }, .cache_path = cache_path, .proposer = .{ .ptr = &apply, .propose = Apply.propose } };
     var artifact: metadata_staging.SourceArtifact = .{ .target_group_id = 102, .source_namespace = source_namespace, .format = if (portable) .portable else .native, .snapshot_path = if (portable) "source.afb" else "source.snapshots/source-image", .artifact_size_bytes = integrity.size_bytes, .artifact_sha256 = artifact_digest, .cohort_seal = seal };
     if (repository) {
         var source_schema_digest: [32]u8 = undefined;
@@ -2682,6 +2693,8 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     // The request arena is gone before the next cached page; only the
     // resident target allocator may own the decoder and its cache key.
     try std.testing.expectEqual(@as(u64, 1), first.rows);
+    // Like a hidden restore owner, this target never started its workers.
+    try std.testing.expect(!target.stable_address);
     const pinned_decoder = target.restore_decoder_cache.decoder orelse return error.TestUnexpectedResult;
     if (embedding_key) |key| {
         const recovered = try pinned_decoder.core.store.get(alloc, key);

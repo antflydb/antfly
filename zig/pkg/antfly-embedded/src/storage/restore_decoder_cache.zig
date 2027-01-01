@@ -110,11 +110,11 @@ pub const Cache = struct {
     /// Ownership of decoder transfers only after the path allocation succeeds.
     pub fn installLocked(self: *Cache, alloc: std.mem.Allocator, io: std.Io, runtime: *Runtime, manager: ?*ResourceManager, key: Key, decoder: *DB, directory_owner: ?[]u8, stable_address: bool) !bool {
         if (self.retiring) return false;
-        if (!stable_address and !builtin.is_test) return false;
+        if (!stable_address) return false;
         // A stable owner needs both independent retirement paths before it
         // reserves a process-wide slot. Without a memory manager it must use
         // the caller's one-shot decoder, not park an idle timer forever.
-        if (stable_address and manager == null) return false;
+        if (manager == null) return false;
         const new_slot = !self.slot_owned;
         if (new_slot and !reserveSlot()) return false;
         var slot_transferred = !new_slot;
@@ -127,13 +127,13 @@ pub const Cache = struct {
         // when a timer can retire it without another restore request. If the
         // scheduler is unavailable, the caller uses this decoder for one page
         // and closes it; cache failure must not fail the restore itself.
-        if (stable_address and self.idle_handle == null) {
+        if (self.idle_handle == null) {
             const scheduler = runtime.maintenanceScheduler() catch return false;
             self.idle_handle = scheduler.register(self, idleStep) catch return false;
             self.slot_owned = true;
             slot_transferred = true;
         }
-        if (stable_address and self.reclaimer == 0) {
+        if (self.reclaimer == 0) {
             // A transient registration failure keeps the already bounded
             // timer/slot for a later retry. Joining its callback while the
             // owner mutex is held would deadlock; retire() joins it safely.
@@ -151,8 +151,7 @@ pub const Cache = struct {
         self.slot_owned = true;
         slot_transferred = true;
         self.touchLocked(io);
-        // Registrations retain this address. Stack-opened test/embedded DBs
-        // still use the cache but evict lazily or on close, never via a timer.
+        // Registrations retain this address, so movable owners were refused above.
         runtime.wakeMaintenance(self);
         return true;
     }
@@ -314,6 +313,7 @@ test "restore decoder stable owner without resource manager uses no resident slo
         .path = "/published/source",
     };
     try std.testing.expect(!(try cache.installLocked(std.testing.allocator, std.testing.io, &runtime, null, key, &decoder, null, true)));
+    try std.testing.expect(!(try cache.installLocked(std.testing.allocator, std.testing.io, &runtime, null, key, &decoder, null, false)));
     try std.testing.expectEqual(baseline, residentDecoderCount());
     try std.testing.expect(!cache.slot_owned);
     try std.testing.expect(cache.idle_handle == null);
