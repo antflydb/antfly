@@ -5613,11 +5613,6 @@ pub fn videoPreparationContext(session: Session, prepare: bool) !struct { io: ?s
 /// of one transcription. Holds the compute backend (and on shared GPU
 /// backends its execution lease) and the session's execution gate, so it
 /// serializes with other users of the model exactly like `Session.run`.
-/// The model plan cache's name for a Whisper decoder's plan.
-fn whisperDecoderPlanKey() u64 {
-    return plan_mod.key("whisper-decoder", &.{});
-}
-
 /// The model's plan cache for a Whisper decoder on `session`; null for a
 /// session that is not an architecture session.
 fn whisperPlanCache(session: Session) ?*plan_mod.Cache {
@@ -5755,32 +5750,14 @@ pub const WhisperNativeDecoder = struct {
                 self.plan_off = true;
                 return null;
             }
-            var options = plan_mod.optionsFor(&self.cb.backend);
-            options.adopt_foreign = true;
+            const options = whisper_arch.decoderPlanOptions(&self.cb.backend);
             const made = if (self.plan_cache) |cache|
-                try cache.checkout(whisperDecoderPlanKey(), self.cb.backend, options)
+                try cache.checkout(whisper_arch.decoderPlanKey(), self.cb.backend, options)
             else
                 try plan_mod.PlanCompute.create(self.allocator, self.cb.backend, options);
             self.plan = made;
             break :made made;
         };
-        var forward = plan.backend();
-        forward.execution_control = self.cb.backend.execution_control;
-        // One plan per step width and kind of choice: the cache position and
-        // live length vary from step to step as inputs, not as part of the
-        // key. The choice's fixed operands (how many ids are suppressed,
-        // whether the no-speech probe is read) change only at the first
-        // free token, which gets its own plan instead of re-recording the
-        // steady one.
-        // A pipelined step embeds the token a previous step left in one of
-        // two device slots, alternating: one plan per slot. A device-drawn
-        // (sampled) choice records other calls than a greedy one.
-        const choice: [4]usize = switch (output) {
-            .stats => |request| .{ 1 + @as(usize, request.params.suppress_count), request.params.probe_id, request.params.ts_begin, @intFromBool(request.params.mode != 0) },
-            .pipelined => |request| .{ 1 + @as(usize, request.params.suppress_count), request.params.probe_id, request.params.ts_begin, if (request.device_token_slot) |slot| 2 + slot else 1 },
-            else => .{ 0, 0, 0, 0 },
-        };
-        const key = plan_mod.key("whisper-step", &.{ tokens.len, choice[0], choice[1], choice[2], choice[3] });
         // The pipelined step's frame: the plan's segments encode into it
         // (a plan opens no frame of its own inside an active one), and the
         // caller submits it once the step before has been awaited.
@@ -5799,44 +5776,7 @@ pub const WhisperNativeDecoder = struct {
         const parallel_rows = frame != null and whisper_arch.whisperMetalParallelRowKernels();
         if (parallel_rows) self.cb.backend.decoderRuntimeSetParallelRowKernels(true);
         defer if (parallel_rows) self.cb.backend.decoderRuntimeSetParallelRowKernels(false);
-        var step_output = output;
-        switch (step_output) {
-            .pipelined => |*request| request.planned = true,
-            .stats => |*request| request.planned = true,
-            else => {},
-        }
-        // A forward that diverged from its key's recording (a backend that
-        // declined a call it answered before) runs once more, unguided: the
-        // rows it wrote are the rows the rerun writes again.
-        const start_positions = self.cache.positions;
-        var attempt: usize = 0;
-        const result = while (true) : (attempt += 1) {
-            self.cache.positions = start_positions;
-            // A single token after the prompt is a decode step: the backend
-            // reads its cache row and live length from the device, so one
-            // recording relaunches for every step.
-            if (tokens.len == 1 and start_positions != 0)
-                plan.beginStep(key, start_positions, start_positions + 1)
-            else
-                plan.beginDynamic(key, &.{ start_positions, start_positions + tokens.len });
-            const value = whisper_arch.decoderStepCachedWithWorkspace(&forward, self.allocator, self.config, tokens, &self.cache, step_output, workspace) catch |err| {
-                plan.abandon();
-                if (err == error.PlanDiverged and output != .pipelined and attempt == 0) continue;
-                // A pipelined step the backend could not encode fails as
-                // the eager step's declined lookahead does.
-                if (output == .pipelined and err == error.PlanDiverged) return error.UnsupportedOperation;
-                return err;
-            };
-            plan.end() catch |err| {
-                if (value == .logits) self.allocator.free(value.logits);
-                if (err == error.PlanDiverged and output != .pipelined and attempt == 0) continue;
-                // A choice the backend declined when its write ran fails the
-                // step as the eager step's declined choice does.
-                if (output == .pipelined and err == error.PlanDiverged) return error.UnsupportedOperation;
-                return err;
-            };
-            break value;
-        };
+        const result = try whisper_arch.plannedStepCached(plan, &self.cb.backend, self.allocator, self.config, tokens, &self.cache, output, workspace);
         if (output == .stats and result == .encoded) {
             // A sampled choice the device made in the plan's frame.
             var stats: ops.WhisperLogitsStatsRaw = undefined;
@@ -5950,7 +5890,7 @@ pub const WhisperNativeDecoder = struct {
         // The plan owns none of the cache: it only held foreign handles.
         if (self.plan) |plan| {
             if (plan_mod.stats_requested()) plan_mod.logStats(plan);
-            if (self.plan_cache) |cache| cache.checkin(whisperDecoderPlanKey(), plan) else plan.destroy();
+            if (self.plan_cache) |cache| cache.checkin(whisper_arch.decoderPlanKey(), plan) else plan.destroy();
         }
         self.plan = null;
         var cleanup = self.receiver_cleanup;
@@ -7697,20 +7637,25 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
     if (session.backend() != .metal) return;
     const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
     if (std.meta.activeTag(owner.arch_config) != .whisper or !whisper_arch.metalPackedPrefillEnabled()) return;
-    const policy = session.run_admission orelse return;
-    const model = session.model_lifetime orelse return;
-    const pin = model.retainAdmissionDomain(policy.controller) orelse return;
-    defer pin.release();
     if (comptime !built.has(.whisper)) return built.notBuilt(.whisper);
     const config = owner.arch_config.whisper;
     var receiver = try getComputeBackendWithControl(session, owner.allocator, control);
     defer receiver.deinit();
+    // The decoder's model slots are published for every session, admitted
+    // or not: without them each window copies the decoder's projections
+    // into request slots (on small, the 24 FFN matrices and the token head:
+    // 370 MB of F32 uploads a window) instead of aliasing the model's copy.
     const slots = try owner.allocator.alloc([3]usize, config.decoder_layers);
     defer owner.allocator.free(slots);
     const published = try whisper_arch.PreparedDecoderWeights.prepareModelQkvSlots(&receiver.backend, owner.allocator, config.d_model, slots);
     if (!platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_MODEL_SCHEDULE_SLOTS"))
         _ = try whisper_arch.PreparedDecoderWeights.prepareModelScheduleSlots(&receiver.backend, owner.allocator, config);
     if (published == 0) return;
+    // The Q/K/V packs below are leased against the model's admission domain.
+    const policy = session.run_admission orelse return;
+    const model = session.model_lifetime orelse return;
+    const pin = model.retainAdmissionDomain(policy.controller) orelse return;
+    defer pin.release();
     const Metal = @import("../ops/metal_compute.zig").MetalCompute;
     // A float16 checkpoint's triples are float16 slots: their pack is made
     // now and is the three weights' only device copy.
@@ -9409,13 +9354,15 @@ fn planSafe(self: *const ArchSession) bool {
     return planSafeByDefault(self);
 }
 
-/// Qwen3 and Qwen3-VL generative rerankers score through a plan on Metal
-/// and CUDA by default, with regions hidden: the yes/no forward takes its
-/// fast paths through backend rewrites, not the decoder region frame
-/// (docs/design/inference/plan-execution.md, "Qwen3 rerankers on plans").
+/// Qwen3 and Qwen3-VL generative rerankers score through a plan on Metal,
+/// CUDA and native by default, with regions hidden: the yes/no forward takes
+/// its fast paths through backend rewrites, not the decoder region frame
+/// (docs/design/inference/plan-execution.md, "Qwen3 rerankers on plans";
+/// native scores identically at the eager forward's time, "Qwen3-Reranker on
+/// native plans").
 fn qwen3RerankerPlanned(self: *const ArchSession) bool {
     if (self.task != .classifier) return false;
-    if (self.backend_type != .metal and self.backend_type != .cuda) return false;
+    if (self.backend_type != .metal and self.backend_type != .cuda and self.backend_type != .native) return false;
     return switch (self.arch_config) {
         .gpt => |cfg| isQwen3GenerativeRerankerFamily(cfg.family),
         else => false,
@@ -9480,6 +9427,8 @@ fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
     };
     if (qwen3RerankerPlanned(self)) {
         if (try runReranker(self, cb, allocator, inputs, cache)) |result| return result;
+        // Native has no unplanned reranker forward to fall back to.
+        if (self.backend_type == .native) return error.UnsupportedOperation;
         self.plans_unsupported.store(true, .monotonic);
         return null;
     }
@@ -9937,8 +9886,13 @@ fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.
             const seq_len: usize = @intCast(input_ids_tensor.shape[1]);
             const input_ids = input_ids_tensor.asInt64();
 
-            if (self.task == .classifier and isQwen3GenerativeRerankerFamily(cfg.family))
+            if (self.task == .classifier and isQwen3GenerativeRerankerFamily(cfg.family)) {
+                // Native scores only through the plan (`runPlannedDispatch`):
+                // its unplanned forward was deleted once the plan matched it
+                // (plan-execution.md, "Native CPU kernels, round 9").
+                if (self.backend_type == .native) return error.UnsupportedOperation;
                 return (try runReranker(self, cb, allocator, inputs, null)) orelse error.UnsupportedOperation;
+            }
 
             const H = cfg.hidden_size;
             const shape = [_]i64{ @intCast(batch), @intCast(seq_len), @intCast(H) };
@@ -10010,17 +9964,7 @@ fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.
             defer allocator.free(encoder_mask);
             @memset(encoder_mask, 1);
 
-            const logits = try whisper_arch.decoderForward(
-                cb,
-                allocator,
-                cfg,
-                input_ids_tensor.asInt64(),
-                encoder_hidden,
-                encoder_mask,
-                batch,
-                dec_seq,
-                enc_seq,
-            );
+            const logits = (try whisper_arch.plannedDecoderLogits(cb, try planCache(self), allocator, cfg, input_ids_tensor.asInt64(), encoder_hidden, encoder_mask, batch, dec_seq, enc_seq)) orelse return error.PlanUnsupportedOp;
             defer allocator.free(logits);
 
             const shape = [_]i64{ @intCast(batch), @intCast(dec_seq), @intCast(cfg.vocab_size) };
@@ -12717,6 +12661,41 @@ test "Whisper host encoder output runs the resident encoder's plan and matches i
         try std.testing.expectEqualSlices(i64, &.{ 1, 2, whisper_fixture.config.d_model }, host[0].shape);
         try std.testing.expectEqual(want.len, host[0].asFloat32().len);
         for (want, host[0].asFloat32()) |x, y| try std.testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "Whisper raw decoder inputs run through the model's plan and match the direct decoder forward" {
+    try built.skipUnlessPayload(.whisper);
+    const a = std.testing.allocator;
+    const session = try IncrementalFixture.session(a);
+    defer session.close();
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    const config = self.arch_config.whisper;
+    const ids = [_]i64{ 0, 1, 2 };
+    const hidden = [_]f32{ 0.2, 0.4, -0.1, 0.7, 0.5, 0.6, -0.2, 0.3 };
+    var inputs = [_]Tensor{
+        try Tensor.initInt64(a, "input_ids", &.{ 1, ids.len }, &ids),
+        try Tensor.initFloat32(a, "encoder_hidden_states", &.{ 1, 2, config.d_model }, &hidden),
+    };
+    defer for (&inputs) |*tensor| tensor.deinit();
+    // The direct forward on the session's own backend is the reference.
+    var reference = try makeComputeBackend(self, a, null);
+    defer reference.deinit();
+    const encoder = try reference.fromFloat32Shape(&hidden, &.{ 1, 2, @intCast(config.d_model) });
+    defer reference.free(encoder);
+    const want = try whisper_arch.decoderForward(&reference, a, config, &ids, encoder, &.{ 1, 1 }, 1, ids.len, 2);
+    defer a.free(want);
+    for (0..2) |round| {
+        const outputs = try session.run(&inputs, a);
+        defer a.free(outputs);
+        defer for (outputs) |*tensor| tensor.deinit();
+        const cache = self.plan_cache orelse return error.TestUnexpectedResult;
+        // The second request checks the first request's plan out again.
+        if (round == 1) try std.testing.expect(cache.stats.hits >= 1);
+        try std.testing.expectEqual(@as(usize, 1), outputs.len);
+        try std.testing.expectEqualSlices(i64, &.{ 1, ids.len, config.vocab_size }, outputs[0].shape);
+        try std.testing.expectEqual(want.len, outputs[0].asFloat32().len);
+        for (want, outputs[0].asFloat32()) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-5);
     }
 }
 

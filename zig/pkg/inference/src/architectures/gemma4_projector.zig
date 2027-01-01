@@ -9890,6 +9890,9 @@ fn loadProjectorLinearWeight(
             }
         }
     }
+    if (cb.kind() == .native and (std.mem.startsWith(u8, name, "v.blk.") or std.mem.eql(u8, name, "mm.input_projection.weight"))) {
+        if (source.gguf) |gguf| if (try borrowNativeTowerMatrix(cb, allocator, gguf, name, in_dim, out_dim)) |borrowed| return borrowed;
+    }
     var tensor = try loadTensorF32(store, name);
     defer tensor.deinit();
     if (tensor.shape.len != 2) return error.InvalidTensorShape;
@@ -9906,6 +9909,23 @@ fn loadProjectorLinearWeight(
         return cb.fromFloat32Shape(transposed, &shape);
     }
     return error.InvalidTensorShape;
+}
+
+/// A native tower matrix stored as F16 or BF16 `[out, in]` in the mapped
+/// GGUF, bound in place: the native linear widens it in bounded blocks per
+/// call (`linearNoBiasSourceTensorWithWorkspace`), so a tower holding every
+/// layer holds no F32 copy. Null when the file's extent is not mapped or
+/// not in that layout.
+fn borrowNativeTowerMatrix(cb: *const ComputeBackend, allocator: std.mem.Allocator, gguf: *tensor_store_mod.GgufStore, name: []const u8, in_dim: usize, out_dim: usize) !?CT {
+    const tensors = gguf.tensorStore();
+    var ref = tensors.describeTensor(allocator, name) catch return null;
+    defer ref.deinit(allocator);
+    const mapped = tensors.mappedGgufDense(&ref) orelse return null;
+    if (mapped.dtype != .bf16 and mapped.dtype != .f16) return null;
+    if (!std.mem.eql(u64, mapped.dimensions, &.{ in_dim, out_dim })) return null;
+    const shape = try allocator.dupe(i64, &.{ @intCast(out_dim), @intCast(in_dim) });
+    const native: *@import("../ops/native_compute.zig").NativeCompute = @ptrCast(@alignCast(cb.ptr));
+    return try native.importOwnedStaticTensor(.{ .data = @constCast(mapped.payload), .dtype = mapped.dtype, .shape = shape, .name = mapped.name, .allocator = allocator, .owns_data = false, .owns_shape = true, .mmap_source_bytes = mapped.mapping });
 }
 
 fn loadOptionalTensorF32(store: anytype, name: []const u8) !?LoadedF32 {
@@ -14600,9 +14620,7 @@ fn unitNormWeight(cb: *const ComputeBackend, allocator: std.mem.Allocator, dim: 
 }
 
 /// The Gemma 4 tower's weights as the shared block's RMS sandwich layers,
-/// loaded on the store's backend: every layer up front for a plan, or one
-/// at a time (`layers` empty) where each layer's converted weights are a
-/// request-owned copy (native), which `ProjectorWeights` releases after it.
+/// every layer loaded up front on the store's backend.
 const SandwichTowerWeights = struct {
     layers: []vision_encoder.SandwichLayer,
     unit_norm: CT,
@@ -14630,7 +14648,7 @@ const SandwichTowerWeights = struct {
         };
     }
 
-    fn load(store: *ProjectorWeights, allocator: std.mem.Allocator, cfg: Config, all_layers: bool) !SandwichTowerWeights {
+    fn load(store: *ProjectorWeights, allocator: std.mem.Allocator, cfg: Config) !SandwichTowerWeights {
         const cb = store.cb;
         // A CUDA store keeps the head norm's ones beside its weights (the
         // key `unitNormWeight` uses is EmbeddingGemma 2's), so a replayed
@@ -14646,13 +14664,13 @@ const SandwichTowerWeights = struct {
             break :unit try store.publishCudaWeight(key, try deviceResidentFromFloat32(cb, ones, &.{@intCast(dim)}));
         };
         errdefer cb.free(unit_norm);
-        const layers = try allocator.alloc(vision_encoder.SandwichLayer, if (all_layers) cfg.block_count else 0);
+        const layers = try allocator.alloc(vision_encoder.SandwichLayer, cfg.block_count);
         errdefer allocator.free(layers);
         for (layers, 0..) |*l, index| {
             try cb.checkExecutionControl();
             l.* = try layer(store, allocator, cfg, unit_norm, index);
         }
-        const projection = if (all_layers) try projectorLinearWeightCt(cb, allocator, store, "mm.input_projection.weight", cfg.vision_hidden, cfg.text_hidden) else undefined;
+        const projection = try projectorLinearWeightCt(cb, allocator, store, "mm.input_projection.weight", cfg.vision_hidden, cfg.text_hidden);
         return .{ .layers = layers, .unit_norm = unit_norm, .projection = projection };
     }
 
@@ -14822,19 +14840,7 @@ fn sandwichTowerForward(cb: *const ComputeBackend, allocator: std.mem.Allocator,
         },
         .shape = .{ .rows = @intCast(rows), .grid_x = @intCast(geometry.grid_x), .grid_y = @intCast(geometry.grid_y), .images = @intCast(batch) },
     };
-    const encoded = if (weights.layers.len != 0) try e.sandwichLayers(input.positioned, weights.layers) else encoded: {
-        var h = input.positioned;
-        errdefer if (h != input.positioned) cb.free(h);
-        for (0..cfg.block_count) |index| {
-            try cb.checkExecutionControl();
-            const l = try SandwichTowerWeights.layer(store, allocator, cfg, weights.unit_norm, index);
-            const next = try e.sandwichLayer(h, &l);
-            if (h != input.positioned) cb.free(h);
-            h = next;
-            store.releaseCompletedNativeLayer();
-        }
-        break :encoded h;
-    };
+    const encoded = try e.sandwichLayers(input.positioned, weights.layers);
     const standardized = blk: {
         defer if (encoded != input.positioned) cb.free(encoded);
         if (input.pool) |pool| break :blk try towerSpatialPool(cb, allocator, store, encoded, cfg, geometry, batch, pool);
@@ -14847,8 +14853,7 @@ fn sandwichTowerForward(cb: *const ComputeBackend, allocator: std.mem.Allocator,
     else
         try rmsNormNoScaleCt(cb, allocator, standardized, tokens, cfg.vision_hidden, cfg.layer_norm_eps);
     defer cb.free(normed);
-    const projection = if (weights.layers.len != 0) weights.projection else try projectorLinearWeightCt(cb, allocator, store, "mm.input_projection.weight", cfg.vision_hidden, cfg.text_hidden);
-    return cb.linearNoBias(normed, projection, tokens, cfg.vision_hidden, cfg.text_hidden);
+    return cb.linearNoBias(normed, weights.projection, tokens, cfg.vision_hidden, cfg.text_hidden);
 }
 
 /// The process-wide tower and audio plan caches' heap: a plan allocates a
@@ -14873,12 +14878,12 @@ fn sandwichTowerPlans() *plan_mod.Cache {
 /// (consumed), projected tokens `[batch * tokens, text_hidden]` out.
 fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize) !ResidentImage {
     defer cb.free(positioned);
-    // Native runs the ops eagerly, one layer's converted weights at a time:
-    // planned it was 2.0 against 1.9 s for a 280-token E2B image on an M4 Max
-    // CPU, the same tokens (plan-execution.md, "Gemma 4 E2B and E4B on
-    // native plans").
-    const planned = plan_mod.requested() and cb.kind() != .native;
-    var weights = try SandwichTowerWeights.load(store, allocator, cfg, planned);
+    // Native holds every layer too: its matrices are the mapped file's BF16
+    // or F16 extents (`borrowNativeTowerMatrix`), widened in bounded blocks
+    // per call, so the whole tower costs no F32 copy (plan-execution.md,
+    // "Native CPU kernels, round 9").
+    const planned = plan_mod.requested();
+    var weights = try SandwichTowerWeights.load(store, allocator, cfg);
     defer weights.deinit(cb, allocator);
     var pool: ?TowerPool = if (planned) try TowerPool.load(store, allocator, cfg, geometry, batch) else null;
     defer if (pool) |*value| value.deinit(cb, allocator);

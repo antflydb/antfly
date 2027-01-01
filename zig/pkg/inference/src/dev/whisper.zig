@@ -14,12 +14,16 @@
 // limitations under the License.
 
 //! `whisper transcribe --model <dir> <audio>`: Whisper transcription through
-//! the architecture session (encoder and decoder on one backend).
+//! the architecture session (encoder and decoder on one backend). Audio of
+//! any length takes the server's windowed route (`transcribeLong`): clips
+//! longer than one window are cut at pauses and decoded window by window.
 
 const std = @import("std");
 const direct = @import("direct.zig");
 const session_factory = @import("../architectures/session_factory.zig");
 const transcription = @import("../pipelines/transcription.zig");
+const long_transcription = @import("../pipelines/long_transcription.zig");
+const audio_mod = @import("../pipelines/audio.zig");
 const whisper_prompt = @import("../pipelines/whisper_prompt.zig");
 const c_file = @import("../util/c_file.zig");
 
@@ -34,6 +38,8 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) a
     defer allocator.free(audio);
     const model = try direct.Model.open(allocator, io, args.model, common.backend);
     defer model.deinit();
+    // The server's resident preparation (the decoder's model slots on Metal).
+    try model.session.prepareResident(.{ .io = io, .native_call_policy = .in_process });
     const config = session_factory.getWhisperConfig(model.session) orelse return error.InvalidModelForTranscription;
     var prompt = try whisper_prompt.PromptCache.init(allocator, args.model, model.tokenizer());
     defer prompt.deinit();
@@ -55,10 +61,12 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) a
     std.debug.print("whisper: backend={s} load_ms={d:.1}\n", .{ @tagName(model.session.backend()), @as(f64, @floatFromInt(model.load_ns)) / std.time.ns_per_ms });
     for (0..common.repeat) |pass| {
         const started = std.Io.Clock.awake.now(io);
-        var result = try pipeline.transcribe(audio);
+        var decoded = try audio_mod.decodeBounded(allocator, audio, .{}, audio_mod.default_decode_working_bytes);
+        defer decoded.deinit();
+        var result = try long_transcription.transcribeLong(allocator, &pipeline, decoded.samples, decoded.sample_rate, .{});
         defer result.deinit();
         const t = result.timing;
-        std.debug.print("whisper: pass={d} transcribe_ms={d:.2} mel_ms={d:.2} encoder_ms={d:.2} setup_ms={d:.2} prefill_ms={d:.2} decode_ms={d:.2} steps={d} language={s}\n", .{
+        std.debug.print("whisper: pass={d} transcribe_ms={d:.2} mel_ms={d:.2} encoder_ms={d:.2} setup_ms={d:.2} prefill_ms={d:.2} decode_ms={d:.2} steps={d} windows={d} language={s}\n", .{
             pass,
             direct.elapsedMs(io, started),
             @as(f64, @floatFromInt(t.mel_ns)) / 1e6,
@@ -67,6 +75,7 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) a
             @as(f64, @floatFromInt(t.prefill_ns)) / 1e6,
             @as(f64, @floatFromInt(t.decode_ns)) / 1e6,
             t.decode_steps,
+            result.windows,
             result.language orelse "-",
         });
         if (pass == 0) std.debug.print("text: {s}\n", .{result.text});

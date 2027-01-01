@@ -24760,6 +24760,271 @@ failed.
 - O(1) pin membership (pinning scans the weight map at record time).
 
 
+## Whisper sizes against whisper.cpp on plans, and the browser decoder, 2026-12-31
+
+Branch `plan-2106-whisper-sizes` (plan-2106 92a2d799aa, plan-2106 e1b8a8a8db merged in). Follows "Whisper
+encoder callers on the plan" above, whose "Not done" listed the browser
+decoder and the wasm test outside CI.
+
+### Browser decoder on plans
+
+- **`whisper_decode`** (raw decoder over whole prefixes) runs
+  `whisper_arch.plannedDecoderLogits`: the decoder forward
+  (`decoderForwardTensor`) through a plan from the model's plan cache, one
+  per `[batch, rows, encoder rows]`, with the encoder states entering as a
+  foreign input. The session's raw decoder branch (`archDispatch`, decoder
+  inputs) takes the same route. `decoderForward` (host logits) is left as
+  the tests' reference only, like `encoderForwardTensor`.
+- **Cached steps** (`whisper_request_step`) run
+  `whisper_arch.plannedStepCached`: the keyed plan forward, beginStep /
+  beginDynamic and the one unguided rerun after a divergence, moved out of
+  `WhisperNativeDecoder.plannedStep` so the server's decoder and the
+  browser share it. A request checks a decoder plan out of the model's plan
+  cache at `whisper_request_create` (which refuses a cache without
+  preallocated rows, `PlanUnsupportedOp`) and back in when it is freed or the
+  model unloads (`Model.freeWhisperRequest`). No direct decoder call is left
+  in `web/whisper_api.zig`.
+- **CI.** `web/test-whisper-wasm.mjs` builds a small random checkpoint in
+  the real tensor layout (d_model 128, two 64-wide heads, two encoder and
+  two decoder layers, no K bias) when `WHISPER_MODEL` is unset and no
+  `models/openai/whisper-tiny` is present, so it needs no download. It runs
+  in the `zig-base / wasm` job after the wasm32 ABI test.
+
+Tests: new "Whisper raw decoder inputs run through the model's plan and
+match the direct decoder forward" (native fixture: the session's raw decoder
+route hits the model plan cache on the second request and agrees with the
+direct forward within 1e-5). `test-whisper-wasm.mjs` passes on the synthetic
+checkpoint and on whisper-tiny (glowworm, node 22).
+
+### How the sizes were measured
+
+Warm servers over HTTP, as the 2026-12-24 to 12-28 sections did: our
+`antfly-inference-dev run` (ReleaseFast, c9e9f8a3c4, the model preloaded)
+against whisper.cpp v1.9.6 `whisper-server` (`-fa -bs 1 -bo 1`, `-t 4`,
+the ggml F16 build of the same size), both up at once, requests
+alternating order per trial, greedy, English. Clips: `mixlen_10s` (9.6 s),
+`speech_30s` (29.4 s) and `speech_600s` (595 s, 23 windows). whisper.cpp
+takes clips up to 30 s with `no_timestamps`/`no_context` and the long one
+with both (without timestamps it drops each window's tail). Medians of 8, 6
+and 3 trials after a warmup. Peak memory: the worker process's lifetime
+peak physical footprint (Metal, `vmmap -summary`) against whisper-server's.
+Transcripts are scored against HF transformers 5.25 (float32 on CUDA,
+greedy, English; long-form `generate` with timestamps past 30 s) and, for
+the speech clips, the script the audio was read from. Every number is the
+plan path (the encoder and decoder run only on plans on every backend).
+
+All eight checkpoints in the shared store: tiny, base, base.en, small,
+medium and large-v2 are F32 safetensors; large-v3 and large-v3-turbo F16.
+whisper.cpp's ggml builds are F16 for all of them.
+
+### Metal (stinkbug M4 Max), ms, peak footprint
+
+| Size | 10 s ours / whisper.cpp | 30 s | 600 s | Peak ours / whisper.cpp |
+|---|---|---|---|---|
+| tiny | 31.9 / 52.7 | 61.8 / 119.7 | 1,193 / 2,611 | 476 / 555 MB |
+| base | 41.5 / 53.5 | 99.1 / 165.8 | 1,894 / 3,627 | 553 / 637 MB |
+| base.en | 52.1 / 75.4 | 98.8 / 170.6 | 1,871 / 3,613 | 581 / 604 MB |
+| small | 135.6 / 167.5 | 237.4 / 350.4 | 4,719 / 7,440 | 925 MB / 1.0 GB |
+| medium | 363.9 / 412.7 | 610.5 / 810.7 | 12,106 / 16,834 | 2.0 / 2.1 GB |
+| large-v3-turbo | 320.1 / 341.6 | 410.5 / 466.9 | 8,690 / 11,807 | 2.1 / 2.1 GB |
+| large-v2 | 681.0 / 710.4 | 1,134 / 1,360 | 22,670 / 29,953 | 3.7 / 3.7 GB |
+| large-v3 | 604.4 / 711.9 | 1,006 / 1,283 | 21,051 / 30,229 | 3.7 / 3.8 GB |
+
+Ahead of whisper.cpp on every size and clip, and at or under its peak
+footprint on every size. Host load was 5 to 17 on this shared host (other
+tenants' builds); the arms of a size ran interleaved in one session.
+
+### CUDA (glowworm GB10), ms
+
+One priority hold for seven sizes (tiny in an earlier one), quiet GPU and
+idle gate checked before every size, host load 4 to 7.5; whisper.cpp v1.9.6
+CUDA `whisper-server`, same flags. Device and host memory are in "Weight
+residency" below.
+
+| Size | 10 s ours / whisper.cpp | 30 s | 600 s |
+|---|---|---|---|
+| tiny | 43.1 / 44.9 | 94.7 / 121.4 | 1,863 / 2,046 |
+| base | 42.4 / 53.2 | 126.1 / 143.3 | 2,473 / 2,890 |
+| base.en | 56.9 / 73.0 | 128.7 / 152.2 | 2,408 / 2,820 |
+| small | 121.2 / 124.6 | 273.1 / 285.5 | 5,165 / 5,658 |
+| medium | 277.7 / 303.2 | 632.0 / 681.6 | 12,037 / 13,574 |
+| large-v3-turbo | 163.6 / 188.0 | 287.7 / 326.1 | 5,745 / 7,469 |
+| large-v2 | 492.1 / 537.8 | 1,125 / 1,213 | 21,138 / 25,534 |
+| large-v3 | 492.9 / 536.8 | 1,047 / 1,129 | 21,613 / 26,315 |
+
+Ahead on every cell; the thinnest margins are small at 10 s (3%) and tiny
+at 10 s (4%). Where the short clips go (`ANTFLY_INFERENCE_PROFILE_TRANSCRIPTION`,
+host clocks): the log-mel front end takes 5.6 ms at 10 s and 14 to 16 ms
+at 30 s on this ARM host for every size, against 1 to 2 ms on the M4 Max:
+a 15% share of tiny's request. The GB10 build links no system BLAS, so
+the mel took the per-frame FFT path; the audio front-end owner's GEMM path
+(merged in plan-2106 e1b8a8a8db, after these runs) cuts it: the merged tree's pruned CLI (native backend, the same host
+front end) takes 3.5 to 5.2 ms at 10 s and 8.8 to 9.0 at 30 s against
+4.85 and 13.1 before, transcripts unchanged; the device front end is the
+owner's next step.
+The encoder's host time is 5.3 to 5.8 ms for every size; its device time
+lands in the first decoder step, so per-stage device times are not
+separable from this profile. These runs are the c9e9f8a3c4 server, before
+the base.en prompt fix (so base.en's 30 s transcript is still the old one
+there) and before the K rewrite (CUDA's encoder answers `linearQkv` and
+never records the unbiased node, so CUDA is unaffected by it).
+
+### Native (glowworm GB10 CPU, 20 Arm cores), ms
+
+The default where a host has no GPU. Warm servers as above with
+`ANTFLY_INFERENCE_REQUIRED_BACKEND=native` against `whisper-server -ng -t
+20`; no GPU lock (no GPU use), host load 5.2 to 6.0 from other users, so
+these are indicative. Trials: 3 per clip, 600 s once and only for the three
+smallest sizes.
+
+| Size | 10 s ours / whisper.cpp | 30 s | 600 s |
+|---|---|---|---|
+| tiny | 642 / 1,758 | 1,052 / 3,787 | 22,427 / 81,948 |
+| base | 736 / 1,113 | 1,802 / 2,979 | 29,281 / 92,139 |
+| base.en | 877 / 1,886 | 1,279 / 5,740 | 26,675 / 99,703 |
+| small | 2,298 / 5,957 | 3,458 / 8,900 | – |
+| medium | 6,902 / 11,207 | 14,301 / 27,495 | – |
+| large-v3-turbo | 10,359 / 11,008 | 10,470 / 11,454 | – |
+| large-v2 | 11,803 / 21,157 | 16,907 / 43,080 | – |
+| large-v3 | 14,194 / 20,552 | 17,830 / 38,026 | – |
+
+Ahead everywhere; large-v3-turbo's margin is the thinnest (6% and 9%),
+its encoder being most of the request on the CPU.
+
+### Transcripts
+
+Word error after lowercasing and dropping punctuation, both runtimes' warm
+server output:
+
+- 10 s and 30 s: every size is word-for-word HF's transcript (whisper.cpp
+  too), base.en at 30 s after the prompt fix below.
+- 600 s, ours / whisper.cpp against HF: tiny 2.53 / 2.53%, base 1.73 /
+  1.93, base.en 1.60 / 1.60 (after the fix), small 1.00 / 0.93, medium
+  0.60 / 0.60, large-v3-turbo 0.27 / 0.33, large-v2 0.73 / 0.87, large-v3
+  0.33 / 0.53. Against the script: 2.4 to 4.8% for ours, 2.6 to 5.4% for
+  whisper.cpp. The long-form differences sit at window cuts and in names,
+  the same in both runtimes.
+- **base.en was decoded with the wrong prompt.** At 30 s it read "Since
+  the period of our tale" (the script's words) where HF and whisper.cpp
+  read "of Arteil". Teacher-forced on HF's tokens, HF's logits at the first
+  differing position (the fifth text token) are ' Ar' 10.245 and ' our'
+  9.692, a 0.553 margin that F16 or BF16 weights do not move. Our model code
+  (the browser runtime, F32) gives 10.251 / 9.709 (0.542) on HF's log-mel
+  and on its own (which is within 1.9e-5 of HF's), through the raw decoder
+  and through cached steps alike; adding `<|transcribe|>` after
+  `<|startoftranscript|>` flips it to -0.41, which was our output. HF's
+  base.en `tokenizer.json` lists the multilingual language tokens
+  (`<|en|>` = 50258 and the rest), so `PromptCache` took the checkpoint for
+  multilingual and prompted `<|startoftranscript|><|en|><|transcribe|>
+  <|notimestamps|>`; OpenAI and HF prompt an English-only model with
+  `<|startoftranscript|><|notimestamps|>`. Fix: `is_multilingual: false` in
+  the generation config, or without one OpenAI's rule (a vocabulary under
+  51,865), means no language or task slot, and the English-only fallback
+  prompt is `<|notimestamps|>` alone. After it base.en matches HF at 10 s
+  and 30 s and is level with whisper.cpp at 600 s (native backend, the
+  pruned dev CLI at 80cb40aa08). Test: "an English-only checkpoint prompts
+  without a language or task slot even when its tokenizer lists them".
+
+### Weight residency
+
+CUDA (warm server, `ANTFLY_INFERENCE_MEMORY_TRACE`): one F16 copy of every
+weight on the device (`measured_weight_bytes` exactly half of an F32 file,
+or equal to an F16 one: tiny 77 MB, base 148, medium 1,537, turbo 1,631,
+large-v2 3,100, large-v3 3,101); the F32 files stay host mappings. Peak
+device bytes against whisper.cpp's own report (model, KV and compute
+buffers), MB: tiny 145 / 225, base 249 / 318, medium 1,912 / 1,922, turbo
+1,855 / 1,876, large-v2 3,666 / 3,638, large-v3 3,669 / 3,640. Worker RSS
+622 to 748 MB against whisper-server's 486 to 494, flat across sizes (CUDA
+runtime, not weights). Device plus RSS is 5 to 8% over whisper.cpp. Both
+device figures are each runtime's own accounting without the CUDA context.
+
+Metal (buffer allocation trace): at load every weight gets one private
+"model_cache" copy, F16 for F16 files and exact-F16 for the F32 files (the
+released F32 checkpoints round-trip through F16), the file mapping staying
+clean and outside the footprint. One second copy was found: each window,
+the encoder's bias-free K projection (the only unbiased encoder linear)
+went through Metal's own `linearNoBias`, which copies the weight into a
+request slot (no dense mirror, not keyed across requests) and frees it at
+window end: 12 x 2.25 MiB F32 on small, 32 x 3.12 MiB F16 on the large
+models, about 100 MB uploaded per window. Q and V took the plan's
+`resident-linear` rule, which keeps one mirrored slot on the provider.
+
+### Fixes
+
+- **K through the resident slots.** `rewrites.forConvertedDense`: the
+  converted rules plus `resident-linear-no-bias` (a `linearNoBias` of 16 or
+  more rows through `linearSlot` with the dense mirror, no bias). Whisper's
+  planned encoder takes it; other converted forwards keep `forConverted`,
+  since a quantized weight would gain a dense mirror. CUDA's encoder
+  answers `linearQkv` and never records the unbiased node.
+- **Model slots without admission.** `prepareWhisperPackedProjections`
+  returned before publishing the decoder's model slots when the session had
+  no run admission, so such sessions (the dev CLI, any unadmitted host)
+  copied the decoder's FFN matrices and token head into request slots every
+  window: on small 24 x 9 MiB plus 152 MiB of F32 per window, with a shared
+  staging buffer for each. The slots are published for every session now;
+  only the Q/K/V pack preparation, leased against the admission domain,
+  still needs it. The dev CLI runs the session's resident preparation as
+  the server's loader does. Before this the Metal dev CLI measured a
+  different configuration from the server (small 10 s 250 ms against the
+  server's 136); the earlier sections' Metal dev-CLI numbers carry it.
+- **Dev CLI windowing.** `whisper transcribe` decoded only the first 30 s;
+  it now takes the server's windowed route (`transcribeLong`) and prints
+  the window count.
+
+### The K fix on Metal
+
+Pruned ReleaseFast dev CLIs on stinkbug, the merged head (123316b05d)
+against the same tree with the `forConvertedDense` line removed, two
+rounds interleaved with the order swapped, passes 1 to 5 of six, ms (the
+dev CLI now publishes the model slots, so it measures the server's
+configuration):
+
+| Case | before | after | encoder before / after | peak before / after |
+|---|---|---|---|---|
+| small 10 s | 130.8 | 116.2 | 54.1 / 40.0 | 841 / 857 MB |
+| small 30 s | 229.2 | 214.2 | 53.9 / 39.8 | 846 / 867 MB |
+| large-v3-turbo 10 s | 316.3 | 296.4 | 252.9 / 234.2 | 2,024 / 2,042 MB |
+| large-v3-turbo 30 s | 393.3 | 374.9 | 251.8 / 234.1 | 2,035 / 2,053 MB |
+
+Transcripts identical in every pair; decode per token unchanged (1.55 and
+1.25 ms). The K mirrors stay on the provider between requests, 16 to 21 MB
+of peak. The Metal server table above predates the fix, so its small and
+turbo rows are 14 and 19 ms a window slower than the head.
+
+### Tests
+
+New: "Whisper raw decoder inputs run through the model's plan and match the
+direct decoder forward", "an English-only checkpoint prompts without a
+language or task slot even when its tokenizer lists them".
+`web/test-whisper-wasm.mjs` passes on the synthetic checkpoint and on
+whisper-tiny. Filtered Debug runs (`Whisper`, `whisper`, `incremental`,
+`exact F16 linear scope`, `rewrite`, `English-only`, `mel`), pruned
+`-Dtest-architectures=whisper` binaries: Metal at the merged head
+(laptop M4 Max): 177 selected, 150 passed, 27 skipped; CUDA (glowworm) at
+80cb40aa08: 132 selected, 113 passed, 19 skipped, and at the merged head
+at the merged head queued in the shared lane at hand-back (glowworm `~/wsz-logs/ut4.log`). `zig build check -Dstrip=true` with and without
+`-Dcuda=true` and `scripts/check_pruned_builds.sh --jobs 2` (68 builds, 0
+failed) pass at the merged head.
+
+### Not done
+
+- The Metal 10/30/600 s table above is the c9e9f8a3c4 server, before the
+  K fix; the fix's own before/after is the dev-CLI A/B above.
+- CUDA per-stage device times (encode, decode per token) are not separable
+  from the host profile; the encoder's device time lands in the first step.
+- The log-mel front end on the GB10 host is still 3 to 4 times the M4 Max's
+  cost after the GEMM path; the planned device front end belongs to the
+  audio front-end owner.
+- base.en's CUDA and Metal server timings were taken before the prompt fix;
+  its transcript after the fix was checked on the native backend only.
+- The decoder cache's cross K/V projections (`DecodeCache.init`, once a
+  window over the encoder output) still run on the backend directly, in
+  the server and the browser alike; only the steps and the raw decoder
+  moved onto plans here.
+- Native 600 s for small and larger was not run (minutes per request on
+  the CPU); native memory was not compared.
+
 ## Gemma 4 native KV checkpoints on CUDA with planned decode, 2026-12-31
 
 Branch `plan-2106-gemmackpt` (on 9d2ebe21e0, the kvwindow fix below). On the GB10,
@@ -26293,8 +26558,8 @@ served 128 rows and more); its 1.7 ms is run-to-run spread. Device
 memory is now 2.6% under llama.cpp.
 
 E2B and E4B don't take the A4B switch (`q4_0I8TilesMinRows` was 2 for
-them already); their bit-for-bit comparison with the previous build is
-still running (below).
+them already); their logits equal the previous build's bit for bit
+(below).
 
 ### A4B images: sliding-layer image attention is settled
 
@@ -26352,11 +26617,129 @@ The same 16 short prompts, 256 positions:
 |---|---|---|---|---|
 | E2B | int8 tiles (default) | 0.04459 | 0.0190 | 245/256 |
 | E2B | llama.cpp | 0.04368 | 0.0185 | 245/256 |
+| E4B | int8 tiles (default) | 0.04413 | 0.0176 | 243/256 |
+| E4B | llama.cpp | 0.04421 | 0.0178 | 238/256 |
 
-E2B's tiles are as close to the oracle as llama.cpp, with the same top-1
-count. Still running: E4B, the vendor-GEMM arm
-(`ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0`) for both, and the previous
-build's tiles arm for the bit-for-bit check.
+| Paired difference | TVD, 95% interval | KL, 95% interval | prompts worse |
+|---|---|---|---|
+| E2B tiles − llama.cpp | +0.00091 [−0.00070, +0.00240] | +0.0005 [−0.0012, +0.0020] | 11/16 |
+| E4B tiles − llama.cpp | −0.00008 [−0.00122, +0.00106] | −0.0002 [−0.0010, +0.0005] | 7/16 |
+
+Both models' tiles are as close to the oracle as llama.cpp; E4B has five
+more top-1 agreements. The previous build's tiles arm and this head's give
+identical files at all 257 logit dumps a model (`cmp`, E2B and E4B), so
+removing the A4B tensor-core route left E2B and E4B untouched. The planned
+"vendor GEMM" arm (`ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0`) was also
+bit-identical to the default: that variable is no longer read (the field
+`q4_0_i8_tiles` has no runtime switch; its stale comment is fixed), so
+there is no vendor-GEMM arm to compare on these models.
+
+### A4B on Metal: one routed-expert schedule for both residencies
+
+Branch `plan-2106-gemma-cuda`. stinkbug (M4 Max), ReleaseFast pruned
+`gpt` dev CLI. Before is the branch's base (`ed88258e9b`).
+
+**What differed.** The resident lane (every expert resident, the
+whole-GGUF mapped buffer) and the streamed lane (2 GB budget, 8 host
+expert slots) gave different prefill logits (the 13th prompt's max
+difference 0.026) and different greedy tokens on 4 of 18 prompts at 256
+tokens. At the divergences the BF16 oracle preferred the resident token
+3 times in 4, so resident arithmetic is the reference. Verified cause: the
+whole routed-expert schedule was keyed on residency, not on what the
+model runs.
+
+- `antfly_metal_resident_experts_for`, `ANTFLY_METAL_A4B_SCHEDULE` and
+  `ANTFLY_METAL_PARALLEL_ROW_NORMS` (metal_kernels.m) and
+  `residentExpertsFeatureEnabled` / `resident_experts.featureFor`
+  (metal_compute.zig, gpt.zig) turned on these only for the resident
+  lane: the pair GEMV at nr4/nsg2, pair-activation fusion, the Q4_0 mmv
+  NR4_NSG4 default, route select (threadgroup and register), the
+  specialized id kernels, the fused expert gate/up + down + reduce, the
+  parallel (SIMD4) norms and triple/post fusions, the head norm-RoPE
+  fusion, `argmax_tg`, the vocabulary head's nr4/nsg1, the routed tail16
+  tiles, and the aligned Q4_0 prefill tiles (keyed on the mapped model
+  buffer).
+- `resolveA4bMappedMoeRoute` and `a4bConfigAllowsPreparedResidentMoe`
+  declined device routes unless `residency_mode == .resident` and every
+  expert had a slot, and `antfly_metal_use_grouped_q4_routed_prefill`
+  sent streamed prompts to the generic `route_group` expert GEMMs.
+- The token's single serial encoder (barrier suppression and the layer
+  compute scope) was also resident-only.
+
+On Metal the streamed lane's packed expert banks are already no-copy
+mappings of the whole `[128 × rows × cols]` tensor, not slot copies. So the
+resident kernels read them as they are, with real expert ids and no slot
+remap (the opt-in slot arena is unused in production).
+
+**Fix.** The schedule is keyed on the mechanism: the model runs a shared
+FFN beside routed experts. The runtime flag is
+`antfly_metal_decode_runtime_set_routed_experts_shared_ffn`, set for any
+resolved A4B configuration. `MetalCompute.routedExpertsSharedFfn` is the
+Zig side, and gpt.zig uses `hasQualifiedA4bDecoder`. Residency now picks
+only memory: the model-wide mapped buffer, frame scratch retention and
+residency requests. The dead layer-0 mapped route and its counters are
+gone. Deleted switches: `ANTFLY_A4B_SCHEDULE_OFF`,
+`ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH`,
+`ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH`,
+`ANTFLY_METAL_ENABLE_A4B_PREFILL_LAYER_FRAME` and
+`ANTFLY_INFERENCE_METAL_STREAMED_PREFILL_ROUTES`.
+
+**After.** Both lanes, the new build (`97c5c3264f`), against the base, with the
+same prompts:
+
+| Check | Before | After |
+|---|---|---|
+| Prefill logits, 13th prompt, resident = streamed | differ (max 0.026) | bit-identical |
+| Prefill logits, 3,486-token prompt (896-row chunks) | differ | bit-identical |
+| Prefill logits, invoice image (291 tokens) | differ | bit-identical |
+| Resident prefill logits against the base | | bit-identical (all three) |
+| Greedy ids at 256 tokens, resident = streamed | 14/18 | 14/18 |
+| Resident ids against the base | | 18/18 |
+| E2B / E4B ids, 6 prompts at 64 tokens, against the base | | 6/6 and 6/6 |
+| Streamed prefill, short prompts, median ms | ~320 | ~295 |
+| Decode tok/s, median, resident / streamed | 104.9 / 101.0 | 104.2 / 101.9 |
+
+E2B and E4B decode speed read 10.1 to 11.6 tok/s and 8.4 to 9.1 tok/s
+in every arm, base included. That is far below their known Metal speed,
+so the host was loaded (another tenant's timing holds and builds ran
+alongside) or this CLI route is slow for them. The 3 to 7% spread between
+arms is inside that noise and is not a measured regression. Prefill is now
+one schedule. The streamed prompt still takes about 110 ms longer than the
+resident one with identical kernel counts, which is page-in of the mapped
+expert banks without the resident lane's residency set.
+
+Still not done:
+
+- Greedy decode still parts on the same four prompts, at tokens 141,
+  160, 199 and 33. The decode kernel counters of the two lanes now match
+  (fused gate/up, down and reduce dispatches, route select, pair GEMV
+  variants), and so does the one-encoder token scope (`97c5c3264f`).
+  Prefill logits are bit-identical. What is left is decode-only and was
+  not found. The candidates are the frame scratch retention (resident
+  keeps 512 MB of released scratch; a kernel that reads reused scratch
+  would show up as exactly this) and the streamed route-miss and
+  checkpoint repair around device route select. Finding it needs a
+  per-step decode logits dump, which the CLI does not have.
+- The filtered Metal test of the rewritten route test ("A4B device
+  routes serve both residencies") was queued on stinkbug and had not run
+  at hand-back.
+
+**The streamed server's 5 GB peak.** It did not reproduce. A4B was loaded
+streamed through a preload entry (`residency_mode: "streamed"`,
+`memory_budget_mb: 2048`; `ANTFLY_A4B_RESIDENCY` is CLI-only, and a small
+`--process-memory-budget-mb` refuses requests instead of streaming). The
+`metal_memory` driver phases on the base build gave `phys_footprint`
+after each phase / peak, MB:
+
+| Lane | short | 3,486-token prompt | image | peak |
+|---|---|---|---|---|
+| streamed (preload) | 649 | 781 | 790 | 1,362 |
+| resident | 747 | 1,163 | 1,473 | 1,572 |
+| llama.cpp (2026-12-23) | | 3,065 | | 3,667 |
+
+The served texts of the two lanes matched on all four phases. The 5 GB
+figure came from an earlier build. Nothing in the streamed peak is left to
+cut against the reference.
 
 ### Not done
 
@@ -26724,3 +27107,297 @@ length. Decode and texts are the same.
 
 All planned. Decode remains 2 to 4% behind llama.cpp this session. Per-kernel
 attribution is left to the successor.
+## Training on plans, S0: the optimizer entries as plan operations, 2027-01-01
+
+Training moves onto plans (`PlanCompute` over `ComputeBackend`) like
+inference. The first step makes the optimizer representable in a plan, so a
+training step can be recorded, deferred and later relaunched as frames.
+
+### What was unsupported and why
+
+Four optimizer entries took slices of structs holding tensors
+(`[]const TrainingAdamWBatchInput`, `[]const TrainingAccumulateIntoInput`,
+`[]const NormInput`) or wrote a mutable `[]CT` of outputs. The plan wrapper
+classifies such a parameter as hidden, so `trainingAdamWManyF32`,
+`trainingAccumulateIntoManyF32`, `trainingAdamWIntoManyF32` and
+`trainingSumSquaresManyF32` were absent from every plan vtable
+(`compute.unsupported_entries`). `trainingAccumulateF32` was representable,
+but with no trait it fell to an ordinary eager call.
+
+### Change
+
+- Each entry takes a `*const` request whose tensors are `[]const CT` (or
+  `[]const ?CT`) and whose other fields are plain values or plain slices:
+  `TrainingAdamWManyRequest`, `TrainingAccumulateIntoManyRequest`,
+  `TrainingAdamWIntoManyRequest` and `TrainingSumSquaresManyRequest` in
+  `ops.zig`. `TrainingAdamWColumns` and the `trainingAdamWManyInputsF32` /
+  `trainingSumSquaresInputsF32` wrappers build them from the old rows.
+- The out-of-place forms write caller-allocated outputs. A new entry,
+  `trainingFreshF32`, allocates a fresh mutable F32 tensor (Metal's
+  `residentFreshF32`, a CUDA device buffer, a native owned buffer). The
+  seeded device transaction allocates its replacements with it and owns them
+  from the moment they exist, so a failed step frees them as before.
+- `plan/traits.zig` marks accumulation, in-place AdamW and both out-of-place
+  forms `.write`: a plan defers them as ordered effects. The sum of squares
+  returns a host scalar and runs eagerly.
+- `graph/tracing_compute.zig` lowers each write by rebinding the written
+  handle to the node computing its new value (the AdamW recipe of
+  `antfly_tile.native_math.AdamW`, the accumulation, and the non-finite flag),
+  so later reads in program order see the update.
+- Native implements every entry except `trainingOverwriteF32`/
+  `trainingZeroF32` as the host reference with the shared AdamW description,
+  so it still reports no device training and the trainers keep their host
+  optimizer there.
+- CUDA, Metal and every caller (seeded device transaction, real-autodiff
+  trainer, Gemmarilla, tests) moved to the requests. No kernel changed.
+
+### Verification
+
+| Check | Backend | Path | Result |
+|---|---|---|---|
+| Entries absent from `unsupported_entries`, writes are `.write` | all | plan | pass (comptime) |
+| Accumulate ×2, AdamW over two parameters, sum of squares; planned vs direct | native | plan vs direct | bit-identical |
+| Same plus `trainingAccumulateIntoManyF32` and `trainingAdamWIntoManyF32` | native | plan vs direct | bit-identical |
+| Same step (CUDA has no out-of-place forms) | CUDA (glowworm GB10) | plan vs direct | bit-identical; writes recorded as segment nodes |
+| Same step | Metal | plan vs direct | not run: the Mac hosts are out of disk |
+| Traced step interpreted on native vs native direct | native | graph lowering | within 1e-6 relative |
+| Filtered CUDA Debug suite: training, optimizer, seeded, AdamW, Gemmarilla, gliner2 | CUDA | both | 418 passed, 88 skipped (Metal and pruned families), 0 failed |
+| `test-gliner2-backend-grad-parity` (device primitives, compiled-device LoRA trainer, AdamW resume) | CUDA | direct | 7 passed, 3 skipped (Metal) |
+| `zig build check -Dstrip=true`, with and without `-Dcuda=true` | Linux | | pass |
+| `scripts/check_pruned_builds.sh --jobs 2` | Linux | | 68 builds, 0 failed |
+
+Step time: S0 changes no kernel and no launch count. The only added work is
+building the request columns on the host (a few small allocations per AdamW
+batch), so no trainer should be slower; it was not timed.
+
+### Not done
+
+- Metal: the planned-vs-direct test and `zig build check` on macOS wait for
+  disk on stinkbug.
+- S1 (persistent trainable state pinned across keyed forwards, sticky device
+  loss, finite and clip-norm status) and S2 (the differentiated graph over
+  `PlanCompute`) are next.
+
+## Native CPU kernels, round 9, 2027-01-01
+
+stinkbug M4 Max CPU (`-Dmetal=false`), ReleaseFast pruned dev CLI
+(`-Ddev-architectures=gpt`). Base is plan-2106 2480d9acaa (round 8 with the
+tower and reranker default flip reverted). Base and head ran in two interleaved
+rounds, each model's pair in one hold of the host's GPU lock and the timing
+slot. Head is the branch's kernels in an unstripped build of the same code
+(`-Dstrip=false`, used for `sample` profiles too; the codegen is the same). Every
+number of ours is a planned route unless a row says "eager". llama.cpp is
+`llama-server -ngl 0 --device none -t 10` in the same session.
+
+### Gemma 4 vision tower: planned, less memory, eager route deleted
+
+The planned native tower loaded every layer's matrices as F32 copies
+(`loadTensorF32`), so it held the whole tower where the eager route held one
+layer's converted weights at a time. That was round 8's +120 MB. The E2B mmproj
+stores the tower as BF16. Native now binds each `v.blk.*` and
+`mm.input_projection` matrix in place over the mapped GGUF extent
+(`borrowNativeTowerMatrix`, a typed source tensor). The native linear widens it
+in bounded 8 MiB blocks per call, as the eager route's per-layer conversion did,
+so holding every layer costs no F32 copy. The tower always loads every layer and
+runs through its plan. The per-layer eager loop (`layers` empty,
+`releaseCompletedNativeLayer`) is deleted.
+
+With `ANTFLY_INFERENCE_PLAN_STATS=1` the planned tower spent, of 1,774 ms
+(1440 px invoice, 270 tokens, 2,430 rows a layer):
+
+| Op | before | after |
+|---|---|---|
+| attention (`scaledDotProductAttention`, flash lanes) → `unmaskedAttentionReduced` | 982 ms | 842 ms |
+| `clampScalar` x224 | 355 ms | 61 ms |
+| `linearNoBias` x113 | 292 ms | 286 ms |
+| `rmsNorm` x81 | 31 ms | 12 ms |
+
+- `clampScalar` ran on one core with a scalar loop. It is now split over the
+  pool (`ElementwiseChunks` `.clamp`), with bit-identical outputs (NaN
+  included).
+- Native had no `unmaskedAttentionReduced`, so the tower's reduced-contract
+  attention took `sdpaOp`'s flash lanes. It now takes the BLAS score and value
+  tiles of EmbeddingGemma 2's tower (`denseAttentionHostWithGemmIo`,
+  `native.SegmentAttentionGemm`) for token-major `[rows, heads*dim]` operands of
+  32 rows or more. Other shapes keep `sdpaOp`. The summation order changes, so
+  the tower rows change (`rows_sha256` 04911664 → ed8211c5). The 64 greedy ids
+  of an E2B description of the invoice are identical to base.
+
+| Gemma 4 E2B tower, 1440 px invoice | base (eager) | head (planned) |
+|---|---|---|
+| `gpt gemma4-vision` encode, passes 1-3, round 1 | 1,627 / 1,613 / 1,605 ms | 1,318 / 1,300 / 1,298 ms |
+| round 2 | 1,628 / 1,608 / 1,612 ms | 1,318 / 1,295 / 1,294 ms |
+| peak RSS | 715-716 MiB | 684-685 MiB |
+| `gpt generate --image`, `multimodal_prepare` | 1,674 ms | 1,335 ms |
+| 64 generated ids | | identical |
+
+### Qwen3 rerankers: planned by default, unplanned native route deleted
+
+Qwen3-Reranker-0.6B (safetensors BF16 from the Hub), batch 8, warm medians of
+passes 1-3, in one process:
+
+| Arm | 16 docs (89 tokens) | 8 docs (561 tokens) |
+|---|---|---|
+| base, eager | 977 / 977 ms | 2,604 / 2,512 ms |
+| round 8 flip: planned vs eager in one process, before the kernels | 1,008-1,024 vs 1,000-1,005 ms | 2,741-2,799 vs 2,668-2,681 ms |
+| head, planned | 926 / 911 ms | 2,457 / 2,370 ms |
+
+The scores hash is the same in every arm (`7d510fb72702b558`,
+`9b1cbaf35fd367d5`). The plan's own cost on native is its recording pass
+(29 ms of 2.8 s at 561 tokens). Head closes that gap and goes further because
+two of the forward's entries ran on one core:
+
+- `ropePerItem`: 56 calls, 173 ms. It is now split over the pool in 64-chunk
+  ranges (`RopeChunks`).
+- `rmsNorm`: 113 calls, 137 ms. It is now split over row ranges
+  (`RmsNormRows`). `rmsNormConsumeInput` uses the same split.
+
+Both are bit-identical. Test: "native clamp, RMS norm and per-item rotation
+split over the pool give the serial bits". With the default flipped
+(`qwen3RerankerPlanned` admits native), `runPlannedDispatch` on native no longer
+falls back to an unplanned forward, and `archDispatch`'s reranker branch
+refuses native. `gpt rerank --eager` and `--compare` skip the eager arm on
+native.
+
+### LightOnOCR-3 0.8B prefill: attributed, not fixed
+
+Round 7's base (76664c16da) against plan-2106 (2480d9acaa), same session, two
+rounds, second pass:
+
+| Prompt | round 7 | plan-2106 |
+|---|---|---|
+| short (28) | 339-344 ms | 363-364 ms |
+| ~1k | 1,499-1,506 ms | 1,564-1,582 ms |
+| ~3k | 3,482-3,500 ms | 3,562-3,579 ms |
+
+Token ids are identical.
+
+- **~1k and ~3k.** `tryGqaTiledPagedPrefill` has a BF16 attention schedule for a
+  whole causal prefix of 512 rows or more (8 heads, 2 KV heads, head width 256:
+  Qwen 3.5's full-attention layers). Round 8 laid every chunk on aligned blocks
+  (`aligned = attn_or_mask == null`), and the BF16 schedule admits only
+  `!aligned`, so it never runs now. Re-admitting it for one-chunk prompts would
+  bring back the chunking dependence that round 8 fixed: a cold prompt and its
+  warm suffix would attend through different arithmetic. It needs a BF16 schedule
+  on the same fixed 64/256 blocks. Not done.
+- **Short prompts.** Each request's planned chunk diverged from the shared
+  guides and recorded again. Its recurrent slots are new tensors per sequence and
+  were read by address (`diverged at trace[8]: op=gatedDeltaStep ...
+  conv_in=#...`, 37 ms of "record" in a 377 ms chunk). The slots are now named by
+  layer, plane and parity (`nameForeign`, as the KV views are), and the chunks
+  are guided (0 divergences). This did not change the wall time: the recording
+  ran inside the same pass as execution (head 389-392 against base 385-396 ms).
+  A `sample` profile of the planned chunk puts most of the time in the BF16
+  projections (`linearNoBiasSourceTensorWithWorkspace`: blocked widening plus
+  BLAS, and the few-row tiles). The round 7 binary was not profiled, so the
+  remaining 20-25 ms is not attributed further.
+
+`nameForeign` no longer asserts that the address is new: a slot made again at a
+freed slot's address takes the new role on the existing wrap.
+
+### Remaining eager native decode routes
+
+- **Scheduler planned batch over trimmed views.** `PlannedBatch.serves` admits
+  items with `kv_position_offset != 0` when
+  `kv_sequence_len + kv_position_offset == total_sequence_len` (non-recurrent).
+  Each cache row is written at `kv_sequence_len - 1` and rotated
+  `rope_shift` (the dropped rows) ahead (`PlainKvCache.rope_shift`,
+  `plainKvBatchAttention` rotates at `positions + rope_shift`). A shifted batch
+  takes its rotary positions as further step dynamics. Test: "GPT plain KV
+  batch rows rotate ahead of their cache rows by the rows a trim dropped"
+  (shifted against unshifted rows of one batch, each against its single planned
+  step at the same `position_delta`).
+- **Qwen 3.5 prompt lookup.** A recurrent state cannot step back over a
+  rejected draft. A native lookup round now runs the newest token, then each
+  draft the target chose, as the planned greedy steps (`lookupStepsPlanned`),
+  stopping at the first rejected draft or an end token. The bonus row runs only
+  when it would be kept, and no step runs past an accepted row. The ids are greedy
+  decoding's by construction, but this verify has no multi-row gain.
+  `lookupVerifiesPlanned` admits Qwen 3.5, so its steps between rounds are
+  planned too.
+- **`select_v1`.** `validateSelectedRoute` refuses it on any backend but Metal,
+  so native has no eager `select_v1` route.
+- **Not deleted.** The eager decoder itself (`decoder_forward.Runtime.eagerStep`,
+  `gpt_arch.forward` on the raw backend) is still reached on native by:
+  sequences without paged KV (contiguous states, as several generation tests
+  use); a step `plainKvStepServes` declines; and the scheduler's mixed batches
+  with prefill items (`runScheduledDecodeBatch` runs `gpt_arch.forward` or
+  `forwardHiddenOnly` on the wrapped backend). Those need their own planned
+  forms first.
+
+### Short prompts against llama.cpp
+
+Same session (head is the unstripped build; llama.cpp tokenizes the raw prompt
+to 15 tokens for Qwen3 and 17 for E2B):
+
+| Model / prompt | Prefill ms base / head / llama.cpp | Decode tok/s base / head / llama.cpp |
+|---|---|---|
+| Qwen3 0.6B Q4_K_M short (15) | 30-31 / 31 / 13.4-13.5 | 245-249 / 225-231 / 328-330 |
+| Qwen3 0.6B Q4_K_M ~1k | 1,321-1,325 / 1,228-1,376 / 1,081-1,182 | 143-147 / 143-147 / 109-116 |
+| Gemma 4 E2B short (17) | 61-63 / 61-63 / 20.2-21.5 | 95.5-96.2 / 87.8-89.5 / 112-123 |
+| Gemma 4 E2B ~1k | 1,042-1,107 / 1,012-1,045 / 879-947 | 82-83 / 76 / 89-94 |
+
+Token ids are identical between base and head on every row. The head decode
+loss there came from the one-row change that reads four columns at once (Q4_0
+and K-quant). It is reverted on the branch. The final branch build (stripped,
+the branch head) against base in a quieter session, two interleaved rounds:
+
+| Model / prompt | Prefill ms base / head / llama.cpp | Decode tok/s base / head / llama.cpp | Peak RSS GiB base / head / llama-server |
+|---|---|---|---|
+| Qwen3 0.6B Q4_K_M short (15) | 27 / 27 / 12.8 | 277-278 / 284-286 / 342-345 | 0.52 / 0.52 / 1.80 |
+| Qwen3 0.6B Q4_K_M ~1k | 1,205-1,206 / 1,170-1,175 / 1,040-1,044 | 154.6-155.0 / 156.1-156.9 / 112.8-114.5 | 1.25-1.27 / 1.25-1.26 |
+| Gemma 4 E2B short (17) | 60 / 60 / 19.6 | 98.2-98.5 / 98.5-98.8 / 127-128 | 1.62-1.63 / 1.62 / 4.83-4.86 |
+| Gemma 4 E2B ~1k | 1,018-1,026 / 979-1,031 / 870-898 | 85.8-86.0 / 85.4-86.8 / 101.8-107.1 | 2.10-2.30 / 2.10-2.11 |
+
+Plan profiles of the short prefills:
+
+- **Qwen3, 15 rows, 34 ms.** `linearNoBias` 18.6 ms and `linearNoBiasPair`
+  8.3 ms (K-quant GGUF-block row pairs), `cacheAttention` 2.9, `silu` 1.3,
+  `rmsNorm` 0.9, `rope` 0.8.
+- **E2B, 15 rows, 71 ms executed.** Q4_0 projections 64 ms (`linearNoBias`
+  37, `linearNoBiasPair` 27).
+
+The short-prompt gap is the quantized projections at a handful of rows.
+llama.cpp repacks Q4_0 and Q4_K into interleaved 4x8/8x8 SMMLA tiles at load;
+our programs widen or interleave per call. An unpaired last row now pairs with
+itself in both row-pair programs (Q4_0Raw, KRawQ8K) instead of taking the one-row
+form. The bits are the same, because each element is one expression in both
+forms, but the time did not change measurably (31 against 30-31 ms; E2B 61-63 on
+both arms). Decode profiles were not taken this round.
+
+### Q8_0
+
+Releasing the mapped GGUF blocks after preparation (`adviseBytesDontNeed`)
+did not lower peak RSS (Qwen3 0.6B Q8_0 at ~1k: 2.94 against 2.98 GiB; the peak
+comes while raw and prepared copies coexist). It is reverted. The one-copy
+four-column-panel layout was not started: about 300 readers of the
+prepared layouts in `native_compute.zig` would have to move to the panels.
+
+### Held repack branch
+
+`plan-2106-native7-repack` stays unmerged. In E2B the only K-quant tensors
+are `token_embd` (the tied head, Q6_K) and `per_layer_token_embd` (Q6_K,
+8,960 x 262,144, gathered only). The branch repacks both and releases their
+mapped pages, so every decode step's per-layer-embedding gather and the head's
+one-row GEMV read through the repacked, re-faulted path. This is the likely
+cause of its 1-2.5% E2B decode loss (inferred, not measured). A fix would
+repack only `blk.*` projections. The branch's one-row form
+(`foldRep`) also predates round 8's one-row changes, so it would need them
+before any comparison.
+
+### Filtered tests
+
+Debug test binary, `-Dtest-architectures=gpt,whisper`, branch before the two
+reverts: filters "native clamp, RMS norm", "native reduced unmasked
+attention", "GPT plain KV", "PlannedBatch", "prompt lookup", "K-quant",
+"Q4_0", "Q4_K", "Q5_K", "Q6_K", "rmsNorm", "ropePerItem", "ropeCore", "sdpaOp",
+"clamp", "vision tower", "reranker", "Reranker", "Qwen3", "recurrent",
+"LightOnOCR", "native shared requests", "plain steps", "paged prefill",
+"Native chunked paged decode", "speculative", "select_v1", "foreign". All
+passed except four, none in code this round touched:
+
+- three `backends.metal_runtime` tests in a `-Dmetal=false` build:
+  `FileNotFound`;
+- "native model cache retirement and foreign dequant payload unwind every
+  allocation failure": the Q4_K prepared-panel case on ARM, where Q4_K builds
+  no prepared copies.

@@ -3626,6 +3626,176 @@ test "plan compute asks state-dependent optional entries every time" {
     try std.testing.expectEqual(@as(usize, 3), State.calls);
 }
 
+test "plan compute represents the training optimizer entries" {
+    // Every optimizer entry is a plan operation: the writes are deferred
+    // effects and the sum of squares an eager readback.
+    inline for (.{ "trainingFreshF32", "trainingAccumulateF32", "trainingAdamWManyF32", "trainingAccumulateIntoManyF32", "trainingAdamWIntoManyF32", "trainingSumSquaresManyF32" }) |name| {
+        inline for (compute.unsupported_entries) |entry_name| {
+            if (comptime std.mem.eql(u8, name, entry_name)) @compileError("unsupported plan entry: " ++ name);
+        }
+    }
+    inline for (.{ "trainingAccumulateF32", "trainingAdamWManyF32", "trainingAccumulateIntoManyF32", "trainingAdamWIntoManyF32" }) |name| {
+        try std.testing.expect(comptime traits.entry(@field(traits.Op, name)).behavior == .write);
+    }
+}
+
+/// One optimizer step run directly on `eager` and again through a plan over
+/// it, from the same starting state: every written tensor must match bit for
+/// bit. Covers accumulation, in-place AdamW, the out-of-place forms where
+/// the backend has them, and the sum of squares.
+pub fn expectPlannedTrainingStepMatchesDirect(a: std.mem.Allocator, eager: ops.ComputeBackend) !void {
+    const count = 37;
+    const shape = [_]i32{count};
+    const Step = struct {
+        fn make(cb: *const ops.ComputeBackend, data: []const f32, dims: []const i32) !ops.CT {
+            if (cb.vtable.residentTrainingPrimitive != null) return cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = data, .shape = dims } }, .{});
+            return cb.fromFloat32Shape(data, dims);
+        }
+        fn values(comptime seed: usize) [count]f32 {
+            var out: [count]f32 = undefined;
+            for (&out, 0..) |*x, i| x.* = (@as(f32, @floatFromInt((i * (seed * 2 + 7) + seed) % 23)) - 11) / 9;
+            return out;
+        }
+        const names = [_][]const u8{ "w0", "w1", "g0", "g1", "m0", "m1", "v0", "v1", "acc", "flag", "wo", "mo", "vo", "acc2" };
+        /// Runs the step on `cb` over `state` (wrapped for `cb`). Returns the
+        /// sum of squares.
+        fn run(cb: *const ops.ComputeBackend, state: []const ops.CT, into: bool) !f32 {
+            const w0 = state[0];
+            const w1 = state[1];
+            const g0 = state[2];
+            const g1 = state[3];
+            try cb.trainingAccumulateF32(state[8], g0, count, 0.25, true);
+            try cb.trainingAccumulateF32(state[8], g1, count, 0.5, false);
+            const options = ops.TrainingAdamWBatchOptions{ .lr = 0.01, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-8, .weight_decay = 0.1, .grad_scale = 0.75 };
+            try cb.trainingAdamWManyF32(&.{
+                .weights = &.{ w0, w1 },
+                .grads = &.{ state[8], g1 },
+                .m = &.{ state[4], state[5] },
+                .v = &.{ state[6], state[7] },
+                .elem_counts = &.{ count, count },
+                .bias_correction1 = &.{ 0.1, 0.19 },
+                .bias_correction2 = &.{ 0.001, 0.002 },
+                .options = options,
+            });
+            if (into) {
+                try cb.trainingAccumulateIntoManyF32(&.{
+                    .previous = &.{ g0, null },
+                    .grads = &.{ g1, g0 },
+                    .outputs = &.{ state[13], state[12] },
+                    .elem_counts = &.{ count, count },
+                    .divisor = 4,
+                    .renormalize = 1.5,
+                });
+                try cb.trainingAdamWIntoManyF32(&.{
+                    .weights = &.{w1},
+                    .grads = &.{state[13]},
+                    .m = &.{state[5]},
+                    .v = &.{state[7]},
+                    .elem_counts = &.{count},
+                    .bias_correction1 = &.{0.271},
+                    .bias_correction2 = &.{0.003},
+                    .options = options,
+                    .weight_out = &.{state[10]},
+                    .m_out = &.{state[11]},
+                    .v_out = &.{state[12]},
+                    .flag = state[9],
+                });
+            }
+            return cb.trainingSumSquaresManyF32(&.{ .tensors = &.{ w0, w1, state[4] }, .elem_counts = &.{ count, count, count } });
+        }
+    };
+    const into = eager.vtable.trainingAdamWIntoManyF32 != null and eager.vtable.trainingAccumulateIntoManyF32 != null and eager.vtable.trainingFreshF32 != null;
+    const zero: [count]f32 = @splat(0);
+    const initial = [_][count]f32{ Step.values(1), Step.values(2), Step.values(3), Step.values(4), Step.values(5), Step.values(6), zero, zero, zero };
+    var results: [2][Step.names.len][]f32 = undefined;
+    var sums: [2]f32 = undefined;
+    var made: [2]usize = .{ 0, 0 };
+    defer for (0..2) |arm| for (results[arm][0..made[arm]]) |values| a.free(values);
+    for (0..2) |arm| {
+        var raw: [Step.names.len]ops.CT = undefined;
+        var live: usize = 0;
+        defer for (raw[0..live]) |tensor| eager.free(tensor);
+        for (&initial, 0..) |*values, i| {
+            // v starts non-negative.
+            var start = values.*;
+            if (i == 6 or i == 7) for (&start, 0..) |*x, j| {
+                x.* = @as(f32, @floatFromInt(j % 5)) / 100;
+            };
+            raw[i] = try Step.make(&eager, &start, &shape);
+            live += 1;
+        }
+        raw[9] = try Step.make(&eager, &.{0}, &.{1});
+        live += 1;
+        for (10..14) |i| {
+            raw[i] = if (into) try eager.trainingFreshF32(&shape) else try Step.make(&eager, &zero, &shape);
+            live += 1;
+        }
+        if (arm == 0) {
+            sums[arm] = try Step.run(&eager, &raw, into);
+        } else {
+            const plan = try PlanCompute.create(a, eager, .{});
+            defer plan.destroy();
+            const cb = plan.backend();
+            plan.begin(key("training-step", &.{count}));
+            var wrapped: [Step.names.len]ops.CT = undefined;
+            var adopted: usize = 0;
+            defer for (wrapped[0..adopted]) |tensor| cb.free(tensor);
+            for (raw, &wrapped) |tensor, *out| {
+                out.* = try plan.adopt(tensor);
+                adopted += 1;
+            }
+            sums[arm] = try Step.run(&cb, &wrapped, into);
+            try plan.end();
+            // The writes were recorded as segment nodes, not run eagerly.
+            try std.testing.expect(plan.stats.nodes >= @as(u64, if (into) 5 else 3));
+        }
+        try eager.synchronize();
+        for (raw, 0..) |tensor, i| {
+            results[arm][i] = try eager.toFloat32(tensor, a);
+            made[arm] += 1;
+        }
+    }
+    const last = if (into) Step.names.len else 9;
+    for (0..last) |i| {
+        for (results[0][i], results[1][i]) |direct, planned| {
+            if (@as(u32, @bitCast(direct)) != @as(u32, @bitCast(planned))) {
+                std.debug.print("{s}: planned training step differs from direct: {d} vs {d}\n", .{ Step.names[i], planned, direct });
+                return error.TestExpectedEqual;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(u32, @bitCast(sums[0])), @as(u32, @bitCast(sums[1])));
+    // The step moved the weights.
+    try std.testing.expect(@as(u32, @bitCast(results[0][0][0])) != @as(u32, @bitCast(initial[0][0])));
+    std.debug.print("planned training step matches direct on {s} (out-of-place forms: {})\n", .{ @tagName(eager.kind()), into });
+}
+
+test "plan compute runs a native training step bit-identical to direct" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    try expectPlannedTrainingStepMatchesDirect(a, native.cb);
+}
+
+test "plan compute runs a Metal training step bit-identical to direct" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").Device.init(a);
+    defer device.deinit();
+    try expectPlannedTrainingStepMatchesDirect(a, device.backend.computeBackend());
+}
+
+test "plan compute runs a CUDA training step bit-identical to direct" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
+    const device = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(a);
+    const eager = device.computeBackend();
+    defer eager.deinit();
+    try expectPlannedTrainingStepMatchesDirect(a, eager);
+}
+
 test "plan compute leaves entries it cannot represent absent or failing" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
