@@ -575,12 +575,13 @@ pub const TableHost = struct {
         }
 
         // Results.outcome verified the slot, command digest and prefix.
-        // Only the matching durable no-effect decision permits splitting
-        // this batch. Keep the dispatch state for individual requests.
+        // Only the matching durable no-effect decision can release all
+        // members of this batch. Preserve dispatch for individual requests.
         fn noteResult(self: RowAttempt, result: @import("../common/replicated_write.zig").CommandResult) void {
             const flag = self.shared_effects orelse return;
             const rejection = result.rejection orelse return;
-            if (result.primary_effect_absent and rejection == error.IntentConflict) flag.* = false;
+            if (result.primary_effect_absent and (rejection == error.IntentConflict or rejection == error.HistoryFull))
+                flag.* = false;
         }
 
         pub fn failure(self: RowAttempt, err: anyerror) anyerror {
@@ -6899,6 +6900,13 @@ const WriteQueue = struct {
                 for (batch.followers[0..batch.count]) |waiter| self.complete(io, waiter, error.RaftBatchWriteOutcomeUnknown);
                 return error.RaftBatchWriteOutcomeUnknown;
             }
+            if (@as(anyerror, err) == error.HistoryFull) {
+                // Only an undispatched batch or a certified refusal can
+                // reach here. Splitting under pressure would put up to 32
+                // more commands ahead of consumer acknowledgements.
+                for (batch.followers[0..batch.count]) |waiter| self.complete(io, waiter, error.HistoryFull);
+                return error.HistoryFull;
+            }
             // Retry each original route and budget after a known
             // pre-dispatch failure or a durable rejection with no effects.
             const first_result = submitRows(context, a, table, first, null);
@@ -7688,16 +7696,20 @@ test "QuePaxa statement queue confirms a lost proposal reply only after the exac
     }
     try t.expectEqual(0, peer.calls);
 
-    peer.result.rejection = error.IntentConflict;
-    const denied = try anonymous.afterSubmission(&peer, {}, &row, 18, "increment", true, lost);
-    row.noteResult(denied.applied);
-    try t.expectError(error.IntentConflict, denied.applied.requireSuccess());
-    try t.expect(effects);
-    peer.result.primary_effect_absent = true;
-    const safe = try anonymous.afterSubmission(&peer, {}, &row, 18, "increment", true, lost);
-    row.noteResult(safe.applied);
-    try t.expectError(error.IntentConflict, safe.applied.requireSuccess());
-    try t.expect(!effects);
+    for ([_]anyerror{ error.IntentConflict, error.HistoryFull }) |rejection| {
+        peer.result.rejection = rejection;
+        peer.result.primary_effect_absent = false;
+        const denied = try anonymous.afterSubmission(&peer, {}, &row, 18, "increment", true, lost);
+        row.noteResult(denied.applied);
+        try t.expectError(rejection, denied.applied.requireSuccess());
+        try t.expect(effects);
+
+        peer.result.primary_effect_absent = true;
+        const safe = try anonymous.afterSubmission(&peer, {}, &row, 18, "increment", true, lost);
+        row.noteResult(safe.applied);
+        try t.expectError(rejection, safe.applied.requireSuccess());
+        try t.expect(!effects);
+    }
     try t.expectEqual(1, peer.proposals);
 }
 
@@ -7804,7 +7816,7 @@ test "QuePaxa statement queue separates histories and never replays ambiguous fo
     next.table = first.table;
     const Attempt = struct {
         calls: u8 = 0,
-        failure: enum { pre_dispatch, dispatched, unknown, split_deadlines },
+        failure: enum { pre_dispatch, dispatched, unknown, split_deadlines, pressure, unproven_pressure },
 
         fn submit(self: *@This(), _: std.mem.Allocator, _: []const u8, work: QueuedRows, effects: ?*bool) !void {
             self.calls += 1;
@@ -7812,6 +7824,15 @@ test "QuePaxa statement queue separates histories and never replays ambiguous fo
             if (effects != null) {
                 try std.testing.expectEqual(2, work.req.deletes.len);
                 if (self.failure == .unknown) return attempt.failure(error.RaftBatchWriteOutcomeUnknown);
+                if (self.failure == .pressure or self.failure == .unproven_pressure) {
+                    attempt.noteSubmission();
+                    attempt.noteResult(.{
+                        .applied_index = 17,
+                        .rejection = error.HistoryFull,
+                        .primary_effect_absent = self.failure == .pressure,
+                    });
+                    return attempt.failure(error.HistoryFull);
+                }
                 if (self.failure == .dispatched) attempt.noteSubmission();
                 return attempt.failure(error.StorageReadTemporarilyUnavailable);
             }
@@ -7824,7 +7845,7 @@ test "QuePaxa statement queue separates histories and never replays ambiguous fo
             }
         }
     };
-    for ([_]@FieldType(Attempt, "failure"){ .pre_dispatch, .dispatched, .unknown, .split_deadlines }) |failure| {
+    for (std.enums.values(@FieldType(Attempt, "failure"))) |failure| {
         var queue: WriteQueue = .{ .held = true };
         var follower: WriteQueue.Waiter = .{ .work = next };
         queue.pending.append(&follower.node);
@@ -7835,6 +7856,10 @@ test "QuePaxa statement queue separates histories and never replays ambiguous fo
             try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, result);
             try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, follower.failure.?);
             try std.testing.expectEqual(3, ctx.calls);
+        } else if (failure == .pressure) {
+            try std.testing.expectError(error.HistoryFull, result);
+            try std.testing.expectEqual(error.HistoryFull, follower.failure.?);
+            try std.testing.expectEqual(1, ctx.calls);
         } else if (failure != .pre_dispatch) {
             try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, result);
             try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, follower.failure.?);

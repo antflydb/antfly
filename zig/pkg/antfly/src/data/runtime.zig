@@ -2962,7 +2962,12 @@ pub const RaftTableApplyStateMachine = struct {
                 std.log.warn("unhandled ordered rejection group_id={} term={} index={} registry={} err={s}", .{ group_id, entry.term, entry.index, decoded.registry, @errorName(err) });
                 return err;
             };
-            self.recordApplyFailure(group_id, entry.index, entry.term, failure);
+            // A history control rejection reaches this point only after
+            // both the no-effect marker and the projection cleanup. Bind the
+            // evidence to the same term and anonymous ordinary command.
+            const absent = failure == .HistoryFull and decoded.client_receipt == null and
+                decoded.rows != null and @import("statement_entry.zig").canRejectHistory(decoded.rows.?.req);
+            self.recordApplyRejection(group_id, entry.index, entry.term, failure, absent);
             return;
         }
         const invalidation_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
@@ -70621,6 +70626,40 @@ fn consumerTests() type {
             try @import("source_retirement_apply_native_test.zig").run(a, &sm, &projection, &owner, control.storage_owner, routed, ScopeHarness);
             try @import("source_producer_closure_apply_native_test.zig").run(a, &sm, &projection, &owner, control.storage_owner, routed, ScopeHarness);
             try @import("source_legacy_terminal_apply_native_test.zig").run(a, &sm, &projection, &owner, control.storage_owner, routed, ScopeHarness);
+        }
+
+        test "data raft ordered history waits for native receipts before certifying pressure on an anonymous batch" {
+            var machine = try RaftTableApplyStateMachine.init(std.testing.allocator, "/unused-history-refusal", antfly.public_api.table_catalog.emptyCatalogSource(), null);
+            defer machine.deinit();
+            const group = 77;
+            var rows: @import("antfly_local_sources").api_internal_batch.OwnedBatchRequest = .{
+                .req = .{ .source_producer = .ordinary, .deletes = &.{ "a", "b" } },
+            };
+            var decoded: @import("statement_entry.zig").Owned = .{
+                .stamp = @splat(0),
+                .rows = &rows,
+                .control_rejection = error.HistoryFull,
+            };
+            // Only the exact stamped entry may release every borrowed request.
+            for ([_]u64{ 4, 5 }, 1..) |expected_term, index| {
+                const token = try machine.registerApplyOutcomeToken(group, index, expected_term);
+                try machine.finishStatementEntry(group, .{ .term = 4, .index = index }, "docs", 1, &decoded);
+                const observed = machine.takeRegisteredApplyEvidence(token).?;
+                try std.testing.expectEqual(expected_term == 4, observed.primary_effect_absent);
+                if (expected_term == 4)
+                    try std.testing.expectEqual(RaftTableApplyStateMachine.ExpectedApplyFailure.HistoryFull, observed.outcome.failed)
+                else
+                    try std.testing.expect(observed.outcome == .unknown);
+            }
+            // A receipt lookup can reflect an earlier submission. A raw
+            // capacity error cannot establish an ordered refusal either.
+            decoded.client_receipt = .{ .key = @splat(1), .digest = @splat(2) };
+            const identified = try machine.registerApplyOutcomeToken(group, 3, 4);
+            try machine.finishStatementEntry(group, .{ .term = 4, .index = 3 }, "docs", 1, &decoded);
+            try std.testing.expect(!machine.takeRegisteredApplyEvidence(identified).?.primary_effect_absent);
+            const raw = try machine.registerApplyOutcomeToken(group, 4, 4);
+            machine.recordApplyFailure(group, 4, 4, .HistoryFull);
+            try std.testing.expect(!machine.takeRegisteredApplyEvidence(raw).?.primary_effect_absent);
         }
 
         test "data raft ordered history waits for native receipts and preserves rejection outcomes" {
