@@ -33,15 +33,14 @@ from threading import Barrier, BoundedSemaphore, Condition, Event, Lock, Thread
 from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 
-from hosted_agent_recovery import MetadataCluster, server_command
-from voter_resources import APPEND_SYNC_TRACE, sample_voters
 from history_recovery import (
     audit_history_transfer,
     check_history,
     history_inventory,
     pin_history,
 )
-
+from hosted_agent_recovery import MetadataCluster, server_command
+from voter_resources import APPEND_SYNC_TRACE, sample_voters
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 from recovery.encrypted_indexes import (  # noqa: E402
@@ -52,7 +51,6 @@ from recovery.encrypted_indexes import (  # noqa: E402
 )
 from recovery.key_dependency import EnvelopeDependency, valid_name  # noqa: E402
 from recovery.quepaxa import Shard, data_directories, data_store_count  # noqa: E402
-
 
 LOST_PREPARED_REPLY = (
     "database-prepared-lost-reply",
@@ -759,10 +757,13 @@ def write_identified_batch(batch_url, group, key, count, payload, attempts, retr
             # any earlier attempt had an ambiguous outcome.
             if unknown_batch_conflict(status, body, identified=True):
                 retries["outcome_unknown"] += 1
-            elif (
-                status in (503, 504)
-                or (status, body) == (409, b"batch transaction conflicted")
-                or definite_write_rejection(status, body) == "admission"
+            elif (rejection := definite_write_rejection(status, body)) is not None:
+                # Keep explicit refusals separate from uncertain 503s. A
+                # later refusal cannot clear uncertainty from a prior try.
+                retries[rejection] += 1
+            elif status in (503, 504) or (status, body) == (
+                409,
+                b"batch transaction conflicted",
             ):
                 retries[str(status)] += 1
             else:
