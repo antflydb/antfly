@@ -478,7 +478,14 @@ _DRILL_FIELDS = {
         "post_restore_placement",
     },
 }
-_RUN_FIELDS = {"environment", "cluster", "cluster_uid", "started_at", "completed_at"}
+_RUN_FIELDS = {
+    "environment",
+    "cluster",
+    "cluster_uid",
+    "node_roster",
+    "started_at",
+    "completed_at",
+}
 _REPORT_FIELDS = {"audit", "status", "binary_sha256"} | _RUN_FIELDS
 
 
@@ -745,9 +752,9 @@ def _verify_fleet(report, audit):
         _verify_volumes(report, claims, auth, incarnation)
 
 
-def _cluster_uid(value):
-    """The local kind API server allocates canonical UUIDs to namespaces."""
-    if isinstance(value, str):
+def _kind_uid(value, resource):
+    """The local kind API server allocates canonical UUIDs to these resources."""
+    if isinstance(value, str) and len(value) == 36:
         try:
             uid = UUID(value)
         except ValueError:
@@ -755,12 +762,10 @@ def _cluster_uid(value):
         else:
             if uid.int and str(uid) == value:
                 return value
-    raise ValueError("invalid kind cluster UID")
+    raise ValueError(f"invalid kind {resource} UID")
 
 
-def _observe_cluster(config, cluster):
-    # A kind name survives cluster recreation. Pin the system namespace
-    # created at bootstrap using the same isolated context as the drill.
+def _kind_get(config, cluster, *query):
     result = subprocess.run(
         [
             "kubectl",
@@ -769,17 +774,20 @@ def _observe_cluster(config, cluster):
             "--context",
             "kind-" + cluster,
             "get",
-            "namespace",
-            "kube-system",
-            "-o",
-            "json",
+            *query,
         ],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         check=True,
         timeout=30,
     )
-    namespace = json.loads(result.stdout, object_pairs_hook=unique_fields)
+    return json.loads(result.stdout, object_pairs_hook=unique_fields)
+
+
+def _observe_cluster(config, cluster):
+    # A kind name survives cluster recreation. Pin the system namespace
+    # created at bootstrap using the same isolated context as the drill.
+    namespace = _kind_get(config, cluster, "namespace", "kube-system", "-o", "json")
     if (
         not isinstance(namespace, dict)
         or namespace.get("apiVersion") != "v1"
@@ -791,7 +799,82 @@ def _observe_cluster(config, cluster):
         or status.get("phase") != "Active"
     ):
         raise ValueError("expected an active kind kube-system namespace")
-    return _cluster_uid(meta.get("uid"))
+    return _kind_uid(meta.get("uid"), "cluster")
+
+
+# Bound a local observation independently of the number of data shards.
+MAX_KIND_NODES = 256
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _node_roster(rows, cluster_uid, *, live=False):
+    if not isinstance(rows, list) or not 0 < len(rows) <= MAX_KIND_NODES:
+        raise ValueError("invalid kind node roster size")
+    names = set()
+    uids = {cluster_uid}
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() != {"name", "uid", "role"}:
+            raise ValueError("invalid kind node roster entry")
+        name = row["name"]
+        uid = _kind_uid(row["uid"], "node")
+        if (
+            not isinstance(name, str)
+            or len(name) > 253
+            or not all(_DNS_LABEL.fullmatch(label) for label in name.split("."))
+            or name in names
+            or uid in uids
+            or row["role"] not in ("control-plane", "worker")
+        ):
+            raise ValueError("invalid or duplicate kind node identity")
+        names.add(name)
+        uids.add(uid)
+    if not any(row["role"] == "control-plane" for row in rows):
+        raise ValueError("missing kind control-plane node")
+    ordered = sorted(rows, key=lambda row: row["name"])
+    if not live and ordered != rows:
+        raise ValueError("unsorted kind node roster")
+    return ordered
+
+
+def _observe_nodes(config, cluster, cluster_uid):
+    # Ask for one bounded API page. Never accept a subset as the full roster.
+    page = _kind_get(config, cluster, "--raw", f"/api/v1/nodes?limit={MAX_KIND_NODES}")
+    if (
+        not isinstance(page, dict)
+        or page.get("kind") != "NodeList"
+        or page.get("apiVersion") != "v1"
+        or not isinstance(meta := page.get("metadata"), dict)
+        or meta.get("continue", "") != ""
+        or type(remaining := meta.get("remainingItemCount", 0)) is not int
+        or remaining != 0
+        or not isinstance(items := page.get("items"), list)
+        or len(items) > MAX_KIND_NODES
+    ):
+        raise ValueError("invalid or incomplete kind node list")
+    rows = []
+    for node in items:
+        if (
+            not isinstance(node, dict)
+            or node.get("kind", "Node") != "Node"
+            or node.get("apiVersion", "v1") != "v1"
+            or not isinstance(meta := node.get("metadata"), dict)
+            or meta.get("deletionTimestamp") is not None
+            or not isinstance(labels := meta.get("labels"), dict)
+            or not all(isinstance(value, str) for value in labels.values())
+        ):
+            raise ValueError("invalid or terminating kind node")
+        # kind workers normally have no explicit role label.
+        control = "node-role.kubernetes.io/control-plane" in labels
+        if control and "node-role.kubernetes.io/worker" in labels:
+            raise ValueError("conflicting kind node roles")
+        rows.append(
+            {
+                "name": meta.get("name"),
+                "uid": meta.get("uid"),
+                "role": "control-plane" if control else "worker",
+            }
+        )
+    return _node_roster(rows, cluster_uid, live=True)
 
 
 def _check_run(report, *, cluster=None, max_age=None):
@@ -806,7 +889,10 @@ def _check_run(report, *, cluster=None, max_age=None):
         or name.strip() != name
     ):
         raise ValueError("unexpected kind cluster or environment")
-    _cluster_uid(report.get("cluster_uid"))
+    cluster_uid = _kind_uid(report.get("cluster_uid"), "cluster")
+    # Older standalone receipts can still be checked without inferring nodes.
+    if "node_roster" in report:
+        _node_roster(report["node_roster"], cluster_uid)
     now = datetime.now(UTC)
     error = "unexpected kind drill time interval"
     start, end = audit_interval(report, not_after=now, error=error)
@@ -869,6 +955,7 @@ def main(drill, *, data=False):
             )
         started = audit_timestamp()
         cluster_uid = _observe_cluster(config, args.cluster)
+        nodes = _observe_nodes(config, args.cluster, cluster_uid)
         options = {"shards": args.shards} if data else {}
         report = drill(
             config,
@@ -882,12 +969,15 @@ def main(drill, *, data=False):
             raise ValueError("cannot relabel a previous kind drill")
         if _observe_cluster(config, args.cluster) != cluster_uid:
             raise ValueError("kind cluster UID changed during drill")
+        if _observe_nodes(config, args.cluster, cluster_uid) != nodes:
+            raise ValueError("kind node roster changed during drill")
         report.update(
             started_at=started,
             completed_at=audit_timestamp(),
             environment="kind",
             cluster=args.cluster,
             cluster_uid=cluster_uid,
+            node_roster=nodes,
         )
         _check_run(report, cluster=args.cluster)
         print(json.dumps(report, sort_keys=True))
@@ -920,6 +1010,7 @@ def _reconcile(source, expected, *, cluster, shards):
         **{key: report[key] for key in _LITE_TIMINGS if key in report},
         "cluster": report["cluster"],
         "cluster_uid": report["cluster_uid"],
+        **({"node_roster": report["node_roster"]} if "node_roster" in report else {}),
         "binary_sha256": expected,
         "report_sha256": source.sha256,
         "status": "consistent",
@@ -944,6 +1035,7 @@ def qualify_suite(receipts, expected, *, cluster, shards, max_age):
     results = {}
     pins = []
     identities = set()
+    nodes = None
     for path, digest in receipts:
         source = _load_report(Path(path), binary_digest(digest))
         audit = (
@@ -959,6 +1051,14 @@ def qualify_suite(receipts, expected, *, cluster, shards, max_age):
             if audit in ("kind-data-rotation", "kind-volume-recovery")
             else None,
         )
+        # Bind the exact same node lifetimes under the common namespace UID.
+        # Emit the shared roster once in the suite summary.
+        observed = results[audit].pop("node_roster", None)
+        if observed is None:
+            raise ValueError("missing kind node roster for suite")
+        if nodes is not None and observed != nodes:
+            raise ValueError("different kind node rosters across drills")
+        nodes = observed
         for role, identity in drill_identities(source.document):
             if (role, identity) in identities:
                 raise ValueError(f"reused {role} across kind drills")
@@ -975,6 +1075,7 @@ def qualify_suite(receipts, expected, *, cluster, shards, max_age):
         "environment": "kind",
         "cluster": cluster,
         "cluster_uid": cluster_uids.pop(),
+        "node_roster": nodes,
         "shards": shards,
         "binary_sha256": expected,
         "started_at": min(item["started_at"] for item in results.values()),

@@ -31,6 +31,30 @@ CLUSTER_UID = "dc89459c-6b76-471b-942c-770d5c372191"
 RECREATED_UID = "87d322a0-27d6-4644-be41-9693ed88908c"
 
 
+def node_roster():
+    # Deliberately independent of the one- and three-shard fixtures.
+    return [
+        dict(
+            name="restore-fixture-" + name,
+            uid=f"14c79990-dd85-4ba8-887a-{index:012d}",
+            role="control-plane" if index == 0 else "worker",
+        )
+        for index, name in enumerate(("control-plane", "worker", "worker2", "worker3"))
+    ]
+
+
+def observed_nodes():
+    items = []
+    for node in node_roster():
+        labels = {"kubernetes.io/hostname": node["name"]}
+        if node["role"] == "control-plane":
+            labels["node-role.kubernetes.io/control-plane"] = ""
+        items.append(
+            dict(metadata=dict(name=node["name"], uid=node["uid"], labels=labels))
+        )
+    return dict(apiVersion="v1", kind="NodeList", metadata={}, items=items)
+
+
 def lite_report():
     def protection(role, key, member, scope, recovery):
         return dict(
@@ -2554,6 +2578,7 @@ def kind_suite(tmp_path, monkeypatch, request):
             environment="kind",
             cluster="restore-fixture",
             cluster_uid=CLUSTER_UID,
+            node_roster=node_roster(),
             started_at=f"2026-12-18T10:2{i}:00Z",
             completed_at=f"2026-12-18T10:2{i + 1}:00Z",
         )
@@ -2571,6 +2596,7 @@ def test_kind_suite_allows_repeated_group_numbers_in_independent_catalogs(kind_s
         kind_suite, "ab" * 32, cluster="restore-fixture", shards=3, max_age=300
     )
     assert summary["status"] == "consistent" and summary["shards"] == 3
+    assert summary["node_roster"] == node_roster()
     assert len(summary["drills"]) == 4
 
 
@@ -2594,6 +2620,7 @@ def test_kind_suite_requires_complete_pinned_local_evidence(kind_suite, capsys):
     assert result["status"] == "consistent"
     assert result["cluster"] == "restore-fixture" and result["environment"] == "kind"
     assert result["cluster_uid"] == CLUSTER_UID
+    assert result["node_roster"] == node_roster()
     assert {row["cluster_uid"] for row in result["drills"].values()} == {CLUSTER_UID}
     assert result["started_at"] == "2026-12-18T10:20:00Z"
     assert result["completed_at"] == "2026-12-18T10:24:00Z"
@@ -2630,6 +2657,37 @@ def test_kind_suite_rejects_recreated_cluster_with_same_name(kind_suite, index):
     path.write_text(json.dumps(report))
     kind_suite[index] = (path, hashlib.sha256(path.read_bytes()).hexdigest())
     with pytest.raises(ValueError, match="cluster UID"):
+        kind.qualify_suite(
+            kind_suite, "ab" * 32, cluster="restore-fixture", shards=1, max_age=300
+        )
+
+
+@pytest.mark.parametrize("index", range(4))
+@pytest.mark.parametrize("change", ["uid", "role", "name", "removed", "absent"])
+def test_kind_suite_requires_same_nodes_under_one_cluster_uid(
+    kind_suite, index, change
+):
+    from recovery import kind
+
+    path, _ = kind_suite[index]
+    report = json.loads(path.read_bytes())
+    nodes = report["node_roster"]
+    if change == "absent":
+        del report["node_roster"]
+    elif change == "removed":
+        nodes.pop()
+    else:
+        nodes[-1][change] = {
+            "uid": RECREATED_UID,
+            "role": "control-plane",
+            "name": "restore-fixture-worker4",
+        }[change]
+    # Each receipt remains valid in isolation. The suite must reconcile
+    # physical node lifetimes even after the report digest was repinned.
+    qualify_report(report, "ab" * 32)
+    path.write_text(json.dumps(report))
+    kind_suite[index] = (path, hashlib.sha256(path.read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match="node roster"):
         kind.qualify_suite(
             kind_suite, "ab" * 32, cluster="restore-fixture", shards=1, max_age=300
         )
@@ -2796,6 +2854,7 @@ def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys)
     assert result["status"] == "consistent" and result["report_sha256"] == digest
     assert result["environment"] == "kind" and result["cluster"] == "restore-fixture"
     assert result["cluster_uid"] == CLUSTER_UID
+    assert "node_roster" not in result
     with pytest.raises(SystemExit, match="2"):
         replay([*args, "--cluster", "test"])
     replay([*args, "--report-sha256", digest])
@@ -2842,21 +2901,20 @@ def kind_observations(monkeypatch):
             assert command == ["kind", "get", "kubeconfig", "--name", "restore-fixture"]
             config = kwargs["stdout"].name
             return
-        assert command == [
+        assert command[:6] == [
             "kubectl",
             "--kubeconfig",
             config,
             "--context",
             "kind-restore-fixture",
             "get",
-            "namespace",
-            "kube-system",
-            "-o",
-            "json",
         ]
         observed = observations.pop(0)
         if observed == "inaccessible":
             raise subprocess.CalledProcessError(1, command)
+        if command[6:] == ["--raw", f"/api/v1/nodes?limit={kind.MAX_KIND_NODES}"]:
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(observed))
+        assert command[6:] == ["namespace", "kube-system", "-o", "json"]
         namespace = dict(
             apiVersion="v1",
             kind="Namespace",
@@ -2890,10 +2948,13 @@ def kind_observations(monkeypatch):
 def test_kind_drill_cannot_relabel_a_previous_run(kind_observations, capsys):
     from recovery import kind
 
-    kind_observations.extend([CLUSTER_UID, CLUSTER_UID])
+    initial = observed_nodes()
+    initial["items"].reverse()
+    final = observed_nodes()
+    kind_observations.extend([CLUSTER_UID, initial, CLUSTER_UID, final])
 
     def drill(*args, expected_binary):
-        assert kind_observations == [CLUSTER_UID]
+        assert kind_observations == [CLUSTER_UID, final]
         assert expected_binary == lite_report()["binary_sha256"]
         return lite_report()
 
@@ -2901,7 +2962,8 @@ def test_kind_drill_cannot_relabel_a_previous_run(kind_observations, capsys):
     result = json.loads(capsys.readouterr().out)
     assert result["cluster"] == "restore-fixture" and result["environment"] == "kind"
     assert result["cluster_uid"] == CLUSTER_UID and not kind_observations
-    kind_observations.append(CLUSTER_UID)
+    assert result["node_roster"] == node_roster()
+    kind_observations.extend([CLUSTER_UID, initial])
     with pytest.raises(ValueError, match="relabel"):
         kind.main(lambda *args, **kwargs: dict(result, cluster="old"))
     assert not capsys.readouterr().out
@@ -2929,7 +2991,7 @@ def test_kind_drill_requires_final_cluster_observation(
 ):
     from recovery import kind
 
-    kind_observations.extend([CLUSTER_UID, final])
+    kind_observations.extend([CLUSTER_UID, observed_nodes(), final])
 
     def drill(*args, **kwargs):
         assert kind_observations == [final]
@@ -2950,6 +3012,114 @@ def test_kind_drill_requires_cluster_identity_before_dispatch(
     with pytest.raises(ValueError, match="cluster UID"):
         kind.main(lambda *a, **kw: pytest.fail("started an unbound drill"))
     assert not kind_observations and not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("change", ["uid", "role", "removed", "inaccessible"])
+def test_kind_drill_tracks_node_lifetimes_through_completion(
+    kind_observations, capsys, change
+):
+    from recovery import kind
+
+    final = observed_nodes()
+    worker = final["items"][-1]["metadata"]
+    if change == "uid":
+        worker["uid"] = RECREATED_UID
+    elif change == "role":
+        worker["labels"]["node-role.kubernetes.io/control-plane"] = ""
+    elif change == "removed":
+        final["items"].pop()
+    else:
+        final = "inaccessible"
+    kind_observations.extend([CLUSTER_UID, observed_nodes(), CLUSTER_UID, final])
+    error = subprocess.CalledProcessError if change == "inaccessible" else ValueError
+    with pytest.raises(error):
+        kind.main(lambda *args, **kwargs: lite_report())
+    assert not kind_observations and not capsys.readouterr().out
+
+
+def test_kind_requires_complete_active_nodes_before_dispatch(kind_observations, capsys):
+    from recovery import kind
+
+    page = observed_nodes()
+    worker = page["items"][-1]["metadata"]
+
+    def changed_worker(**fields):
+        member = dict(metadata=dict(worker, **fields))
+        return dict(page, items=[*page["items"][:-1], member])
+
+    for invalid in [
+        dict(page, kind="PodList"),
+        dict(page, metadata={"continue": "next-page"}),
+        dict(page, metadata={"remainingItemCount": 1}),
+        dict(page, metadata={"remainingItemCount": False}),
+        dict(page, items=[]),
+        dict(page, items=page["items"][1:]),
+        dict(page, items=page["items"] * kind.MAX_KIND_NODES),
+        dict(page, items=[*page["items"], page["items"][0]]),
+        changed_worker(deletionTimestamp="pending"),
+        changed_worker(labels=None),
+        changed_worker(uid=CLUSTER_UID),
+        changed_worker(
+            labels={
+                "node-role.kubernetes.io/control-plane": "",
+                "node-role.kubernetes.io/worker": "",
+            }
+        ),
+    ]:
+        kind_observations.extend([CLUSTER_UID, invalid])
+        with pytest.raises(ValueError, match="node"):
+            kind.main(lambda *a, **kw: pytest.fail("dispatched with invalid nodes"))
+        assert not kind_observations and not capsys.readouterr().out
+
+
+def test_kind_single_replay_validates_node_roster_when_present(tmp_path, capsys):
+    from recovery import kind
+
+    report = dict(
+        lite_report(),
+        environment="kind",
+        cluster="restore-fixture",
+        cluster_uid=CLUSTER_UID,
+        started_at="2026-12-18T10:20:00Z",
+        completed_at="2026-12-18T10:21:00Z",
+    )
+    path = tmp_path / "lite.json"
+    nodes = node_roster()
+    # A standalone Lite receipt does not need a voter topology.
+    path.write_text(json.dumps(dict(report, node_roster=nodes[:1])))
+    replay(
+        [
+            str(path),
+            "--audit",
+            report["audit"],
+            "--binary-sha256",
+            report["binary_sha256"],
+        ]
+    )
+    assert json.loads(capsys.readouterr().out)["node_roster"] == nodes[:1]
+    for invalid in [
+        None,
+        [],
+        {},
+        nodes[::-1],
+        nodes * kind.MAX_KIND_NODES,
+        *(
+            [*nodes[:-1], dict(nodes[-1], **changes)]
+            for changes in (
+                dict(name=nodes[1]["name"]),
+                dict(name="invalid..node"),
+                dict(name="a" * 64),
+                dict(uid=nodes[1]["uid"]),
+                dict(uid=CLUSTER_UID),
+                dict(uid="00000000-0000-0000-0000-000000000000"),
+                dict(uid=True),
+                dict(role="other"),
+                dict(extra=True),
+            )
+        ),
+    ]:
+        with pytest.raises(ValueError, match="node"):
+            qualify_report(dict(report, node_roster=invalid), None)
 
 
 def test_kind_replay_checks_cluster_and_oldest_observation(
