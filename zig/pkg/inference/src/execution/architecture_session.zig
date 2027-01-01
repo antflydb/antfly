@@ -12621,6 +12621,41 @@ test "Whisper host encoder output runs the resident encoder's plan and matches i
     }
 }
 
+test "Whisper raw decoder inputs run through the model's plan and match the direct decoder forward" {
+    try built.skipUnlessPayload(.whisper);
+    const a = std.testing.allocator;
+    const session = try IncrementalFixture.session(a);
+    defer session.close();
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    const config = self.arch_config.whisper;
+    const ids = [_]i64{ 0, 1, 2 };
+    const hidden = [_]f32{ 0.2, 0.4, -0.1, 0.7, 0.5, 0.6, -0.2, 0.3 };
+    var inputs = [_]Tensor{
+        try Tensor.initInt64(a, "input_ids", &.{ 1, ids.len }, &ids),
+        try Tensor.initFloat32(a, "encoder_hidden_states", &.{ 1, 2, config.d_model }, &hidden),
+    };
+    defer for (&inputs) |*tensor| tensor.deinit();
+    // The direct forward on the session's own backend is the reference.
+    var reference = try makeComputeBackend(self, a, null);
+    defer reference.deinit();
+    const encoder = try reference.fromFloat32Shape(&hidden, &.{ 1, 2, @intCast(config.d_model) });
+    defer reference.free(encoder);
+    const want = try whisper_arch.decoderForward(&reference, a, config, &ids, encoder, &.{ 1, 1 }, 1, ids.len, 2);
+    defer a.free(want);
+    for (0..2) |round| {
+        const outputs = try session.run(&inputs, a);
+        defer a.free(outputs);
+        defer for (outputs) |*tensor| tensor.deinit();
+        const cache = self.plan_cache orelse return error.TestUnexpectedResult;
+        // The second request checks the first request's plan out again.
+        if (round == 1) try std.testing.expect(cache.stats.hits >= 1);
+        try std.testing.expectEqual(@as(usize, 1), outputs.len);
+        try std.testing.expectEqualSlices(i64, &.{ 1, ids.len, config.vocab_size }, outputs[0].shape);
+        try std.testing.expectEqual(want.len, outputs[0].asFloat32().len);
+        for (want, outputs[0].asFloat32()) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-5);
+    }
+}
+
 test "native incremental host receiver retains model through actual KV steps after Session close" {
     try built.skipUnlessPayload(.whisper);
     const a = std.testing.allocator;
