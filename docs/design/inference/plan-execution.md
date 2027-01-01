@@ -28694,16 +28694,27 @@ from the Linux allocator and predates this branch.
 
 - A4B decode: 0.3–0.4 ms a token behind llama.cpp up to 3,477 tokens,
   outside attention (shared MoE block).
-- E2B image first token (226 against 210 ms). The phase timing run is
-  queued.
+- E2B image first token: 215 ms against llama.cpp's 210. With
+  `ANTFLY_SERVER_GENERATE_TIMING=1` (b0, warm, six requests) it splits into
+  multimodal_prepare 161–162 ms (image decode, preprocessing, vision tower,
+  projector) and prefill 52–53 ms over 285 rows. Prefill is in line with
+  text (39 ms for 190 rows), so the gap is in the vision tower (the shared
+  vision encoder block's owner).
 - E4B's greedy head without the Q4_0 proxy, re-exporting a resumed fitted
   cache on Metal, and the host-heap owner above.
 - DiffusionGemma on Metal:
   - The Q4_0 GGUF is on stinkbug with its mmproj; both sha256 checks match
     glowworm.
   - The dev CLI needs `--backend metal`.
-  - The planned forward accepted only BF16 streamed expert banks, so Q4_0
-    was refused. 649c689df2 admits Q4_0 banks, but that is not yet run.
+  - The planned forward accepts only BF16 streamed expert banks, so Q4_0
+    is refused (`diffusion_gemma_ops.supported`).
+  - Admitting Q4_0 banks as packed-expert views (649c689df2) let the
+    64-token full generate run: 0.6 tok/s cold, about 1.1 tok/s warm over
+    48 passes, 27.3 GB peak. But the text was wrong ("1111-1111-..."), so
+    the change is reverted (2fabd7f6d6).
+  - Still to find: whether the Q4_0 row offset into the fused gate/up bank,
+    the Q8_0 embedding, or the BF16 self-conditioning tensors are read
+    wrong. Then validate against CUDA BF16 served output.
 
 ## Training on plans, S0: the optimizer entries as plan operations, 2027-01-01
 
