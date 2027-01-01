@@ -2506,6 +2506,14 @@ stripped Debug server at `f956dea493` passed four QuePaxa runs with
 4,800 increments and 256 catalog receipts. No write required an admission
 retry. A passing run cannot establish the cause of a previous timeout.
 
+On January 1 UTC, the stripped macOS arm64 ReleaseFast server at
+`28185093af` passed [three temporary outage tests](results/hosted-metadata-survivor-pause-2027-01-01-release-macos-arm64.jsonl).
+Both engines completed a one-second pause. QuePaxa also completed a
+5,350 ms pause. In each test, cold majorities recovered 1,200 increments
+and 64 catalog receipts, with no unconfirmed catalog creates or admission
+retries. These diagnostics ran alongside other tests on the same host.
+The longer pause has no matching Raft trial on this binary.
+
 The [trial verifier](hosted_failover_comparison.py) excludes survivor pauses
 from the matched comparison. For a diagnostic run, pass the requested
 `metadata_pause_ms` to `verify`. The event must identify the stopped writer
@@ -2737,6 +2745,17 @@ on every row. The first new acknowledgement ranged from 3.068 to 4.359 s for
 Raft and 29.0 to 51.6 ms for QuePaxa.
 
 #### A full disk on a data voter
+
+On January 1 UTC, a stripped macOS arm64 ReleaseFast build of `28185093af`
+with local inference disabled passed [12 capacity checks](results/hosted-disk-full-2027-01-01-release-macos-arm64.jsonl)
+on isolated 256 MiB APFS volumes. Both engines continued writing through
+a healthy majority with a full projection on one voter. In three QuePaxa
+runs per fault, the first successful write after freeing space took
+431–991 ms for a full WAL and 533–2,577 ms for a full voter. All eight
+data cases recovered a count of three after cold restart. Retrying the
+identified writes preserved that count and a fresh increment raised it
+to four. All four QuePaxa catalog cases recovered three acknowledged
+receipts and accepted a new mutation.
 
 On January 1 UTC, a stripped Linux ARM64 Debug build of `ccf131cf70` with
 local inference disabled passed [12 capacity checks](results/hosted-disk-full-2027-01-01-debug-linux-arm64.jsonl)
