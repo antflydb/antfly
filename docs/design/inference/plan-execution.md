@@ -24759,6 +24759,271 @@ failed.
 - O(1) pin membership (pinning scans the weight map at record time).
 
 
+## Whisper sizes against whisper.cpp on plans, and the browser decoder, 2026-12-31
+
+Branch `plan-2106-whisper-sizes` (plan-2106 92a2d799aa, plan-2106 e1b8a8a8db merged in). Follows "Whisper
+encoder callers on the plan" above, whose "Not done" listed the browser
+decoder and the wasm test outside CI.
+
+### Browser decoder on plans
+
+- **`whisper_decode`** (raw decoder over whole prefixes) runs
+  `whisper_arch.plannedDecoderLogits`: the decoder forward
+  (`decoderForwardTensor`) through a plan from the model's plan cache, one
+  per `[batch, rows, encoder rows]`, with the encoder states entering as a
+  foreign input. The session's raw decoder branch (`archDispatch`, decoder
+  inputs) takes the same route. `decoderForward` (host logits) is left as
+  the tests' reference only, like `encoderForwardTensor`.
+- **Cached steps** (`whisper_request_step`) run
+  `whisper_arch.plannedStepCached`: the keyed plan forward, beginStep /
+  beginDynamic and the one unguided rerun after a divergence, moved out of
+  `WhisperNativeDecoder.plannedStep` so the server's decoder and the
+  browser share it. A request checks a decoder plan out of the model's plan
+  cache at `whisper_request_create` (which refuses a cache without
+  preallocated rows, `PlanUnsupportedOp`) and back in when it is freed or the
+  model unloads (`Model.freeWhisperRequest`). No direct decoder call is left
+  in `web/whisper_api.zig`.
+- **CI.** `web/test-whisper-wasm.mjs` builds a small random checkpoint in
+  the real tensor layout (d_model 128, two 64-wide heads, two encoder and
+  two decoder layers, no K bias) when `WHISPER_MODEL` is unset and no
+  `models/openai/whisper-tiny` is present, so it needs no download. It runs
+  in the `zig-base / wasm` job after the wasm32 ABI test.
+
+Tests: new "Whisper raw decoder inputs run through the model's plan and
+match the direct decoder forward" (native fixture: the session's raw decoder
+route hits the model plan cache on the second request and agrees with the
+direct forward within 1e-5). `test-whisper-wasm.mjs` passes on the synthetic
+checkpoint and on whisper-tiny (glowworm, node 22).
+
+### How the sizes were measured
+
+Warm servers over HTTP, as the 2026-12-24 to 12-28 sections did: our
+`antfly-inference-dev run` (ReleaseFast, c9e9f8a3c4, the model preloaded)
+against whisper.cpp v1.9.6 `whisper-server` (`-fa -bs 1 -bo 1`, `-t 4`,
+the ggml F16 build of the same size), both up at once, requests
+alternating order per trial, greedy, English. Clips: `mixlen_10s` (9.6 s),
+`speech_30s` (29.4 s) and `speech_600s` (595 s, 23 windows). whisper.cpp
+takes clips up to 30 s with `no_timestamps`/`no_context` and the long one
+with both (without timestamps it drops each window's tail). Medians of 8, 6
+and 3 trials after a warmup. Peak memory: the worker process's lifetime
+peak physical footprint (Metal, `vmmap -summary`) against whisper-server's.
+Transcripts are scored against HF transformers 5.25 (float32 on CUDA,
+greedy, English; long-form `generate` with timestamps past 30 s) and, for
+the speech clips, the script the audio was read from. Every number is the
+plan path (the encoder and decoder run only on plans on every backend).
+
+All eight checkpoints in the shared store: tiny, base, base.en, small,
+medium and large-v2 are F32 safetensors; large-v3 and large-v3-turbo F16.
+whisper.cpp's ggml builds are F16 for all of them.
+
+### Metal (stinkbug M4 Max), ms, peak footprint
+
+| Size | 10 s ours / whisper.cpp | 30 s | 600 s | Peak ours / whisper.cpp |
+|---|---|---|---|---|
+| tiny | 31.9 / 52.7 | 61.8 / 119.7 | 1,193 / 2,611 | 476 / 555 MB |
+| base | 41.5 / 53.5 | 99.1 / 165.8 | 1,894 / 3,627 | 553 / 637 MB |
+| base.en | 52.1 / 75.4 | 98.8 / 170.6 | 1,871 / 3,613 | 581 / 604 MB |
+| small | 135.6 / 167.5 | 237.4 / 350.4 | 4,719 / 7,440 | 925 MB / 1.0 GB |
+| medium | 363.9 / 412.7 | 610.5 / 810.7 | 12,106 / 16,834 | 2.0 / 2.1 GB |
+| large-v3-turbo | 320.1 / 341.6 | 410.5 / 466.9 | 8,690 / 11,807 | 2.1 / 2.1 GB |
+| large-v2 | 681.0 / 710.4 | 1,134 / 1,360 | 22,670 / 29,953 | 3.7 / 3.7 GB |
+| large-v3 | 604.4 / 711.9 | 1,006 / 1,283 | 21,051 / 30,229 | 3.7 / 3.8 GB |
+
+Ahead of whisper.cpp on every size and clip, and at or under its peak
+footprint on every size. Host load was 5 to 17 on this shared host (other
+tenants' builds); the arms of a size ran interleaved in one session.
+
+### CUDA (glowworm GB10), ms
+
+One priority hold for seven sizes (tiny in an earlier one), quiet GPU and
+idle gate checked before every size, host load 4 to 7.5; whisper.cpp v1.9.6
+CUDA `whisper-server`, same flags. Device and host memory are in "Weight
+residency" below.
+
+| Size | 10 s ours / whisper.cpp | 30 s | 600 s |
+|---|---|---|---|
+| tiny | 43.1 / 44.9 | 94.7 / 121.4 | 1,863 / 2,046 |
+| base | 42.4 / 53.2 | 126.1 / 143.3 | 2,473 / 2,890 |
+| base.en | 56.9 / 73.0 | 128.7 / 152.2 | 2,408 / 2,820 |
+| small | 121.2 / 124.6 | 273.1 / 285.5 | 5,165 / 5,658 |
+| medium | 277.7 / 303.2 | 632.0 / 681.6 | 12,037 / 13,574 |
+| large-v3-turbo | 163.6 / 188.0 | 287.7 / 326.1 | 5,745 / 7,469 |
+| large-v2 | 492.1 / 537.8 | 1,125 / 1,213 | 21,138 / 25,534 |
+| large-v3 | 492.9 / 536.8 | 1,047 / 1,129 | 21,613 / 26,315 |
+
+Ahead on every cell; the thinnest margins are small at 10 s (3%) and tiny
+at 10 s (4%). Where the short clips go (`ANTFLY_INFERENCE_PROFILE_TRANSCRIPTION`,
+host clocks): the log-mel front end takes 5.6 ms at 10 s and 14 to 16 ms
+at 30 s on this ARM host for every size, against 1 to 2 ms on the M4 Max:
+a 15% share of tiny's request. The GB10 build links no system BLAS, so
+the mel took the per-frame FFT path; the audio front-end owner's GEMM path
+(merged in plan-2106 e1b8a8a8db, after these runs) cuts it: the merged tree's pruned CLI (native backend, the same host
+front end) takes 3.5 to 5.2 ms at 10 s and 8.8 to 9.0 at 30 s against
+4.85 and 13.1 before, transcripts unchanged; the device front end is the
+owner's next step.
+The encoder's host time is 5.3 to 5.8 ms for every size; its device time
+lands in the first decoder step, so per-stage device times are not
+separable from this profile. These runs are the c9e9f8a3c4 server, before
+the base.en prompt fix (so base.en's 30 s transcript is still the old one
+there) and before the K rewrite (CUDA's encoder answers `linearQkv` and
+never records the unbiased node, so CUDA is unaffected by it).
+
+### Native (glowworm GB10 CPU, 20 Arm cores), ms
+
+The default where a host has no GPU. Warm servers as above with
+`ANTFLY_INFERENCE_REQUIRED_BACKEND=native` against `whisper-server -ng -t
+20`; no GPU lock (no GPU use), host load 5.2 to 6.0 from other users, so
+these are indicative. Trials: 3 per clip, 600 s once and only for the three
+smallest sizes.
+
+| Size | 10 s ours / whisper.cpp | 30 s | 600 s |
+|---|---|---|---|
+| tiny | 642 / 1,758 | 1,052 / 3,787 | 22,427 / 81,948 |
+| base | 736 / 1,113 | 1,802 / 2,979 | 29,281 / 92,139 |
+| base.en | 877 / 1,886 | 1,279 / 5,740 | 26,675 / 99,703 |
+| small | 2,298 / 5,957 | 3,458 / 8,900 | – |
+| medium | 6,902 / 11,207 | 14,301 / 27,495 | – |
+| large-v3-turbo | 10,359 / 11,008 | 10,470 / 11,454 | – |
+| large-v2 | 11,803 / 21,157 | 16,907 / 43,080 | – |
+| large-v3 | 14,194 / 20,552 | 17,830 / 38,026 | – |
+
+Ahead everywhere; large-v3-turbo's margin is the thinnest (6% and 9%),
+its encoder being most of the request on the CPU.
+
+### Transcripts
+
+Word error after lowercasing and dropping punctuation, both runtimes' warm
+server output:
+
+- 10 s and 30 s: every size is word-for-word HF's transcript (whisper.cpp
+  too), base.en at 30 s after the prompt fix below.
+- 600 s, ours / whisper.cpp against HF: tiny 2.53 / 2.53%, base 1.73 /
+  1.93, base.en 1.60 / 1.60 (after the fix), small 1.00 / 0.93, medium
+  0.60 / 0.60, large-v3-turbo 0.27 / 0.33, large-v2 0.73 / 0.87, large-v3
+  0.33 / 0.53. Against the script: 2.4 to 4.8% for ours, 2.6 to 5.4% for
+  whisper.cpp. The long-form differences sit at window cuts and in names,
+  the same in both runtimes.
+- **base.en was decoded with the wrong prompt.** At 30 s it read "Since
+  the period of our tale" (the script's words) where HF and whisper.cpp
+  read "of Arteil". Teacher-forced on HF's tokens, HF's logits at the first
+  differing position (the fifth text token) are ' Ar' 10.245 and ' our'
+  9.692, a 0.553 margin that F16 or BF16 weights do not move. Our model code
+  (the browser runtime, F32) gives 10.251 / 9.709 (0.542) on HF's log-mel
+  and on its own (which is within 1.9e-5 of HF's), through the raw decoder
+  and through cached steps alike; adding `<|transcribe|>` after
+  `<|startoftranscript|>` flips it to -0.41, which was our output. HF's
+  base.en `tokenizer.json` lists the multilingual language tokens
+  (`<|en|>` = 50258 and the rest), so `PromptCache` took the checkpoint for
+  multilingual and prompted `<|startoftranscript|><|en|><|transcribe|>
+  <|notimestamps|>`; OpenAI and HF prompt an English-only model with
+  `<|startoftranscript|><|notimestamps|>`. Fix: `is_multilingual: false` in
+  the generation config, or without one OpenAI's rule (a vocabulary under
+  51,865), means no language or task slot, and the English-only fallback
+  prompt is `<|notimestamps|>` alone. After it base.en matches HF at 10 s
+  and 30 s and is level with whisper.cpp at 600 s (native backend, the
+  pruned dev CLI at 80cb40aa08). Test: "an English-only checkpoint prompts
+  without a language or task slot even when its tokenizer lists them".
+
+### Weight residency
+
+CUDA (warm server, `ANTFLY_INFERENCE_MEMORY_TRACE`): one F16 copy of every
+weight on the device (`measured_weight_bytes` exactly half of an F32 file,
+or equal to an F16 one: tiny 77 MB, base 148, medium 1,537, turbo 1,631,
+large-v2 3,100, large-v3 3,101); the F32 files stay host mappings. Peak
+device bytes against whisper.cpp's own report (model, KV and compute
+buffers), MB: tiny 145 / 225, base 249 / 318, medium 1,912 / 1,922, turbo
+1,855 / 1,876, large-v2 3,666 / 3,638, large-v3 3,669 / 3,640. Worker RSS
+622 to 748 MB against whisper-server's 486 to 494, flat across sizes (CUDA
+runtime, not weights). Device plus RSS is 5 to 8% over whisper.cpp. Both
+device figures are each runtime's own accounting without the CUDA context.
+
+Metal (buffer allocation trace): at load every weight gets one private
+"model_cache" copy, F16 for F16 files and exact-F16 for the F32 files (the
+released F32 checkpoints round-trip through F16), the file mapping staying
+clean and outside the footprint. One second copy was found: each window,
+the encoder's bias-free K projection (the only unbiased encoder linear)
+went through Metal's own `linearNoBias`, which copies the weight into a
+request slot (no dense mirror, not keyed across requests) and frees it at
+window end: 12 x 2.25 MiB F32 on small, 32 x 3.12 MiB F16 on the large
+models, about 100 MB uploaded per window. Q and V took the plan's
+`resident-linear` rule, which keeps one mirrored slot on the provider.
+
+### Fixes
+
+- **K through the resident slots.** `rewrites.forConvertedDense`: the
+  converted rules plus `resident-linear-no-bias` (a `linearNoBias` of 16 or
+  more rows through `linearSlot` with the dense mirror, no bias). Whisper's
+  planned encoder takes it; other converted forwards keep `forConverted`,
+  since a quantized weight would gain a dense mirror. CUDA's encoder
+  answers `linearQkv` and never records the unbiased node.
+- **Model slots without admission.** `prepareWhisperPackedProjections`
+  returned before publishing the decoder's model slots when the session had
+  no run admission, so such sessions (the dev CLI, any unadmitted host)
+  copied the decoder's FFN matrices and token head into request slots every
+  window: on small 24 x 9 MiB plus 152 MiB of F32 per window, with a shared
+  staging buffer for each. The slots are published for every session now;
+  only the Q/K/V pack preparation, leased against the admission domain,
+  still needs it. The dev CLI runs the session's resident preparation as
+  the server's loader does. Before this the Metal dev CLI measured a
+  different configuration from the server (small 10 s 250 ms against the
+  server's 136); the earlier sections' Metal dev-CLI numbers carry it.
+- **Dev CLI windowing.** `whisper transcribe` decoded only the first 30 s;
+  it now takes the server's windowed route (`transcribeLong`) and prints
+  the window count.
+
+### The K fix on Metal
+
+Pruned ReleaseFast dev CLIs on stinkbug, the merged head (123316b05d)
+against the same tree with the `forConvertedDense` line removed, two
+rounds interleaved with the order swapped, passes 1 to 5 of six, ms (the
+dev CLI now publishes the model slots, so it measures the server's
+configuration):
+
+| Case | before | after | encoder before / after | peak before / after |
+|---|---|---|---|---|
+| small 10 s | 130.8 | 116.2 | 54.1 / 40.0 | 841 / 857 MB |
+| small 30 s | 229.2 | 214.2 | 53.9 / 39.8 | 846 / 867 MB |
+| large-v3-turbo 10 s | 316.3 | 296.4 | 252.9 / 234.2 | 2,024 / 2,042 MB |
+| large-v3-turbo 30 s | 393.3 | 374.9 | 251.8 / 234.1 | 2,035 / 2,053 MB |
+
+Transcripts identical in every pair; decode per token unchanged (1.55 and
+1.25 ms). The K mirrors stay on the provider between requests, 16 to 21 MB
+of peak. The Metal server table above predates the fix, so its small and
+turbo rows are 14 and 19 ms a window slower than the head.
+
+### Tests
+
+New: "Whisper raw decoder inputs run through the model's plan and match the
+direct decoder forward", "an English-only checkpoint prompts without a
+language or task slot even when its tokenizer lists them".
+`web/test-whisper-wasm.mjs` passes on the synthetic checkpoint and on
+whisper-tiny. Filtered Debug runs (`Whisper`, `whisper`, `incremental`,
+`exact F16 linear scope`, `rewrite`, `English-only`, `mel`), pruned
+`-Dtest-architectures=whisper` binaries: Metal at the merged head
+(laptop M4 Max): 177 selected, 150 passed, 27 skipped; CUDA (glowworm) at
+80cb40aa08: 132 selected, 113 passed, 19 skipped, and at the merged head
+at the merged head queued in the shared lane at hand-back (glowworm `~/wsz-logs/ut4.log`). `zig build check -Dstrip=true` with and without
+`-Dcuda=true` and `scripts/check_pruned_builds.sh --jobs 2` (68 builds, 0
+failed) pass at the merged head.
+
+### Not done
+
+- The Metal 10/30/600 s table above is the c9e9f8a3c4 server, before the
+  K fix; the fix's own before/after is the dev-CLI A/B above.
+- CUDA per-stage device times (encode, decode per token) are not separable
+  from the host profile; the encoder's device time lands in the first step.
+- The log-mel front end on the GB10 host is still 3 to 4 times the M4 Max's
+  cost after the GEMM path; the planned device front end belongs to the
+  audio front-end owner.
+- base.en's CUDA and Metal server timings were taken before the prompt fix;
+  its transcript after the fix was checked on the native backend only.
+- The decoder cache's cross K/V projections (`DecodeCache.init`, once a
+  window over the encoder output) still run on the backend directly, in
+  the server and the browser alike; only the steps and the raw decoder
+  moved onto plans here.
+- Native 600 s for small and larger was not run (minutes per request on
+  the CPU); native memory was not compared.
+
 ## Gemma 4 native KV checkpoints on CUDA with planned decode, 2026-12-31
 
 Branch `plan-2106-gemmackpt` (on 9d2ebe21e0, the kvwindow fix below). On the GB10,
