@@ -379,7 +379,9 @@ pub const Shadow = struct {
     pub fn initEmpty(self: *@This(), runner: *Runtime) !void {
         if (self.manager != null or self.storage != null or self.state != null) return error.InvalidCompactionProbe;
         const dtype = runner.context.kv_dtype orelse return error.UnsupportedCompactionQueryDType;
-        if (Receiver.of(runner.context.backend) == null or dtype != .f16) return error.UnsupportedCompactionQueryRoute;
+        // Provisioning needs only a device KV owner (initUnderExecution checks
+        // the backend kind); restoring into it checks the receiver.
+        if (dtype != .f16) return error.UnsupportedCompactionQueryRoute;
         var execution_scope = try runner.context.execution.acquireScope();
         defer if (execution_scope) |*scope| scope.deinit();
         try self.initUnderExecution(runner, dtype);
