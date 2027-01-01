@@ -1297,6 +1297,9 @@ jobs:
           python3 ../../tools/run_bounded_zig_build.py --report ../../reports/wasm-compute-build.json build test-wasm-compute -j1 --summary all
           python3 ../../tools/run_bounded_zig_build.py --report ../../reports/wasm-abi32-build.json build wasm -Dwasm=true -j1 --summary all
           node web/test-wasm-abi.mjs wasm32
+          # Whisper's browser encoder, raw decoder and cached steps run through
+          # plans; without WHISPER_MODEL the test builds a small random checkpoint.
+          node web/test-whisper-wasm.mjs
           python3 ../../tools/run_bounded_zig_build.py --report ../../reports/wasm-abi64-build.json build wasm -Dwasm=true -Dwasm-memory-model=wasm64 -j1 --summary all
           node web/test-wasm-abi.mjs wasm64
 

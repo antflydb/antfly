@@ -21,12 +21,65 @@ import { resolve, sep } from 'node:path';
 import { instantiateAntflyInferenceWasm } from './test-wasm-runtime.mjs';
 
 const root = new URL('../', import.meta.url);
-const modelDir = process.env.WHISPER_MODEL
-  ? pathToFileURL(resolve(process.env.WHISPER_MODEL) + sep)
-  : new URL('models/openai/whisper-tiny/', root);
-const required = ['config.json', 'tokenizer.json', 'model.safetensors'];
-const missing = required.filter(name => !fs.existsSync(new URL(name, modelDir)));
-if (missing.length) throw new Error(`Missing Whisper model files in ${fileURLToPath(modelDir)}: ${missing.join(', ')}`);
+
+// A small random Whisper checkpoint in the real tensor layout (64-wide heads,
+// no K bias), so CI runs the test without a downloaded model.
+function syntheticWhisper() {
+  const config = {
+    model_type: 'whisper', d_model: 128, encoder_layers: 2, decoder_layers: 2,
+    encoder_attention_heads: 2, decoder_attention_heads: 2, encoder_ffn_dim: 256, decoder_ffn_dim: 256,
+    num_mel_bins: 80, vocab_size: 96, max_source_positions: 64, max_target_positions: 32,
+    bos_token_id: 90, eos_token_id: 90, pad_token_id: 90, decoder_start_token_id: 91,
+  };
+  let state = 0x2545f491;
+  const random = () => { state ^= state << 13; state ^= state >>> 17; state ^= state << 5; return ((state >>> 0) / 0x100000000 - 0.5) * 0.2; };
+  const entries = [];
+  const add = (name, shape, fill) => {
+    const values = new Float32Array(shape.reduce((a, b) => a * b, 1));
+    for (let i = 0; i < values.length; i++) values[i] = fill ?? random();
+    entries.push([name, shape, values]);
+  };
+  const d = config.d_model;
+  const linear = (prefix, out, input, bias = true) => { add(`${prefix}.weight`, [out, input]); if (bias) add(`${prefix}.bias`, [out]); };
+  const norm = prefix => { add(`${prefix}.weight`, [d], 1); add(`${prefix}.bias`, [d], 0); };
+  add('model.encoder.conv1.weight', [d, config.num_mel_bins, 3]); add('model.encoder.conv1.bias', [d]);
+  add('model.encoder.conv2.weight', [d, d, 3]); add('model.encoder.conv2.bias', [d]);
+  add('model.encoder.embed_positions.weight', [config.max_source_positions, d]);
+  add('model.decoder.embed_positions.weight', [config.max_target_positions, d]);
+  add('model.decoder.embed_tokens.weight', [config.vocab_size, d]);
+  for (const side of ['encoder', 'decoder']) {
+    norm(`model.${side}.layer_norm`);
+    for (let layer = 0; layer < config[`${side}_layers`]; layer++) {
+      const prefix = `model.${side}.layers.${layer}`;
+      const attentions = side === 'decoder' ? ['self_attn', 'encoder_attn'] : ['self_attn'];
+      for (const attention of attentions) {
+        for (const projection of ['q_proj', 'k_proj', 'v_proj', 'out_proj']) linear(`${prefix}.${attention}.${projection}`, d, d, projection !== 'k_proj');
+        norm(`${prefix}.${attention}_layer_norm`);
+      }
+      norm(`${prefix}.final_layer_norm`);
+      linear(`${prefix}.fc1`, config[`${side}_ffn_dim`], d);
+      linear(`${prefix}.fc2`, d, config[`${side}_ffn_dim`]);
+    }
+  }
+  const header = {}; let position = 0;
+  for (const [name, shape, values] of entries) { header[name] = { dtype: 'F32', shape, data_offsets: [position, position + values.byteLength] }; position += values.byteLength; }
+  const headerBytes = Buffer.from(JSON.stringify(header)), prefix = Buffer.alloc(8);
+  prefix.writeBigUInt64LE(BigInt(headerBytes.length));
+  const weights = Buffer.concat([prefix, headerBytes, ...entries.map(([, , values]) => Buffer.from(values.buffer))]);
+  return { configBytes: Buffer.from(JSON.stringify(config)), weights, source: 'synthetic checkpoint' };
+}
+
+function whisperCheckpoint() {
+  const explicit = process.env.WHISPER_MODEL;
+  const modelDir = explicit ? pathToFileURL(resolve(explicit) + sep) : new URL('models/openai/whisper-tiny/', root);
+  const required = ['config.json', 'model.safetensors'];
+  const missing = required.filter(name => !fs.existsSync(new URL(name, modelDir)));
+  if (missing.length) {
+    if (explicit) throw new Error(`Missing Whisper model files in ${fileURLToPath(modelDir)}: ${missing.join(', ')}`);
+    return syntheticWhisper();
+  }
+  return { configBytes: fs.readFileSync(new URL('config.json', modelDir)), weights: fs.readFileSync(new URL('model.safetensors', modelDir)), source: fileURLToPath(modelDir) };
+}
 
 const { wasm, abi, size, offset } = await instantiateAntflyInferenceWasm(fileURLToPath(root), { memoryModel: 'wasm32' });
 assert.equal(wasm.whisper_abi_version(), 3);
@@ -63,10 +116,9 @@ function assertLogits(actual, expected) {
 let model = 0;
 let request = 0;
 try {
-  const configBytes = fs.readFileSync(new URL('config.json', modelDir));
+  const { configBytes, weights, source } = whisperCheckpoint();
   const { d_model, num_mel_bins, vocab_size, decoder_start_token_id } = JSON.parse(configBytes);
   {
-    const weights = fs.readFileSync(new URL('model.safetensors', modelDir));
     const weightsPtr = alloc(Uint8Array, weights), configPtr = alloc(Uint8Array, configBytes);
     const load = () => abi.invoke('load_model_whisper', [weightsPtr, size(weights.length), configPtr, size(configBytes.length)]);
     // Steady-state unload/reload reuses the arena, including FP32 weights.
@@ -125,7 +177,7 @@ try {
   assert.throws(() => abi.invoke('whisper_request_step', [model, request, nextId, size(1), cached, size(vocab_size)]), /InvalidHandle/);
   request = 0;
   model = 0;
-  console.log('Whisper raw and incremental logits agree; output bounds, retry, reset and request ownership are preserved');
+  console.log(`Whisper raw and incremental logits agree (${source}); output bounds, retry, reset and request ownership are preserved`);
 } finally {
   if (request && !abi.invalidated) abi.invoke('whisper_request_free', [model, request]);
   for (let i = allocated.length; i > 0; i--) release();

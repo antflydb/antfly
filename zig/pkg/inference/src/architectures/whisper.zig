@@ -187,6 +187,9 @@ pub fn plannedEncoder(cb: *ComputeBackend, cache: *plan_mod.Cache, allocator: st
     // planned encoder is 52 against 189 ms on small without them), and the
     // eager forward's row kernels.
     var options = plan_mod.convertedOptionsFor(cb);
+    // Every encoder weight is dense, so the bias-free K projection takes
+    // the resident slots too instead of a request copy per window.
+    options.rewrites = plan_mod.rewrites.forConvertedDense(cb);
     // The features are a new tensor each request: named by first use.
     options.adopt_foreign = true;
     options.foreign_by_order = true;
@@ -381,6 +384,9 @@ const EncoderLayerWeights = struct {
 
 /// Run the Whisper decoder forward pass.
 /// Returns logits: [batch * dec_seq * vocab_size] as f32.
+/// The decoder over whole token prefixes with logits on the host, run
+/// directly on `cb`. Callers run it through a plan (`plannedDecoderLogits`);
+/// tests run it directly as the reference.
 pub fn decoderForward(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -407,6 +413,48 @@ pub fn decoderForwardTensor(
     enc_seq: usize,
 ) !CT {
     return decoderForwardOutput(true, cb, allocator, config, decoder_input_ids, encoder_hidden, encoder_mask, batch, dec_seq, enc_seq);
+}
+
+/// The decoder over whole token prefixes (`decoderForwardTensor`) as a
+/// forward of a plan from `cache`, one per shape: logits
+/// `[batch * dec_seq * vocab_size]` on the host. `encoder_hidden` is the
+/// caller's tensor on `cb` and enters the plan as a foreign input. It is the
+/// raw decoder route of the session and the browser runtime. Null when the
+/// forward needs an entry plans cannot represent.
+pub fn plannedDecoderLogits(
+    cb: *ComputeBackend,
+    cache: *plan_mod.Cache,
+    allocator: std.mem.Allocator,
+    config: Config,
+    decoder_input_ids: []const i64,
+    encoder_hidden: CT,
+    encoder_mask: []const i64,
+    batch: usize,
+    dec_seq: usize,
+    enc_seq: usize,
+) !?[]f32 {
+    const Forward = struct {
+        allocator: std.mem.Allocator,
+        config: Config,
+        ids: []const i64,
+        encoder_hidden: CT,
+        mask: []const i64,
+        batch: usize,
+        dec_seq: usize,
+        enc_seq: usize,
+
+        pub fn run(f: @This(), backend: *ComputeBackend) !CT {
+            return decoderForwardTensor(backend, f.allocator, f.config, f.ids, f.encoder_hidden, f.mask, f.batch, f.dec_seq, f.enc_seq);
+        }
+    };
+    const key = plan_mod.key("whisper-decoder-prefix", &.{ batch, dec_seq, enc_seq });
+    var options = plan_mod.convertedOptionsFor(cb);
+    options.adopt_foreign = true;
+    options.foreign_by_order = true;
+    const forward = Forward{ .allocator = allocator, .config = config, .ids = decoder_input_ids, .encoder_hidden = encoder_hidden, .mask = encoder_mask, .batch = batch, .dec_seq = dec_seq, .enc_seq = enc_seq };
+    const logits = (try plan_mod.runDetachedWith(cb.*, cache, key, options, Forward, forward)) orelse return null;
+    defer cb.free(logits);
+    return try cb.toFloat32(logits, allocator);
 }
 
 /// Runtime learned positions for compiled incremental execution. The ordinary
@@ -1506,6 +1554,93 @@ pub fn decoderStepCachedLogits(
         .logits => |row| row,
         else => error.InvalidInputShape,
     };
+}
+
+/// The model plan cache's name for a Whisper decoder's step plan.
+pub fn decoderPlanKey() u64 {
+    return plan_mod.key("whisper-decoder", &.{});
+}
+
+/// The options a decoder's step plan is made with: the cache and the
+/// weights stay on the wrapped backend and enter the plan as foreign
+/// tensors.
+pub fn decoderPlanOptions(cb: *const ComputeBackend) plan_mod.Options {
+    var options = plan_mod.optionsFor(cb);
+    options.adopt_foreign = true;
+    return options;
+}
+
+/// `decoderStepCachedWithWorkspace` as a keyed forward of `plan`, a plan over
+/// `cb` (`decoderPlanOptions`): the cache writes, attention and projections
+/// are deferred into segments up to the logits readback. The cache must be
+/// preallocated. A failed step wrote only the rows a rerun writes again.
+/// A pipelined step encodes into the frame the caller opened.
+pub fn plannedStepCached(
+    plan: *plan_mod.PlanCompute,
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    tokens: []const i64,
+    cache: *DecodeCache,
+    output: StepOutput,
+    workspace: ?usize,
+) !StepResult {
+    if (!cache.preallocated()) return error.PlanUnsupportedOp;
+    var forward = plan.backend();
+    forward.execution_control = cb.execution_control;
+    // One plan per step width and kind of choice: the cache position and
+    // live length vary from step to step as inputs, not as part of the
+    // key. The choice's fixed operands (how many ids are suppressed,
+    // whether the no-speech probe is read) change only at the first
+    // free token, which gets its own plan instead of re-recording the
+    // steady one.
+    // A pipelined step embeds the token a previous step left in one of
+    // two device slots, alternating: one plan per slot. A device-drawn
+    // (sampled) choice records other calls than a greedy one.
+    const choice: [4]usize = switch (output) {
+        .stats => |request| .{ 1 + @as(usize, request.params.suppress_count), request.params.probe_id, request.params.ts_begin, @intFromBool(request.params.mode != 0) },
+        .pipelined => |request| .{ 1 + @as(usize, request.params.suppress_count), request.params.probe_id, request.params.ts_begin, if (request.device_token_slot) |slot| 2 + slot else 1 },
+        else => .{ 0, 0, 0, 0 },
+    };
+    const key = plan_mod.key("whisper-step", &.{ tokens.len, choice[0], choice[1], choice[2], choice[3] });
+    var step_output = output;
+    switch (step_output) {
+        .pipelined => |*request| request.planned = true,
+        .stats => |*request| request.planned = true,
+        else => {},
+    }
+    // A forward that diverged from its key's recording (a backend that
+    // declined a call it answered before) runs once more, unguided: the
+    // rows it wrote are the rows the rerun writes again.
+    const start_positions = cache.positions;
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        cache.positions = start_positions;
+        // A single token after the prompt is a decode step: the backend
+        // reads its cache row and live length from the device, so one
+        // recording relaunches for every step.
+        if (tokens.len == 1 and start_positions != 0)
+            plan.beginStep(key, start_positions, start_positions + 1)
+        else
+            plan.beginDynamic(key, &.{ start_positions, start_positions + tokens.len });
+        const value = decoderStepCachedWithWorkspace(&forward, allocator, config, tokens, cache, step_output, workspace) catch |err| {
+            plan.abandon();
+            if (err == error.PlanDiverged and output != .pipelined and attempt == 0) continue;
+            // A pipelined step the backend could not encode fails as a
+            // declined lookahead does.
+            if (output == .pipelined and err == error.PlanDiverged) return error.UnsupportedOperation;
+            return err;
+        };
+        plan.end() catch |err| {
+            if (value == .logits) allocator.free(value.logits);
+            if (err == error.PlanDiverged and output != .pipelined and attempt == 0) continue;
+            // A choice the backend declined when its write ran fails the
+            // step as a declined choice does.
+            if (output == .pipelined and err == error.PlanDiverged) return error.UnsupportedOperation;
+            return err;
+        };
+        return value;
+    }
 }
 
 /// The pre-norm residual stream between sublayers. `pending` holds a
