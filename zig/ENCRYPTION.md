@@ -80,6 +80,15 @@ with the old primary offline and checks the original acknowledgement,
 promotion fence, rows and index. The subsequent archive inventory still
 includes both roles.
 
+For both Raft and QuePaxa, check the [incoming voter](e2e/antfly/voter_qualification.py)
+at replacement and again after it rejoins. Compare the routed query with
+the union of index hits from all three groups on that voter. Document
+queries identify the full-text index. Relational queries select the
+`by_body` index and require a row cursor and the current schema version
+for every local hit. On rejoin the index must include all three missed
+writes and exclude the retired value. Each receipt must report three
+local groups, even if another voter could serve a correct public result.
+
 The migration report must include six verified cases and six verified
 remounts. The controller takeover report independently requires four
 verified remounts, one for each voter backend and storage model.
@@ -160,6 +169,13 @@ log. After interruption, add `--resume-sha256 "$CHECKPOINT_SHA256"`
 to the command, using the latest approved digest from that log. Keep
 the original maximum age. Use a fresh directory if the latest digest
 is unavailable, the inputs changed or the run expired.
+
+A stop request before publication leaves the previous checkpoint in
+place. Once publication starts, the runner finishes the directory sync
+and verifies the checkpoint and its inputs. It prints the new digest
+before honoring a pending stop. A sync error, expired deadline or input
+change during this step prevents acknowledgement. If a crash leaves a
+newer file with no trusted digest, start in a fresh directory.
 
 The runner checks the entire prefix again, including case membership,
 receipts and time order. It reruns the interrupted drill from the start.

@@ -750,8 +750,16 @@ def test_preseed_probe_withdrawal_stops_before_next_request(monkeypatch, boundar
     assert len(calls) == stop
 
 
-@pytest.mark.parametrize("fault", [None, "missing", "stale", "unresolved", "redirect"])
-def test_incoming_document_index_requires_all_local_groups(monkeypatch, fault):
+@pytest.mark.parametrize(
+    "schema_version,fault",
+    [
+        (version, fault)
+        for version in (None, 0)
+        for fault in (None, "missing", "stale", "unresolved", "redirect")
+    ]
+    + [(0, "boolean_epoch"), (17, "wrong_epoch"), (17, None)],
+)
+def test_incoming_index_requires_all_local_groups(monkeypatch, schema_version, fault):
     import voter_qualification as voter
 
     endpoint = "http://incoming/db/v1"
@@ -770,17 +778,44 @@ def test_incoming_document_index_requires_all_local_groups(monkeypatch, fault):
     )
 
     def post(url, **options):
-        body = options["json"]["full_text_search"]["match"]["text"]
+        payload = options["json"]
+        relational = schema_version is not None
+        route = "rows/query" if relational else "query"
+        local = url != f"{endpoint}/tables/reports/{route}"
+        if relational:
+            query = payload["_relational_query"] if local else payload
+            (body,) = query["lower"]["values"]
+            assert query == {
+                "index": "by_body",
+                "schema_version": schema_version,
+                "fields": ["body"],
+                "limit": 2,
+                "lower": {"values": [body]},
+                "upper": {"values": [body]},
+            }
+            if local:
+                assert payload == {
+                    "fields": ["body"],
+                    "limit": 2,
+                    "exclusive_to": True,
+                    "_relational_query": query,
+                }
+        else:
+            body = payload["full_text_search"]["match"]["text"]
         found = [key for key, row in rows.items() if body == row["body"]]
         indexes = [migration.VOTER_TEXT_INDEX]
-        if url != endpoint + "/tables/reports/query":
+        epoch, cursor = schema_version, "index-cursor"
+        if local:
             assert options["allow_redirects"] is False
             assert options["headers"]["service"] == "local"
-            assert options["headers"]["X-Antfly-Resolved-Indexes"] == "1"
+            assert options["headers"]["Authorization"] is None
+            if not relational:
+                assert options["headers"]["X-Antfly-Resolved-Indexes"] == "1"
             group = int(url.split("/groups/")[1].split("/")[0])
+            suffix = "documents" if relational else "query"
             assert (
                 url
-                == f"http://incoming/internal/v1/groups/{group}/tables/physical%3Areports/query"
+                == f"http://incoming/internal/v1/groups/{group}/tables/physical%3Areports/{suffix}"
             )
             calls.append((group, body))
             if group == 2:
@@ -788,11 +823,33 @@ def test_incoming_document_index_requires_all_local_groups(monkeypatch, fault):
                     return SimpleNamespace(status_code=307)
                 if fault == "missing":
                     found = []
+                if fault == "wrong_epoch":
+                    epoch = 0
+                if fault == "boolean_epoch":
+                    epoch = False
+                if fault == "unresolved":
+                    cursor = None
                 if body == "retired":
                     if fault == "stale":
                         found = ["8"]
                     if fault == "unresolved":
                         indexes = []
+        if relational:
+            return SimpleNamespace(
+                status_code=200,
+                raise_for_status=lambda: None,
+                text="\n".join(
+                    json.dumps(
+                        dict(
+                            _id=key,
+                            row={"body": body},
+                            schema_version=epoch,
+                            cursor=cursor,
+                        )
+                    )
+                    for key in found
+                ),
+            )
         page = {
             "status": 200,
             "resolved_indexes": indexes,
@@ -812,7 +869,7 @@ def test_incoming_document_index_requires_all_local_groups(monkeypatch, fault):
             (42, {1, 2, 3}),
             "reports",
             rows,
-            schema_version=None,
+            schema_version=schema_version,
             absent=("retired",),
         )
 
@@ -828,27 +885,6 @@ def test_incoming_document_index_requires_all_local_groups(monkeypatch, fault):
             for group, key in enumerate("08z", 1)
             for term in ("current" + key, "retired")
         ]
-
-
-def test_relational_index_receipt_does_not_claim_voter_local_reads(monkeypatch):
-    import voter_qualification as voter
-
-    def probe(post, url, rows, **options):
-        assert url == "incoming/db/v1/tables/reports"
-        assert options["schema_version"] == 0 and options["absent"] == ("old",)
-        return sorted(rows)
-
-    monkeypatch.setattr(voter, "assert_index_rows", probe)
-    assert voter._probe_voter_indexes(
-        SimpleNamespace(post=None),
-        "incoming/db/v1",
-        None,
-        (42, {1, 2, 3}),
-        "reports",
-        {"a": {"body": "current"}},
-        schema_version=0,
-        absent=("old",),
-    ) == (["a"], 0)
 
 
 @pytest.mark.parametrize(

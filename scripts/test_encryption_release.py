@@ -17,7 +17,10 @@
 
 import hashlib
 import json
+import os
 import shlex
+import signal
+import stat
 import sys
 import time
 from datetime import UTC, datetime, timedelta
@@ -1595,6 +1598,105 @@ def test_progress_ownership_at_safe_boundaries(tmp_path, monkeypatch, fault):
         gate.qualify(binary, log, **options)
     assert calls == ([] if fault == "memory" else [gate.local.REMOTE_DOCUMENT_FOCUS])
     assert len(list(progress.iterdir())) == 3
+
+
+@pytest.mark.parametrize("stop", ["withdrawal", "signal"])
+def test_directory_sync_stop_announces_verified_prefix_before_cancellation(
+    tmp_path, monkeypatch, capsys, stop
+):
+    binary, log, options, last = _stop_release(tmp_path, monkeypatch, 3)
+    capsys.readouterr()
+    sync = os.fsync
+    original = signal.getsignal(signal.SIGTERM)
+    cancelled = False
+    calls = []
+    run = gate.local.qualify_focused
+
+    def observe(candidate, focus):
+        calls.append(focus)
+        return run(candidate, focus)
+
+    def stop_after_install(fd):
+        nonlocal cancelled
+        sync(fd)
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            if stop == "signal":
+                assert signal.getsignal(signal.SIGTERM) != original
+                signal.raise_signal(signal.SIGTERM)
+            else:
+                cancelled = True
+
+    monkeypatch.setattr(gate.local, "qualify_focused", observe)
+    limits = dict(max_rows=1, max_bytes=16 << 20, memory_bytes=64 << 20, concurrency=1)
+    with (
+        monkeypatch.context() as patch,
+        pytest.raises(InterruptedError),
+        operation_control.admitted(
+            time.monotonic() + 60,
+            limits,
+            cancelled=(lambda: cancelled) if stop == "withdrawal" else None,
+        ),
+    ):
+        patch.setattr(os, "fsync", stop_after_install)
+        gate.qualify(binary, log, **options)
+    assert signal.getsignal(signal.SIGTERM) == original
+    assert calls == [gate.local.REMOTE_DOCUMENT_FOCUS]
+    checkpoints = sorted(last.parent.iterdir())
+    assert len(checkpoints) == 4
+    message = capsys.readouterr().err.strip()
+    prefix = "encryption progress completed=4 checkpoint_sha256="
+    assert message == prefix + hashlib.sha256(checkpoints[-1].read_bytes()).hexdigest()
+
+    with pytest.raises(ValueError, match="differs from approved digest"):
+        gate.qualify(binary, log, **options)
+    options["resume_sha256"] = message.removeprefix(prefix)
+    result = gate.qualify(binary, log, **options)
+    assert calls == [focus for _, focus, _ in gate._DRILLS[3:]]
+    saved = json.loads(checkpoints[-1].read_bytes())
+    assert result["remote_reads"] == saved["reports"]["remote_reads"]
+
+
+@pytest.mark.parametrize(
+    "fault,exception,reason",
+    [
+        ("sync", OSError, "directory sync failed"),
+        ("expired", evidence.RecoveryDeadlineExceeded, "deadline exceeded"),
+        ("changed", ValueError, "inputs changed"),
+    ],
+)
+def test_directory_sync_stop_never_announces_uncertain_progress(
+    tmp_path, monkeypatch, capsys, fault, exception, reason
+):
+    binary, log, options, _ = _stop_release(tmp_path, monkeypatch, 3)
+    capsys.readouterr()
+    sync = os.fsync
+    cancelled = False
+    deadline = time.monotonic() + 60
+
+    def fail_while_stopping(fd):
+        nonlocal cancelled
+        sync(fd)
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            return
+        cancelled = True
+        if fault == "sync":
+            raise OSError("directory sync failed")
+        if fault == "expired":
+            monkeypatch.setattr(
+                evidence, "time", SimpleNamespace(monotonic=lambda: deadline)
+            )
+        if fault == "changed":
+            binary.write_bytes(b"other candidate")
+
+    monkeypatch.setattr(os, "fsync", fail_while_stopping)
+    limits = dict(max_rows=1, max_bytes=16 << 20, memory_bytes=64 << 20, concurrency=1)
+    with (
+        pytest.raises(exception, match=reason),
+        operation_control.admitted(deadline, limits, cancelled=lambda: cancelled),
+    ):
+        gate.qualify(binary, log, **options)
+    assert cancelled
+    assert "checkpoint_sha256=" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

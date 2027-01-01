@@ -88,17 +88,24 @@ class Journal:
             encoded.extend(chunk.encode("ascii"))
         encoded.extend(b"\n")
         target = self.targets[len(self.generations)]
-        generation = publish_checkpoint_bytes(
-            self.directory, target, encoded, check_current=guard
-        )
-        self.generations.append(generation)
-        guard()
-        print(
-            f"encryption progress completed={len(self.generations)} "
-            f"checkpoint_sha256={hashlib.sha256(encoded).hexdigest()}",
-            file=sys.stderr,
-            flush=True,
-        )
+        # Resume requires the latest independent digest. Once installed,
+        # finish checking and announcing this cut before honoring a stop.
+        with operation_control.checkpoint_publication() as begin:
+            generation = publish_checkpoint_bytes(
+                self.directory,
+                target,
+                encoded,
+                check_current=guard,
+                before_publish=begin,
+            )
+            self.generations.append(generation)
+            guard()
+            print(
+                f"encryption progress completed={len(self.generations)} "
+                f"checkpoint_sha256={hashlib.sha256(encoded).hexdigest()}",
+                file=sys.stderr,
+                flush=True,
+            )
 
 
 @contextmanager

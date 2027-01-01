@@ -51,7 +51,7 @@ if [[ "$stage" == release ]]; then
         docstore-row-heap-test antfly-common-secrets-test vector-migration-test antfly-graph-metric-contract-test
         graph-runtime-test antfly-common-test antfly-system-catalog-standalone-test
         antfly-storage-owner-source-test
-        antfly-api-transactions-test antfly-metadata-sql-prepared-test antfly-metadata-graph-logical-test
+        antfly-api-transactions-test source-admission-test antfly-metadata-sql-prepared-test antfly-metadata-graph-logical-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
         antfly-standalone-staged-restore-test
         antfly-api-restore-owner-test antfly-api-mcp-auth-test antfly-native-fk-generation-test
@@ -83,6 +83,9 @@ if [[ "$stage" == release ]]; then
     targets+=(quepaxa-wal-test)
     targets+=(antfly-native-reporter-recovery-test antfly-standalone-native-activation-test antfly-sql-transaction-lifecycle-test)
     release_checks+=(
+        "retained read client search cohort certifies catalog timeout only before a mounted BEGIN"
+        "distributed txn topology admits online copy but fences freeze cancellation and stale epochs"
+        "bound source admission only certifies stale catalog rejection before BEGIN"
         "QuePaxa HTTP read admission repairs a local vote that arrived before frozen capture"
         "wal replica state proves supersession only for a committed replacement at the exact index"
         "managed coordinator retries only writes proven to have no effect"

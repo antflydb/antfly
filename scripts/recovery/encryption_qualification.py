@@ -946,7 +946,7 @@ def _validate_voters(expect, row, mode, backend):
         stores=voter_stores,
         index_name=row["indexes"]["index_name"],
         indexed_rows=row["restart"]["rows"] + 1,
-        local_index_groups=row["journals"]["groups"] if mode == "document" else 0,
+        local_index_groups=row["journals"]["groups"],
         sha256=valid_nonempty_pin,
         primary_sha256=valid_nonempty_pin,
     )

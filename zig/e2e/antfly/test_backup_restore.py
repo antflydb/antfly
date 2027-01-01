@@ -2338,6 +2338,7 @@ def _batch_cluster_docs_when_writable(
     timeout_s=30.0,
     observation_timeout_s: float | None = None,
     sync_level="write",
+    require_ack: bool = False,
     api_url: str | None = None,
     idempotency_key: str | None = None,
     offline_data: tuple[int, ...] = (),
@@ -2462,6 +2463,18 @@ def _batch_cluster_docs_when_writable(
             batch == "outcome_unknown"
             or batch.get("code") == "transaction_outcome_unknown"
         ):
+            observing = True
+            # An edge-only command creates no document row. A GET for that
+            # key may correctly return 404 even after a successful commit.
+            if any(
+                isinstance(row, dict) and row.keys() == {"_edges"}
+                for row in docs.values()
+            ):
+                raise AssertionError("document reads cannot verify edge-only commands")
+            if require_ack:
+                raise AssertionError(
+                    "document reads cannot establish a batch acknowledgement"
+                )
             # A slow admission may leave too little time for a full read-only
             # pass. A separate observation budget never permits another POST.
             observe_until = (
@@ -2473,7 +2486,6 @@ def _batch_cluster_docs_when_writable(
             # A missing inserted row and an unavailable read both fail
             # verification. Count statuses separately because a 404 proves
             # a deletion. Never retain read bodies, URLs or exception text.
-            observing = True
             insert_reads: Counter[str] = Counter()
             delete_reads: Counter[str] = Counter()
 
@@ -2533,7 +2545,14 @@ def _batch_cluster_docs_when_writable(
             )
             print("batch effects confirmed by document reads; batch was not replayed")
             return None
-        assert isinstance(batch, dict)
+        assert isinstance(batch, dict) and last_response is not None
+        if require_ack and last_response.status_code != 201:
+            # A 202 may include all inserted counts with visibility pending
+            # or repair required. Neither acknowledges a full-index barrier.
+            pytest.fail(
+                f"batch acknowledgement required, got HTTP {last_response.status_code}; "
+                "batch was not replayed"
+            )
         return batch
     except (AssertionError, requests.RequestException) as exc:
         # Preserve routing and proposal diagnostics for unresolved outcomes
@@ -8214,8 +8233,157 @@ def _check_graph_edge(
             )
 
 
+def _write_graph_batch(cluster, session, table, docs):
+    batch = _batch_cluster_docs_when_writable(
+        cluster, session, table, inserts=docs, sync_level="full_index", require_ack=True
+    )
+    assert batch is not None and type(batch.get("inserted")) is int
+    assert batch["inserted"] == len(docs)
+
+
+@pytest.mark.parametrize(
+    "status,body,reason",
+    [
+        (
+            409,
+            b'{"code":"transaction_outcome_unknown","retryable":false,'
+            b'"transaction_id":"private-id"}',
+            "edge-only commands",
+        ),
+        (500, b'{"error":"Timeout","message":"batch failed"}', "batch acknowledgement"),
+        (202, b'{"status":"committed_pending","inserted":2}', "HTTP 202"),
+        (202, b'{"status":"committed_repair_required","inserted":2}', "HTTP 202"),
+    ],
+    ids=("edge-unknown", "seed-timeout", "pending", "repair"),
+)
+def test_setup_graph_batch_requires_acknowledgement(status, body, reason):
+    from unittest.mock import Mock
+
+    cluster = Mock(
+        data_api_urls=["http://fixture"],
+        assert_processes_alive=Mock(),
+        debug_logs=lambda: "fixture logs",
+    )
+    response = requests.Response()
+    response.status_code = status
+    response._content = body
+    session = Mock()
+    session.post.return_value = response
+    docs = GraphEdge("private-source", "private-target").documents()
+    if status == 500:
+        # The seed rows are readable but still require a full-index receipt.
+        docs = {"0:seed": {"body": "private-a"}, "z:seed": {"body": "private-b"}}
+    with pytest.raises((AssertionError, pytest.fail.Exception), match=reason) as caught:
+        _write_graph_batch(cluster, session, "rows", docs)
+    assert "private-" not in str(caught.value)
+    session.post.assert_called_once()
+    assert session.post.call_args.kwargs["json"]["sync_level"] == "full_index"
+    session.get.assert_not_called()
+
+
+def _wait_for_split_graph_backfill(cluster, session, table):
+    # CREATE acknowledges the definition. The preceding seed write cannot
+    # acknowledge an index that did not yet exist. Observe the published
+    # revision and current runtime for both shards before the first BEGIN.
+    apis = cluster.data_api_urls
+    assert apis
+    deadline = time.monotonic() + 45
+    observed = {}
+
+    def published():
+        cluster.assert_processes_alive()
+        for i, api in enumerate(apis):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                response = session.get(
+                    f"{api}/tables/{table}/indexes/links",
+                    timeout=min(5, remaining),
+                    allow_redirects=False,
+                )
+            except (requests.Timeout, requests.ConnectionError):
+                observed[i] = "transport"
+                return False
+            observed[i] = response.status_code
+            if response.status_code in (404, 409, 503):
+                return False
+            assert response.status_code == 200, observed
+            status = ready_index_status(
+                _check_response(response), until="complete", require_query_fresh=True
+            )
+            if not status or status["expected_groups"] != 2:
+                observed[i] = "pending" if not status else "wrong group count"
+                return False
+        return True
+
+    assert wait_until(published, timeout_s=45, interval_s=0.25), (
+        f"split graph backfill did not converge across serving endpoints: {observed}"
+    )
+
+
+def test_split_graph_waits_for_both_fresh_groups_before_live_writes(monkeypatch):
+    from unittest.mock import Mock
+
+    apis = ["http://first", "http://second", "http://third"]
+    cluster = Mock(data_api_urls=apis, assert_processes_alive=Mock())
+    cluster.fully_replicated_topology.return_value = (1, {2, 3})
+    ready = {
+        "readiness": {
+            "state": "ready",
+            "queryable": True,
+            "complete": True,
+            "pending_reasons": [],
+            "published_revision": 4,
+            "target_revision": 4,
+        },
+        "milestones": {"complete": {"reached": True, "blockers": []}},
+        "runtime_present": True,
+        "expected_groups": 2,
+        "fresh_groups": 2,
+    }
+    final_endpoint = iter(
+        [
+            {"expected_groups": 1, "fresh_groups": 1},
+            {"fresh_groups": 1},
+            {"readiness": {**ready["readiness"], "published_revision": 3}},
+            {},
+        ]
+    )
+    events = []
+
+    def get(url, *, timeout, allow_redirects):
+        assert url.endswith("/indexes/links") and not allow_redirects
+        assert 0 < timeout <= 5
+        api = url.split("/tables/")[0]
+        events.append(api)
+        status = ready | next(final_endpoint) if api == apis[-1] else ready
+        return Mock(status_code=200, json=lambda: {"status": status})
+
+    def post(url, *, json, **_):
+        if url.endswith("/indexes/links"):
+            events.append("create")
+            return Mock(status_code=201, json=lambda: json)
+        assert url.endswith("/batch") and json["sync_level"] == "full_index"
+        count = len(json["inserts"])
+        events.append(count)
+        return Mock(status_code=201, json=lambda: {"inserted": count})
+
+    monkeypatch.setattr(
+        requests, "Session", lambda: nullcontext(Mock(get=get, post=post))
+    )
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setitem(globals(), "_create_cluster_table_when_admitted", Mock())
+    monkeypatch.setitem(globals(), "_check_graph_edge", Mock())
+    monkeypatch.setitem(globals(), "_assert_group_local_rows", Mock())
+    _exercise_graph_split_routes(cluster)
+    # The seed precedes CREATE. Only the first explicit write waits for
+    # publication. The next write redirects the live edge with no extra gate.
+    assert events == [2, "create", *(apis * 4), 2, 3]
+
+
 def _exercise_graph_split_routes(cluster):
-    """Probe reverse routes on both shards as each serving projection opens."""
+    """Probe reverse routes and live redirection on both populated shards."""
     table = f"graph_routes_{time.time_ns()}"
     with requests.Session() as session:
         _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 2})
@@ -8228,18 +8396,17 @@ def _exercise_graph_split_routes(cluster):
         target = "z:" + secrets.token_hex(24)
         redirected = "0:" + secrets.token_hex(24)
         seed_row = {"body": secrets.token_hex(32)}
-        seed = _batch_cluster_docs_when_writable(
+        _write_graph_batch(
             cluster,
             session,
             table,
-            inserts={
+            {
                 "0:seed": {**seed_row, "parent_id": [target, target]},
                 "z:seed": {"body": secrets.token_hex(32)},
             },
-            sync_level="full_index",
         )
-        assert seed is not None and seed["inserted"] == 2
         _create_graph_index(session, cluster.data_api_urls[0], table, with_field=True)
+        _wait_for_split_graph_backfill(cluster, session, table)
         for edge in (
             GraphEdge(source, target),
             GraphEdge(source, redirected, (target,)),
@@ -8249,14 +8416,7 @@ def _exercise_graph_split_routes(cluster):
                 # Clear the backfilled field with no replacement artifact.
                 # The old destination still exists on the other shard.
                 docs["0:seed"] = seed_row
-            response = _batch_cluster_docs_when_writable(
-                cluster,
-                session,
-                table,
-                inserts=docs,
-                sync_level="full_index",
-            )
-            assert response is not None and response["inserted"] == len(docs)
+            _write_graph_batch(cluster, session, table, docs)
             _check_graph_edge(session, cluster, cluster.data_api_urls, table, edge)
             _check_graph_edge(
                 session,
@@ -8332,14 +8492,7 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
             row = {"body": secrets.token_hex(32), "parent_id": end}
             markers.extend(_retained_row_markers(row))
             seed_docs["0:seed"] = row
-            seed = _batch_cluster_docs_when_writable(
-                cluster,
-                session,
-                table,
-                inserts=seed_docs,
-                sync_level="full_index",
-            )
-            assert seed is not None and seed["inserted"] == 1
+            _write_graph_batch(cluster, session, table, seed_docs)
         _create_graph_index(
             session, cluster.data_api_urls[0], table, with_field=backfill
         )
@@ -8362,17 +8515,7 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
             if backfill and edge.previous:
                 seed_docs["0:seed"]["parent_id"] = edge.target
                 docs.update(seed_docs)
-            batch = _batch_cluster_docs_when_writable(
-                cluster,
-                session,
-                table,
-                inserts=docs,
-                sync_level="full_index",
-            )
-            # Document reads cannot establish an acknowledged index barrier.
-            assert batch is not None and batch["inserted"] == len(docs), (
-                cluster.debug_logs()
-            )
+            _write_graph_batch(cluster, session, table, docs)
             check_edges(edge)
             destinations = seed_docs | {
                 key: {"title": "destination"} for key in (*edge.previous, edge.target)

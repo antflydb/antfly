@@ -3240,7 +3240,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     // Only the direct row path can renew peer addresses here.
                     // No proposal or receipt evaluation has run for this attempt.
                     if (submission == .rows and err == error.QuorumUnavailable) return error.MountedRowQuorumMiss;
-                    return @import("statement_recovery.zig").beforeMountedProposal(err);
+                    return @import("statement_recovery.zig").beforeMountedMutation(if (action == .mutation) &action.mutation.rows else null, err);
                 };
             };
             const expected: *const TableHost.StatementCut = switch (submission) {
@@ -3395,7 +3395,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }, admitted, &port)) {
                 .applied => |index| index,
                 .accepted => error.RaftBatchWriteOutcomeUnknown,
-                .before_dispatch => |err| @import("statement_recovery.zig").beforeMountedProposal(err),
+                .before_dispatch => |err| @import("statement_recovery.zig").beforeMountedMutation(&admitted, err),
             };
         }
 
@@ -3408,7 +3408,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const answer = chosen: {
                 const client = proposal.clientIntent();
                 var gate = self.admitStatement(alloc, read, mutation, target, if (client) |intent| .{ .client = intent } else .proposal) catch |err| {
-                    const cause = @import("statement_recovery.zig").beforeMountedProposal(err);
+                    const cause = @import("statement_recovery.zig").beforeMountedMutation(mutation, err);
                     // A policy refusal bypasses chooseAtPrefix. Another copy
                     // may already own the receipt we sampled as absent. The
                     // failed gate is released before checking the quorum cut.

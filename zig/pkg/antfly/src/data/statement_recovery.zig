@@ -227,6 +227,16 @@ pub fn beforeMountedProposal(err: anyerror) anyerror {
     };
 }
 
+/// A timed-out catalog read while sampling a BEGIN is proof about this
+/// attempt only. Pass that fact up to the participant worker. Once choice
+/// starts, neither delivery nor apply may infer it from a timeout.
+pub fn beforeMountedMutation(rows: ?*const @import("antfly_local_sources").storage_db_types.BatchRequest, err: anyerror) anyerror {
+    if (err != error.CatalogRoutingSnapshotTimeout) return beforeMountedProposal(err);
+    const request = rows orelse return err;
+    const txn = request.transaction orelse return err;
+    return if (txn == .begin) error.PreDispatchDecisionAdmissionUnavailable else err;
+}
+
 /// Only for admission and explicitly rejected conditional proposals.
 /// A BEGIN that could not have won its slot can visit another candidate.
 /// Transport errors and application failures have no such proof.
@@ -353,6 +363,34 @@ test "retained read client search cohort bounds coordinator recapture without re
     try std.testing.expectError(error.ReadUnavailable, b.delay(error.ReadUnavailable, 7 * ms));
     var short = ObservationBudget{ .deadline = ms };
     try std.testing.expectError(error.ReadUnavailable, short.delay(error.ReadUnavailable, 0));
+}
+
+test "retained read client search cohort certifies catalog timeout only before a mounted BEGIN" {
+    const Request = @import("antfly_local_sources").storage_db_types.BatchRequest;
+    const begin: Request = .{ .transaction = .{ .begin = .{
+        .txn_id = @splat(1),
+        .begin_timestamp = 1,
+        .created_at_ns = 2,
+        .topology_epoch = 3,
+        .participants = &.{ "docs", "audit" },
+        .ordinary_producer = true,
+    } } };
+    const timeout = error.CatalogRoutingSnapshotTimeout;
+    const proof = beforeMountedMutation(&begin, timeout);
+    try std.testing.expectEqual(error.PreDispatchDecisionAdmissionUnavailable, proof);
+    try std.testing.expectEqual(error.GroupLeaderUnavailable, mountedAdmissionFailure(true, proof));
+    try std.testing.expectEqual(timeout, beforeMountedMutation(null, timeout));
+    const prepare: Request = .{ .transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 3 } } };
+    const resolve: Request = .{ .transaction = .{ .resolve = .{ .txn_id = @splat(1), .status = .committed, .commit_version = 4 } } };
+    for ([_]*const Request{ &.{}, &prepare, &resolve }) |other|
+        try std.testing.expectEqual(timeout, beforeMountedMutation(other, timeout));
+
+    // A raw error after a submission must never be treated as admission
+    // evidence. A cancelled request also keeps its original error.
+    try std.testing.expectEqual(timeout, mountedAdmissionFailure(true, timeout));
+    try std.testing.expectError(timeout, mountedDelivery(timeout));
+    for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.ConnectionResetByPeer, error.Canceled, error.Timeout, error.DeadlineExceeded }) |err|
+        try std.testing.expectEqual(err, beforeMountedMutation(&begin, err));
 }
 
 test "retained read client search cohort distinguishes exhausted mounted prefix from an uncertain delivery" {

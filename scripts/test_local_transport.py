@@ -563,7 +563,7 @@ def migration_evidence(name):
                 primary_sha256=pin("envelopes-7"),
                 index_name=index,
                 indexed_rows=5,
-                local_index_groups=3 if mode == "document" else 0,
+                local_index_groups=3,
             ),
             rejoin=dict(
                 node=7,
@@ -573,7 +573,7 @@ def migration_evidence(name):
                 primary_sha256=pin("envelopes-7"),
                 index_name=index,
                 indexed_rows=8,
-                local_index_groups=3 if mode == "document" else 0,
+                local_index_groups=3,
                 missed_indexed=3,
                 retired_body_absent=True,
             ),
@@ -1658,6 +1658,34 @@ def collected_cases(module, *selectors):
         for case in collected_ids(module, *selectors)
         if case.startswith(module + "::")
     ]
+
+
+def test_server_and_focused_selectors_match_pytest_collection(monkeypatch):
+    # Collect the union once. Shared test functions may be selected in full
+    # by one scope and by individual parameter ID in another.
+    monkeypatch.delenv("ANTFLY_QUALIFY_MIXED_FORWARDING", raising=False)
+    matrices = {"server": local.SERVER}
+    for focus, matrix in local.FOCUSED.items():
+        # These have separate whole-module or backend-filtered checks.
+        if (
+            focus not in local.DERIVED_BACKENDS
+            and focus != local.EMBEDDED_UPGRADE_FOCUS
+        ):
+            matrices[focus] = matrix
+    selectors = {
+        scope: {
+            f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
+        }
+        for scope, matrix in matrices.items()
+    }
+    cases = collected_ids("--rootdir=.", *sorted(set.union(*selectors.values())))
+    for scope, selected in selectors.items():
+        observed = [
+            case
+            for case in cases
+            if case in selected or case.partition("[")[0] in selected
+        ]
+        assert observed == sorted(local.expected_cases(matrices[scope])), scope
 
 
 def test_owner_inventory_matches_pytest_collection():
@@ -6503,7 +6531,7 @@ def test_encryption_contract_rejects_inconsistent_receipts(step, field, value):
 
 @pytest.mark.parametrize("node", local.migration.NODES)
 def test_encryption_contract_requires_exact_index_scope(node):
-    backend, mode = local.migration.NODES[node]
+    backend, _ = local.migration.NODES[node]
     if backend == "hot_standby":
         fields = [
             ("acknowledgement", "inserted"),
@@ -6515,7 +6543,7 @@ def test_encryption_contract_requires_exact_index_scope(node):
         fields = [(step, "local_index_groups") for step in ("replacement", "rejoin")]
         report = migration_evidence(node)
         for step, field in fields:
-            report["observations"][step][field] = 0 if mode == "document" else 3
+            report["observations"][step][field] = 0
         with pytest.raises(ValueError):
             local.migration.validate(node, report)
     for step, field in fields:

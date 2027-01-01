@@ -265,6 +265,57 @@ process memory samples with the combined server peak.
 These single-trial Debug runs verify recovery. Use the stripped
 ReleaseFast package for the larger workloads and repeated measurements.
 
+### Split writes and local recovery after the grouped-source fix
+
+The APFS runs below used stripped Debug CLI `e96cfb2468e1` from
+`70c5608a04`. The rolling fixtures used v0.3.12 as the released writer.
+
+| Scope | Observations | Report or log SHA-256 prefix |
+| --- | --- | --- |
+| Rolling Raft upgrade | All 32 cases passed in 1,814.45 seconds. | `48ade7ae32b9` |
+| Encrypted native archives | All four cases passed. Each included a remount. | `5cf4c921246d` |
+| Secondary-index recovery | 31 of 32 passed. QuePaxa split graph backfill failed during setup. | `dc30e46e07ad` |
+
+The failed transaction logged `CatalogRoutingSnapshotTimeout` at
+`BEGIN`. No acknowledgement reached the client. A document lookup
+cannot settle an edge-only command, since it creates no row. The
+[graph fixture](https://github.com/antflydb/antfly/commit/256fb9683c)
+now waits for both groups to publish at each serving endpoint before
+the first explicit split write. It retains the live redirects, requires
+an HTTP 201 full-index acknowledgement with the exact inserted count
+and never replays an ambiguous write. All 38 focused fixture checks
+passed (log `0d43117e12a7`).
+
+The [admission change](https://github.com/antflydb/antfly/commit/50220425f5)
+classifies a catalog timeout only at a check known to precede dispatch
+of a fresh `BEGIN`. A candidate that has submitted a proposal cannot
+supply this evidence. An uncertain delivery, cancellation or later
+transaction phase keeps its own outcome. The release ladder now
+requires the mounted, Raft and source admission cases by name.
+
+The [release journal](https://github.com/antflydb/antfly/commit/c28f61e4d7)
+reports a durable prefix before acting on cancellation during directory
+sync. Both cooperative withdrawal and SIGTERM tests resumed with that
+digest. The journal rejected the old digest. Failed syncs, expired
+deadlines and changed inputs produced no acknowledgement. All 867 release and
+operation tests passed (log `998c49d71471`).
+
+The [voter checks](https://github.com/antflydb/antfly/commit/a291e8aa6d)
+require all three groups at replacement and rejoin for relational
+and document storage. A routed relational result alone used to satisfy
+the check. The new fixture also requires local `by_body` results on
+the incoming voter with the right schema version and a row cursor.
+
+The packaged fixtures from `a291e8aa6d` matched 660 pinned sources and
+eight public v0.3.12 files on the second Mac (bundle `2278307eb716`).
+Discovery matched all 349 selected case IDs (digest `e14dce68f0cf`).
+
+The [inventory check](https://github.com/antflydb/antfly/commit/6e67dec642)
+compares each transport selector against collected pytest IDs. All
+3,543 migration probe, transport, release and lifecycle tests passed
+(log `887eb7a848c6`). This checks the controller and fixture code. Live
+runs of the new probes and a rebuilt candidate are tracked separately.
+
 ### Component checks for CLI `39347131ab42`
 
 The stripped Debug [build](https://github.com/antflydb/antfly/commit/ed50866479)
