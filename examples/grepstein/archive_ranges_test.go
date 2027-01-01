@@ -216,9 +216,22 @@ func TestArchiveThrottleDelay(t *testing.T) {
 	if got := rangeDelay(now.Add(37*time.Second).Format(http.TimeFormat), now); got != 37*time.Second {
 		t.Fatal(got)
 	}
-	for _, delay := range []string{" 120 ", "4294967296", "18446744073709551616"} {
-		if got := rangeDelay(delay, now); got <= time.Minute {
-			t.Fatalf("shortened Retry-After %s to %v", delay, got)
+	const limit = 9223372036 * time.Second
+	for delay, want := range map[string]time.Duration{
+		" 120 ":                 120 * time.Second,
+		"4294967296":            4294967296 * time.Second,
+		"9223372035":            limit - time.Second,
+		"9223372036":            limit,
+		"9223372037":            limit,
+		"9223372036854775808":   limit,
+		"18446744073709551616":  limit,
+		"18446744073709551616x": 0,
+		"-10":                   0,
+		"+10":                   0,
+		"":                      0,
+	} {
+		if got := rangeDelay(delay, now); got != want {
+			t.Fatalf("Retry-After %q gave %v, want %v", delay, got, want)
 		}
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -97,9 +98,18 @@ func (t *rangeThrottle) Error() string {
 
 func rangeDelay(value string, now time.Time) time.Duration {
 	value = strings.TrimSpace(value)
-	if secs, err := strconv.ParseUint(value, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
-		// Saturate rather than wrap an unusually long server delay and retry early.
-		return time.Duration(min(secs, uint64((1<<63-1)/time.Second))) * time.Second
+	if value != "" && value[0] >= '0' && value[0] <= '9' {
+		// Check the entire field first. An overflowing prefix can otherwise
+		// hide a malformed suffix behind a range error.
+		for i := range len(value) {
+			if value[i] < '0' || value[i] > '9' {
+				return 0
+			}
+		}
+		// ParseInt saturates on overflow. Clamp before scaling to nanoseconds.
+		secs, _ := strconv.ParseInt(value, 10, 64)
+		const maxSeconds = int64(math.MaxInt64 / time.Second)
+		return time.Duration(min(secs, maxSeconds)) * time.Second
 	}
 	if when, err := http.ParseTime(value); err == nil {
 		return max(0, when.Sub(now))
