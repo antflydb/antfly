@@ -1514,6 +1514,41 @@ test "QuePaxa HTTP read quorum includes a voter blocked in projection without pu
             return peer.applyOne(sink);
         }
     };
+    // The same unsealed upper bound must work for an all-voter
+    // readiness probe from the storage callback and from a different
+    // voter. Missing capabilities, a missing voter and a busy recorder
+    // outside apply must still fail closed.
+    {
+        var ready: Cluster = undefined;
+        try ready.init(group_id);
+        defer ready.deinit();
+        for (&ready.peers, [_]u64{ 3, 1, 3 }) |*p, features| {
+            try p.mutex.lock(io);
+            defer p.mutex.unlock(io);
+            p.config.read_capabilities = features;
+        }
+        const applying = &ready.peers[1];
+        const checking = &ready.peers[0];
+        var entropy = std.Random.DefaultPrng.init(531);
+        try std.testing.expectEqual(1, try applying.submit(1, "capability", entropy.random(), 64));
+        var paused: Sink = .{ .pause = true };
+        var task = try io.concurrent(Sink.apply, .{ applying, &paused });
+        defer _ = task.cancel(io) catch {};
+        defer paused.release.set(io);
+        try paused.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        for ([_]*Group{ applying, checking }) |p| {
+            try p.requireStorageReaders(1);
+            try std.testing.expectError(error.ReadCapabilityUnavailable, p.requireStorageReaders(2));
+        }
+        ready.stop(2);
+        try std.testing.expectError(error.ReadCapabilityUnavailable, applying.requireStorageReaders(1));
+        paused.release.set(io);
+        try std.testing.expectError(error.ApplyStorageFull, task.await(io));
+        try std.testing.expectEqual(0, paused.cursor);
+        try applying.mutex.lock(io);
+        defer applying.mutex.unlock(io);
+        try std.testing.expectError(error.ReadUnavailable, applying.requireStorageReaders(1));
+    }
     var cluster: Cluster = undefined;
     try cluster.init(group_id);
     defer cluster.deinit();

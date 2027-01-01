@@ -327,14 +327,22 @@ pub fn Peer(comptime Log: type) type {
             var range_storage: std.Io.Writer.Allocating = .init(a);
             defer range_storage.deinit();
             const message: Wire.Message = blk: {
-                // A fresh ordinary probe needs only the recorder's durable
-                // upper bound. It can linearize at this load while the
-                // application is busy. The reader still has to recover and
-                // apply the quorum prefix before it can serve a snapshot.
-                if (receiver == null and req.message == .read_probe) {
-                    const upper = self.applying_vote_bound.load(.seq_cst);
-                    if (upper != 0) break :blk .{ .read_bound = upper };
-                }
+                // Apply publishes only an unsealed, healthy recorder's
+                // durable upper bound. Capabilities are immutable while
+                // mounted. Never extend this shortcut to a handoff or a
+                // decoder probe. A reader still has to recover and apply
+                // the quorum prefix before serving a snapshot.
+                if (receiver == null) switch (req.message) {
+                    .read_probe, .capability_read_probe => {
+                        const upper = self.applying_vote_bound.load(.seq_cst);
+                        if (upper != 0) {
+                            if (req.message == .capability_read_probe)
+                                try self.requireReadCapabilities(req.message.capability_read_probe.required);
+                            break :blk .{ .read_bound = upper };
+                        }
+                    },
+                    else => {},
+                };
                 try self.mutex.lock(self.io);
                 defer self.mutex.unlock(self.io);
                 if (receiver) |node| {
@@ -417,8 +425,7 @@ pub fn Peer(comptime Log: type) type {
                     },
                     .read_probe => break :blk .{ .read_bound = try self.log.readUpperBound() },
                     .capability_read_probe => |request| {
-                        if (self.config.read_capabilities & request.required != request.required)
-                            return error.ReadCapabilityUnavailable;
+                        try self.requireReadCapabilities(request.required);
                         if (self.log.sealed != null) return error.ConfigurationSealed;
                         break :blk .{ .read_bound = try self.log.readUpperBound() };
                     },
@@ -2236,10 +2243,21 @@ pub fn Peer(comptime Log: type) type {
             return .{ .voter = voter, .upper = bound };
         }
 
+        fn requireReadCapabilities(self: *Self, required: u64) !void {
+            if (self.config.read_capabilities & required != required) return error.ReadCapabilityUnavailable;
+        }
+
         fn runReadProbes(self: *Self, local_bound: ?u64, required: u64, all: bool, preferred: ?*[n]bool, caller: enum { normal, storage }) !u64 {
-            if (required != 0 and (local_bound != null or self.config.read_capabilities & required != required))
-                return error.ReadCapabilityUnavailable;
+            if (required != 0) {
+                if (local_bound != null) return error.ReadCapabilityUnavailable;
+                try self.requireReadCapabilities(required);
+            }
             const local = if (caller == .storage) blk: {
+                // A storage callback may itself hold the lease that apply
+                // needs. Use the same recorder proof as a remote voter and
+                // never wait for the mutex. Other contention stays busy.
+                const upper = self.applying_vote_bound.load(.seq_cst);
+                if (upper != 0) break :blk upper;
                 if (!self.mutex.tryLock()) return error.ReadUnavailable;
                 defer self.mutex.unlock(self.io);
                 if (self.log.sealed != null) return error.ConfigurationSealed;
