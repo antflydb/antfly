@@ -484,7 +484,7 @@ pub const precision_boundary = nativeProfile("precision_boundary_f32", "precisio
 
 /// Grouped-query flash attention at head widths 256 and 512 (`lib/tile`
 /// `grouped_flash_attention`); launch geometry stays in `unmasked_gqa_flash.zig`.
-pub const unmasked_gqa_flash_entries = .{ .hd256 = "antfly_unmasked_gqa_flash_hd256_f16kv_f32", .hd512 = "antfly_unmasked_gqa_flash_hd512_f16kv_f32", .convert = "antfly_head_major_f32_to_token_f16" };
+pub const unmasked_gqa_flash_entries = .{ .hd256 = "antfly_unmasked_gqa_flash_hd256_f16kv_f32", .hd512 = "antfly_unmasked_gqa_flash_hd512_f16kv_f32", .convert = "antfly_head_major_f32_to_token_f16", .hd256_f16q_bf16 = "antfly_unmasked_gqa_flash_hd256_f16qkv_bf16", .hd512_f16q_bf16 = "antfly_unmasked_gqa_flash_hd512_f16qkv_bf16" };
 pub const unmasked_gqa_flash = nativeProfile("unmasked_gqa_flash", "unmasked_gqa_flash.ptx", "unmasked_gqa_flash.cu", 80, unmasked_gqa_flash_entries, &.{});
 
 pub const merged_lora_q8_entries = .{ .merge = "antfly_merged_lora_bf16_q8_0", .merge_q4_k = "antfly_merged_lora_bf16_q4_k" };

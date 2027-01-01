@@ -14,6 +14,7 @@
 // limitations under the License.
 
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 // tile-codegen:begin attention.grouped_flash.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 
 // Grouped-query flash attention for head widths 256 and 512. Unmasked, every
@@ -62,6 +63,25 @@ __device__ __forceinline__ unsigned pack_half2(float x, float y) {
     return *reinterpret_cast<const unsigned*>(&h);
 }
 
+// Two adjacent query values as the F16 pair an MMA operand takes: F32
+// rounded once, or F16 rows read as they are (the same bits when those
+// rows were rounded the same way).
+__device__ __forceinline__ unsigned query_pair(const float* p) {
+    return pack_half2(p[0], p[1]);
+}
+__device__ __forceinline__ unsigned query_pair(const half* p) {
+    return *reinterpret_cast<const unsigned*>(p);
+}
+
+// Two adjacent output values: F32, or rounded once to BF16 for a
+// projection that reads BF16 rows next.
+__device__ __forceinline__ void store_pair(float* p, float x, float y) {
+    *reinterpret_cast<float2*>(p) = make_float2(x, y);
+}
+__device__ __forceinline__ void store_pair(__nv_bfloat16* p, float x, float y) {
+    *reinterpret_cast<__nv_bfloat162*>(p) = __floats2bfloat162_rn(x, y);
+}
+
 constexpr unsigned kNoRow = 0xffffffffu;
 
 // The storage row of logical key `key`: the key itself, or through a table
@@ -99,9 +119,9 @@ __device__ __forceinline__ float shift(float maximum) {
 }
 }  // namespace
 
-template <bool Causal, bool Prefixed, bool Ranged>
+template <bool Causal, bool Prefixed, bool Ranged, typename QueryT = float, typename OutT = float>
 __device__ __forceinline__ void flash_hd256(
-    float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
+    OutT* out, const QueryT* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
     unsigned query_offset, unsigned window, const unsigned* spans, const half* k_prefix, const half* v_prefix, unsigned prefix,
     const unsigned* ranges) {
     constexpr unsigned causal = Causal;
@@ -121,12 +141,12 @@ __device__ __forceinline__ void flash_hd256(
 #pragma unroll
     for (unsigned s = 0; s < kDim / 16; ++s) {
         const unsigned column = s * 16 + 2 * t;
-        const float* upper = q + ((size_t)min(row0 + g, rows - 1) * heads + head) * kDim + column;
-        const float* lower = q + ((size_t)min(row0 + g + 8, rows - 1) * heads + head) * kDim + column;
-        query[s][0] = pack_half2(upper[0], upper[1]);
-        query[s][1] = pack_half2(lower[0], lower[1]);
-        query[s][2] = pack_half2(upper[8], upper[9]);
-        query[s][3] = pack_half2(lower[8], lower[9]);
+        const QueryT* upper = q + ((size_t)min(row0 + g, rows - 1) * heads + head) * kDim + column;
+        const QueryT* lower = q + ((size_t)min(row0 + g + 8, rows - 1) * heads + head) * kDim + column;
+        query[s][0] = query_pair(upper);
+        query[s][1] = query_pair(lower);
+        query[s][2] = query_pair(upper + 8);
+        query[s][3] = query_pair(lower + 8);
     }
     float acc[kDim / 8][4];
 #pragma unroll
@@ -274,8 +294,8 @@ __device__ __forceinline__ void flash_hd256(
 #pragma unroll
     for (unsigned j = 0; j < kDim / 8; ++j) {
         const unsigned column = j * 8 + 2 * t;
-        if (upper < rows) *reinterpret_cast<float2*>(out + ((size_t)upper * heads + head) * kDim + column) = make_float2(acc[j][0] / sum_upper, acc[j][1] / sum_upper);
-        if (lower < rows) *reinterpret_cast<float2*>(out + ((size_t)lower * heads + head) * kDim + column) = make_float2(acc[j][2] / sum_lower, acc[j][3] / sum_lower);
+        if (upper < rows) store_pair(out + ((size_t)upper * heads + head) * kDim + column, acc[j][0] / sum_upper, acc[j][1] / sum_upper);
+        if (lower < rows) store_pair(out + ((size_t)lower * heads + head) * kDim + column, acc[j][2] / sum_lower, acc[j][3] / sum_lower);
     }
 }
 
@@ -314,9 +334,9 @@ constexpr unsigned kWideDim = 512, kWidePitch = kWideDim + 8, kWideRows = 32, kW
 constexpr unsigned kWideQuarter = kWideDim / 4;
 }  // namespace
 
-template <bool Causal, bool Prefixed, bool Ranged>
+template <bool Causal, bool Prefixed, bool Ranged, typename QueryT = float, typename OutT = float>
 __device__ __forceinline__ void flash_hd512(
-    float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
+    OutT* out, const QueryT* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
     unsigned query_offset, unsigned window, const unsigned* spans, const half* k_prefix, const half* v_prefix, unsigned prefix,
     const unsigned* ranges) {
     constexpr unsigned causal = Causal;
@@ -339,12 +359,12 @@ __device__ __forceinline__ void flash_hd512(
 #pragma unroll
     for (unsigned s = 0; s < kWideQuarter / 16; ++s) {
         const unsigned column = base + s * 16 + 2 * t;
-        const float* upper = q + q_upper + column;
-        const float* lower = q + q_lower + column;
-        query[s][0] = pack_half2(upper[0], upper[1]);
-        query[s][1] = pack_half2(lower[0], lower[1]);
-        query[s][2] = pack_half2(upper[8], upper[9]);
-        query[s][3] = pack_half2(lower[8], lower[9]);
+        const QueryT* upper = q + q_upper + column;
+        const QueryT* lower = q + q_lower + column;
+        query[s][0] = query_pair(upper);
+        query[s][1] = query_pair(lower);
+        query[s][2] = query_pair(upper + 8);
+        query[s][3] = query_pair(lower + 8);
     }
     float acc[kWideQuarter / 8][4];
 #pragma unroll
@@ -499,8 +519,8 @@ __device__ __forceinline__ void flash_hd512(
 #pragma unroll
     for (unsigned j = 0; j < kWideQuarter / 8; ++j) {
         const unsigned column = base + j * 8 + 2 * t;
-        if (upper_valid) *reinterpret_cast<float2*>(out + q_upper + column) = make_float2(acc[j][0] / sum_upper, acc[j][1] / sum_upper);
-        if (lower_valid) *reinterpret_cast<float2*>(out + q_lower + column) = make_float2(acc[j][2] / sum_lower, acc[j][3] / sum_lower);
+        if (upper_valid) store_pair(out + q_upper + column, acc[j][0] / sum_upper, acc[j][1] / sum_upper);
+        if (lower_valid) store_pair(out + q_lower + column, acc[j][2] / sum_lower, acc[j][3] / sum_lower);
     }
 }
 
@@ -543,4 +563,30 @@ extern "C" __global__ void __launch_bounds__(256) antfly_head_major_f32_to_token
     packed.w = pack_half2(high.z, high.w);
     *reinterpret_cast<uint4*>(dst + ((first + row) * kv_heads + head) * width + column) = packed;
 }
+
 // tile-codegen:end attention.grouped_flash.2 family
+// tile-codegen:begin attention.grouped_flash.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// Width 256 over compact ranged rows with F16 queries (rows a head
+// preparation already rounded to F16) and a BF16 output for the
+// projection that reads it. The schedule and arithmetic are those of the
+// ranged form of `antfly_unmasked_gqa_flash_hd256_f16kv_f32`: the query
+// bits the MMA sees are the same when the F32 queries round to these F16
+// rows, and the output is that entry's F32 values rounded once to BF16.
+// Only the ranged, unprefixed form: `ranges` must be set.
+extern "C" __global__ void __launch_bounds__(256, 1) antfly_unmasked_gqa_flash_hd256_f16qkv_bf16(
+    __nv_bfloat16* out, const half* q, const half* k, const half* v, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
+    const unsigned* ranges) {
+    flash_hd256<false, false, true, half, __nv_bfloat16>(out, q, k, v, nullptr, keys, rows, keys, heads, kv_heads, scale, 0u, 0u, nullptr, nullptr, nullptr, 0u, ranges);
+}
+
+// tile-codegen:end attention.grouped_flash.3 family
+// tile-codegen:begin attention.grouped_flash.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// Width 512, as the width 256 entry above: the ranged form of
+// `antfly_unmasked_gqa_flash_hd512_f16kv_f32` with F16 queries and a BF16
+// output.
+extern "C" __global__ void __launch_bounds__(256, 1) antfly_unmasked_gqa_flash_hd512_f16qkv_bf16(
+    __nv_bfloat16* out, const half* q, const half* k, const half* v, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
+    const unsigned* ranges) {
+    flash_hd512<false, false, true, half, __nv_bfloat16>(out, q, k, v, nullptr, keys, rows, keys, heads, kv_heads, scale, 0u, 0u, nullptr, nullptr, nullptr, 0u, ranges);
+}
+// tile-codegen:end attention.grouped_flash.4 family
