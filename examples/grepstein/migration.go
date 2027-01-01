@@ -241,6 +241,10 @@ func runMigration(args []string, output io.Writer) error {
 	var errFlag error
 	f.Visit(func(option *flag.Flag) {
 		switch option.Name {
+		case "recovery-model":
+			if *action != "stage" || !validAntflyModel(options.RecoveryModel) {
+				errFlag = fmt.Errorf("--recovery-model requires stage and an Antfly reader")
+			}
 		case "grounding", "content-aware", "detector-model", "preserve-from":
 			if *action != "stage" || strings.HasPrefix(*suffix, "captions_") {
 				errFlag = fmt.Errorf("--%s requires a literal PDF stage", option.Name)
@@ -370,8 +374,8 @@ func runMigration(args []string, output io.Writer) error {
 	var result json.RawMessage
 	switch *action {
 	case "stage":
-		if !p.visual() && (*reader == "" || options.RecoveryModel == "") {
-			return fmt.Errorf("stage requires --reader-config and --recovery-model")
+		if !p.visual() && *reader == "" {
+			return fmt.Errorf("stage requires --reader-config")
 		}
 		var reference corpusPipeline
 		if *preserve != "" {

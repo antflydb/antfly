@@ -513,9 +513,13 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 	if err != nil {
 		return nil, err
 	}
-	if options.RecoveryModel != "" || options.ContentAware || options.Grounding || options.DetectorModel != "" {
-		if profile.Name != "pdf" || language == "" || !validAntflyModel(options.RecoveryModel) {
-			return nil, fmt.Errorf("PDF routing requires the pdf profile, --reader-config and --recovery-model")
+	routed := options.ContentAware || options.Grounding || options.DetectorModel != ""
+	if options.RecoveryModel != "" || routed {
+		if profile.Name != "pdf" || language == "" {
+			return nil, fmt.Errorf("PDF routing requires the pdf profile and --reader-config")
+		}
+		if options.RecoveryModel != "" && !validAntflyModel(options.RecoveryModel) {
+			return nil, fmt.Errorf("--recovery-model requires an Antfly reader")
 		}
 		if options.DetectorModel != "" && !validAntflyModel(options.DetectorModel) {
 			return nil, fmt.Errorf("--detector-model requires an Antfly detector")
@@ -573,13 +577,15 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 			delete(reader, "max_tokens")
 		}
 		ocr = map[string]any{"mode": "auto", "render": map[string]any{"dpi": 150, "resolution": "model_input"}, "reader": reader}
-		if options.RecoveryModel != "" {
+		if options.RecoveryModel != "" || routed {
 			primary, _ := reader["model"].(string)
 			if reader["provider"] != "antfly" || !validAntflyModel(primary) {
-				return nil, fmt.Errorf("PDF recovery requires Antfly primary and recovery readers")
+				return nil, fmt.Errorf("PDF routing requires an Antfly primary reader")
 			}
-			ocr["recovery_model"] = options.RecoveryModel
-			if options.ContentAware || options.Grounding || options.DetectorModel != "" {
+			if options.RecoveryModel != "" {
+				ocr["recovery_model"] = options.RecoveryModel
+			}
+			if routed {
 				ocr["content_aware"] = true
 			}
 			if options.Grounding {
@@ -593,7 +599,7 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 				if options.PreserveFrom != "" {
 					ocr["preserve_from"] = options.PreserveFrom
 				}
-				if options.RecoveryDetail {
+				if options.RecoveryDetail && options.RecoveryModel != "" {
 					ocr["recovery_render"] = map[string]any{"dpi": 240, "resolution": "model_input", "max_dimension": 2880, "max_pixels": 6000000}
 				}
 			}
@@ -620,7 +626,9 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 			if execution == nil {
 				execution = map[string]any{"max_output_tokens_per_item": 8192}
 			}
-			execution["max_ocr_recovery_regions"] = 4
+			if options.RecoveryModel != "" {
+				execution["max_ocr_recovery_regions"] = 4
+			}
 			execution["batch_items"] = 1
 		}
 		if profile.Name == "images" {

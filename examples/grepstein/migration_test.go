@@ -752,6 +752,39 @@ func TestPreservedStageRequiresBothWitnesses(t *testing.T) {
 	}
 }
 
+func TestSingleReaderRoutingRetainsOnlyRequestedStages(t *testing.T) {
+	reader := filepath.Join(t.TempDir(), "reader.json")
+	const model = "lightonai/LightOnOCR-3-4B:safetensors"
+	if err := atomicCorpusJSON(reader, map[string]string{"provider": "antfly", "model": model}); err != nil {
+		t.Fatal(err)
+	}
+	for _, options := range []corpusIndexOptions{
+		{Grounding: true, RecoveryDetail: true},
+		{ContentAware: true},
+		{DetectorModel: "org/det"},
+		{DetectorModel: "org/det", Grounding: true, RecoveryDetail: true, PreserveFrom: corpusUnits},
+	} {
+		indexes, err := corpusIndexes("", "", "", reader, false, false, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		units := indexes[corpusTextIndex].(map[string]any)["enrichments"].([]any)[0].(map[string]any)
+		var recipe map[string]any
+		if err := json.Unmarshal([]byte(units["producer_json"].(string)), &recipe); err != nil {
+			t.Fatal(err)
+		}
+		ocr := recipe["config"].(map[string]any)["ocr"].(map[string]any)
+		ex := units["execution"].(map[string]any)
+		if ocr["reader"].(map[string]any)["model"] != model || ocr["content_aware"] != true ||
+			(ocr["prompt"] == "grounding") != options.Grounding || (ocr["detector"] != nil) != (options.DetectorModel != "") ||
+			(ocr["preserve_from"] == corpusUnits) != (options.PreserveFrom != "") ||
+			ocr["recovery_model"] != nil || ocr["recovery_render"] != nil || ex["max_ocr_recovery_regions"] != nil ||
+			ex["batch_items"] != 1 || ex["max_output_tokens_per_item"] != 8192 {
+			t.Fatalf("single-reader stages changed for %+v: %v %v", options, ocr, ex)
+		}
+	}
+}
+
 func TestRollingAntflyOCRSelectorsStayRolling(t *testing.T) {
 	reader := filepath.Join(t.TempDir(), "reader.json")
 	if err := atomicCorpusJSON(reader, map[string]string{"provider": "antfly", "model": "org/base:safetensors"}); err != nil {

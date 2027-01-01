@@ -240,6 +240,12 @@ tokens per item and up to four recovery regions. The optional
 without grounding, replace `--grounding` with `--content-aware`. All of
 these routing options require Antfly readers and the PDF profile.
 
+To benchmark a single grounded reader, keep `--grounding`, set the model
+in the reader configuration to `lightonai/LightOnOCR-3-4B:safetensors`
+and omit `--recovery-model`. Both `load` and the literal migration stage
+accept this recipe with or without a detector. The primary render and token
+limits stay the same. No alternate reader or recovery crops are scheduled.
+
 Measure the first pass before reviewing any pages. Save the source hashes,
 window boundaries, model revisions, execution settings and qualification
 receipt alongside the search and citation results. Use a separate
