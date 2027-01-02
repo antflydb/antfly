@@ -2516,6 +2516,7 @@ test "source owner routed admission preserves the fence clock" {
         now: u64,
         io: std.Io = undefined,
         calls: usize = 0,
+        expected_remaining: u64 = std.time.ns_per_s,
         fn clock(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             return .{ .nanoseconds = self.now };
@@ -2523,7 +2524,7 @@ test "source owner routed admission preserves the fence clock" {
         fn resolve(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, route_budget: table_catalog.RoutingBudget) !table_catalog.RouteResult {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try route_budget.checkpoint();
-            try std.testing.expectEqual(self.now + std.time.ns_per_s, route_budget.deadline_ns.?);
+            try std.testing.expectEqual(self.now + self.expected_remaining, route_budget.deadline_ns.?);
             self.calls += 1;
             return .not_found;
         }
@@ -2538,8 +2539,17 @@ test "source owner routed admission preserves the fence clock" {
     request.io = .{ .userdata = &request, .vtable = &vtable };
     var catalog: Fixture = .{ .now = 1000 * std.time.ns_per_s };
     catalog.io = .{ .userdata = &catalog, .vtable = &vtable };
-    var source: ProvisionedKernelOwnerSource = undefined;
-    source.catalog = .{ .ptr = &catalog, .io = @import("antfly_runtime_abi").io_abi.Borrow.init(&catalog.io), .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .validate_route = Fixture.resolve } };
+    // The snapshot caller owns a platform deadline. The route has its
+    // own borrowed clock and catalog admission runs on a third epoch.
+    var platform: Fixture = .{ .now = 45 * std.time.ns_per_s };
+    const scope = platform_time.Simulation.enter(.{ .userdata = &platform, .vtable = &vtable });
+    defer scope.leave();
+    var source = ProvisionedKernelOwnerSource.init(std.testing.allocator, "unused", .{
+        .ptr = &catalog,
+        .io = @import("antfly_runtime_abi").io_abi.Borrow.init(&catalog.io),
+        .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .validate_route = Fixture.resolve },
+    }, read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
     const fence: metadata_api.CatalogRouteFence = .{
         .metadata_group_id = 1,
         .catalog_revision = 1,
@@ -2551,11 +2561,19 @@ test "source owner routed admission preserves the fence clock" {
     };
     try std.testing.expectError(error.TopologyChanged, source.validateRoutedRead(std.testing.allocator, fence, 2, "rows"));
     try std.testing.expectEqual(@as(usize, 1), catalog.calls);
-    try std.testing.expectError(error.TopologyChanged, ProvisionedKernelOwnerSource.openStatementSnapshotRouted(&source, std.testing.allocator, fence, 2, "rows", .read_index, null, fence.admission_deadline_ns));
-    try std.testing.expectEqual(@as(usize, 2), catalog.calls);
+    var reader = source.readSource();
+    reader.route_fence = fence;
+    const captureSnapshot = table_read_source.TableReadSource.openRelationalStatementSnapshotGroupLocal;
+    try std.testing.expectError(error.TopologyChanged, captureSnapshot(reader, std.testing.allocator, 2, "rows", .read_index, null, null));
+    try std.testing.expectError(error.TopologyChanged, captureSnapshot(reader, std.testing.allocator, 2, "rows", .read_index, null, platform.now + 2 * std.time.ns_per_s));
+    catalog.expected_remaining = 37 * std.time.ns_per_ms;
+    try std.testing.expectError(error.TopologyChanged, captureSnapshot(reader, std.testing.allocator, 2, "rows", .read_index, null, platform.now + catalog.expected_remaining));
+    try std.testing.expectEqual(@as(usize, 4), catalog.calls);
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, captureSnapshot(reader, std.testing.allocator, 2, "rows", .read_index, null, platform.now));
     request.now = fence.admission_deadline_ns.?;
     try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.validateRoutedRead(std.testing.allocator, fence, 2, "rows"));
-    try std.testing.expectEqual(@as(usize, 2), catalog.calls);
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, captureSnapshot(reader, std.testing.allocator, 2, "rows", .read_index, null, platform.now + std.time.ns_per_s));
+    try std.testing.expectEqual(@as(usize, 4), catalog.calls);
 }
 
 test "source owner lookup and descriptor admission preserve one cancellable catalog budget" {
