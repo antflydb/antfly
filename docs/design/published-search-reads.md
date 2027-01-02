@@ -547,6 +547,38 @@ the parent and nested match independently from the statement's pinned rows.
 A shard returning a deferred match must use the reader that selected the
 winner, even after a replacement changes the source and text.
 
+Each field scorer can hold one compatible pair of references to native
+statement cuts. Another field can advance with the same primary while
+this scorer is behind. The two fields need no shared replay barrier.
+Replay can publish the requested pair when either side finishes. Admission
+checks each binding, revision, identity and freshness bound again.
+Expiration, storage pressure and retirement release catalog references.
+A statement that already acquired its readers keeps them until release.
+A shadow index takes a fresh instance ID from the serving catalog at
+adoption. Detach drops private replay state. The catalog unlinks dependent
+readers before retiring the predecessor so the later close need not walk
+a catalog that may have changed.
+
+The public router binds the document index from the same request catalog
+as the scoring alias. A worker requires both incarnations. The receipt
+names the physical scorer. Local and routed scoring use the same filtered
+population for term frequencies and field lengths. For an exact phrase,
+count each word once per eligible document, then include its inverse
+document frequency once per position when scoring. Apply the same weights
+inside Boolean queries. A shard honors the coordinator's combined statistics.
+
+Map matching primary documents to ordinals one segment at a time. A sparse
+filter can seek into a scoring segment's inverse ordinal column. Dense
+filters and older segments use the forward column. Use whole-segment term
+frequencies only when all physical rows survive ownership, deletion and
+scope checks. For filtered queries, sum the permitted rows’ stored length
+norms even if every row qualifies. A segment’s exact field length can
+differ from the sum of its rounded norms. A merge that introduces an
+unrelated row must leave the score unchanged.
+
+Deferred expansion checks each winning key, ordinal and scope in bounded
+pages before reading the requested fields from the original transaction.
+
 `TestNativeSourceSearchDirectField` exercises the ordinary public endpoint
 with a higher-ranked foreign row, a matching row of the wrong type and a
 single permitted result. Require one HTTP query per search, a valid

@@ -16346,9 +16346,15 @@ fn expandLocalWinners(
         if (head == hits.len) continue;
         try query_authorization.checkCoordinator(&req);
         var i = head;
-        while (i != hits.len) : (i = next[i]) {
+        var winners: [32]*db_mod.types.SearchHit = undefined;
+        while (i != hits.len) {
             try checkQueryDeadline(req);
-            try entry.value.expandShardWinner(alloc, &hits[i], terms);
+            var count: usize = 0;
+            while (i != hits.len and count < winners.len) : (i = next[i]) {
+                winners[count] = &hits[i];
+                count += 1;
+            }
+            try entry.value.expandShardWinners(alloc, winners[0..count], terms);
         }
     }
 }
@@ -16383,9 +16389,11 @@ test "retained read client search cohort rechecks each pinned evidence owner bef
             pin.visit();
             return (hit.id[0] == 'b') == (pin.index == 1);
         }
-        fn expandShardWinner(pin: *@This(), _: std.mem.Allocator, hit: *db_mod.types.SearchHit, _: []const RoutedRankedPin.Native.Stats) !void {
-            try std.testing.expectEqual(pin.index, hit.doc_ordinal.?);
-            pin.visit();
+        fn expandShardWinners(pin: *@This(), _: std.mem.Allocator, hits: []const *db_mod.types.SearchHit, _: []const RoutedRankedPin.Native.Stats) !void {
+            for (hits) |hit| {
+                try std.testing.expectEqual(pin.index, hit.doc_ordinal.?);
+                pin.visit();
+            }
         }
         pub fn validateDelivery(pin: *@This(), _: std.mem.Allocator) !void {
             pin.visit();

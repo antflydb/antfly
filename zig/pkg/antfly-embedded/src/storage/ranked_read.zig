@@ -288,7 +288,14 @@ pub const Read = struct {
                     // in its owner's prefix. Expand from that same pin.
                     if (!types.canonicalHierarchyExecutionWithinBudget(page.request)) return error.QueryCandidateBudgetExceeded;
                     const count = @min(page.request.limit, page.result.hits.len);
-                    for (page.result.hits[0..count]) |*hit| try pin.expandShardWinner(alloc, hit, lists);
+                    var winners: [32]*types.SearchHit = undefined;
+                    var offset: usize = 0;
+                    while (offset < count) {
+                        const batch = winners[0..@min(count - offset, winners.len)];
+                        for (batch, page.result.hits[offset..][0..batch.len]) |*slot, *hit| slot.* = hit;
+                        try pin.expandShardWinners(alloc, batch, lists);
+                        offset += batch.len;
+                    }
                     try pin.validateCurrent();
                 }
                 return page.result;

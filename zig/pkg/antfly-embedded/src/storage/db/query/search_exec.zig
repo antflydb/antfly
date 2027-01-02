@@ -14080,10 +14080,26 @@ pub fn pinnedParentOrdinals(alloc: Allocator, req: types.SearchRequest, parent: 
     defer eligible.deinit();
     var ordinals = roaring.RoaringBitmap.init(alloc);
     errdefer ordinals.deinit();
+    // The posting bitmap is sorted by global document number. Lease
+    // only touched segments and page each segment's ordinal column once.
     var iter = eligible.bitmap.iterator();
-    while (iter.next()) |doc| {
+    var next = iter.next();
+    while (next) |first| {
         try checkSearchRequestDeadline(req);
-        try ordinals.add(try parent.snapshot.docOrdinal(doc) orelse return error.UnsupportedQueryRequest);
+        const resolved = parent.snapshot.resolveDocId(first) orelse return error.UnsupportedQueryRequest;
+        var lease = try parent.snapshot.leaseSegment(resolved.seg_idx);
+        defer lease.deinit();
+        lease.entry.noteAccess();
+        if (resolved.local_id >= lease.entry.reader.doc_count) return error.InvalidSegment;
+        const base = first - resolved.local_id;
+        var cursor = try segment_mod.DocOrdinalCursor.init(lease.entry.reader.encoded());
+        while (next) |doc| {
+            const local = doc - base;
+            if (local >= lease.entry.reader.doc_count) break;
+            try checkSearchRequestDeadline(req);
+            try ordinals.add(try cursor.get(local) orelse return error.UnsupportedQueryRequest);
+            next = iter.next();
+        }
     }
     return .{ .ordinal_bitmap = ordinals };
 }
@@ -19760,7 +19776,7 @@ fn collectRequestStats(
         if (query) |term| {
             try collectTextQueryTerms(alloc, &stats_map, source.name, term, source.text_analysis, source.runtime_schema);
         } else if (isTextQuery(req.query) and !isDefaultMatchAll(req.query)) {
-            try collectQueryTerms(alloc, &stats_map, source.name, req.query, source.text_analysis, source.runtime_schema);
+            try collectScoredLeafTerms(alloc, &stats_map, source.name, req.query, source.text_analysis, source.runtime_schema);
         }
     } else if (req.full_text_queries.len == 0) {
         if (req.full_text) |text_query| {
@@ -19775,7 +19791,7 @@ fn collectRequestStats(
             {
                 try executor.acquireAnalysis(text_entry);
                 defer text_entry.unlockAnalysisShared();
-                try collectQueryTerms(alloc, &stats_map, req.index_name, req.query, text_entry.text_analysis, text_entry.runtime_schema);
+                try collectScoredLeafTerms(alloc, &stats_map, req.index_name, req.query, text_entry.text_analysis, text_entry.runtime_schema);
             }
         }
     } else {
@@ -19924,6 +19940,67 @@ fn segmentOwnership(seg: *const index_mod.SegmentEntry, scope: ownership.Scope, 
     return p;
 }
 
+// The same ownership and deletion masks govern the forward scan and
+// the sparse inverse lookup. A single ordinal can have several postings.
+const ScopedStatDocs = struct {
+    seg: *const index_mod.SegmentEntry,
+    owned: ?*const ownership.Projection,
+    filter: *const doc_set.ResolvedDocFilter,
+    docs: *roaring.RoaringBitmap,
+
+    fn visible(self: @This(), doc: u32) bool {
+        if (self.owned) |projection| if (!projection.contains(doc)) return false;
+        if (self.seg.shared.deleted) |deleted| if (deleted.contains(doc)) return false;
+        return true;
+    }
+
+    pub fn add(self: @This(), doc: u32, ordinal: u32) !void {
+        if (self.visible(doc) and !self.filter.exclude.containsOrdinal(ordinal))
+            try self.docs.add(doc);
+    }
+
+    fn compare(needle: u32, doc: u32) std.math.Order {
+        return std.math.order(needle, doc);
+    }
+
+    // An inverse seek costs up to one comparison per ordinal bit.
+    // Prefer a forward cursor for dense filters or older segments.
+    fn seek(self: @This(), executor: SearchTextStatsExecutor) !bool {
+        const include = &self.filter.include;
+        if ((include.* != .ordinals and include.* != .ordinal_bitmap) or self.filter.exclude == .doc_keys) return false;
+        const inverse = (try segment_mod.InverseDocOrdinalReader.init(self.seg.reader.encoded())) orelse return false;
+        const bounds = try inverse.ordinalBounds() orelse return true;
+        const budget = self.seg.reader.doc_count / @bitSizeOf(u32);
+        if (include.* == .ordinal_bitmap) {
+            // Pinned predicates produce a bitmap even for a handful of
+            // matches. Bound the density probe to this segment. Counting
+            // the whole bitmap for each segment scales with other sources.
+            var iter = include.ordinal_bitmap.liveIterator(null, @as(u64, bounds.max) + 1);
+            iter.seek(bounds.min);
+            var probe = iter;
+            var remaining = budget;
+            while (try probe.nextWithControl(executor)) |_| {
+                if (remaining == 0) return false;
+                remaining -= 1;
+            }
+            while (try iter.nextWithControl(executor)) |ordinal| {
+                try executor.check();
+                try inverse.addMatches(ordinal, 0, self, executor);
+            }
+            return true;
+        }
+        const ordinals = include.ordinals;
+        const first = std.sort.lowerBound(u32, ordinals, bounds.min, compare);
+        const count = std.sort.upperBound(u32, ordinals[first..], bounds.max, compare);
+        if (count > budget) return false;
+        for (ordinals[first..][0..count]) |ordinal| {
+            try executor.check();
+            try inverse.addMatches(ordinal, 0, self, executor);
+        }
+        return true;
+    }
+};
+
 fn collectFilteredExplicitTextStats(
     alloc: Allocator,
     snapshot: *const index_mod.IndexSnapshot,
@@ -20021,57 +20098,99 @@ fn collectFilteredExplicitTextStats(
             var allowed_local_docs = roaring.RoaringBitmap.init(alloc);
             defer allowed_local_docs.deinit();
             if (filter) |resolved| {
+                if (resolved.include == .none or resolved.exclude == .all) continue;
                 seg.shared.lockDeletionShared();
                 defer seg.shared.unlockDeletionShared();
-                for (0..seg.reader.doc_count) |local_doc_usize| {
-                    if (local_doc_usize % 256 == 0) try executor.check();
-                    const local_doc: u32 = @intCast(local_doc_usize);
-                    if (owned) |projection| if (!projection.contains(local_doc)) continue;
-                    if (seg.shared.deleted) |deleted| if (deleted.contains(local_doc)) continue;
-                    identity_scratch.reset();
-                    if (try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, offset + local_doc, resolved)) {
+                const selected = ScopedStatDocs{
+                    .seg = seg,
+                    .owned = owned,
+                    .filter = resolved,
+                    .docs = &allowed_local_docs,
+                };
+                if (!try selected.seek(executor)) {
+                    // Reuse the segment lease. An ordinal mask needs one paged
+                    // cursor for both operands, not a second lease per row.
+                    const keyed = resolved.include == .doc_keys or resolved.exclude == .doc_keys;
+                    var cursor: ?segment_mod.DocOrdinalCursor = null;
+                    for (0..seg.reader.doc_count) |local_doc_usize| {
+                        if (local_doc_usize % 256 == 0) try executor.check();
+                        const local_doc: u32 = @intCast(local_doc_usize);
+                        if (!selected.visible(local_doc)) continue;
+                        if (keyed) {
+                            identity_scratch.reset();
+                            if (!try docAllowedByResolvedFilter(identity_scratch.allocator(), snapshot, offset + local_doc, resolved)) continue;
+                        } else if (resolved.include != .all or resolved.exclude != .none) {
+                            if (cursor == null) cursor = try segment_mod.DocOrdinalCursor.init(seg.reader.encoded());
+                            if (try cursor.?.get(local_doc)) |ordinal| {
+                                if (!resolved.include.containsOrdinal(ordinal) or resolved.exclude.containsOrdinal(ordinal)) continue;
+                            } else if (resolved.include != .all) continue;
+                        }
                         try allowed_local_docs.add(local_doc);
-                        global_doc_count += 1;
                     }
                 }
+                const count = allowed_local_docs.cardinality();
+                if (count == 0) continue;
+                global_doc_count += @intCast(count);
             } else {
                 global_doc_count += owned.?.count;
             }
             if (try seg.reader.invertedIndexScoped(alloc, request.field)) |opened| {
                 var inv_reader = opened;
                 defer inv_reader.deinit();
-                if (filter == null and owned.?.mixed == null) {
-                    const stats = (try seg.reader.invertedFieldStats(request.field)) orelse return error.InvalidSegment;
-                    global_total_field_len +|= stats.total_field_len;
-                    for (term_doc_freqs) |*item| {
-                        try executor.check();
-                        item.doc_freq +|= (try inv_reader.docFrequency(item.term)) orelse 0;
-                    }
-                    continue;
-                }
-                const cached = if (filter == null) owned.?.length(request.field) else null;
+                // Raw field totals retain exact lengths. Scoring norms
+                // quantize larger token counts. Sum the same norms for
+                // filtered rows even in segments that happen to be wholly
+                // permitted, so merging a foreign row cannot change BM25.
+                const complete = if (filter == null) owned.?.mixed == null else allowed_local_docs.cardinality() == seg.reader.doc_count;
+                const cached = if (filter == null and !complete) owned.?.length(request.field) else null;
                 var field_len: u64 = cached orelse 0;
-                if (cached == null) {
+                if (filter != null) {
+                    var docs = allowed_local_docs.iterator();
+                    var visited: usize = 0;
+                    while (docs.next()) |doc| : (visited += 1) {
+                        if (visited % 256 == 0) try executor.check();
+                        field_len +|= try inv_reader.docLength(doc);
+                    }
+                } else if (complete) {
+                    field_len = inv_reader.total_field_len;
+                } else if (cached == null) {
                     for (0..seg.reader.doc_count) |local_doc_usize| {
                         if (local_doc_usize % 256 == 0) try executor.check();
                         const local_doc: u32 = @intCast(local_doc_usize);
-                        if (if (filter != null) allowed_local_docs.contains(local_doc) else owned.?.contains(local_doc))
-                            field_len +|= try inv_reader.docLength(local_doc);
+                        if (owned.?.contains(local_doc)) field_len +|= try inv_reader.docLength(local_doc);
                     }
-                    if (filter == null) try owned.?.rememberLength(request.field, field_len);
+                    try owned.?.rememberLength(request.field, field_len);
                 }
                 global_total_field_len +|= field_len;
                 for (term_doc_freqs) |*item| {
                     try executor.check();
+                    if (complete) {
+                        item.doc_freq +|= (try inv_reader.docFrequency(item.term)) orelse 0;
+                        continue;
+                    }
                     const found = (try inv_reader.lookup(item.term)) orelse continue;
                     var postings = try found.iterator(alloc);
                     defer postings.deinit();
                     postings.decode_positions = false;
                     var visited: usize = 0;
-                    while (try postings.next()) |hit| {
-                        visited += 1;
-                        if (visited % 256 == 0) try executor.check();
-                        if (if (filter != null) allowed_local_docs.contains(hit.doc_id) else owned.?.contains(hit.doc_id)) item.doc_freq +|= 1;
+                    if (filter != null and allowed_local_docs.cardinality() < found.docFreq() / @bitSizeOf(u32)) {
+                        // The iterator consumes the first hit at or after
+                        // the requested doc. Preserve overshoots for the
+                        // next selected doc, including across chunk skips.
+                        var pending: ?u32 = null;
+                        var docs = allowed_local_docs.iterator();
+                        while (docs.next()) |doc| : (visited += 1) {
+                            if (visited % 256 == 0) try executor.check();
+                            if (pending == null or pending.? < doc)
+                                pending = (try postings.advanceTo(doc) orelse break).doc_id;
+                            if (pending.? == doc) item.doc_freq +|= 1;
+                        }
+                    } else {
+                        while (try postings.next()) |hit| {
+                            visited += 1;
+                            if (visited % 256 == 0) try executor.check();
+                            if (if (filter != null) allowed_local_docs.contains(hit.doc_id) else owned.?.contains(hit.doc_id)) item.doc_freq +|= 1;
+                        }
                     }
                 }
             }
@@ -20440,17 +20559,22 @@ test "text stats use postings when segment source is omitted" {
     try std.testing.expectEqual(@as(u32, 1), explicit_stats[0].term_doc_freqs[1].doc_freq);
 }
 
-fn collectQueryTerms(
+fn collectScoredLeafTerms(
     alloc: Allocator,
     stats_map: *std.StringHashMapUnmanaged(SearchRequestTextStatEntry),
     index_name: ?[]const u8,
-    query: types.Query,
+    query: anytype,
     text_analysis: introducer_mod.TextAnalysisConfig,
     runtime_schema: ?runtime_schema_mod.TableSchema,
 ) !void {
     return switch (query) {
         .term => |term| try appendFieldTerm(alloc, stats_map, index_name, term.field, term.term),
         .match => |match| try appendAnalyzedTerms(alloc, stats_map, index_name, match.field, match.text, match.analyzer, text_analysis, runtime_schema),
+        .match_phrase => |phrase| if (!phrase.auto_fuzzy and phrase.max_edits == 0)
+            try appendAnalyzedTerms(alloc, stats_map, index_name, phrase.field, phrase.text, phrase.analyzer, text_analysis, runtime_schema),
+        .phrase => |phrase| if (!phrase.auto_fuzzy and phrase.max_edits == 0) {
+            for (phrase.terms) |term| try appendFieldTerm(alloc, stats_map, index_name, phrase.field, term);
+        },
         else => {},
     };
 }
@@ -20464,14 +20588,12 @@ fn collectTextQueryTerms(
     runtime_schema: ?runtime_schema_mod.TableSchema,
 ) !void {
     return switch (query) {
-        .term => |term| try appendFieldTerm(alloc, stats_map, index_name, term.field, term.term),
-        .match => |match| try appendAnalyzedTerms(alloc, stats_map, index_name, match.field, match.text, match.analyzer, text_analysis, runtime_schema),
         .bool_query => |bool_query| {
             for (bool_query.must) |child| try collectTextQueryTerms(alloc, stats_map, index_name, child, text_analysis, runtime_schema);
             for (bool_query.should) |child| try collectTextQueryTerms(alloc, stats_map, index_name, child, text_analysis, runtime_schema);
             for (bool_query.must_not) |child| try collectTextQueryTerms(alloc, stats_map, index_name, child, text_analysis, runtime_schema);
         },
-        else => {},
+        else => try collectScoredLeafTerms(alloc, stats_map, index_name, query, text_analysis, runtime_schema),
     };
 }
 
@@ -43639,6 +43761,123 @@ test "native text stats fallback retains the statement deletion mask and visibil
     try std.testing.expectError(error.UnsupportedQueryRequest, collectPinnedSearchRequestTextStats(a, .{ .index_name = "other", .full_text = query }, &pin));
     try std.testing.expectError(error.UnsupportedQueryRequest, collectPinnedSearchRequestTextStats(a, .{ .full_text = query, .filter_doc_ids_positive = true }, &pin));
     try std.testing.expectError(error.Timeout, collectPinnedSearchRequestTextStats(a, .{ .full_text = query, .execution_deadline_ns = 0 }, &pin));
+}
+
+test "native text stats fallback agrees with sparse ordinal seeks for shared and deleted members" {
+    const a = std.testing.allocator;
+    var keys: [512][4]u8 = undefined;
+    var docs: [keys.len]introducer_mod.TextDocument = undefined;
+    for (&docs, &keys, 0..) |*doc, *key, i| {
+        doc.* = .{
+            .id = try std.fmt.bufPrint(key, "k{d:0>3}", .{i}),
+            .stored_data = "{}",
+            .text_fields = if (i % 2 == 0) &.{.{ .field_name = "body", .text = "alpha beta" }} else &.{.{ .field_name = "body", .text = "alpha" }},
+            .doc_ordinal = if (i == 510) 4 else @intCast(i + 1),
+        };
+    }
+    const bytes = try introducer_mod.buildSegmentFromTextWithAnalysisOptions(a, &docs, &analysis_mod.default_analyzer, .{}, .{ .store_document_source = false });
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegmentWithIdData(1, .fromNative(.{ .contiguous = bytes }));
+    try std.testing.expect(try writer.deleteById("k299"));
+    const snapshot = try writer.acquireStatementSnapshot();
+    defer snapshot.release();
+    const exec: SearchTextStatsExecutor = .{
+        .ctx = null,
+        .text_index_entry = struct {
+            fn entry(_: ?*anyopaque, _: ?[]const u8) anyerror!?*index_manager_mod.IndexManager.TextIndex {
+                return error.UnexpectedIndexLookup;
+            }
+        }.entry,
+        .owned_range = .{ .start = "k001", .end = "k511" },
+    };
+    const request: ExplicitTextStatRequest = .{ .index_name = "ft", .field = "body", .terms = &.{ "alpha", "beta" } };
+    const ordinals = [_]u32{ 1, 2, 3, 4, 5, 300, 509, 512, 9000 };
+    var bitmap = roaring.RoaringBitmap.init(a);
+    defer bitmap.deinit();
+    for (ordinals) |ordinal| try bitmap.add(ordinal);
+
+    // Force the forward cursor with an equivalent, denser representation.
+    var dense = try bitmap.clone(a);
+    defer dense.deinit();
+    try dense.addRange(60, 100);
+    var mask = roaring.RoaringBitmap.init(a);
+    defer mask.deinit();
+    try mask.add(5);
+    try mask.addRange(60, 100);
+    // Only k001, k002, k003, k508 and k510 are visible. The first
+    // beta posting at or past k001 is k002, which must still be counted.
+    for ([_]doc_set.ResolvedDocSet{ .{ .ordinals = &ordinals }, .{ .ordinal_bitmap = bitmap }, .{ .ordinal_bitmap = dense } }) |include| {
+        const filter = doc_set.ResolvedDocFilter{ .include = include, .exclude = .{ .ordinal_bitmap = mask } };
+        var stats = try collectFilteredExplicitTextStats(a, snapshot, request, &filter, exec);
+        defer stats.deinit(a);
+        try std.testing.expectEqual(5, stats.global_doc_count);
+        try std.testing.expectEqual(8, stats.global_total_field_len);
+        try std.testing.expectEqual(5, stats.term_doc_freqs[0].doc_freq);
+        try std.testing.expectEqual(3, stats.term_doc_freqs[1].doc_freq);
+    }
+}
+
+test "native text stats fallback maps pinned predicate ordinals across segments" {
+    const t = std.testing;
+    const a = t.allocator;
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    const fields: []const introducer_mod.TextField = &.{.{ .field_name = "body", .text = "alpha beta" }};
+    const docs = [_]introducer_mod.TextDocument{
+        .{ .id = "a", .doc_ordinal = 43, .stored_data = "{}", .text_fields = fields },
+        .{ .id = "b", .doc_ordinal = 9, .stored_data = "{}", .text_fields = fields },
+        .{ .id = "c", .doc_ordinal = 43, .stored_data = "{}", .text_fields = fields },
+        .{ .id = "d", .doc_ordinal = 88888, .stored_data = "{}", .text_fields = fields },
+    };
+    for (0..2) |i| {
+        const bytes = try introducer_mod.buildSegmentFromTextWithAnalysisOptions(a, docs[2 * i ..][0..2], &analysis_mod.default_analyzer, .{}, .{ .store_document_source = false });
+        try writer.addSegmentWithIdOwned(i + 1, bytes);
+    }
+    try t.expect(try writer.deleteById("b"));
+    var pin = PinnedTextSource{ .snapshot = try writer.acquireStatementSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = null };
+    defer pin.deinit();
+    try t.expect(try writer.deleteById("d"));
+    const predicate = "{\"match_all\":{}}";
+    var found = try pinnedParentOrdinals(a, .{}, &pin, predicate);
+    defer found.deinit(a);
+    try t.expectEqual(2, found.estimatedCardinality().?);
+    try t.expect(found.containsOrdinal(43));
+    try t.expect(found.containsOrdinal(88888));
+    try t.expect(!found.containsOrdinal(9));
+    try t.expectError(error.Timeout, pinnedParentOrdinals(a, .{ .execution_deadline_ns = 0 }, &pin, predicate));
+}
+
+test "native text stats fallback ignores unrelated rows when a field length is quantized" {
+    const t = std.testing;
+    const a = t.allocator;
+    const long = try std.mem.join(a, " ", &@as([251][]const u8, @splat("alpha")));
+    defer a.free(long);
+    const docs = [_]introducer_mod.TextDocument{
+        .{ .id = "a", .doc_ordinal = 2, .stored_data = "{}", .text_fields = &.{.{ .field_name = "body", .text = long }} },
+        .{ .id = "b", .doc_ordinal = 4, .stored_data = "{}", .text_fields = &.{.{ .field_name = "body", .text = "beta beta" }} },
+        .{ .id = "c", .doc_ordinal = 7, .stored_data = "{}", .text_fields = &.{.{ .field_name = "body", .text = "alpha" }} },
+    };
+    var expected: ?u64 = null;
+    for ([_]usize{ 2, 3 }) |n| {
+        var writer = try index_mod.IndexWriter.init(a);
+        defer writer.deinit();
+        try writer.addSegmentWithIdOwned(1, try introducer_mod.buildSegmentFromTextWithAnalysisOptions(a, docs[0..n], &analysis_mod.default_analyzer, .{}, .{ .store_document_source = false }));
+        var pin = PinnedTextSource{ .snapshot = try writer.acquireStatementSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = null };
+        defer pin.deinit();
+        const filter = doc_set.ResolvedDocFilter{ .include = .{ .ordinals = &.{ 2, 4 } } };
+        const stats = try collectPinnedSearchRequestTextStats(a, .{
+            .full_text = .{ .term = .{ .field = "body", .term = "alpha" } },
+            .resolved_doc_filter = &filter,
+        }, &pin);
+        defer distributed_stats_mod.deinitTextFieldStats(a, stats);
+        try t.expectEqual(1, stats.len);
+        try t.expectEqual(2, stats[0].global_doc_count);
+        try t.expectEqual(1, stats[0].termDocFreq("alpha").?);
+        if (expected) |len| try t.expectEqual(len, stats[0].global_total_field_len);
+        expected = stats[0].global_total_field_len;
+    }
 }
 
 test "native text stats fallback supports range-backed segments and filters" {

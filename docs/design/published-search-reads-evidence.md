@@ -10,11 +10,11 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 ## Scoped direct-field reads
 
 The selected index ranks the direct field. A separate table-wide index
-can decide membership in the allowed source. Treat both as one group of
-readers, just as for multiple text scorers. Only the selected index
-contributes scores. Capture a new pair when both indexes describe the same
-revision and document identities. During uneven replay, use the previous
-compatible pair while it remains within the existing retention limits.
+can decide membership in the allowed source. The pair participates in
+one statement. Only the selected index contributes scores. Capture a new
+pair when both indexes describe the same revision and document identities.
+During uneven replay, use the previous compatible pair while it remains
+within the existing retention limits.
 Report its actual read revision and the current target. A minimum revision
 still excludes older pairs.
 
@@ -35,7 +35,48 @@ leaves the results when primary replay reaches revision 2. The test then
 reverses the replay order for revision 3. Deferred expansion of the
 original winner must still return the text from revision 1.
 
-The follow-up was built from `e0ee416b67` plus the change here, with debug
+Review of `4a3d35adfe` and the follow-up exposed these cases.
+
+- A live replacement inherited the shadow catalog's local instance ID.
+  The regression failed with `ReplacementReusedPeerIdentity`. Keep one
+  statement open through replacement of the scorer and then its primary.
+  Require fresh owner IDs, retirement of old pairings and the same permitted
+  result from both the new query and the retained one.
+- A second field could advance with the primary and displace the first
+  field's last common revision. Pause each worker in turn. Require the
+  current pair from the second field and the prior pair from the first.
+  Verify that replay publishes the requested pair before another query.
+- A predicate on an absent field failed when the paired document reader
+  lost its complete coverage flag. Test both inclusion and exclusion on
+  the retained revision.
+- The local scorer used the whole collection to compute term statistics.
+  Within the selected source, one row contains `alpha` and two contain
+  `beta`. Four unrelated rows contain `alpha`. Local and retained
+  execution must rank the eligible `alpha` row first with the same score.
+- With a repeated word in each row, the same setup exposed an independent
+  phrase scoring error. A disjunction of `alpha alpha` and `beta beta`
+  ranked B ahead of A. The positional and Boolean scorers now use the
+  eligible document count, frequencies and mean length. Sorted lists and
+  bitmap filters must also agree when several postings share one ordinal.
+- A shortcut for segments containing only permitted rows used raw token
+  counts. The same two visible rows contributed 253 tokens in a complete
+  segment and 250 after adding an unrelated row. Use per-document scoring
+  norms in both layouts. The whole-segment term frequencies remain usable
+  when every row qualifies.
+- A public alias selected the right field but omitted the document
+  incarnation and produced HTTP 422. Exercise the alias on the wire and
+  verify the receipt against the physical target. A worker still rejects
+  an incomplete pair or either stale incarnation.
+
+The delayed projection fixture uses 65 winners in reverse order on both
+Lite and LSM. Change the row on the second page and retire the original
+catalog reference before expanding. Require the original text for every
+key, 64 matches on a fresh statement and no stale pair after dropping
+the document index.
+
+### Initial PR and release control
+
+The original PR at `4a3d35adfe` was built on `e0ee416b67`, with debug
 assertions enabled on Darwin arm64. The public direct-field and existing
 stream suites passed on local storage and Lite. Each direct-field call
 made one query. The two scopes returned the single permitted document
@@ -94,6 +135,11 @@ python3 tools/run_bounded_zig_build.py -- build antfly-query-capture-test \
   -Dtest-filter="published text query pins the routed primary scope" \
   -Dtest-filter="published text query pins public source projection" \
   -Dtest-filter="published text query pins multiple text indexes" \
+  -Dtest-filter="native text stats fallback" \
+  -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build search-performance-test \
+  -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build antfly-api-ranked-cohort-test \
   -Dlocal-inference=false -Dstrip=true -j1
 python3 tools/run_bounded_zig_build.py -- build antfly \
   -Dlocal-inference=false -Dstrip=true -j1

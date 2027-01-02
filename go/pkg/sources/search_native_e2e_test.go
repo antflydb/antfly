@@ -97,6 +97,33 @@ func TestNativeSourceSearchDirectField(t *testing.T) {
 		require.Equal(t, "allowed", page.Hits[0].ItemId)
 		require.Equal(t, want, page.Hits[0].Snippet)
 	}
+
+	// The server resolves a public alias before it knows which physical
+	// document index supplies the source predicate. Both bindings must
+	// reach the same owner. The receipt still names the physical scorer.
+	_, err := p.call(ctx, http.MethodPut, tablePath(table)+"/index-aliases/live", map[string]string{"index": index, "idempotency_key": "direct-field"})
+	require.NoError(t, err)
+	streams[0].Retrieval.FullText.Index = "live"
+	req.RequirePublished = true
+	body, err := BuildSearchQuery(Binding{SearchVersion: SearchVersion, Streams: streams, Filter: SourceFilter(testSourceID)}, req)
+	require.NoError(t, err)
+	raw, err := p.Query(ctx, table, body)
+	require.NoError(t, err)
+	var result struct {
+		Responses []struct {
+			publishedObservation
+			Hits struct {
+				Hits []struct {
+					ID string `json:"_id"`
+				}
+			}
+		}
+	}
+	require.NoError(t, json.Unmarshal(raw, &result))
+	require.Len(t, result.Responses, 1)
+	require.NoError(t, result.Responses[0].validate(streams[0], index, false))
+	require.Len(t, result.Responses[0].Hits.Hits, 1)
+	require.Equal(t, "allowed", result.Responses[0].Hits.Hits[0].ID)
 }
 
 // Deterministic native integration; supplied vectors do not qualify model relevance.

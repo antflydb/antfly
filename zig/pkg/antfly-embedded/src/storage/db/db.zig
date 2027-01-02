@@ -6706,6 +6706,7 @@ pub const DB = struct {
         if (!manager.catalog_mutex.tryLockShared()) return .busy;
         defer manager.catalog_mutex.unlockShared();
         const entry = manager.textIndexEntry(name) orelse return .done;
+        defer manager.refreshScopedCuts(entry, revision);
         defer if (entry.text_requested.load(.acquire) == revision) manager.refreshTextCohort(revision, entry.text_group.load(.acquire));
         if ((entry.pendingRevision() orelse std.math.maxInt(u64)) > revision) {
             seedPrimaryCut(ctx, entry, revision) catch {};
@@ -6760,7 +6761,8 @@ pub const DB = struct {
         // A requested intermediate boundary takes precedence over sampling.
         if (entry.acquireCut()) |cut| {
             defer cut.release();
-            if (std.meta.eql(binding, cut.binding) and revision -| cut.revision < 64 and entry.text_requested.load(.acquire) != revision) return;
+            if (std.meta.eql(binding, cut.binding) and revision -| cut.revision < 64 and
+                entry.text_requested.load(.acquire) != revision and entry.scope_requested.load(.acquire) != revision) return;
         }
         if (manager.textCutPressure()) return;
         var primary = try ctx.store.beginReadTxn();
@@ -70024,9 +70026,8 @@ pub const DB = struct {
 
         // Deferred projections consume a winner supplied by the reduction
         // pass. Recheck its key and ordinal against the original transaction.
-        fn requireWinner(self: *@This(), a: Allocator, key: []const u8, ordinal: doc_identity.DocOrdinal, scoped: types.SearchRequest) !void {
-            const actual = try doc_identity.lookupLiveOrdinalTxn(a, &self.txn, key) orelse return error.IndexRebuilding;
-            if (actual != ordinal) return error.CatalogGenerationChanged;
+        fn requireWinner(actual: ?doc_identity.DocOrdinal, ordinal: doc_identity.DocOrdinal, scoped: types.SearchRequest) !void {
+            if ((actual orelse return error.IndexRebuilding) != ordinal) return error.CatalogGenerationChanged;
             if (scoped.resolved_doc_filter) |raw| {
                 const scope: *const doc_set.ResolvedDocFilter = @ptrCast(@alignCast(raw));
                 if (!scope.include.containsOrdinal(ordinal) or scope.exclude.containsOrdinal(ordinal))
@@ -70043,7 +70044,7 @@ pub const DB = struct {
             if (self.mixed_members or (self.needs_visibility and scoped.hierarchy_group_level == .source)) {
                 // Descendants replace the original predicate with one ordinal.
                 // Bind that ordinal to the admitted source before doing so.
-                try self.requireWinner(a, hit.id, ordinal, scoped);
+                try requireWinner(try doc_identity.lookupLiveOrdinalTxn(a, &self.txn, hit.id), ordinal, scoped);
             }
             var expansion = types.canonicalGroupedMatchDescendantRequest(scoped, &.{hit.id});
             // The ordinal below binds the parent using the original index
@@ -70207,7 +70208,9 @@ pub const DB = struct {
         // A direct document is its group's only match. Use the winning
         // keys and scores instead of rerunning the query or projecting the
         // already restricted parent fields. The nested selector is independent.
-        fn attachDirectMatches(self: *@This(), a: Allocator, hits: []types.SearchHit) !void {
+        // Local pages own contiguous hits. A distributed reduction passes
+        // pointers to the winning subset, in their original result slots.
+        fn attachDirectMatches(self: *@This(), a: Allocator, hits: anytype, scoped: ?types.SearchRequest) !void {
             const req = self.request;
             if (req.hierarchy_group_level != .source or req.max_chunks_per_parent == 0) return error.UnsupportedQueryRequest;
             var keys: [32][]const u8 = undefined;
@@ -70220,11 +70223,21 @@ pub const DB = struct {
                     keys[i] = hit.id;
                 }
                 const ids = keys[0..winners.len];
+                if (scoped) |scope| {
+                    // Copy and validate a whole page before projecting it.
+                    // The short fork bounds Lite's borrowed directory values
+                    // independently of the retained statement lifetime.
+                    const ordinals = try doc_identity.lookupLiveOrdinalPage(a, &self.txn, ids);
+                    defer a.free(ordinals);
+                    for (winners, ordinals) |hit, ordinal|
+                        try requireWinner(ordinal, hit.doc_ordinal orelse return error.UnsupportedQueryRequest, scope);
+                }
                 var nested = types.canonicalGroupedMatchDescendantRequest(req, ids);
                 nested.defer_stored_projection = false;
                 const rows = if (nested.include_stored) try many(self, a, nested, ids) else null;
                 defer if (rows) |values| freeOptionalOwnedBytes(a, values);
-                for (winners, 0..) |*hit, i| {
+                for (0..winners.len) |i| {
+                    const hit = if (@TypeOf(winners[i]) == types.SearchHit) &winners[i] else winners[i];
                     const bytes = if (rows) |values| values[i] orelse return error.IndexRebuilding else null;
                     const match = try a.alloc(types.ChunkHit, 1);
                     errdefer a.free(match);
@@ -72527,21 +72540,32 @@ pub const DB = struct {
         }
 
         pub fn expandShardWinner(statement: *@This(), a: Allocator, winner: *types.SearchHit, per_list: ListStats) !void {
+            return statement.expandShardWinners(a, &.{winner}, per_list);
+        }
+
+        pub fn expandShardWinners(statement: *@This(), a: Allocator, winners: []const *types.SearchHit, per_list: ListStats) !void {
+            const reader = &statement.reader;
+            if (statement.vector_only or reader.asset != null or reader.mixed_members) {
+                for (winners) |winner| try statement.expandMemberWinner(a, winner, per_list);
+                return;
+            }
+            if (!reader.request.hierarchy_grouped_matches or reader.source == null or winners.len == 0) return;
+            if (per_list.len != 1) return error.CatalogGenerationChanged;
+            try db_query_search.checkSearchRequestDeadline(reader.request);
+            try statement.validateCurrent();
+            const scoped = try statement.textScope(try statement.scopedRequest(false), 0);
+            try reader.attachDirectMatches(a, winners, scoped);
+        }
+
+        fn expandMemberWinner(statement: *@This(), a: Allocator, winner: *types.SearchHit, per_list: ListStats) !void {
             if (statement.vector_only) {
                 if (per_list.len != 0 or !statement.reader.request.hierarchy_grouped_matches) return error.InvalidQueryRequest;
                 return statement.expandVectorUnit(a, winner);
             }
             const reader = &statement.reader;
-            const direct_match = reader.asset == null and !reader.mixed_members;
-            if (direct_match and (!reader.request.hierarchy_grouped_matches or reader.source == null)) return;
             if (per_list.len != 1) return error.CatalogGenerationChanged;
             try db_query_search.checkSearchRequestDeadline(reader.request);
             var scoped = try statement.textScope(try statement.scopedRequest(false), 0);
-            if (direct_match) {
-                try statement.validateCurrent();
-                try reader.requireWinner(a, winner.id, winner.doc_ordinal orelse return error.UnsupportedQueryRequest, scoped);
-                return reader.attachDirectMatches(a, @as(*[1]types.SearchHit, @ptrCast(winner)));
-            }
             if (reader.request.list_filters.len != 0) {
                 // Descendant lookup consumes a single parent ordinal and
                 // clears the search filter. Check the parent before that.
@@ -73166,7 +73190,7 @@ pub const DB = struct {
         for (req.dense_queries, dense) |list, *entry| {
             entry.* = (try denseIndexCallback(self, list.index_name)) orelse return error.IndexNotFound;
         }
-        return self.captureTextGroupLocked(a, arena, req, lists, entries, dense, retained_only);
+        return self.captureTextGroupLocked(a, arena, req, lists, entries, dense, retained_only, .scorers);
     }
 
     // Auxiliary predicate readers and additional scoring lists use the same
@@ -73180,13 +73204,17 @@ pub const DB = struct {
         entries: []const *index_manager_mod.IndexManager.TextIndex,
         dense: []const *VectorEntry,
         retained_only: bool,
+        role: enum { scorers, scoped },
     ) !TextStatement {
         const scratch = arena.allocator();
         const manager = self.core.index_manager;
+        std.debug.assert(role != .scoped or (entries.len == 2 and dense.len == 0));
         const peers = try scratch.alloc(TextStatement, lists.len - 1);
         const cuts = try scratch.alloc(*index_manager_mod.IndexManager.TextCut, lists.len);
         const target = self.core.nextDerivedSequence();
-        {
+        if (role == .scoped) {
+            entries[0].requestScope(entries[1], target);
+        } else {
             try lockStatementCohort(&manager.cohort_mutex, req);
             defer manager.cohort_mutex.unlock();
             manager.registerTextGroupLocked(target, entries, dense);
@@ -73196,11 +73224,16 @@ pub const DB = struct {
             var held: usize = 0;
             defer for (cuts[0..held]) |cut| cut.release();
             if (common) {
-                try lockStatementCohort(&manager.cohort_mutex, req);
-                defer manager.cohort_mutex.unlock();
-                for (entries) |entry| {
-                    cuts[held] = entry.acquireTextCut(true) orelse return error.IndexRebuilding;
-                    held += 1;
+                if (role == .scoped) {
+                    cuts[0..2].* = entries[0].acquireScopedCuts(entries[1].instance_id) orelse return error.IndexRebuilding;
+                    held = 2;
+                } else {
+                    try lockStatementCohort(&manager.cohort_mutex, req);
+                    defer manager.cohort_mutex.unlock();
+                    for (entries) |entry| {
+                        cuts[held] = entry.acquireTextCut(true) orelse return error.IndexRebuilding;
+                        held += 1;
+                    }
                 }
             }
             var first: ?TextStatement = null;
@@ -73222,7 +73255,11 @@ pub const DB = struct {
             } else {
                 const reader = first.?;
                 first = null;
-                if (!common) manager.refreshTextCohort(reader.revision, entries[0].text_group.load(.acquire));
+                if (!common) {
+                    if (role == .scoped) {
+                        if (!manager.textCutPressure()) entries[0].rememberScope(entries[1], reader.revision);
+                    } else manager.refreshTextCohort(reader.revision, entries[0].text_group.load(.acquire));
+                }
                 return reader;
             }
         }
@@ -73903,6 +73940,17 @@ pub const DB = struct {
         }
         var scoped = try statement.scopedRequest(background);
         scoped.distributed_text_stats = term_stats;
+        // A scoped field has a different corpus from its document index.
+        // Use the same pinned term frequencies as the distributed reducer.
+        // Never replace the coordinator's global statistics with local ones.
+        const local_stats = if (usage != .defer_matches and term_stats.len == 0 and list_stats.len == 0 and
+            reader.parent_source != null and reader.asset == null and !reader.mixed_members and
+            !multi_text and !hybrid and !request.count_only and request.limit != 0)
+            try db_query_search.collectPinnedSearchRequestTextStats(a, scoped, &reader.source.?)
+        else
+            &.{};
+        defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, local_stats);
+        if (local_stats.len != 0) scoped.distributed_text_stats = local_stats;
         if (request.highlight != null and reader.asset != null) return error.UnsupportedQueryRequest;
         scoped.highlight = null;
         scoped.aggregations_json = "";
@@ -74095,7 +74143,7 @@ pub const DB = struct {
             }, .{});
         } else {
             if (!defer_matches and request.hierarchy_grouped_matches)
-                try reader.attachDirectMatches(a, result.hits);
+                try reader.attachDirectMatches(a, result.hits, null);
             if (reader.source.?.selected_field) |field| {
                 // A single field proof describes a union only when every
                 // participating reader actually selects the same field.
@@ -74172,7 +74220,7 @@ pub const DB = struct {
                 .{ .name = req.full_text_queries[0].name, .index_name = name, .query = term },
                 .{ .name = "", .index_name = parent.config.name, .query = .match_all },
             };
-            var statement = try self.captureTextGroupLocked(a, arena, req, &pair, &.{ ranked, parent }, &.{}, false);
+            var statement = try self.captureTextGroupLocked(a, arena, req, &pair, &.{ ranked, parent }, &.{}, false, .scoped);
             errdefer statement.release();
             // The primary supplies the mask, never a second scoring list.
             var scope = statement.peers[0];
@@ -74506,7 +74554,7 @@ pub const DB = struct {
             // Fresh and cached cuts have both proved textCutCovered in
             // their paired primary transaction. A partial, private or
             // generated projection still needs actual field postings.
-            if ((frontier == .primary or frontier == .parent) and entry.coversPrimaryDocuments() and
+            if ((frontier == .primary or frontier == .parent or frontier == .hybrid) and entry.coversPrimaryDocuments() and
                 !entry.isPrivacyProjection() and !self.core.index_manager.textEntryIsChunkBacked(entry))
                 pin.predicate_coverage = .complete_projection;
             if (entry.runtime_schema) |runtime| {
@@ -166978,6 +167026,267 @@ test "published text query pins public source projection across worker transport
     }
 }
 
+test "published text query pins the routed primary scope across deferred batches on Lite" {
+    try checkDeferredScopeBatches(true);
+}
+
+test "published text query pins the routed primary scope across deferred batches on LSM" {
+    try checkDeferredScopeBatches(false);
+}
+
+fn checkDeferredScopeBatches(comptime lite: bool) !void {
+    const t = std.testing;
+    const a = t.allocator;
+    const contract = @import("../../api/query_contract.zig");
+    var tmp = try TestDirectory.init(if (lite) "deferred-scope.aflite" else "deferred-scope");
+    defer tmp.cleanup();
+    const path = tmp.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = t.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false } };
+    if (lite) try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(a, path, opts);
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    var keys: [65][12]u8 = undefined;
+    var values: [65][80]u8 = undefined;
+    var writes: [65]types.BatchWrite = undefined;
+    for (&writes, &keys, &values, 0..) |*write, *key, *value, i| {
+        const id = try std.fmt.bufPrint(key, "row{d}", .{i});
+        write.* = .{ .key = id, .value = try std.fmt.bufPrint(value, "{{\"source_id\":\"team\",\"body\":\"needle {s}\"}}", .{id}) };
+    }
+    try db.batch(.{ .sync_level = .full_index, .writes = &writes });
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"rank","full_text_search":{"query":"needle"},"filter_query":{"term":{"path":"/source_id","value":"team"}},"fields":["source_id"],"hierarchy":{"group_by":{"level":"source","matches":{"limit":1,"fields":["body"]}}},"consistency":{"mode":"published"},"limit":65}
+    );
+    defer parsed.deinit(a);
+    var req = parsed.req;
+    req.index_name = "primary";
+    req.primary_text_index_name = "primary";
+    const primary_id = db.core.textIndexEntry("primary").?.instance_id;
+    {
+        var retained = blk: {
+            var fence = try acquireFixtureStatementFence(&db);
+            defer fence.release();
+            break :blk try db.captureRankedStatementAtFence(a, req, &fence);
+        };
+        defer retained.deinit();
+        const stats = try retained.componentStats(a, 0);
+        defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+        var shard = try retained.searchShard(a, &.{stats});
+        defer shard.result.deinit();
+        var winners: [65]*types.SearchHit = undefined;
+        try t.expectEqual(winners.len, shard.result.hits.len);
+        for (&winners, shard.result.hits) |*slot, *hit| slot.* = hit;
+        // Expansion order need not match rank or key order. Release the
+        // catalog's reference while the statement still owns both readers.
+        std.mem.reverse(*types.SearchHit, &winners);
+        try db.batch(.{ .sync_level = .full_index, .writes = &.{.{
+            .key = winners[32].id,
+            .value = "{\"source_id\":\"elsewhere\",\"body\":\"replacement\"}",
+        }} });
+        const owner = db.core.textIndexEntry("rank").?;
+        const pair = owner.acquireScopedCuts(primary_id) orelse return error.MissingScopedCut;
+        for (pair) |cut| cut.release();
+        owner.retireCutBefore(2);
+        try t.expect(owner.acquireScopedCuts(primary_id) == null);
+        try retained.expandShardWinners(a, &winners, &.{stats});
+        for (winners) |hit| {
+            try t.expectEqual(1, hit.chunk_hits.len);
+            const match = hit.chunk_hits[0];
+            try t.expectEqualStrings(hit.id, match.id);
+            var bytes: [80]u8 = undefined;
+            try t.expectEqualStrings(try std.fmt.bufPrint(&bytes, "{{\"body\":\"needle {s}\"}}", .{hit.id}), match.stored_data.?);
+        }
+        try retained.validateDelivery(a);
+    }
+    var next = try db.search(a, req);
+    defer next.deinit();
+    try t.expectEqual(64, next.hits.len);
+    try t.expect(try db.deleteIndex("primary"));
+    try t.expect(db.core.textIndexEntry("rank").?.acquireScopedCuts(primary_id) == null);
+}
+
+test "published text query pins the routed primary scope across live replacement" {
+    const t = std.testing;
+    const a = t.allocator;
+    const contract = @import("../../api/query_contract.zig");
+    var tmp = try TestDirectory.init("scoped-replacement");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "visible", .value = "{\"source_id\":\"team\",\"body\":\"needle\"}" },
+        .{ .key = "other", .value = "{\"source_id\":\"other\",\"body\":\"needle\"}" },
+    } });
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"rank","full_text_search":{"query":"needle"},"filter_query":{"term":{"path":"/source_id","value":"team"}},"consistency":{"mode":"published"}}
+    );
+    defer parsed.deinit(a);
+    var req = parsed.req;
+    req.index_name = "primary";
+    req.primary_text_index_name = "primary";
+    var retained = blk: {
+        var fence = try acquireFixtureStatementFence(&db);
+        defer fence.release();
+        break :blk try db.captureRankedStatementAtFence(a, req, &fence);
+    };
+    defer retained.deinit();
+    // Each shadow catalog allocates IDs independently. In the serving
+    // catalog neither side may inherit another reader's identity.
+    for ([_][]const u8{ "rank", "primary" }) |name| {
+        const previous = db.core.textIndexEntry(name).?;
+        const old_id = previous.instance_id;
+        const primary_id = db.core.textIndexEntry("primary").?.instance_id;
+        var cfg = try types.IndexConfig.clone(a, previous.config);
+        defer cfg.deinit(a);
+        const rebuilt = try db.rebuildIndexWithShadowReplacement(a, cfg, .{ .max_activation_pause_ms = 5_000 }, null);
+        if (rebuilt.yielded) return error.ScopedReaderBlockedReplacement;
+        const rank = db.core.textIndexEntry("rank").?;
+        const primary = db.core.textIndexEntry("primary").?;
+        if (rank.instance_id == primary.instance_id) return error.ReplacementReusedPeerIdentity;
+        if (db.core.textIndexEntry(name).?.instance_id == old_id) return error.ReplacementReusedPredecessorIdentity;
+        if (rank.acquireScopedCuts(primary_id)) |stale| {
+            defer for (stale) |cut| cut.release();
+            return error.StaleScopedPublication;
+        }
+        var fresh = try db.search(a, req);
+        defer fresh.deinit();
+        try t.expectEqual(1, fresh.hits.len);
+        try t.expectEqualStrings("visible", fresh.hits[0].id);
+        const cuts = rank.acquireScopedCuts(primary.instance_id) orelse return error.MissingScopedPublication;
+        defer for (cuts) |cut| cut.release();
+        try t.expectEqual(rank.instance_id, cuts[0].binding.instance);
+    }
+    const stats = try retained.componentStats(a, 0);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+    var shard = try retained.searchShard(a, &.{stats});
+    defer shard.result.deinit();
+    try t.expectEqual(1, shard.result.hits.len);
+    try t.expectEqualStrings("visible", shard.result.hits[0].id);
+}
+
+test "published text query pins the routed primary scope for scoring statistics" {
+    const t = std.testing;
+    const a = t.allocator;
+    const contract = @import("../../api/query_contract.zig");
+    var tmp = try TestDirectory.init("published-scope-stats");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    // Within the requested scope, alpha is rarer. The ordering reverses
+    // if a single-owner read computes corpus statistics before filtering.
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "A", .value = "{\"source_id\":\"team\",\"body\":\"alpha alpha\"}" },
+        .{ .key = "B", .value = "{\"source_id\":\"team\",\"body\":\"beta beta\"}" },
+        .{ .key = "C", .value = "{\"source_id\":\"team\",\"body\":\"beta beta\"}" },
+        .{ .key = "D", .value = "{\"source_id\":\"elsewhere\",\"body\":\"alpha alpha\"}" },
+        .{ .key = "E", .value = "{\"source_id\":\"elsewhere\",\"body\":\"alpha alpha\"}" },
+        .{ .key = "F", .value = "{\"source_id\":\"elsewhere\",\"body\":\"alpha alpha\"}" },
+        .{ .key = "G", .value = "{\"source_id\":\"elsewhere\",\"body\":\"alpha alpha\"}" },
+    } });
+    // The repeated terms contribute twice to the phrase IDF but have
+    // one document frequency each. Both query forms must rank A first.
+    const prefix =
+        \\{"full_text_index":"rank","full_text_search":{"disjuncts":[
+    ;
+    const suffix =
+        \\],"min":1},"filter_query":{"term":{"path":"/source_id","value":"team"}},"consistency":{"mode":"published"},"limit":1}
+    ;
+    for ([_][]const u8{
+        prefix ++ "{\"match\":\"alpha\"},{\"match\":\"beta\"}" ++ suffix,
+        prefix ++ "{\"match_phrase\":\"alpha alpha\"},{\"terms\":[\"beta\",\"beta\"]}" ++ suffix,
+    }) |body| {
+        var parsed = try contract.parsePublicQueryRequest(a, null, "docs", body);
+        defer parsed.deinit(a);
+        var req = parsed.req;
+        req.index_name = "primary";
+        req.primary_text_index_name = "primary";
+        var local = try db.search(a, req);
+        defer local.deinit();
+        var retained = blk: {
+            var fence = try acquireFixtureStatementFence(&db);
+            defer fence.release();
+            break :blk try db.captureRankedStatementAtFence(a, req, &fence);
+        };
+        defer retained.deinit();
+        const stats = try retained.componentStats(a, 0);
+        defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+        var shard = try retained.searchShard(a, &.{stats});
+        defer shard.result.deinit();
+        try t.expectEqual(1, shard.result.hits.len);
+        try t.expectEqual(1, local.hits.len);
+        try t.expectEqualStrings("A", shard.result.hits[0].id);
+        try t.expectEqualStrings(shard.result.hits[0].id, local.hits[0].id);
+        try t.expectApproxEqRel(shard.result.hits[0].score.?, local.hits[0].score.?, 0.0001);
+        try t.expectEqual(1, stats.len);
+        try t.expectEqual(3, stats[0].global_doc_count);
+        try t.expectEqual(1, stats[0].termDocFreq("alpha").?);
+        try t.expectEqual(2, stats[0].termDocFreq("beta").?);
+    }
+}
+
+test "published text query pins the routed primary scope for deferred key filters" {
+    const t = std.testing;
+    const a = t.allocator;
+    const contract = @import("../../api/query_contract.zig");
+    var tmp = try TestDirectory.init("published-deferred-key-scope");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "one", .value = "{\"text\":\"needle one\"}" },
+        .{ .key = "two", .value = "{\"text\":\"needle two\"}" },
+    } });
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"primary","full_text_search":{"query":"needle"},"fields":["text"],"hierarchy":{"group_by":{"level":"source","matches":{"limit":1,"fields":["text"]}}},"consistency":{"mode":"published"}}
+    );
+    defer parsed.deinit(a);
+    for ([_]bool{ true, false }) |positive| {
+        var req = parsed.req;
+        req.index_name = "primary";
+        req.primary_text_index_name = "primary";
+        if (positive) {
+            req.filter_doc_ids_positive = true;
+            req.filter_doc_ids = &.{"one"};
+        } else req.exclude_doc_ids = &.{"two"};
+        var retained = blk: {
+            var fence = try acquireFixtureStatementFence(&db);
+            defer fence.release();
+            break :blk try db.captureRankedStatementAtFence(a, req, &fence);
+        };
+        defer retained.deinit();
+        const stats = try retained.componentStats(a, 0);
+        defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+        var shard = try retained.searchShard(a, &.{stats});
+        defer shard.result.deinit();
+        try t.expectEqual(1, shard.result.hits.len);
+        const winner = &shard.result.hits[0];
+        try t.expectEqualStrings("one", winner.id);
+        var other = winner.*;
+        other.id = @constCast("two");
+        other.doc_ordinal = try doc_identity.lookupLiveOrdinalTxn(a, &retained.reader.txn, other.id);
+        try t.expectError(error.CatalogGenerationChanged, retained.expandShardWinner(a, &other, &.{stats}));
+        try retained.expandShardWinner(a, winner, &.{stats});
+        try t.expectEqual(1, winner.chunk_hits.len);
+    }
+}
+
 test "published text query pins the routed primary scope before ranking direct field matches" {
     const t = std.testing;
     const a = t.allocator;
@@ -166991,6 +167300,7 @@ test "published text query pins the routed primary scope before ranking direct f
     );
     try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}", .coverage_generation = 41 });
     try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"content.text\"}", .coverage_generation = 42 });
+    try db.addIndex(.{ .name = "rankB", .kind = .full_text, .config_json = "{\"field\":\"content.text\"}", .coverage_generation = 43 });
     try db.batch(.{ .sync_level = .full_index, .writes = &.{
         .{ .key = "other", .value = "{\"source_id\":\"elsewhere\",\"doc_type\":\"source_item\",\"content\":{\"text\":\"needle needle needle\"}}" },
         .{ .key = "catalog", .value = "{\"source_id\":\"team\",\"doc_type\":\"other\",\"content\":{\"text\":\"needle needle\"}}" },
@@ -167101,8 +167411,34 @@ test "published text query pins the routed primary scope before ranking direct f
         try t.expectError(error.IndexRebuilding, db.captureRankedStatement(a, fresh, null));
         try t.expectEqualStrings("visible", lagged.hits[0].id);
         try t.expectEqualStrings("{\"content\":{\"text\":\"needle in a haystack\"}}", lagged.hits[0].chunk_hits[0].stored_data.?);
+        for ([_]bool{ false, true }) |exclude| {
+            var absent = routed;
+            absent.parsed_filter = null;
+            absent.parsed_filters = null;
+            absent.filter_text = null;
+            const missing = "{\"match\":{\"field\":\"elsewhere\",\"text\":\"topaz\"}}";
+            absent.filter_query_json = if (exclude) "" else missing;
+            absent.exclusion_query_json = if (exclude) missing else "";
+            var result = try db.search(a, absent);
+            defer result.deinit();
+            try t.expectEqual(lagged.read_revision, result.read_revision);
+            try t.expectEqual(@as(usize, @intFromBool(exclude)), result.hits.len);
+        }
     }
     try db.executor.waitForIndexes(2, &.{"primary"});
+    // Publication follows replay without a new query. The watermark can
+    // become visible just before the worker hands off its immutable reader.
+    const deadline = platform_time.monotonicNs() +| std.time.ns_per_s * 3;
+    const primary_id = db.core.textIndexEntry("primary").?.instance_id;
+    while (true) {
+        if (db.core.textIndexEntry("rank").?.acquireScopedCuts(primary_id)) |pair| {
+            defer for (pair) |cut| cut.release();
+            try t.expectEqual(pair[0].revision, pair[1].revision);
+            if (pair[0].revision == 2) break;
+        }
+        if (platform_time.monotonicNs() >= deadline) return error.MissingScopedPublication;
+        sleepNs(std.time.ns_per_ms);
+    }
     var current = try db.search(a, routed);
     defer current.deinit();
     try t.expectEqual(@as(?u64, 2), current.read_revision);
@@ -167115,7 +167451,19 @@ test "published text query pins the routed primary scope before ranking direct f
         try db.batch(.{ .sync_level = .write, .writes = &.{
             .{ .key = "visible", .value = "{\"source_id\":\"team\",\"doc_type\":\"source_item\",\"content\":{\"text\":\"needle returned\"}}" },
         } });
-        try db.executor.waitForIndexes(3, &.{"primary"});
+        try db.executor.waitForIndexes(3, &.{ "primary", "rankB" });
+        // Reading the same primary with a second, caught-up field must
+        // not evict the first field's last compatible publication.
+        var sibling = routed;
+        var sibling_list = routed.full_text_queries[0];
+        sibling_list.index_name = "rankB";
+        sibling.full_text_queries = &.{sibling_list};
+        var other_field = try db.search(a, sibling);
+        defer other_field.deinit();
+        try t.expectEqual(@as(?u64, 3), other_field.read_revision);
+        try t.expectEqual(1, other_field.hits.len);
+        var still_pinned = try db.captureRankedStatement(a, routed, null);
+        still_pinned.deinit();
         var lagged = try db.search(a, routed);
         defer lagged.deinit();
         try t.expectEqual(@as(?u64, 2), lagged.read_revision);

@@ -2055,6 +2055,11 @@ pub const IndexManager = struct {
             instance: u64,
         };
 
+        pub fn retain(self: *TextCut) *TextCut {
+            _ = self.refs.fetchAdd(1, .monotonic);
+            return self;
+        }
+
         pub fn release(self: *TextCut) void {
             if (self.refs.fetchSub(1, .acq_rel) != 1) return;
             if (self.snapshot) |view| view.release();
@@ -2070,6 +2075,13 @@ pub const IndexManager = struct {
         text_requested: platform.atomic.Value(u64) = .init(0),
         text_group: platform.atomic.Value(u64) = .init(0),
         cohort_cut: ?*TextCut = null,
+        // A shared primary may advance with a different field. Keep at most
+        // one compatible pair per scorer, independent of the last group to
+        // use either index. These are references to the same native cuts.
+        scoped: ?ScopedCuts = null,
+        scope_primary: platform.atomic.Value(u64) = .init(0),
+        scope_requested: platform.atomic.Value(u64) = .init(0),
+
         // Protected by cut_mutex. A replay reader can select a newer
         // primary while a candidate transaction is being opened.
         replay_read_epoch: u64 = 0,
@@ -2307,6 +2319,16 @@ pub const IndexManager = struct {
             return pin;
         }
 
+        const ScopedCuts = struct {
+            rank: *TextCut,
+            primary: *TextCut,
+
+            fn release(pair: ScopedCuts) void {
+                pair.rank.release();
+                pair.primary.release();
+            }
+        };
+
         pub fn acquireCut(self: *TextIndex) ?*TextCut {
             return self.acquireTextCut(false);
         }
@@ -2315,8 +2337,58 @@ pub const IndexManager = struct {
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             defer self.cut_mutex.unlock();
             const cut = (if (common) self.cohort_cut else self.cut) orelse return null;
-            _ = cut.refs.fetchAdd(1, .monotonic);
-            return cut;
+            return cut.retain();
+        }
+
+        // Demand is only a replay hint. A pair is admitted solely by the
+        // two native cuts and the normal identity and binding checks.
+        pub fn requestScope(self: *TextIndex, primary: *TextIndex, revision: u64) void {
+            if (self.scope_requested.load(.acquire) == revision and
+                self.scope_primary.load(.acquire) == primary.instance_id and
+                primary.scope_requested.load(.acquire) == revision) return;
+            self.scope_primary.store(primary.instance_id, .release);
+            self.scope_requested.store(revision, .release);
+            primary.scope_requested.store(revision, .release);
+        }
+
+        pub fn acquireScopedCuts(self: *TextIndex, primary_id: u64) ?[2]*TextCut {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            const pair = self.scoped orelse return null;
+            if (pair.primary.binding.instance != primary_id) return null;
+            return .{ pair.rank.retain(), pair.primary.retain() };
+        }
+
+        // Only the two actual participants matter. A third, lagging
+        // scorer in the same demand group must not prevent publication.
+        // Never hold two cut locks or destroy old readers under a lock.
+        pub fn rememberScope(self: *TextIndex, primary: *TextIndex, revision: u64) void {
+            const parent = primary.acquireCut() orelse return;
+            defer parent.release();
+            if (parent.revision != revision or parent.binding.instance != primary.instance_id) return;
+            var retired: ?ScopedCuts = null;
+            defer if (retired) |old| old.release();
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            const rank = self.cut orelse return;
+            if (self.scoped) |old| {
+                if (old.rank == rank and old.primary == parent) return;
+                if (old.rank.revision > revision) return;
+            }
+            if (rank.revision != revision or rank.identity != parent.identity or rank.binding.instance != self.instance_id or
+                rank.binding.root != parent.binding.root or rank.binding.schema != parent.binding.schema or
+                rank.binding.version != parent.binding.version) return;
+            retired = self.scoped;
+            self.scoped = .{ .rank = rank.retain(), .primary = parent.retain() };
+        }
+
+        fn retireScopeFor(self: *TextIndex, primary_id: u64) void {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            const pair = self.scoped;
+            const drop = pair != null and pair.?.primary.binding.instance == primary_id;
+            if (drop) self.scoped = null;
+            self.cut_mutex.unlock();
+            if (drop) pair.?.release();
         }
 
         // Only the pointer exchange is serialized. Backend cleanup can wait
@@ -2324,6 +2396,10 @@ pub const IndexManager = struct {
         pub fn retireCutBefore(self: *TextIndex, revision: ?u64) void {
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             const old = self.cut;
+            const pair = self.scoped;
+            const drop_scope = pair != null and (revision == null or pair.?.rank.revision < revision.?);
+            if (drop_scope) self.scoped = null;
+            defer if (drop_scope) pair.?.release();
             const common = self.cohort_cut;
             const drop_common = common != null and (revision == null or common.?.revision < revision.?);
             if (drop_common) self.cohort_cut = null;
@@ -7313,7 +7389,19 @@ pub const IndexManager = struct {
         self.archiveLsmOwnerStats(.dense_vector, entry.config.name, stats);
     }
 
+    // Only visit live owners while the catalog is exclusively held. A
+    // detached predecessor can be destroyed concurrently with a later
+    // catalog edit. Failed opens and shutdown need no per-entry sweep.
+    fn unlinkTextDependents(self: *IndexManager, entry: *const TextIndex) void {
+        for (self.dense_indexes.items) |*owner| owner.retireHybrid(null, entry.instance_id);
+        if (!entry.coversPrimaryDocuments()) return;
+        for (self.text_indexes.items) |*owner| {
+            if (owner.scope_primary.load(.acquire) != 0) owner.retireScopeFor(entry.instance_id);
+        }
+    }
+
     fn retireTextIndexEntry(self: *IndexManager, entry: *TextIndex) void {
+        self.unlinkTextDependents(entry);
         self.archiveTextIndexOwner(entry);
         self.freeTextIndexEntry(entry);
     }
@@ -7428,6 +7516,19 @@ pub const IndexManager = struct {
         for (self.dense_indexes.items) |*entry| {
             if (entry.text_cohort_revision.load(.acquire) == revision and entry.text_group.load(.acquire) == previous)
                 entry.text_group.store(group, .release);
+        }
+    }
+
+    // Called after either side advances. A single field and its predicate
+    // form an edge, not a connected component of every field using that
+    // primary. The catalog lease protects the entries during this walk.
+    pub fn refreshScopedCuts(self: *IndexManager, entry: *TextIndex, revision: u64) void {
+        if (revision == 0 or entry.scope_requested.load(.acquire) != revision or self.textCutPressure()) return;
+        const parent_id = entry.scope_primary.load(.acquire);
+        for (self.text_indexes.items) |*other| {
+            if (other == entry or other.scope_requested.load(.acquire) != revision) continue;
+            if (other.instance_id == parent_id) entry.rememberScope(other, revision);
+            if (other.scope_primary.load(.acquire) == entry.instance_id) other.rememberScope(entry, revision);
         }
     }
 
@@ -7626,7 +7727,6 @@ pub const IndexManager = struct {
     }
 
     fn deinitTextIndexEntry(self: *IndexManager, entry: *TextIndex, abandon_after_crash: bool) void {
-        for (self.dense_indexes.items) |*owner| owner.retireHybrid(null, entry.instance_id);
         entry.retireCutBefore(null);
         entry.detachAllMergeDeletionStates();
         entry.merge_deletion_states.deinit(self.alloc);
@@ -14904,6 +15004,7 @@ pub const IndexManager = struct {
 
     fn resetRestoreLoadAttempt(self: *IndexManager) void {
         defer self.invalidateWritePlanSnapshot();
+        self.releaseTextCuts();
         self.releaseFullTextPendingBytes();
         self.text_merge_scheduler.deinit(self.alloc);
         self.text_merge_scheduler = .{};
@@ -18274,6 +18375,9 @@ pub const IndexManager = struct {
         };
 
         try self.writeActiveIndexRootPointer(target_path, replacement_relative_path);
+        // A shadow manager's sequence starts at one. Allocate in the
+        // receiving catalog before exposing the new owner to readers.
+        if (replacement.* == .full_text) replacement.full_text.instance_id = self.allocateTextIndexInstanceId();
         const retired = self.installReplacementAssumeCapacity(slot, replacement);
         if (status) |removal| removal.commit(self);
         self.storeGeneratedEnrichmentTargetCache(generated_targets);
@@ -33038,6 +33142,7 @@ pub const IndexManager = struct {
             inline else => |*index, kind| {
                 const list = self.indexList(kind);
                 if (slot.occupied) {
+                    if (kind == .full_text) self.unlinkTextDependents(&list.items[slot.position]);
                     self.dropIndexLoadStateNoLock(index.config.name);
                     std.mem.swap(@TypeOf(index.*), &list.items[slot.position], index);
                 } else {
@@ -33060,6 +33165,15 @@ pub const IndexManager = struct {
     fn detachInMemoryNoLock(self: *IndexManager, name: []const u8) ?DetachedIndex {
         for (self.text_indexes.items, 0..) |entry, i| {
             if (!std.mem.eql(u8, entry.config.name, name)) continue;
+            // The new manager cannot use the old catalog's pairings,
+            // replay demand or primary transactions.
+            const owner = &self.text_indexes.items[i];
+            self.unlinkTextDependents(owner);
+            owner.retireCutBefore(null);
+            owner.scope_primary.store(0, .release);
+            owner.scope_requested.store(0, .release);
+            owner.text_group.store(0, .release);
+            owner.text_requested.store(0, .release);
             const detached = self.text_indexes.orderedRemove(i);
             self.dropIndexLoadStateNoLock(name);
             return .{ .full_text = detached };
