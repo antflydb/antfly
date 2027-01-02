@@ -32498,6 +32498,230 @@ RSS of the hold 4.2 GB.
   readout test: each readout ends in a host read of its losses.
 - The full Inkling 2 trainer's norms, window and three-parameter AdamW stay
   on its resident path until M3.
+
+## EmbeddingGemma 2 and Hugging Face Gemma 4 media on the planned tower and audio encoder, 2027-01-01
+
+Branch `plan-2106-eg2media`. Every image, video and audio route now runs
+the planned Gemma 4 tower (`encodeSandwichTower`) and audio encoder
+(`plannedAudioEncoder`), whatever the store: GGUF, EmbeddingGemma 2's
+Hugging Face checkpoint, or a compiled program's resident weights
+(`require_resident_weights`). Audio cohorts (several clips in one forward)
+are planned too. EmbeddingGemma 2's backbone over composed media rows runs
+through a plan as the text forward does (`pooledRowsPlanned`, the
+`PooledText` forward over prepared rows), on Metal, native and CUDA.
+
+A declined plan is an error (`PlanUnsupportedOp`, with a log line naming
+`ANTFLY_INFERENCE_PLAN_STATS=1` to find the entry), not an eager rerun, for
+the tower, the audio encoder and the media backbone.
+
+Outside plans in this scope stays only DiffusionGemma's Metal source tower
+(`metalDiffusionSource`, another owner's), whose layer loop is reduced to its
+source arithmetic.
+
+### What changed
+
+- **Tower.** `sandwichTowerSelected` takes every store but DiffusionGemma's
+  Metal source arithmetic and the layerless unified tower. EmbeddingGemma 2
+  loads its layers through the Hugging Face name map
+  (`embedding_gemma2_media_weights.zig`) as the shared block's RMS sandwich
+  layers; its tower has no clamp bounds and no standardization. The
+  attention schedule is the backend's reduced one (Metal has none and takes
+  F32, native its BLAS tiles, CUDA its F16 tiles with F32 softmax and
+  accumulation).
+  EmbeddingGemma 2's CUDA image rows are F32 now: the BF16 "source"
+  rounding (`sourcePixelStorage`, the padded source rows) only fed the
+  resident tower.
+- **Audio.** `planned_audio` is the default for every store and for cohorts.
+  The retained Metal schedules and the CUDA audio graph (the recorded tape,
+  `tryAudioExecutionRange`) and the tape's arena lease (`beginAudioCache`)
+  are no longer reached. A store's `planned_audio = false` (the dev CLI's
+  `gemma4-vision --tower eager`) runs the same ops without a plan, as a
+  reference arm.
+- **Backbone over media rows.** `pooledRowsPlanned` records
+  `forwardPackedPooledEmbeddingsCT` over the caller's composed rows once per
+  cohort shape (process-wide cache, rows adopted by first use). Metal and
+  native media groups, video cohorts and `inputs_embeds` requests call it;
+  on CUDA `StagedExecution.runPlannedEmbeddingEncoder` replaces
+  `runResidentEmbeddingEncoder`. The text part of a media group's request
+  (`embedScoped`) goes through the session's plan cache.
+
+### Metal (stinkbug, M4 Max 36 GB), images
+
+ReleaseFast pruned dev CLI (`antfly-inference-dev embedding_gemma2 embed
+--image`, the whole pipeline: decode, preparation, tower, backbone, pooled
+vector), eight passes in one process, medians of passes 1 to 7. Base is
+1d870da8da (the bespoke Metal vision workspace route, non-plan tower and
+eager backbone); new is this branch (planned tower and planned backbone).
+PyTorch 2.16 MPS (transformers 5.27.1) in its own process on the same files,
+warm, around preprocessing, the model and read-back. Both under the host's
+GPU lock with builds held off (`mac-build-slot.sh --timing`).
+
+| Image | base ms (non-plan) | new ms (plan) | PyTorch f32 | PyTorch bf16 | peak RSS base / new MiB | cosine new vs PyTorch f32 |
+|---|---|---|---|---|---|---|
+| 896 x 896 | 157.2 | 147.3 | 180.8 | 156.9 | 2,063 / 2,069 | 1.000000 (max abs 9.9e-5) |
+| 2,048 x 2,048 | 161.8 | 151.7 | 191.2 | 167.3 | 2,083 / 2,089 | 0.999995 (3.6e-4) |
+| 5,600 x 5,600 (31 Mpx) | 248.0 | 237.2 | 270.7 | 254.9 | 2,240 / 2,247 | 0.999999 (2.0e-4) |
+
+PyTorch bf16 against f32 on the same files: 0.999819, 0.999340, 0.999543.
+The first pass (cold: shader and plan recording) fell from 2,989 ms to 489
+ms at 896.
+
+### Metal, audio
+
+Same harness (`--audio`), 16 kHz mono clips.
+
+| Clip | base ms (retained schedules, non-plan) | new ms (plan) | PyTorch f32 | PyTorch bf16 | peak RSS base / new MiB | cosine new vs PyTorch f32 |
+|---|---|---|---|---|---|---|
+| 5 s | 25.5 | 26.3 | 35.9 | 36.6 | 2,913 / 2,912 | 1.000000 (max abs 1.5e-7) |
+| 30 s | 100.6 | 102.2 | 142.6 | 123.3 | 2,919 / 2,919 | 1.000000 (1.5e-6) |
+
+The planned audio vectors are bit-identical to base (same hash, largest
+difference 0) on both clips. The plan is 0.8 ms (3%) and 1.5 ms (1.5%)
+slower than the retained schedules it replaces; not attributed yet (the
+schedules skipped the plan's per-request host encoding). Both arms are well
+ahead of PyTorch.
+
+Re-measured after the tape's backend halves were deleted and `plan-followups`
+merged (same harness, medians of passes 1 to 7): 5 s 25.97 base, 26.60
+before the deletion, 26.47 after; 30 s 102.05, 103.47, 103.39; the 896 image
+158.3, 147.9, 147.9. The deletion changed nothing measurable; the audio vectors
+are still bit-identical to base.
+
+### CUDA (glowworm, GB10)
+
+Agreement with PyTorch (transformers 5.27.1, CUDA, F32 weights and
+activations; PyTorch bf16 alongside), the same files, ReleaseFast pruned dev
+CLI on the shared GPU lane (correctness runs, not timings):
+
+| Case | cosine new (plan) vs PyTorch f32 | PyTorch bf16 vs f32 |
+|---|---|---|
+| image 896 x 896 | 0.999971 (max abs 9.8e-4) | 0.999784 |
+| image 2,048 x 2,048 | 0.999963 (1.1e-3) | 0.999580 |
+| image 5,600 x 5,600 | 0.999912 (1.7e-3) | 0.999487 |
+| audio 5 s | 0.999997 (3.8e-4) | 0.999984 |
+| audio 30 s | 0.999984 (8.4e-4) | 0.999788 |
+
+Before, on the resident engine, the 896 image agreed at 0.999804 and the 5,600
+image at 0.999530 with PyTorch f32 (the GB10 row of the 2026-12-27
+qualification). The device patch producer still rounds pixels to BF16, as
+before; the tower's activations are now F32, its projections BF16 GEMMs over
+the weights' BF16 mirrors and its attention the F16 tiles. (These cosines
+are from the mirror build, before the attention change; the final build's are
+in the timing table below.)
+
+CUDA time, exclusive (`~/eg2m-work/gtime2.sh` on glowworm: the priority
+lane, the GPU quiet before the first run, builds held outside the lock),
+ReleaseFast pruned dev CLI, eight passes in one process, medians of passes
+1 to 7. Base is the resident engine (non-plan tower and encoder, 1d870da8da);
+new is this branch's final head (planned tower with BF16-mirror projections
+and F16-tile attention, planned audio encoder, planned backbone). PyTorch
+(transformers 5.27.1, CUDA) from the same harness's earlier exclusive run on
+the same files.
+
+| Case | base ms (resident) | new ms (plan) | PyTorch f32 | PyTorch bf16 | peak RSS base / new MiB | cosine vs PyTorch f32, base / new |
+|---|---|---|---|---|---|---|
+| image 896 x 896 | 66.8 | 53.6 | 173.6 | 88.7 | 735 / 745 | 0.999804 / 0.999987 |
+| image 2,048 x 2,048 | 73.7 | 62.7 | 198.3 | 125.2 | 775 / 787 | 0.998864 / 0.999939 |
+| image 5,600 x 5,600 | 179.7 | 168.0 | 467.5 | 374.2 | 909 / 918 | 0.999530 / 0.999900 |
+| audio 5 s | 15.4 | 12.1 | 71.8 | 54.6 | 829 / 860 | 0.999985 / 0.999997 |
+| audio 30 s | 43.0 | 34.2 | 118.9 | 64.2 | 837 / 868 | 0.999926 / 0.999984 |
+
+The planned build before the attention change (BF16 mirror only) took
+360.7, 375.7 and 493.1 ms on the three images in the same harness; the
+attention route below was the difference.
+
+The ordered-media test against the official F32 oracle ("embeddinggemma2
+ordered media matches official F32 oracle", Metal, regenerated with the
+pinned checkpoint on stinkbug) passes: image 0.999999992, audio 0.999999998,
+text then image 0.999999831, image then text 0.999999951, text, audio and
+image 0.999999963 (largest element difference 8.5e-5).
+
+### What failed first, and the fixes
+
+- **CUDA image, 5.6 times slower.** The first planned CUDA image took 420 ms
+  against the resident tower's 75 (896 x 896, shared lane). Plan statistics:
+  `linearNoBias` x113 took 411 ms. EmbeddingGemma 2's CUDA weights are F32
+  on the device; the resident tower made BF16 mirrors of them
+  (`embeddingGemma2Bf16WeightStorage`) and ran BF16 tensor-core GEMMs, while
+  the plan's `linearNoBias` found no mirror and took the F32 route. The
+  tower's projection weights now take their BF16 mirror when they load
+  (`CudaCompute.ensureEmbeddingGemma2Bf16Mirror`, once per model, the same
+  copy the resident tower made), so `linearNoBias` over several rows takes
+  the BF16 cuBLASLt GEMM.
+- **CUDA image, still 5 times slower with the mirror.** The exclusive timing
+  of the mirror build gave 360.7 ms against the resident tower's 68.7 at 896
+  x 896. The rest was attention: EmbeddingGemma 2's tower asked for F32
+  attention on CUDA, and over 3,136 patches `sdpaUnmaskedAttention` fell to
+  the one-row-per-CTA F32 kernel (`launchWindowRowsAttentionF32`). The F32
+  vendor score and value products (`tryUnmaskedTiledF32Attention`) took it
+  to 150 ms (cosine against PyTorch F32 0.999979). The tower now asks for the
+  reduced schedule on CUDA as on the other backends: the F16 register tiles
+  (F16 operands, F32 softmax and accumulation; three more mantissa bits than
+  the BF16 attention the resident tower ran), 54 ms, cosine 0.999987 at 896
+  and 0.999900 at 5,600 (the resident tower: 0.999804 and 0.999530). Shapes
+  past the tiles (more than 3,136 patches or four images) take the F32
+  vendor tiles.
+- **Tests of the deleted routes.** The BF16 "source" pixel and pooling tests,
+  the Metal vision-workspace test, the eager-layer view test and the
+  pipelined-frame half of the Metal conformer cohort test exercised routes
+  that no longer exist; they are deleted or reduced to the planned forward's
+  parity, cancellation and retry checks.
+
+### Deleted
+
+| What | Where |
+|---|---|
+| The bespoke Metal vision plan: `setVisionWorkspace` / `requireVisionWorkspace`, the workspace arena, its coefficients, `embeddingVisionNorm` / `QKV` / `FFN`, the provider's workspace cache, the prepared-vision fallback in the pipeline and the video capture | `ops/metal_compute.zig`, `ops/metal_embedding_bindings.zig`, `backends/metal_native_provider.zig`, `ops/ops.zig`, `pipelines/embedding_gemma2*.zig`; `ops/embedding_vision_plan.zig` became the admission budget `ops/vision_tower_budget.zig` |
+| The eager tower's non-DiffusionGemma paths: EmbeddingGemma 2 Metal grouped and pipelined layer frames, chained GGUF layer frames (`TowerLead`), the CUDA resident-tower call, the follow-up kernels, the HF packed QKV / gate-up branches, the BF16 source pixels, padded source rows and source pooling bank | `architectures/gemma4_projector.zig`; the layer loop now serves only DiffusionGemma's Metal source arithmetic |
+| The CUDA EmbeddingGemma 2 resident vision tower and its serving encoder entry (`runEmbeddingGemma2VisionTowerImpl`, `runEmbeddingGemma2`, the `encoderTower` / `sourceEncoderTower` regions, `runResidentEmbeddingEncoder`) | `ops/cuda/families/embedding_gemma2/compute.zig`, `ops/cuda/cuda_compute.zig`, `ops/ops.zig`, `execution/architecture_session.zig` |
+| The audio tape calls and their arena lease (`tryAudioExecutionRange`, `audioExecutionEligible`, the retained-schedule preparation, `beginAudioCache`, grouped and pipelined audio frames) | `architectures/gemma4_projector.zig` |
+| The `ProjectorStore.sandwich_tower` arm and the dev CLI's `--tower source` | `architectures/gemma4_projector.zig`, `dev/gemma4_vision.zig` |
+| Server qualification blocks for the deleted routes | `server/server.zig` |
+| The audio tape's backend halves: Metal's `audioExecutionOp`, the 14 `audioTape*` op wrappers and the `audio_capture` recording in the ops they wrapped, the tape's arena bank, prepared bindings, frame trials and scratch funding; the provider's retained audio schedules; CUDA's audio graph (`ops/cuda/audio_execution_plan.zig`), its prepared-cache `audio_learning` requests, retained audio plans and staged inputs, `appendAudioCacheWorkload`; the stage's `audio_cache_fn` / `audio_scratch_fn` hooks and the recipe's `.audio` arm; `supportsAudioExecution` / `audioExecution*`, `GroupedAudioGeometry`, `AudioWorkspaceDeclaration`, `AudioDispatch`, the `audioNodeInto` / `audioPreparedLinear` / `audioArenaView` vtable entries; the tape's plan, capture, history and selection types in `execution/audio_schedule.zig` and their tests (about 6,700 lines) | `ops/metal_compute.zig`, `ops/metal/families/gemma4.zig`, `backends/metal_native_provider.zig`, `ops/cuda/*.zig`, `ops/ops.zig`, `execution/architecture_session.zig`, `execution/audio_schedule.zig`, `pipelines/embedding_gemma2.zig` |
+| Test-only helpers of the deleted eager tower: `rmsNormHeadChunksAnd2dRope`, `rmsNormHeadChunksNoScale` and the video normalization test that compared them | `architectures/gemma4_projector.zig` |
+
+Switches deleted: `ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN`,
+`_DISABLE_VISION_WORKSPACE`, `_DISABLE_VISION_FOLLOWUP`,
+`_DISABLE_VISION_BOUNDARY_FRAMES`, `_DISABLE_PIPELINED_VISION`,
+`_DISABLE_PIPELINED_AUDIO`, `_DISABLE_PACKED_VISION_HEADS`,
+`_DISABLE_STREAMED_VISION_FFN`, `_BENCH_VISION_TILES`,
+`_QUALIFY_VISION_PLAN`, `_QUALIFY_PIPELINED_VISION`,
+`_QUALIFY_VISION_FOLLOWUP`, `_QUALIFY_IMAGE_PREPARATION`,
+`_QUALIFY_AUDIO_PLAN`, `..._METAL_DISABLE_AUDIO_PLAN`,
+`ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_GRAPH` (and the policy's
+`audio_graph` bit in the model identity), and
+`ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP`.
+
+### Not done
+
+- Metal planned audio is still 2 to 3% slower than the retained schedules
+  (above). The plan encodes the whole forward on the host and submits once
+  (2 ms of host encoding for the encoder, 5 ms for the backbone at 30 s).
+  Handing the subsample frame to the device before the audio plan
+  (`deferSubmittedFrameWait`, so the plan's host encoding overlaps it) made
+  it worse: the encoder plan took 66 ms of GPU time against 55, and the 5 s
+  and 30 s clips 29.3 and 108.8 ms against 26.1 and 101.9; it was reverted.
+  The plan already streams a framed plan every 32 calls (`streamInterval`).
+- EmbeddingGemma 2's Metal model-frame code (`metalStreamLayers`,
+  `..._METAL_STREAM_LAYERS`, `..._METAL_FRAME_ROWS`) stays: eager text callers
+  still reach it (`preparedText` without a plan cache, the browser build's
+  `web/embedding_decisions.zig`, the captured model program
+  `archEmbeddingProgramForward`). They belong to the text fallback.
+- The CUDA resident encoder module stays for LoRA training
+  (`backends/embedding_gemma2_cuda.zig`).
+
+### Validation
+
+| Check | Where | Result |
+|---|---|---|
+| `zig build check check-inference-tests -Dstrip=true -Dtest-architectures=embedding_gemma2,gpt` | macOS (stinkbug), final head | pass |
+| the same with `-Dcuda=true`, and plain `check` | Linux (glowworm), final head | pass |
+| `scripts/check_pruned_builds.sh --jobs 2` | Linux, final head | 68 builds, 0 failed |
+| `zig build wasm -Dwasm=true -Dstrip=true` | Linux, final head | pass (the browser tensor store fix came in with `plan-followups`) |
+| Filtered Metal tests (`embeddinggemma2`, `gemma4`, `Gemma 4`, `Gemma4`, `projector`, `sandwich`, `vision tower`, `audio`) | stinkbug, final head | 908 passed, 144 skipped, 0 failed |
+| "embeddinggemma2 ordered media matches official F32 oracle" | stinkbug, Metal | pass (above) |
+| The same filters and `planned media` on CUDA | glowworm, final head | 882 passed, 176 skipped, 0 failed |
+
 ## Native CPU kernels, round 12, 2027-01-01
 
 stinkbug M4 Max CPU (`-Dmetal=false`), ReleaseFast pruned dev CLI

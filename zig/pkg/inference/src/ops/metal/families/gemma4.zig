@@ -19,7 +19,6 @@
 //! model-independent backend stays in `metal_compute.zig`, which aliases the
 //! entry points that the vtable and other files reach.
 
-const audio_tape = @import("../../../execution/audio_schedule.zig");
 const metal_command_planner = @import("../../../graph/metal_command_planner.zig");
 const ocrLogitSummary = @import("../../../util/ocr_parity.zig").ocrLogitSummary;
 const ops = @import("../../ops.zig");
@@ -621,7 +620,7 @@ pub const QuantizedPlePins = struct {
     }
 };
 
-fn gemma4AudioLocalAttentionOp(
+pub fn gemma4AudioLocalAttentionOp(
     ctx: *anyopaque,
     q: CT,
     k: CT,
@@ -665,44 +664,6 @@ fn gemma4AudioLocalAttentionOp(
         return self.takeTensor(tensor);
     }
     return null;
-}
-
-pub fn audioTapeGemma4AudioLocalAttention(ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: ops.Gemma4AudioLocalAttentionParams) anyerror!?CT {
-    const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-    const result = try gemma4AudioLocalAttentionOp(ctx, q, k, v, rel, q_dim_scales, valid, params);
-    if (self.audio_capture) |capture| if (!capture.failed) {
-        if (result) |output| {
-            var node = audio_tape.Node{ .args = undefined };
-            node.inputs[0] = self.audioTapeInput(capture, q) catch {
-                capture.failed = true;
-                return result;
-            };
-            node.inputs[1] = self.audioTapeInput(capture, k) catch {
-                capture.failed = true;
-                return result;
-            };
-            node.inputs[2] = self.audioTapeInput(capture, v) catch {
-                capture.failed = true;
-                return result;
-            };
-            node.inputs[3] = self.audioTapeInput(capture, rel) catch {
-                capture.failed = true;
-                return result;
-            };
-            node.inputs[4] = self.audioTapeInput(capture, q_dim_scales) catch {
-                capture.failed = true;
-                return result;
-            };
-            node.inputs[5] = self.audioTapeInput(capture, valid) catch {
-                capture.failed = true;
-                return result;
-            };
-            node.input_count = 6;
-            node.args = .{ .gemma4AudioLocalAttention = .{ .q = node.inputs[0], .k = node.inputs[1], .v = node.inputs[2], .rel = node.inputs[3], .q_dim_scales = node.inputs[4], .valid = node.inputs[5], .params = params } };
-            self.audioTapeAppend(capture, node, output);
-        }
-    };
-    return result;
 }
 
 pub fn computeDecodePleVectors(

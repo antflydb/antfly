@@ -4713,9 +4713,8 @@ fn archRunResidentTextEmbeddingImpl(
         errdefer allocator.destroy(cb);
         cb.* = try makeComputeBackend(self, allocator, null);
         errdefer cb.deinit();
-        // Token ids run the text forward on ops through the model's plans;
-        // projected media rows (`inputs_embeds`) still take the resident
-        // encoder until the media towers move.
+        // Token ids and projected media rows (`inputs_embeds`) both run the
+        // encoder on ops through the model's plans.
         const embedding = switch (encoder_request.input) {
             .token_ids => |ids| planned: {
                 if (control) |active| cb.execution_control = active;
@@ -4728,16 +4727,7 @@ fn archRunResidentTextEmbeddingImpl(
                 for (rows, 0..) |row, item| @memcpy(flat[item * cfg.outputDim() ..][0..cfg.outputDim()], row);
                 break :planned flat;
             },
-            .input_embeddings => |values| if (comptime build_options.enable_cuda) try self.backend_data.cuda.compute.runEmbeddingGemma2(
-                allocator,
-                cfg,
-                .{ .input_embeddings = values },
-                encoder_request.attention_mask,
-                encoder_request.batch,
-                encoder_request.sequence,
-                cfg.outputDim(),
-                control,
-            ) else return error.CudaNotEnabled,
+            .input_embeddings => |values| try embeddingGemma2RowsPlanned(cb, allocator, self.arch_config.embedding_gemma2, values, encoder_request.attention_mask, encoder_request.batch, encoder_request.sequence, cfg.outputDim()),
         };
         defer allocator.free(embedding);
         try validateEmbeddingGemma2Output(embedding, encoder_request.batch, cfg.outputDim());
@@ -7299,6 +7289,19 @@ pub fn getGlinerBoundaryPlanCache(session: Session) !?*plan_mod.Cache {
     return cache;
 }
 
+/// EmbeddingGemma 2 over host embedding rows (`inputs_embeds`,
+/// `[batch * sequence, 512]`) through the model's plans: the pooled vectors,
+/// host F32.
+fn embeddingGemma2RowsPlanned(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, cfg: embedding_gemma2_arch.Config, values: []const f32, mask: []const i64, batch: usize, sequence: usize, dimensions: usize) ![]f32 {
+    const rows = std.math.mul(usize, batch, sequence) catch return error.InvalidEmbeddingInputLength;
+    if (values.len != std.math.mul(usize, rows, cfg.hidden_size) catch return error.InvalidEmbeddingInputLength) return error.InvalidEmbeddingInputLength;
+    const input = try cb.fromFloat32Shape(values, &.{ std.math.cast(i32, rows) orelse return error.InvalidEmbeddingInputLength, @intCast(cfg.hidden_size) });
+    defer cb.free(input);
+    const output = try @import("../pipelines/embedding_gemma2.zig").pooledRowsPlanned(cb, allocator, cfg, input, mask, batch, sequence, dimensions, false);
+    defer cb.free(output);
+    return cb.toFloat32(output, allocator);
+}
+
 /// EmbeddingGemma 2's text plans, kept between requests; null for a session
 /// that is not an EmbeddingGemma 2 architecture session.
 pub fn getEmbeddingGemma2PlanCache(session: Session) !?*plan_mod.Cache {
@@ -9667,7 +9670,7 @@ fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.
                 const request = try parseEmbeddingGemma2Inputs(inputs, resident);
                 // Token ids run the text forward on ops (through the model's
                 // plans unless this backend is already a plan); projected
-                // media rows still take the resident encoder.
+                // media rows run the planned encoder over their rows.
                 const values = switch (request.input) {
                     .token_ids => |ids| planned: {
                         const cache = if (cb.vtable.wraps) null else try planCache(self);
@@ -9680,16 +9683,7 @@ fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.
                         for (rows, 0..) |row, item| @memcpy(flat[item * resident.outputDim() ..][0..resident.outputDim()], row);
                         break :planned flat;
                     },
-                    .input_embeddings => |embeddings| if (comptime build_options.enable_cuda) try self.backend_data.cuda.compute.runEmbeddingGemma2(
-                        allocator,
-                        resident,
-                        .{ .input_embeddings = embeddings },
-                        request.attention_mask,
-                        request.batch,
-                        request.sequence,
-                        resident.outputDim(),
-                        control,
-                    ) else return error.CudaNotEnabled,
+                    .input_embeddings => |embeddings| try embeddingGemma2RowsPlanned(cb, allocator, cfg, embeddings, request.attention_mask, request.batch, request.sequence, resident.outputDim()),
                 };
                 var owns_values = true;
                 defer if (owns_values) allocator.free(values);
@@ -14570,7 +14564,7 @@ pub const StagedExecution = struct {
     pub const CachePhase = if (build_options.enable_cuda) struct {
         stage: *StagedExecution,
         work: PreparedCache.Workload,
-        recipe: union(enum) { copied, image: ops.EmbeddingImageCacheRequest, vision: ops.EmbeddingVisionCacheRequest, audio: @import("audio_schedule.zig").AudioRecipe, video: PreparedCache.VideoRecipe } = .copied,
+        recipe: union(enum) { copied, image: ops.EmbeddingImageCacheRequest, vision: ops.EmbeddingVisionCacheRequest, video: PreparedCache.VideoRecipe } = .copied,
         // Official supported topology uses49 encoder requests; vision uses33.
         // Inline values keep warm phases allocator-free and names owned.
         request_storage: [128]PreparedCache.Request = undefined,
@@ -14630,7 +14624,6 @@ pub const StagedExecution = struct {
             switch (self.recipe) {
                 .copied => unreachable,
                 .image => |request| _ = try compute.appendImageCacheWorkload(request, &builder),
-                .audio => |request| try compute.appendAudioCacheWorkload(request, &builder),
                 .video => |request| try cuda_compute_mod.CudaCompute.appendVideoCacheWorkload(self.stage.cb, compute, request, &builder),
                 .vision => |request| {
                     const arena = try cuda_compute_mod.CudaCompute.qualifySourceVisionCacheRequest(self.stage.cb, compute, request.batch, request.grid_x, request.grid_y, request.source_sequence);
@@ -14899,7 +14892,6 @@ pub const StagedExecution = struct {
     control: Control,
     active: bool = true,
     scheduling_enabled: bool = true,
-    prepare_metal_audio_scratch: bool = false,
     permit: *RunPermit,
     owns_initial_permit: bool = false,
     // A separately partitioned final bank never becomes phase/supplement
@@ -15279,109 +15271,6 @@ pub const StagedExecution = struct {
         return .{ .ptr = self, .close_fn = closeFrontendCache };
     }
 
-    fn metalAudioScratch(raw: *anyopaque, cb: *const ops.ComputeBackend, keys: []const u64, inputs: []const ops.CT, boundary: ops.AudioScratchBoundary) anyerror!bool {
-        if (comptime !build_options.enable_metal) return false;
-        const self: *StagedExecution = @ptrCast(@alignCast(raw));
-        if (!self.active or self.cb.ptr != cb.ptr or self.cb.vtable != cb.vtable or (cb.decoderRuntimeHasActiveFrame() and !boundary.owns_active_frame) or cb.decoderRuntimeHasSubmittedFrame()) return false;
-        const model = self.model_retention orelse return false;
-        const pin = if (model.admission_domain) |*value| value else return false;
-        const Metal = @import("../ops/metal_compute.zig").MetalCompute;
-        if (!Metal.audioArenaDomainMatches(cb, pin)) return false;
-        const Upgrade = @import("audio_schedule.zig").Plan.ArenaRequest;
-        var requests: [@import("audio_schedule.zig").retained_plan_capacity]Upgrade = undefined;
-        if (keys.len > requests.len) return error.UnsupportedPreparedAudioCache;
-        var count: usize = 0;
-        for (keys) |key| {
-            const request = (try Metal.pendingAudioScratch(cb, key, inputs)) orelse continue;
-            for (requests[0..count]) |known| {
-                if (known.key == request.key) break;
-            } else {
-                requests[count] = request;
-                count += 1;
-            }
-        }
-        if (count == 0) return true;
-
-        if (boundary.quiesce) |quiesce| try quiesce(boundary.context.?);
-        if (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame()) return false;
-
-        // Audio reuse is provider-wide. Park the scope before releasing
-        // the provider and reopen it after regaining custody.
-        const reopen_storage = try boundary.storage.park();
-        try pause(self);
-        const observation = @import("runtime_observation.zig");
-        const observe_arena = observation.kernelObservationActive();
-        var banks: [requests.len]?Metal.FundedAudioBank = @splat(null);
-        var pressure: [requests.len]bool = @splat(false);
-        defer for (&banks) |*value| {
-            if (value.*) |*bank| bank.discardAfterResume();
-        };
-        for (requests[0..count], banks[0..count], pressure[0..count]) |request, *value, *denied| {
-            value.* = Metal.fundAudioScratch(cb, request, pin) catch |err| {
-                if (Metal.isAudioArenaPressure(err)) {
-                    denied.* = true;
-                    if (observe_arena) observation.metalSerialScheduleDecision(.arena_funding_pressure);
-                    continue;
-                }
-                if (err == error.PreparedCacheGrowthChanged or err == error.MissingCacheRetirementDomain) {
-                    if (observe_arena) observation.metalSerialScheduleDecision(.arena_funding_stale);
-                    continue;
-                }
-                cleanup(self);
-                return err;
-            };
-        }
-        // Cold candidates must not starve the original stage permit. Retire
-        // them outside the gates before retrying the original execution.
-        self.enter(self.control, true) catch {
-            var settlement: ?anyerror = null;
-            for (&banks) |*value| if (value.*) |*bank| {
-                bank.discardOutsideExecution() catch |err| {
-                    if (settlement == null) settlement = err;
-                };
-                value.* = null;
-            };
-            if (settlement) |err| {
-                cleanup(self);
-                return err;
-            }
-            try acquire(self);
-            try boundary.storage.resumeAfterPark(reopen_storage);
-            return true;
-        };
-        try boundary.storage.resumeAfterPark(reopen_storage);
-        for (requests[0..count], pressure[0..count]) |request, denied| {
-            if (denied) Metal.deferAudioScratchRetry(cb, request);
-        }
-        for (requests[0..count], banks[0..count]) |request, *value| if (value.*) |*bank| {
-            const published = Metal.publishAudioScratch(cb, request, bank) catch |err| {
-                if (Metal.isAudioArenaPressure(err)) {
-                    if (observe_arena) observation.metalSerialScheduleDecision(.arena_publication_declined);
-                    continue;
-                }
-                return err;
-            };
-            if (published) {
-                value.* = null;
-                if (observe_arena) observation.metalSerialScheduleDecision(.arena_published);
-            } else if (observe_arena) observation.metalSerialScheduleDecision(.arena_publication_declined);
-        };
-        return true;
-    }
-
-    fn audioCache(raw: *anyopaque, cb: *const ops.ComputeBackend, request: @import("audio_schedule.zig").AudioRecipe, live_inputs: []const *ops.CT) anyerror!ops.EmbeddingCacheScope {
-        if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
-        const self: *StagedExecution = @ptrCast(@alignCast(raw));
-        const compute = try self.cacheReceiver(cb);
-        var builder = PreparedCache.Builder{ .storage = &self.reusable_cache_phase.request_storage };
-        if (self.cache_scope != null) return error.EmbeddingStageBusy; // Audio has no synchronous nested decoder route.
-        try compute.appendAudioCacheWorkload(request, &builder);
-        if (try cuda_compute_mod.CudaCompute.cacheWorkloadNeedsFunding(cb, compute, builder.workload()))
-            try self.prepareFrontendInputs(live_inputs);
-        try self.reusable_cache_phase.initRecipeInto(self, .{ .audio = request });
-        return .{ .ptr = self, .close_fn = closeFrontendCache };
-    }
-
     /// Consume only the typed initial permit's ADDITIONAL output bank. This
     /// remains cold even for an already-funded non-CUDA Stage constructor.
     pub fn prepareHostOutputsBeforeExecution(self: *StagedExecution) !void {
@@ -15547,9 +15436,8 @@ pub const StagedExecution = struct {
         // Cache supplier boundaries depend on actual owner custody, not the
         // optional cooperative-scheduling policy. Disabled scheduling keeps
         // every former scheduling callback inert while cache preparation works.
-        const metal_audio = build_options.enable_metal and self.cb.kind() == .metal and self.gate != null and (schedule or self.prepare_metal_audio_scratch);
-        if (!schedule and !metal_audio and (self.cb.kind() != .cuda or self.gate == null)) return;
-        self.hook = .{ .ptr = self, .pause_fn = if (schedule) pause else noScheduledYield, .resume_fn = if (schedule) acquire else noScheduledYield, .yield_ready_fn = if (schedule) yieldReady else noScheduledYield, .cleanup_fn = if (schedule) cleanup else noScheduledCleanup, .workspace_fn = if (schedule and self.video_phases) workspace else null, .copy_fn = if (schedule and self.timings != null) copied else null, .image_cache_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) imageCache else null else null, .vision_cache_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) visionCache else null else null, .cache_inputs_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) cacheInputs else null else null, .cache_handoff_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) cacheHandoff else null else null, .audio_scratch_fn = if (metal_audio) metalAudioScratch else null, .audio_cache_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) audioCache else null else null, .video_cache_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) videoCache else null else null, .video_consumer_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) videoConsumer else null else null };
+        if (!schedule and (self.cb.kind() != .cuda or self.gate == null)) return;
+        self.hook = .{ .ptr = self, .pause_fn = if (schedule) pause else noScheduledYield, .resume_fn = if (schedule) acquire else noScheduledYield, .yield_ready_fn = if (schedule) yieldReady else noScheduledYield, .cleanup_fn = if (schedule) cleanup else noScheduledCleanup, .workspace_fn = if (schedule and self.video_phases) workspace else null, .copy_fn = if (schedule and self.timings != null) copied else null, .image_cache_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) imageCache else null else null, .vision_cache_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) visionCache else null else null, .cache_inputs_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) cacheInputs else null else null, .cache_handoff_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) cacheHandoff else null else null, .video_cache_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) videoCache else null else null, .video_consumer_fn = if (comptime build_options.enable_cuda) if (self.session.backend() == .cuda) videoConsumer else null else null };
         self.cb.embedding_stage = &self.hook;
     }
     fn nativeWeightCache(raw: *anyopaque, cb: *const ops.ComputeBackend, request: ops.NativeWeightCachePreparation) !ops.EmbeddingCacheScope {
@@ -15843,24 +15731,18 @@ pub const StagedExecution = struct {
     pub fn credit(self: *StagedExecution) ?*const RunPermit {
         return if (self.extra) |*extra| extra else null;
     }
-    /// Execute the already-admitted resident source on this actual private
-    /// backend. Task callers supply ordering/masks/requested dimensions; the
-    /// runtime owns capability/policy selection and the concrete CUDA cast.
-    pub fn runResidentEmbeddingEncoder(self: *StagedExecution, allocator: std.mem.Allocator, config: embedding_gemma2_model.Config, input: ops.CT, mask: []const i64, batch: usize, sequence: usize, dimensions: usize, record_media_batch: bool) ![]f32 {
+    /// The encoder over the stage's composed embedding rows, through the
+    /// model's plans on this stage's backend: the pooled, truncated vectors
+    /// (`batch * dimensions`), host F32. `input` stays the caller's.
+    pub fn runPlannedEmbeddingEncoder(self: *StagedExecution, allocator: std.mem.Allocator, config: embedding_gemma2_arch.Config, input: ops.CT, mask: []const i64, batch: usize, sequence: usize, dimensions: usize, record_media_batch: bool) ![]f32 {
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         if (!self.cold_prepared or !self.active) return error.EmbeddingStageNotPrepared;
         try self.requireCudaPolicy();
-        const original_compute = try self.cudaStageCompute();
-        const raw = self.legacyRawCudaStage();
-        if (!raw and !try cuda_compute_mod.CudaCompute.keepEmbeddingStageInput(self.cb, original_compute, input)) return error.CudaStageInputRequiresHandoff;
         if (record_media_batch and batch > 1) (try self.cudaStageCompute()).embedding_gemma2.media_batches += 1;
-        const caches = &self.reusable_cache_phase;
-        // Raw public callers retain their original cache policy/constructors;
-        // no prepared funding, managed loan or pause hook is installed for it.
-        if (!raw) try caches.initEncoderInto(self, config, batch, sequence, mask);
-        defer if (!raw) caches.close();
-        const compute = try self.cudaStageCompute();
-        return compute.runEmbeddingGemma2(allocator, config, .{ .resident_embeddings = input }, mask, batch, sequence, dimensions, self.control);
+        const pipeline = @import("../pipelines/embedding_gemma2.zig");
+        const output = try pipeline.pooledRowsPlanned(self.cb, allocator, config, input, mask, batch, sequence, dimensions, false);
+        defer self.cb.free(output);
+        return self.cb.toFloat32(output, allocator);
     }
 
     pub fn retain(self: *StagedExecution, request: @import("../backends/session.zig").RunRequest) !void {
@@ -16322,108 +16204,6 @@ test "actual private Native stage quota callbacks can reenter the same model whi
     try std.testing.expectEqual(@as(usize, 0), probe.live);
     try std.testing.expectEqualDeep(admission.AdmissionAmounts{}, controller.snapshot());
     try std.testing.expect(scheduler.head == null);
-}
-
-test "actual Metal stage admits two learned audio arenas in one quiescent pause" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const domain = try @import("../runtime/tier/admission_domain.zig").Domain.create();
-    defer domain.release();
-    const pin = domain.pin();
-    defer pin.release();
-    var session = try incrementalMetalFixtureSession(a);
-    defer session.close();
-    try session.installOwnedExecutionGate(a);
-    session.model_lifetime.?.admission_domain = pin.retain();
-    const arch: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    const data = gpuBackendData(arch);
-    if (data.tier_cache == null) data.tier_cache = runtime.tier.cache.SharedCache.init(.{});
-    const cache = &data.tier_cache.?;
-    const limits: runtime.tier.memory.Limits = .{ .host_limit_bytes = 4 << 20, .backend_limit_bytes = 4 << 20 };
-    try cache.configureManagedAdmissionOutsideExecution(pin.controller(), .gpu, limits, .{});
-    try cache.installRetirementDomainOutsideExecution(&pin);
-    session.run_admission = .{ .controller = pin.controller(), .backend_class = .gpu, .limits = limits, .static_workspace_bytes = 0, .check_live_memory = false };
-    var permit = try session.admit(.{ .workspace_bytes = 8192, .workspace_planned = true, .backend_input_bytes = 0, .output_bytes = 0 });
-    defer permit.deinit();
-    var waiter = @import("../runtime/embedding_scheduler.zig").Scheduler.Waiter{};
-    var timings = StagedExecution.Counters{};
-    var stage = StagedExecution{ .session = session, .gate = session.execution_gate, .waiter = &waiter, .cb = undefined, .control = .{ .native_call_policy = .in_process }, .permit = &permit, .idle_backend = 8192, .timings = &timings };
-    defer stage.deinit();
-    try stage.prepareBeforeExecution();
-    try stage.enterInitial(a, stage.control);
-    const cb = stage.backend();
-    const hook = cb.embedding_stage orelse return error.MissingPreparedAudioCache;
-    const prepare = hook.audio_scratch_fn orelse return error.MissingPreparedAudioCache;
-    const Metal = @import("../ops/metal_compute.zig").MetalCompute;
-    const compute: *Metal = @ptrCast(@alignCast(cb.ptr));
-    compute.require_f32_linears = true;
-    var storage = try ops.AudioStorageScope.begin(cb);
-    try std.testing.expect(storage.active);
-    defer storage.close();
-    const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 1, 4 }));
-    defer cb.free(input);
-    const audio = @import("audio_schedule.zig");
-    const keys = [_]u64{ 41, 42 };
-    for (keys, 0..) |key, i| {
-        var schedule = audio.ScheduleKey.init(key, 0, 1);
-        schedule.addInput(&.{ 1, 4 }, input, &.{});
-        var nodes = [_]audio.Node{.{ .output = 1, .output_rows = 1, .output_dim = 4, .arena_offset = 0, .args = .{ .silu = .{ .input = 0 } } }};
-        const plan = try std.heap.c_allocator.create(audio.Plan);
-        errdefer std.heap.c_allocator.destroy(plan);
-        plan.* = .{ .key = schedule.finish(), .nodes = &nodes, .count = nodes.len, .ready = true, .bindings_ready = true, .arena_recipe = .{ .outputs_bytes = 4096, .total_bytes = 4096 } };
-        const learned = try plan.learnedMetadataBytes();
-        const charge = @sizeOf(audio.Plan) + learned;
-        try cache.reserve(.host, charge);
-        errdefer cache.noteRelease(.host, charge);
-        try plan.freezeLearnedMetadata(learned);
-        compute.provider_impl.embeddinggemma2_cache_admission = cache;
-        compute.provider_impl.audio_schedules[i] = plan;
-    }
-    const baseline = pin.controller().snapshot();
-    const standby = limits.backend_limit_bytes - baseline.backendTotalBytes() - 1024;
-    var peer = try pin.controller().tryAcquire(.gpu, limits, .{ .backend_scratch_bytes = standby }, false);
-    var peer_live = true;
-    defer if (peer_live) peer.release();
-    const cold_yields = timings.stage_yields;
-    var observation: @import("runtime_observation.zig").KernelScope = .{};
-    observation.begin();
-    defer _ = observation.finish();
-    var full_schedule: [audio.retained_plan_capacity]u64 = undefined;
-    for (&full_schedule, 0..) |*key, index| key.* = keys[index % keys.len];
-    try std.testing.expect(try prepare(hook.ptr, cb, &full_schedule, &.{input}, .{ .storage = &storage }));
-    try std.testing.expectEqual(cold_yields + 1, timings.stage_yields);
-    try std.testing.expectEqual(@as(u64, keys.len), observation.metal_serial_workspace.?.decisions.arena_funding_pressure);
-    try std.testing.expectEqual(@as(u64, 0), observation.metal_serial_workspace.?.decisions.arena_published);
-    try std.testing.expectEqual(@as(usize, 0), cache.backend_bytes);
-    try std.testing.expectEqual(baseline.backend_weight_bytes, pin.controller().snapshot().backend_weight_bytes);
-    for (compute.provider_impl.audio_schedules[0..keys.len]) |entry| {
-        const plan = entry orelse return error.MissingPreparedAudioCache;
-        try std.testing.expect(plan.bindings_ready and !plan.prepared and plan.arena == null);
-    }
-    try std.testing.expect(try prepare(hook.ptr, cb, &keys, &.{input}, .{ .storage = &storage }));
-    try std.testing.expectEqual(cold_yields + 2, timings.stage_yields);
-    try std.testing.expect(try prepare(hook.ptr, cb, &keys, &.{input}, .{ .storage = &storage }));
-    try std.testing.expectEqual(cold_yields + 2, timings.stage_yields);
-    peer.release();
-    peer_live = false;
-    compute.provider_impl.audio_schedule_clock += 1;
-    const yields = timings.stage_yields;
-    try std.testing.expect(try prepare(hook.ptr, cb, &keys, &.{input}, .{ .storage = &storage }));
-    try std.testing.expectEqual(yields + 1, timings.stage_yields);
-    try std.testing.expect(storage.active);
-    try std.testing.expectEqual(@as(usize, 8192), cache.backend_bytes);
-    const before_warm = pin.controller().snapshot().backend_weight_bytes;
-    for (compute.provider_impl.audio_schedules[0..keys.len]) |entry| {
-        const plan = entry orelse return error.MissingPreparedAudioCache;
-        try std.testing.expect(plan.prepared and plan.arena_charge != null and plan.storage.outputs[0] != null);
-        try std.testing.expect(plan.chargedBackendBytes() >= 4096);
-    }
-    try std.testing.expect(try prepare(hook.ptr, cb, &keys, &.{input}, .{ .storage = &storage }));
-    try std.testing.expectEqual(yields + 1, timings.stage_yields);
-    try std.testing.expectEqual(before_warm, pin.controller().snapshot().backend_weight_bytes);
-    var telemetry: ops.RuntimeTelemetry = .{};
-    telemetry.recordKernelInterval(&observation);
-    try std.testing.expectEqual(@as(u64, keys.len), telemetry.metal_serial_workspace.?.decisions.arena_published);
 }
 
 test "actual Metal staged fresh output keeps physical identity and quota through provider handoff" {
@@ -17299,11 +17079,11 @@ test "actual Native media source prepaid lease funds synchronous consumers then 
     }
 }
 
-test "resident encoder source refuses unprepared stage before inspecting backend or payload" {
+test "the planned media encoder refuses an unprepared stage before inspecting backend or payload" {
     var permit = @import("../backends/session.zig").RunPermit{ .session = undefined, .lease = null };
     var waiter = @import("../runtime/embedding_scheduler.zig").Scheduler.Waiter{};
     var stage = StagedExecution{ .session = undefined, .gate = null, .waiter = &waiter, .cb = undefined, .control = .{}, .active = false, .permit = &permit, .idle_backend = 0 };
-    try std.testing.expectError(if (build_options.enable_cuda) error.EmbeddingStageNotPrepared else error.CudaNotEnabled, stage.runResidentEmbeddingEncoder(std.testing.allocator, undefined, undefined, &.{}, 1, 1, 768, false));
+    try std.testing.expectError(if (build_options.enable_cuda) error.EmbeddingStageNotPrepared else error.CudaNotEnabled, stage.runPlannedEmbeddingEncoder(std.testing.allocator, undefined, undefined, &.{}, 1, 1, 768, false));
 }
 
 test "actual Native source geometry preserves declared packed rows and refuses unfunded full padded execution" {

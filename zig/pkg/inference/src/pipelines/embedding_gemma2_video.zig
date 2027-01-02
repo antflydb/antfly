@@ -4044,7 +4044,7 @@ const Capture = struct {
     }
     fn preparedVision(self: *const Capture) bool {
         const stage = self.cb.embedding_stage orelse return false;
-        return stage.workspace_fn != null and !@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN");
+        return stage.workspace_fn != null;
     }
     fn admitGpuFrames(self: *Capture, options: video.preparation.Options, maximum: usize, required: bool) !usize {
         return admitVisionFrames(self.cb.embedding_stage, options, maximum, required, self.control);
@@ -4065,45 +4065,8 @@ const Capture = struct {
         const tokens = frames * @as(usize, options.width / 48) * (options.height / 48);
         const output = (try self.cb.allocUninitF32Shape(&.{ @intCast(tokens), 512 })) orelse return error.UnsupportedPrimitiveOp;
         errdefer self.cb.free(output);
-        _ = projector.encodeVideoBatchInput(self.cb, self.a, input, options.width, options.height, frames, required, output) catch |err| fallback: {
-            if (err != error.PreparedVisionUnavailable or !required) return err;
-            // The failed required plan has fenced every command. The original
-            // input is still live; no producer job is consumed a second time.
-            if (self.cb.decoderRuntimeHasActiveFrame() or self.cb.decoderRuntimeHasSubmittedFrame()) return error.PreparedVisionFallbackBusy;
-            try self.control.check();
-            self.last_prepared = false;
-            const original = switch (input) {
-                .tensor => |ct| ct,
-                .gather => |sources| try MetalCompute.gatherVideoInputs(self.cb, sources, @as(usize, options.width / 16) * (options.height / 16), 768),
-            };
-            defer if (input == .gather) self.cb.free(original);
-            try self.encodeLegacyGpu(original, options, frames, output);
-            break :fallback .{ .tensor = output, .tokens = tokens };
-        };
+        _ = try projector.encodeVideoBatchInput(self.cb, self.a, input, options.width, options.height, frames, required, output);
         return .{ .tensor = output, .tokens = tokens };
-    }
-    fn encodeLegacyGpu(self: *Capture, input: CT, options: video.preparation.Options, frames: usize, output: CT) !void {
-        const capacity = try projector.embeddingGemma2VideoBatchCapacity(options.width, options.height, 768 * 1024 * 1024);
-        var take = try self.admitGpuFrames(options, @min(capacity, frames), false);
-        if (take == frames) {
-            _ = try projector.encodeEmbeddingGemma2VideoBatchTensorInto(self.cb, self.a, input, options.width, options.height, frames, false, output);
-            return;
-        }
-        const patches = @as(usize, options.width / 16) * (options.height / 16);
-        const tokens = @as(usize, options.width / 48) * (options.height / 48);
-        // Input and final projections remain owned across live-pressure retries.
-        // No partial projection is published and no source is decoded again.
-        var first: usize = 0;
-        while (first < frames) {
-            try self.control.check();
-            if (first != 0) take = try self.admitGpuFrames(options, @min(capacity, frames - first), false);
-            const slice = try self.cb.sliceRows2D(self.a, input, first * patches, take * patches, 768);
-            defer self.cb.free(slice);
-            const target = try self.cb.sliceRows2D(self.a, output, first * tokens, take * tokens, 512);
-            defer self.cb.free(target);
-            _ = try projector.encodeEmbeddingGemma2VideoBatchTensorInto(self.cb, self.a, slice, options.width, options.height, take, false, target);
-            first += take;
-        }
     }
     /// Compatible ready host and device frames share one tower invocation.
     /// Host patches are uploaded directly, without packing another host slab.
