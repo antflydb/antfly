@@ -541,12 +541,19 @@ pub const Store = struct {
     }
 
     pub fn openWithBlocks(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Opened {
-        return try openInternal(alloc, storage, root_dir, true, null);
+        return openWithBlocksCancellable(alloc, storage, root_dir, .none);
+    }
+
+    /// The signal belongs to the opening owner and is never retained by
+    /// the published store. Parallel cold validation needs a thread-safe
+    /// boolean probe. Fallible-only checkpoints run on the opening thread.
+    pub fn openWithBlocksCancellable(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, cancellation: CancellationToken) !Opened {
+        return openInternalWithState(alloc, storage, root_dir, true, null, null, null, false, &.{}, cancellation);
     }
 
     /// Reader opens never create missing authority or repair a writer's tail.
     pub fn openReadOnlyWithBlocks(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Opened {
-        return openInternalWithState(alloc, storage, root_dir, true, null, null, null, true, &.{});
+        return openInternalWithState(alloc, storage, root_dir, true, null, null, null, true, &.{}, .none);
     }
 
     /// Opens the latest CURRENT/WAL while sharing unchanged immutable mmap
@@ -1256,7 +1263,7 @@ pub const Store = struct {
                     std.meta.eql(old.store.walPrefixBoundary(), self.boundary)) self.wal_reuse else null
             else
                 null;
-            return openInternalWithState(alloc, self.next.storage, self.next.root_dir, true, previous, &self.next, reuse_after, false, validated);
+            return openInternalWithState(alloc, self.next.storage, self.next.root_dir, true, previous, &self.next, reuse_after, false, validated, .none);
         }
         /// Only immutable names known obsolete at preparation time are
         /// reclaimed here. A directory sweep would race another staged build.
@@ -6264,7 +6271,7 @@ fn openInternal(
     retain_blocks: bool,
     previous: ?*const Opened,
 ) !Opened {
-    return openInternalWithState(alloc, storage, root_dir, retain_blocks, previous, null, null, false, &.{});
+    return openInternalWithState(alloc, storage, root_dir, retain_blocks, previous, null, null, false, &.{}, .none);
 }
 
 fn openInternalWithState(
@@ -6277,7 +6284,9 @@ fn openInternalWithState(
     reuse_wal: ?Store.WalReuse,
     read_only: bool,
     validated: []const ValidatedBlock,
+    cancellation: CancellationToken,
 ) !Opened {
+    try cancellation.check();
     var store: Store = if (prepared) |state| try state.clone(alloc) else blk: {
         const owned_root = try alloc.dupe(u8, root_dir);
         errdefer alloc.free(owned_root);
@@ -6331,10 +6340,11 @@ fn openInternalWithState(
     const readers = try alloc.alloc(vector_block.Reader, blocks.len);
     errdefer alloc.free(readers);
     if (blocks.len >= 64 and previous == null and validated.len == 0 and store.storage.vtable.direct_immutable_mapping) {
-        if (try openColdMappedBlocks(&store, blocks, readers)) block_count = blocks.len;
+        if (try openColdMappedBlocks(&store, blocks, readers, cancellation)) block_count = blocks.len;
     }
     var next_validated: usize = 0;
     if (retain_blocks and block_count == 0) for (store.manifest_segments) |descriptor| {
+        try cancellation.check();
         if (previous) |old| {
             if (reusableBlockIndex(old, descriptor)) |old_index| {
                 blocks[block_count] = old.blocks[old_index].retain();
@@ -6361,6 +6371,7 @@ fn openInternalWithState(
         block_count += 1;
     };
 
+    try cancellation.check();
     const shard_count: usize = if (store.manifest) |manifest| @intCast(manifest.shard_count) else 0;
     const reader_order = try alloc.alloc(usize, readers.len);
     errdefer alloc.free(reader_order);
@@ -7036,12 +7047,13 @@ fn writeMetadata(store: *const Store, validated: []const ValidatedBlock, sharing
     try atomicReplace(store.alloc, store.storage, path, out.items);
 }
 
-fn attachMetadata(store: *Store, blocks: []RetainedBlock) void {
+fn attachMetadata(store: *Store, blocks: []RetainedBlock, cancellation: CancellationToken) !void {
     var start: usize = 0;
     var budget: usize = catalog_limit;
     var buffer: ?[]u8 = null;
     defer if (buffer) |scratch| store.alloc.free(scratch);
     while (start < blocks.len and budget > 0) {
+        try cancellation.check();
         const generation = store.manifest_segments[start].generation;
         var end = start + 1;
         while (end < blocks.len and store.manifest_segments[end].generation == generation) end += 1;
@@ -7283,7 +7295,7 @@ fn attachStagedPrefixesWithPolicy(validated: []ValidatedBlock, retained: []const
 /// Map on the owning thread so storage and allocator lifetimes are unchanged.
 /// Workers own disjoint reader slots and optional private digest images.
 /// A stale descriptor or unavailable mapping takes the normal refresh/read path.
-fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vector_block.Reader) !bool {
+fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vector_block.Reader, cancellation: CancellationToken) !bool {
     var mapped: usize = 0;
     var admitted = false;
     const use_metadata = metadataEnabled();
@@ -7291,6 +7303,7 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
         for (blocks[0..mapped]) |*block| block.deinit(store.alloc);
     };
     for (store.manifest_segments, blocks) |descriptor, *block| {
+        try cancellation.check();
         const path = try store.blockPathAlloc(descriptor.generation, descriptor.shard_id);
         defer store.alloc.free(path);
         // A cached fd can refer to an older inode with the same name.
@@ -7302,7 +7315,7 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
         block.* = try RetainedBlock.init(store.alloc, .{ .mapped = mapping });
         mapped += 1;
     }
-    if (use_metadata) attachMetadata(store, blocks);
+    if (use_metadata) try attachMetadata(store, blocks, cancellation);
     const resident = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RESIDENT_DIGEST_METADATA");
     const prefixes = @import("dense_perf_experiments.zig").linuxDefault("ANTFLY_EXPERIMENT_VECTOR_HASH_PREFIXES");
     const Validation = struct {
@@ -7315,6 +7328,8 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
         blocks: []const RetainedBlock,
         readers: []vector_block.Reader,
         failed: std.atomic.Value(bool) = .init(false),
+        cancellation: CancellationToken,
+        canceled: std.atomic.Value(bool) = .init(false),
 
         pub fn runLane(self: *@This(), lane: usize, lanes: usize) void {
             const from = self.blocks.len * lane / lanes;
@@ -7322,6 +7337,10 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
             var pages = self.prefix_policy.pages();
             defer pages.release();
             for (from..to) |i| {
+                if (self.cancellation.is_cancelled_fn != null and self.cancellation.isCancelled()) {
+                    self.canceled.store(true, .release);
+                    return;
+                }
                 const shared = self.blocks[i].shared;
                 if (shared.directory != null) {
                     if (validateCompact(shared.payload.mapped.bytes, shared.image, self.descriptors[i])) |reader| {
@@ -7341,6 +7360,7 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
     };
     var validation: Validation = .{
         .descriptors = store.manifest_segments,
+        .cancellation = cancellation,
         .blocks = blocks,
         .readers = readers,
         .resident = resident,
@@ -7350,6 +7370,10 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
     };
     if ((resident or prefixes) and use_metadata) validation.used.store(retainedMetadata(blocks), .monotonic);
     @import("cold_recovery.zig").run(&validation);
+    // All lanes have joined. An interrupted generation cannot fall back to
+    // opening its blocks individually or expose uninitialized reader slots.
+    if (validation.canceled.load(.acquire)) return error.Canceled;
+    try cancellation.check();
     admitted = !validation.failed.load(.monotonic);
     // Diagnostic only. On the disposable read-only fixture the observer
     // can now advise away clean vector pages without tearing down the DB.
@@ -7816,6 +7840,28 @@ test "cold mapped vector blocks validate every shard before admission" {
         try std.testing.expect(v1.readers[63].compact.len != 0);
         try std.testing.expectEqual(0, v1.blocks[63].shared.representatives.len);
         try cacheValidatedGeneration(&store, &validated);
+    }
+    // Cancel partway through mapping, then again after mappings and
+    // metadata leases have been acquired. Unwind after joining every lane.
+    // The ordinary reopen below must still see the exact published image.
+    const Interrupt = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        after: usize,
+        fn requested(raw: *const anyopaque) bool {
+            const probe: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            return probe.calls.fetchAdd(1, .monotonic) >= probe.after;
+        }
+    };
+    const charged = retainedMetadataBytes();
+    if (storage.vtable.direct_immutable_mapping) {
+        for ([_]usize{ 8, inputs.len + 8 }) |after| {
+            var interrupt = Interrupt{ .after = after };
+            try std.testing.expectError(error.Canceled, Store.openWithBlocksCancellable(alloc, storage, directory.path(), .{
+                .ptr = &interrupt,
+                .is_cancelled_fn = Interrupt.requested,
+            }));
+            try std.testing.expectEqual(charged, retainedMetadataBytes());
+        }
     }
     // A v2 image remains useful to an opted-out reader.
     {
