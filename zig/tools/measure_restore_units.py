@@ -28,6 +28,7 @@ from cache_overlay import compile_state, freeze_zig_sources, link_children
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent / "scripts"))
+from summarize_zig_compile_memory import reservation_overruns
 from zig_archive_sections import code_ranges
 
 API = "antfly-runtime-api_kernel"
@@ -158,10 +159,11 @@ def measure(root, args, label, report):
             with (root / path).open("a") as f:
                 f.write(f"\n// Isolated change in {changed}.\n")
         name = f"{label}-{args.optimize}-{phase}"
-        memory = args.report.with_name(name + ".memory.json")
-        log = args.report.with_name(name + ".log")
+        prefix = f"{args.report.name}.{name}"
+        memory = args.report.with_name(prefix + ".memory.json")
+        log = args.report.with_name(prefix + ".log")
         print(name, flush=True)
-        with log.open("w") as output:
+        with log.open("w") as stream:
             result = subprocess.run(
                 [
                     sys.executable,
@@ -175,7 +177,7 @@ def measure(root, args, label, report):
                 check=False,
                 env=env,
                 cwd=root,
-                stdout=output,
+                stdout=stream,
                 stderr=subprocess.STDOUT,
             )
         if result.returncode:
@@ -191,9 +193,16 @@ def measure(root, args, label, report):
                 "peak_process_rss_bytes",
             )
         }
-        row.update(flags=flags, units={})
+        output = log.read_text()
+        overruns = list(reservation_overruns(output))
+        row.update(flags=flags, units={}, reservation_overruns=overruns)
+        for overrun in overruns:
+            print(
+                f"warning: {name} exceeded a Zig memory reservation: {overrun}",
+                file=sys.stderr,
+            )
         for unit in [caller, *owners]:
-            state = compile_state(log.read_text(), "lib", unit, args.optimize)
+            state = compile_state(output, "lib", unit, args.optimize)
             expected = "success" if changed in (None, unit) else "cached"
             if state != expected:
                 raise RuntimeError(f"{name}: {unit} expected {expected}, got {state}")

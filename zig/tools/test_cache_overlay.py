@@ -13,8 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
 import unittest
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cache_overlay import compile_state
 
 
@@ -35,8 +38,33 @@ class CompileState(unittest.TestCase):
 
 
 class OperationProfiles(unittest.TestCase):
+    def test_successful_build_preserves_exact_zig_reservation_overruns(self):
+        from measure_restore_units import reservation_overruns
+
+        output = """
+runtime-unit-distributed
++- compile lib antfly-runtime-distributed fast native failure
+error: memory usage peaked at 19.40GB (19395936256 bytes), exceeding the declared upper bound of 19.32GB (19318486016 bytes)
+
+Build Summary: 36/36 steps succeeded
++- compile lib antfly-runtime-distributed fast native success 11m MaxRSS:19G
+"""
+        self.assertEqual(
+            list(reservation_overruns(output)),
+            [
+                {
+                    "kind": "lib",
+                    "unit": "antfly-runtime-distributed",
+                    "mode": "fast",
+                    "peak_rss_bytes": 19395936256,
+                    "reservation_bytes": 19318486016,
+                }
+            ],
+        )
+        clean = "Build Summary: 1/1 steps succeeded"
+        self.assertEqual(list(reservation_overruns(clean)), [])
+
     def test_control_can_restore_top_level_build_helpers_without_mutating_source(self):
-        from pathlib import Path
         from tempfile import TemporaryDirectory
 
         from cache_overlay import freeze_zig_sources, link_children
@@ -60,7 +88,6 @@ class OperationProfiles(unittest.TestCase):
                 self.assertEqual((source / path.relative_to(overlay)).read_text(), "new")
 
     def phases(self, step, existing, mode="debug"):
-        from pathlib import Path
         from unittest.mock import patch
 
         from measure_restore_units import OWNERS, phases

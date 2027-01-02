@@ -31,6 +31,28 @@ def reservation(peak):
     return ((peak * 6 + 1279) // 1280) * 256
 
 
+def reservation_overruns(output):
+    # Zig 0.17 can return success after exceeding max_rss. Its diagnostic
+    # includes exact byte counts even when a short spike escaped the sampler.
+    failure = re.compile(r"\bcompile (\S+) (\S+) (\S+) .* failure$")
+    sizes = re.compile(
+        r"memory usage peaked at .*?\((\d+) bytes\), "
+        r"exceeding the declared upper bound of .*?\((\d+) bytes\)"
+    )
+    previous = ""
+    for line in output.splitlines():
+        if match := sizes.search(line):
+            compiler = failure.search(previous)
+            yield {
+                "kind": compiler[1] if compiler else None,
+                "unit": compiler[2] if compiler else None,
+                "mode": compiler[3] if compiler else None,
+                "peak_rss_bytes": int(match[1]),
+                "reservation_bytes": int(match[2]),
+            }
+        previous = line
+
+
 def expand_response_files(command, response_dir=None, cache=None, capture_dir=None):
     """Retain response files with the trace; missing arguments must fail closed."""
     if " @" not in command:

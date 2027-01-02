@@ -436,8 +436,10 @@ the API so a new dependency on either implementation will fail the check.
 * Artifact readers retain their own published snapshot and resource
   limits. The bounded ranking heap accepts borrowed IDs from pinned
   blocks. The owning variant handles repeated IDs before pruning and
-  preserves the exact scan’s ID budget. A hybrid result copies only
-  visible IDs. A full response sorts the final allocation in place.
+  preserves the exact scan’s ID budget. Hybrid search merges each lane's
+  prefix through the requested page, reuses the first owned ID per document
+  and applies the offset once after fusion. Only visible IDs are copied
+  into the result. A full response sorts the final allocation in place.
 
 The `backup-coordinator-test`, `query-coordinator-test` and
 `restore-coordinator-test` steps each link the actual archive, inject
@@ -568,11 +570,12 @@ main. The profiler checks for changes to non-Zig inputs and rejects a mixed
 control. These probes compare the first staged restore split at `7755b76494`
 with the backup, query and ranking changes. The API, storage adapter
 and distributed measurements include the final receipt change at
-`bdbd142d48`. The unchanged serverless implementation was measured
-separately at `01bf54153f` on Darwin and `a942425584` on Linux.
+`bdbd142d48`. Serverless was measured separately at `01bf54153f` on
+Darwin and `a942425584` on Linux. These measurements predate the hybrid
+offset correction and transfer of lane IDs into the fusion map.
 
-Run one consumer at a time from `zig/` and put each report in a separate
-directory so its phase logs are preserved. For example, run
+Run one consumer at a time from `zig/` and give each report a unique name.
+The profiler prefixes phase logs and memory samples with that name. For example, run
 
 ```sh
 python3 tools/measure_restore_units.py \
@@ -592,7 +595,11 @@ control. All compared flag lists match.
 
 Each row shows control → candidate. Times include graph setup. CPU is
 summed child CPU in seconds. Process and tree show peak RSS in GiB for
-the largest process and the build tree at one instant. Code and archive
+the largest process and the build tree at one instant. The profiler also
+records Zig's exact byte counts in `reservation_overruns` when a compiler
+exceeds its declared memory reservation. A build can succeed with an overrun.
+Use the larger of the sampled and compiler-reported peaks for that unit
+when sizing its reservation. Code and archive
 columns count bytes for the named consumer plus its operation archives.
 The API includes staged restore on both sides. Its candidate adds backup
 and query. The storage and distributed candidates also include query.

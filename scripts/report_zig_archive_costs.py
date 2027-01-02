@@ -25,7 +25,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from report_zig_archive_work import category, family
-from summarize_zig_compile_memory import reservation
+from summarize_zig_compile_memory import reservation, reservation_overruns
 from zig_archive_sections import code_ranges
 
 COMPILE = re.compile(
@@ -36,6 +36,11 @@ SECONDS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h"
 
 def compile_stats(summary, mode, owners=None, cli_mode="inherit"):
     stats = {}
+    exact = {}
+    for warning in reservation_overruns(summary):
+        if warning["kind"] == "lib":
+            key = warning["unit"], warning["mode"]
+            exact[key] = max(exact.get(key, 0), warning["peak_rss_bytes"])
     for name, opt, t, scale, rss, unit in COMPILE.findall(summary):
         expected = (
             cli_mode if name == "antfly-runtime-cli" and cli_mode != "inherit" else mode
@@ -44,7 +49,9 @@ def compile_stats(summary, mode, owners=None, cli_mode="inherit"):
             continue
         record = {
             "compile_seconds": float(t) * SECONDS[scale],
-            "peak_rss_bytes": math.ceil(float(rss) * 1000 ** "BKMGT".index(unit)),
+            "peak_rss_bytes": exact.get(
+                (name, opt), math.ceil(float(rss) * 1000 ** "BKMGT".index(unit))
+            ),
         }
         if name in stats and record != stats[name]:
             raise ValueError(f"ambiguous compilation for {name}")
