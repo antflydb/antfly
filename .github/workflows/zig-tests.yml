@@ -1102,6 +1102,7 @@ jobs:
             test_backup_restore.py::test_mixed_profile_probe_rejects_retired_runner_up
             test_backup_restore.py::test_released_index_coverage_is_scoped_to_each_source_range
             test_backup_restore.py::test_local_recovery_reads_refresh_service_identity
+            test_backup_restore.py::test_local_cold_failure_reports_only_current_voter_replay
             test_backup_restore.py::test_replay_observation_limits_index_progress_to_the_live_handoff
             test_backup_restore.py::test_replay_observation_classifies_only_known_causes
             test_backup_restore.py::test_replay_observation_separates_dense_owner_waits_after_split

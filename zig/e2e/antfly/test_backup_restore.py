@@ -9876,6 +9876,13 @@ def _exercise_encrypted_document_merge(cluster):
         cold_reopen(all_voters, floor)
 
 
+def _begin_replica_observation(cluster):
+    return {
+        url: (path, path.stat().st_size)
+        for url, path in zip(cluster.data_urls, cluster.data_log_paths, strict=True)
+    }
+
+
 def _assert_group_local_rows(
     cluster,
     topology,
@@ -9885,6 +9892,7 @@ def _assert_group_local_rows(
     consistency="stale",
     rosters=None,
     deadline=None,
+    replay_logs=None,
 ):
     _assert_local_rows_at(
         cluster,
@@ -9896,7 +9904,46 @@ def _assert_group_local_rows(
         rosters=rosters,
         consistency=consistency,
         deadline=deadline,
+        replay_logs=replay_logs,
     )
+
+
+def test_local_cold_failure_reports_only_current_voter_replay(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    logs = [tmp_path / name for name in ("voter1", "voter2")]
+    for path in logs:
+        path.write_text("err=ApplicationRecoveryRequired\n")
+    cluster = SimpleNamespace(
+        data_urls=["http://one", "http://two"],
+        data_log_paths=logs,
+        last_metadata_snapshots=[
+            {
+                "tables": [{"table_id": 1, "name": "physical"}],
+                "ranges": [
+                    {"table_id": 1, "group_id": 2, "start_key": "", "end_key": None}
+                ],
+            }
+        ],
+    )
+    replay = _begin_replica_observation(cluster)
+    for path in logs:
+        with path.open("a") as stream:
+            stream.write(
+                "data raft owner retry table=private refresh=true group=2 owner=private\n"
+            )
+    monkeypatch.setitem(globals(), "wait_until", lambda *a, **k: False)
+    with pytest.raises(pytest.fail.Exception) as error:
+        _assert_group_local_rows(
+            cluster,
+            (1, {2}),
+            {"private": {"body": "private"}},
+            voters=[1],
+            replay_logs=replay,
+        )
+    message = str(error.value)
+    assert "http://two" in message and "'owner_retry': 1" in message
+    assert "recovery_required" not in message and "private" not in message
 
 
 def test_local_recovery_reads_refresh_service_identity(monkeypatch):
@@ -10560,8 +10607,7 @@ def _assert_local_rows_at(
         for index, data_url in enumerate(urls):
             if voters is not None and index not in voters:
                 continue
-            log = replay_logs[data_url] if replay_logs else None
-            start = log.stat().st_size if log else 0
+            log, start = replay_logs[data_url] if replay_logs else (None, 0)
             for key, expected in documents.items():
                 group = group_by_key[key]
                 if (
@@ -12831,9 +12877,7 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             topology,
             rows,
             consistency=consistency,
-            replay_logs=dict(
-                zip(cluster.data_urls, cluster.data_log_paths, strict=True)
-            ),
+            replay_logs=_begin_replica_observation(cluster),
             # Cold replicas replay both projection streams before local reads.
             timeout_s=120 if mixed and cluster.backend == "quepaxa" else 30,
         )
@@ -30330,6 +30374,9 @@ def _same_backend_table_recovery(
                 )
 
             def reopen_data_voters():
+                # Include startup and catch-up, even if the public status
+                # endpoint came up before a restored shard began serving.
+                replay_logs = _begin_replica_observation(target)
                 target.restart_crashed_nodes(metadata=False, indices=range(3))
                 assert (
                     wait_until(
@@ -30351,6 +30398,7 @@ def _same_backend_table_recovery(
                         "new": later_document,
                     },
                     consistency="read_index" if indexes else "stale",
+                    replay_logs=replay_logs,
                 )
 
             target.restart_crashed_nodes(metadata=True, indices=range(3))
