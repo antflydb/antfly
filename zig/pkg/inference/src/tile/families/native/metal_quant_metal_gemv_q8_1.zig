@@ -27,10 +27,10 @@ pub const source_0 =
 
 pub const source_1 =
     \\           ANTFLY_MSL_ABI_QUANT_REDUCE(antfly_q8_0_linear_mmv) "\n"
-    \\           "    antfly_q8_0_mmv_single(input, weight + p.weight_offset, output, p.rows, p.in_dim, p.out_dim, p.row_blocks, shmem, lane, sgitg, tg.x * 2u, tg.y);\n"
+    \\           "    antfly_q8_0_mmv_single<float, 8u>(input, weight + p.weight_offset, output, p.rows, p.in_dim, p.out_dim, p.row_blocks, shmem, lane, sgitg, tg.x * 8u, tg.y);\n"
     \\           "}\n"
     \\           ANTFLY_MSL_ABI_QUANT_F16_REDUCE(antfly_q8_0_linear_mmv_in_f16) "\n"
-    \\           "    antfly_q8_0_mmv_single(input, weight + p.weight_offset, output, p.rows, p.in_dim, p.out_dim, p.row_blocks, shmem, lane, sgitg, tg.x * 2u, tg.y);\n"
+    \\           "    antfly_q8_0_mmv_single<half, 8u>(input, weight + p.weight_offset, output, p.rows, p.in_dim, p.out_dim, p.row_blocks, shmem, lane, sgitg, tg.x * 8u, tg.y);\n"
     \\           "}\n"
     \\           "kernel void antfly_q8_0_linear_rms_scale_mmv(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_linear_params &p [[buffer(3)]], device const float *norm_weight [[buffer(4)]], device const float *inv_scale [[buffer(5)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
     \\           "    weight += p.weight_offset;\n"

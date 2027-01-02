@@ -65590,9 +65590,10 @@ test "metal_compute: GGUF Q8_0 linearNoBias matches the dequantized weights at s
     const a = std.testing.allocator;
     const k = 1024;
     // LightOnOCR-3 0.8B's recurrent projections: the 16-wide beta and
-    // decay rows, the 2,048-wide gate, and the 6,144-wide stacked input.
-    const widths = [_]usize{ 16, 2048, 6144 };
-    const names = [_][]const u8{ "narrow.weight", "gate.weight", "stacked.weight" };
+    // decay rows, the 2,048-wide gate, and the 6,144-wide stacked input;
+    // 13 rows end inside an eight-row group of the one-row kernel.
+    const widths = [_]usize{ 16, 2048, 6144, 13 };
+    const names = [_][]const u8{ "narrow.weight", "gate.weight", "stacked.weight", "tail.weight" };
     var shapes: [widths.len][2]i64 = undefined;
     var raws: [widths.len][]u8 = undefined;
     var refs: [widths.len][]f32 = undefined;
