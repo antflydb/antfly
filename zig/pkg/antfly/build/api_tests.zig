@@ -2874,13 +2874,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const requests_bench = b.step("operation-sql-bench", "Compare complete SQL requests with the original parser");
     const request_tests = operationRequestTests(b, operation_sql_requests, "operation_sql_requests");
     const lite_tests = operationRequestTests(b, operation_sql_lite, "operation_sql_lite");
-    for ([_]*std.Build.Step.Compile{ request_tests, lite_tests }) |tests| {
-        const run = b.addRunArtifact(tests);
-        run.addArgs(&.{ "--suite-filter", "operation SQL request" });
-        run.stdio = .inherit;
-        run.has_side_effects = true;
-        requests_bench.dependOn(&run.step);
-    }
+    const rootBenchmark = @import("../../../build_support/antfly/test_partitions.zig").addRootBenchmark;
+    requests_bench.dependOn(&rootBenchmark(b, request_tests, &.{
+        "operation SQL request standalone", "operation SQL request distributed",
+    }).step);
+    requests_bench.dependOn(&rootBenchmark(b, lite_tests, &.{"operation SQL request Lite"}).step);
 
     const qualification = b.step("operation-qualification", "Run full-request SQL, ranked reader parity and historical restore checks");
     qualification.dependOn(requests_bench);
