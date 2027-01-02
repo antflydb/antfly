@@ -22656,18 +22656,27 @@ test "BERT on Metal and CUDA runs only through plans and matches the direct forw
             },
             else => return err,
         };
-    } else return error.QueueFull;
+    } else {
+        std.debug.print("BERT planned hidden states: slot index busy for 10 s\n", .{});
+        return error.QueueFull;
+    };
     defer {
         for (planned) |*tensor| tensor.deinit();
         a.free(planned);
     }
-    var resident = (try archRunResident(self, &inputs, a)) orelse return error.TestUnexpectedResult;
+    var resident = (archRunResident(self, &inputs, a) catch |err| {
+        std.debug.print("BERT resident encoder failed: {t}\n", .{err});
+        return err;
+    }) orelse return error.TestUnexpectedResult;
     defer resident.deinit();
     const resident_values = try resident.backend.toFloat32(resident.outputs[0], a);
     defer a.free(resident_values);
     var cb = try makeComputeBackend(self, a, null);
     defer cb.deinit();
-    const direct = try bert_arch.forward(&cb, a, cfg, &ids, &mask, &types, batch, seq);
+    const direct = bert_arch.forward(&cb, a, cfg, &ids, &mask, &types, batch, seq) catch |err| {
+        std.debug.print("BERT direct forward failed: {t}\n", .{err});
+        return err;
+    };
     defer a.free(direct);
     const hidden = planned[0].asFloat32();
     try std.testing.expectEqual(direct.len, hidden.len);
