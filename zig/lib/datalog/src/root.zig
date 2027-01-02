@@ -18,11 +18,13 @@
 //! `parse` reads rule text, `analyze` decides whether a program can be
 //! admitted and how each predicate can be evaluated, and `lower` rewrites a
 //! derived predicate into one Cypher statement when that is possible.
+//! `evaluate` computes every derived fact over facts held in memory.
 
 pub const ast = @import("ast.zig");
 pub const parser = @import("parser.zig");
 pub const analysis = @import("analysis.zig");
 pub const lowering = @import("lower.zig");
+pub const eval = @import("eval.zig");
 
 pub const Diagnostic = parser.Diagnostic;
 pub const Limits = parser.Limits;
@@ -37,9 +39,11 @@ pub const lower = lowering.lower;
 pub const lowerCondition = lowering.lowerCondition;
 pub const lowerGenerator = lowering.lowerGenerator;
 pub const LowerOptions = lowering.Options;
+pub const evaluate = eval.evaluate;
 
 test {
     _ = parser;
     _ = analysis;
     _ = lowering;
+    _ = eval;
 }
