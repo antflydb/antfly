@@ -2113,6 +2113,7 @@ jobs:
           vopr-test
           secrets-test
           vopr-build
+          -Dstrip=true -Dlocal-inference=false
           --maxrss ${{ steps.cpus.outputs.max_rss }}
 
       - name: Test VOPR corpus retention and reuse

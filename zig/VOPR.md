@@ -661,9 +661,12 @@ The second step drives the same application history through three Raft
 journals. The QuePaxa peers submit, route authenticated frames, race and
 cancel votes, and fetch missing decisions through the production peer
 handlers. VOPR supplies the HTTP executor, task scheduler and clock. Each
-voter consumes its own committed bytes. Every seed replays in a fresh world on each engine.
-The two canonical application traces must then agree after excluding the
-consensus backend identity.
+voter consumes its own committed bytes. Each engine replays every seed in
+a fresh world. A `replicated.protocol` event binds the Raft delivery order
+or the QuePaxa scheduler choices and peer traffic to that engine's trace.
+A change to the digest fails exact replay, even when the final state agrees.
+The cross-engine comparison then checks every application record. Only the
+engine ID and the validated protocol event's digest may differ.
 
 | CLI workload | Seeds per engine | Required observations |
 | --- | ---: | --- |
@@ -697,8 +700,11 @@ zig-out/bin/vopr replay --trace zig-out/recovery.voprtrace
 ```
 
 For a paired workload, CLI replay first verifies the producing engine.
-It then runs the same choices through the other engine. This applies to
-mutations and splices whose seed alone cannot reconstruct the history.
+It then runs the same choices through the other engine and replays that
+engine's protocol evidence exactly before comparing application results.
+This includes mutations and splices whose seed alone cannot reconstruct
+the history.
+
 The saved trace keeps the identity of its producer. A rejected mutation
 or incompatible splice remains a search decision. An execution error must
 repeat with the same attempted transition, events and failure.
@@ -711,8 +717,41 @@ so the server installs its statement timeline before the first public write.
 After the split, the fixture stops one voter, rolls its simulated volume
 back to durable state and reopens it. The other voters keep their volatile
 state. The oracle checks all five documents through public lookups, text
-search and shard counts across merge and healing. The driver rejects traces
-from the former fixture which mirrored local writes.
+search and shard counts across merge and healing. A topology assertion
+during a metadata partition reads the current quorum route. A stale positive
+lookup on the isolated voter cannot prove that the merge is complete.
+
+The hosted driver and its linked storage libraries use one simulated
+monotonic clock for absolute deadlines. The driver also supplies realtime,
+thread CPU samples and waits while the scenario runs. Only VOPR links the
+storage variants that borrow these samples. Production archives have no
+simulation callback. After the scenario exits, the test thread restores
+its previous clock.
+
+The hosted trace includes a `distributed_data.scheduler` event. Its digest
+covers the enabled actions, their payloads and the choice at every scheduler
+step, including an interrupted execution. Child task IDs use per-parent spawn
+order so relinking the fixture does not change them. The driver rejects
+earlier traces that lack this evidence.
+
+The scheduled qualification runs all 24 combinations of transport, split
+fault and merge fault on the paired engines and the hosted fixture. To run
+the same check from `zig/`, use a fresh output directory.
+
+```sh
+zig build vopr-build -Dstrip=true -Dlocal-inference=false
+python3 ../scripts/ci/zig_vopr_qualification.py --binary zig-out/bin/vopr --all-topology-schedules --output zig-out/vopr-qualification
+```
+
+Inspect `topology-schedules.json` for the seed behind each recorded case.
+Qualification also changes just the last protocol digest in the eight
+paired traces at seed 42 and the scheduler digest in the hosted trace.
+Each new replay process must report `ReplayArtifactDiverged`. A parse
+failure, crash or timeout fails the check.
+The runner saves traces and logs under the seed's directory. Seed 42 uses
+the output root and also exercises the other three paired workloads. Use
+`vopr replay --trace` with the saved artifact and the same binary to
+reproduce a failure.
 
 Keep real server tests for filesystem faults, TLS, upgrades, cross-process
 ownership and performance. A successful in-memory replay alone cannot
@@ -1168,16 +1207,24 @@ Kubernetes autoscaler.
 [zig-vopr-soak.yml](../.github/workflows/zig-vopr-soak.yml) runs daily at 10:00
 UTC on the default branch and on manual dispatch. The runtime qualification
 step runs both focused consensus suites before the retained-corpus shards.
+The campaign and corpus jobs use the same scenario list, emitted by
+`python3 scripts/ci/zig_vopr_soak.py matrix` from the repository root.
+Each paired workload starts on identical seeds for Raft and QuePaxa.
+Its two corpora evolve independently. Every replay checks the original
+engine's evidence and runs the same application schedule on the other engine.
+The qualification step merges and restores each of the eight corpora before
+starting a full soak.
 
 | Setting | Value |
 | --- | --- |
-| Runner | One ReleaseSafe build cached by source revision and target. Each scenario's working corpus is keyed by the executable SHA-256; a different runner starts a fresh corpus instead of treating an old layout as replay divergence |
-| Shards | Two each of `standby`, `raft`, `distributed-data`, and `standby-scaling`, one worker each; shard 0 uses bounded-fair mutation, shard 1 adversarial |
-| Histories per shard | 1000, 1000, 12, and 2 respectively; the dispatch input overrides them |
+| Runner | One stripped ReleaseSafe build cached by source revision and target. Each scenario's working corpus is keyed by the executable SHA-256. A different runner starts a fresh corpus. |
+| Shards | Two single-worker shards for each of 13 scenarios. Shard 0 uses bounded-fair mutation and shard 1 uses adversarial mutation. |
+| Histories per paired shard | 64 transactions, 512 topology histories, 64 recovery histories or 1,024 worker histories per engine |
+| Other histories per shard | 1,000 each for standby, Raft and secrets, 12 for distributed data and two for standby scaling. A positive dispatch override applies to every scenario. |
 | Initial histories | The scenario's baseline generator (cooperative for standby/scaling); `--exploration-policy cooperative` selects the cooperative suffix explicitly for comparisons |
 | Diagnostics | `--defer-diagnostics`: findings keep trace, flight recording, and summary; reduction and counterfactuals run separately through `vopr recipe` |
 | Merge validation budget | 8,000,000 recorded transitions (`corpus-merge --max-replay-transitions`) plus an independent 110-minute wall-clock budget |
-| Working corpus | Up to 128 clean traces for standby/Raft, 8 for distributed data, 2 for standby/scaling, plus the smallest representative of every failure fingerprint (`retention.json`); the full merged corpus stays in the uploaded artifact |
+| Working corpus | Up to eight clean traces for distributed data, two for standby scaling and 128 for every other scenario, plus the smallest representative of every failure fingerprint. The uploaded artifact keeps the full merged corpus. |
 | Campaign timeout | 230 minutes; TERM on cancellation or timeout, process-group kill after a 30-second grace, child reaped |
 | Artifact retention | 90 days for the executable, run, and merged-corpus artifacts |
 

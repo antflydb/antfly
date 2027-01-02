@@ -29,7 +29,60 @@ import zig_vopr_qualification as qualification
 import zig_vopr_soak as soak
 
 
+def clean_report(scenario, seed, count):
+    return {
+        "format": "vopr-run-results-v1",
+        "scenario": scenario,
+        "base_seed": seed,
+        "budget": {"histories_limit": count, "histories_consumed": count},
+        "histories": {
+            "clean": count,
+            "failed": 0,
+            "harness_errors": 0,
+            "replay_divergences": 0,
+            "exact_replays": count,
+        },
+        "corpus": {"seeded": 0},
+    }
+
+
 class SoakTests(unittest.TestCase):
+    def test_success_requires_every_requested_history_to_replay(self):
+        scenario = "replicated-topology-quepaxa"
+        report = clean_report(scenario, 42, 4)
+        self.assertTrue(soak.complete_replay(report, scenario, 42, 4))
+        self.assertFalse(
+            soak.complete_replay(report, "replicated-topology-raft", 42, 4)
+        )
+        self.assertFalse(soak.complete_replay(report, scenario, 43, 4))
+        self.assertFalse(soak.complete_replay(report, scenario, 42, 5))
+        for section in ("budget", "histories"):
+            for key in report[section]:
+                with self.subTest(section=section, field=key):
+                    partial = clean_report(scenario, 42, 4)
+                    del partial[section][key]
+                    self.assertFalse(soak.complete_replay(partial, scenario, 42, 4))
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            output = root / "run"
+            report["histories"]["exact_replays"] = 3
+
+            def incomplete(command, **kwargs):
+                (output / "results.json").write_text(json.dumps(report))
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch.object(soak, "run_process", side_effect=incomplete):
+                self.assertEqual(
+                    soak.run_shard(
+                        Path("vopr"), scenario, 42, 4, root / "empty", output
+                    ),
+                    1,
+                )
+            self.assertEqual(
+                json.loads((output / "run.json").read_text())["status"],
+                "incomplete_replay",
+            )
+
     def test_replicated_campaign_replay_preserves_engine_and_history(self):
         def generate(command, *, stdout, timeout):
             trace = Path(command[-1])
@@ -45,6 +98,23 @@ class SoakTests(unittest.TestCase):
                 ids = [1, qualification.consensus_id(engine)]
                 if case == "mixed":
                     ids.append(qualification.consensus_id("quepaxa"))
+                protocol = "replicated.protocol"
+                count = 4 if workload == "replicated-topology" else 1
+                evidence = {
+                    "type": "event",
+                    "name": protocol,
+                    "id": qualification.stable_id("event", protocol),
+                    "kind": "domain",
+                    "index": count,
+                    "ordinal": 0,
+                    "actor_id": None,
+                    "resource_id": None,
+                    "payload_digest": 11 if is_qp else 17,
+                }
+                if case == "zero":
+                    evidence["payload_digest"] = 0
+                if case == "scope":
+                    evidence["actor_id"] = 1
                 records = [
                     {
                         "type": "header",
@@ -55,14 +125,16 @@ class SoakTests(unittest.TestCase):
                         "seed": 42,
                         "backend_ids": sorted(ids),
                     },
-                    {"type": "transition"},
+                    *[{"type": "transition"} for _ in range(count)],
+                    *([evidence] if case != "missing" else []),
+                    *([evidence] if case == "duplicate" else []),
                     {
                         "type": "observation",
                         "digest": int(is_qp and case == "divergence"),
                     },
                     {
                         "type": "summary",
-                        "transitions": 2 if case == "truncated" else 1,
+                        "transitions": count + int(case == "truncated"),
                         "property_failures": int(case == "failed"),
                     },
                 ]
@@ -76,6 +148,10 @@ class SoakTests(unittest.TestCase):
 
         for case in (
             "clean",
+            "missing",
+            "duplicate",
+            "zero",
+            "scope",
             "identity",
             "swapped",
             "mixed",
@@ -95,6 +171,150 @@ class SoakTests(unittest.TestCase):
                         with self.assertRaises(RuntimeError):
                             qualification.qualify_replicated(Path("vopr"), output)
 
+    def test_corpus_reuse_rejects_an_unverified_or_cross_engine_seed(self):
+        scenario = "replicated-worker-quepaxa"
+        workload = "replicated-worker"
+
+        def merge(binary, first, merged, retained, *, timeout):
+            merged.mkdir(parents=True)
+            retained.mkdir()
+            manifest = {
+                "scenario": workload,
+                "exact_replays": 0 if fault == "unreplayed" else 1,
+                "quarantine": [{}] if fault == "quarantined" else [],
+            }
+            (merged / "index.json").write_text(json.dumps(manifest))
+            ids = [qualification.consensus_id("quepaxa")]
+            if fault in ("mixed", "swapped"):
+                ids.append(qualification.consensus_id("raft"))
+            if fault == "swapped":
+                ids.pop(0)
+            if fault != "empty":
+                header = {"scenario": workload if fault != "wrong" else "raft"}
+                (retained / "history.voprtrace").write_text(
+                    json.dumps(header) + "\n" + json.dumps({"backend_ids": ids})
+                )
+            return 0
+
+        for fault in (
+            "wrong",
+            "empty",
+            "mixed",
+            "swapped",
+            "unreplayed",
+            "quarantined",
+        ):
+            with (
+                self.subTest(fault=fault),
+                tempfile.TemporaryDirectory() as root,
+                patch.object(soak, "REPLICATED_SCENARIOS", {scenario: 4}),
+                patch.object(soak, "merge_corpus", side_effect=merge),
+                patch.object(soak, "run_shard", return_value=0) as run,
+            ):
+                with self.assertRaises(RuntimeError):
+                    qualification.qualify_replicated_corpora(Path("vopr"), Path(root))
+                run.assert_called_once()
+
+    def test_qualification_requires_every_distinct_split_merge_schedule(self):
+        seeds = qualification.TOPOLOGY_SEEDS
+        self.assertEqual(24, len(set(seeds)))
+        self.assertIn(2709476105, seeds)
+        self.assertIn(2709476119, seeds)
+        cases = sorted(qualification.topology_cases())
+        self.assertEqual(24, len(cases))
+        assignment = dict(zip(seeds, cases))
+
+        def recorded(_, directory, *, seed, topology_only):
+            self.assertEqual(seed != 42, topology_only)
+            self.assertEqual("replicated", directory.name)
+            directory.mkdir(parents=True)
+            return [
+                {"type": "transition", "name": f"distributed_data.{stage}.{choice}"}
+                for stage, choice in zip(
+                    ("transport", "split", "merge"), assignment[seed]
+                )
+            ] + [
+                {
+                    "type": "transition",
+                    "name": "distributed_data.execute_split_merge_history",
+                }
+            ]
+
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(qualification, "qualify_replicated", side_effect=recorded),
+            patch.object(qualification, "record_and_replay") as replay,
+            patch.object(qualification, "verify_public_topology") as verify,
+            patch("builtins.print"),
+        ):
+
+            def run(label, all_schedules=True):
+                output = Path(root) / label
+                return qualification.qualify_schedules(
+                    Path("vopr"), output, all_schedules=all_schedules
+                )
+
+            self.assertEqual(24, run("all"))
+            self.assertEqual(
+                list(seeds), [c.kwargs["seed"] for c in replay.call_args_list]
+            )
+            self.assertEqual(24, verify.call_count)
+            self.assertEqual(1, run("one", False))
+            self.assertEqual(42, replay.call_args.kwargs["seed"])
+            with patch.object(qualification, "TOPOLOGY_SEEDS", seeds[:-1]):
+                with self.assertRaisesRegex(
+                    RuntimeError, "incomplete topology schedule"
+                ):
+                    run("missing")
+            assignment[seeds[1]] = assignment[seeds[0]]
+            with self.assertRaisesRegex(RuntimeError, "duplicate topology schedule"):
+                run("duplicate")
+
+    def test_rejection_requires_exact_replay_of_a_changed_last_digest(self):
+        proof = "replicated.protocol"
+        event = {"type": "event", "name": proof, "payload_digest": 87}
+        rows = [event, dict(event, payload_digest=18), {"type": "summary"}]
+        match = "VOPR command failed: ReplayArtifactDiverged"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = root / "transaction.voprtrace"
+            original.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+            def run(*, status="exited", code=1, message=match):
+                def replay(command, stdout, timeout):
+                    self.assertEqual(command[1:3], ["replay", "--trace"])
+                    self.assertGreater(timeout, 0)
+                    changed = [
+                        json.loads(line)
+                        for line in Path(command[3]).read_text().splitlines()
+                    ]
+                    self.assertEqual(
+                        changed, [event, dict(event, payload_digest=19), rows[-1]]
+                    )
+                    stdout.write(message + "\n")
+                    result = subprocess.CompletedProcess(command, code)
+                    result.status = status
+                    return result
+
+                with patch.object(soak, "run_process", side_effect=replay):
+                    qualification.reject_altered_evidence("vopr", original, proof, root)
+
+            run()
+            for failure in [
+                {"code": 0},
+                {"status": "timeout"},
+                {"code": -9},
+                {"message": "VOPR command failed: NonCanonicalEventOrder"},
+            ]:
+                with (
+                    self.subTest(**failure),
+                    self.assertRaisesRegex(RuntimeError, "did not reject"),
+                ):
+                    run(**failure)
+            self.assertEqual(
+                [json.loads(line) for line in original.read_text().splitlines()], rows
+            )
+
     def test_http_topology_keeps_the_paired_schedule_and_oracle(self):
         reference = [
             {"type": "header"},
@@ -105,6 +325,13 @@ class SoakTests(unittest.TestCase):
                 "site_id": 11,
                 "enabled_ids": [2, 3],
                 "selected_id": 2,
+            },
+            {
+                "type": "event",
+                "index": 4,
+                "ordinal": 0,
+                "name": "distributed_data.phase_completed",
+                "payload_digest": 7,
             },
             {"type": "observation", "digest": 8},
             {"type": "summary", "transitions": 4},
@@ -118,13 +345,40 @@ class SoakTests(unittest.TestCase):
             ]
         )
         hosted[2].update(site_name="hosted", site_id=12)
+        with self.assertRaises(RuntimeError):
+            qualification.verify_public_topology(reference, hosted)
+        hosted[3]["ordinal"] = 1
+        name = "distributed_data.scheduler"
+        hosted.insert(
+            3,
+            {
+                "type": "event",
+                "index": 4,
+                "ordinal": 0,
+                "name": name,
+                "id": qualification.stable_id("event", name),
+                "kind": "domain",
+                "actor_id": None,
+                "resource_id": None,
+                "payload_digest": 11,
+            },
+        )
         qualification.verify_public_topology(reference, hosted)
+        with self.assertRaises(RuntimeError):
+            qualification.verify_public_topology(reference, hosted[:4] + hosted[3:])
         for index, key, replacement in (
             (1, "backend_ids", [1]),
             (2, "enabled_ids", [2]),
             (2, "selected_id", 3),
-            (3, "digest", 9),
-            (4, "transitions", 3),
+            (3, "id", 0),
+            (3, "kind", "client_response"),
+            (3, "ordinal", 1),
+            (3, "actor_id", 8),
+            (3, "payload_digest", 0),
+            (4, "payload_digest", 99),
+            (4, "ordinal", 0),
+            (5, "digest", 9),
+            (6, "transitions", 3),
         ):
             with self.subTest(key=key), self.assertRaises(RuntimeError):
                 changed = [row.copy() for row in hosted]
@@ -264,6 +518,7 @@ class SoakTests(unittest.TestCase):
             ),
         )
         self.assertIn("ref: ${{ inputs.head_sha || github.sha }}", workflow)
+        self.assertIn("zig_vopr_qualification.py --all-topology-schedules", workflow)
         for step_name, mode, targets in (
             ("Audit replayable VOPR sources", "audit", ["vopr-determinism-audit"]),
             (
@@ -349,6 +604,8 @@ class SoakTests(unittest.TestCase):
                     any(re.fullmatch(r"-j(?:[0-9]+)?", arg) for arg in args)
                 )
                 self.assertIn("-Doptimize=safe", args)
+                self.assertIn("-Dstrip=true", args)
+                self.assertIn("-Dlocal-inference=false", args)
                 self.assertEqual(
                     args[-2:],
                     ["--cache-dir", "local-cache"],
@@ -519,7 +776,9 @@ class SoakTests(unittest.TestCase):
             output = root / "run"
 
             def campaign(command, **kwargs):
-                (output / "results.json").write_text('{"corpus": {"seeded": 0}}')
+                (output / "results.json").write_text(
+                    json.dumps(clean_report("raft", 1, 1))
+                )
                 return subprocess.CompletedProcess(command, 0)
 
             with patch.object(soak, "run_process", side_effect=campaign):
@@ -534,6 +793,46 @@ class SoakTests(unittest.TestCase):
                 "corpus_not_consumed",
             )
 
+    def test_workflow_shares_one_matrix_across_scheduling_and_corpus_replay(self):
+        workflow = (
+            Path(__file__).resolve().parents[2] / ".github/workflows/zig-vopr-soak.yml"
+        ).read_text()
+        command = [sys.executable, str(Path(soak.__file__)), "matrix"]
+        rows = json.loads(subprocess.check_output(command))["include"]
+        self.assertEqual(len(rows), len(soak.SCENARIOS))
+        self.assertEqual(
+            {row["scenario"]: row["histories"] for row in rows}, soak.SCENARIOS
+        )
+        workloads = ("transaction", "topology", "recovery", "worker")
+        self.assertEqual(
+            set(soak.REPLICATED_SCENARIOS),
+            {
+                f"replicated-{workload}-{engine}"
+                for workload in workloads
+                for engine in ("raft", "quepaxa")
+            },
+        )
+        for workload in workloads:
+            left = soak.SCENARIOS[f"replicated-{workload}-raft"]
+            self.assertGreater(left, 0)
+            self.assertEqual(left, soak.SCENARIOS[f"replicated-{workload}-quepaxa"])
+        self.assertIn("python3 scripts/ci/zig_vopr_soak.py matrix", workflow)
+        self.assertIn("campaigns: ${{ steps.binary.outputs.campaigns }}", workflow)
+        for name in ("campaign", "corpus"):
+            job = workflow.split(f"\n  {name}:\n", 1)[1].split("\n    steps:", 1)[0]
+            self.assertIn("matrix: ${{ fromJSON(needs.build.outputs.campaigns) }}", job)
+            self.assertIn("fail-fast: false", job)
+        self.assertIn("pattern: vopr-run-${{ matrix.scenario }}--*", workflow)
+        self.assertIn("name: vopr-corpus-${{ matrix.scenario }}", workflow)
+        self.assertIn("steps.merge.outcome == 'success'", workflow)
+        self.assertEqual(
+            workflow.count(
+                "key: vopr-corpus-v2-${{ github.ref_name }}--${{ matrix.scenario }}--"
+                "${{ needs.build.outputs.binary_sha256 }}--"
+            ),
+            2,
+        )
+
     def test_workflow_resolves_scheduled_and_dispatch_history_budgets(self):
         workflow = (
             Path(__file__).resolve().parents[2] / ".github/workflows/zig-vopr-soak.yml"
@@ -544,12 +843,7 @@ class SoakTests(unittest.TestCase):
         # Execute the workflow's actual shell; intercept only the expensive
         # campaign launch so the CLI boundary sees exactly what CI would pass.
         capture = "python3() { printf '%s\\0' \"$@\"; }\n"
-        for scenario, default in (
-            ("standby", 1000),
-            ("raft", 1000),
-            ("distributed-data", 12),
-            ("standby-scaling", 2),
-        ):
+        for scenario, default in soak.SCENARIOS.items():
             for override in ("", "0", "7", "-1"):
                 with self.subTest(scenario=scenario, override=override):
                     result = subprocess.run(
@@ -716,7 +1010,9 @@ class SoakTests(unittest.TestCase):
             (corpus / "old.voprtrace").write_bytes(b"old version")
 
             def campaign(command, **kwargs):
-                (run / "results.json").write_text('{"failed": 0}')
+                (run / "results.json").write_text(
+                    json.dumps(clean_report("raft", 42, 1))
+                )
                 return subprocess.CompletedProcess(command, 0)
 
             with patch.object(soak, "run_process", side_effect=campaign):

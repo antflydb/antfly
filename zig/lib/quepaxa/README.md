@@ -1465,7 +1465,7 @@ The storage-client compatibility check linked the provider and client from oppos
 
 | Deliverable | Evidence required to advance |
 | --- | --- |
-| Shared deterministic campaigns | Run [the paired VOPR gate](../../VOPR.md#paired-raft-and-quepaxa-campaigns) before release. Transaction, topology, recovery and worker histories must replay exactly on both engines and agree at the application boundary. A failing seed or a divergent replay blocks qualification. |
+| Shared deterministic campaigns | Run [the paired VOPR gate](../../VOPR.md#paired-raft-and-quepaxa-campaigns) before release. Transaction, topology, recovery and worker histories must replay exactly on both engines and agree at the application boundary. Require the full 24-schedule topology matrix, including the hosted HTTP cross-check. A missing schedule, a failing seed or a divergent replay blocks qualification. |
 | Recoverable ordered log | Three and five replicas on independent WALs. Acknowledged batches and payloads survive a minority failure and an unclean restart. VOPR checks identical applied prefixes, validity, request deduplication and eventual catch-up after healing. |
 | Reads and work ownership | Linearizability histories cover reads during partitions and restarts. Committed per-group ownership epochs fence publication at the shard and any external effect destination. Metadata reconciliation, enrichment and transaction recovery pass handoff tests. |
 | Membership, snapshots and bounds | A configuration transition preserves quorum intersection or seals the old configuration before activating the successor. Snapshot restore, compaction, learner catch-up, rolling restarts and disk exhaustion preserve all acknowledged writes. Memory, queues and retained WAL have tested bounds. |
