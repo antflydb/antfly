@@ -148,6 +148,7 @@ const hierarchy_navigation = @import("../hierarchy_navigation.zig");
 const doc_identity = @import("doc_identity.zig");
 const document_content_hash = @import("document_content_hash.zig");
 const range_cardinality = @import("range_cardinality.zig");
+const count_trace = @import("primary_count_trace.zig");
 const replay_batcher_mod = @import("batcher.zig");
 pub const DocIdentityNamespace = doc_identity.Namespace;
 const doc_set = @import("doc_set.zig");
@@ -4127,6 +4128,8 @@ pub const DB = struct {
             }
             if (opts.initial_owner_range) |initial| try range_state_mod.initializeOwnerRange(alloc, &opened_primary.store, initial);
             profile.primary_store_ns = elapsedSince(open_primary_started_ns);
+            @import("open_memory.zig").mark("primary");
+            count_trace.opened();
             const core_resources_started_ns = monotonicTimeNs();
             // openCoreResourcesFromPrimaryStore assumes ownership on entry,
             // including all of its error paths.
@@ -4154,6 +4157,7 @@ pub const DB = struct {
             var core_owned = true;
             errdefer if (core_owned) core.deinit(alloc);
             profile.core_resources_ns = elapsedSince(core_resources_started_ns);
+            @import("open_memory.zig").mark("core");
             const async_context = try runtime_alloc.create(AsyncContext);
             owned_async_context = async_context;
             const executor = try runtime_alloc.create(derived_executor_mod.Executor);
@@ -4326,6 +4330,7 @@ pub const DB = struct {
             const table_storage_started_ns = monotonicTimeNs();
             try db.initializeTableStorage(opts.table_storage, if (opts.open_mode == .writer) opts.primary_open_observer else null);
             profile.table_storage_ns = elapsedSince(table_storage_started_ns);
+            @import("open_memory.zig").mark("source_vectors");
             if (opts.physical_root_mode == .filesystem_managed) {
                 if (comptime builtin.os.tag == .freestanding) return error.UnsupportedPlatform;
                 // Read-only status needs the same receiver identity as the
@@ -4463,6 +4468,7 @@ pub const DB = struct {
                 if (opts.defer_index_backfill_on_open) try db.core.loadIndexesDeferredBackfill() else try db.core.loadIndexes();
                 profile.load_indexes_ns = elapsedSince(load_indexes_started_ns);
             }
+            @import("open_memory.zig").mark("indexes");
             if (!openModeRequiresReadOnlyBackends(opts.open_mode)) {
                 for (db.core.index_manager.graph_indexes.items) |entry| if (entry.ttl_duration_ns != 0) {
                     try db.core.index_manager.aggregateAuthoritativeReaderVersion(db.core.store, resolver_catalog_mod.graph_expiration_namespace_reader_version);
@@ -4567,6 +4573,7 @@ pub const DB = struct {
             }
             const replay_with_workers = opts.background_derived_replay_on_open and db.start_index_workers and
                 effective_executor.backend == .io_threaded;
+            @import("open_memory.zig").mark("before_replay");
             if (opts.open_mode.allowsReplay() and !opts.defer_derived_replay_on_open and !opts.defer_index_backfill_on_open and !replay_with_workers) {
                 const replay_started_ns = monotonicTimeNs();
                 replayPendingDerivedBatches(&db, null, null, .{}) catch |err| switch (err) {
@@ -4580,6 +4587,7 @@ pub const DB = struct {
                 };
                 profile.replay_pending_derived_ns = elapsedSince(replay_started_ns);
             }
+            @import("open_memory.zig").mark("replayed");
             if (!openModeRequiresReadOnlyBackends(opts.open_mode)) {
                 // A crash after the primary split commit can leave a durable
                 // source fence active. Finish its replayable prune pages before
@@ -4594,6 +4602,7 @@ pub const DB = struct {
             if (optional_runtime_workers_enabled) {
                 try db.resumeGeneratedReplayFromJournalIfNeeded();
             }
+            @import("open_memory.zig").mark("journals");
             if (db.start_index_workers) {
                 const start_workers_started_ns = monotonicTimeNs();
                 try startAsyncWorkers(&db);
@@ -4602,11 +4611,13 @@ pub const DB = struct {
                 }
                 profile.start_index_workers_ns = elapsedSince(start_workers_started_ns);
             }
+            @import("open_memory.zig").mark("launched");
             if (optional_runtime_workers_enabled) {
                 const start_optional_started_ns = monotonicTimeNs();
                 try db.startOptionalRuntimes();
                 profile.start_optional_runtimes_ns = elapsedSince(start_optional_started_ns);
             }
+            @import("open_memory.zig").mark("optional");
             if (!openModeRequiresReadOnlyBackends(opts.open_mode)) {
                 // A durable outbox is a write-ordering obligation, not a read
                 // availability dependency. Stable resident owners schedule
@@ -4623,6 +4634,7 @@ pub const DB = struct {
             }
             if (!openModeRequiresReadOnlyBackends(opts.open_mode)) _ = try db.drainStandaloneGraphEndpointCleanup();
             if (db.core.primary_store_owner.lsmBackend()) |primary| primary.finishOwnerOpen();
+            @import("open_memory.zig").mark("workers");
             profile.total_ns = monotonicTimeNs() - open_started_ns;
             if (openProfileEnabled()) {
                 logOpenProfile(path, opts.open_mode, db.start_index_workers, profile);
@@ -5311,6 +5323,15 @@ pub const DB = struct {
         errdefer self.alloc.destroy(source);
         var source_policy = vector_payload_store_mod.Store.OpenPolicy.fromEnvironment();
         source_policy.inventory_read_only = self.open_mode != .query_readonly;
+        // Startup owner opens run on jobs that shutdown must join. Borrow
+        // the process stop signal only for this unpublished source store.
+        // Restore, Raft apply and an existing writer's checkpoint handoff
+        // do not use this observer and keep their own durability fences.
+        if (primary_observer != null) {
+            source_policy.recovery_manager = self.core.index_manager.resource_manager;
+            if (self.core.index_manager.resource_manager) |manager|
+                source_policy.cancellation = .fromAtomic(&manager.physical_maintenance_stopping);
+        }
         source_policy.managed_checkpoint = !builtin.single_threaded and builtin.os.tag != .freestanding and
             self.start_index_workers and self.start_independent_maintenance;
         {
@@ -36083,6 +36104,7 @@ pub const DB = struct {
             .deadline_ns = deadline_ns,
             .clock = self.backend_runtime.monotonicClock(),
         };
+        var io_trace = @import("../benchmark_device_io.zig").CatchUp.begin();
         var stable_target = sequence;
         while (true) {
             if (completion == .successful_requests) {
@@ -36095,12 +36117,15 @@ pub const DB = struct {
                 // derived indexes still catch up to this exact primary cut.
                 try runtime.requireHealthyForQueryCapture(completion != .published_requests);
             }
+            if (io_trace) |*span| span.mark("client", "enrichment");
             try self.runDerivedUntilWithVisibilityWait(stable_target, wait);
+            if (io_trace) |*span| span.mark("client", "derived");
 
             const next_target = self.core.nextDerivedSequence();
             if (completion == .published_cut or next_target <= stable_target) {
                 try waitForManagedIndexesApplied(self, sequence, sync_targets.all_indexes);
                 _ = try self.runArtifactRepairMetadataMaintenancePass();
+                if (io_trace) |*span| span.mark("client", "repair");
                 return;
             }
             stable_target = next_target;
@@ -36137,6 +36162,7 @@ pub const DB = struct {
 
     pub fn waitForCurrentSyncLevelWithCancellation(self: *DB, sync_level: types.SyncLevel, cancellation: types.CancellationToken) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("waitForCurrentSyncLevelWithCancellation", .{ self, sync_level, cancellation });
+        var io_trace = @import("../benchmark_device_io.zig").CatchUp.begin();
         try self.executor.checkSyncLevelHealth(sync_level);
         const sequence = self.core.nextDerivedSequence();
         try self.markPrecomputedEnrichmentAppliedForSync(sync_level, sequence);
@@ -36145,6 +36171,7 @@ pub const DB = struct {
         if (self.executor.hasWorkers()) {
             notifyExecutorForSyncLevelWithDenseBulkDeferral(self.async_context, self.executor, sync_level, sequence, sync_targets);
         }
+        if (io_trace) |*span| span.mark("client", "targets");
         try self.waitForSyncLevelWithCancellation(sync_level, sequence, sync_targets, cancellation, false);
     }
 
@@ -40803,6 +40830,8 @@ pub const DB = struct {
                 } else try self.runMaintenanceUntilWithCancellation(sequence, sync_targets, cancellation, deadline_ns);
                 if (self.text_merge_runtime == null) {
                     try wait.check();
+                    var merge_trace = @import("../benchmark_device_io.zig").CatchUp.begin();
+                    defer if (merge_trace) |*span| span.mark("client", "merge");
                     try self.drainScheduledTextMerges();
                     try wait.check();
                 }
@@ -44121,6 +44150,7 @@ pub const DB = struct {
                     if (self.core.textIndex(cfg.name)) |entry| {
                         const text_snapshot = entry.acquireSnapshot();
                         defer text_snapshot.release();
+                        count_trace.text(.stats);
                         item.doc_count = text_snapshot.liveDocCount();
                         item.term_count = textSnapshotTermCount(text_snapshot);
                         serving_observed = true;
@@ -44180,7 +44210,7 @@ pub const DB = struct {
                             identity_stats.live_ordinals
                         else fallback: {
                             if (primary_doc_count_fallback == null) {
-                                primary_doc_count_fallback = self.scanPrimaryDocCount(self.core.byteRange()) catch 0;
+                                primary_doc_count_fallback = self.ownedPrimaryDocCount(.sparse_stats) catch 0;
                             }
                             break :fallback if (primary_doc_count_fallback.? > 0)
                                 primary_doc_count_fallback.?
@@ -44336,7 +44366,8 @@ pub const DB = struct {
                 indexed_doc_count = @max(indexed_doc_count orelse 0, entry.snapshot().liveDocCount());
             }
         }
-        const visible_doc_count = indexed_doc_count orelse try self.scanPrimaryDocCount(byte_range);
+        if (indexed_doc_count != null) count_trace.text(.diagnostics);
+        const visible_doc_count = indexed_doc_count orelse try self.ownedPrimaryDocCount(.diagnostics);
         const async_indexing = self.async_context.stats.snapshot();
         const identity_stats = try self.diagnosticDocIdentityStats(byte_range);
         const repair_summary = try self.artifactRepairSummaryRootSnapshot(alloc);
@@ -44982,6 +45013,65 @@ pub const DB = struct {
         }
     }
 
+    // Only for the entire unfiltered range under shared apply admission.
+    // Partial scans and independent audits always count physical keys.
+    fn ownedPrimaryDocCount(self: *DB, source: count_trace.Source) !u64 {
+        if (@import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RANGE_PRIMARY_COUNT"))
+            return self.primaryDocCountWithCounter(source);
+        return self.scanOwnedPrimaryDocCount(source, .disabled);
+    }
+
+    fn currentRangeCounter(self: *DB) !count_trace.Lookup {
+        // During a transfer the store can contain staged rows that do not
+        // contribute to live ownership. Leave those audits on the scan path.
+        if (self.core.splitState() != null) return .{ .fallback = .split };
+        var read = try self.core.store.beginReadTxn();
+        defer read.abort();
+        for ([_][]const u8{ merge_state_mod.key, merge_state_mod.legacy_key }, 0..) |key, i| {
+            _ = read.get(key) catch |err| switch (err) {
+                error.NotFound => continue,
+                else => return err,
+            };
+            return .{ .fallback = if (i == 0) .merge else .legacy_merge };
+        }
+        const raw = read.get(range_state_mod.range_key) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        const pinned = if (raw) |bytes| try range_state_mod.decodeRangeBorrowed(bytes) else types.ByteRange{ .start = "", .end = "" };
+        const owned = self.core.byteRange();
+        if (!std.mem.eql(u8, pinned.start, owned.start) or !std.mem.eql(u8, pinned.end, owned.end))
+            return .{ .fallback = .different_range };
+        const count = (try range_cardinality.loadFromTxn(&read)) orelse return .{ .fallback = .missing };
+        return .{ .hit = count };
+    }
+
+    fn primaryDocCountWithCounter(self: *DB, source: count_trace.Source) !u64 {
+        // A legacy database can lack a counter. Corruption and read errors
+        // must not turn into a successful zero count.
+        const timer = count_trace.Timer.start(source);
+        const result = self.currentRangeCounter() catch |err| {
+            timer.counter(false);
+            return err;
+        };
+        switch (result) {
+            .hit => |count| {
+                timer.counter(true);
+                if (comptime @import("builtin").is_test) @import("open_memory.zig").used_counter = true;
+                return count;
+            },
+            .fallback => |reason| return self.scanOwnedPrimaryDocCount(source, reason),
+        }
+    }
+
+    fn scanOwnedPrimaryDocCount(self: *DB, source: count_trace.Source, reason: count_trace.Reason) !u64 {
+        const timer = count_trace.Timer.start(source);
+        errdefer timer.scan(reason, false);
+        const count = try self.scanPrimaryDocCount(self.core.byteRange());
+        timer.scan(reason, true);
+        return count;
+    }
+
     fn scanPrimaryDocCount(self: *DB, byte_range: types.ByteRange) !u64 {
         const lower = try self.core.documentRangeLowerAlloc(byte_range.start);
         defer self.core.alloc.free(lower);
@@ -45001,6 +45091,10 @@ pub const DB = struct {
         };
 
         var state = CountState{ .doc_count = &doc_count };
+        // A cardinality sweep consumes each block once. Let the opt-in
+        // cache admission policies distinguish it from demand reads.
+        const count_scope = resource_manager_mod.LinkedAllocationProbe.enterKeySweep();
+        defer count_scope.leave();
         try self.core.store.scanWithContext(lower, if (upper) |buf| buf else "", .{ .keys_only = true }, &state, CountState.scanEntry);
         return doc_count;
     }
@@ -45187,7 +45281,7 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("primaryDocCount", .{ self, alloc });
         lockApplyShared(self);
         defer self.core.unlockApplyShared();
-        return try self.scanPrimaryDocCount(self.core.byteRange());
+        return self.ownedPrimaryDocCount(.api);
     }
 
     /// Cheap startup audit for the crash window where generated replay has no
@@ -50080,6 +50174,9 @@ pub const DB = struct {
         }
         const lower = [_]u8{internal_keys.user_namespace};
         const upper = [_]u8{internal_keys.user_namespace + 1};
+        const DeviceIo = @import("../benchmark_device_io.zig").SearchIo;
+        const before_scan = DeviceIo.enter(.primary_scan);
+        defer DeviceIo.restore(before_scan);
         try self.core.store.scanStoredDocumentRowsReadTxnWithContext(&read, &lower, &upper, false, &stream, Scan.checkpoint, Scan.collect);
         try stream.flush();
         if (duration == 0 and stream.complete_forward) {
@@ -51785,6 +51882,8 @@ pub const DB = struct {
         const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
         const summary = self.core.identity_visibility.summary orelse return DetachedSearchRead.decline("identity_summary");
         if (!doc_identity.allVisibleFromSummary(summary, snapshot_req.identity_read_generation)) return DetachedSearchRead.decline("visibility");
+        const timing = if (builtin.is_test) @import("retained_pressure.zig").preparation else null;
+        const pin_begin = if (timing != null) platform_time.monotonicNs() else 0;
         const pin_primary = req.include_stored or structured_scope or document_scope or req.document_authority_mode != .none;
         var captured = (try self.core.index_manager.captureDenseReadSnapshotForSearch(
             entry,
@@ -51793,11 +51892,19 @@ pub const DB = struct {
             if (!allow_append) .exact else if (manager.dense_query_snapshot) .either else .append_only,
         )) orelse return DetachedSearchRead.decline("generation_bundle");
         defer if (!transferred) captured.deinit();
+        const pin_end = if (timing != null) platform_time.monotonicNs() else 0;
+        if (timing) |m| {
+            m.identity_ns += pin_begin -| admitted;
+            m.pin_ns += pin_end -| pin_begin;
+        }
         // Resolve indexed policy/field predicates against this catalog and
         // primary cut. Only fully lowered, owned operands may cross unlock.
         var scope: AlgebraicDocFilterRequest = .{ .req = snapshot_req };
         defer if (!transferred) scope.deinit();
         if (structured_scope) {
+            const DeviceIo = @import("../benchmark_device_io.zig").SearchIo;
+            const before_filter = DeviceIo.enter(.filter);
+            defer DeviceIo.restore(before_filter);
             if (self.core.index_manager.algebraicIndex(null)) |algebraic| {
                 if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady()) return DetachedSearchRead.decline("filter_lifecycle");
                 scope = (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(snapshot_req, algebraic.index)) orelse return DetachedSearchRead.decline("filter_residual");
@@ -51813,6 +51920,7 @@ pub const DB = struct {
                 scope.req.filter_query_json.len != 0 or scope.req.exclusion_query_json.len != 0 or scope.req.doc_filter_bindings.len != 0)
                 return DetachedSearchRead.decline("filter_residual");
         }
+        if (timing) |m| m.predicate_ns += platform_time.monotonicNs() -| pin_end;
         try self.proveVectorSearchAccessPath(req.index_name, .dense_vector, hasNativeDocIdConstraints(scope.req));
         var schema_view = if (req.include_stored or req.document_authority_mode != .none) self.core.acquireSchemaView() else null;
         defer if (!transferred) if (schema_view) |*view| view.release();
@@ -114514,6 +114622,7 @@ test "resident writer resumes derived embeddings with a scoped primary reader du
             publications: usize = 0,
             before_source: usize = 0,
             withdrawals: usize = 0,
+            stop_at_publication: bool = false,
             version: u64 = 0,
             failure: ?anyerror = null,
 
@@ -114539,6 +114648,10 @@ test "resident writer resumes derived embeddings with a scoped primary reader du
                 try std.testing.expect((try reader.lookup(a, "absent", .{})) == null);
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reader.lookup(a, "ack", .{ .fields = &.{"_embeddings"} }));
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reader.lookup(a, public_schema_json_key, .{}));
+                if (self.stop_at_publication) {
+                    const manager = owner.core.index_manager.resource_manager orelse return error.MissingResourceManager;
+                    manager.physical_maintenance_stopping.store(true, .release);
+                }
             }
         };
         const early: usize = @intFromBool(settings.dense_embeddings == .vector_store);
@@ -114552,6 +114665,17 @@ test "resident writer resumes derived embeddings with a scoped primary reader du
             probe.version = try db.getTimestamp(alloc, "ack");
             try db.core.store.put(internal_keys.owner_catalog_initialized_key, indexes);
             observer = .{ .ptr = &probe, .change = Probe.change, .table = "docs", .namespace = db.core.identity_namespace, .root_generation = db.core.root_generation, .schema_json = "", .indexes_json = indexes };
+        }
+        if (early != 0) {
+            // Shutdown after primary publication but before the source
+            // vector scan must release the borrowed reader, including on
+            // failure. Reopen below checks the acknowledged document.
+            probe.stop_at_publication = true;
+            try std.testing.expectError(error.Canceled, DB.open(alloc, path, .{ .primary_open_observer = observer }));
+            if (probe.failure) |err| return err;
+            try std.testing.expectEqual(@as(usize, 1), probe.before_source);
+            try std.testing.expectEqual(@as(usize, 1), probe.withdrawals);
+            probe = .{ .version = probe.version };
         }
         {
             var db = try DB.open(alloc, path, .{ .primary_open_observer = observer });
@@ -128859,6 +128983,55 @@ test "append snapshot frees admission for writes while dense replay lags" {
     if ((try db.trySnapshotDenseSearch(a, req, query, true)) != null) return error.UnsafeDeletion;
 }
 
+test "dense search route resolves indexed tenant membership after readonly reopen" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("passage-filter-reopen");
+    defer tmp.cleanup();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    {
+        var writer = try DB.open(a, tmp.path(), .{ .resource_manager = &resources, .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } });
+        defer writer.close();
+        try writer.setSchemaJson(a,
+            \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"properties":{"tenant":{"type":"string","x-antfly-field":{"type":"keyword"}},"band":{"type":"integer","x-antfly-field":{"type":"number","sortable":true}}}}}}}
+        );
+        try writer.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+        try writer.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
+        try writer.batch(.{
+            .writes = &.{
+                .{ .key = "visible", .value = "{\"page\":\"1\",\"tenant\":\"a\",\"band\":7,\"_embeddings\":{\"vec\":[1,0]}}" },
+                .{ .key = "foreign", .value = "{\"page\":\"2\",\"tenant\":\"b\",\"band\":7,\"_embeddings\":{\"vec\":[0,1]}}" },
+                .{ .key = "excluded", .value = "{\"page\":\"3\",\"tenant\":\"a\",\"band\":2,\"_embeddings\":{\"vec\":[0,1]}}" },
+            },
+            .sync_level = .full_index,
+        });
+    }
+    var db = try DB.openOwned(a, tmp.path(), .{
+        .resource_manager = &resources,
+        .open_mode = .query_readonly,
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .prefer_existing_identity_namespace = true,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.closeOwned();
+    var result = try db.searchWithDenseProfile(a, .{
+        .index_name = "vec",
+        .primary_text_index_name = "text",
+        .filter_query_json =
+        \\{"conjuncts":[{"term":{"tenant":"a"}},{"numeric_range":{"field":"band","min":7,"max":7,"inclusive_min":true,"inclusive_max":true}}]}
+        ,
+        .fields = &.{"page"},
+        .include_all_fields = false,
+        .profile = true,
+        .dense = .{ .vector = &.{ 0, 1 }, .k = 3 },
+        .limit = 3,
+    });
+    defer result.result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.result.hits.len);
+    try std.testing.expectEqualStrings("visible", result.result.hits[0].id);
+}
+
 test "passage replacement distinguishes a prior primary acknowledgement from a searchable seed" {
     try checkScopedReplacementLag("vec", "text");
 }
@@ -129317,7 +129490,25 @@ test "passage replay inventory distinguishes absent reservations from unrelated 
     try std.testing.expectError(error.IncompleteForegroundReplay, PassageReplayInventory.inspect(&db, start, last, &.{ last, last }));
 }
 
+test "certified subgroup training from pinned source WAL survives reopen" {
+    if (!platform.env.getenvBool("ANTFLY_EXPERIMENT_SUBGROUPS_8") or
+        !platform.env.getenvBool("ANTFLY_EXPERIMENT_CERTIFIED_SUBGROUPS")) return error.SkipZigTest;
+    var dir = try TestDirectory.init("passage-subgroups");
+    defer dir.cleanup();
+    try @import("passage_pressure.zig").checkSubgroupPublication(DB, dir.path());
+}
+
+test "dense search route flags reach external batches and filtered exact scoring after reopen" {
+    var dir = try TestDirectory.init("passage-routing");
+    defer dir.cleanup();
+    try @import("passage_pressure.zig").checkAdaptiveRouting(DB, dir.path());
+}
+
 test "fixed-size post-ingest memory cycles" {
+    const retained = @import("retained_pressure.zig");
+    try retained.checkPages();
+    if (platform.env.getenv("ANTFLY_BENCH_RETAINED_SHARD")) |path|
+        return retained.run(DB, path);
     var dir = try TestDirectory.init("memory-cycles");
     defer dir.cleanup();
     try @import("memory_cycles.zig").run(DB, dir.path());
@@ -154427,6 +154618,49 @@ test "db document SQL exact count uses the pinned unfiltered range only" {
     var page = try legacy.next(a, 1);
     defer page.deinit();
     try std.testing.expectEqualStrings("a", page.rows[0].id);
+}
+
+test "lifetime pressure owned count agrees with physical rows through legacy fallback and reopen" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("db");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    const options = OpenOptions{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } };
+    {
+        var db = try DB.open(a, std.mem.span(path), options);
+        defer db.close();
+        try std.testing.expectEqual(@as(u64, 0), try db.primaryDocCountWithCounter(.api));
+        try db.batch(.{ .writes = &.{
+            .{ .key = "a", .value = "{}" },
+            .{ .key = "b", .value = "{}" },
+        } });
+        try std.testing.expectEqual(@as(u64, 2), try db.primaryDocCountWithCounter(.api));
+        try db.batch(.{ .writes = &.{.{ .key = "b", .value = "{\"n\":2}" }} });
+        try db.batch(.{ .deletes = &.{"a"} });
+        try std.testing.expectEqual(@as(u64, 1), try db.primaryDocCountWithCounter(.api));
+        try db.sync(true);
+    }
+    var db = try DB.open(a, std.mem.span(path), options);
+    defer db.close();
+    try std.testing.expectEqual(try db.scanPrimaryDocCount(db.core.byteRange()), try db.primaryDocCountWithCounter(.api));
+    try std.testing.expectEqual(@as(u64, 1), (try db.currentRangeCounter()).hit);
+    for ([_][]const u8{ merge_state_mod.key, merge_state_mod.legacy_key }, [_]count_trace.Reason{ .merge, .legacy_merge }) |key, reason| {
+        try db.core.store.put(key, "staging");
+        try std.testing.expectEqual(reason, (try db.currentRangeCounter()).fallback);
+        try std.testing.expectEqual(@as(u64, 1), try db.primaryDocCountWithCounter(.api));
+        try db.core.store.delete(key);
+    }
+    const other = try range_state_mod.encodeRangeAlloc(a, .{ .start = "c", .end = "" });
+    defer a.free(other);
+    try db.core.store.put(range_state_mod.range_key, other);
+    try std.testing.expectEqual(count_trace.Reason.different_range, (try db.currentRangeCounter()).fallback);
+    try db.core.store.delete(range_state_mod.range_key);
+    try db.core.store.put(&internal_keys.range_document_count_key, "bad");
+    try std.testing.expectError(error.InvalidRangeDocumentCount, db.primaryDocCountWithCounter(.api));
+    try db.core.store.delete(&internal_keys.range_document_count_key);
+    try std.testing.expectEqual(count_trace.Reason.missing, (try db.currentRangeCounter()).fallback);
+    try std.testing.expectEqual(@as(u64, 1), try db.primaryDocCountWithCounter(.api));
 }
 
 test "db range cardinality remains exact across mutations and reopen" {

@@ -18,6 +18,7 @@
 import argparse
 import json
 import math
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -32,7 +33,7 @@ def metric(row, name, *, floating=False):
     return value
 
 
-def transition_io(lines, maintenance=None):
+def transition_io(lines, maintenance=None, ordinals=None):
     """Read only allowlisted numeric fields and stop before the process restart."""
     # The original driver's idle-io.json is the query repeat after five quiet
     # minutes. Only its transition samples bracket the actual quiet period.
@@ -91,7 +92,98 @@ def transition_io(lines, maintenance=None):
         windows[name] = values
     if maintenance is not None:
         windows["maintenance"] = maintenance_summary(maintenance, bounds)
+    if ordinals is not None:
+        windows["ordinals"] = ordinal_summary(ordinals, bounds)
     return windows
+
+
+def ordinal_summary(lines, bounds):
+    """Group completed scans by phase. Slot state and proof changes can overlap."""
+    result = {}
+    reasons = ("hit", "empty", "busy", "different_source", "conflict", "incomplete")
+    for line in lines:
+        marker = "ordinal_io {"
+        if marker not in line:
+            continue
+        row = json.loads("{" + line.split(marker, 1)[1])
+        end = metric(row, "end_unix_ns")
+        requested = metric(row, "requested")
+        changed = row["proof_changed"]
+        aligned = row["aligned"]
+        if (
+            not end
+            or not requested
+            or type(aligned) is not bool
+            or (changed is not None and type(changed) is not bool)
+        ):
+            raise ValueError("invalid ordinal scan")
+        positions = row["positions"]
+        if positions is None and (aligned or changed is not None):
+            raise ValueError("uncached ordinal scan has a proof")
+        stats = {
+            k: metric(positions, k) if positions is not None else 0 for k in reasons
+        }
+        hits = metric(row, "hits")
+        partial = metric(row, "partial")
+        ranges = metric(row, "ranges")
+        bypass = requested - sum(stats.values())
+        if (
+            bypass < 0
+            or hits != stats["hit"] + partial
+            # Another caller can fill an empty or conflicting slot between
+            # the initial lookup and the partial recovery pass.
+            or partial > requested - bypass - stats["hit"]
+            or hits + ranges > requested
+        ):
+            raise ValueError("inconsistent ordinal coverage")
+        phase = next(
+            (name for name, (lo, hi) in bounds.items() if lo <= end < hi), "outside"
+        )
+        proof = "unknown" if changed is None else "changed" if changed else "same"
+        group = result.setdefault(phase, {}).setdefault(proof, {})
+        stats.update(
+            scans=1,
+            requested=requested,
+            bypass=bypass,
+            hits=hits,
+            partial=partial,
+            ranges=ranges,
+            aligned_scans=int(aligned),
+        )
+        for key, count in stats.items():
+            group[key] = group.get(key, 0) + count
+    if not result:
+        raise ValueError("no ordinal events recorded")
+    return result
+
+
+def add_lsm_detail(group, event):
+    detail = event["lsm"]
+    work = detail.get("work")
+    if work not in (
+        "cleanup",
+        "manifest",
+        "wal",
+        "reconcile",
+        "bulk",
+        "flush",
+        "compaction",
+    ):
+        raise ValueError("unknown LSM maintenance work")
+    part = group.setdefault("by_work", {}).setdefault(work, {"operations": 0})
+    part["operations"] += 1
+    for key in ("thread_read_bytes", "thread_written_bytes", "major_faults"):
+        part[key] = part.get(key, 0) + metric(event, key)
+    # Process gauges can overlap across workers. Retain the largest observed
+    # change within one span, never a sum over simultaneous intervals.
+    for key in ("anonymous", "charged", "cache", "scratch"):
+        if key not in detail["before"] or key not in detail["after"]:
+            continue
+        delta = metric(detail["after"], key) - metric(detail["before"], key)
+        gauge = part.setdefault(key, dict(samples=0, min_delta=delta, max_delta=delta))
+        gauge["samples"] += 1
+        gauge["min_delta"] = min(gauge["min_delta"], delta)
+        gauge["max_delta"] = max(gauge["max_delta"], delta)
 
 
 def maintenance_summary(lines, bounds):
@@ -141,15 +233,65 @@ def maintenance_summary(lines, bounds):
         group["operations"] += 1
         for key in ("thread_read_bytes", "thread_written_bytes", "major_faults"):
             group[key] = group.get(key, 0) + metric(event, key)
+        if kind == "lsm" and "lsm" in event:
+            add_lsm_detail(group, event)
     if not seen:
         raise ValueError("no maintenance I/O events recorded")
     return groups
 
 
-def verify_intervals(events, truth, queries):
+def catchup_summary(events, bounds):
+    """Summarize long stages. Workers can overlap each other and client waits."""
+    result = {}
+    first, last = (
+        ("recovery", "recovery") if "recovery" in bounds else ("update", "full_index")
+    )
+    for event in events:
+        kind, stage = event.get("kind"), event.get("stage")
+        if kind == "client":
+            valid = stage in ("targets", "enrichment", "derived", "repair", "merge")
+        elif kind == "dense_batch":
+            valid = stage in (
+                "collect",
+                "validate",
+                "documents",
+                "embeddings",
+                "coverage",
+                "finish",
+            )
+        elif kind == "bookkeeping":
+            valid = stage in ("markers", "counters", "mappings", "commit", "cache")
+        else:
+            valid = kind in ("dense_vector", "full_text") and stage in (
+                "prepare",
+                "apply",
+                "publish",
+            )
+        begin = metric(event, "start_unix_ns")
+        end = metric(event, "end_unix_ns")
+        if not valid or not begin or end <= begin:
+            raise ValueError("invalid catch-up stage")
+        if end <= bounds[first][0] or begin >= bounds[last][1]:
+            continue
+        phase = next(
+            (name for name, (a, b) in bounds.items() if a <= begin and end <= b),
+            "crossing",
+        )
+        group = result.setdefault(phase, {}).setdefault(
+            f"{kind}.{stage}", {"count": 0, "wall_ns": 0, "max_ns": 0}
+        )
+        group["count"] += 1
+        group["wall_ns"] += end - begin
+        group["max_ns"] = max(group["max_ns"], end - begin)
+        for key in ("thread_cpu_us", "thread_read_bytes", "thread_written_bytes"):
+            group[key] = group.get(key, 0) + metric(event, key)
+    return result
+
+
+def verify_intervals(events, truth, queries, *, progress=None, stages=()):
     # Old binaries do not report these. Never substitute a query interval
     # for missing maintenance or idle counters.
-    if not events and not truth:
+    if not events and not truth and progress is None and not stages:
         return {}
     phases = (
         "indexed",
@@ -160,6 +302,12 @@ def verify_intervals(events, truth, queries):
         "reopened",
         "warm",
     )
+    if progress is not None or stages:
+        prefix = tuple(item.get("phase") for item in progress or ())
+        if prefix not in (("update", "ack_sample", "full_index"), ("recovery",)):
+            raise ValueError("incomplete catch-up intervals")
+        events = [*progress, *events]
+        phases = (*prefix, *phases)
     if tuple(item.get("phase") for item in events) != phases or len(truth) != 1:
         raise ValueError("incomplete I/O intervals or exhaustive reference")
     result = {}
@@ -193,7 +341,14 @@ def verify_intervals(events, truth, queries):
         or hits > total
     ):
         raise ValueError("invalid exhaustive reference")
-    return {"intervals": result, "recall_at_10": hits / total}
+    summary = {"intervals": result, "recall_at_10": hits / total}
+    if progress:
+        bounds = {
+            item["phase"]: (item["start_unix_ns"], item["end_unix_ns"])
+            for item in progress
+        }
+        summary["catchup_stages"] = catchup_summary(stages, bounds)
+    return summary
 
 
 if __name__ == "__main__":
@@ -202,11 +357,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--maintenance", type=Path, help="Worker log on the same Unix clock"
     )
+    parser.add_argument(
+        "--ordinals", type=Path, help="ANTFLY_BENCH_ORDINAL_IO log on the same clock"
+    )
     args = parser.parse_args()
-    with args.timeline.open() as source:
-        if args.maintenance:
-            with args.maintenance.open() as log:
-                result = transition_io(source, log)
-        else:
-            result = transition_io(source)
+    with args.timeline.open() as source, ExitStack() as stack:
+        maintenance = (
+            stack.enter_context(args.maintenance.open()) if args.maintenance else None
+        )
+        ordinals = stack.enter_context(args.ordinals.open()) if args.ordinals else None
+        result = transition_io(source, maintenance, ordinals)
         print(json.dumps(result, allow_nan=False))

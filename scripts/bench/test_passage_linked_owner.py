@@ -18,6 +18,7 @@ import unittest
 
 from passage_linked_owner import (
     CLOSE_MILESTONES,
+    OWNER_STAGES,
     SCOPES,
     checked_stop,
     ordered_ids,
@@ -52,6 +53,177 @@ def metrics():
 
 
 class LinkedOwnerTest(unittest.TestCase):
+    def test_cache_slabs_require_independent_unprofiled_restart(self):
+        import io
+        import tempfile
+        from unittest.mock import patch
+
+        import passage_linked_owner as linked
+
+        with tempfile.NamedTemporaryFile() as binary:
+            common = ["bench", binary.name, "--cache-slabs", "--verify-restart"]
+            for invalid in [
+                ["--unprofiled"],
+                ["--tenant-lifecycle"],
+                ["--unprofiled", "--paper-io", "--legacy-close-trace"],
+                ["--unprofiled", "--paper-io", "--owner-slabs"],
+            ]:
+                with (
+                    patch("sys.argv", common + invalid),
+                    patch("sys.stderr", new_callable=io.StringIO),
+                    self.assertRaises(SystemExit),
+                ):
+                    linked.main()
+            for mode in ("--paper-io", "--tenant-lifecycle"):
+                with (
+                    patch("sys.argv", common + ["--unprofiled", mode]),
+                    patch.object(linked, "run", return_value={}) as execute,
+                    patch("sys.stdout", new_callable=io.StringIO) as output,
+                ):
+                    linked.main()
+                    execute.assert_called_once()
+                    result = json.loads(output.getvalue())
+                    self.assertTrue(result["cache_slabs"])
+                    self.assertFalse(
+                        result["owner_slabs"] or result["allocation_probe"]
+                    )
+
+    def test_legacy_receipt_cannot_certify_shared_owner_teardown(self):
+        import io
+        import tempfile
+        from unittest.mock import patch
+
+        import passage_linked_owner as linked
+
+        with tempfile.NamedTemporaryFile() as binary:
+            args = [
+                "bench",
+                binary.name,
+                "--paper-io",
+                "--verify-restart",
+                "--unprofiled",
+            ]
+            for legacy in (False, True):
+                argv = args + (["--legacy-close-trace"] if legacy else [])
+                with (
+                    patch("sys.argv", argv),
+                    patch.object(linked, "run", return_value={}) as execute,
+                    patch("sys.stdout", new_callable=io.StringIO) as output,
+                ):
+                    linked.main()
+                    execute.assert_called_once()
+                    self.assertTrue(execute.call_args.args[1])
+                    receipt = json.loads(output.getvalue())
+                    self.assertIs(receipt["owner_close_checked"], not legacy)
+
+    def test_invalid_owner_proof_request_leaves_server_running(self):
+        from unittest.mock import Mock
+
+        docker = Mock()
+        with self.assertRaisesRegex(ValueError, "requires close tracing"):
+            checked_stop(docker, "subject", "test", owner_slabs=True)
+        docker.assert_not_called()
+
+    def test_shutdown_catches_failures_after_both_databases_close(self):
+        events = [
+            f"antfly_close phase={stage} at_ns=7 close_id={i}"
+            for i in (1, 2)
+            for stage in CLOSE_MILESTONES
+        ]
+        state = {
+            "Status": "exited",
+            "ExitCode": 0,
+            "OOMKilled": False,
+            "StartedAt": "new",
+        }
+
+        def docker(*args, **kwargs):
+            if args[0] == "inspect":
+                return json.dumps(state)
+            if args[0] == "logs":
+                return "\n".join(events + extra)
+
+        def verify(slabs):
+            checked_stop(
+                docker, "subject", "ingestion", profile=True, owner_slabs=slabs
+            )
+
+        def owner(i):
+            return [f"antfly_owner_close stage={s} sequence={i}" for s in OWNER_STAGES]
+
+        extra = []
+        with self.assertRaisesRegex(RuntimeError, "incomplete owner"):
+            verify(False)
+        extra = owner(4)
+        verify(False)
+        with self.assertRaisesRegex(RuntimeError, "incomplete owner"):
+            verify(True)
+        extra.insert(-2, "antfly_owner_slabs remaining_bytes=0 sequence=4")
+        verify(True)
+        with self.assertRaisesRegex(RuntimeError, "incomplete owner"):
+            verify(False)
+
+        def check_construction(phase="ingestion", storage=False):
+            return checked_stop(
+                docker,
+                "subject",
+                phase,
+                profile=True,
+                owner_slabs=True,
+                construction=not storage,
+                storage=storage,
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "mismatched"):
+            check_construction()
+        extra.insert(
+            -3, "antfly_owner_construction peak_bytes=0 pool_misses=0 sequence=4"
+        )
+        with self.assertRaisesRegex(RuntimeError, "unused"):
+            check_construction()
+        self.assertEqual(
+            check_construction("recovery 1")["largest_owner_peak_bytes"], 0
+        )
+        extra[-4] = (
+            "antfly_owner_construction peak_bytes=1073741824 pool_misses=0 sequence=4"
+        )
+        with self.assertRaisesRegex(RuntimeError, "invalid construction"):
+            check_construction()
+        self.assertEqual(
+            check_construction(storage=True)["largest_owner_peak_bytes"], 2**30
+        )
+        extra[-4] = "antfly_owner_construction peak_bytes=9999 pool_misses=0 sequence=4"
+        with self.assertRaisesRegex(RuntimeError, "invalid construction"):
+            check_construction()
+        extra[-4] = (
+            "antfly_owner_construction peak_bytes=32768 pool_misses=3 sequence=4"
+        )
+        self.assertEqual(
+            check_construction(), {"largest_owner_peak_bytes": 32768, "pool_misses": 3}
+        )
+        with self.assertRaisesRegex(RuntimeError, "unexpected"):
+            verify(True)
+        extra[-4] = (
+            "antfly_owner_construction peak_bytes=32768 pool_misses=3 sequence=5"
+        )
+        with self.assertRaisesRegex(RuntimeError, "mismatched"):
+            check_construction()
+        extra.pop(-4)
+        extra[-3] = "antfly_owner_slabs remaining_bytes=131072 sequence=4"
+        with self.assertRaisesRegex(RuntimeError, "131072"):
+            verify(True)
+        extra = owner(4) + owner(5)[:-3]
+        with self.assertRaisesRegex(RuntimeError, "incomplete owner"):
+            verify(False)
+        state["ExitCode"] = 139
+        extra += [
+            "unrelated private output",
+            "antfly_owner_close stage=private sequence=7",
+        ]
+        with self.assertRaisesRegex(RuntimeError, "139.*caches") as err:
+            verify(False)
+        self.assertNotIn("private", str(err.exception))
+
     def test_shutdown_progress_separates_owners_and_redacts_other_events(self):
         def docker(*args, **kwargs):
             if args[0] == "inspect":

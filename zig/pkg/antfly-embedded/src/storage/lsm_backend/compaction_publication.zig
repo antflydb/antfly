@@ -297,7 +297,19 @@ pub const Job = struct {
             backend.obsolete_paths.tree.root != self.base_obsolete.tree.root) return error.CompactionPlanningStale;
         var credit = try backend.admitCompactionMetadataBytes(self.wire);
         defer credit.release();
+        // Capture only after the final rebase and publication check, under
+        // the same lock as the swap. A flush during the build must fence
+        // the old proof. Preserve only ordinary key/value merges, never
+        // split or GC work. All other publications clear inherited_prefix.
+        const manager = backend.options.resource_manager;
+        const inherit = !self.plan.tombstone_gc and !self.plan.split_gc and
+            manager != null and manager.?.ordinal_compaction;
+        const prefix = if (!inherit) null else if (backend.read_version) |v|
+            v.prefixIdentity()
+        else
+            backend.inherited_prefix;
         try backend.publishRunVersionLocked(self.store, self.directory);
+        backend.inherited_prefix = prefix;
         std.mem.swap(Ledger, &backend.obsolete_paths, &self.obsolete);
         self.published = true;
         credit.commit();
@@ -409,6 +421,10 @@ const TestFixture = struct {
         try append(&backend, 3, 1, "z");
         try obsolete(&backend, "prior.sst");
         const directory = try backend.planningDirectory();
+        // The rebase case publishes another run while the merge is in flight.
+        // Populate an actual proof before and after that unrelated flush.
+        manager.ordinal_compaction = variant == 1;
+        const original = if (variant == 1) (try backend.createReadVersionFromDirectory()).prefixIdentity().? else null;
         const handles = [_]Directory.Handle{ directory.at(0), directory.at(1) };
         const plan = Plan{ .source_level = 0, .source_start = 0, .source_len = 2, .target_start = 2, .target_len = 0, .output_level = 1, .input_handles = &handles, .complete_coverage = true };
         var outputs: std.ArrayListUnmanaged(Run) = .empty;
@@ -499,7 +515,12 @@ const TestFixture = struct {
             try std.testing.expect(!backend.obsolete_paths.contains("publication-1.sst"));
             return;
         }
+        const rebased = if (variant == 1) (try backend.createReadVersionFromDirectory()).prefixIdentity().? else null;
         try job.publishLocked(&backend, 2048, 0);
+        if (original) |prior| {
+            try std.testing.expect(!std.meta.eql(prior, rebased.?));
+            try std.testing.expectEqualDeep(rebased, backend.inherited_prefix);
+        }
         try std.testing.expectEqual(@as(usize, if (variant == 1) 3 else 2), backend.runs.count());
         try std.testing.expect(backend.run_directory.?.byId(10) != null);
         try std.testing.expect(backend.run_directory.?.byId(1) == null);
@@ -516,6 +537,10 @@ const TestFixture = struct {
 
 test "compaction publication stages and rebases all roots and cleans every allocation failure" {
     for (0..6) |variant| try std.testing.checkAllAllocationFailures(std.testing.allocator, TestFixture.check, .{variant});
+}
+
+test "persisted merge carries the final rebased prefix proof and fences the original" {
+    try TestFixture.check(std.testing.allocator, 1);
 }
 
 test "lsm publication snapshot rejects an unpaired writer root" {

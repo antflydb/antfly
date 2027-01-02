@@ -2558,10 +2558,12 @@ traffic from 12 KiB at 4 KiB to 512 KiB at 256 KiB.
 
 #### Generation-scoped ordered read path
 
-Linux enables ordered reads by default for mapped generations supporting
-positional reads. Set `ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=0`
-before opening the generation for the original control or to isolate other
-posting experiments. Omit both `ANTFLY_BENCH_DB_ORDERED_READS`
+Linux uses mapped base posting reads by default. To restore ordered reads,
+set `ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=1` before opening a mapped
+generation that supports positional reads. The selected and adaptive
+posting experiments also request ordered reads unless explicitly disabled
+with `ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=0`. Refill of evicted
+postings remains independent. Omit both `ANTFLY_BENCH_DB_ORDERED_READS`
 and `ANTFLY_BENCH_DB_POSTING_LIMIT` for production behavior.
 Posting format and refinement and reranking decisions are unchanged.
 
@@ -6697,7 +6699,8 @@ in 8.214–9.363 s. Warm p95 stayed below 29 ms. These differences
 measure variability on the bypass path. Across both workloads the
 72 cold and 72 warm results matched their respective scoped oracles.
 
-Use the 1 MiB maximum on Linux for adjacent selected cold ranges.
+With ordered reads enabled on Linux, use the 1 MiB maximum for adjacent
+selected cold ranges.
 The buffer starts at 256 KiB for short ranges and is released before
 growth. Eight simultaneous buffers bound process scratch to 8 MiB.
 Sparse and already verified slots retain their existing paths.

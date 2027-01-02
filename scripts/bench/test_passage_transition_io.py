@@ -16,10 +16,82 @@
 import json
 import unittest
 
-from passage_transition_io import maintenance_summary, transition_io, verify_intervals
+from passage_transition_io import (
+    maintenance_summary,
+    ordinal_summary,
+    transition_io,
+    verify_intervals,
+)
 
 
 class PhaseTests(unittest.TestCase):
+    def test_ordinal_misses_and_changed_proofs_are_independent(self):
+        def event(**changes):
+            row = dict(
+                end_unix_ns=4,
+                requested=10,
+                aligned=True,
+                proof_changed=True,
+                positions=dict(
+                    hit=1, empty=3, busy=0, different_source=0, conflict=0, incomplete=5
+                ),
+                hits=4,
+                partial=3,
+                ranges=1,
+                private_key="never return this",
+            )
+            row.update(changes)
+            return "test prefix ordinal_io " + json.dumps(row)
+
+        bounds = {"dense": (1, 5)}
+        result = ordinal_summary(
+            [event(), event(proof_changed=False), event(end_unix_ns=5)], bounds
+        )
+        self.assertNotIn("private_key", str(result))
+        raced = ordinal_summary([event(partial=6, hits=7)], bounds)
+        self.assertEqual(raced["dense"]["changed"]["hits"], 7)
+        self.assertEqual(result["dense"]["changed"]["empty"], 3)
+        self.assertEqual(result["dense"]["same"]["hits"], 4)
+        self.assertEqual(result["outside"]["changed"]["bypass"], 1)
+        for bad in (
+            dict(hits=5),
+            dict(requested=8),
+            dict(ranges=9),
+            dict(proof_changed=1),
+            dict(positions=None),
+        ):
+            with self.assertRaises(ValueError):
+                ordinal_summary([event(**bad)], bounds)
+
+    def test_lsm_paths_do_not_double_count_shared_memory_or_device_bytes(self):
+        def sample(a, b):
+            return "maintenance_io " + json.dumps(
+                dict(
+                    kind="lsm",
+                    start_unix_ns=3,
+                    end_unix_ns=9,
+                    thread_read_bytes=123,
+                    thread_written_bytes=1,
+                    major_faults=0,
+                    lsm=dict(work="compaction", before=a, after=b),
+                )
+            )
+
+        events = [
+            sample(dict(anonymous=1), dict(anonymous=9, cache=4)),
+            sample(dict(anonymous=3), dict(anonymous=1)),
+        ]
+        data = maintenance_summary(events, {"quiet": (1, 10)})["quiet"]["lsm"]
+        self.assertEqual(data["thread_read_bytes"], 246)
+        work = data["by_work"]["compaction"]
+        self.assertEqual(work["thread_read_bytes"], 246)
+        self.assertEqual(work["anonymous"], dict(samples=2, min_delta=-2, max_delta=8))
+        self.assertNotIn("cache", work)
+        with self.assertRaises(ValueError):
+            maintenance_summary(
+                [events[0].replace("compaction", "unknown")], {"quiet": (1, 10)}
+            )
+
     def test_whole_operations_and_crossing_are_disjoint(self):
         def event(begin, end, kind="lsm"):
             return "worker maintenance_io " + json.dumps(
@@ -130,6 +202,36 @@ class PhaseTests(unittest.TestCase):
         self.assertNotIn("ignore", json.dumps(observed))
         self.assertNotIn("post_idle_search", observed["maintenance"])
 
+    def test_nested_catchup_counters_stay_separate(self):
+        from passage_transition_io import catchup_summary
+
+        rows = [
+            {
+                "kind": kind,
+                "stage": stage,
+                "start_unix_ns": begin,
+                "end_unix_ns": end,
+                "thread_read_bytes": 512,
+                "thread_written_bytes": 0,
+                "thread_cpu_us": 1,
+            }
+            for kind, stage, begin, end in [
+                ("dense_vector", "apply", 110, 185),
+                ("dense_batch", "coverage", 112, 180),
+                ("bookkeeping", "markers", 115, 150),
+                ("bookkeeping", "markers", 155, 160),
+                ("bookkeeping", "markers", 205, 220),
+            ]
+        ]
+        result = catchup_summary(rows, {"update": (1, 99), "full_index": (100, 200)})
+        self.assertEqual(result["full_index"]["dense_vector.apply"]["wall_ns"], 75)
+        self.assertEqual(result["full_index"]["dense_batch.coverage"]["wall_ns"], 68)
+        markers = result["full_index"]["bookkeeping.markers"]
+        self.assertEqual(markers["count"], 2)
+        self.assertEqual(markers["wall_ns"], 40)
+        self.assertEqual(markers["max_ns"], 35)
+        self.assertEqual(markers["thread_read_bytes"], 1024)
+
     def test_interval_gate_requires_complete_comparable_device_and_truth(self):
         rows = [
             {
@@ -157,6 +259,51 @@ class PhaseTests(unittest.TestCase):
         result = verify_intervals(rows, truth, 4)
         self.assertEqual(result["recall_at_10"], 27 / 40)
         self.assertIn("post_idle_search", result["intervals"])
+        progress = [
+            dict(rows[0], phase=name, start_unix_ns=t, end_unix_ns=t + 20)
+            for name, t in zip(("update", "ack_sample", "full_index"), (10, 40, 70))
+        ]
+        stage = {
+            "kind": "dense_vector",
+            "stage": "apply",
+            "start_unix_ns": 24,
+            "end_unix_ns": 80,
+            "thread_read_bytes": 512,
+            "thread_written_bytes": 1024,
+            "thread_cpu_us": 2,
+            "extra": "private",
+        }
+        wait = dict(stage, kind="client", stage="derived", start_unix_ns=71)
+        recovery = dict(progress[0], phase="recovery", end_unix_ns=90)
+        recovered = verify_intervals(
+            rows, truth, 4, progress=[recovery], stages=[stage]
+        )
+        self.assertNotIn("update", recovered["intervals"])
+        self.assertEqual(
+            recovered["catchup_stages"]["recovery"]["dense_vector.apply"]["wall_ns"],
+            56,
+        )
+        with self.assertRaises(ValueError):
+            verify_intervals(rows, truth, 4, progress=[recovery, *progress])
+        seen = verify_intervals(
+            rows, truth, 4, progress=progress, stages=[stage, wait]
+        )["catchup_stages"]
+        self.assertEqual(
+            seen["crossing"]["dense_vector.apply"]["thread_read_bytes"], 512
+        )
+        self.assertEqual(seen["full_index"]["client.derived"]["wall_ns"], 9)
+        self.assertNotIn("private", json.dumps(seen))
+        for bad in (
+            [],
+            progress[1:],
+            progress[::-1],
+            [*progress[:2], dict(progress[2], end_unix_ns=101)],
+        ):
+            with self.assertRaises(ValueError):
+                verify_intervals(rows, truth, 4, progress=bad)
+        for bad in (dict(stage, stage="private"), dict(stage, thread_cpu_us=-1)):
+            with self.assertRaises(ValueError):
+                verify_intervals(rows, truth, 4, progress=progress, stages=[bad])
         for invalid in [rows[:-1], rows[1:], rows + rows]:
             with self.assertRaises(ValueError):
                 verify_intervals(invalid, truth, 4)

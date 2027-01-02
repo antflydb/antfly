@@ -20,6 +20,30 @@ const std = @import("std");
 /// report independently. These are charged bytes, not device request counts.
 pub const Maintenance = struct {
     const platform = @import("antfly_platform");
+    const Manager = @import("resource_manager.zig").ResourceManager;
+    /// Label the selected branch of the outer step. It can include mandatory
+    /// pressure relief and publication. Never add a second, nested I/O span.
+    pub const Work = enum { cleanup, manifest, wal, reconcile, bulk, flush, compaction };
+    const Memory = struct {
+        anonymous: ?u64 = null,
+        charged: ?u64 = null,
+        cache: ?u64 = null,
+        scratch: ?u64 = null,
+
+        fn sample(manager: ?*Manager) Memory {
+            const proc = platform.process_memory.snapshot();
+            var result: Memory = .{ .anonymous = if (proc.available) proc.anonymous_bytes else null };
+            const m = manager orelse return result;
+            if (!m.mutex.tryLock()) return result;
+            defer m.mutex.unlock();
+            result.charged = m.memory.used_bytes;
+            const Slice = @import("resource_manager.zig").Slice;
+            result.cache = m.slices[@backingInt(Slice.lsm_block_table_cache)].used_bytes;
+            result.scratch = m.lifetimes.current.load(.monotonic);
+            return result;
+        }
+    };
+    const Detail = struct { work: Work = .cleanup, before: Memory, after: Memory = .{} };
     const Kind = enum { posting_checkpoint, posting_rebase, vector_checkpoint, text_merge, lsm, source, posting_refresh };
     const Counters = struct {
         reads: u64,
@@ -41,6 +65,21 @@ pub const Maintenance = struct {
     kind: Kind,
     before: Counters,
     start_unix_ns: u64,
+    manager: ?*Manager = null,
+    lsm: ?Detail = null,
+
+    pub fn beginLsm(manager: ?*Manager) ?Maintenance {
+        var trace = begin(.lsm) orelse return null;
+        trace.manager = manager;
+        trace.lsm = .{ .before = Memory.sample(manager) };
+        trace.before = Counters.capture();
+        trace.start_unix_ns = platform.time.realtimeNs();
+        return trace;
+    }
+
+    pub fn select(trace: *?Maintenance, work: Work) void {
+        if (trace.*) |*t| t.lsm.?.work = work;
+    }
 
     pub fn begin(kind: Kind) ?Maintenance {
         if (comptime @import("builtin").os.tag != .linux) return null;
@@ -56,14 +95,17 @@ pub const Maintenance = struct {
         const now = Counters.capture();
         const end = platform.time.realtimeNs();
         if (std.meta.eql(self.before, now)) return;
+        var lsm = self.lsm;
+        if (lsm) |*detail| detail.after = Memory.sample(self.manager);
         std.debug.print("maintenance_io {f}\n", .{std.json.fmt(.{
             .kind = @tagName(self.kind),
+            .lsm = lsm,
             .start_unix_ns = self.start_unix_ns,
             .end_unix_ns = end,
             .thread_read_bytes = now.reads -| self.before.reads,
             .thread_written_bytes = now.writes -| self.before.writes,
             .major_faults = now.faults -| self.before.faults,
-        }, .{})});
+        }, .{ .emit_null_optional_fields = false })});
     }
 };
 
@@ -111,6 +153,284 @@ pub const RestartTrace = struct {
         });
         self.previous = current;
         self.start_ns = platform.time.monotonicNs();
+    }
+};
+
+/// Long synchronous stages only. Worker spans overlap client waits, so
+/// report their own thread counters separately from the cgroup intervals.
+pub const CatchUp = struct {
+    const platform = @import("antfly_platform");
+    const supported = @import("builtin").is_test and @import("builtin").os.tag == .linux;
+    threadlocal var enabled: ?bool = null;
+    start_ns: u64,
+    cpu_us: u64,
+    read_blocks: u64,
+    write_blocks: u64,
+
+    pub fn begin() ?CatchUp {
+        if (comptime !supported) return null;
+        if (enabled == null) enabled = platform.env.getenvBool("ANTFLY_BENCH_CATCHUP_IO");
+        if (!enabled.?) return null;
+        const ru = std.posix.getrusage(std.os.linux.rusage.THREAD);
+        return .{
+            .start_ns = platform.time.realtimeNs(),
+            .cpu_us = @intCast((ru.utime.sec + ru.stime.sec) * 1_000_000 + ru.utime.usec + ru.stime.usec),
+            .read_blocks = @intCast(ru.inblock),
+            .write_blocks = @intCast(ru.oublock),
+        };
+    }
+
+    pub fn mark(self: *CatchUp, kind: []const u8, comptime stage: []const u8) void {
+        if (comptime !supported) return;
+        const end = begin() orelse return;
+        defer self.* = end;
+        if (end.start_ns -| self.start_ns < 50 * std.time.ns_per_ms) return;
+        std.debug.print("memory_catchup_stage {f}\n", .{std.json.fmt(.{
+            .kind = kind,
+            .stage = stage,
+            .start_unix_ns = self.start_ns,
+            .end_unix_ns = end.start_ns,
+            .thread_cpu_us = end.cpu_us -| self.cpu_us,
+            .thread_read_bytes = (end.read_blocks -| self.read_blocks) * 512,
+            .thread_written_bytes = (end.write_blocks -| self.write_blocks) * 512,
+        }, .{})});
+    }
+};
+
+/// Single-request Linux benchmark only. Partition the cgroup counters at
+/// synchronous call boundaries, including time waiting for read helpers.
+/// This identifies *when* I/O was charged, not which file issued each read.
+/// A reset or missing sample invalidates the measurement, never the search.
+pub const SearchIo = struct {
+    pub const Phase = enum { other, filter, primary_scan, mapping, traversal, centroid_load, scan_admission, ordered_postings, rerank, vector_location, payload, identity, projection };
+    const Bucket = struct {
+        spans: u64 = 0,
+        reads: u64 = 0,
+        bytes: u64 = 0,
+    };
+    pub const Totals = struct {
+        other: Bucket = .{},
+        filter: Bucket = .{},
+        primary_scan: Bucket = .{},
+        mapping: Bucket = .{},
+        traversal: Bucket = .{},
+        centroid_load: Bucket = .{},
+        scan_admission: Bucket = .{},
+        ordered_postings: Bucket = .{},
+        rerank: Bucket = .{},
+        vector_location: Bucket = .{},
+        payload: Bucket = .{},
+        identity: Bucket = .{},
+        projection: Bucket = .{},
+    };
+    const supported = @import("builtin").is_test and @import("builtin").os.tag == .linux;
+    threadlocal var active: ?*SearchIo = null;
+    const LeafStats = struct {
+        lookups: u64 = 0,
+        selected_calls: u64 = 0,
+        selected_bytes: u64 = 0,
+        charged_bytes: u64 = 0,
+        major_faults: u64 = 0,
+    };
+    // Do not read the cgroup file twice per leaf. The calling thread's
+    // inblock and major-fault counters cover acquisition through decode,
+    // excluding later scoring and work done by other threads. These overlap
+    // the stage totals and must never be added to device operations.
+    // Keep these timers separate from LeafStats to preserve the counters
+    // understood by older retained observers. A faulting span includes CPU
+    // and admission time too. It is not a measure of pure device wait.
+    pub const Acquisition = struct {
+        rows: u64 = 0,
+        cached: u64 = 0,
+        elapsed_ns: u64 = 0,
+        faulting: u64 = 0,
+        faulting_ns: u64 = 0,
+        longest_ns: u64 = 0,
+    };
+    const Lookup = struct {
+        dst: *LeafStats,
+        acquisition: *Acquisition,
+        start_ns: u64,
+        before: Maintenance.Counters,
+
+        pub fn recordView(self: @This(), rows: usize, cached: bool) void {
+            self.acquisition.rows += rows;
+            self.acquisition.cached += @intFromBool(cached);
+        }
+
+        pub fn recordRead(self: @This(), bytes: usize) void {
+            if (bytes == 0) return;
+            self.dst.selected_calls += 1;
+            self.dst.selected_bytes += bytes;
+        }
+
+        pub fn finish(self: @This()) void {
+            if (comptime !supported) return;
+            const elapsed = @import("antfly_platform").time.monotonicNs() -| self.start_ns;
+            self.recordEnd(elapsed, Maintenance.Counters.capture());
+        }
+
+        fn recordEnd(self: @This(), elapsed: u64, end: Maintenance.Counters) void {
+            const a = self.acquisition;
+            a.elapsed_ns += elapsed;
+            a.longest_ns = @max(a.longest_ns, elapsed);
+            if (end.faults > self.before.faults) {
+                a.faulting += 1;
+                a.faulting_ns += elapsed;
+            }
+            self.dst.lookups += 1;
+            self.dst.charged_bytes += end.reads -| self.before.reads;
+            self.dst.major_faults += end.faults -| self.before.faults;
+        }
+    };
+    pub fn beginLookup(singleton: bool) ?Lookup {
+        if (comptime !supported) return null;
+        const meter = active orelse return null;
+        if (!meter.measure_lookups) return null;
+        return .{
+            .dst = if (singleton) &meter.lookup_stats.singleton else &meter.lookup_stats.multi,
+            .before = Maintenance.Counters.capture(),
+            .acquisition = &meter.acquisition,
+            .start_ns = @import("antfly_platform").time.monotonicNs(),
+        };
+    }
+
+    pub const Routing = struct {
+        calls: u64 = 0,
+        elapsed_ns: u64 = 0,
+        major_faults: u64 = 0,
+        reads: u64 = 0,
+        bytes: u64 = 0,
+        advised_bytes: u64 = 0,
+    };
+
+    // A subinterval of traversal. Do not change the existing exclusive
+    // phase totals or add these counters to them.
+    const RoutingSpan = struct {
+        meter: *SearchIo,
+        before: Device,
+        faults: u64,
+        start: u64,
+
+        pub fn finish(self: @This()) void {
+            if (comptime !supported) return;
+            const elapsed = @import("antfly_platform").time.monotonicNs() -| self.start;
+            const faults = Maintenance.Counters.capture().faults;
+            const after = self.meter.routingDevice() orelse return;
+            const diff = after.difference(self.before) catch {
+                self.meter.invalid = true;
+                return;
+            };
+            const total = &self.meter.routing;
+            total.calls += 1;
+            total.elapsed_ns += elapsed;
+            total.major_faults += faults -| self.faults;
+            total.reads += diff.reads;
+            total.bytes += diff.bytes;
+        }
+    };
+
+    fn routingDevice(self: *SearchIo) ?Device {
+        const device = Device.sample() catch null;
+        if (device == null) self.invalid = true;
+        return device;
+    }
+
+    pub fn beginRouting() ?RoutingSpan {
+        if (comptime !supported) return null;
+        const meter = active orelse return null;
+        if (!meter.measure_lookups) return null;
+        return .{
+            .meter = meter,
+            .before = meter.routingDevice() orelse return null,
+            .faults = Maintenance.Counters.capture().faults,
+            .start = @import("antfly_platform").time.monotonicNs(),
+        };
+    }
+
+    pub fn noteCentroidAdvice(bytes: usize) void {
+        if (comptime !supported) return;
+        if (active) |meter| meter.routing.advised_bytes += bytes;
+    }
+
+    acquisition: Acquisition = .{},
+    routing: Routing = .{},
+    lookup_stats: struct { singleton: LeafStats = .{}, multi: LeafStats = .{} } = .{},
+    measure_lookups: bool = false,
+    last: Device,
+    current: Phase = .other,
+    totals: Totals = .{},
+    invalid: bool = false,
+
+    pub fn attach(self: *@This()) !void {
+        if (!supported or active != null) return error.UnsupportedSearchIo;
+        active = self;
+    }
+
+    pub fn detach(self: *@This()) void {
+        std.debug.assert(active == self);
+        active = null;
+    }
+
+    fn advance(self: *@This(), next: Phase, now: Device) !void {
+        const delta = try now.difference(self.last);
+        const bucket = switch (self.current) {
+            inline else => |tag| &@field(self.totals, @tagName(tag)),
+        };
+        bucket.spans += 1;
+        bucket.reads += delta.reads;
+        bucket.bytes += delta.bytes;
+        self.current = next;
+        self.last = now;
+    }
+
+    fn sample(self: *@This(), next: Phase) !void {
+        try self.advance(next, try Device.sample() orelse return error.MissingBenchmarkDevice);
+    }
+
+    pub fn enter(next: Phase) ?Phase {
+        if (comptime !supported) return null;
+        const self = active orelse return null;
+        if (self.invalid or self.current == next) return null;
+        const previous = self.current;
+        self.sample(next) catch {
+            self.invalid = true;
+            return null;
+        };
+        return previous;
+    }
+
+    pub fn restore(previous: ?Phase) void {
+        if (previous) |phase| _ = enter(phase);
+    }
+
+    pub fn finish(self: *@This(), after: Device) !Totals {
+        if (self.invalid or self.current != .other) return error.InvalidSearchIo;
+        try self.advance(.other, after);
+        return self.totals;
+    }
+
+    pub fn checkAccounting() !void {
+        const base: Device = .{ .reads = 10, .bytes = 40, .writes = 0, .written = 0 };
+        var meter: SearchIo = .{ .last = base };
+        var now = base;
+        for ([_]Phase{ .filter, .primary_scan, .mapping, .traversal, .centroid_load, .traversal, .scan_admission, .traversal, .ordered_postings, .traversal, .rerank, .vector_location, .rerank, .payload, .rerank, .traversal, .identity, .projection, .other }) |phase| {
+            now.reads += 1;
+            now.bytes += 4;
+            try meter.advance(phase, now);
+        }
+        const totals = try meter.finish(now);
+        try std.testing.expectEqual(1, totals.payload.reads);
+        try std.testing.expectEqual(1, totals.vector_location.reads);
+        try std.testing.expectEqual(3, totals.rerank.reads);
+        try std.testing.expectEqual(5, totals.traversal.reads);
+        inline for (.{ "filter", "primary_scan", "mapping", "centroid_load", "scan_admission", "ordered_postings", "identity", "projection" }) |field| {
+            try std.testing.expectEqual(1, @field(totals, field).reads);
+        }
+        try std.testing.expectEqual(4, totals.other.bytes);
+        try std.testing.expectError(error.DeviceCounterReset, meter.finish(base));
+        try meter.advance(.rerank, now);
+        try std.testing.expectError(error.InvalidSearchIo, meter.finish(now));
     }
 };
 
@@ -207,6 +527,34 @@ pub const Device = struct {
     }
 };
 
+test "retained lookup charges one span per faulting leaf even with multiple major faults" {
+    var totals: SearchIo.Acquisition = .{};
+    var stats: SearchIo.LeafStats = .{};
+    const lookup: SearchIo.Lookup = .{
+        .dst = &stats,
+        .acquisition = &totals,
+        .start_ns = 0,
+        .before = .{ .reads = 512, .writes = 0, .faults = 3 },
+    };
+    lookup.recordView(17, false);
+    lookup.recordEnd(90, .{ .reads = 8704, .writes = 0, .faults = 5 });
+    lookup.recordView(11, true);
+    lookup.recordEnd(100, lookup.before);
+    try std.testing.expectEqual(SearchIo.Acquisition{
+        .elapsed_ns = 190,
+        .longest_ns = 100,
+        .faulting = 1,
+        .faulting_ns = 90,
+        .rows = 28,
+        .cached = 1,
+    }, totals);
+    try std.testing.expectEqual(SearchIo.LeafStats{
+        .lookups = 2,
+        .charged_bytes = 8192,
+        .major_faults = 2,
+    }, stats);
+}
+
 test "checkpoint device counters include writeback and reject resets" {
     try checkLifecycleCounters();
 }
@@ -291,6 +639,46 @@ pub fn evictMappedFile(alloc: std.mem.Allocator, file: std.Io.File, mapping: []a
     if (std.os.linux.mincore(mapping.ptr, mapping.len, residency.ptr) != 0) return error.ResidencyUnavailable;
     for (residency) |page| if (page & 1 != 0) return error.FixturePagesStillResident;
     return pages;
+}
+
+// The 96 MiB scan models 32,768 contiguous 768-dimensional f32 centroids.
+// Read the whole range twice, including both unaligned boundary pages.
+test "mapped centroid refault with random posting neighbours" {
+    if (@import("builtin").os.tag != .linux or !@import("builtin").link_libc or
+        std.c.getenv("ANTFLY_BENCH_CENTROID_REFAULT") == null) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "centroids", .{ .read = true });
+    defer file.close(io);
+    const buf: [128 * 1024]u8 = @splat(71);
+    const size = 96 * 1024 * 1024;
+    for (0..size / buf.len) |_| try file.writeStreamingAll(io, &buf);
+    try file.writeStreamingAll(io, &buf);
+    try file.sync(io);
+    const map = try std.posix.mmap(null, size + buf.len, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
+    defer std.posix.munmap(map);
+    const data = map[128..][0..size];
+    for ([_]bool{ false, true, true, false }) |normal| {
+        try std.posix.madvise(map.ptr, map.len, std.posix.MADV.RANDOM);
+        _ = try evictMappedFile(std.testing.allocator, file, map);
+        const interior = if (normal) @import("dense_perf_experiments.zig").adviseCentroidScan(map, data) else 0;
+        if (normal) try std.testing.expectEqual(size - std.heap.pageSize(), interior);
+        for ([_]bool{ false, true }) |warm| {
+            const before = try Device.baseline() orelse return error.MissingBenchmarkDevice;
+            const major = Maintenance.Counters.capture().faults;
+            const start = std.Io.Clock.awake.now(io).nanoseconds;
+            var sum: u64 = 0;
+            for (data) |b| sum += b;
+            const ns = std.Io.Clock.awake.now(io).nanoseconds - start;
+            const faults = Maintenance.Counters.capture().faults -| major;
+            const after = try Device.sample() orelse return error.MissingBenchmarkDevice;
+            const delta = try after.difference(before);
+            try std.testing.expectEqual(71 * @as(u64, size), sum);
+            if (!warm and delta.bytes < size) return error.MissingColdReads;
+            std.debug.print("centroid_scan normal={} warm={} reads={d} bytes={d} major={d} ns={d}\n", .{ normal, warm, delta.reads, delta.bytes, faults, ns });
+        }
+    }
 }
 
 test "cold benchmark verifies zero resident file pages before reading" {

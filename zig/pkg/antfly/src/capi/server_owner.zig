@@ -208,6 +208,12 @@ pub const StorageOwnerContext = struct {
         return if (self.remote_content_security != null or self.remote_content_source != null) &self.remote_content else null;
     }
 
+    // A DB's close marker precedes destruction of these shared resources.
+    // Keep this diagnostic independent of table names, paths and addresses.
+    fn closeStage(id: u64, comptime stage: []const u8) void {
+        if (id != 0) std.log.info("antfly_owner_close stage={s} sequence={d}", .{ stage, id });
+    }
+
     pub fn deinitIfIdle(self: *StorageOwnerContext) bool {
         self.lock();
         if (self.active_owners != 0) {
@@ -215,7 +221,13 @@ pub const StorageOwnerContext = struct {
             return false;
         }
         self.mutex.unlock();
+        const trace_id = if (@import("antfly_platform").env.getenvBool("ANTFLY_BENCH_OWNER_CLOSE"))
+            db_mod.types.write_stall_trace.nextId()
+        else
+            0;
+        closeStage(trace_id, "begin");
         if (self.inference_lifetime) |*lifetime| lifetime.quiesce();
+        closeStage(trace_id, "stores");
         if (self.auth_casbin_store) |*store| store.deinit();
         if (self.auth_users_store) |*store| store.deinit();
         if (self.auth_backend) |*backend| backend.close();
@@ -223,13 +235,17 @@ pub const StorageOwnerContext = struct {
         if (self.remote_content_security) |*parsed| parsed.deinit();
         if (self.remote_content_snapshot) |snapshot| RemoteContentSnapshot.release(snapshot);
         self.clearInferenceDefaults();
+        closeStage(trace_id, "queries");
         if (self.native_queries) |repository| {
             self.backend_runtime.ptr().query_cut_repository = null;
             repository.deinit();
             self.alloc.destroy(repository);
         }
+        closeStage(trace_id, "runtime");
         self.backend_runtime.deinit();
+        closeStage(trace_id, "caches");
         self.resources.deinit();
+        closeStage(trace_id, "allocator");
         // The standard allocator adapter points into this context. Copy its
         // table before poisoning/freeing the object that contains the adapter.
         const bridge = self.allocator_bridge;
@@ -240,11 +256,21 @@ pub const StorageOwnerContext = struct {
             std.heap.page_allocator.destroy(probe);
         }
         if (self.owner_slabs) |slabs| {
+            if (trace_id != 0) {
+                if (slabs.construction) |pool| {
+                    std.log.info("antfly_owner_construction peak_bytes={d} pool_misses={d} sequence={d}", .{ slabs.construction_peak.load(.monotonic), pool.misses.load(.monotonic), trace_id });
+                }
+            }
             slabs.deinit();
+            if (trace_id != 0) {
+                std.log.info("antfly_owner_slabs remaining_bytes={d} sequence={d}", .{ slabs.committed.load(.monotonic), trace_id });
+            }
             std.heap.page_allocator.destroy(slabs);
         }
+        closeStage(trace_id, "context");
         self.* = undefined;
         alloc.destroy(self);
+        closeStage(trace_id, "end");
         return true;
     }
 };
@@ -936,19 +962,41 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
         .resources = undefined,
         .backend_runtime = undefined,
     };
+    const profile_allocations = builtin.os.tag == .linux and @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_OWNER_ALLOCATIONS");
+    var cache_only = false;
     // Only the built-in Linux owner opts in. A caller-supplied allocator
     // remains authoritative for every byte and for fault injection.
-    if (builtin.os.tag == .linux and bridge == null and @import("antfly_platform").env.getenvBool("ANTFLY_EXPERIMENT_OWNER_SLABS")) {
-        const slabs = try std.heap.page_allocator.create(OwnerSlabs);
-        slabs.* = .{ .pages = std.heap.page_allocator, .fallback = std.heap.c_allocator };
-        context.owner_slabs = slabs;
+    if (builtin.os.tag == .linux and bridge == null) {
+        const env = @import("antfly_platform").env;
+        const all_scopes = env.getenvBool("ANTFLY_EXPERIMENT_OWNER_SLABS");
+        const construction = env.getenvBool("ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS");
+        const storage = env.getenvBool("ANTFLY_EXPERIMENT_STORAGE_SLABS");
+        cache_only = env.getenvBool("ANTFLY_EXPERIMENT_LSM_CACHE_SLABS");
+        if ((all_scopes and construction) or (storage and (all_scopes or construction))) return error.InvalidArgument;
+        // A single allocator probe cannot report split ownership accurately.
+        if (cache_only and (all_scopes or construction or storage or profile_allocations)) return error.InvalidArgument;
+        if (all_scopes or construction or storage or cache_only) {
+            const slabs = try std.heap.page_allocator.create(OwnerSlabs);
+            errdefer std.heap.page_allocator.destroy(slabs);
+            slabs.* = .{ .pages = std.heap.page_allocator, .fallback = std.heap.c_allocator };
+            if (construction) try slabs.useConstructionPool(OwnerSlabs.ConstructionPool.capacity, db_mod.DB.physicalAllocationScope());
+            if (storage) try slabs.useStoragePool(db_mod.DB.physicalAllocationScope());
+            context.owner_slabs = slabs;
+        } else if (env.getenv("ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS") == null) {
+            context.owner_slabs = OwnerSlabs.defaultConstruction(db_mod.DB.physicalAllocationScope());
+        }
     }
     errdefer if (context.owner_slabs) |slabs| {
         slabs.deinit();
         std.heap.page_allocator.destroy(slabs);
     };
-    const backing = if (context.allocator_bridge) |*value| value.asStd() else if (context.owner_slabs) |slabs| slabs.allocator() else std.heap.c_allocator;
-    if (builtin.os.tag == .linux and @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_OWNER_ALLOCATIONS")) {
+    const backing = if (context.allocator_bridge) |*value|
+        value.asStd()
+    else if (!cache_only and context.owner_slabs != null)
+        context.owner_slabs.?.allocator()
+    else
+        std.heap.c_allocator;
+    if (profile_allocations) {
         const probe = try std.heap.page_allocator.create(AllocationProbe);
         probe.* = .{ .backing = backing, .physical_origin = db_mod.DB.physicalAllocationScope() };
         probe.enableOrigins(std.heap.page_allocator) catch |err| {
@@ -969,7 +1017,10 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
         memory_budget.smartResourceBudgetsResolved(memory_limit, if (memory_limit == 0) .unavailable else .explicit)
     else
         memory_budget.smartResourceBudgets(memory_limit);
-    context.resources = try .initWithBudgets(alloc, budgets);
+    // The owner releases these slabs only after workers, stores, all cache
+    // handles and the resource manager are gone. Leave query scratch alone.
+    const cache_alloc = if (cache_only) context.owner_slabs.?.allocator() else alloc;
+    context.resources = try .initWithCacheAllocator(alloc, cache_alloc, budgets);
     errdefer context.resources.deinit();
     var runtime_config = db_mod.background_runtime.Config{};
     if (context.io_receiver) |*io| runtime_config = .{
@@ -4142,6 +4193,16 @@ pub fn storageOwnerOpen(
             // catalog descriptor. Keep exact restore bootstrap failures strict.
             if (err == error.SchemaVersionRegression and restore_bootstrap == null)
                 return storageOwnerStatusFromError(error.StorageBusy);
+            // Stopping the process intentionally cancels unpublished owners.
+            // Preserve the cancellation status and report unrelated failures.
+            if ((err == error.Canceled or err == error.Cancelled) and open_options.primary_open_observer != null) {
+                if (open_options.resource_manager) |manager| {
+                    if (manager.physical_maintenance_stopping.load(.acquire)) {
+                        std.log.debug("storage owner open canceled during shutdown", .{});
+                        return storageOwnerStatusFromError(err);
+                    }
+                }
+            }
             std.log.err("storage owner open failed table={s} group_id={} err={s}", .{
                 table_name, request.group_id, @errorName(err),
             });

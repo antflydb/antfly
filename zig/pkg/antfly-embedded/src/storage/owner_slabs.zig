@@ -24,6 +24,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const Self = @This();
+pub const ConstructionPool = @import("construction_slab_pool.zig");
 
 // Eight initial sizes at 8-byte intervals, then four evenly spaced
 // sizes per power of two. There are at most 24 small and 20 larger
@@ -91,9 +92,15 @@ const Bin = struct {
 
 pages: Allocator,
 fallback: Allocator,
+construction: ?*ConstructionPool = null,
+// A startup pool admits allocations through the initial synchronization
+// barrier only. Its region outlives every worker that may free a survivor.
+startup: bool = false,
+sealed: std.atomic.Value(bool) = .init(false),
 bins: [class_count]Bin = @splat(.{}),
 // Count page backing only. It overlaps requested bytes in the linked probe.
 committed: std.atomic.Value(usize) = .init(0),
+construction_peak: std.atomic.Value(usize) = .init(0),
 
 const vtable: Allocator.VTable = .{ .alloc = alloc, .free = free, .remap = remap, .resize = resize };
 
@@ -106,16 +113,78 @@ pub fn backingOf(a: Allocator) ?Allocator {
 pub fn allocator(self: *Self) Allocator {
     return .{ .ptr = self, .vtable = &vtable };
 }
+
+/// The automatic construction pool is optional. A tight virtual memory
+/// limit must not prevent opening the DB. Explicit allocator modes still
+/// propagate configuration and reservation failures to their callers.
+pub fn defaultConstruction(physical: ?*const fn () callconv(.c) u8) ?*Self {
+    if (!@import("dense_perf_experiments.zig").linuxStorageDefaults()) return null;
+    const pages = std.heap.page_allocator;
+    const owner = pages.create(Self) catch return null;
+    owner.* = .{ .pages = pages, .fallback = std.heap.c_allocator };
+    owner.useConstructionPool(ConstructionPool.capacity, physical) catch {
+        pages.destroy(owner);
+        return null;
+    };
+    return owner;
+}
+
+/// Enable only before the first allocation. An unavailable reservation
+/// leaves the caller free to use its ordinary allocator.
+pub fn useConstructionPool(self: *Self, bytes: usize, physical: ?*const fn () callconv(.c) u8) !void {
+    if (bytes > ConstructionPool.capacity) return error.InvalidPoolSize;
+    return self.useScopedPool(bytes, physical, false);
+}
+
+pub fn useStoragePool(self: *Self, physical: ?*const fn () callconv(.c) u8) !void {
+    return self.useScopedPool(ConstructionPool.storage_capacity, physical, true);
+}
+
+/// Configure before publishing the allocator, once per owner. Startup and
+/// construction scopes are mutually exclusive.
+pub fn useStartupPool(self: *Self, bytes: usize) !void {
+    try self.useConstructionPool(bytes, null);
+    self.startup = true;
+}
+
+/// Stop admitting new allocations without changing the allocator seen by
+/// existing objects. A free on another thread still routes by address.
+pub fn finishStartup(self: *Self) void {
+    std.debug.assert(self.startup);
+    self.sealed.store(true, .release);
+    self.drainSpares(true);
+}
+
+fn useScopedPool(self: *Self, bytes: usize, physical: ?*const fn () callconv(.c) u8, include_storage: bool) !void {
+    std.debug.assert(self.construction == null and self.committed.load(.monotonic) == 0);
+    const pool = try std.heap.page_allocator.create(ConstructionPool);
+    errdefer std.heap.page_allocator.destroy(pool);
+    pool.* = try ConstructionPool.init(bytes, physical);
+    pool.include_storage = include_storage;
+    self.construction = pool;
+    self.pages = pool.allocator();
+}
+
 fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
     const self: *Self = @ptrCast(@alignCast(ctx));
+    if (self.construction) |pool| {
+        if (len > max_size or (if (self.startup) self.sealed.load(.acquire) else !pool.eligible()))
+            return self.fallback.rawAlloc(len, alignment, ra);
+    }
     const c = Class.of(len, alignment) orelse return self.fallback.rawAlloc(len, alignment, ra);
     const bin = &self.bins[c.index];
     bin.lock();
     defer bin.mutex.unlock();
+    // Do not refill a class that was drained while this request waited.
+    if (self.startup and self.sealed.load(.acquire)) return self.fallback.rawAlloc(len, alignment, ra);
     const slab = bin.head orelse blk: {
         const s = bin.spare orelse create: {
-            const raw = self.pages.rawAlloc(c.bytes(), .fromByteUnits(c.bytes()), ra) orelse return null;
-            _ = self.committed.fetchAdd(c.bytes(), .monotonic);
+            const raw = self.pages.rawAlloc(c.bytes(), .fromByteUnits(c.bytes()), ra) orelse {
+                if (self.construction != null) return self.fallback.rawAlloc(len, alignment, ra);
+                return null;
+            };
+            const prev = self.committed.fetchAdd(c.bytes(), .monotonic);
+            if (self.construction != null) _ = self.construction_peak.fetchMax(prev + c.bytes(), .monotonic);
             break :create @as(*Slab, @ptrCast(@alignCast(raw)));
         };
         bin.spare = null;
@@ -139,6 +208,12 @@ fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
 }
 fn changeSize(ctx: *anyopaque, buf: []u8, alignment: Alignment, n: usize, ra: usize, comptime may_move: bool) ?[*]u8 {
     const self: *Self = @ptrCast(@alignCast(ctx));
+    if (self.construction) |pool| {
+        if (!pool.owns(buf.ptr)) {
+            if (may_move) return self.fallback.rawRemap(buf, alignment, n, ra);
+            return if (self.fallback.rawResize(buf, alignment, n, ra)) buf.ptr else null;
+        }
+    }
     const to = Class.of(n, alignment);
     const old = Class.of(buf.len, alignment) orelse {
         // Free routes by size, so a change of owner needs a fresh allocation.
@@ -156,6 +231,9 @@ fn remap(ctx: *anyopaque, buf: []u8, alignment: Alignment, n: usize, ra: usize) 
 }
 fn free(ctx: *anyopaque, buf: []u8, alignment: Alignment, ra: usize) void {
     const self: *Self = @ptrCast(@alignCast(ctx));
+    if (self.construction) |pool| {
+        if (!pool.owns(buf.ptr)) return self.fallback.rawFree(buf, alignment, ra);
+    }
     const c = Class.of(buf.len, alignment) orelse return self.fallback.rawFree(buf, alignment, ra);
     const bin = &self.bins[c.index];
     const slab: *Slab = @ptrFromInt(std.mem.alignBackward(usize, @intFromPtr(buf.ptr), c.bytes()));
@@ -164,14 +242,15 @@ fn free(ctx: *anyopaque, buf: []u8, alignment: Alignment, ra: usize) void {
     slab.used -= 1;
     if (slab.used == 0) {
         if (!full) bin.unlink(slab);
-        if (bin.spare == null) {
+        if (bin.spare == null and !(self.startup and self.sealed.load(.acquire))) {
             bin.spare = slab;
             bin.mutex.unlock();
         } else {
             bin.mutex.unlock();
             const ptr: [*]u8 = @ptrCast(slab);
-            self.pages.rawFree(ptr[0..c.bytes()], .fromByteUnits(c.bytes()), ra);
+            // Another bin may claim these pages as soon as rawFree publishes them.
             _ = self.committed.fetchSub(c.bytes(), .monotonic);
+            self.pages.rawFree(ptr[0..c.bytes()], .fromByteUnits(c.bytes()), ra);
         }
     } else {
         if (full) bin.push(slab);
@@ -185,16 +264,20 @@ fn free(ctx: *anyopaque, buf: []u8, alignment: Alignment, ra: usize) void {
 /// Avoid blocking an active size class during an optional pressure pass.
 /// A spare has no owners and cannot reenter a bin once detached.
 pub fn releaseSpares(self: *Self) void {
+    self.drainSpares(false);
+}
+
+fn drainSpares(self: *Self, comptime wait: bool) void {
     for (&self.bins, 0..) |*bin, i| {
-        if (!bin.mutex.tryLock()) continue;
+        if (wait) bin.lock() else if (!bin.mutex.tryLock()) continue;
         const unused = bin.spare;
         bin.spare = null;
         bin.mutex.unlock();
         if (unused) |spare| {
             const size = slabSize(i);
             const ptr: [*]u8 = @ptrCast(spare);
-            self.pages.rawFree(ptr[0..size], .fromByteUnits(size), @returnAddress());
             _ = self.committed.fetchSub(size, .monotonic);
+            self.pages.rawFree(ptr[0..size], .fromByteUnits(size), @returnAddress());
         }
     }
 }
@@ -202,7 +285,55 @@ pub fn releaseSpares(self: *Self) void {
 pub fn deinit(self: *Self) void {
     // Join every owner worker before calling this.
     self.releaseSpares();
+    if (self.construction) |pool| {
+        if (self.committed.load(.acquire) != 0) @panic("construction slabs still in use at owner shutdown");
+        pool.deinit();
+        std.heap.page_allocator.destroy(pool);
+    }
     std.debug.assert(self.committed.load(.monotonic) == 0);
+}
+
+test "lifetime scratch default construction pool returns all pages to its owner" {
+    if (comptime !@import("builtin").link_libc) return error.SkipZigTest;
+    const pool = defaultConstruction(null);
+    if (!@import("dense_perf_experiments.zig").linuxStorageDefaults()) {
+        return std.testing.expect(pool == null);
+    }
+    const owner = pool orelse return error.SkipZigTest; // Optional address reservation.
+    defer std.heap.page_allocator.destroy(owner);
+    defer owner.deinit();
+    try std.testing.expect(!owner.construction.?.include_storage);
+    try std.testing.expect(!owner.startup);
+    const scope = @import("linked_allocation_probe.zig").Probe.enter(.checkpoint);
+    defer scope.leave();
+    const bytes = try owner.allocator().alloc(u8, 256);
+    defer owner.allocator().free(bytes);
+    try std.testing.expect(owner.construction.?.owns(bytes.ptr));
+}
+
+test "lifetime scratch startup pool drains spares and preserves live ownership after sealing" {
+    var owner: Self = .{ .pages = std.heap.page_allocator, .fallback = std.testing.allocator };
+    defer owner.deinit();
+    try owner.useStartupPool(128 * 1024);
+    const a = owner.allocator();
+    const pool = owner.construction.?;
+    const held = try a.alloc(u8, 64);
+    held[0] = 81;
+    try std.testing.expect(pool.owns(held.ptr));
+    // A 128 KiB slab cannot fit alongside the live 32 KiB slab.
+    const spill = try a.alloc(u8, max_size);
+    try std.testing.expect(!pool.owns(spill.ptr));
+    a.free(try a.alloc(u8, 128));
+    try std.testing.expectEqual(64 * 1024, owner.committed.load(.acquire));
+    owner.finishStartup();
+    try std.testing.expectEqual(32 * 1024, owner.committed.load(.acquire));
+    const fresh = try a.alloc(u8, 64);
+    defer a.free(fresh);
+    try std.testing.expect(!pool.owns(fresh.ptr));
+    try std.testing.expectEqual(81, held[0]);
+    a.free(spill);
+    a.free(held);
+    try std.testing.expectEqual(0, owner.committed.load(.acquire));
 }
 
 test "lifetime scratch owner slabs respect size, alignment and release" {
@@ -320,4 +451,149 @@ test "lifetime scratch owner slabs race optional trimming with workers" {
     worker.join();
     owner.releaseSpares();
     try std.testing.expectEqual(0, owner.committed.load(.monotonic));
+}
+
+test "lifetime scratch storage slabs track source and LSM allocations without capturing ordinary query scratch" {
+    const Probe = @import("linked_allocation_probe.zig").Probe;
+    const Physical = struct {
+        var tag: Probe.Origin = .other;
+        fn scope() callconv(.c) u8 {
+            return @backingInt(tag);
+        }
+    };
+    var owner: Self = .{ .pages = std.heap.page_allocator, .fallback = std.testing.allocator };
+    try owner.useScopedPool(128 * 1024, &Physical.scope, true);
+    defer owner.deinit();
+    const a = owner.allocator();
+    const pool = owner.construction.?;
+    const ordinary = try a.alloc(u8, 64);
+    defer a.free(ordinary);
+    try std.testing.expect(!pool.owns(ordinary.ptr));
+    for ([_]Probe.Origin{ .source, .lsm_read, .text_replay, .checkpoint, .dense_replay, .ingestion }) |tag| {
+        const block = blk: {
+            const saved = Probe.enter(tag);
+            defer saved.leave();
+            break :blk try a.alloc(u8, 64);
+        };
+        defer a.free(block);
+        try std.testing.expect(pool.owns(block.ptr));
+    }
+    Physical.tag = .lsm_read;
+    defer Physical.tag = .other;
+    const transferred = try a.alloc(u8, 128);
+    try std.testing.expect(pool.owns(transferred.ptr));
+    const query = Probe.enter(.query);
+    defer query.leave();
+    a.free(transferred);
+    const scratch = try a.alloc(u8, 128);
+    defer a.free(scratch);
+    try std.testing.expect(!pool.owns(scratch.ptr));
+    owner.releaseSpares();
+    try std.testing.expectEqual(0, owner.committed.load(.monotonic));
+}
+
+test "construction buffers stay with their original allocator across workers and scopes" {
+    const Probe = @import("linked_allocation_probe.zig").Probe;
+    var owner: Self = .{ .pages = std.heap.page_allocator, .fallback = std.testing.allocator };
+    try owner.useConstructionPool(128 * 1024, null);
+    defer owner.deinit();
+    const pool = owner.construction.?;
+    const a = owner.allocator();
+    const scope = Probe.enter(.dense_replay);
+    defer scope.leave();
+    const built = try a.alloc(u8, 128);
+    try std.testing.expect(pool.owns(built.ptr));
+    built[0] = 98;
+    const scratch = blk: {
+        const query = Probe.enter(.query);
+        defer query.leave();
+        break :blk try a.alloc(u8, 128);
+    };
+    try std.testing.expect(!pool.owns(scratch.ptr));
+    a.free(scratch);
+    const Worker = struct {
+        fn run(alloc_: Allocator, old: []u8) void {
+            const query = Probe.enter(.query);
+            defer query.leave();
+            const bytes = alloc_.realloc(old, 511) catch @panic("query realloc");
+            defer alloc_.free(bytes);
+            if (bytes[0] != 98) @panic("lost constructed data");
+        }
+    };
+    if (!@import("builtin").single_threaded) {
+        const worker = try std.Thread.spawn(.{}, Worker.run, .{ a, built });
+        worker.join();
+    } else Worker.run(a, built);
+    owner.releaseSpares();
+    try std.testing.expectEqual(0, owner.committed.load(.monotonic));
+}
+
+test "construction pool respects capacity, alignment and fallback ownership" {
+    const Probe = @import("linked_allocation_probe.zig").Probe;
+    const Physical = struct {
+        fn origin() callconv(.c) u8 {
+            return @backingInt(Probe.Origin.checkpoint);
+        }
+    };
+    var owner: Self = .{ .pages = std.heap.page_allocator, .fallback = std.testing.allocator };
+    try std.testing.expectError(error.InvalidPoolSize, owner.useConstructionPool(12, null));
+    try owner.useConstructionPool(128 * 1024, &Physical.origin);
+    defer owner.deinit();
+    const a = owner.allocator();
+    const pool = owner.construction.?;
+    var blocks: [4][]u8 = undefined;
+    for (&blocks, 0..) |*block, i| {
+        block.* = try a.alignedAlloc(u8, .fromByteUnits(4096), 32768);
+        @memset(block.*, @intCast(i));
+        try std.testing.expectEqual(i < 3, pool.owns(block.*.ptr));
+        try std.testing.expectEqual(0, @intFromPtr(block.*.ptr) % 4096);
+    }
+    try std.testing.expectEqual(1, pool.misses.load(.monotonic));
+    for (blocks[0..3], 0..) |block, i| {
+        try std.testing.expectEqual(@as(u8, @intCast(i)), block[0]);
+        a.free(@as([]align(4096) u8, @alignCast(block)));
+    }
+    owner.releaseSpares();
+    const reused = try a.alloc(u8, 16);
+    defer a.free(reused);
+    try std.testing.expect(pool.owns(reused.ptr));
+    const fallback = try a.realloc(@as([]align(4096) u8, @alignCast(blocks[3])), 8192);
+    defer a.free(fallback);
+    try std.testing.expectEqual(@as(u8, 3), fallback[0]);
+}
+
+test "construction workers recycle mixed slab sizes without retaining their pages" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var owner: Self = .{ .pages = std.heap.page_allocator, .fallback = std.heap.page_allocator };
+    try owner.useConstructionPool(4 * 1024 * 1024, null);
+    defer owner.deinit();
+    const Worker = struct {
+        fn run(a: Allocator, tag: u8) void {
+            const scope = @import("linked_allocation_probe.zig").Probe.enter(.checkpoint);
+            defer scope.leave();
+            for (0..256) |i| {
+                const small = a.alloc(u8, 128 + i % 4 * 32) catch @panic("small allocation");
+                defer a.free(small);
+                @memset(small, tag);
+                const large = a.alloc(u8, 32 * 1024) catch @panic("large allocation");
+                defer a.free(large);
+                @memset(large, tag);
+                if (!std.mem.allEqual(u8, small, tag) or !std.mem.allEqual(u8, large, tag))
+                    @panic("overlapping construction buffers");
+            }
+        }
+    };
+    {
+        var workers: [6]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (workers[0..started]) |worker| worker.join();
+        for (&workers, 1..) |*worker, tag| {
+            worker.* = try std.Thread.spawn(.{}, Worker.run, .{ owner.allocator(), @as(u8, @intCast(tag)) });
+            started += 1;
+        }
+    }
+    owner.releaseSpares();
+    try std.testing.expectEqual(0, owner.committed.load(.monotonic));
+    try std.testing.expect(owner.construction_peak.load(.monotonic) >= 128 * 1024);
+    try std.testing.expectEqual(0, owner.construction.?.misses.load(.monotonic));
 }

@@ -135,14 +135,15 @@ const glibc = if (is_glibc) struct {
 /// buffers from raising the adaptive mmap cutoff for later allocations.
 pub fn configureProcessAllocator(env: *const std.process.Environ.Map) error{MalloptFailed}!void {
     if (comptime !is_glibc) return;
-    if (!shouldTune(env)) return;
+    if (!shouldTuneGlibc(env)) return;
     const threshold = 128 * 1024;
     const mmap_ok = glibc.mallopt(glibc.M_MMAP_THRESHOLD, threshold) != 0;
     const trim_ok = glibc.mallopt(glibc.M_TRIM_THRESHOLD, threshold) != 0;
     if (!mmap_ok or !trim_ok) return error.MalloptFailed;
 }
 
-fn shouldTune(env: *const std.process.Environ.Map) bool {
+/// Evaluate operator policy without changing process-wide allocator state.
+pub fn shouldTuneGlibc(env: *const std.process.Environ.Map) bool {
     if (env.get("ANTFLY_GLIBC_MALLOC_TUNING")) |value| {
         if (!@import("env.zig").truthy(value)) return false;
     }
@@ -159,21 +160,21 @@ fn shouldTune(env: *const std.process.Environ.Map) bool {
 test "process allocator defaults respect either operator threshold and opt-out" {
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
-    try std.testing.expect(shouldTune(&env));
+    try std.testing.expect(shouldTuneGlibc(&env));
     try env.put("ANTFLY_GLIBC_MALLOC_TUNING", "off");
-    try std.testing.expect(!shouldTune(&env));
+    try std.testing.expect(!shouldTuneGlibc(&env));
     try configureProcessAllocator(&env);
     try env.put("ANTFLY_GLIBC_MALLOC_TUNING", "on");
     try env.put("GLIBC_TUNABLES", "glibc.malloc.arena_max=2:other.glibc.malloc.trim_threshold=1");
-    try std.testing.expect(shouldTune(&env));
+    try std.testing.expect(shouldTuneGlibc(&env));
     for ([_][]const u8{ "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_" }) |key| {
         try env.put(key, "0");
-        try std.testing.expect(!shouldTune(&env));
+        try std.testing.expect(!shouldTuneGlibc(&env));
         try std.testing.expect(env.swapRemove(key));
     }
     for ([_][]const u8{ "glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1", "glibc.malloc.trim_threshold=0:glibc.malloc.arena_max=2" }) |value| {
         try env.put("GLIBC_TUNABLES", value);
-        try std.testing.expect(!shouldTune(&env));
+        try std.testing.expect(!shouldTuneGlibc(&env));
     }
 }
 

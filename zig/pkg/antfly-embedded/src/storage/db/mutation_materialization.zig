@@ -3422,6 +3422,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         const covered = ctx.index_manager.denseIndex(index_ref.name).?.index.experimentalPostingDurableAppliedSequence() orelse 0;
                         if (batch.sequence < covered) return;
                     }
+                    var batch_io = @import("../benchmark_device_io.zig").CatchUp.begin();
                     const dense_apply_start_ns = monotonicTimeNs();
                     const dense_finish_options = denseCatchUpFinishOptions();
                     const borrow_source_capture = borrow_active_source_capture;
@@ -3464,11 +3465,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     );
                     defer dense_embeddings.deinit();
                     try filterDeletedEmbeddingWrites(&dense_embeddings, batch.deleted_keys);
+                    if (batch_io) |*span| span.mark("dense_batch", "collect");
                     if (!ctx.projection_only) {
                         if (ctx.index_manager.denseIndex(index_ref.name)) |entry| {
                             try filterAndRecordDenseEmbeddingArtifactRepairIssuesForReplay(ctx, index_ref.name, entry.dims, &dense_embeddings, batch.sequence);
                         }
                     }
+                    if (batch_io) |*span| span.mark("dense_batch", "validate");
                     const dense_delete_start_ns = monotonicTimeNs();
                     const replay_delete_keys = try collectVectorReplayDeleteKeys(
                         ctx.alloc,
@@ -3558,6 +3561,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
 
                     const dense_embedding_start_ns = monotonicTimeNs();
+                    if (batch_io) |*span| span.mark("dense_batch", "documents");
                     if (external and admitted_replay != null and batch.sequence != 0 and
                         (if (ctx.index_manager.resource_manager) |rm| rm.dense_replay_subtrees else false))
                     {
@@ -3565,8 +3569,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     } else {
                         try ctx.index_manager.applyDenseEmbeddingWritesByNameWithOptions(ctx.store, index_ref.name, dense_embeddings.writes, batch_options);
                     }
+                    if (batch_io) |*span| span.mark("dense_batch", "embeddings");
                     if (!ctx.projection_only)
                         try accountDenseCoverageWithPlan(ctx, index_ref.name, batch, dense_embeddings.writes, coverage_plan);
+                    if (batch_io) |*span| span.mark("dense_batch", "coverage");
                     if (profile) |active_profile| {
                         recordProfileNs(profile, &active_profile.dense_embedding_apply_ns, dense_embedding_start_ns);
                         if (before_hbc_profile) |before| {
@@ -3597,6 +3603,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                     if (!ctx.projection_only)
                         try clearPublishedEmbeddingArtifactRepairIssuesContext(ctx, index_ref.name, dense_embeddings.writes, batch.sequence);
+                    if (batch_io) |*span| span.mark("dense_batch", "finish");
                     if (profile) |active_profile| recordProfileNs(profile, &active_profile.dense_apply_ns, dense_apply_start_ns);
                 },
                 .sparse_vector => {
@@ -11654,35 +11661,60 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
 
             {
+                var marker_io = @import("../benchmark_device_io.zig").CatchUp.begin();
+                defer if (marker_io) |*span| span.mark("bookkeeping", "markers");
                 var marker_probe = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
                 defer marker_probe.abort();
-                for (outcomes) |transition| {
-                    if (seen.contains(transition.doc_key)) continue;
-                    try seen.put(alloc, transition.doc_key, {});
-                    const target_index = @backingInt(transition.outcome);
-                    const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, index_name, generation, transition.doc_key);
-                    owned_marker_keys.append(alloc, marker_key) catch |err| {
-                        alloc.free(marker_key);
-                        return err;
-                    };
-                    const existing = marker_probe.get(marker_key) catch |err| switch (err) {
-                        error.NotFound => null,
-                        else => return err,
-                    };
-                    const existing_outcome: ?DerivedCoverageOutcome = if (existing) |value|
-                        std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome
-                    else
-                        null;
-                    if (existing_outcome == null or existing_outcome.? != transition.outcome) {
-                        if (existing_outcome) |previous| {
-                            const previous_index = @backingInt(previous);
-                            if (counter_counts[previous_index] == 0) return error.InvalidDerivedCoverageCounter;
-                            counter_counts[previous_index] -= 1;
-                        }
-                        counter_counts[target_index] +|= 1;
-                        try writes.append(alloc, .{ .key = marker_key, .value = @tagName(transition.outcome) });
-                        changed = true;
+                const coverage_reads = @import("coverage_marker_reads.zig");
+                const use_pages = outcomes.len > 1 and @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_COVERAGE_BATCH_READS");
+                const page = if (use_pages) try alloc.create(coverage_reads.Page) else null;
+                defer if (page) |p| alloc.destroy(p);
+
+                // Deduplicate across pages before sorting. Replaying duplicate
+                // keys must retain the first outcome, including at a boundary.
+                var remaining = outcomes;
+                while (remaining.len != 0) {
+                    const start = owned_marker_keys.items.len;
+                    var targets: [coverage_reads.capacity]DerivedCoverageOutcome = undefined;
+                    const limit: usize = if (page != null) targets.len else 1;
+                    while (remaining.len != 0 and owned_marker_keys.items.len - start < limit) {
+                        const transition = remaining[0];
+                        remaining = remaining[1..];
+                        if (seen.contains(transition.doc_key)) continue;
+                        try seen.put(alloc, transition.doc_key, {});
+                        const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, index_name, generation, transition.doc_key);
+                        targets[owned_marker_keys.items.len - start] = transition.outcome;
+                        owned_marker_keys.append(alloc, marker_key) catch |err| {
+                            alloc.free(marker_key);
+                            return err;
+                        };
                     }
+                    const keys = owned_marker_keys.items[start..];
+                    if (keys.len == 0) break;
+                    if (page) |p| try p.load(&marker_probe, keys);
+                    for (keys, 0..) |marker_key, i| {
+                        const target = targets[i];
+                        const target_index = @backingInt(target);
+                        const existing = if (page) |p| p.value(i) else marker_probe.get(marker_key) catch |err| switch (err) {
+                            error.NotFound => null,
+                            else => return err,
+                        };
+                        const existing_outcome: ?DerivedCoverageOutcome = if (existing) |value|
+                            std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome
+                        else
+                            null;
+                        if (existing_outcome == null or existing_outcome.? != target) {
+                            if (existing_outcome) |previous| {
+                                const previous_index = @backingInt(previous);
+                                if (counter_counts[previous_index] == 0) return error.InvalidDerivedCoverageCounter;
+                                counter_counts[previous_index] -= 1;
+                            }
+                            counter_counts[target_index] +|= 1;
+                            try writes.append(alloc, .{ .key = marker_key, .value = @tagName(target) });
+                            changed = true;
+                        }
+                    }
+                    if (page != null) _ = try marker_probe.releasePhysicalProbeResults();
                 }
             }
             if (!changed) return;
@@ -11694,7 +11726,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .value = internal_keys.encodeDerivedCoverageOutcomeCount(&counter_values[i], counter_counts[i]),
                 });
             }
+            var put_io = @import("../benchmark_device_io.zig").CatchUp.begin();
             try store.putBatch(writes.items, &.{});
+            if (put_io) |*span| span.mark("bookkeeping", "counters");
         }
 
         pub fn shouldStoreChunkArtifacts(alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest) !bool {

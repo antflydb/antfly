@@ -337,6 +337,35 @@ pub const CheckpointPolicy = struct {
     wal_to_segment_percent: u8 = 50,
 };
 
+/// A suffix merge depends on the exact input chain, including the removed
+/// segments. WAL rotation and new tail batches do not change this identity.
+pub const RetainedPrefix = struct {
+    count: u8,
+    bytes: u64,
+    source_count: u8,
+    source: [posting_wal.Checkpoint.max_delta_segments + 1]posting_wal.Checkpoint.Segment,
+
+    pub fn capture(checkpoint: posting_wal.Checkpoint, segments: []const RetainedSegment, namespace: []const u8, count: u8) ?RetainedPrefix {
+        if (count == 0 or count >= checkpoint.delta_segment_count or segments.len != checkpoint.segmentCount()) return null;
+        var result: RetainedPrefix = .{ .count = count, .bytes = 0, .source_count = checkpoint.delta_segment_count, .source = undefined };
+        for (segments, 0..) |segment, i| {
+            const identity = checkpoint.segment(i);
+            if (!segment.matchesIdentity(namespace, identity)) return null;
+            result.source[i] = identity;
+            if (i <= count) result.bytes += segment.bytes().len;
+        }
+        return result;
+    }
+
+    fn validate(self: *const RetainedPrefix, current: posting_wal.Checkpoint, mode: Store.PublicationMode) !void {
+        if (mode != .compact_deltas or self.count == 0 or self.count >= self.source_count or
+            self.source_count != current.delta_segment_count or self.bytes == 0) return error.InvalidStagedPostingSegment;
+        for (0..current.segmentCount()) |i| {
+            if (!std.meta.eql(current.segment(i), self.source[i])) return error.InvalidStagedPostingSegment;
+        }
+    }
+};
+
 /// Proof produced only after an immutable checkpoint segment has been parsed,
 /// checksummed, and durably staged. Publication may trust these content
 /// fingerprints because the generation file is immutable and private to the
@@ -346,6 +375,7 @@ pub const StagedCheckpointSegment = struct {
     bytes: u64,
     checksum: u32,
     admission_checksum: u32,
+    prefix: ?RetainedPrefix = null,
 };
 
 // Reader staging immediately consumes a small, freshly published segment.
@@ -1034,6 +1064,7 @@ pub const Store = struct {
     ) !OpenedWithSegment {
         const current = self.checkpoint orelse return error.MissingPostingCheckpoint;
         if (staged.generation <= current.latestSegmentGeneration()) return error.OutOfOrderPostingSegmentGeneration;
+        if (staged.prefix) |*prefix| try prefix.validate(current, mode);
         if (sequence < current.covered_source_sequence) return error.OutOfOrderPostingCheckpointSequence;
         const descriptor: posting_wal.Checkpoint.Segment = .{
             .generation = staged.generation,
@@ -1052,7 +1083,7 @@ pub const Store = struct {
             .delta, .compact_deltas => {
                 if (mode == .compact_deltas) {
                     if (current.delta_segment_count == 0) return error.MissingPostingDeltaSegments;
-                    checkpoint.delta_segment_count = 0;
+                    checkpoint.delta_segment_count = if (staged.prefix) |p| p.count else 0;
                 }
                 if (checkpoint.delta_segment_count >= posting_wal.Checkpoint.max_delta_segments)
                     return error.TooManyPostingDeltaSegments;
@@ -1266,6 +1297,8 @@ pub const Store = struct {
             const current = self.checkpoint orelse return error.MissingPostingCheckpoint;
             if (current.delta_segment_count == 0) return error.MissingPostingDeltaSegments;
         }
+        const retained_prefix = if (staged) |receipt| receipt.prefix else null;
+        if (retained_prefix) |*prefix| try prefix.validate(self.checkpoint orelse return error.MissingPostingCheckpoint, mode);
         if (staged == null) _ = try posting_segment.Reader.init(segment_bytes orelse return error.MissingPostingCheckpoint);
 
         var retained_wal: ?RecoveredWal = null;
@@ -1390,7 +1423,7 @@ pub const Store = struct {
             next_checkpoint.segment_generation = current.segment_generation;
             next_checkpoint.segment_checksum = current.segment_checksum;
             next_checkpoint.segment_admission_checksum = current.segment_admission_checksum;
-            const retained_deltas: u8 = if (mode == .delta) current.delta_segment_count else 0;
+            const retained_deltas: u8 = if (mode == .delta) current.delta_segment_count else if (retained_prefix) |p| p.count else 0;
             next_checkpoint.delta_segment_count = retained_deltas + 1;
             @memcpy(next_checkpoint.delta_segments[0..retained_deltas], current.delta_segments[0..retained_deltas]);
             next_checkpoint.delta_segments[retained_deltas] = .{
@@ -1404,6 +1437,7 @@ pub const Store = struct {
             .full => 0,
             .delta => self.segment_bytes,
             .compact_deltas => blk: {
+                if (retained_prefix) |p| break :blk p.bytes;
                 const base_path = try self.segmentPathAlloc(self.checkpoint.?.segment_generation);
                 defer self.alloc.free(base_path);
                 break :blk try self.storage.fileSize(base_path);

@@ -1607,6 +1607,7 @@ pub const ResourceManager = struct {
     dense_aggregate_admission: bool = false,
     dense_scan_rotation: bool = false,
     post_ingest_reclaim: bool = true,
+    drain_idle_scratch: bool = false,
     post_replay_reclaim: bool = false,
     replay_trim_epoch: @import("antfly_platform").atomic.Value(u64) = .init(0),
     post_ingest_read_trim: bool = false,
@@ -1685,16 +1686,28 @@ pub const ResourceManager = struct {
     dense_query_snapshot: bool = false,
     dense_append_snapshot: bool = false,
     conservative_exact: bool = false,
+    adaptive_rerank: bool = false,
+    small_filter_exact: bool = false,
+    io_aware_exact: bool = false,
+    exact_locality: bool = false,
+    coordinate_exact: bool = false,
+    exact_hints: @import("exact_io.zig").Hints = .{},
+    exact_meter: @import("exact_io.zig").Meter = .{},
     hybrid_query_snapshot: bool = false,
     dense_scoped_query_snapshot: bool = true,
     dense_snapshot_ordinal_ranges: bool = true,
     dense_snapshot_ordinal_windows: bool = builtin.os.tag == .linux,
     ordinal_partial: bool = false,
     ordinal_scope: bool = false,
+    ordinal_compaction: bool = false,
+    trace_ordinal_io: bool = false,
     ordinal_first_fill: bool = builtin.os.tag == .linux,
     ordinal_expand: bool = builtin.os.tag == .linux,
     lsm_merge_reads: bool = false,
+    lsm_merge_pacing: bool = false,
     ordinal_interleaved: bool = false,
+    ordinal_adaptive: bool = false,
+    structured_ordinal_bitmap: bool = false,
     ordinal_window_prefix: bool = false,
     ordinal_two_way: bool = false,
     ordinal_mib: u64 = 32,
@@ -1784,6 +1797,11 @@ pub const ResourceManager = struct {
             .dense_driver_admission = .{ .capacity = @intCast(cpu_count) },
             .dense_aggregate_admission = dense_perf.enabled("ANTFLY_EXPERIMENT_AGGREGATE_ADMISSION"),
             .conservative_exact = dense_perf.enabled("ANTFLY_EXPERIMENT_CONSERVATIVE_EXACT"),
+            .adaptive_rerank = dense_perf.enabled("ANTFLY_EXPERIMENT_ADAPTIVE_RERANK"),
+            .small_filter_exact = dense_perf.enabled("ANTFLY_EXPERIMENT_SMALL_FILTER_EXACT"),
+            .io_aware_exact = dense_perf.enabled("ANTFLY_EXPERIMENT_IO_AWARE_EXACT"),
+            .exact_locality = dense_perf.enabled("ANTFLY_EXPERIMENT_EXACT_LOCALITY"),
+            .coordinate_exact = dense_perf.enabled("ANTFLY_EXPERIMENT_COORDINATE_EXACT"),
             .hybrid_query_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_HYBRID_SNAPSHOT"),
             .dense_query_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT"),
             .dense_append_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_APPEND_SNAPSHOT"),
@@ -1791,10 +1809,15 @@ pub const ResourceManager = struct {
             .dense_snapshot_ordinal_windows = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS", builtin.os.tag == .linux),
             .ordinal_partial = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_PARTIAL"),
             .ordinal_scope = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_SCOPE"),
+            .ordinal_compaction = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_COMPACTION"),
+            .trace_ordinal_io = dense_perf.enabled("ANTFLY_BENCH_ORDINAL_IO"),
             .ordinal_first_fill = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL", builtin.os.tag == .linux),
             .ordinal_expand = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_ORDINAL_EXPAND", builtin.os.tag == .linux),
             .ordinal_interleaved = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED"),
+            .ordinal_adaptive = dense_perf.linuxDefault("ANTFLY_EXPERIMENT_ORDINAL_ADAPTIVE"),
+            .structured_ordinal_bitmap = dense_perf.linuxDefault("ANTFLY_EXPERIMENT_STRUCTURED_ORDINAL_BITMAP"),
             .lsm_merge_reads = dense_perf.enabled("ANTFLY_EXPERIMENT_LSM_MERGE_READS"),
+            .lsm_merge_pacing = dense_perf.enabled("ANTFLY_EXPERIMENT_LSM_MERGE_PACING"),
             .ordinal_window_prefix = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_WINDOW_PREFIX"),
             .ordinal_two_way = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_TWO_WAY"),
             .ordinal_mib = @import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_ORDINAL_MIB") orelse 32,
@@ -1814,6 +1837,7 @@ pub const ResourceManager = struct {
             .rss_trim = builtin.os.tag == .linux and dense_perf.enabled("ANTFLY_EXPERIMENT_RSS_TRIM"),
             .post_ingest_read_trim = dense_perf.enabled("ANTFLY_EXPERIMENT_POST_INGEST_READ_TRIM"),
             .post_ingest_reclaim = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM", true),
+            .drain_idle_scratch = dense_perf.enabled("ANTFLY_EXPERIMENT_DRAIN_IDLE_SCRATCH"),
             .post_replay_reclaim = dense_perf.enabled("ANTFLY_EXPERIMENT_POST_REPLAY_RECLAIM"),
             .dense_timed_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_TIMED_SCAN_ROTATION"),
             .dense_scan_windows = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_WINDOWS"),
@@ -2189,7 +2213,12 @@ pub const ResourceManager = struct {
     /// never runs reclaimers or publishes a foreground write deadline.
     pub fn noteDenseReplayAdvance(self: *ResourceManager, through: u64, target: u64) void {
         if (!self.post_replay_reclaim or !self.post_ingest_reclaim or target == 0 or through < target) return;
-        _ = self.replay_trim_epoch.fetchMax(platform_time.monotonicNs(), .release);
+        // A foreground write publishes a future quiet deadline. If
+        // replay catches up inside that window, coalesce with that deadline
+        // so the idle worker still sees the catch-up pass. A later write
+        // must supersede the pass, so sample the deadline first.
+        const write = self.foreground_write_quiet_until_ns.load(.acquire);
+        _ = self.replay_trim_epoch.fetchMax(@max(write, platform_time.monotonicNs()), .release);
     }
 
     fn trimEpoch(self: *const ResourceManager) u64 {
@@ -2297,7 +2326,9 @@ pub const ResourceManager = struct {
     }
 
     pub fn monitorFilePressure(self: *const ResourceManager) bool {
-        return self.file_pressure or self.lifetimes.io_signal or self.lifetimes.adaptive_blocks or self.lifetimes.flex_windows;
+        return self.file_pressure or self.lifetimes.io_signal or self.lifetimes.adaptive_blocks or self.lifetimes.flex_windows or
+            self.lifetimes.retain_postings or self.lifetimes.retain_vector_directory or
+            self.lifetimes.retain_tables or self.lifetimes.retain_leveled_tables;
     }
 
     pub fn trimDuringQueries(self: *ResourceManager) u64 {
@@ -2469,7 +2500,15 @@ pub const ResourceManager = struct {
         const state = &self.slices[sliceIndex(slice)];
         const local = state.budget.soft_limit_bytes;
         const host = self.memory.budget.soft_limit_bytes;
-        const local_debt = if (local == 0) 0 else state.used_bytes -| local;
+        // After ingestion, leave a small reusable workspace even when there
+        // is no soft-limit debt. Only the idle pass uses this target. Active
+        // leases are never requested back from a query.
+        const warm = 2 * 1024 * 1024;
+        const target: u64 = if (self.drain_idle_scratch and slice == .dense_search_working_set)
+            (if (local == 0) warm else @min(warm, local))
+        else
+            local;
+        const local_debt = if (target == 0) 0 else state.used_bytes -| target;
         const host_debt = if (host == 0) 0 else self.memory.used_bytes -| host;
         return @min(state.used_bytes, @max(local_debt, host_debt));
     }
@@ -2851,6 +2890,17 @@ pub const ResourceManager = struct {
             .cancellations = self.dense_search_cancellations,
             .wait_ns = self.dense_search_wait_ns,
         };
+    }
+
+    /// Expensive optional rewrites need a longer idle interval than a
+    /// short maintenance turn. Use the same session handoff and timestamp
+    /// without extending the quiet period for other maintenance.
+    pub fn recentReadDemand(self: *const ResourceManager, at: u64, interval_ns: u64) bool {
+        if (self.storage_io.readPressure() or self.foreground_query_sessions.load(.acquire) != 0) return true;
+        const until = self.foreground_query_quiet_until_ns.load(.acquire);
+        if (until == 0) return false;
+        const last = until -| foreground_query_maintenance_quiet_ns;
+        return at -| last < interval_ns;
     }
 
     pub fn shouldDeferOptionalMaintenanceForForegroundTraffic(self: *const ResourceManager) bool {
@@ -6964,6 +7014,8 @@ test "ordinal map budget keeps snapshot windows within the existing cache and re
     try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL") orelse (builtin.os.tag == .linux), manager.ordinal_first_fill);
     try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_EXPAND") orelse (builtin.os.tag == .linux), manager.ordinal_expand);
     try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED") orelse false, manager.ordinal_interleaved);
+    try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_ADAPTIVE") orelse dense_perf.linuxStorageDefaults(), manager.ordinal_adaptive);
+    try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_STRUCTURED_ORDINAL_BITMAP") orelse dense_perf.linuxStorageDefaults(), manager.structured_ordinal_bitmap);
     try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_WINDOW_PREFIX") orelse false, manager.ordinal_window_prefix);
     if (@import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_ORDINAL_MIB") == null) {
         try std.testing.expectEqual(32, manager.ordinal_mib);
@@ -7054,6 +7106,16 @@ test "post-ingest trim respects active leases and aggregate soft limits across o
     manager.foreground_write_quiet_until_ns.store(2, .release);
     try std.testing.expectEqual(17, manager.trimAfterIngestAt(later));
     manager.observeUsage(.hbc_node_metadata_cache, &a.bytes, 0);
+}
+
+test "lifetime pressure monitoring runs with only leveled table retention enabled" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.file_pressure = false;
+    manager.lifetimes = .{};
+    try std.testing.expect(!manager.monitorFilePressure());
+    manager.lifetimes.retain_leveled_tables = true;
+    try std.testing.expect(manager.monitorFilePressure());
 }
 
 test "post-ingest trim makes bounded progress through a steady stream of readers" {
@@ -7184,6 +7246,40 @@ test "post-ingest trim makes bounded progress in successive pressure episodes wi
     try std.testing.expect(cache.currentBytes() < initial);
 }
 
+test "lifetime scratch idle drain leaves warm capacity and respects foreground leases" {
+    const Owner = struct {
+        manager: *ResourceManager,
+        accounted: u64 = 0,
+        fn trim(raw: *anyopaque, target: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.manager.observeUsage(.dense_search_working_set, &self.accounted, self.accounted - target);
+            return target;
+        }
+    };
+    const mib = 1024 * 1024;
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.post_ingest_reclaim = true;
+    manager.drain_idle_scratch = true;
+    var owner = Owner{ .manager = &manager };
+    const key = try manager.registerReclaimerWithOptions(.dense_search_working_set, &owner, Owner.trim, .{ .trim = Owner.trim });
+    defer manager.unregisterReclaimer(key);
+    manager.observeUsage(.dense_search_working_set, &owner.accounted, 5 * mib);
+    defer manager.observeUsage(.dense_search_working_set, &owner.accounted, 0);
+    manager.beginForegroundQuery();
+    const busy = manager.trimAfterIdleForTest(1);
+    manager.finishForegroundQuery();
+    try std.testing.expectEqual(0, busy);
+    // The fixture advances the idle clock, while foreground quiet time
+    // normally uses the process clock.
+    manager.foreground_query_quiet_until_ns.store(0, .release);
+    try std.testing.expectEqual(3 * mib, manager.trimAfterIdleForTest(1));
+    try std.testing.expectEqual(2 * mib, owner.accounted);
+    manager.observeUsage(.dense_search_working_set, &owner.accounted, 4 * mib);
+    try std.testing.expectEqual(0, manager.trimAfterIdleForTest(1));
+    try std.testing.expectEqual(2 * mib, manager.trimAfterIdleForTest(2));
+}
+
 test "post-ingest trim wakes without LSM debt and yields between owner lock acquisitions" {
     const Owner = struct {
         manager: *ResourceManager,
@@ -7245,8 +7341,21 @@ test "post-ingest trim shares one cold block budget across idle and active servi
     defer manager.unregisterReclaimer(key);
     manager.observeUsage(.lsm_block_table_cache, &owner.bytes, 16 * step);
     defer manager.observeUsage(.lsm_block_table_cache, &owner.bytes, 0);
+    // Simulate replay completing inside the last write's quiet window.
+    // Only the pending deadline matters, so leave enough room for slow CI.
+    const deadline = platform_time.monotonicNs() + 60 * std.time.ns_per_s;
+    manager.foreground_write_quiet_until_ns.store(deadline, .release);
+    manager.noteDenseReplayAdvance(14, 15);
+    try std.testing.expectEqual(0, manager.replay_trim_epoch.load(.acquire));
     manager.noteDenseReplayAdvance(15, 15);
+    try std.testing.expectEqual(deadline, manager.trimEpoch());
+    try std.testing.expectEqual(deadline, manager.replay_trim_epoch.load(.acquire));
     const due = manager.trimEpoch() + ResourceManager.trim_idle_ns;
+    // An actual new write still blocks the callback. Restore the
+    // unblocked test clock before advancing the simulated idle time.
+    manager.foreground_write_quiet_until_ns.store(deadline + 1, .release);
+    try std.testing.expect(manager.trimBusy(deadline));
+    manager.foreground_write_quiet_until_ns.store(0, .release);
     try std.testing.expectEqual(step, manager.trimAfterIngestAt(due));
     manager.observeUsage(.lsm_block_table_cache, &owner.bytes, 16 * step);
     manager.beginForegroundQuery();
