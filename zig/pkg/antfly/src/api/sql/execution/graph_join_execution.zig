@@ -540,7 +540,7 @@ test "SQL native graph producer authorization releases each decoded point page b
     };
     var tracker: Tracker = .{};
     var fake: Fake = .{ .tracker = &tracker };
-    const http = @import("../../http_server.zig");
+    const http = @import("antfly_source_root").antfly_sources.http_server;
     var server = http.ApiHttpServer.init(std.testing.allocator, .{}, .{ .ptr = &fake, .vtable = &.{ .status = Fake.status, .system_catalog = Fake.catalogRead } }, null, null);
     defer server.deinit();
     var identity: ?http.AuthenticatedIdentity = null;

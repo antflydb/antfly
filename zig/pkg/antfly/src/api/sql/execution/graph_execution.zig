@@ -296,7 +296,7 @@ test "SQL native graph internal scoped handoff does not widen public literal tar
         }
     };
     var state: u8 = 0;
-    var server = @import("../../http_server.zig").ApiHttpServer.init(a, .{}, .{ .ptr = &state, .vtable = &.{ .status = Fake.status } }, null, null);
+    var server = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer.init(a, .{}, .{ .ptr = &state, .vtable = &.{ .status = Fake.status } }, null, null);
     defer server.deinit();
     const target: local.system_catalog_domain.Target = .{ .database = "tenant", .namespace = "app", .table = "docs" };
     const key = try target.resourceNameAlloc(a);

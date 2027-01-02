@@ -22,7 +22,7 @@ const catalog = local.sql_catalog;
 const native = catalog.routines;
 const routines = @import("../../../system_catalog/routines.zig");
 const execution = @import("execution.zig");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const domain = local.system_catalog_domain;
 const A = std.mem.Allocator;
 

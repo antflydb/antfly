@@ -3856,7 +3856,7 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_mode: Encrypt
 
         // Keep the operator endpoints live across the reconciliation round.
         fn servePlacement(peers: []@This(), alloc: std.mem.Allocator, directory: []const u8, boundary: ?Boundary) !void {
-            const Api = @import("../api/http_server.zig").ApiHttpServer;
+            const Api = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer;
             const Runtime = @import("../api/http_test_runtime.zig").Runtime;
             const Owner = struct {
                 data_raft_reconcile_mutex: std.atomic.Mutex = .unlocked,

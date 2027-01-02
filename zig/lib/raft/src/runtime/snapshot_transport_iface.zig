@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
-const core = @import("../core/mod.zig");
+const core = @import("../core/contracts.zig");
 
 /// Durable representation used to select the artifact decoder. `unknown` is
 /// reserved for catalogs written before the format was persisted; transports

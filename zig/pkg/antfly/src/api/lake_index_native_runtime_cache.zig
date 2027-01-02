@@ -18,7 +18,7 @@
 //! Fresh publication/source/credential proofs are supplied before admission.
 const std = @import("std");
 const local = @import("antfly_local_sources");
-const server_api = @import("http_server.zig");
+const server_api = @import("antfly_source_root").antfly_sources.http_server;
 const Store = @import("lake_index_store.zig").Store;
 const files = @import("lake_index_native_files.zig");
 const dense = @import("lake_index_native_dense.zig");

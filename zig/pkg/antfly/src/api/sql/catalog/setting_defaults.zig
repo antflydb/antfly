@@ -17,7 +17,7 @@
 //! do not mutate a connection overlay or broaden its policy authority.
 const std = @import("std");
 const sources = @import("antfly_local_sources");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const catalog = sources.sql_catalog;
 const settings = sources.system_catalog_settings;
 

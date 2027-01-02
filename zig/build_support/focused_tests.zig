@@ -22,13 +22,36 @@ fn module(b: *std.Build, path: []const u8, target: std.Build.ResolvedTarget, opt
     return b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize });
 }
 
-pub fn aggregationModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
-    const root = module(b, "pkg/antfly-embedded/src/aggregation_plan_test_root.zig", target, optimize);
+fn addPlanImports(b: *std.Build, root: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
     root.link_libc = true;
     const runtime = module(b, "lib/runtime/src/root.zig", target, optimize);
     const cancellation = module(b, "lib/runtime/src/cancellation.zig", target, optimize);
     cancellation.addImport("antfly_runtime_abi", runtime);
     const platform = platform_build.createModule(b, .{ .root_source_file = b.path("lib/platform/src/root.zig"), .filesystem_capacity_source_file = b.path("lib/platform/src/filesystem_capacity.c"), .target = target, .optimize = optimize, .link_libc = true });
+    root.addImport("antfly_platform", platform);
+    root.addImport("antfly_runtime_abi", runtime);
+    root.addImport("antfly_cancellation", cancellation);
+    platform_build.addMacosSdkPaths(b, root, target);
+    return platform;
+}
+
+pub fn addMutationPlanTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Step {
+    const mutation = module(b, "pkg/antfly-embedded/src/mutation_plan_test_root.zig", target, optimize);
+    _ = addPlanImports(b, mutation, target, optimize);
+    const transform = module(b, "pkg/antfly-embedded/src/storage/db/transform_read_plan.zig", target, optimize);
+    const plans = b.step("mutation-plan-test", "Run concrete mutation and transform read plans");
+    inline for (.{ "transform_read_plan", "mutation_plan" }, .{ transform, mutation }) |name, root| {
+        const tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .name = name ++ "-tests", .root_module = root, .max_rss = 1024 * 1024 * 1024 });
+        const run = b.addRunArtifact(tests);
+        run.step.max_rss = 128 * 1024 * 1024;
+        plans.dependOn(&run.step);
+    }
+    return plans;
+}
+
+pub fn aggregationModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
+    const root = module(b, "pkg/antfly-embedded/src/aggregation_plan_test_root.zig", target, optimize);
+    const platform = addPlanImports(b, root, target, optimize);
     const reranking = module(b, "lib/reranking/src/mod.zig", target, optimize);
     const reranking_contract = module(b, "pkg/antfly-embedded/src/openapi/generated/antfly_reranking_openapi/root.zig", target, optimize);
     reranking_contract.addImport("antfly_provider_openapi", module(b, "pkg/antfly-embedded/src/openapi/generated/antfly_provider_openapi/root.zig", target, optimize));
@@ -44,9 +67,6 @@ pub fn aggregationModule(b: *std.Build, target: std.Build.ResolvedTarget, optimi
     const captures = sql_regex.import_table.get("antfly_capture_regex").?;
     regex.addImport("antfly_capture_regex", captures);
     regex.addImport("antfly_platform", platform);
-    root.addImport("antfly_platform", platform);
-    root.addImport("antfly_runtime_abi", runtime);
-    root.addImport("antfly_cancellation", cancellation);
     const scraping = module(b, "lib/scraping/src/mod.zig", target, optimize);
     scraping.addImport("objectstore", module(b, "lib/objectstore/src/root.zig", target, optimize));
     root.addImport("antfly_scraping", scraping);
@@ -59,7 +79,6 @@ pub fn aggregationModule(b: *std.Build, target: std.Build.ResolvedTarget, optimi
     const cache_budget = module(b, "lib/runtime/src/cache_budget.zig", target, optimize);
     cache_budget.addImport("antfly_platform", platform);
     root.addImport("antfly_cache_budget", cache_budget);
-    platform_build.addMacosSdkPaths(b, root, target);
     return root;
 }
 
@@ -99,14 +118,7 @@ pub fn build(b: *std.Build) void {
     all.dependOn(&addPagingTests(b, target, optimize).step);
     all.dependOn(&addDagTests(b, target, optimize).step);
     addDagBench(b, target, optimize);
-    const plans = b.step("mutation-plan-test", "Run concrete mutation and transform read plans");
-    inline for (.{ "transform_read_plan", "mutation_plan" }) |name| {
-        const tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .name = name ++ "-tests", .root_module = module(b, "pkg/antfly-embedded/src/storage/db/" ++ name ++ ".zig", target, optimize), .max_rss = 1024 * 1024 * 1024 });
-        const run = b.addRunArtifact(tests);
-        run.step.max_rss = 128 * 1024 * 1024;
-        plans.dependOn(&run.step);
-    }
-    all.dependOn(plans);
+    all.dependOn(addMutationPlanTests(b, target, optimize));
     const tests = b.addTest(.{ .name = "aggregation-plan-tests", .root_module = aggregationModule(b, target, optimize), .filters = &.{"aggregation domain"}, .max_rss = 2 * 1024 * 1024 * 1024, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     const run = b.addRunArtifact(tests);
     run.step.max_rss = 128 * 1024 * 1024;

@@ -20,7 +20,7 @@ const local = @import("antfly_local_sources");
 const execution = @import("../execution/execution.zig");
 const commands = @import("command_execution.zig");
 const connections = @import("connections.zig");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 
 pub fn needed(root: *const execution.Adapter, statement: local.sql_ast.Statement) bool {
     return local.sql_ast.returningWriteVersion(statement) and eligible(root);

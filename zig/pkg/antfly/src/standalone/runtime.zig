@@ -5678,7 +5678,7 @@ const LocalStandaloneMetadata = struct {
 
         // Validate the catalog before acquiring standalone ownership. A refused
         // translation must leave the file editable by its embedded owner.
-        var definition = try @import("antfly_local_sources").storage_lite_restore_staging.embeddedTableDefinition(self.alloc, backend.native_runtime_store.?);
+        var definition = try @import("antfly_local_sources").storage_lite_portable_metadata.embeddedTableDefinition(self.alloc, backend.native_runtime_store.?);
         defer definition.deinit(self.alloc);
         const adopted_table = try deriveStandaloneTableRecord(.lite, "default", definition);
 
@@ -5739,7 +5739,7 @@ const LocalStandaloneMetadata = struct {
 
         var store = try context.systemStore(self.alloc, namespace);
         defer store.deinit();
-        var definition = try @import("antfly_local_sources").storage_lite_restore_staging.embeddedTableDefinition(self.alloc, &store);
+        var definition = try @import("antfly_local_sources").storage_lite_portable_metadata.embeddedTableDefinition(self.alloc, &store);
         defer definition.deinit(self.alloc);
         const adopted_table = try deriveStandaloneTableRecord(.lite, "default", definition);
 
@@ -15502,7 +15502,9 @@ test "standalone shared staged restore worker preserves migration mappings and i
     }
 }
 
-fn runStandaloneMixedRestore(policy: @import("../api/restore_worker_fixture.zig").Policy) !void {
+const RestoreWorkerTestDriver = antfly.public_api.http_server.RestoreWorkerTestDriver;
+
+fn runStandaloneMixedRestore(policy: RestoreWorkerTestDriver.fixture.Policy) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15514,7 +15516,7 @@ fn runStandaloneMixedRestore(policy: @import("../api/restore_worker_fixture.zig"
     defer runtime.deinit();
     var metadata = try LocalStandaloneMetadata.init(alloc, 1, 1, "http://localhost", root, path, runtime.ptr(), null, .local);
     defer metadata.deinit();
-    try @import("../api/restore_worker_fixture.zig").runWithPolicy(antfly.public_api.http_server.RestoreWorkerTestDriver, false, metadata.statusSource(), metadata.restorePersistence(), policy);
+    try RestoreWorkerTestDriver.fixture.runWithPolicy(RestoreWorkerTestDriver, false, metadata.statusSource(), metadata.restorePersistence(), policy);
 }
 
 test "standalone native startup activates actual root and fresh reporter after interrupted predecessor without adopting it" {
@@ -18293,7 +18295,7 @@ test "standalone shared restore HA policy mirrors mixed publication and durable 
     var transition_mutex: std.atomic.Mutex = .unlocked;
     const mirror: antfly.db.ReplicationAsyncEffectMirror = hot_standby_publisher_adapter.bindMirror(&primary, .{ .mutation_barrier = &barrier, .transition_mutex = &transition_mutex });
     try LocalStandaloneMetadata.bindHotStandbyMetadata(&metadata, .{ .borrowed = hot_standby_protocol.write_gate.bindPrimary(&primary) }, mirror);
-    try @import("../api/restore_worker_fixture.zig").runWithPolicy(antfly.public_api.http_server.RestoreWorkerTestDriver, false, metadata.statusSource(), metadata.restorePersistence(), .{
+    try RestoreWorkerTestDriver.fixture.runWithPolicy(RestoreWorkerTestDriver, false, metadata.statusSource(), metadata.restorePersistence(), .{
         .failover_safe = true,
         .guard = .{ .ptr = &metadata, .is_current = LocalStandaloneMetadata.restoreTermCurrent },
         .gate = .{ .borrowed = hot_standby_protocol.write_gate.bindPrimary(&primary) },

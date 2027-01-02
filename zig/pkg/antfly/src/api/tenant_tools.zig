@@ -17,7 +17,7 @@
 //! delegates to the same document dispatcher as the HTTP API.
 const std = @import("std");
 const local = @import("antfly_local_sources");
-const http = @import("http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const docs = @import("sql/execution/tenant_documents.zig");
 const grants = @import("sql/execution/tenant_grant.zig");
 const quota = @import("sql/execution/tenant_quota.zig");

@@ -211,7 +211,7 @@ pub const Owned = struct {
     pub fn collector(self: *Owned) @import("collector.zig").Collector {
         return .{ .state_store = self.service.state_store, .exchange_store = self.service.exchange_store, .jitter_seed = std.hash.Wyhash.hash(0, self.service.owner) };
     }
-    pub fn attachApi(self: *Owned, server: *@import("../../api/http_server.zig").ApiHttpServer) void {
+    pub fn attachApi(self: *Owned, server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer) void {
         server.cfg.distributed_sql_join = self.bridge.port();
         server.cfg.distributed_sql_scope_seed = self.service.tenant;
     }

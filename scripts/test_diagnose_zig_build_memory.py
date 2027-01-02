@@ -24,7 +24,7 @@ from summarize_zig_compile_memory import summarize
 
 class DiagnosticTests(unittest.TestCase):
     def test_exact_command_keeps_arguments_failure_and_compiler_cpu_samples(self):
-        for compiler in ("test", "test-obj"):
+        for compiler in ("test", "test-obj", "clang"):
             with self.subTest(compiler=compiler):
                 self.check_compiler_samples(compiler)
 

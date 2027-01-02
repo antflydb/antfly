@@ -55,7 +55,7 @@ pub fn enrollOwnedTestRoot(
     const envelope = try std.json.parseFromSlice(enrollment_http.Request, alloc, encoded, .{});
     defer envelope.deinit();
     const approval = try envelope.value.toDomain();
-    const source = @import("http_server.zig").StatusSource.fromMetadataHttpService(metadata.server.svc);
+    const source = @import("status_source.zig").StatusSource.fromMetadataHttpService(metadata.server.svc);
     const platform = @import("antfly_platform");
     const context: local.api_operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform.time.monotonicNs() +| 15 * std.time.ns_per_s };
     const response = source.systemCatalog(alloc, context, .{ .store_root_enroll = approval }) catch |err| switch (err) {

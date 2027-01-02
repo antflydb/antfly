@@ -18,7 +18,7 @@ const std = @import("std");
 const record_reader = @import("antfly-json").records;
 const operation = @import("antfly_local_sources").api_operation;
 const domain = @import("antfly_local_sources").system_catalog_domain;
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 
 const Owner = struct {
     database: []const u8,

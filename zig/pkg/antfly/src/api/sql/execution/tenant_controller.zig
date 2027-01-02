@@ -114,7 +114,7 @@ pub fn group(job: Access, plan: control.Request, owner: placement.Owner, source:
         const target = profile.partitionFor(member.root, job.tenant) orelse return error.Forbidden;
         if (target.table_id != member.target or target.partition.?.mode != .catalog) return error.Forbidden;
         const name = target.partition.?.name;
-        if (!try @import("../../http_server.zig").tablePermissionCurrentlyAllowed(adapter.identity.*.?, name, .write)) return error.Forbidden;
+        if (!try @import("antfly_source_root").antfly_sources.http_server.tablePermissionCurrentlyAllowed(adapter.identity.*.?, name, .write)) return error.Forbidden;
         var child = try docs.bindAccess(a, adapter, .{ .op = .sync_replica, .table = name }, job.grant, job.tenant, job.bounds, name);
         if (child.table.id != target.table_id or child.filter != null) return error.Forbidden;
         var root = try replica.sourceAccess(&child, adapter, member.source, member.root);

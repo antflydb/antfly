@@ -27,7 +27,13 @@ pub const share_audio = switch (@import("builtin").os.tag) {
     else => false,
 };
 
+pub const share_metadata = switch (@import("builtin").os.tag) {
+    .macos, .linux => true,
+    else => false,
+};
+
 pub fn provide() void {
+    if (share_metadata) @import("antfly_local_sources").sql_scalar.provideFunctionMetadata();
     if (share_audio) {
         const audio = @import("inference_audio");
         audio.aacplus.provideNativeDecoder();
