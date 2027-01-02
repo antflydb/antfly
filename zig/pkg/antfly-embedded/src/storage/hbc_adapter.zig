@@ -183,6 +183,7 @@ test "HBC posting headroom is bounded by the experimental cache offset" {
 // scoring path as the base, including after a retained prefix is reopened.
 // Each reader still starts with independent verification and lease state.
 const PostingReadPolicy = struct {
+    physical_spans: bool = false,
     hot_limit: usize = 0,
     refill: bool = false,
     sample: bool = false,
@@ -194,6 +195,7 @@ const PostingReadPolicy = struct {
         const refill = builtin.os.tag == .linux and perf.enabledDefault("ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS", true);
         return .{
             .hot_limit = hotPostingLimit(),
+            .physical_spans = builtin.os.tag == .linux and builtin.is_test and perf.enabled("ANTFLY_EXPERIMENT_PHYSICAL_POSTING_SPANS"),
             .refill = refill,
             .sample = refill and perf.enabled("ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY"),
             .selected = builtin.os.tag == .linux and perf.enabled("ANTFLY_EXPERIMENT_SELECTED_POSTING_READS"),
@@ -7410,6 +7412,30 @@ const PostingPagePlan = struct {
             count += 1;
         }
         return ranges[0..count];
+    }
+
+    /// Only for the query experiment. WAL replay and checkpoint reads
+    /// continue to join strictly adjacent pages. Compute a separate gap
+    /// allowance from the union of selected ranges, after deduplication.
+    fn joinNearby(plan: *@This(), gap_limit: usize) []const Range {
+        const exact = plan.coalesce();
+        if (gap_limit == 0 or exact.len < 2) return exact;
+        var selected: usize = 0;
+        for (exact) |r| selected +|= r.end - r.start;
+        var remaining = selected / 8;
+        var n: usize = 1;
+        for (exact[1..]) |r| {
+            const last = &plan.ranges.items[n - 1];
+            const gap = r.start -| last.end;
+            if (last.segment == r.segment and gap <= @min(remaining, gap_limit) and r.end - last.start <= max_span) {
+                remaining -= gap;
+                last.end = @max(last.end, r.end);
+                continue;
+            }
+            plan.ranges.items[n] = r;
+            n += 1;
+        }
+        return plan.ranges.items[0..n];
     }
 
     fn prime(root: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record, owners: []const ExperimentalPostingReadState) usize {
@@ -25995,6 +26021,9 @@ pub const HBCIndex = struct {
         if (lease.deferred_flat_bandwidth or lease.generation_identity != generation) return error.StalePublishedSnapshot;
         const root = experimentalPostingRootState(generation) orelse return;
         const dir = if (root.quantized_directory) |*q| q else return;
+        if (root.posting_policy.physical_spans and probes.len >= 16) {
+            return self.primeSelectedSpans(lease, generation, root, dir, probes, req);
+        }
         const count = dir.pending.len;
         if (root.retained_segments.len == 0 or
             !vectorindex_quantized_directory.VerifiedReader.acceptsFlatPlan(count, probes.len, dir.refill_evicted)) return;
@@ -26061,6 +26090,88 @@ pub const HBCIndex = struct {
         const source = Source{ .artifact = mapping, .start = base - origin, .request = &req, .manager = self.resource_manager, .io = self.runtimeIo() };
         const ordered = try self.readPostingExtents(lease, dir, &selected.?, req, source, span);
         if (builtin.is_test) std.debug.print("passage_ordered_reads calls={d} bytes={d} span={d}\n", .{ ordered.calls, ordered.bytes, span });
+    }
+
+    /// Prime the file cache only. Ordinary getAt still verifies each entry
+    /// and scoring still consumes the original handles in original order.
+    /// A singleton belongs to its own directory, even if the same logical
+    /// posting also exists in the base. Never resolve by pathname or by ID
+    /// alone. A missing mapping or optional reservation is a normal miss.
+    fn primeSelectedSpans(
+        self: *HBCIndex,
+        lease: *SearchAdmissionLease,
+        generation: *ExperimentalPostingReadGeneration,
+        root: *ExperimentalPostingReadState,
+        base: *vectorindex_quantized_directory.VerifiedReader,
+        probes: []const vectorindex_search_types.FlatCentroidProbe,
+        req: SearchRequest,
+    ) !void {
+        const manager = self.resource_manager orelse return;
+        if (root.retained_segments.len != root.segments.len or probes.len > PostingPagePlan.max_ranges) return;
+        // The physical planner never bypasses an active scan window.
+        if (lease.scan_credit_bytes < lease.selected_scan_bytes) return;
+        var plan = PostingPagePlan{ .worker_alloc = self.alloc };
+        var credit: ?resource_manager_mod.Reservation = null;
+        defer if (credit) |*c| c.release();
+        defer plan.ranges.deinit(self.alloc);
+        for (probes, 0..) |probe, i| {
+            if (i % 64 == 0) try vectorindex_search_types.checkCancelled(req);
+            const handle = probe.native_scan_handle orelse continue;
+            if (handle.generation != @as(*const anyopaque, generation)) continue;
+            const dir: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
+            const segment: usize = if (dir == base) 0 else blk: {
+                const block = root.delta_scan_blocks.getPtr(probe.posting_id) orelse continue;
+                if (&block.directory != dir) continue;
+                break :blk block.segment_index;
+            };
+            if (segment >= root.segments.len or !dir.canGroupColdEntry(handle.entry_index)) continue;
+            const loc = dir.entryLocation(probe.posting_id) orelse continue;
+            const payload = root.segments[segment].payloadBytes();
+            const origin = @intFromPtr(dir.reader.data.ptr) -% @intFromPtr(payload.ptr);
+            if (origin > payload.len or dir.reader.data.len > payload.len - origin or loc.offset > dir.reader.data.len) continue;
+            const offset = origin + @as(usize, @intCast(loc.offset));
+            if (loc.len == 0 or loc.len > payload.len - offset or loc.len + offset % std.heap.pageSize() > PostingPagePlan.max_span) continue;
+            if (credit == null) {
+                credit = manager.tryReserveOptional(.dense_search_working_set, PostingPagePlan.max_span + probes.len * @sizeOf(PostingPagePlan.Range)) orelse return;
+                plan.ranges.ensureTotalCapacityPrecise(self.alloc, probes.len) catch return;
+            }
+            plan.add(root, segment, offset, loc.len) catch return;
+        }
+        if (plan.ranges.items.len < 2) return;
+        const gap_kib: usize = if (builtin.is_test) @intCast(@min(128, platform.env.getenvU64("ANTFLY_BENCH_POSTING_SPAN_GAP_KIB") orelse 64)) else 64;
+        const spans = plan.joinNearby(gap_kib * 1024);
+        const scratch = self.alloc.alloc(u8, PostingPagePlan.max_span) catch return;
+        defer self.alloc.free(scratch);
+        var calls: usize = 0;
+        var bytes: usize = 0;
+        for (spans) |span| {
+            try vectorindex_search_types.checkCancelled(req);
+            const mapped = root.retained_segments[span.segment].borrowMapping() orelse continue;
+            if (mapped.try_read_into == null or mapped.bytes.ptr != root.segments[span.segment].payloadBytes().ptr or span.end > mapped.bytes.len) continue;
+            const data = mapped.bytes[span.start..span.end];
+            const prefix = PatchReadWindow.warmPrefix(data, 0);
+            if (prefix == data.len) continue;
+            if (manager.dense_timed_scan_rotation and manager.dense_search_queued_queries.load(.acquire) != 0 and
+                lease.scan_slice_start_ns != 0 and elapsedSince(lease.scan_slice_start_ns) >= std.time.ns_per_ms)
+            {
+                try self.reserveSelectedScanBandwidth(lease, lease.scan_credit_bytes, req);
+                lease.timed_scan_yields +|= 1;
+            }
+            var slot = try resource_manager_mod.StorageIo.acquireFor(manager, resource_manager_mod.StorageIo.current, self.runtimeIo());
+            defer slot.release();
+            try vectorindex_search_types.checkCancelled(req);
+            // Gaps can contain unrelated data. A failed hint cannot stand
+            // in for a checked lookup of any selected entry.
+            const issued = mapped.tryReadAllAt(scratch[0 .. data.len - prefix], span.start + prefix) catch |err| switch (err) {
+                error.Canceled, error.Cancelled => return err,
+                else => return,
+            };
+            if (issued) {
+                calls += 1;
+                bytes += data.len - prefix;
+            }
+        }
+        if (builtin.is_test) std.debug.print("passage_ordered_reads calls={d} bytes={d} span={d}\n", .{ calls, bytes, PostingPagePlan.max_span });
     }
 
     fn readPostingExtents(
@@ -26188,7 +26299,7 @@ pub const HBCIndex = struct {
         try self.reserveSelectedScanBandwidth(lease, self.scanWindowCharge(lease, req, selected_bytes), req);
         if (builtin.os.tag == .linux) {
             if (experimentalPostingRootState(generation)) |root| {
-                if (root.quantized_directory) |*dir| lease.ordered_flat_reads = dir.pending.len != 0;
+                if (root.quantized_directory) |*dir| lease.ordered_flat_reads = dir.pending.len != 0 or root.posting_policy.physical_spans;
             }
         }
         lease.deferred_flat_bandwidth = false;
@@ -33272,6 +33383,34 @@ test "posting WAL restart replays repeated base and quantized patches across com
         try std.testing.expectEqualSlices(u8, &changed, (try state.value(id, kind)).?);
     };
     try std.testing.expectEqual(@as(u64, 0), state.patch_cache_accounting.current());
+}
+
+test "partitioned posting WAL recovery keeps gap coalescing exclusive to search" {
+    const page = std.heap.pageSize();
+    const Span = PostingPagePlan.Range;
+    var plan: PostingPagePlan = .{};
+    defer plan.ranges.deinit(std.testing.allocator);
+    try plan.ranges.appendSlice(std.testing.allocator, &[_]Span{
+        .{ .segment = 1, .start = 0, .end = 2 * page },
+        .{ .segment = 0, .start = 6 * page, .end = 10 * page },
+        .{ .segment = 0, .start = 12 * page, .end = 14 * page },
+        .{ .segment = 0, .start = 0, .end = 4 * page },
+        .{ .segment = 0, .start = 0, .end = 4 * page },
+        .{ .segment = 0, .start = 4 * page, .end = 5 * page },
+    });
+    try std.testing.expectEqual(@as(usize, 4), plan.coalesce().len);
+    plan.ranges.items.len = 4;
+    const spans = plan.joinNearby(2 * page);
+    try std.testing.expectEqual(@as(usize, 3), spans.len);
+    try std.testing.expectEqual(@as(usize, 10 * page), spans[0].end);
+    try std.testing.expectEqual(@as(usize, 12 * page), spans[1].start);
+    try std.testing.expectEqual(@as(u32, 1), spans[2].segment);
+    plan.ranges.clearRetainingCapacity();
+    try plan.ranges.appendSlice(std.testing.allocator, &[_]Span{
+        .{ .segment = 0, .start = 0, .end = PostingPagePlan.max_span },
+        .{ .segment = 0, .start = PostingPagePlan.max_span, .end = PostingPagePlan.max_span + page },
+    });
+    try std.testing.expectEqual(@as(usize, 2), plan.joinNearby(page).len);
 }
 
 test "partitioned posting WAL recovery plans only first-touch dependencies and contiguous pages" {
