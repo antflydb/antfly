@@ -9860,7 +9860,14 @@ def _exercise_encrypted_document_merge(cluster):
 
 
 def _assert_group_local_rows(
-    cluster, topology, documents, *, voters=None, consistency="stale", rosters=None
+    cluster,
+    topology,
+    documents,
+    *,
+    voters=None,
+    consistency="stale",
+    rosters=None,
+    deadline=None,
 ):
     _assert_local_rows_at(
         cluster,
@@ -9871,6 +9878,7 @@ def _assert_group_local_rows(
         voters=voters,
         rosters=rosters,
         consistency=consistency,
+        deadline=deadline,
     )
 
 
@@ -10513,6 +10521,7 @@ def _assert_local_rows_at(
     rosters=None,
     timeout_s=30,
     replay_logs=None,
+    deadline=None,
 ):
     table_id, groups = topology
     assert snapshot is not None
@@ -10553,6 +10562,9 @@ def _assert_local_rows_at(
                 observations = {}
 
                 def row_matches(url=url, expected=expected, observations=observations):
+                    remaining = 5 if deadline is None else deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
                     try:
                         # Replaying a cold voter can outlast the 60-second
                         # service credential, including across earlier rows.
@@ -10560,7 +10572,7 @@ def _assert_local_rows_at(
                             url,
                             headers=internal_service_headers(),
                             params={"read_consistency": consistency},
-                            timeout=5,
+                            timeout=min(5, remaining),
                         )
                         if expected is None:
                             if response.status_code == 404:
@@ -10581,7 +10593,10 @@ def _assert_local_rows_at(
                     observations[reason] = observations.get(reason, 0) + 1
                     return False
 
-                if not wait_until(row_matches, timeout_s=timeout_s, interval_s=0.25):
+                budget = timeout_s
+                if deadline is not None:
+                    budget = min(budget, deadline - time.monotonic())
+                if not wait_until(row_matches, timeout_s=budget, interval_s=0.25):
                     pytest.fail(
                         f"group {group} row unavailable ({consistency}) at {data_url}, "
                         f"observations={observations}, replay={_replay_observation(log, start) if log else None}"
@@ -27872,6 +27887,218 @@ def _restore_documents_after_roll(
     return rows
 
 
+def _seed_after_raft_roll(
+    cluster, session, table, original, first_group, probes, batch
+):
+    """Fence the first fully upgraded writes on the last verified rows."""
+    deadline = time.monotonic() + 30
+    groups = original[1]
+
+    def leaders():
+        if time.monotonic() >= deadline:
+            return None
+        observed = cluster.fully_replicated_topology(
+            table, shard_count=len(groups), physical_only=True
+        )
+        if observed is None:
+            return None
+        assert observed == original, "post-roll topology changed"
+        agreed = None
+        for snapshot in cluster.last_metadata_snapshots:
+            routes = {
+                int(row["group_id"]): int(row["leader_store_id"])
+                for row in snapshot["merged_group_statuses"]
+                if int(row["group_id"]) in groups
+            }
+            assert routes.keys() == groups
+            assert set(routes.values()) <= set(cluster.data_node_ids)
+            if agreed is not None and routes != agreed:
+                return None
+            agreed = routes
+        return agreed
+
+    def ready_ingress():
+        routes = leaders()
+        if not routes:
+            return None
+        # A stale local projection can outlive its quorum. Check every voter,
+        # then route the same positive reads through the intended coordinator.
+        _assert_group_local_rows(
+            cluster, original, probes, consistency="read_index", deadline=deadline
+        )
+        ingress = cluster.data_api_urls[
+            cluster.data_node_ids.index(routes[first_group])
+        ]
+        for key, expected in probes.items():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                response = session.get(
+                    f"{ingress}/tables/{table}/documents/{quote(key, safe='')}",
+                    params={"consistency": "read_index"},
+                    allow_redirects=False,
+                    timeout=min(5, remaining),
+                )
+            except requests.exceptions.SSLError:
+                raise
+            except (requests.ConnectionError, requests.Timeout):
+                return None
+            if response.status_code in (503, 504):
+                return None
+            assert response.status_code == 200, response.status_code
+            if response.json() != expected:
+                raise AssertionError("post-roll progress row mismatch")
+        if leaders() == routes:
+            return ingress
+
+    # A leader change invalidates the entire probe. Never put a mutation in
+    # this loop, even if the old coordinator returned no receipt.
+    ingress = wait_until(ready_ingress, timeout_s=30, interval_s=0.25)
+    assert ingress and time.monotonic() < deadline, "post-roll read barrier expired"
+    _seed_cluster_docs_when_writable(cluster, session, table, batch, api_url=ingress)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "handoff",
+        "disagree",
+        "unavailable",
+        "missing",
+        "wrong",
+        "expired",
+        "replaced",
+        "unknown",
+    ],
+)
+def test_post_roll_batch_requires_complete_current_routes(monkeypatch, case):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    original = (12, {7, 8, 9})
+    probes = {key: {"body": key} for key in ("a", "b", "c")}
+    batch = {key + "2": {"body": "new"} for key in probes}
+    cluster = SimpleNamespace(
+        data_node_ids=[4, 5, 6],
+        data_api_urls=["http://four", "http://five", "http://six"],
+        data_urls=["http://v4", "http://v5", "http://v6"],
+        assert_processes_alive=lambda: None,
+        debug_logs=lambda: "",
+    )
+    now = 100
+    samples = []
+    local = []
+    reads = []
+
+    def topology(table, *, shard_count, physical_only):
+        assert table == "rows" and shard_count == 3 and physical_only
+        first = 5 if case == "handoff" and not samples else 6
+        samples.append(first)
+        cluster.last_metadata_snapshots = [
+            {
+                "tables": [{"name": "physical", "table_id": 12}],
+                "ranges": [
+                    {"table_id": 12, "group_id": 9, "start_key": "", "end_key": "b"},
+                    {"table_id": 12, "group_id": 7, "start_key": "b", "end_key": "c"},
+                    {"table_id": 12, "group_id": 8, "start_key": "c", "end_key": None},
+                ],
+                "merged_group_statuses": [
+                    {"group_id": 9, "leader_store_id": first},
+                    {
+                        "group_id": 7,
+                        "leader_store_id": 6 if case == "disagree" and i == 1 else 4,
+                    },
+                    {"group_id": 8, "leader_store_id": 5},
+                ],
+            }
+            for i in range(3)
+        ]
+        return (13, original[1]) if case == "replaced" else original
+
+    def reply(status, value):
+        result = requests.Response()
+        result.status_code = status
+        result._content = json.dumps(value).encode()
+        return result
+
+    def local_read(_session, url, *, headers, params, timeout):
+        nonlocal now
+        assert params == {"read_consistency": "read_index"}
+        assert timeout == min(5, 130 - now)
+        base, route = url.split("/internal/v1/groups/")
+        group, key = route.split("/tables/physical/documents/")
+        assert int(group) == {"a": 9, "b": 7, "c": 8}[key]
+        local.append((base, key))
+        if case == "expired":
+            now = 129
+        return reply(200, probes[key])
+
+    def read(url, *, params, timeout, allow_redirects=False):
+        nonlocal now
+        assert params == {"consistency": "read_index"} and not allow_redirects
+        base, key = url.split("/tables/rows/documents/")
+        if key in batch:
+            assert case == "unknown" and base == "http://six"
+            return reply(404, {})
+        assert timeout == min(5, 130 - now)
+        reads.append((base, key))
+        if key == "b":
+            if case == "expired":
+                now += 31
+            if case == "unavailable" and len(reads) == 2:
+                return reply(503, {})
+            if case == "missing":
+                return reply(404, {})
+            if case == "wrong":
+                return reply(200, {"body": "different"})
+        return reply(200, probes[key])
+
+    def poll(probe, *, ready_when=bool, **_):
+        for _ in range(2):
+            result = probe()
+            if ready_when(result):
+                return result
+
+    cluster.fully_replicated_topology = topology
+    monkeypatch.setitem(globals(), "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setitem(globals(), "wait_until", poll)
+    monkeypatch.setitem(globals(), "internal_service_headers", dict)
+    monkeypatch.setattr(requests.Session, "get", local_read)
+    response = (
+        reply(409, {"code": "transaction_outcome_unknown", "retryable": False})
+        if case == "unknown"
+        else reply(201, {"inserted": 3})
+    )
+    session = SimpleNamespace(get=read, post=Mock(return_value=response))
+    failure = {
+        "replaced": "topology changed",
+        "disagree": "barrier expired",
+        "missing": "404",
+        "wrong": "row mismatch",
+        "expired": "barrier expired",
+        "unknown": "write outcome unknown",
+    }.get(case)
+    with pytest.raises(AssertionError, match=failure) if failure else nullcontext():
+        _seed_after_raft_roll(cluster, session, "rows", original, 9, probes, batch)
+    if failure and case != "unknown":
+        session.post.assert_not_called()
+        if case in ("disagree", "replaced"):
+            assert not local and not reads
+        return
+    expected = [(base, key) for base in cluster.data_urls for key in probes]
+    assert local == expected * (1 if case == "unknown" else 2)
+    assert reads[-3:] == [("http://six", key) for key in probes]
+    if case == "handoff":
+        assert reads[:3] == [("http://five", key) for key in probes]
+    session.post.assert_called_once()
+    assert session.post.call_args.args == ("http://six/tables/rows/batch",)
+    assert session.post.call_args.kwargs["json"] == {
+        "sync_level": "write",
+        "inserts": batch,
+    }
+
+
 @contextmanager
 def _rolled_plaintext_raft(
     work,
@@ -28115,13 +28342,18 @@ def _rolled_plaintext_raft(
                             frozenset(upgraded_metadata),
                             frozenset(upgraded_data),
                         )
+            progress = {p + "progress": retained[p + "progress"] for p in prefixes}
             after = rows("after")
-            _seed_cluster_docs_when_writable(cluster, session, table, after)
+            _seed_after_raft_roll(
+                cluster, session, table, original, group, progress, after
+            )
             retained.update(after)
             check_rows()
             # Upsert the original key on a pre-registry schema.
             changed = rows("before")
-            _seed_cluster_docs_when_writable(cluster, session, table, changed)
+            _seed_after_raft_roll(
+                cluster, session, table, original, group, after, changed
+            )
             retained.update(changed)
 
             def verify_roll():
