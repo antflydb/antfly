@@ -113,6 +113,7 @@ const metal_runtime = if (build_options.enable_metal) @import("../backends/metal
 };
 const MetalJitRouteScope = if (build_options.enable_metal) metal_runtime.MetalJitRouteScope else void;
 
+const pjrt_parameters = if (build_options.enable_pjrt) @import("../graph/pjrt_parameters.zig") else struct {};
 const pjrt_lib = if (build_options.enable_pjrt) @import("pjrt") else struct {};
 
 const directQuantEnabled = host_weights.directQuantEnabled;
@@ -498,7 +499,7 @@ fn prepareLoadedHostSession(allocator: std.mem.Allocator, model_path: []const u8
         impl.backend_data.pjrt.device_kind = impl.backend_data.pjrt.client.?.deviceKind() catch "";
         const platform_name = try impl.backend_data.pjrt.client.?.platformName();
         impl.backend_data.pjrt.platform = if (std.ascii.eqlIgnoreCase(platform_name, "cpu") or std.ascii.eqlIgnoreCase(platform_name, "host")) .cpu else if (std.ascii.eqlIgnoreCase(platform_name, "cuda")) .cuda else .other;
-        impl.backend_data.pjrt.parameters = @import("../graph/pjrt_parameters.zig").Store.init(allocator, &impl.backend_data.pjrt.client.?);
+        impl.backend_data.pjrt.parameters = pjrt_parameters.Store.init(allocator, &impl.backend_data.pjrt.client.?);
         impl.backend_data.pjrt.residual_storage = if (impl.arch_config == .gpt and (impl.backend_data.pjrt.platform == .cuda or impl.backend_data.pjrt.platform == .cpu) and preparation.pjrt_precision == .bf16) .f32 else .activation;
     }
     const host_data = switch (preparation.backend) {
@@ -2967,7 +2968,7 @@ const GpuHostedData = if (false or build_options.enable_metal) gpu_hosted_store_
 /// while the PJRT client is used for compiled partition execution.
 const PjrtData = struct {
     residual_storage: @import("precision.zig").ResidualStorage = .activation,
-    parameters: if (build_options.enable_pjrt) ?@import("../graph/pjrt_parameters.zig").Store else void = if (build_options.enable_pjrt) null else {},
+    parameters: if (build_options.enable_pjrt) ?pjrt_parameters.Store else void = if (build_options.enable_pjrt) null else {},
     device_kind: []const u8 = "",
     precision: @import("precision.zig").Policy = .f32,
     gemm: @import("precision.zig").Gemm = .provider_default,
@@ -8383,7 +8384,7 @@ fn archRunCachedDecoder(ptr: *anyopaque, state: *@import("resident_decoder.zig")
     const shape = [_]i64{ 1, @intCast(state.encoder_rows), if (state.encoder_decoder_config) |cfg| cfg.d_model else 0 };
     if (detached) declared[inputs.len] = .{ .tensor = Tensor.borrowFloat32(allocator, "encoder_hidden_states", &shape, &.{}), .shape_only = true };
     if (state.resident == null) {
-        const resident = try state.allocator.create(@import("../graph/pjrt_decoder_state.zig").State);
+        const resident = try state.allocator.create(@import("resident_decoder.zig").Resident);
         resident.* = .{ .allocator = state.allocator, .capacity = state.capacity, .admitted_bytes = state.bank_bytes };
         state.resident = resident;
     }

@@ -3065,7 +3065,7 @@ pub const NativeGenerationPipeline = struct {
     /// Defaults to the loaded PJRT session policy when a session owns the client.
     pjrt_media_bucket_rows: usize = 0,
     pjrt_precision: ?@import("../execution/precision.zig").Policy = null,
-    pjrt_admission: ?*const @import("../graph/pjrt_admission.zig").Context = null,
+    pjrt_admission: ?*const @import("../graph/pjrt_admission_context.zig").Context = null,
     pjrt_plugin_path: ?[:0]const u8 = null,
 
     const prefetch_drain_budget_per_step: usize = 4;

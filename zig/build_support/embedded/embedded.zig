@@ -255,8 +255,8 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     });
     const capi_native_check = b.step("embedded-capi-check", "Compile the public C API with its independent local source owner");
     capi_native_check.dependOn(&capi_native_object.step);
-    const capi_boundary = @import("embedded_boundary.zig").add(b, capi_mod);
-    b.step("embedded-native-module-boundary-check", "Resolve the native public C API source and module boundary").dependOn(&capi_boundary.step);
+    const boundary_check = b.step("embedded-native-module-boundary-check", "Resolve the native public C API source and module boundary");
+    @import("embedded_boundary.zig").afterBinding(boundary_check, capi_native_object, null);
 
     // Public C ABI and native inference have independent compilation owners.
     // The server storage archive keeps its private operations and handle owner;
@@ -415,8 +415,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     const public_consumer_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = public_consumer_mod });
     b.step("embedded-package-test", "Exercise lake readers and SQL through the public Zig package")
         .dependOn(&b.addRunArtifact(public_consumer_tests).step);
-    const package_boundary = @import("embedded_boundary.zig").add(b, antfly_embedded_pkg_mod);
-    b.top_level_steps.get("embedded-native-module-boundary-check").?.step.dependOn(&package_boundary.step);
+    @import("embedded_boundary.zig").afterBinding(boundary_check, public_consumer_tests, "antfly-embedded");
 
     const install_licenses = @import("../../lib/product_licenses/build.zig").installApache(b, b.path(".."), "libantfly", "share/licenses/libantfly");
     b.getInstallStep().dependOn(install_licenses);

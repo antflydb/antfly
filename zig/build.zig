@@ -210,7 +210,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     antfly_mod.addImport("vopr", vopr_mod);
     antfly_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
 
-    const wasm = @import("build_support/embedded/wasm.zig").add(b, sentencepiece_proto_source);
+    const wasm = @import("build_support/embedded/wasm.zig").add(b, sentencepiece_proto_source, shared.antfly_version);
     const wasm_step = b.step("wasm", "Build and install the unified Antfly WASM bundle");
     dependOnAll(wasm_step, wasm.install);
     wasm.smoke.step.dependOn(wasm_step);

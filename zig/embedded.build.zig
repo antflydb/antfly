@@ -58,7 +58,7 @@ pub fn buildDependency(b: *std.Build, comptime asking_build_zig: type) void {
     b.getInstallStep().dependOn(library_step);
     b.default_step = library_step;
 
-    const wasm = wasm_owner.add(b, shared.sentencepiece_proto_source);
+    const wasm = wasm_owner.add(b, shared.sentencepiece_proto_source, shared.antfly_version);
     b.installArtifact(wasm.artifact);
     const wasm_step = b.step("wasm", "Build the embedded WASM bundle");
     for (wasm.install) |step| wasm_step.dependOn(step);

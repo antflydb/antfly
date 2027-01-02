@@ -24,22 +24,10 @@ const coverage_policy_mod = @import("coverage_policy.zig");
 const index_manager = @import("../storage/db/catalog/index_manager.zig");
 const internal_keys = @import("../storage/internal_keys.zig");
 
-pub fn parseIndexKind(value: std.json.Value) !db_types.IndexKind {
-    if (value != .object) return .full_text;
-    const type_value = value.object.get("type") orelse return .full_text;
-    if (type_value != .string) return error.InvalidCreateTableRequest;
-    if (std.mem.eql(u8, type_value.string, "full_text")) return .full_text;
-    if (std.mem.eql(u8, type_value.string, "graph")) return .graph;
-    if (std.mem.eql(u8, type_value.string, "algebraic")) return .algebraic;
-    if (std.mem.eql(u8, type_value.string, "embeddings")) {
-        const sparse = if (value.object.get("sparse")) |sparse_value| switch (sparse_value) {
-            .bool => sparse_value.bool,
-            else => return error.InvalidCreateTableRequest,
-        } else false;
-        return if (sparse) .sparse_vector else .dense_vector;
-    }
-    return error.UnsupportedCreateTableRequest;
-}
+const fields = @import("index_config_fields.zig");
+pub const parseIndexKind = fields.parseIndexKind;
+pub const isCatalogMetadataField = fields.isCatalogMetadataField;
+pub const appendJsonString = fields.appendJsonString;
 
 pub fn parseIndexConfig(alloc: std.mem.Allocator, index_name: []const u8, index_json: []const u8) !db_types.IndexConfig {
     return try parseIndexConfigWithOptions(alloc, index_name, index_json, .{});
@@ -189,43 +177,7 @@ pub fn extractIndexConfigJsonWithOptions(
         else => {},
     }
 
-    var out = std.ArrayListUnmanaged(u8).empty;
-    defer out.deinit(alloc);
-    try out.append(alloc, '{');
-    var first = true;
-    var it = value.object.iterator();
-    while (it.next()) |entry| {
-        if (isCatalogMetadataField(kind, entry.key_ptr.*)) continue;
-        if (!first) try out.append(alloc, ',');
-        first = false;
-        try appendJsonString(alloc, &out, entry.key_ptr.*);
-        try out.append(alloc, ':');
-        const encoded = try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(entry.value_ptr.*, .{})});
-        defer alloc.free(encoded);
-        try out.appendSlice(alloc, encoded);
-    }
-    try out.append(alloc, '}');
-    return try out.toOwnedSlice(alloc);
-}
-
-/// Fields owned by the table/catalog API rather than an index runtime. Keep
-/// this boundary centralized: leaking private lifecycle metadata into strict
-/// runtime parsers changes config hashes and can strand an index incarnation.
-pub fn isCatalogMetadataField(kind: db_types.IndexKind, field: []const u8) bool {
-    if (std.mem.eql(u8, field, "type") or
-        std.mem.eql(u8, field, "name") or
-        std.mem.eql(u8, field, "description") or
-        std.mem.eql(u8, field, "validation") or
-        std.mem.eql(u8, field, "enrichments") or
-        std.mem.eql(u8, field, "derive_from_schema") or
-        (kind == .algebraic and std.mem.eql(u8, field, "aggregates")) or
-        std.mem.eql(u8, field, coverage_policy_mod.metric_controls_field) or
-        std.mem.eql(u8, field, coverage_policy_mod.incarnation_field) or
-        std.mem.eql(u8, field, coverage_policy_mod.legacy_coverage_incarnation_field))
-    {
-        return true;
-    }
-    return kind != .algebraic and std.mem.eql(u8, field, "version");
+    return fields.runtimeJson(alloc, kind, value);
 }
 
 pub fn normalizeManagedEmbeddingIndexDimensionJsonWithOptions(
@@ -355,11 +307,6 @@ fn normalizeManagedEmbeddingIndexDimensionsInternal(
     }
     try out.append(alloc, '}');
     return try out.toOwnedSlice(alloc);
-}
-pub fn appendJsonString(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), value: []const u8) !void {
-    const escaped = try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(value, .{})});
-    defer alloc.free(escaped);
-    try out.appendSlice(alloc, escaped);
 }
 
 test "runtime index config strips catalog-only lifecycle metadata" {

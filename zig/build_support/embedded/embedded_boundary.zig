@@ -16,6 +16,34 @@
 //! Audit the real named module graph for each embedded target/profile.
 const std = @import("std");
 
+// A compile can replace its root graph when storage and read-session
+// ownership is finalized. Capture the same graph the compiler actually sees.
+const Pending = struct {
+    step: *std.Build.Step,
+    artifact: *std.Build.Step.Compile,
+    imported: ?[]const u8,
+};
+var pending: std.ArrayList(Pending) = .empty;
+
+pub fn afterBinding(step: *std.Build.Step, artifact: *std.Build.Step.Compile, imported: ?[]const u8) void {
+    pending.append(artifact.step.owner.allocator, .{ .step = step, .artifact = artifact, .imported = imported }) catch @panic("OOM");
+}
+
+pub fn finalize(b: *std.Build) void {
+    var i: usize = 0;
+    while (i < pending.items.len) {
+        const item = pending.items[i];
+        if (item.artifact.step.owner != b) {
+            i += 1;
+            continue;
+        }
+        const root = item.artifact.root_module;
+        const module = if (item.imported) |key| root.import_table.get(key).? else root;
+        item.step.dependOn(&add(b, module).step);
+        _ = pending.swapRemove(i);
+    }
+}
+
 fn dependencyOwned(b: *std.Build, source: std.Build.LazyPath) bool {
     const owner = switch (source) {
         .src_path => |path| path.owner,

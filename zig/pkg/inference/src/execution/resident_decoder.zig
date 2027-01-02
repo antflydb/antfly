@@ -16,8 +16,13 @@
 //! Explicit request cache, outside loaded-model caches and execution lanes.
 //! The reservation pins its source model until all provider buffers retire.
 const std = @import("std");
-const enabled = @import("build_options").enable_pjrt;
-const Resident = if (enabled) @import("../graph/pjrt_decoder_state.zig").State else opaque {};
+const build_options = @import("build_options");
+const enabled = build_options.enable_pjrt;
+const resident_backend = if (build_options.enable_pjrt) @import("../graph/pjrt_decoder_state.zig") else struct {
+    pub const State = opaque {};
+};
+pub const Resident = resident_backend.State;
+const pjrt_api = if (build_options.enable_pjrt) @import("pjrt") else struct {};
 const Session = @import("../backends/session.zig").Session;
 const Tensor = @import("../backends/tensor.zig").Tensor;
 const Config = @import("../models/gpt.zig").Config;
@@ -229,7 +234,7 @@ pub const Decoder = struct {
         const bytes = try std.math.mul(usize, elements, @sizeOf(f32));
         // Two non-donated generations coexist through publication. Initial
         // state is produced on device; the host retains only buffer headers.
-        const header_size = if (comptime enabled) @sizeOf(@import("pjrt").pjrt.Buffer) else @sizeOf(usize) * 4;
+        const header_size = if (comptime enabled) @sizeOf(pjrt_api.pjrt.Buffer) else @sizeOf(usize) * 4;
         const headers = try std.math.mul(usize, try std.math.add(usize, try std.math.mul(usize, banks, 3), 4), header_size);
         const reservation = (try reserveState(source, requested, try std.math.add(usize, headers, 2 * @sizeOf(f32)), try std.math.add(usize, try std.math.mul(usize, bytes, 2), 2 * @sizeOf(f32)), control)) orelse return null;
         return .{ .allocator = a, .source = source, .config = cfg, .capacity = capacity, .limit = limit, .bank_bytes = bytes, .reservation = reservation, .control = control };
@@ -245,7 +250,7 @@ pub const Decoder = struct {
         if (encoder_rows == 0 or encoder_rows > cfg.max_source_positions or cfg.decoder_layers == 0 or cfg.d_model == 0 or cfg.max_target_positions == 0) return error.InvalidModelConfig;
         const bytes = try std.math.mul(usize, try std.math.mul(usize, cfg.decoder_layers, try std.math.mul(usize, try std.math.add(usize, cfg.max_target_positions, encoder_rows), cfg.d_model)), 2 * @sizeOf(f32));
         const banks = try std.math.mul(usize, cfg.decoder_layers, 4);
-        const header_size = if (comptime enabled) @sizeOf(@import("pjrt").pjrt.Buffer) else @sizeOf(usize) * 4;
+        const header_size = if (comptime enabled) @sizeOf(pjrt_api.pjrt.Buffer) else @sizeOf(usize) * 4;
         const headers = try std.math.mul(usize, try std.math.add(usize, try std.math.mul(usize, banks, 3), 4), header_size);
         const reservation = (try reserveState(source, requested, try std.math.add(usize, headers, 2 * @sizeOf(f32)), try std.math.add(usize, try std.math.mul(usize, bytes, 2), 2 * @sizeOf(f32)), control)) orelse return null;
         return .{ .allocator = a, .source = source, .config = .{}, .encoder_decoder_config = cfg, .encoder_rows = encoder_rows, .capacity = cfg.max_target_positions, .limit = cfg.max_target_positions, .bank_bytes = bytes, .reservation = reservation, .control = control };

@@ -19,7 +19,7 @@ const std = @import("std");
 const record_reader = @import("antfly-json").records;
 const policy = @import("sql_view_requirements.zig");
 const required = @import("../common/sql_view_index_requirement.zig");
-const configs = @import("../api/table_index_config.zig");
+const configs = @import("../api/index_config_fields.zig");
 const coverage = @import("../api/coverage_policy.zig");
 pub const Requirement = required.Requirement;
 
@@ -72,7 +72,7 @@ fn fromConfig(a: std.mem.Allocator, indexes: std.json.Value, name: []const u8) !
     const config = indexes.object.get(name) orelse return error.IndexNotFound;
     if (try configs.parseIndexKind(config) != .full_text) return error.InvalidIndexConfig;
     const incarnation = coverage.incarnation(config) orelse return error.IndexNotFound;
-    const runtime_json = try configs.extractIndexConfigJson(a, name, config);
+    const runtime_json = try configs.runtimeJson(a, .full_text, config);
     defer a.free(runtime_json);
     const config_hash = try @import("../storage/internal_keys.zig").derivedCoverageConfigFingerprint(a, runtime_json);
     return .{ .name = try a.dupe(u8, name), .incarnation = incarnation, .config_hash = config_hash };

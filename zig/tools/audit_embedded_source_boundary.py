@@ -98,6 +98,12 @@ def production_exclusions(
             return offset
 
         def expression_end(offset: int) -> int | None:
+            # Conditional return types can name an optional backend handle.
+            # Consume only the known type expression, never its function body.
+            if masked.startswith("?", offset):
+                offset = skip_space(offset + 1)
+            if re.match(r"void\b", masked[offset : offset + 5]):
+                return offset + 4
             if masked.startswith("struct", offset):
                 brace = skip_space(offset + len("struct"))
                 if brace < len(masked) and masked[brace] == "{":
@@ -151,16 +157,20 @@ def production_exclusions(
                 excluded.append((second, second_end) if value else (first, first_end))
     if options is not None:
         for guard in re.finditer(
-            r"\bif\s*\(\s*(?:comptime\s+)?(!?)build_options\.(\w+)\s*\)\s*return(?:\s+[^;]*)?;",
+            r"\bif\s*\(\s*(?:comptime\s+)?(!?)(?:build_options|(@import\s*\(\s*\)))\.(\w+)\s*\)\s*return(?:\s+[^;{}]*)?;",
             masked,
         ):
+            if guard[2]:
+                imported = IMPORT.fullmatch(source, guard.start(2), guard.end(2))
+                if not imported or imported[1] != "build_options":
+                    continue
             # Only a standalone statement proves the rest of this block dead.
             # An unbraced runtime if/loop, else arm, or expression can decide
             # whether the guard runs at all. Unknown syntax stays visible.
             preceding = masked[: guard.start()].rstrip()
             if not preceding or preceding[-1] not in "{;}":
                 continue
-            value = options.get(guard[2])
+            value = options.get(guard[3])
             if value is None or (not value if guard[1] else value) is not True:
                 continue
             containers = [
@@ -394,6 +404,7 @@ def audit_modules(
     ):
         raise ValueError("module graph references an unknown source owner")
     pending = collections.deque([(entry, modules[entry].resolve(), [])])
+    unresolved = {}
     visited: set[tuple[str, Path]] = set()
     while pending:
         module, path, chain = pending.popleft()
@@ -453,11 +464,15 @@ def audit_modules(
             else:
                 target = entry if imported == "root" else edges.get((module, imported))
                 if target is None or target not in modules:
-                    raise ValueError(
+                    unresolved.setdefault(
+                        (module, imported),
                         f"unresolved module import {imported!r} in {path} (owner {module}); "
-                        f"via {' -> '.join(next_chain)}"
+                        f"via {' -> '.join(next_chain)}",
                     )
+                    continue
                 pending.append((target, modules[target].resolve(), next_chain))
+    if unresolved:
+        raise ValueError("\n".join(unresolved.values()))
     return len(visited)
 
 

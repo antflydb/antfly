@@ -134,6 +134,7 @@ pub fn finalize(b: *std.Build) void {
     // A Module can feed production and builtin.is_test compilations. Fork only
     // affected graphs, after late storage options and final-link inputs exist.
     finalizeReadSessionModules(b);
+    @import("embedded_boundary.zig").finalize(b);
 }
 
 /// Cloned consumer graphs retain their own late-bound source configuration.
