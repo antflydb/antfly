@@ -17,11 +17,19 @@
 //!
 //! A relationship pattern whose type is a derived binary predicate, and a
 //! node label that is a derived unary predicate, are removed from the
-//! statement's `MATCH` and replaced by a condition on the nodes they joined.
-//! The condition is what `rules.lowerCondition` produces: one `EXISTS`
-//! subquery per derivation, over stored labels and relationships only. The
-//! rewritten statement therefore reads nothing the caller could not have
-//! read by writing the same subqueries by hand.
+//! statement's `MATCH`. What replaces them depends on what the statement has
+//! already matched:
+//!
+//! - both nodes matched: a condition, one `EXISTS` subquery per derivation;
+//! - one node matched: a `CALL` subquery that starts from it and produces the
+//!   other;
+//! - neither: a `CALL` subquery that produces every fact of the predicate.
+//!
+//! All three read stored labels and relationships only, so the rewritten
+//! statement reads nothing the caller could not have read by writing the
+//! same subqueries by hand. Producing nodes from the facts, instead of
+//! matching every node and testing it, keeps the work proportional to the
+//! facts involved.
 //!
 //! A derived fact is a set member: a pair of nodes satisfies the pattern once
 //! however many derivations it has.
@@ -72,11 +80,39 @@ pub fn expand(a: std.mem.Allocator, query: ast.Query, admitted: Admitted, diagno
     if (std.mem.indexOf(u8, query.source, reserved_prefix) != null)
         return expander.fail(.{}, "names starting with __rule are reserved when rules are in use");
     var result = query;
-    result.clauses = try expander.clauses(query.clauses);
+    var scope: Names = .empty;
+    result.clauses = try expander.clauses(query.clauses, &scope);
     const unions = try a.alloc(ast.UnionArm, query.unions.len);
-    for (query.unions, unions) |arm, *out| out.* = .{ .all = arm.all, .clauses = try expander.clauses(arm.clauses) };
+    for (query.unions, unions) |arm, *out| {
+        scope.clearRetainingCapacity();
+        out.* = .{ .all = arm.all, .clauses = try expander.clauses(arm.clauses, &scope) };
+    }
     result.unions = unions;
     return result;
+}
+
+/// A use of a derived predicate taken out of a `MATCH` pattern.
+const Atom = struct {
+    span: ast.Span,
+    name: []const u8,
+    arguments: [2][]const u8,
+    arity: usize,
+    /// An undirected relationship pattern: the predicate in either order.
+    either: bool = false,
+    done: bool = false,
+
+    fn args(self: *const Atom) []const []const u8 {
+        return self.arguments[0..self.arity];
+    }
+};
+
+const Names = std.ArrayList([]const u8);
+
+fn has(names: []const []const u8, name: []const u8) bool {
+    for (names) |item| {
+        if (std.mem.eql(u8, item, name)) return true;
+    }
+    return false;
 }
 
 const Expander = struct {
@@ -90,24 +126,72 @@ const Expander = struct {
         return error.InvalidRuleUse;
     }
 
-    fn clauses(self: *Expander, input: []const ast.Clause) Error![]const ast.Clause {
-        const out = try self.a.alloc(ast.Clause, input.len);
-        for (input, out) |clause, *slot| {
-            slot.* = clause;
+    /// Expands one clause list. `scope` holds the variables bound so far and
+    /// is updated as clauses bind more; it decides whether a derived
+    /// predicate starts from a node the statement already has.
+    fn clauses(self: *Expander, input: []const ast.Clause, scope: *Names) Error![]const ast.Clause {
+        var out: std.ArrayList(ast.Clause) = .empty;
+        for (input) |clause| {
             switch (clause.operation) {
-                .match => |match| slot.operation = .{ .match = try self.expandMatch(clause.span, match) },
-                .subquery => |inner| slot.operation = .{ .subquery = try self.clauses(inner) },
+                .match => |match| {
+                    try self.expandMatch(clause.span, match, scope.items, &out);
+                    for (match.paths) |path| {
+                        if (path.alias) |alias| try scope.append(self.a, alias);
+                        for (path.nodes) |node| if (node.alias) |alias| try scope.append(self.a, alias);
+                        for (path.edges) |edge| if (edge.alias) |alias| try scope.append(self.a, alias);
+                    }
+                },
+                .subquery => |inner| {
+                    // A subquery sees only what its leading WITH imports.
+                    var local: Names = .empty;
+                    if (inner.len != 0 and inner[0].operation == .project) try local.appendSlice(self.a, scope.items);
+                    var copy = clause;
+                    copy.operation = .{ .subquery = try self.clauses(inner, &local) };
+                    try out.append(self.a, copy);
+                    if (inner.len != 0 and inner[inner.len - 1].operation == .project)
+                        try self.project(inner[inner.len - 1].operation.project.value, scope, true);
+                },
                 .project => |projection| {
                     var value = projection.value;
-                    if (value.predicate) |predicate| value.predicate = try self.expression(predicate);
-                    slot.operation = .{ .project = .{ .value = value, .final = projection.final } };
+                    if (value.predicate) |predicate| value.predicate = try self.expression(predicate, scope.items);
+                    var copy = clause;
+                    copy.operation = .{ .project = .{ .value = value, .final = projection.final } };
+                    try out.append(self.a, copy);
+                    try self.project(projection.value, scope, false);
                 },
-                .create => |paths| for (paths) |path| try self.refuse(path, "a derived predicate cannot be written; it is computed from stored facts"),
-                .merge => |merge| try self.refuse(merge.path, "a derived predicate cannot be written; it is computed from stored facts"),
-                else => {},
+                .unwind => |unwind| {
+                    try out.append(self.a, clause);
+                    try scope.append(self.a, unwind.alias);
+                },
+                .call => |procedure| {
+                    try out.append(self.a, clause);
+                    for (procedure.yields) |yield| try scope.append(self.a, yield.alias);
+                },
+                .create => |paths| {
+                    for (paths) |path| try self.refuse(path, "a derived predicate cannot be written; it is computed from stored facts");
+                    try out.append(self.a, clause);
+                },
+                .merge => |merge| {
+                    try self.refuse(merge.path, "a derived predicate cannot be written; it is computed from stored facts");
+                    try out.append(self.a, clause);
+                },
+                else => try out.append(self.a, clause),
             }
         }
-        return out;
+        return out.toOwnedSlice(self.a);
+    }
+
+    /// Applies a projection to the scope: without `*` it replaces what was
+    /// bound, unless it is the result of a subquery, which adds to it.
+    fn project(self: *Expander, projection: ast.Projection, scope: *Names, adds: bool) Error!void {
+        if (!projection.wildcard and !adds) scope.clearRetainingCapacity();
+        for (projection.items) |item| {
+            if (item.alias) |alias| {
+                try scope.append(self.a, alias);
+            } else if (item.expression.value == .variable) {
+                try scope.append(self.a, item.expression.value.variable);
+            }
+        }
     }
 
     fn refuse(self: *Expander, path: ast.Path, message: []const u8) Error!void {
@@ -122,26 +206,28 @@ const Expander = struct {
     /// Follows the boolean structure of a predicate into `EXISTS` subqueries.
     /// Other expressions are left alone: a pattern comprehension that names a
     /// derived type is then rejected by binding as an unknown type.
-    fn expression(self: *Expander, input: *const ast.Expr) Error!*const ast.Expr {
+    fn expression(self: *Expander, input: *const ast.Expr, scope: []const []const u8) Error!*const ast.Expr {
         switch (input.value) {
             .exists => |inner| {
+                var local: Names = .empty;
+                try local.appendSlice(self.a, scope);
                 const out = try self.a.create(ast.Expr);
                 out.* = input.*;
-                out.value = .{ .exists = try self.clauses(inner) };
+                out.value = .{ .exists = try self.clauses(inner, &local) };
                 return out;
             },
             .unary => |unary| {
                 if (unary.op != .not) return input;
                 const out = try self.a.create(ast.Expr);
                 out.* = input.*;
-                out.value = .{ .unary = .{ .op = unary.op, .operand = try self.expression(unary.operand) } };
+                out.value = .{ .unary = .{ .op = unary.op, .operand = try self.expression(unary.operand, scope) } };
                 return out;
             },
             .binary => |binary| {
                 if (binary.op != .@"and" and binary.op != .@"or" and binary.op != .xor) return input;
                 const out = try self.a.create(ast.Expr);
                 out.* = input.*;
-                out.value = .{ .binary = .{ .op = binary.op, .left = try self.expression(binary.left), .right = try self.expression(binary.right) } };
+                out.value = .{ .binary = .{ .op = binary.op, .left = try self.expression(binary.left, scope), .right = try self.expression(binary.right, scope) } };
                 return out;
             },
             else => return input,
@@ -158,46 +244,191 @@ const Expander = struct {
         return false;
     }
 
-    fn expandMatch(self: *Expander, span: ast.Span, input: ast.Match) Error!ast.Match {
+    /// Appends the clauses that replace one `MATCH`.
+    ///
+    /// The patterns left after removing derived predicates are the pieces. A
+    /// piece is an anchor when it holds a node the statement already has, or
+    /// one that inline properties or an equality in `WHERE` pin down. Anchors
+    /// are matched first. Each derived predicate then becomes, in order of
+    /// preference: a condition, when all its nodes are matched; a subquery
+    /// that starts from the matched node and produces the other; or a
+    /// subquery that produces every fact of the predicate. The remaining
+    /// pieces and the caller's `WHERE` come last, over the produced nodes.
+    fn expandMatch(self: *Expander, span: ast.Span, input: ast.Match, scope: []const []const u8, out: *std.ArrayList(ast.Clause)) Error!void {
         var result = input;
-        if (input.predicate) |predicate| result.predicate = try self.expression(predicate);
-        var paths: std.ArrayList(ast.Path) = .empty;
-        var condition: std.ArrayList(u8) = .empty;
+        if (input.predicate) |predicate| {
+            // The predicate also sees what this clause itself matches.
+            var visible: Names = .empty;
+            try visible.appendSlice(self.a, scope);
+            for (input.paths) |path| {
+                for (path.nodes) |node| if (node.alias) |alias| try visible.append(self.a, alias);
+                for (path.edges) |edge| if (edge.alias) |alias| try visible.append(self.a, alias);
+            }
+            result.predicate = try self.expression(predicate, visible.items);
+        }
+        var pieces: std.ArrayList(ast.Path) = .empty;
+        var atoms: std.ArrayList(Atom) = .empty;
+        var found = false;
         for (input.paths) |path| {
             if (!self.uses(path)) {
-                try paths.append(self.a, path);
+                try pieces.append(self.a, path);
                 continue;
             }
+            found = true;
             if (input.optional) return self.fail(path.span, "OPTIONAL MATCH cannot use a derived predicate; test it with EXISTS in WHERE instead");
             if (path.alias != null or path.selector != .all) return self.fail(path.span, "a path that uses a derived predicate cannot be named or be a shortest path");
-            try self.splitPath(path, &paths, &condition);
+            try self.splitPath(path, &pieces, &atoms);
         }
-        if (condition.items.len == 0) return result;
-        result.paths = try paths.toOwnedSlice(self.a);
+        if (!found) return out.append(self.a, .{ .span = span, .operation = .{ .match = result } });
 
-        // The compiler is the only producer of expressions, so the condition
-        // is compiled as the predicate of a throwaway statement.
-        const statement = try std.fmt.allocPrint(self.a, "MATCH (n) WHERE {s} RETURN 1 AS found", .{condition.items});
+        // Equalities in WHERE that pin a node of this clause.
+        var pins: std.ArrayList(struct { alias: []const u8, holds: *const ast.Expr }) = .empty;
+        if (input.predicate) |predicate| {
+            var pending: std.ArrayList(*const ast.Expr) = .empty;
+            try pending.append(self.a, predicate);
+            while (pending.pop()) |item| switch (item.value) {
+                .binary => |binary| switch (binary.op) {
+                    .@"and" => {
+                        try pending.append(self.a, binary.left);
+                        try pending.append(self.a, binary.right);
+                    },
+                    .eq => for ([2]*const ast.Expr{ binary.left, binary.right }, [2]*const ast.Expr{ binary.right, binary.left }) |side, other| {
+                        if (side.value != .property or side.value.property.base.value != .variable) continue;
+                        if (other.value != .literal and other.value != .parameter) continue;
+                        try pins.append(self.a, .{ .alias = side.value.property.base.value.variable, .holds = item });
+                    },
+                    else => {},
+                },
+                else => {},
+            };
+        }
+
+        var matched: Names = .empty;
+        try matched.appendSlice(self.a, scope);
+        const anchor = try self.a.alloc(bool, pieces.items.len);
+        for (pieces.items, anchor) |piece, *flag| {
+            flag.* = for (piece.nodes) |node| {
+                const alias = node.alias orelse continue;
+                if (has(scope, alias) or node.properties.len != 0) break true;
+                const pinned = for (pins.items) |pin| {
+                    if (std.mem.eql(u8, pin.alias, alias)) break true;
+                } else false;
+                if (pinned) break true;
+            } else false;
+        }
+        // An undirected use, or one from a node to itself, is only ever
+        // tested, so its nodes are matched up front.
+        for (atoms.items) |atom| {
+            if (!atom.either and !(atom.arity == 2 and std.mem.eql(u8, atom.arguments[0], atom.arguments[1]))) continue;
+            for (pieces.items, anchor) |piece, *flag| for (piece.nodes) |node| {
+                if (node.alias != null and has(atom.args(), node.alias.?)) flag.* = true;
+            };
+        }
+        for (pieces.items, anchor) |piece, flag| {
+            if (flag) for (piece.nodes) |node| if (node.alias) |alias| try matched.append(self.a, alias);
+        }
+
+        var condition: std.ArrayList(u8) = .empty;
+        var generators: std.ArrayList(u8) = .empty;
+        var remaining = atoms.items.len;
+        while (remaining != 0) : (remaining -= 1) {
+            var pick: ?*Atom = null;
+            var bound: [2]bool = .{ false, false };
+            var best: usize = 0;
+            for (atoms.items) |*atom| {
+                if (atom.done) continue;
+                var count: usize = 0;
+                for (atom.args()) |argument| count += @intFromBool(has(matched.items, argument));
+                const score = if (count == atom.arity) 3 else if (count != 0) 2 else @as(usize, 1);
+                if (score <= best) continue;
+                best = score;
+                pick = atom;
+            }
+            const atom = pick.?;
+            atom.done = true;
+            for (atom.args(), 0..) |argument, at| bound[at] = has(matched.items, argument);
+            if (best == 3) {
+                if (condition.items.len != 0) try condition.appendSlice(self.a, " AND ");
+                if (atom.either) {
+                    try condition.append(self.a, '(');
+                    try self.tested(atom.span, atom.name, atom.args(), &condition);
+                    try condition.appendSlice(self.a, " OR ");
+                    try self.tested(atom.span, atom.name, &.{ atom.arguments[1], atom.arguments[0] }, &condition);
+                    try condition.append(self.a, ')');
+                } else try self.tested(atom.span, atom.name, atom.args(), &condition);
+                continue;
+            }
+            const names = try self.freshPrefix();
+            var diagnosed: rules.Diagnostic = .{};
+            const text = rules.lowerGenerator(self.a, self.admitted.program, self.admitted.analysis, atom.name, atom.args(), bound[0..atom.arity], .{ .key_property = self.admitted.key_property, .variable_prefix = names }, &diagnosed) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NotLowerable => return self.fail(atom.span, diagnosed.message),
+            };
+            try generators.appendSlice(self.a, text);
+            try generators.append(self.a, ' ');
+            for (atom.args()) |argument| try matched.append(self.a, argument);
+        }
+
+        const extra: ?*const ast.Expr = if (condition.items.len == 0) null else compiled: {
+            const parsed = try self.compile(span, try std.fmt.allocPrint(self.a, "MATCH (n) WHERE {s} RETURN 1 AS found", .{condition.items}));
+            break :compiled parsed[0].operation.match.predicate.?;
+        };
+        const predicate = try self.both(span, result.predicate, extra);
+        if (generators.items.len == 0) {
+            result.paths = try pieces.toOwnedSlice(self.a);
+            result.predicate = predicate;
+            return out.append(self.a, .{ .span = span, .operation = .{ .match = result } });
+        }
+
+        var first: std.ArrayList(ast.Path) = .empty;
+        var last: std.ArrayList(ast.Path) = .empty;
+        var pinned: ?*const ast.Expr = null;
+        for (pieces.items, anchor) |piece, flag| {
+            try (if (flag) &first else &last).append(self.a, piece);
+            if (!flag) continue;
+            for (pins.items) |pin| for (piece.nodes) |node| {
+                if (node.alias != null and std.mem.eql(u8, node.alias.?, pin.alias)) pinned = try self.both(span, pinned, pin.holds);
+            };
+        }
+        if (first.items.len != 0) {
+            var before = result;
+            before.paths = try first.toOwnedSlice(self.a);
+            before.predicate = pinned;
+            try out.append(self.a, .{ .span = span, .operation = .{ .match = before } });
+        }
+        const produced = try self.compile(span, try std.fmt.allocPrint(self.a, "{s}RETURN 1 AS found", .{generators.items}));
+        try out.appendSlice(self.a, produced[0 .. produced.len - 1]);
+        result.paths = try last.toOwnedSlice(self.a);
+        result.predicate = predicate;
+        try out.append(self.a, .{ .span = span, .operation = .{ .match = result } });
+    }
+
+    fn both(self: *Expander, span: ast.Span, left: ?*const ast.Expr, right: ?*const ast.Expr) Error!?*const ast.Expr {
+        const l = left orelse return right;
+        const r = right orelse return left;
+        const joined = try self.a.create(ast.Expr);
+        joined.* = .{ .span = span, .depth = @max(l.depth, r.depth) + 1, .value = .{ .binary = .{ .op = .@"and", .left = l, .right = r } } };
+        return joined;
+    }
+
+    /// The compiler is the only producer of statement trees, so generated
+    /// text is compiled as a statement of its own. Its spans index that
+    /// text; they are pointed at the clause being replaced so that nothing
+    /// downstream slices the caller's text out of range.
+    fn compile(self: *Expander, span: ast.Span, statement: []const u8) Error![]const ast.Clause {
         var ignored: compiler.Diagnostic = .{};
         const parsed = compiler.compileInto(self.a, statement, .{}, &ignored) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return self.fail(span, "the rules for a predicate used here are too large to run inside a statement"),
         };
-        const derived = @constCast(parsed.query.clauses[0].operation.match.predicate.?);
-        // Its spans index the throwaway statement. Point them at the clause
-        // so nothing downstream slices the caller's text out of range.
-        respan(derived, span);
-        result.predicate = if (result.predicate) |existing| both: {
-            const joined = try self.a.create(ast.Expr);
-            joined.* = .{ .span = span, .depth = @max(existing.depth, derived.depth) + 1, .value = .{ .binary = .{ .op = .@"and", .left = existing, .right = derived } } };
-            break :both joined;
-        } else derived;
-        return result;
+        var copy = try self.a.dupe(ast.Clause, parsed.query.clauses);
+        respan([]ast.Clause, &copy, span);
+        return copy;
     }
 
-    /// Splits `input` at each derived relationship and appends the pieces to
-    /// `paths` and the derived conditions to `condition`.
-    fn splitPath(self: *Expander, input: ast.Path, paths: *std.ArrayList(ast.Path), condition: *std.ArrayList(u8)) Error!void {
+    /// Splits `input` at each derived relationship, appending the pieces to
+    /// `pieces` and the derived predicates it used to `atoms`.
+    fn splitPath(self: *Expander, input: ast.Path, pieces: *std.ArrayList(ast.Path), atoms: *std.ArrayList(Atom)) Error!void {
         const nodes = try self.a.dupe(ast.Node, input.nodes);
         for (nodes) |*node| {
             var kept: std.ArrayList([]const u8) = .empty;
@@ -206,7 +437,7 @@ const Expander = struct {
                     try kept.append(self.a, label);
                     continue;
                 }
-                try self.apply(node.span, label, &.{try self.nodeName(node)}, condition);
+                try atoms.append(self.a, .{ .span = node.span, .name = label, .arguments = .{ try self.nodeName(node), "" }, .arity = 1 });
             }
             node.labels = try kept.toOwnedSlice(self.a);
         }
@@ -221,26 +452,17 @@ const Expander = struct {
             if (edge.variable_length or edge.min_hops != 1 or edge.max_hops == null or edge.max_hops.? != 1) return self.fail(edge.span, "a derived predicate cannot be repeated in a path; declare it transitive in the rules instead");
             const left = try self.nodeName(&nodes[at]);
             const right = try self.nodeName(&nodes[at + 1]);
-            switch (edge.direction) {
-                .out => try self.apply(edge.span, edge.types[0], &.{ left, right }, condition),
-                .in => try self.apply(edge.span, edge.types[0], &.{ right, left }, condition),
-                .both => {
-                    if (condition.items.len != 0) try condition.appendSlice(self.a, " AND ");
-                    try condition.append(self.a, '(');
-                    var either: std.ArrayList(u8) = .empty;
-                    try self.apply(edge.span, edge.types[0], &.{ left, right }, &either);
-                    try either.appendSlice(self.a, " OR ");
-                    var other: std.ArrayList(u8) = .empty;
-                    try self.apply(edge.span, edge.types[0], &.{ right, left }, &other);
-                    try condition.appendSlice(self.a, either.items);
-                    try condition.appendSlice(self.a, other.items);
-                    try condition.append(self.a, ')');
-                },
-            }
-            try paths.append(self.a, .{ .span = input.span, .alias = null, .nodes = nodes[start .. at + 1], .edges = input.edges[start..at] });
+            try atoms.append(self.a, .{
+                .span = edge.span,
+                .name = edge.types[0],
+                .arguments = if (edge.direction == .in) .{ right, left } else .{ left, right },
+                .arity = 2,
+                .either = edge.direction == .both,
+            });
+            try pieces.append(self.a, .{ .span = input.span, .alias = null, .nodes = nodes[start .. at + 1], .edges = input.edges[start..at] });
             start = at + 1;
         }
-        try paths.append(self.a, .{ .span = input.span, .alias = null, .nodes = nodes[start..], .edges = input.edges[start..] });
+        try pieces.append(self.a, .{ .span = input.span, .alias = null, .nodes = nodes[start..], .edges = input.edges[start..] });
     }
 
     /// The node's variable, giving an anonymous node one.
@@ -252,46 +474,48 @@ const Expander = struct {
         return alias;
     }
 
-    fn apply(self: *Expander, span: ast.Span, predicate: []const u8, arguments: []const []const u8, condition: *std.ArrayList(u8)) Error!void {
-        const prefix = try std.fmt.allocPrint(self.a, reserved_prefix ++ "{d}_", .{self.next});
-        self.next += 1;
+    fn freshPrefix(self: *Expander) Error![]const u8 {
+        defer self.next += 1;
+        return std.fmt.allocPrint(self.a, reserved_prefix ++ "{d}_", .{self.next});
+    }
+
+    fn tested(self: *Expander, span: ast.Span, predicate: []const u8, arguments: []const []const u8, condition: *std.ArrayList(u8)) Error!void {
         var found: rules.Diagnostic = .{};
-        const text = rules.lowerCondition(self.a, self.admitted.program, self.admitted.analysis, predicate, arguments, .{ .key_property = self.admitted.key_property, .variable_prefix = prefix }, &found) catch |err| switch (err) {
+        const text = rules.lowerCondition(self.a, self.admitted.program, self.admitted.analysis, predicate, arguments, .{ .key_property = self.admitted.key_property, .variable_prefix = try self.freshPrefix() }, &found) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NotLowerable => return self.fail(span, found.message),
         };
-        if (condition.items.len != 0) try condition.appendSlice(self.a, " AND ");
         try condition.appendSlice(self.a, text);
     }
 };
 
-/// Sets every span in a compiled condition to `span`. It covers the
-/// expression forms `rules.lowerCondition` emits.
-fn respan(expr: *ast.Expr, span: ast.Span) void {
-    expr.span = span;
-    switch (expr.value) {
-        .property => |property| respan(@constCast(property.base), span),
-        .unary => |unary| respan(@constCast(unary.operand), span),
-        .binary => |binary| {
-            respan(@constCast(binary.left), span);
-            respan(@constCast(binary.right), span);
+/// Sets every span reachable from `value` to `span`. The tree must be one the
+/// compiler has just built for this module, which it then owns.
+fn respan(comptime T: type, value: *T, span: ast.Span) void {
+    if (T == ast.Span) {
+        value.* = span;
+        return;
+    }
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+            if (!attrs.@"comptime") respan(Field, &@field(value, name), span);
         },
-        .comparison => |comparison| for (comparison.operands) |operand| respan(@constCast(operand), span),
-        .exists => |inner| for (@constCast(inner)) |*clause| {
-            clause.span = span;
-            switch (clause.operation) {
-                .match => |*match| {
-                    for (@constCast(match.paths)) |*item| {
-                        item.span = span;
-                        for (@constCast(item.nodes)) |*node| node.span = span;
-                        for (@constCast(item.edges)) |*edge| edge.span = span;
-                    }
-                    if (match.predicate) |predicate| respan(@constCast(predicate), span);
-                },
-                .project => |*projection| for (projection.value.items) |item| respan(@constCast(item.expression), span),
+        .@"union" => |info| {
+            if (info.tag_type == null) return;
+            switch (value.*) {
+                inline else => |*payload| if (@TypeOf(payload.*) != void) respan(@TypeOf(payload.*), payload, span),
+            }
+        },
+        .optional => |info| if (value.*) |*payload| respan(info.child, payload, span),
+        .pointer => |info| {
+            if (info.child == u8) return;
+            switch (info.size) {
+                .slice => for (@constCast(value.*)) |*item| respan(info.child, item, span),
+                .one => respan(info.child, @constCast(value.*), span),
                 else => {},
             }
         },
+        .array => |info| for (value) |*item| respan(info.child, item, span),
         else => {},
     }
 }
@@ -318,7 +542,16 @@ fn expandForTest(a: std.mem.Allocator, statement: []const u8, diagnostic: *compi
     return expand(a, parsed.query, admitted, diagnostic);
 }
 
-test "derived relationships and labels become conditions on stored facts" {
+fn kinds(a: std.mem.Allocator, clauses: []const ast.Clause) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (clauses) |clause| {
+        if (out.items.len != 0) try out.append(a, ' ');
+        try out.appendSlice(a, @tagName(clause.operation));
+    }
+    return out.items;
+}
+
+test "derived relationships and labels are produced from stored facts" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -328,30 +561,69 @@ test "derived relationships and labels become conditions on stored facts" {
     const raw = try compiler.compileInto(a, "MATCH (s:Node)-[:owner]->(p) RETURN s.id", .{}, &diagnostic);
     try testing.expect(std.meta.isError(binder.validate(a, org, raw.query)));
 
-    const simple = try expandForTest(a, "MATCH (s:Node)-[:owner]->(p) WHERE s.id <> 'x' RETURN s.id, p.id", &diagnostic);
-    const match = simple.clauses[0].operation.match;
-    try testing.expectEqual(@as(usize, 2), match.paths.len);
-    try testing.expectEqual(@as(usize, 0), match.paths[0].edges.len);
-    try testing.expectEqualStrings("s", match.paths[0].nodes[0].alias.?);
-    try testing.expectEqualStrings("p", match.paths[1].nodes[0].alias.?);
-    // The caller's predicate is kept and the derived condition is added.
-    try testing.expect(match.predicate.?.value.binary.op == .@"and");
-    try testing.expect(match.predicate.?.value.binary.right.value.binary.op == .@"or");
-    try binder.validate(a, org, simple);
+    // Nothing pins either node, so the facts are produced first and the
+    // caller's pattern and predicate then filter them.
+    const free = try expandForTest(a, "MATCH (s:Node)-[:owner]->(p) WHERE s.id <> 'x' RETURN s.id, p.id", &diagnostic);
+    try testing.expectEqualStrings("subquery match project", try kinds(a, free.clauses));
+    const after = free.clauses[1].operation.match;
+    try testing.expectEqual(@as(usize, 2), after.paths.len);
+    try testing.expectEqualStrings("s", after.paths[0].nodes[0].alias.?);
+    try testing.expectEqualStrings("Node", after.paths[0].nodes[0].labels[0]);
+    try testing.expect(after.predicate.?.value != .exists);
+    // The unbound subquery imports nothing.
+    try testing.expect(free.clauses[0].operation.subquery[0].operation == .subquery);
+    try binder.validate(a, org, free);
 
-    // A derived edge in the middle of a path splits it, and anonymous
-    // endpoints get a variable so the condition can name them.
-    const middle = try expandForTest(a, "MATCH (a)-[:PART_OF]->()<-[:owner]-(:lead)-[:LEADS]->(d) RETURN a.id, d.id", &diagnostic);
-    const split = middle.clauses[0].operation.match;
-    try testing.expectEqual(@as(usize, 2), split.paths.len);
-    try testing.expectEqual(@as(usize, 1), split.paths[0].edges.len);
-    try testing.expectEqual(@as(usize, 1), split.paths[1].edges.len);
-    try testing.expect(std.mem.startsWith(u8, split.paths[0].nodes[1].alias.?, reserved_prefix));
-    try testing.expectEqual(@as(usize, 0), split.paths[1].nodes[0].labels.len);
+    // A node pinned by inline properties, by an equality in WHERE, or by an
+    // earlier clause is matched first, and the subquery starts from it.
+    for ([_][]const u8{
+        "MATCH (s:Node {id: 'a'})-[:owner]->(p) RETURN p.id",
+        "MATCH (s:Node)-[:owner]->(p) WHERE s.id = $id AND p.id <> 'x' RETURN p.id",
+    }) |statement| {
+        const pinned = try expandForTest(a, statement, &diagnostic);
+        try testing.expectEqualStrings("match subquery match project", try kinds(a, pinned.clauses));
+        try testing.expectEqualStrings("s", pinned.clauses[0].operation.match.paths[0].nodes[0].alias.?);
+        try testing.expect(pinned.clauses[1].operation.subquery[0].operation == .project);
+        try testing.expectEqualStrings("p", pinned.clauses[2].operation.match.paths[0].nodes[0].alias.?);
+        try binder.validate(a, org, pinned);
+    }
+    const earlier = try expandForTest(a, "MATCH (s:Node) WITH s LIMIT 1 MATCH (p)<-[:owner]-(s) RETURN p.id", &diagnostic);
+    try testing.expectEqualStrings("match project match subquery match project", try kinds(a, earlier.clauses));
+    try binder.validate(a, org, earlier);
+
+    // With both nodes matched the predicate is only tested.
+    const tested = try expandForTest(a, "MATCH (s:Node {id: 'a'}), (p:Node {id: 'b'}) MATCH (s)-[:owner]->(p) RETURN p.id", &diagnostic);
+    try testing.expectEqualStrings("match match project", try kinds(a, tested.clauses));
+    try testing.expect(tested.clauses[1].operation.match.predicate.?.value.binary.op == .@"or");
+    try binder.validate(a, org, tested);
+
+    // An undirected use and a use from a node to itself are tested as well.
+    const either = try expandForTest(a, "MATCH (s:Node)-[:owner]-(p:Node) RETURN p.id", &diagnostic);
+    try testing.expectEqualStrings("match project", try kinds(a, either.clauses));
+    try binder.validate(a, org, either);
+    const self_loop = try expandForTest(a, "MATCH (s:Node)-[:owner]->(s) RETURN s.id", &diagnostic);
+    try testing.expectEqualStrings("match project", try kinds(a, self_loop.clauses));
+    try binder.validate(a, org, self_loop);
+
+    // A chain of derived predicates: each subquery starts from a node the one
+    // before produced. Anonymous nodes get a variable.
+    const middle = try expandForTest(a, "MATCH (a {id: 'x'})-[:PART_OF]->()<-[:owner]-(:lead)-[:LEADS]->(d) RETURN a.id, d.id", &diagnostic);
+    try testing.expectEqualStrings("match subquery match project", try kinds(a, middle.clauses));
+    try testing.expectEqual(@as(usize, 1), middle.clauses[0].operation.match.paths[0].edges.len);
+    try testing.expect(std.mem.startsWith(u8, middle.clauses[0].operation.match.paths[0].nodes[1].alias.?, reserved_prefix));
+    try testing.expectEqual(@as(usize, 0), middle.clauses[2].operation.match.paths[0].nodes[0].labels.len);
     try binder.validate(a, org, middle);
+    const chain = try expandForTest(a, "MATCH (a:lead)-[:owner]->(b)-[:owner]->(c) RETURN c.id", &diagnostic);
+    try testing.expectEqualStrings("subquery subquery subquery match project", try kinds(a, chain.clauses));
+    try binder.validate(a, org, chain);
 
-    // Uses inside EXISTS and in a union arm are expanded too.
+    // Uses inside EXISTS and in a union arm are expanded too. Inside EXISTS
+    // the outer node is already matched.
     const nested = try expandForTest(a, "MATCH (s:Node) WHERE NOT EXISTS { MATCH (s)-[:owner]->(p) RETURN 1 AS found } RETURN s.id UNION MATCH (s:lead) RETURN s.id", &diagnostic);
+    const inner = nested.clauses[0].operation.match.predicate.?.value.unary.operand.value.exists;
+    try testing.expectEqualStrings("match subquery match project", try kinds(a, inner));
+    try testing.expect(inner[1].operation.subquery[0].operation == .project);
+    try testing.expectEqualStrings("subquery match project", try kinds(a, nested.unions[0].clauses));
     try binder.validate(a, org, nested);
 
     // A statement that uses no derived predicate is untouched.

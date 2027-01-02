@@ -33,6 +33,8 @@ Arms:
   reason_catalog  the tool only, written from the graph definition
   reason_search   the tool plus table search for grounding; a query that binds
                   nothing falls back to ordinary retrieval within the same run
+  reason_rules    reason_catalog with the Datalog rules in --rules, so the
+                  model can use the predicates they derive
 """
 
 from __future__ import annotations
@@ -48,7 +50,8 @@ import time
 import urllib.error
 import urllib.request
 
-ARMS = ("retrieval", "reason_catalog", "reason_search")
+ARMS = ("retrieval", "reason_catalog", "reason_search", "reason_rules")
+GRAPH_ONLY = ("reason_catalog", "reason_rules")
 SEARCH_TOOLS = [
     "add_filter",
     "semantic_search",
@@ -122,12 +125,13 @@ def build_request(
     graph: str,
     generator: dict,
     max_iterations: int,
+    rules: str | None = None,
 ) -> dict:
     if arm not in ARMS:
         raise ValueError(f"unknown arm: {arm}")
     request = {
         "query": question,
-        "queries": [] if arm == "reason_catalog" else [{"table": t} for t in tables],
+        "queries": [] if arm in GRAPH_ONLY else [{"table": t} for t in tables],
         "stream": False,
         "max_internal_iterations": max_iterations,
         "generator": generator,
@@ -139,12 +143,19 @@ def build_request(
             "enabled_tools": ["reason"],
             "reason_config": {"graph": graph, "grounding": "catalog"},
         }
+    elif arm == "reason_rules":
+        if not rules:
+            raise ValueError("arm reason_rules needs --rules")
+        request["tools"] = {
+            "enabled_tools": ["reason"],
+            "reason_config": {"graph": graph, "grounding": "catalog", "rules": rules},
+        }
     elif arm == "reason_search":
         request["tools"] = {
             "enabled_tools": ["reason", *SEARCH_TOOLS],
             "reason_config": {"graph": graph, "grounding": "search"},
         }
-    if arm != "reason_catalog" and not tables:
+    if arm not in GRAPH_ONLY and not tables:
         raise ValueError(f"arm {arm} needs at least one --table")
     return request
 
@@ -237,6 +248,7 @@ def run_arm(arm: str, questions: list[dict], args, generator: dict, out) -> list
             graph=args.graph,
             generator=generator,
             max_iterations=args.max_iterations,
+            rules=args.rules.read_text() if args.rules else None,
         )
         started, result, error = time.monotonic(), None, None
         try:
@@ -260,7 +272,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--graph", required=True, help="named graph for the reason tool")
     parser.add_argument("--table", action="append", default=[], help="table scope; repeatable")
     parser.add_argument("--generator", required=True, type=Path, help="JSON generator config")
-    parser.add_argument("--arms", default=",".join(ARMS))
+    parser.add_argument("--rules", type=Path, help="Datalog rule file for the reason_rules arm")
+    parser.add_argument("--arms", default=",".join(ARMS[:3]))
     parser.add_argument("--limit", type=int)
     parser.add_argument("--max-iterations", type=int, default=16)
     parser.add_argument("--timeout", type=float, default=180.0)

@@ -9267,3 +9267,62 @@ test "antfly.search pushes node predicates into the search filter" {
         \\{"bool":{"filter":[{"term":{"path":"/title","value":"Alpha"}},{"range":{"/rank":{"gt":0}}},{"disjuncts":[{"bool":{"must_not":[{"exists":{"path":"/missing"}}]}},{"term":{"path":"/missing","value":null}}]}]}}
     , capture.filter_json orelse return error.TestExpectedEqual);
 }
+
+test "a node returned by one subquery can be imported by the next" {
+    try check("MATCH (a:Document {id:'a'}) CALL { WITH a MATCH (a)-[:CITES]->(b:Document) RETURN DISTINCT b } CALL { WITH b MATCH (b)-[:CITES]->(d:Document) RETURN DISTINCT d } RETURN count(*)>=0", "[[true]]");
+    try check("MATCH (a:Document) CALL { WITH a MATCH (a)-[:CITES]->(b:Document) RETURN DISTINCT b } CALL { WITH b MATCH (b)-[:CITES]->(d:Document) RETURN DISTINCT d } RETURN count(*)>=0", "[[true]]");
+}
+
+test "statements over rule-derived predicates return what the stored patterns return" {
+    const rule_expansion = @import("rule_expansion.zig");
+    const text =
+        \\cited_by(A, B) :- 'CITES'(B, A).
+        \\two(A, C) :- 'CITES'(A, B), 'CITES'(B, C).
+        \\near(A, B) :- 'CITES'(A, B).
+        \\near(A, B) :- two(A, B).
+        \\source(A) :- 'CITES'(A, _).
+        \\sink(A) :- 'Document'(A), not source(A).
+    ;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Each derived statement is paired with the same question asked of the
+    // stored relationships directly.
+    const cases = [_][2][]const u8{
+        .{ "MATCH (x:Document)-[:two]->(y) RETURN x.id, y.id ORDER BY x.id, y.id", "MATCH (x:Document)-[:CITES]->()-[:CITES]->(y) RETURN DISTINCT x.id, y.id ORDER BY x.id, y.id" },
+        .{ "MATCH (x:Document {id:'a'})-[:two]->(y) RETURN y.id ORDER BY y.id", "MATCH (x:Document {id:'a'})-[:CITES]->()-[:CITES]->(y) RETURN DISTINCT y.id ORDER BY y.id" },
+        .{ "MATCH (x)-[:two]->(y:Document) WHERE y.id = 'c' RETURN x.id ORDER BY x.id", "MATCH (x)-[:CITES]->()-[:CITES]->(y:Document {id:'c'}) RETURN DISTINCT x.id ORDER BY x.id" },
+        .{ "MATCH (x:Document)<-[:cited_by]-(y) RETURN x.id, y.id ORDER BY x.id, y.id", "MATCH (x:Document)-[:CITES]->(y) RETURN DISTINCT x.id, y.id ORDER BY x.id, y.id" },
+        .{ "MATCH (x:Document)-[:near]->(y) RETURN x.id, count(y) ORDER BY x.id", "MATCH (x:Document) MATCH (y:Document) WHERE EXISTS { MATCH (x)-[:CITES*1..2]->(y) } RETURN x.id, count(y) ORDER BY x.id" },
+        .{ "MATCH (x:Document {id:'a'})-[:near]->(y)-[:near]->(z) RETURN DISTINCT z.id ORDER BY z.id", "MATCH (x:Document {id:'a'})-[:CITES*2..4]->(z) RETURN DISTINCT z.id ORDER BY z.id" },
+        .{ "MATCH (x:Document)-[:cited_by]->(y)-[:cited_by]->(z) RETURN x.id, z.id ORDER BY x.id, z.id", "MATCH (z:Document)-[:CITES]->()-[:CITES]->(x) RETURN DISTINCT x.id, z.id ORDER BY x.id, z.id" },
+        .{ "MATCH (x:source) RETURN x.id ORDER BY x.id", "MATCH (x:Document) WHERE EXISTS { MATCH (x)-[:CITES]->() } RETURN x.id ORDER BY x.id" },
+        .{ "MATCH (x:sink) RETURN x.id ORDER BY x.id", "MATCH (x:Document) WHERE NOT EXISTS { MATCH (x)-[:CITES]->() } RETURN x.id ORDER BY x.id" },
+        .{ "MATCH (x:sink)<-[:near]-(y:source) RETURN x.id, y.id ORDER BY y.id", "MATCH (y:Document)-[:CITES*1..2]->(x:Document {id:'c'}) RETURN DISTINCT x.id, y.id ORDER BY y.id" },
+        .{ "MATCH (x:Document) WHERE NOT EXISTS { MATCH (x)-[:two]->(y) RETURN 1 AS found } RETURN x.id ORDER BY x.id", "MATCH (x:Document) WHERE NOT EXISTS { MATCH (x)-[:CITES]->()-[:CITES]->() } RETURN x.id ORDER BY x.id" },
+        .{ "MATCH (x:Document)-[:two]-(y:Document) RETURN x.id, y.id ORDER BY x.id, y.id", "MATCH (x:Document) MATCH (y:Document) WHERE EXISTS { MATCH (x)-[:CITES]->()-[:CITES]->(y) } OR EXISTS { MATCH (y)-[:CITES]->()-[:CITES]->(x) } RETURN x.id, y.id ORDER BY x.id, y.id" },
+        .{ "MATCH (x:Document)-[:two]->(x) RETURN x.id ORDER BY x.id", "MATCH (x:Document) WHERE EXISTS { MATCH (x)-[:CITES]->()-[:CITES]->(x) } RETURN x.id ORDER BY x.id" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("derived: {s}\nstored: {s}\n", .{ case[0], case[1] });
+        var rows: [2][]const u8 = undefined;
+        for (case, &rows, 0..) |statement, *out, at| {
+            var diagnostic: c.Diagnostic = .{};
+            var compiled = try c.compile(a, statement, .{}, &diagnostic);
+            defer compiled.deinit();
+            if (at == 0) {
+                const admitted = try rule_expansion.admit(a, graph, text, "id", &diagnostic);
+                compiled.query = rule_expansion.expand(a, compiled.query, admitted, &diagnostic) catch |err| {
+                    std.debug.print("expansion failed: {s}\n", .{diagnostic.message});
+                    return err;
+                };
+            }
+            try @import("binder.zig").validate(a, graph, compiled.query);
+            var fixture: Fixture = .{};
+            var result = try runtime.execute(a, fixture.backend(), graph, &compiled, &.{}, .{});
+            defer result.deinit();
+            out.* = try std.json.Stringify.valueAlloc(a, result.rows, .{});
+        }
+        try std.testing.expectEqualStrings(rows[1], rows[0]);
+    }
+}

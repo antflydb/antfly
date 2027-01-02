@@ -312,7 +312,7 @@ const Lowering = struct {
         conjunction: Conjunction,
         outer: ?*const Scope,
         /// Nodes matched outside the lowered text.
-        nodes: Var = 0,
+        nodes: []const Var = &.{},
 
         /// True when the variable is a node matched in this scope or an
         /// enclosing one.
@@ -323,7 +323,9 @@ const Lowering = struct {
             for (self.conjunction.labels) |label| {
                 if (label.node == variable) return true;
             }
-            if (variable < self.nodes) return true;
+            for (self.nodes) |outside| {
+                if (outside == variable) return true;
+            }
             return if (self.outer) |outer| outer.matched(variable) else false;
         }
 
@@ -392,21 +394,95 @@ const Lowering = struct {
         }
     }
 
+    /// True when a pattern written now could start from this node.
+    fn reached(_: *Lowering, scope: *const Scope, known: []const Var, variable: Var) bool {
+        for (known) |item| {
+            if (item == variable) return true;
+        }
+        return if (scope.outer) |outer| outer.matched(variable) else false;
+    }
+
+    /// Writes one end of a relationship pattern. A node that this pattern
+    /// introduces takes its first pending label with it, so the label does
+    /// not need a pattern of its own.
+    fn endpoint(self: *Lowering, scope: *const Scope, label_done: []bool, known: *std.ArrayList(Var), variable: Var) Error!void {
+        try self.print("({s}", .{try self.node(variable)});
+        if (!self.reached(scope, known.items, variable)) {
+            try known.append(self.arena, variable);
+            for (scope.conjunction.labels, label_done) |label, *done| {
+                if (done.* or label.node != variable) continue;
+                try self.print(":{s}", .{label.name});
+                done.* = true;
+                break;
+            }
+        }
+        try self.write(")");
+    }
+
     fn writeBody(self: *Lowering, scope: *const Scope) Error!void {
         const conjunction = scope.conjunction;
         if (conjunction.edges.len == 0 and conjunction.labels.len == 0)
             return self.fail(.{ .start = 0, .end = 0 }, "a rule body needs a positive atom over stored facts to run as a query");
         // One MATCH per atom: two atoms may be satisfied by the same stored
-        // edge, which a single MATCH pattern would exclude.
-        for (conjunction.labels) |label| try self.print("MATCH ({s}:{s}) ", .{ try self.node(label.node), label.name });
-        for (conjunction.edges) |edge| {
-            try self.print("MATCH ({s})-[:", .{try self.node(edge.from)});
+        // edge, which a single MATCH pattern would exclude. Atoms are written
+        // so that each starts from a node that is already matched wherever
+        // one exists: the engine runs them in the order given, and a pattern
+        // that starts from nothing is a scan for every row so far.
+        const edge_done = try self.arena.alloc(bool, conjunction.edges.len);
+        @memset(edge_done, false);
+        const label_done = try self.arena.alloc(bool, conjunction.labels.len);
+        @memset(label_done, false);
+        var known: std.ArrayList(Var) = .empty;
+        // Labels on nodes matched outside are filters; write them first.
+        for (conjunction.labels, label_done) |label, *done| {
+            if (scope.outer == null or !scope.outer.?.matched(label.node)) continue;
+            try self.print("MATCH ({s}:{s}) ", .{ try self.node(label.node), label.name });
+            done.* = true;
+        }
+        var remaining = conjunction.edges.len;
+        while (remaining != 0) : (remaining -= 1) {
+            // Prefer an edge that touches a matched node, then one whose end
+            // carries a label, then the first left.
+            var pick: ?usize = null;
+            for (conjunction.edges, edge_done, 0..) |edge, done, at| {
+                if (done) continue;
+                if (self.reached(scope, known.items, edge.from) or self.reached(scope, known.items, edge.to)) {
+                    pick = at;
+                    break;
+                }
+            }
+            if (pick == null) for (conjunction.edges, edge_done, 0..) |edge, done, at| {
+                if (done) continue;
+                const labelled = for (conjunction.labels, label_done) |label, used| {
+                    if (!used and (label.node == edge.from or label.node == edge.to)) break true;
+                } else false;
+                if (labelled) {
+                    pick = at;
+                    break;
+                }
+            };
+            if (pick == null) for (edge_done, 0..) |done, at| {
+                if (!done) {
+                    pick = at;
+                    break;
+                }
+            };
+            const edge = conjunction.edges[pick.?];
+            edge_done[pick.?] = true;
+            try self.write("MATCH ");
+            try self.endpoint(scope, label_done, &known, edge.from);
+            try self.write("-[:");
             for (edge.types, 0..) |name, i| {
                 if (i != 0) try self.write("|");
                 try self.write(name);
             }
             if (edge.transitive) try self.write("*1..");
-            try self.print("]-{s}({s}) ", .{ if (edge.symmetric) "" else ">", try self.node(edge.to) });
+            try self.print("]-{s}", .{if (edge.symmetric) "" else ">"});
+            try self.endpoint(scope, label_done, &known, edge.to);
+            try self.write(" ");
+        }
+        for (conjunction.labels, label_done) |label, done| {
+            if (!done) try self.print("MATCH ({s}:{s}) ", .{ try self.node(label.node), label.name });
         }
 
         var first = true;
@@ -525,6 +601,12 @@ pub fn lower(
     };
 }
 
+fn firstVariables(arena: Allocator, count: usize) Allocator.Error![]const Var {
+    const nodes = try arena.alloc(Var, count);
+    for (nodes, 0..) |*slot, at| slot.* = @intCast(at);
+    return nodes;
+}
+
 /// Lowers `name` applied to nodes the caller has already matched into a
 /// Cypher boolean expression: true when the predicate holds for them. Each
 /// alternative derivation is one `EXISTS` subquery, so a pair of nodes is
@@ -560,7 +642,7 @@ pub fn lowerCondition(
     const head = try arena.alloc(Term, predicate.arity);
     for (head) |*term| term.* = .{ .variable = lowering.fresh() };
     const branches = try lowering.expand(none, name, head, 0);
-    const outer: Lowering.Scope = .{ .conjunction = .{}, .outer = null, .nodes = @intCast(arguments.len) };
+    const outer: Lowering.Scope = .{ .conjunction = .{}, .outer = null, .nodes = try firstVariables(arena, arguments.len) };
 
     try lowering.write("(");
     for (branches, 0..) |branch, i| {
@@ -572,6 +654,100 @@ pub fn lowerCondition(
         try lowering.write("RETURN 1 AS found }");
     }
     try lowering.write(")");
+    return lowering.out.toOwnedSlice(arena);
+}
+
+/// Lowers `name` into a Cypher `CALL { ... }` subquery that produces the
+/// nodes it holds for. `bound[i]` says whether argument `i` is a node the
+/// caller has already matched; the subquery imports those and returns the
+/// others, under the caller's names, once per distinct combination. At least
+/// one argument must be unbound: use `lowerCondition` when all are matched.
+///
+/// Each derivation starts from the imported nodes, so the work is
+/// proportional to the facts around them and not to the size of the graph.
+pub fn lowerGenerator(
+    arena: Allocator,
+    program: ast.Program,
+    analysis: Analysis,
+    name: []const u8,
+    arguments: []const []const u8,
+    bound: []const bool,
+    options: Options,
+    diagnostic: *Diagnostic,
+) Error![]const u8 {
+    var lowering: Lowering = .{
+        .arena = arena,
+        .program = program,
+        .analysis = analysis,
+        .options = options,
+        .diagnostic = diagnostic,
+    };
+    const none: ast.Span = .{ .start = 0, .end = 0 };
+    const predicate = analysis.find(name) orelse return lowering.fail(none, "unknown predicate");
+    if (predicate.arity != arguments.len or bound.len != arguments.len) return lowering.fail(none, "wrong number of arguments for this predicate");
+    if (!Lowering.plainIdentifier(options.key_property)) return lowering.fail(none, "the key property must be a plain identifier");
+    for (arguments) |argument| {
+        if (!Lowering.plainIdentifier(argument)) return lowering.fail(none, "a node used with a derived predicate needs a plain variable name");
+    }
+
+    const head = try arena.alloc(Term, predicate.arity);
+    for (head) |*term| term.* = .{ .variable = lowering.fresh() };
+    const branches = try lowering.expand(none, name, head, 0);
+
+    var imported: std.ArrayList(Var) = .empty;
+    var imports: std.ArrayList(u8) = .empty;
+    for (bound, arguments, 0..) |is_bound, argument, at| {
+        if (!is_bound) continue;
+        try imported.append(arena, @intCast(at));
+        try imports.appendSlice(arena, if (imports.items.len == 0) "WITH " else ", ");
+        try imports.appendSlice(arena, argument);
+    }
+    if (imports.items.len != 0) try imports.append(arena, ' ');
+    const outer: Lowering.Scope = .{ .conjunction = .{}, .outer = null, .nodes = imported.items };
+
+    // Inside the subquery the produced nodes carry private names, so that
+    // several derivations can be combined before the caller's names appear.
+    const inner = try arena.dupe([]const u8, arguments);
+    for (inner, bound, 0..) |*slot, is_bound, at| {
+        if (!is_bound) slot.* = try std.fmt.allocPrint(arena, "{s}h{d}", .{ options.variable_prefix, at });
+    }
+    lowering.given = inner;
+
+    try lowering.print("CALL {{ {s}", .{imports.items});
+    for (branches, 0..) |branch, i| {
+        const scope: Lowering.Scope = .{ .conjunction = branch, .outer = &outer };
+        for (bound, 0..) |is_bound, at| {
+            if (!is_bound and !scope.matched(@intCast(at)))
+                return lowering.fail(none, "a derived predicate used in a statement needs every argument tied to a stored fact in each of its rules");
+        }
+        try lowering.print("CALL {{ {s}", .{imports.items});
+        try lowering.writeBody(&scope);
+        if (lowering.out.items[lowering.out.items.len - 1] != ' ') try lowering.write(" ");
+        try lowering.write("RETURN collect(DISTINCT [");
+        var first = true;
+        for (inner, bound) |produced, is_bound| {
+            if (is_bound) continue;
+            if (!first) try lowering.write(", ");
+            first = false;
+            try lowering.write(produced);
+        }
+        try lowering.print("]) AS {s}l{d} }} ", .{ options.variable_prefix, i });
+    }
+    try lowering.write("UNWIND ");
+    for (branches, 0..) |_, i| {
+        if (i != 0) try lowering.write(" + ");
+        try lowering.print("{s}l{d}", .{ options.variable_prefix, i });
+    }
+    try lowering.print(" AS {s}r RETURN DISTINCT ", .{options.variable_prefix});
+    var column: usize = 0;
+    for (arguments, bound) |argument, is_bound| {
+        if (is_bound) continue;
+        if (column != 0) try lowering.write(", ");
+        try lowering.print("{s}r[{d}] AS {s}", .{ options.variable_prefix, column, argument });
+        column += 1;
+    }
+    if (column == 0) return lowering.fail(none, "every argument is already matched");
+    try lowering.write(" }");
     return lowering.out.toOwnedSlice(arena);
 }
 
@@ -733,4 +909,34 @@ test "lowers a predicate over matched nodes to a condition" {
         try lowerCondition(arena, program, result, "lead", &.{"n"}, .{ .variable_prefix = "r1_" }, &diagnostic),
     );
     try testing.expectError(error.NotLowerable, lowerCondition(arena, program, result, "lead", &.{"my node"}, .{}, &diagnostic));
+}
+
+test "lowers a predicate to a subquery that produces its unmatched arguments" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diagnostic: Diagnostic = .{};
+    const source =
+        \\owner(Svc, P) :- 'Departed'(X), part_of(Svc, Team), leads(P, Team), member_of(X, Team).
+        \\owner(Svc, P) :- leads(P, Svc).
+        \\fixed(P, T) :- leads(P, T), T = payments.
+    ;
+    const program = try parser.parse(arena, source, .{}, &diagnostic);
+    const result = try analysis_mod.analyze(arena, program, &org, &diagnostic);
+    // With the first argument matched, each derivation starts from it, and a
+    // label joins the pattern that introduces its node.
+    try testing.expectEqualStrings(
+        "CALL { WITH s " ++
+            "CALL { WITH s MATCH (s)-[:part_of]->(g_3) MATCH (g_h1)-[:leads]->(g_3) MATCH (g_2:Departed)-[:member_of]->(g_3) RETURN collect(DISTINCT [g_h1]) AS g_l0 } " ++
+            "CALL { WITH s MATCH (g_h1)-[:leads]->(s) RETURN collect(DISTINCT [g_h1]) AS g_l1 } " ++
+            "UNWIND g_l0 + g_l1 AS g_r RETURN DISTINCT g_r[0] AS p }",
+        try lowerGenerator(arena, program, result, "owner", &.{ "s", "p" }, &.{ true, false }, .{ .variable_prefix = "g_" }, &diagnostic),
+    );
+    // With nothing matched it produces every fact of the predicate.
+    try testing.expectEqualStrings(
+        "CALL { CALL { MATCH (g_h0)-[:leads]->(g_h1) WHERE g_h1.id = \"payments\" RETURN collect(DISTINCT [g_h0, g_h1]) AS g_l0 } UNWIND g_l0 AS g_r RETURN DISTINCT g_r[0] AS p, g_r[1] AS t }",
+        try lowerGenerator(arena, program, result, "fixed", &.{ "p", "t" }, &.{ false, false }, .{ .variable_prefix = "g_" }, &diagnostic),
+    );
+    // With every argument matched there is nothing to produce.
+    try testing.expectError(error.NotLowerable, lowerGenerator(arena, program, result, "owner", &.{ "s", "p" }, &.{ true, true }, .{}, &diagnostic));
 }

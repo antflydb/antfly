@@ -61,6 +61,16 @@ class EvalReasonTest(unittest.TestCase):
         # The catalog arm needs no table scope.
         eval_reason.build_request("reason_catalog", "q", **dict(common, tables=[]))
 
+        # The rules arm is the catalog arm with rule text attached.
+        rules = eval_reason.build_request("reason_rules", "q", **common, rules="a(X) :- b(X).")
+        self.assertEqual(rules["queries"], [])
+        self.assertEqual(
+            rules["tools"]["reason_config"],
+            {"graph": "kb", "grounding": "catalog", "rules": "a(X) :- b(X)."},
+        )
+        with self.assertRaises(ValueError):
+            eval_reason.build_request("reason_rules", "q", **common)
+
     def test_summary_splits_bound_from_unbound(self):
         row = {"id": "q", "answers": ["Dana Li"]}
         records = [

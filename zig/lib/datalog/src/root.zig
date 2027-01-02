@@ -35,6 +35,7 @@ pub const parse = parser.parse;
 pub const analyze = analysis.analyze;
 pub const lower = lowering.lower;
 pub const lowerCondition = lowering.lowerCondition;
+pub const lowerGenerator = lowering.lowerGenerator;
 pub const LowerOptions = lowering.Options;
 
 test {
