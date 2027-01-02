@@ -160,7 +160,8 @@ def summarize(text, response_dir=None, capture_dir=None):
             (
                 a
                 for a in arguments
-                if a in ("test", "test-obj", "build-exe", "build-lib", "build-obj", "clang")
+                if a
+                in ("test", "test-obj", "build-exe", "build-lib", "build-obj", "clang")
             ),
             None,
         )
@@ -178,7 +179,9 @@ def summarize(text, response_dir=None, capture_dir=None):
                 pid,
                 {
                     "pid": int(pid),
-                    "name": names[0] if names else ("clang" if kind == "clang" else "test"),
+                    "name": names[0]
+                    if names
+                    else ("clang" if kind == "clang" else "test"),
                     "kind": kind,
                     "command": expanded,
                     "roots": [a for a in arguments if a.startswith("-M")],

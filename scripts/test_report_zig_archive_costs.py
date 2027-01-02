@@ -252,11 +252,15 @@ Build Summary: 36/36 steps succeeded
         before = {
             "profile": ["linux", "fast", "strip"],
             "units": {"api": {"sampled_span_seconds": 70}},
-            "shared_namespaces": {"tls": {"families": 2, "excess_bytes": 100, "matching_bytes": 20}},
+            "shared_namespaces": {
+                "tls": {"families": 2, "excess_bytes": 100, "matching_bytes": 20}
+            },
         }
         after = copy.deepcopy(before)
         after["units"]["api"]["sampled_span_seconds"] = 63
-        after["shared_namespaces"] = {"sql": {"families": 1, "excess_bytes": 8, "matching_bytes": 0}}
+        after["shared_namespaces"] = {
+            "sql": {"families": 1, "excess_bytes": 8, "matching_bytes": 0}
+        }
         self.assertEqual(compare(after, before, {}), [])
         self.assertEqual(after["shared_namespace_delta"]["tls"]["matching_bytes"], -20)
         self.assertEqual(after["shared_namespace_delta"]["sql"]["excess_bytes"], 8)
