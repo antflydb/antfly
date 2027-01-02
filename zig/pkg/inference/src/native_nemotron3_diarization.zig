@@ -456,12 +456,18 @@ pub const Model = struct {
     /// planned forward keyed by the sample and frame counts, so the features
     /// never cross to the host and the step makes one device round trip.
     /// `pcm` holds the samples of a recording of `total` samples from
-    /// `pcm_start` on. Null without a device front end or for a Sortformer
-    /// (its windowed embedding needs host context): the caller computes the
-    /// features on the host.
+    /// `pcm_start` on. Null without a device front end, for a Sortformer
+    /// (its windowed embedding needs host context) or on CUDA (below): the
+    /// caller computes the features on the host.
     pub fn embedRange(self: *Model, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize) !?[]f32 {
         if (self.frontend == null or self.config.encoder == .sortformer) return null;
         if (count == 0 or count % self.config.subsampling_factor != 0) return null;
+        // Not on CUDA yet: there the front end's DFT products run as the
+        // diarizer's TF32 projections, and on the 300 and 600 s meetings
+        // three quiet stretches of about 9 s each came out as speech that
+        // the host features and PyTorch leave silent. Metal's F32 products
+        // give the host features' segments.
+        if (self.compute.kind() == .cuda) return null;
         const Range = struct {
             model: *Model,
             allocator: std.mem.Allocator,
