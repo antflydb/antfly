@@ -53,7 +53,7 @@ the answer and its citations. The linked target does not exercise a
 deployed inference service. The build checked 7,562 source files against
 manifest `81bd6eded6cf`, with local inference disabled.
 
-The release contract now requires 374 named engine results. At
+The release contract then required 374 named engine results. At
 [`35f934a4ca`](https://github.com/antflydb/antfly/commit/35f934a4ca)
 both hosts matched 668 fixture files, eight v0.3.12 inputs and 360 case
 IDs. Fixture digest `fd2baad1672e` replaces `b0f1c0391d71`. The SDK
@@ -64,9 +64,44 @@ The next three [live revocation scenarios](../../zig/e2e/antfly/test_context_sou
 check what a loopback passage provider receives and what the original
 caller can still see after a regrant. At [`8b7fee123f`](https://github.com/antflydb/antfly/commit/8b7fee123f)
 both hosts selected 363 identical cases, digest `332d90663050`, from
-668 source files and eight released inputs. Use fixture digest
-`920a9babd677` for that set. The 151 focused inventory and evidence
+668 source files and eight released inputs. That set used fixture digest
+`920a9babd677`. The 151 focused inventory and evidence
 tests passed. Collection alone does not establish live coverage.
+
+### Ordinary and passage jobs
+
+A loopback provider received requests with an explicit URL. With only the
+server URL configured, an ordinary MCP task failed before the provider
+received a request. [Shared delivery](https://github.com/antflydb/antfly/commit/c2a9167e99)
+now passes the node endpoint and credential together. Background calls use
+the same deadline and shutdown signal for both generation paths. Personal
+and linked connections retain their existing selection rules.
+
+The release contract requires 377 named engine results. These include
+delivery through the node endpoint, isolation of explicitly configured
+endpoints and cancellation during a delayed response. The three backend
+cases now exercise completed and in-flight task revocation, a fresh
+passage request and an ordinary request after regrant. With
+[`8d95dcc52f`](https://github.com/antflydb/antfly/commit/8d95dcc52f) the two
+hosts agreed on 668 fixtures (`d024b42f4664`), eight v0.3.12 inputs and the
+same 363 IDs. The 135 focused architecture and release tests passed.
+
+### Local transport retries on pre-#2105 builds
+
+The combined run on CLI `ba506484c0a4` stopped after 86 of 92 server
+cases passed. It produced no combined receipt. These retries used that
+same CLI and library `1742b31defb7`.
+
+| Scope | Result |
+| --- | --- |
+| QuePaxa pgwire disconnect | The retry observed a fresh checkpoint approval on the TLS listener through a leader change. Encrypted APFS receipt `be79e0288f77` passed. |
+| Lake cache | A diagnostic retry recorded 97 entries dropped for capacity. After freeing space, Raft HTTPS KMS passed (`6966487341fc`), as did three local keyring cases (`8ac1a5aa8671`) and both upgrades (`e007bcc842b9`). The preflight now checks space before provisioning. The cache threshold is unchanged. |
+| Embedded KMS | All 19 cases passed separately (`c11e679117e1`). The full verifier rejected a four-case subset. The updated transport harness passed 2,223 tests (`213f5023e642`). |
+
+On the later pre-#2105 CLI `a78022f51d89`, both v0.3.12 standby upgrades
+passed on encrypted APFS with independent remounts (`2057f6756b64`).
+The offline architecture run passed 16,526 tests (`5b390e468094`).
+These results predate the new task and transport checks.
 
 ### SQL regressions before #2105
 
