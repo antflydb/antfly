@@ -20,16 +20,29 @@ import json
 import pytest
 import requests
 import test_auth as auth
-from catalog_mutations import create_catalog_table
 from conftest import internal_service_headers
 from helpers import read_committed_document, wait_until
 from test_auth import AUTH_BOOTSTRAP_PASSWORD, _basic_auth
-from test_backup_restore import both_replication_backends
+from test_backup_restore import (
+    _create_cluster_table_when_admitted,
+    both_replication_backends,
+)
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 from test_relational_sessions import _schema
 
 auth_api = auth.auth_api
 three_by_three_backup_cluster = _cluster_fixture
+
+
+def _create_lifecycle_table(cluster, api, path, definition):
+    if cluster is None:
+        api.post(path, definition)
+        return
+    namespace, separator, name = path.rpartition("/tables/")
+    assert separator and name and "/" not in name
+    _create_cluster_table_when_admitted(
+        cluster, api.s, name, definition, namespace_path=namespace
+    )
 
 
 def _constraint_status(api, table, prefix="/tables"):
@@ -214,7 +227,7 @@ def test_distributed_retirement_retry_after_owner_loss(
     cluster = three_by_three_backup_cluster
     api = replicated_api
     path = "/tables/retry_retirement"
-    api.post(path, {"num_shards": 1, "schema": _schema()})
+    _create_lifecycle_table(cluster, api, path, {"num_shards": 1, "schema": _schema()})
     read_committed_document(api, f"{path}/documents/row", 404)
     _enforced(api, "retry_retirement")
     api.post(f"{path}/batch", {"inserts": {"row": {"id": 1}}, "sync_level": "write"})
@@ -307,11 +320,8 @@ def _assert_constraint_retirement(api, drop, prefix="/tables", cluster=None):
         assert read_committed_document(recovered, f"{path}/documents/row") == {"id": 1}
         return recovered
 
-    if cluster is None:
-        api.post(path, {"schema": _schema()})
-    else:
-        created = create_catalog_table(api.s, api.url + path, {"schema": _schema()})
-        assert created.status_code in (200, 201, 202), created.text
+    _create_lifecycle_table(cluster, api, path, {"schema": _schema()})
+    if cluster is not None:
         read_committed_document(api, f"{path}/documents/row", 404)
     _enforced(api, "retiring", prefix)
     api.post(f"{path}/batch", {"inserts": {"row": {"id": 1}}, "sync_level": "write"})
@@ -447,7 +457,7 @@ def test_distributed_check_repair(
 def _assert_check_repair(api, prefix="/tables", *, cluster=None):
     schema = _schema()
     schema.pop("unique_constraints")
-    api.post(f"{prefix}/checks", {"schema": schema})
+    _create_lifecycle_table(cluster, api, f"{prefix}/checks", {"schema": schema})
     if cluster is not None:
         read_committed_document(api, f"{prefix}/checks/documents/old", 404)
     # Keep the DDL gateway free to lag the writer. Reading every replica
@@ -548,7 +558,7 @@ def test_distributed_index_repair_proof_survives_restart(
     table = "/tables/repair_rows"
     path = table + "/indexes/by_id"
     scoped = "/databases/default/namespaces/public" + path
-    api.post(table, {"num_shards": 1, "schema": schema})
+    _create_lifecycle_table(cluster, api, table, {"num_shards": 1, "schema": schema})
     read_committed_document(api, table + "/documents/doc", 404)
     api.post(table + "/batch", {"inserts": {"doc": {"id": 1}}, "sync_level": "write"})
     assert read_committed_document(api, table + "/documents/doc") == {"id": 1}
@@ -616,7 +626,7 @@ def test_distributed_failed_index_retry(three_by_three_backup_cluster, replicate
     schema.pop("unique_constraints")
     schema["document_schemas"]["row"]["schema"]["properties"]["s"] = {"type": "string"}
     table = "/tables/retry_rows"
-    api.post(table, {"num_shards": 1, "schema": schema})
+    _create_lifecycle_table(cluster, api, table, {"num_shards": 1, "schema": schema})
     read_committed_document(api, table + "/documents/doc", 404)
     # Backfill adds framing to the 1 MiB column, exceeding the stored key limit.
     row = {"id": 1, "s": "x" * (1024 * 1024)}

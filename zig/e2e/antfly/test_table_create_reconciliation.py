@@ -125,6 +125,50 @@ def test_unknown_create_observes_matching_definition_without_post_replay(
     assert reads[-1][1]["timeout"] < writes[0][1]["timeout"]
 
 
+@pytest.mark.parametrize("mismatch", [None, "storage", "policy", "epoch", "uri"])
+def test_unknown_lake_create_checks_storage_and_new_source_identity(
+    monkeypatch, tmp_path, mismatch
+):
+    from copy import deepcopy
+
+    import test_cdc as cdc
+
+    requested = cdc._writable_iceberg_table(tmp_path / "warehouse")
+    observed = {
+        "name": "unique",
+        "storage": {"engine": "object", "dense_embeddings": "primary_lsm"},
+        "schema": deepcopy(requested["schema"]),
+        "indexes": {},
+    }
+    source = observed["schema"]["base_source"]
+    source["row_identity_version"] = 2
+    if mismatch == "storage":
+        observed["storage"]["engine"] = "local"
+    elif mismatch == "policy":
+        observed["storage"]["primary_key_policy_id"] = {"id": "a" * 32}
+    elif mismatch == "epoch":
+        source["row_identity_version"] = 1
+    elif mismatch == "uri":
+        source["uri"] += "-other"
+    cluster, session, _, writes, _ = _harness(
+        monkeypatch, [_response(404, {}), _response(200, observed)]
+    )
+    if mismatch is None:
+        assert (
+            backups._create_cluster_table_when_admitted(
+                cluster, session, "unique", requested
+            )
+            == observed
+        )
+    else:
+        with pytest.raises(AssertionError, match="observed table (storage|schema)"):
+            backups._create_cluster_table_when_admitted(
+                cluster, session, "unique", requested
+            )
+    assert len(writes) == 1
+    assert "row_identity_version" not in requested["schema"]["base_source"]
+
+
 def test_unknown_create_matches_typed_schema_defaults_and_generated_values(monkeypatch):
     schema = {
         "storage_mode": "relational",

@@ -5751,6 +5751,50 @@ def cdc_destination_policy(cdc_replication_spool, monkeypatch, tmp_path):
     return table, target, token, publish
 
 
+def _destination_grant_revoked(cluster, successor, table_id):
+    # Probe only the successor's authoritative status. The logical name is
+    # already bound to an ID, so this read needs no data-gateway annotations.
+    try:
+        response = cluster.metadata_snapshot_response(successor, request_timeout_s=3)
+    except (requests.Timeout, requests.ConnectionError):
+        return False
+    # wait_until handles explicitly retryable refusals within its deadline.
+    # Authorization failures and malformed evidence must fail immediately.
+    response.raise_for_status()
+    return any(
+        int(row["table_id"]) == table_id
+        and row.get("last_error") == "StoredDestinationAuthorizationRevoked"
+        and row.get("failure_class") == "terminal"
+        for row in response.json().get("replication_source_statuses", [])
+    )
+
+
+def test_destination_revocation_poll_requires_terminal_evidence_on_successor():
+    from unittest.mock import Mock
+
+    cluster = Mock()
+    poll = cluster.metadata_snapshot_response
+    poll.side_effect = [requests.ReadTimeout(), requests.ConnectionError()]
+    assert not _destination_grant_revoked(cluster, 1, 42)
+    assert not _destination_grant_revoked(cluster, 1, 42)
+
+    poll.side_effect = None
+    row = {
+        "table_id": 42,
+        "last_error": "StoredDestinationAuthorizationRevoked",
+        "failure_class": "transient",
+    }
+    poll.return_value.json.return_value = {"replication_source_statuses": [row]}
+    assert not _destination_grant_revoked(cluster, 1, 42)
+    row["failure_class"] = "terminal"
+    assert not _destination_grant_revoked(cluster, 1, 43)
+    assert _destination_grant_revoked(cluster, 1, 42)
+    poll.assert_called_with(1, request_timeout_s=3)
+    poll.return_value.raise_for_status.side_effect = requests.HTTPError()
+    with pytest.raises(requests.HTTPError):
+        _destination_grant_revoked(cluster, 1, 42)
+
+
 @backups._replication_backends(auth_enabled=True)
 @pytest.mark.parametrize("admission", ["managed", "create"])
 def test_cdc_destination_grant_survives_handoff_and_revocation(
@@ -5816,16 +5860,11 @@ def test_cdc_destination_grant_survives_handoff_and_revocation(
         publish(False)
         cdc._run_psql(f"insert into {provider} values ('user-3','Carol','gold')")
 
-        def revoked():
-            snapshot = cluster.metadata_snapshot(successor, request_timeout_s=3)
-            return any(
-                int(row["table_id"]) == cluster.table_ids[table]
-                and row.get("last_error") == "StoredDestinationAuthorizationRevoked"
-                and row.get("failure_class") == "terminal"
-                for row in snapshot.get("replication_source_statuses", [])
-            )
-
-        assert wait_until(revoked, timeout_s=40), cluster.debug_logs()
+        source_table_id = cluster.table_ids[table]
+        assert wait_until(
+            lambda: _destination_grant_revoked(cluster, successor, source_table_id),
+            timeout_s=40,
+        ), cluster.debug_logs()
         response = admin.get(
             f"{url}/tables/{target}/documents/routed-user-3",
             params={"consistency": "read_index"},
