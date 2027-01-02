@@ -10407,7 +10407,13 @@ const Engine = struct {
                 defer engine.a = previous;
                 var names: Names = .empty;
                 try engine.retainQueryReferences(&names, row, inner);
-                self.captures = names;
+                // The set outlives this row, and a name bound by an earlier
+                // subquery is stored with the row that carries it. Keep
+                // copies, or the next row's lookup reads freed memory.
+                var owned: Names = .empty;
+                var found = names.keyIterator();
+                while (found.next()) |name| try owned.put(retained, try retained.dupe(u8, name.*), {});
+                self.captures = owned;
             }
             var captured: std.ArrayList(v.Entry) = .empty;
             for (row) |entry| if (self.captures.?.contains(entry.name)) try captured.append(temporary, entry);

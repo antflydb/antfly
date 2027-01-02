@@ -373,6 +373,63 @@ def test_statements_use_derived_predicates_as_relationships_and_labels(preview):
     }
 
 
+def test_derived_relationships_start_from_matched_nodes_and_chain(preview):
+    query = preview.query
+    # From a pinned node, through two derived relationships in a row.
+    assert _rows(
+        query(
+            "MATCH (s {id: 'billing'})-[:owner]->(p)<-[:above]-(b) RETURN p.id, b.id",
+            ORG_RULES,
+        )
+    ) == {("dana", "fay"), ("dana", "gus")}
+    # Pinned by an equality in WHERE, on the far end of the pattern.
+    assert _rows(
+        query(
+            "MATCH (s)-[:owner]->(p)<-[:above]-(b) WHERE b.id = 'gus' RETURN s.id",
+            ORG_RULES,
+        )
+    ) == {("billing",), ("ledger",), ("payments",)}
+    # With nothing pinned, every fact of each predicate is produced once.
+    assert _rows(
+        query("MATCH (s)-[:owner]->(p)<-[:above]-(b) RETURN s.id, b.id", ORG_RULES)
+    ) == {
+        (service, boss)
+        for service in ("billing", "ledger", "payments")
+        for boss in ("fay", "gus")
+    }
+    # A node bound by an earlier clause counts as matched.
+    assert _rows(
+        query(
+            "MATCH (s)-[:PART_OF]->(t) WITH s MATCH (s)-[:owner]->(p) RETURN s.id, p.id",
+            ORG_RULES,
+        )
+    ) == {("billing", "dana"), ("ledger", "dana")}
+    # An undirected use tests the predicate both ways.
+    assert _rows(
+        query(
+            "MATCH (p {id: 'dana'})-[:owner]-(s) RETURN s.id",
+            ORG_RULES,
+        )
+    ) == {("billing",), ("ledger",), ("payments",)}
+
+
+def test_a_subquery_can_import_a_node_an_earlier_subquery_returned(preview):
+    # Not a rules feature, but the form derived relationships expand to. It
+    # used to read a freed variable name on the second input row.
+    response = preview.query(
+        "MATCH (s) "
+        "CALL { WITH s MATCH (s)-[:PART_OF]->(t) RETURN DISTINCT t } "
+        "CALL { WITH t MATCH (p)-[:LEADS]->(t) RETURN DISTINCT p } "
+        "RETURN s.id, p.id",
+        ORG_RULES,
+    )
+    assert _rows(response) == {
+        ("billing", "dana"),
+        ("ledger", "dana"),
+        ("indexer", "erin"),
+    }
+
+
 def test_rule_errors_say_which_text_they_are_in(preview):
     query = preview.query
     statement = "MATCH (s)-[r:owner]->(p) RETURN s.id"
