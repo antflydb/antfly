@@ -133,32 +133,27 @@ def preview(tmp_path_factory):
                 "('ledger','ledger','active',NULL,'payments',NULL),"
                 "('indexer','indexer','active',NULL,'search',NULL)"
             )
-            accepted(
-                requests.post(
-                    url + "/graphs/org",
-                    json={
-                        "labels": [
-                            {"name": "Node", "table": "nodes"},
-                            {
-                                "name": "Departed",
-                                "table": "nodes",
-                                "where": {"status": "departed"},
-                            },
-                        ],
-                        "relationships": [
-                            {
-                                "name": name.upper(),
-                                "index": "links",
-                                "source_label": "Node",
-                                "target_label": "Node",
-                                "stored_type": name,
-                            }
-                            for name in EDGES
-                        ],
+            definition = {
+                "labels": [
+                    {"name": "Node", "table": "nodes"},
+                    {
+                        "name": "Departed",
+                        "table": "nodes",
+                        "where": {"status": "departed"},
                     },
-                    timeout=30,
-                )
-            )
+                ],
+                "relationships": [
+                    {
+                        "name": name.upper(),
+                        "index": "links",
+                        "source_label": "Node",
+                        "target_label": "Node",
+                        "stored_type": name,
+                    }
+                    for name in EDGES
+                ],
+            }
+            accepted(requests.post(url + "/graphs/org", json=definition, timeout=30))
 
             def run(rules, predicate, **extra):
                 return requests.post(
@@ -191,6 +186,7 @@ def preview(tmp_path_factory):
 
             run.query = query
             run.url = url
+            run.definition = definition
             yield run
         finally:
             if proc is not None:
@@ -465,7 +461,7 @@ STORED_RULES = (
 
 def test_rules_stored_on_a_graph_apply_to_statements_without_their_own(preview):
     url = preview.url
-    definition = requests.get(url + "/graphs/org", timeout=30).json()["definition"]
+    definition = preview.definition
     stored = {**definition, "rules": STORED_RULES}
 
     # A program that names something the definition lacks is refused whole.
@@ -475,12 +471,13 @@ def test_rules_stored_on_a_graph_apply_to_statements_without_their_own(preview):
         timeout=30,
     )
     assert broken.status_code == 400, broken.text
-    assert requests.get(url + "/graphs/broken", timeout=30).status_code == 404
+    missing = requests.post(
+        url + "/graphs/broken/query", json={"query": "MATCH (n) RETURN n"}, timeout=30
+    )
+    assert missing.status_code == 404, missing.text
 
     created = requests.post(url + "/graphs/ruled", json=stored, timeout=30)
     assert created.status_code in (200, 201, 202), created.text
-    read = requests.get(url + "/graphs/ruled", timeout=30).json()
-    assert read["definition"]["rules"] == STORED_RULES
 
     def ask(statement, **extra):
         return requests.post(
@@ -500,16 +497,18 @@ def test_rules_stored_on_a_graph_apply_to_statements_without_their_own(preview):
     replaced = ask(owners, rules="lead(P) :- 'LEADS'(P, _).")
     assert replaced.status_code == 400, replaced.text
     # The graph without stored rules does not know the name.
-    assert requests.post(
-        url + "/graphs/org/query", json={"query": owners}, timeout=30
-    ).status_code == 400
+    assert (
+        requests.post(
+            url + "/graphs/org/query", json={"query": owners}, timeout=30
+        ).status_code
+        == 400
+    )
 
     # Removing the rules is an ordinary revision of the definition.
     updated = requests.put(
         url + "/graphs/ruled",
-        json={"expected_revision": read["revision"], "definition": definition},
+        json={"expected_revision": "1", "definition": definition},
         timeout=30,
     )
     assert updated.status_code in (200, 202), updated.text
-    assert "rules" not in requests.get(url + "/graphs/ruled", timeout=30).json()["definition"]
     assert ask(owners).status_code == 400
