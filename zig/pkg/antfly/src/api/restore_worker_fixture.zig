@@ -1475,7 +1475,9 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
         return;
     }
     try std.testing.expectEqual(fixture.owner_count, published.tables.len);
-    try std.testing.expect(fixture.imports >= fixture.owner_count and fixture.validations >= fixture.owner_count and fixture.sequence > 0);
+    try std.testing.expect(fixture.imports >= fixture.owner_count and fixture.validations >= fixture.owner_count);
+    // Documents have no relational constraint activation transaction.
+    if (policy.released_docs) try std.testing.expectEqual(0, fixture.sequence) else try std.testing.expect(fixture.sequence > 0);
     if (policy.restart_after_commit or policy.remove_connection_after_publication) try std.testing.expect(fixture.publications >= fixture.owner_count) else try std.testing.expectEqual(fixture.owner_count, fixture.publications);
     for (fixture.dbs[0..fixture.owner_count], job.value.plan.targets) |target, plan_target| {
         if (policy.released_docs and std.mem.eql(u8, plan_target.table.name, "docs")) {
