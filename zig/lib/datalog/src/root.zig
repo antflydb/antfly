@@ -34,6 +34,8 @@ pub const Plan = lowering.Plan;
 pub const parse = parser.parse;
 pub const analyze = analysis.analyze;
 pub const lower = lowering.lower;
+pub const lowerCondition = lowering.lowerCondition;
+pub const LowerOptions = lowering.Options;
 
 test {
     _ = parser;

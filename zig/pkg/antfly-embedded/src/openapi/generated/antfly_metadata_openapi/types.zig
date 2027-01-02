@@ -5258,6 +5258,10 @@ pub const GraphQueryRequest = struct {
     /// A map GraphWireValue containing lossless data parameters; graph entity parameters are rejected. Mutually exclusive with parameters.
     typed_parameters: ?GraphWireValue = null,
     limits: ?GraphQueryLimits = null,
+    /// Experimental. Rule text, as accepted by `POST /graphs/{graphName}/rules/preview`, whose derived predicates this statement may use. A derived binary predicate is written as a relationship type, as in `MATCH (s)-[:owner]->(p)`, and a derived unary predicate as a node label. Each use is replaced by a condition over stored labels and relationships before the statement is bound, so permissions and row policies apply as they would to the same statement written by hand. A derived fact holds at most once for the same nodes. A derived relationship takes no variable, properties or repetition, and cannot appear in `OPTIONAL MATCH` or a write clause. Rules that the graph does not admit are rejected with `InvalidRule` and a span in the rule text; a use that cannot be expanded is rejected with `InvalidRuleUse` and a span in the statement.
+    rules: ?[]const u8 = null,
+    /// Node property that constants and comparisons in `rules` refer to.
+    rules_key_property: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -5266,6 +5270,8 @@ pub const GraphQueryRequest = struct {
         .{ "parameters", "parameters", true },
         .{ "typed_parameters", "typed_parameters", true },
         .{ "limits", "limits", true },
+        .{ "rules", "rules", true },
+        .{ "rules_key_property", "rules_key_property", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {

@@ -424,3 +424,48 @@ def test_reason_is_never_enabled_by_default(reason_runtime):
     )
     response = requests.post(url + "/agents/retrieval", json=missing, timeout=30)
     assert response.status_code == 404, response.text
+
+
+def test_reason_uses_predicates_derived_by_request_rules(reason_runtime):
+    url, payload, state, _sql = reason_runtime
+    rules = "leader_of(Team, P) :- 'LEADS'(P, Team).\nleader(P) :- 'LEADS'(P, _)."
+    payload["tools"]["reason_config"]["rules"] = rules
+    state["script"] = [
+        "MATCH (t)-[r:leader_of]->(p) RETURN p.name LIMIT 5",
+        "MATCH (t)-[:leader_of]->(p:leader) WHERE t.id = 'payments' RETURN p.name LIMIT 5",
+    ]
+    response = requests.post(url + "/agents/retrieval", json=payload, timeout=60)
+    assert response.status_code == 200, response.text
+
+    # The model is shown the derived predicates, how to use each, and the rules.
+    system = " ".join(
+        m["content"]
+        for m in state["generations"][0]["messages"]
+        if m["role"] == "system"
+    )
+    assert (
+        '{"name":"leader_of","use_as":"relationship","uses_negation":false}' in system
+    )
+    assert '{"name":"leader","use_as":"label","uses_negation":false}' in system
+    assert "leader_of(Team, P) :- " in system
+    assert "derived predicates" in system
+
+    # A use the engine cannot expand comes back as repair feedback, and the
+    # corrected query proves the answer through the derived predicates.
+    feedback = [
+        m["content"]
+        for m in state["generations"][-1]["messages"]
+        if m["role"] == "tool"
+    ]
+    assert json.loads(feedback[0])["status"] == "rejected"
+    assert "no variable or properties" in feedback[0]
+    assert json.loads(feedback[1])["status"] == "proven"
+    proof = response.json()["proof"]
+    assert proof["status"] == "proven"
+    assert proof["bindings"][0][0]["value"] == "Dana Li"
+
+    # Rules the graph does not admit are a request error.
+    payload["tools"]["reason_config"]["rules"] = "leader(P) :- heads(P, T)."
+    state["script"] = []
+    rejected = requests.post(url + "/agents/retrieval", json=payload, timeout=60)
+    assert rejected.status_code == 400, rejected.text

@@ -44,6 +44,7 @@ pub const mutations = @import("mutations.zig");
 pub const functions = @import("functions.zig");
 /// The rule language whose rules are rewritten into statements of this one.
 pub const rules = @import("datalog");
+pub const rule_expansion = @import("rule_expansion.zig");
 test {
     _ = producer_visibility;
     _ = @import("fanout_test.zig");
@@ -55,6 +56,7 @@ test {
     _ = runtime;
     _ = integer_affine;
     _ = @import("compiler_test.zig");
+    _ = @import("rule_expansion.zig");
     _ = @import("catalog_test.zig");
     _ = @import("runtime_test.zig");
     _ = @import("unicode_string.zig");

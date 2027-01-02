@@ -181,6 +181,15 @@ def preview(tmp_path_factory):
                     break
                 assert time.monotonic() < deadline, direct.text
                 time.sleep(0.1)
+
+            def query(statement, rules, **extra):
+                return requests.post(
+                    url + "/graphs/org/query",
+                    json={"query": statement, "rules": rules, **extra},
+                    timeout=30,
+                )
+
+            run.query = query
             yield run
         finally:
             if proc is not None:
@@ -300,3 +309,90 @@ def test_recursion_written_as_rules_is_reported_not_run(preview):
     assert {entry["name"]: entry["recursion"] for entry in body["predicates"]}[
         "chain"
     ] == "linear"
+
+
+ORG_RULES = (
+    "owner(Svc, P) :- 'PART_OF'(Svc, Team), 'LEADS'(P, Team), not 'Departed'(P).\n"
+    "owner(Team, P) :- 'LEADS'(P, Team), not 'Departed'(P).\n"
+    "manager(P) :- 'REPORTS_TO'(_, P).\n"
+    ":- transitive('REPORTS_TO').\n"
+    "above(Boss, P) :- 'REPORTS_TO'(P, Boss).\n"
+    "chain(X, Y) :- 'PART_OF'(X, Y).\n"
+    "chain(X, Z) :- 'PART_OF'(X, Y), chain(Y, Z).\n"
+)
+
+
+def _rows(response):
+    assert response.status_code == 200, response.text
+    return {tuple(cell["value"] for cell in row) for row in response.json()["rows"]}
+
+
+def test_statements_use_derived_predicates_as_relationships_and_labels(preview):
+    query = preview.query
+    # owner has two derivations; each pair is reported once.
+    assert _rows(
+        query("MATCH (s)-[:owner]->(p) RETURN s.id, p.id ORDER BY s.id", ORG_RULES)
+    ) == {("billing", "dana"), ("ledger", "dana"), ("payments", "dana")}
+    # The caller's own conditions, the reverse direction and a derived label.
+    assert (
+        _rows(
+            query(
+                "MATCH (p:manager)<-[:owner]-(s) WHERE s.id <> 'ledger' RETURN p.id, s.id",
+                ORG_RULES,
+            )
+        )
+        == set()
+    )
+    assert _rows(query("MATCH (p:manager) RETURN p.id", ORG_RULES)) == {
+        ("fay",),
+        ("gus",),
+    }
+    # A derived relationship between stored ones splits the path around it.
+    assert _rows(
+        query(
+            "MATCH (s)-[:PART_OF]->(t)-[:owner]->(p)-[:REPORTS_TO]->(b) RETURN s.id, b.id",
+            ORG_RULES,
+        )
+    ) == {("billing", "fay"), ("ledger", "fay")}
+    # Counting sees a set of facts, and a transitive property is honoured.
+    counted = query(
+        "MATCH (b)-[:above]->(p) RETURN b.id, count(p) AS reports", ORG_RULES
+    )
+    assert _rows(counted) in ({("fay", 1), ("gus", 2)}, {("fay", "1"), ("gus", "2")})
+    # Absence of a derived fact, tested inside EXISTS.
+    assert _rows(
+        query(
+            "MATCH (s)-[:PART_OF]->(t) WHERE NOT EXISTS { MATCH (s)-[:owner]->(p) RETURN 1 AS found } RETURN s.id",
+            ORG_RULES,
+        )
+    ) == {("indexer",)}
+    # Statements that use no derived predicate run as before.
+    assert _rows(query("MATCH (p)-[:LEADS]->(t) RETURN p.id", ORG_RULES)) == {
+        ("dana",),
+        ("erin",),
+    }
+
+
+def test_rule_errors_say_which_text_they_are_in(preview):
+    query = preview.query
+    statement = "MATCH (s)-[r:owner]->(p) RETURN s.id"
+    used = query(statement, ORG_RULES)
+    assert used.status_code == 400, used.text
+    assert used.json()["code"] == "InvalidRuleUse"
+    span = used.json()["span"]
+    assert "r:owner" in statement[span["start"] : span["end"]]
+
+    recursive = query("MATCH (s)-[:chain]->(p) RETURN s.id", ORG_RULES)
+    assert recursive.status_code == 400
+    assert "fixpoint" in recursive.json()["message"]
+
+    rules = "owner(S, P) :- heads(P, S)."
+    bad = query("MATCH (s)-[:owner]->(p) RETURN s.id", rules)
+    assert bad.status_code == 400, bad.text
+    assert bad.json()["code"] == "InvalidRule"
+    span = bad.json()["span"]
+    assert rules[span["start"] : span["end"]] == "heads(P, S)"
+
+    written = query("CREATE (a:Node {id: 'z'})-[:owner]->(b:Node {id: 'y'})", ORG_RULES)
+    assert written.status_code == 400
+    assert "cannot be written" in written.json()["message"]

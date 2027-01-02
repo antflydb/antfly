@@ -666,8 +666,8 @@ to their sources. Keep the tool to evaluation and opt-in use until it lands.
 
 ### Rule language
 
-The first part of phase 4 is in the tree, ahead of phases 2 and 3, as an
-experimental preview. Rules are not stored and queries cannot use them yet.
+Phase 4 is in the tree, ahead of phases 2 and 3, as an experimental surface.
+Rules travel with each request; they are not stored yet.
 
 What shipped:
 
@@ -695,12 +695,37 @@ What shipped:
   permissions. A predicate that cannot be lowered returns
   `fixpoint_required` with the reason and is not run.
 
+- **Use in statements.** `POST /graphs/{graphName}/query` takes `rules`. The
+  statement may then write a derived binary predicate as a relationship type
+  and a derived unary predicate as a label. `lib/cypher/rule_expansion.zig`
+  removes each use from its `MATCH` and adds a condition on the nodes it
+  joined: one `EXISTS` subquery per derivation, over stored labels and
+  relationships only. Binding, authorization and execution never see a
+  derived name.
+- **Set semantics.** A derived fact holds once for the same nodes, however
+  many derivations it has, so counts over a derived relationship count facts.
+- **Refusals.** A derived relationship takes no variable, properties or
+  repetition and cannot be combined with other types, named in a path, or used
+  in `OPTIONAL MATCH` or a write clause. Uses inside a pattern comprehension
+  are not expanded.
+- **`reason` tool.** `reason_config.rules` gives the model the same rules.
+  The graph definition in its prompt lists each derived predicate, whether to
+  use it as a relationship or a label, and whether it depends on negation,
+  followed by the rule text. A use the engine cannot expand returns to the
+  model as repair feedback. Rules the graph does not admit fail the request.
+
+Cost to know about: the two endpoints of a derived relationship are matched
+independently and then tested, so a statement whose endpoints are otherwise
+unconstrained examines every pair of nodes. It stops at the statement's
+budgets instead of running unbounded. Constraining either endpoint with a
+stored relationship or a property avoids it.
+
 Where it differs from the design in this document:
 
 | Design | Now |
 | --- | --- |
-| `PUT /graphs/{graphName}/rules` stores a versioned rule set; `?dry_run=true` previews it | Only the preview exists, as its own route. Nothing is stored |
-| Queries and the `reason` tool see derived predicates as relationship types | Not built. A derived predicate can only be previewed |
+| `PUT /graphs/{graphName}/rules` stores a versioned rule set; `?dry_run=true` previews it | Rules are sent with each query, `reason` request or preview. Nothing is stored. Storing them changes the persisted graph definition, which needs a new cluster protocol version |
+| Queries and the `reason` tool see derived predicates as relationship types | Built for HTTP graph queries and `reason`, when the request carries the rules. SQL graph queries and embedded Cypher do not take rules |
 | Predicate properties are declared on the predicate catalog | Declared as directives in the rule text |
 | A binary predicate maps to a relationship by the catalog | Its name must equal a relationship type; a unary predicate must equal a label. Other names are written in quotes |
 | A preview reports counts and sample facts | It returns the full bounded query result |
@@ -710,8 +735,12 @@ Code:
 
 - `lib/datalog/src`: `grammar/datalog.y`, `parser.zig`, `analysis.zig` and
   `lower.zig`.
-- `pkg/antfly/src/api/graph_execution.zig`: `previewRules`.
-- `e2e/antfly/test_graph_rules.py`: the preview against a real graph.
+- `lib/cypher/rule_expansion.zig`: admission against a graph and expansion
+  of a compiled statement.
+- `pkg/antfly/src/api/graph_execution.zig`: `previewRules`, and the expansion
+  step in statement execution.
+- `e2e/antfly/test_graph_rules.py`: the preview and rules in statements
+  against a real graph. `e2e/antfly/test_reason.py` covers the tool.
 
 ## Evaluation Gate
 

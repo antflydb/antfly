@@ -20,13 +20,17 @@ const runtime = @import("runtime.zig");
 const values = @import("value.zig");
 const catalog = @import("catalog.zig");
 const backend = @import("backend.zig");
-const Wire = struct { query: []const u8, parameters: ?std.json.Value = null, typed_parameters: ?std.json.Value = null, write_request_id: ?[]const u8 = null, limits: ?runtime.Limits = null };
+const Wire = struct { query: []const u8, parameters: ?std.json.Value = null, typed_parameters: ?std.json.Value = null, write_request_id: ?[]const u8 = null, limits: ?runtime.Limits = null, rules: ?[]const u8 = null, rules_key_property: []const u8 = "id" };
 pub const Request = struct {
     arena: std.heap.ArenaAllocator,
     query: []const u8,
     parameters: []const values.Entry,
     limits: runtime.Limits,
     write_request_id: ?[]const u8 = null,
+    /// Rule text whose derived predicates the statement may use. The host
+    /// expands them before binding; `execute` below does not.
+    rules: ?[]const u8 = null,
+    rules_key_property: []const u8 = "id",
     pub fn deinit(self: *Request) void {
         self.arena.deinit();
         self.* = undefined;
@@ -46,12 +50,15 @@ pub const Request = struct {
         if (wire.parameters != null and wire.typed_parameters != null) return error.InvalidCypherParameters;
         const parameters = if (wire.typed_parameters) |input| try @import("wire.zig").parameter(owned, input) else if (wire.parameters) |input| try values.Value.fromJson(owned, input) else values.Value{ .map = &.{} };
         if (parameters != .map) return error.InvalidCypherParameters;
+        if (wire.rules) |text| {
+            if (text.len == 0 or text.len > 64 * 1024 or wire.rules_key_property.len == 0 or wire.rules_key_property.len > 128) return error.InvalidCypherRules;
+        }
         const requested = wire.limits orelse ceiling;
         var limits: runtime.Limits = undefined;
         inline for (@typeInfo(runtime.Limits).@"struct".field_names) |name| {
             @field(limits, name) = @min(@field(requested, name), @field(ceiling, name));
         }
-        return .{ .arena = arena, .query = wire.query, .parameters = parameters.map, .limits = limits, .write_request_id = wire.write_request_id };
+        return .{ .arena = arena, .query = wire.query, .parameters = parameters.map, .limits = limits, .write_request_id = wire.write_request_id, .rules = wire.rules, .rules_key_property = wire.rules_key_property };
     }
     pub fn execute(self: Request, a: std.mem.Allocator, provider: backend.Backend, graph: catalog.Graph, diagnostic: *compiler.Diagnostic) !runtime.Result {
         var compiled = try compiler.compile(a, self.query, .{}, diagnostic);

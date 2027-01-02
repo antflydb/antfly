@@ -32,12 +32,16 @@ pub const Grounding = enum { search, catalog };
 pub const Config = struct {
     graph: []const u8,
     grounding: Grounding = .search,
+    /// Rule text whose derived predicates the model may use in its queries.
+    rules: ?[]const u8 = null,
+    rules_key_property: []const u8 = "id",
 };
 
 /// Rows kept in the public proof. The model sees the same rows, shortened
 /// further when the shared tool context budget requires it.
 pub const max_proof_rows = 64;
 pub const max_query_bytes = 16 * 1024;
+pub const max_rules_bytes = 64 * 1024;
 
 /// What the runner returns for one statement.
 pub const QueryOutcome = union(enum) {
@@ -80,6 +84,14 @@ pub fn resolve(global: ?generating_api.ChatToolsConfig, retrieval: ?generating_a
     if (cfg.graph.len == 0 or cfg.graph.len > 255 or !std.unicode.utf8ValidateSlice(cfg.graph)) return error.InvalidRetrievalAgentRequest;
     var config = Config{ .graph = cfg.graph };
     if (cfg.grounding) |name| config.grounding = std.meta.stringToEnum(Grounding, name) orelse return error.InvalidRetrievalAgentRequest;
+    if (cfg.rules) |text| {
+        if (text.len == 0 or text.len > max_rules_bytes) return error.InvalidRetrievalAgentRequest;
+        config.rules = text;
+        if (cfg.rules_key_property) |property| {
+            if (property.len == 0 or property.len > 128) return error.InvalidRetrievalAgentRequest;
+            config.rules_key_property = property;
+        }
+    } else if (cfg.rules_key_property != null) return error.InvalidRetrievalAgentRequest;
     return config;
 }
 
@@ -101,8 +113,11 @@ pub fn systemPrompt(arena: std.mem.Allocator, config: Config, definition: []cons
     return std.fmt.allocPrint(arena,
         \\The reason tool executes one read-only Cypher query against the graph "{s}". Graph definition (labels map to tables and list the properties their nodes carry, where the table declares them; relationships connect labels): {s}
         \\{s} Write a single MATCH ... RETURN statement with a LIMIT; write clauses, EXPLAIN and PROFILE are rejected. Every call states its purpose: explore to inspect what the graph holds, answer for the one query whose rows directly support your final answer. Exploration never proves anything, so finish with an answer query that returns the facts you rely on. {s} If the tool rejects a query, correct it from the feedback and try again. If an answer query reports not_proven, continue with the other tools and answer from retrieved evidence; never treat not_proven as a negative answer. When an answer query returns rows, answer from them and say which rows support the answer.
-    , .{ config.graph, definition, grounding, compute_guidance });
+    , .{ config.graph, definition, grounding, if (config.rules != null) compute_guidance ++ " " ++ rules_guidance else compute_guidance });
 }
+
+/// Added to the prompt when the request supplies rules.
+const rules_guidance = "The graph definition also lists derived predicates and the rules that define them. They are computed from stored facts when a query runs, so prefer one over rewriting its rule by hand. Use a derived predicate with use_as relationship as a relationship type between two nodes, as in MATCH (a)-[:name]->(b), with no variable, properties or repetition on it, and not in OPTIONAL MATCH. Use one with use_as label as a node label. A derived fact holds at most once for the same nodes. Where uses_negation is true the predicate depends on a stored fact being absent, so it describes what the graph records, not what is true outside it.";
 
 /// Steers derivation into the statement, where the engine does it and the
 /// proof row states the result. Counting and arithmetic done by the model

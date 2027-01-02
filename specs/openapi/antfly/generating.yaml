@@ -295,6 +295,22 @@ components:
             - search: search authorized tables first to find exact entity keys and
               relationship names, then write the query.
             - catalog: write the query from the graph definition alone.
+        rules:
+          type: string
+          minLength: 1
+          maxLength: 65536
+          description: |
+            Rule text whose derived predicates the model may use in its queries, as
+            accepted by `POST /graphs/{graphName}/rules/preview`. The model is shown the
+            rules and may use a derived binary predicate as a relationship type and a
+            derived unary predicate as a label. Rules the graph does not admit fail the
+            request with `400`.
+        rules_key_property:
+          type: string
+          minLength: 1
+          maxLength: 128
+          default: id
+          description: Node property that constants and comparisons in `rules` refer to. Only valid with `rules`.
 
     ChatToolsConfig:
       type: object

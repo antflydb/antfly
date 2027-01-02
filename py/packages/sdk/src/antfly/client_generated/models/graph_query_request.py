@@ -30,6 +30,18 @@ class GraphQueryRequest:
             Map payloads contain typed values, keeping user keys distinct from type tags. Entity identities are opaque
             table-qualified handles.
         limits (GraphQueryLimits | Unset):
+        rules (str | Unset): Experimental. Rule text, as accepted by `POST /graphs/{graphName}/rules/preview`, whose
+            derived predicates this statement may use. A derived binary predicate is written as a relationship type, as in
+            `MATCH (s)-[:owner]->(p)`, and a derived unary predicate as a node label. Each use is replaced by a condition
+            over stored labels and relationships before the statement is bound, so permissions and row policies apply as
+            they would to the same statement written by hand.
+
+            A derived fact holds at most once for the same nodes. A derived relationship takes no variable, properties or
+            repetition, and cannot appear in `OPTIONAL MATCH` or a write clause. Rules that the graph does not admit are
+            rejected with `InvalidRule` and a span in the rule text; a use that cannot be expanded is rejected with
+            `InvalidRuleUse` and a span in the statement.
+        rules_key_property (str | Unset): Node property that constants and comparisons in `rules` refer to. Default:
+            'id'.
     """
 
     query: str
@@ -37,6 +49,8 @@ class GraphQueryRequest:
     parameters: GraphQueryRequestParameters | Unset = UNSET
     typed_parameters: GraphWireValue | Unset = UNSET
     limits: GraphQueryLimits | Unset = UNSET
+    rules: str | Unset = UNSET
+    rules_key_property: str | Unset = "id"
 
     def to_dict(self) -> dict[str, Any]:
         query = self.query
@@ -55,6 +69,10 @@ class GraphQueryRequest:
         if not isinstance(self.limits, Unset):
             limits = self.limits.to_dict()
 
+        rules = self.rules
+
+        rules_key_property = self.rules_key_property
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -70,6 +88,10 @@ class GraphQueryRequest:
             field_dict["typed_parameters"] = typed_parameters
         if limits is not UNSET:
             field_dict["limits"] = limits
+        if rules is not UNSET:
+            field_dict["rules"] = rules
+        if rules_key_property is not UNSET:
+            field_dict["rules_key_property"] = rules_key_property
 
         return field_dict
 
@@ -105,12 +127,18 @@ class GraphQueryRequest:
         else:
             limits = GraphQueryLimits.from_dict(_limits)
 
+        rules = d.pop("rules", UNSET)
+
+        rules_key_property = d.pop("rules_key_property", UNSET)
+
         graph_query_request = cls(
             query=query,
             write_request_id=write_request_id,
             parameters=parameters,
             typed_parameters=typed_parameters,
             limits=limits,
+            rules=rules,
+            rules_key_property=rules_key_property,
         )
 
         return graph_query_request

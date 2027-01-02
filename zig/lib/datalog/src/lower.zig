@@ -43,6 +43,9 @@ pub const Options = struct {
     /// Upper bound on `UNION` arms, and on alternatives inside one negation.
     max_branches: usize = 64,
     max_depth: usize = 16,
+    /// Prefix of the variables the lowering introduces. A caller that splices
+    /// the result into another statement picks one that cannot collide.
+    variable_prefix: []const u8 = "v",
 };
 
 pub const Plan = struct {
@@ -93,6 +96,15 @@ const Lowering = struct {
     diagnostic: *Diagnostic,
     next_variable: Var = 0,
     out: std.ArrayList(u8) = .empty,
+    /// Names of the first variables when they are nodes the caller already
+    /// matched. Empty when lowering a whole statement.
+    given: []const []const u8 = &.{},
+
+    /// The statement variable that stands for a node.
+    fn node(self: *Lowering, variable: Var) Allocator.Error![]const u8 {
+        if (variable < self.given.len) return self.given[variable];
+        return std.fmt.allocPrint(self.arena, "{s}{d}", .{ self.options.variable_prefix, variable });
+    }
 
     fn fail(self: *Lowering, span: ast.Span, message: []const u8) Error {
         self.diagnostic.* = .{ .span = span, .message = message };
@@ -299,6 +311,8 @@ const Lowering = struct {
     const Scope = struct {
         conjunction: Conjunction,
         outer: ?*const Scope,
+        /// Nodes matched outside the lowered text.
+        nodes: Var = 0,
 
         /// True when the variable is a node matched in this scope or an
         /// enclosing one.
@@ -309,6 +323,7 @@ const Lowering = struct {
             for (self.conjunction.labels) |label| {
                 if (label.node == variable) return true;
             }
+            if (variable < self.nodes) return true;
             return if (self.outer) |outer| outer.matched(variable) else false;
         }
 
@@ -364,7 +379,7 @@ const Lowering = struct {
 
     /// Writes the value a variable stands for: a node's key, or a constant.
     fn writeVariable(self: *Lowering, scope: *const Scope, variable: Var) Error!void {
-        if (scope.matched(variable)) return self.print("v{d}.{s}", .{ variable, self.options.key_property });
+        if (scope.matched(variable)) return self.print("{s}.{s}", .{ try self.node(variable), self.options.key_property });
         if (scope.bound(variable)) |value| return self.writeValue(value);
         if (scope.alias(variable, 8)) |other| return self.writeVariable(scope, other);
         return self.fail(.{ .start = 0, .end = 0 }, "a rule argument is not tied to any stored fact");
@@ -383,15 +398,15 @@ const Lowering = struct {
             return self.fail(.{ .start = 0, .end = 0 }, "a rule body needs a positive atom over stored facts to run as a query");
         // One MATCH per atom: two atoms may be satisfied by the same stored
         // edge, which a single MATCH pattern would exclude.
-        for (conjunction.labels) |label| try self.print("MATCH (v{d}:{s}) ", .{ label.node, label.name });
+        for (conjunction.labels) |label| try self.print("MATCH ({s}:{s}) ", .{ try self.node(label.node), label.name });
         for (conjunction.edges) |edge| {
-            try self.print("MATCH (v{d})-[:", .{edge.from});
+            try self.print("MATCH ({s})-[:", .{try self.node(edge.from)});
             for (edge.types, 0..) |name, i| {
                 if (i != 0) try self.write("|");
                 try self.write(name);
             }
             if (edge.transitive) try self.write("*1..");
-            try self.print("]-{s}(v{d}) ", .{ if (edge.symmetric) "" else ">", edge.to });
+            try self.print("]-{s}({s}) ", .{ if (edge.symmetric) "" else ">", try self.node(edge.to) });
         }
 
         var first = true;
@@ -408,7 +423,7 @@ const Lowering = struct {
                 continue;
             }
             try self.condition(&first);
-            try self.print("v{d}.{s} = ", .{ binding.variable, self.options.key_property });
+            try self.print("{s}.{s} = ", .{ try self.node(binding.variable), self.options.key_property });
             try self.writeValue(binding.value);
         }
         for (conjunction.equals) |equal| {
@@ -508,6 +523,56 @@ pub fn lower(
         .branches = branches.len,
         .uses_negation = predicate.uses_negation,
     };
+}
+
+/// Lowers `name` applied to nodes the caller has already matched into a
+/// Cypher boolean expression: true when the predicate holds for them. Each
+/// alternative derivation is one `EXISTS` subquery, so a pair of nodes is
+/// reported once however many derivations it has.
+///
+/// `arguments` are the caller's variable names, one per argument, and must be
+/// plain identifiers. The result is wrapped in parentheses.
+pub fn lowerCondition(
+    arena: Allocator,
+    program: ast.Program,
+    analysis: Analysis,
+    name: []const u8,
+    arguments: []const []const u8,
+    options: Options,
+    diagnostic: *Diagnostic,
+) Error![]const u8 {
+    var lowering: Lowering = .{
+        .arena = arena,
+        .program = program,
+        .analysis = analysis,
+        .options = options,
+        .diagnostic = diagnostic,
+        .given = arguments,
+    };
+    const none: ast.Span = .{ .start = 0, .end = 0 };
+    const predicate = analysis.find(name) orelse return lowering.fail(none, "unknown predicate");
+    if (predicate.arity != arguments.len) return lowering.fail(none, "wrong number of arguments for this predicate");
+    if (!Lowering.plainIdentifier(options.key_property)) return lowering.fail(none, "the key property must be a plain identifier");
+    for (arguments) |argument| {
+        if (!Lowering.plainIdentifier(argument)) return lowering.fail(none, "a node used with a derived predicate needs a plain variable name");
+    }
+
+    const head = try arena.alloc(Term, predicate.arity);
+    for (head) |*term| term.* = .{ .variable = lowering.fresh() };
+    const branches = try lowering.expand(none, name, head, 0);
+    const outer: Lowering.Scope = .{ .conjunction = .{}, .outer = null, .nodes = @intCast(arguments.len) };
+
+    try lowering.write("(");
+    for (branches, 0..) |branch, i| {
+        if (i != 0) try lowering.write(" OR ");
+        try lowering.write("EXISTS { ");
+        const scope: Lowering.Scope = .{ .conjunction = branch, .outer = &outer };
+        try lowering.writeBody(&scope);
+        if (lowering.out.items[lowering.out.items.len - 1] != ' ') try lowering.write(" ");
+        try lowering.write("RETURN 1 AS found }");
+    }
+    try lowering.write(")");
+    return lowering.out.toOwnedSlice(arena);
 }
 
 const testing = std.testing;
@@ -644,4 +709,28 @@ test "bounds the number of alternatives" {
     try testing.expectEqual(@as(usize, 8), plan.branches);
     try testing.expectError(error.NotLowerable, lower(arena, program, result, "three", .{ .max_branches = 4 }, &diagnostic));
     try testing.expectEqualStrings("the rule expands to too many alternatives to run as one query", diagnostic.message);
+}
+
+test "lowers a predicate over matched nodes to a condition" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diagnostic: Diagnostic = .{};
+    const source =
+        \\owner(Svc, P) :- part_of(Svc, Team), leads(P, Team), not 'Departed'(P).
+        \\owner(Svc, P) :- leads(P, Svc).
+        \\lead(P) :- leads(P, payments).
+    ;
+    const program = try parser.parse(arena, source, .{}, &diagnostic);
+    const result = try analysis_mod.analyze(arena, program, &org, &diagnostic);
+    try testing.expectEqualStrings(
+        "(EXISTS { MATCH (s)-[:part_of]->(r0_2) MATCH (p)-[:leads]->(r0_2) WHERE NOT EXISTS { MATCH (p:Departed) RETURN 1 AS found } RETURN 1 AS found }" ++
+            " OR EXISTS { MATCH (p)-[:leads]->(s) RETURN 1 AS found })",
+        try lowerCondition(arena, program, result, "owner", &.{ "s", "p" }, .{ .variable_prefix = "r0_" }, &diagnostic),
+    );
+    try testing.expectEqualStrings(
+        "(EXISTS { MATCH (n)-[:leads]->(r1_1) WHERE r1_1.id = \"payments\" RETURN 1 AS found })",
+        try lowerCondition(arena, program, result, "lead", &.{"n"}, .{ .variable_prefix = "r1_" }, &diagnostic),
+    );
+    try testing.expectError(error.NotLowerable, lowerCondition(arena, program, result, "lead", &.{"my node"}, .{}, &diagnostic));
 }

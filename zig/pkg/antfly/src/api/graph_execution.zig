@@ -87,6 +87,9 @@ pub fn agentRejection(err: anyerror, diagnostic: cypher.compiler.Diagnostic) ?Ag
     return .{ .code = @errorName(err), .message = if (diagnostic.message.len != 0) diagnostic.message else errorMessage(err, .not_started), .budget = budget };
 }
 
+/// Rule text a `reason` request supplies with its graph.
+pub const AgentRules = struct { text: []const u8, key_property: []const u8 = "id" };
+
 pub const AgentStatement = union(enum) {
     /// Encoded GraphQueryResult, owned by the caller's allocator.
     result: []u8,
@@ -97,9 +100,12 @@ pub const AgentStatement = union(enum) {
 /// One read-only statement for the agent `reason` tool. The model supplies
 /// the query text only: no parameters, limits or write request ID. Graph,
 /// table and row authorization are those of an ordinary graph query.
-pub fn executeReadOnlyForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, statement: []const u8, diagnostic: *cypher.compiler.Diagnostic) !AgentStatement {
+pub fn executeReadOnlyForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, rules: ?AgentRules, statement: []const u8, diagnostic: *cypher.compiler.Diagnostic) !AgentStatement {
     if (!validGraphName(name)) return error.CatalogNotFound;
-    const body = try std.json.Stringify.valueAlloc(a, .{ .query = statement }, .{});
+    const body = if (rules) |given|
+        try std.json.Stringify.valueAlloc(a, .{ .query = statement, .rules = given.text, .rules_key_property = given.key_property }, .{})
+    else
+        try std.json.Stringify.valueAlloc(a, .{ .query = statement }, .{});
     defer a.free(body);
     {
         var compiled = try cypher.compiler.compile(a, statement, .{}, diagnostic);
@@ -115,7 +121,7 @@ pub fn executeReadOnlyForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttp
 /// contains no row data. A label also lists the properties its table
 /// declares when the caller may read that table, so the model does not have
 /// to spend a query discovering them.
-pub fn describeForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8) ![]u8 {
+pub fn describeForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, rules: ?AgentRules) ![]u8 {
     try context.ensureActive();
     if (!validGraphName(name)) return error.CatalogNotFound;
     if (identity.*) |principal| {
@@ -143,7 +149,25 @@ pub fn describeForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttpServer,
         }
         schema.* = definition.schema_json;
     };
-    return describeGraphAlloc(a, scratch, graph, schemas);
+    var derived: []const DescribedPredicate = &.{};
+    if (rules) |given| {
+        var diagnostic: cypher.compiler.Diagnostic = .{};
+        const admitted = try cypher.rule_expansion.admit(scratch, graph, given.text, given.key_property, &diagnostic);
+        derived = try describedPredicates(scratch, admitted);
+    }
+    return describeGraphAlloc(a, scratch, graph, schemas, derived, if (rules) |given| given.text else null);
+}
+
+/// A predicate the request's rules derive, as the model may use it.
+const DescribedPredicate = struct { name: []const u8, use_as: []const u8, uses_negation: bool };
+
+fn describedPredicates(scratch: std.mem.Allocator, admitted: cypher.rule_expansion.Admitted) ![]const DescribedPredicate {
+    var out: std.ArrayList(DescribedPredicate) = .empty;
+    for (admitted.analysis.predicates) |predicate| {
+        if (predicate.origin != .derived or predicate.arity > 2) continue;
+        try out.append(scratch, .{ .name = predicate.name, .use_as = if (predicate.arity == 2) "relationship" else "label", .uses_negation = predicate.uses_negation });
+    }
+    return out.items;
 }
 
 /// Checks a rule program against a named graph and, when the chosen
@@ -294,7 +318,7 @@ fn describedProperties(scratch: std.mem.Allocator, schema_json: []const u8) ![]c
     return out.items;
 }
 
-fn describeGraphAlloc(a: std.mem.Allocator, scratch: std.mem.Allocator, graph: cypher.catalog.Graph, schemas: []const ?[]const u8) ![]u8 {
+fn describeGraphAlloc(a: std.mem.Allocator, scratch: std.mem.Allocator, graph: cypher.catalog.Graph, schemas: []const ?[]const u8, derived: []const DescribedPredicate, rules: ?[]const u8) ![]u8 {
     const Label = struct { label: []const u8, table: []const u8, properties: ?[]const DescribedProperty = null };
     const Relationship = struct { type: []const u8, from: []const u8, to: []const u8 };
     const labels = try scratch.alloc(Label, graph.labels.len);
@@ -305,7 +329,7 @@ fn describeGraphAlloc(a: std.mem.Allocator, scratch: std.mem.Allocator, graph: c
     }
     const relationships = try scratch.alloc(Relationship, graph.relationships.len);
     for (graph.relationships, relationships) |relationship, *out| out.* = .{ .type = relationship.name, .from = relationship.source_label, .to = relationship.target_label };
-    return std.json.Stringify.valueAlloc(a, .{ .labels = labels, .relationships = relationships }, .{ .emit_null_optional_fields = false });
+    return std.json.Stringify.valueAlloc(a, .{ .labels = labels, .relationships = relationships, .derived = if (derived.len != 0) derived else null, .rules = rules }, .{ .emit_null_optional_fields = false });
 }
 
 test "agent graph description lists labels, declared properties and relationships" {
@@ -323,15 +347,23 @@ test "agent graph description lists labels, declared properties and relationship
     const encoded = try describeGraphAlloc(std.testing.allocator, arena.allocator(), graph, &.{
         "{\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"keyword\",\"nullable\":true},\"joined\":{\"type\":[\"integer\",\"null\"]}}}}}}",
         "{\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\",\"additionalProperties\":true}}}}",
-    });
+    }, &.{}, null);
     defer std.testing.allocator.free(encoded);
     try std.testing.expectEqualStrings(
         \\{"labels":[{"label":"Person","table":"people","properties":[{"name":"name","type":"keyword"},{"name":"joined"}]},{"label":"Team","table":"teams"}],"relationships":[{"type":"LEADS","from":"Person","to":"Team"}]}
     , encoded);
     // Without definitions, or with an unreadable one, the description still
     // names every label.
-    const bare = try describeGraphAlloc(std.testing.allocator, arena.allocator(), graph, &.{ null, "not json" });
+    const bare = try describeGraphAlloc(std.testing.allocator, arena.allocator(), graph, &.{ null, "not json" }, &.{}, null);
     defer std.testing.allocator.free(bare);
+    // Derived predicates are listed with how a statement may use them, and
+    // the rule text is included so the model can read what they mean.
+    var rule_diagnostic: cypher.compiler.Diagnostic = .{};
+    const rule_text = "lead(P) :- 'LEADS'(P, _).\nleads_with(A, B) :- 'LEADS'(A, T), 'LEADS'(B, T), not 'Team'(A).";
+    const admitted = try cypher.rule_expansion.admit(arena.allocator(), graph, rule_text, "id", &rule_diagnostic);
+    const with_rules = try describeGraphAlloc(std.testing.allocator, arena.allocator(), graph, &.{ null, null }, try describedPredicates(arena.allocator(), admitted), rule_text);
+    defer std.testing.allocator.free(with_rules);
+    try std.testing.expect(std.mem.indexOf(u8, with_rules, "\"derived\":[{\"name\":\"lead\",\"use_as\":\"label\",\"uses_negation\":false},{\"name\":\"leads_with\",\"use_as\":\"relationship\",\"uses_negation\":true}],\"rules\":\"lead(P)") != null);
     try std.testing.expectEqualStrings(
         \\{"labels":[{"label":"Person","table":"people"},{"label":"Team","table":"teams"}],"relationships":[{"type":"LEADS","from":"Person","to":"Team"}]}
     , bare);
@@ -442,6 +474,13 @@ fn executeBound(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identit
         if (!duplicate and writes and !compiled.query.explain)
             try receipt_names.put(scratch, table.physical_name, try target.resourceNameAlloc(scratch));
         if (!duplicate) try tables.append(scratch, .{ .name = table.physical_name, .table_id = table.id, .schema_version = table.schema_version, .principal_proof = (try sql.rowPolicyProof(scratch, table)) orelse "", .database = target.database, .filter_query_json = (try server_mod.resolveEffectiveRowFilterJson(scratch, identity.*, table.physical_name)) orelse "" });
+    }
+    // Derived predicates are replaced by conditions over stored labels and
+    // relationships before binding, so authorization, read domains and
+    // execution see only what the graph stores.
+    if (request.rules) |text| {
+        const admitted = try cypher.rule_expansion.admit(scratch, graph, text, request.rules_key_property, diagnostic);
+        compiled.query = try cypher.rule_expansion.expand(scratch, compiled.query, admitted, diagnostic);
     }
     try cypher.binder.validate(scratch, graph, compiled.query);
     if (writes) compiled.query = try cypher.dependencies.bindFixedEndpoints(scratch, compiled.query, graph);

@@ -30,10 +30,19 @@ class ReasonConfig:
                   relationship names, then write the query.
                 - catalog: write the query from the graph definition alone.
                  Default: ReasonConfigGrounding.SEARCH.
+            rules (str | Unset): Rule text whose derived predicates the model may use in its queries, as
+                accepted by `POST /graphs/{graphName}/rules/preview`. The model is shown the
+                rules and may use a derived binary predicate as a relationship type and a
+                derived unary predicate as a label. Rules the graph does not admit fail the
+                request with `400`.
+            rules_key_property (str | Unset): Node property that constants and comparisons in `rules` refer to. Only valid
+                with `rules`. Default: 'id'.
     """
 
     graph: str
     grounding: ReasonConfigGrounding | Unset = ReasonConfigGrounding.SEARCH
+    rules: str | Unset = UNSET
+    rules_key_property: str | Unset = "id"
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -42,6 +51,10 @@ class ReasonConfig:
         grounding: str | Unset = UNSET
         if not isinstance(self.grounding, Unset):
             grounding = self.grounding.value
+
+        rules = self.rules
+
+        rules_key_property = self.rules_key_property
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -52,6 +65,10 @@ class ReasonConfig:
         )
         if grounding is not UNSET:
             field_dict["grounding"] = grounding
+        if rules is not UNSET:
+            field_dict["rules"] = rules
+        if rules_key_property is not UNSET:
+            field_dict["rules_key_property"] = rules_key_property
 
         return field_dict
 
@@ -67,9 +84,15 @@ class ReasonConfig:
         else:
             grounding = ReasonConfigGrounding(_grounding)
 
+        rules = d.pop("rules", UNSET)
+
+        rules_key_property = d.pop("rules_key_property", UNSET)
+
         reason_config = cls(
             graph=graph,
             grounding=grounding,
+            rules=rules,
+            rules_key_property=rules_key_property,
         )
 
         reason_config.additional_properties = d

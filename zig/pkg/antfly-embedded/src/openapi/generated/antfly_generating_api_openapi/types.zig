@@ -450,11 +450,17 @@ pub const ReasonConfig = struct {
     graph: []const u8,
     /// What the model is told to use when writing the query. - search: search authorized tables first to find exact entity keys and relationship names, then write the query. - catalog: write the query from the graph definition alone.
     grounding: ?[]const u8 = null,
+    /// Rule text whose derived predicates the model may use in its queries, as accepted by `POST /graphs/{graphName}/rules/preview`. The model is shown the rules and may use a derived binary predicate as a relationship type and a derived unary predicate as a label. Rules the graph does not admit fail the request with `400`.
+    rules: ?[]const u8 = null,
+    /// Node property that constants and comparisons in `rules` refer to. Only valid with `rules`.
+    rules_key_property: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "graph", "graph", false },
         .{ "grounding", "grounding", true },
+        .{ "rules", "rules", true },
+        .{ "rules_key_property", "rules_key_property", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -466,14 +472,7 @@ pub const ReasonConfig = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("graph");
-        try jw.write(self.graph);
-        if (self.grounding) |value| {
-            try jw.objectField("grounding");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 

@@ -1093,6 +1093,7 @@ const AgentQueryRunner = struct {
         server: *ApiHttpServer,
         access: GraphAccess,
         name: []const u8,
+        rules: ?graph_execution.AgentRules = null,
         /// Null describes the graph instead of executing a statement.
         statement: ?[]const u8,
         done: std.Io.Event = .unset,
@@ -1104,12 +1105,12 @@ const AgentQueryRunner = struct {
         fn run(self: *@This()) void {
             defer self.done.set(self.access.completion_io);
             if (self.statement) |statement| {
-                self.executed = graph_execution.executeReadOnlyForAgent(std.heap.page_allocator, self.server, self.access.identity, self.access.context, self.name, statement, &self.diagnostic) catch |err| {
+                self.executed = graph_execution.executeReadOnlyForAgent(std.heap.page_allocator, self.server, self.access.identity, self.access.context, self.name, self.rules, statement, &self.diagnostic) catch |err| {
                     self.failure = err;
                     return;
                 };
             } else {
-                self.description = graph_execution.describeForAgent(std.heap.page_allocator, self.server, self.access.identity, self.access.context, self.name) catch |err| {
+                self.description = graph_execution.describeForAgent(std.heap.page_allocator, self.server, self.access.identity, self.access.context, self.name, self.rules) catch |err| {
                     self.failure = err;
                     return;
                 };
@@ -1124,25 +1125,36 @@ const AgentQueryRunner = struct {
         }
     };
 
-    fn describeGraph(ptr: *anyopaque, arena: std.mem.Allocator, graph: []const u8) ![]const u8 {
+    fn rulesOf(config: agent_reason.Config) ?graph_execution.AgentRules {
+        const text = config.rules orelse return null;
+        return .{ .text = text, .key_property = config.rules_key_property };
+    }
+
+    fn describeGraph(ptr: *anyopaque, arena: std.mem.Allocator, config: agent_reason.Config) ![]const u8 {
         const runner: *@This() = @ptrCast(@alignCast(ptr));
         const access = runner.graph orelse return error.UnsupportedRetrievalAgentRequest;
         try runner.request_context.check();
-        var job = GraphJob{ .server = runner.server, .access = access, .name = graph, .statement = null };
+        var job = GraphJob{ .server = runner.server, .access = access, .name = config.graph, .rules = rulesOf(config), .statement = null };
         try job.runAndWait();
         // Elsewhere CatalogNotFound means the metadata catalog is unavailable.
         // Here it names the caller's graph, which is a request error.
-        if (job.failure) |err| return if (err == error.CatalogNotFound) error.ReasonGraphNotFound else err;
+        // Rules come from the request, so rules the graph does not admit are
+        // a request error. The rule preview reports where they are wrong.
+        if (job.failure) |err| return switch (err) {
+            error.CatalogNotFound => error.ReasonGraphNotFound,
+            error.InvalidRule => error.InvalidRetrievalAgentRequest,
+            else => err,
+        };
         const description = job.description.?;
         defer std.heap.page_allocator.free(description);
         return arena.dupe(u8, description);
     }
 
-    fn reasonQuery(ptr: *anyopaque, arena: std.mem.Allocator, graph: []const u8, query: []const u8) !agent_reason.QueryOutcome {
+    fn reasonQuery(ptr: *anyopaque, arena: std.mem.Allocator, config: agent_reason.Config, query: []const u8) !agent_reason.QueryOutcome {
         const runner: *@This() = @ptrCast(@alignCast(ptr));
         const access = runner.graph orelse return error.UnsupportedRetrievalAgentRequest;
         try runner.request_context.check();
-        var job = GraphJob{ .server = runner.server, .access = access, .name = graph, .statement = query };
+        var job = GraphJob{ .server = runner.server, .access = access, .name = config.graph, .rules = rulesOf(config), .statement = query };
         try job.runAndWait();
         if (job.failure) |err| {
             const rejection = graph_execution.agentRejection(err, job.diagnostic) orelse
