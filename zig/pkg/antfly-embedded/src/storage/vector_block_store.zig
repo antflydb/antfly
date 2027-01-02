@@ -7193,7 +7193,7 @@ const PrefixPolicy = struct {
         const perf = @import("dense_perf_experiments.zig");
         return .{
             .small = perf.enabled("ANTFLY_EXPERIMENT_SMALL_VECTOR_PREFIXES"),
-            .references = perf.enabled("ANTFLY_EXPERIMENT_COMPACT_VECTOR_REFERENCES"),
+            .references = perf.linuxDefault("ANTFLY_EXPERIMENT_COMPACT_VECTOR_REFERENCES"),
         };
     }
 
@@ -7304,7 +7304,7 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
     }
     if (use_metadata) attachMetadata(store, blocks);
     const resident = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RESIDENT_DIGEST_METADATA");
-    const prefixes = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_VECTOR_HASH_PREFIXES");
+    const prefixes = @import("dense_perf_experiments.zig").linuxDefault("ANTFLY_EXPERIMENT_VECTOR_HASH_PREFIXES");
     const Validation = struct {
         resident: bool,
         prefixes: bool,

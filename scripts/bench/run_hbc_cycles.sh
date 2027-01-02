@@ -207,6 +207,7 @@ for arm in $(cat "$out/order"); do
   i=$((i+1))
   log="$out/$i-$arm.log"
   docker run --rm --network none --cpus 4 --memory 8g --memory-swap 8g \
+    -e ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS=0 \
     --device-read-iops "$dev:300" -v "$bin:/bench:ro" ${extra[@]+"${extra[@]}"} \
     -e ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS="$refill" \
     -e ANTFLY_BENCH_DENSE_IO_DEVICE="$id" -e ANTFLY_EXPERIMENT_DELTA_SCAN_EDGES="$edge" \

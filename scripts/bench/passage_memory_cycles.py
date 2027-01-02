@@ -1173,6 +1173,7 @@ def main():
         env = {
             **ordinal_environment(scratch_environment(base, arm), name),
             **{PREFIX + k: v for k, v in config.items()},
+            "ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS": "0",
         }
         env.pop("ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE", None)
         env["ANTFLY_BENCH_CATCHUP_IO"] = "1" if args.catchup_io else "0"

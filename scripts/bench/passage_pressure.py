@@ -468,7 +468,11 @@ def settings_for(enable, guard, io_aware):
     }
     if "FLOAT16" in enable:
         flags["ANTFLY_HBC_VECTOR_BLOCK_ENCODING"] = "float16"
-    overrides = {**flags, "ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE": "1"}
+    overrides = {
+        **flags,
+        "ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS": "0",
+        "ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE": "1",
+    }
     if guard:
         overrides["ANTFLY_EXPERIMENT_CONSERVATIVE_EXACT"] = "1"
     if io_aware:

@@ -58,6 +58,7 @@ for spec in "${arms[@]}"; do
         *-direct|*-direct-*) compose=1; direct=1 ;;
     esac
     docker run --rm -i --network=none --cpus=4 --memory=8g --memory-swap=8g \
+        -e ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS=0 \
         --tmpfs /runner:exec,size=192m --device-read-iops "$device:300" -v /work -w /work \
         -e "FIXTURE_SHA256=$digest" -e "ANTFLY_BENCH_DENSE_IO_DEVICE=$number" \
         -e ANTFLY_BENCH_RESTART_PATH=fixture -e "ANTFLY_BENCH_COLD_PATCH_CHAIN=$((1-life))" \
