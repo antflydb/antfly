@@ -6314,8 +6314,16 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (request.authority != .raft) return error.ChangefeedCapabilityUnsupported;
         }
         if (!std.mem.eql(u8, &namespace, &requested_namespace)) return error.HistoryResynchronizationRequired;
-        const context = try platformDeadlineContext(.{ .deadline_ns = fence.admission_deadline_ns, .deadline_io = fence.admission_deadline_io, .cancellation = fence.admission_cancellation });
-        const opts: db_types.ScanOptions = .{ .execution_deadline_ns = context.deadline_ns, .cancellation = fence.admission_cancellation };
+        // Rechecking ownership is another catalog operation. Retain its
+        // original clock across the local read, including the final check
+        // after materializing the result. Only the native scan and barrier
+        // interfaces take a platform monotonic cutoff.
+        const context: request_operation.RequestContext = .{
+            .deadline_ns = fence.admission_deadline_ns,
+            .deadline_io = fence.admission_deadline_io,
+            .cancellation = fence.admission_cancellation,
+        };
+        try context.ensureActive();
         const requested_owner = if (comptime kind == .publication or kind == .admission or kind == .decision) routed: {
             var current = request.owner;
             if (comptime kind == .publication or kind == .decision) {
@@ -6336,6 +6344,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         var timing: @import("antfly_local_sources").api_query_contract.operation_trace.HistoryPreflight.Timer = .{};
         defer if (comptime kind == .admission) timing.finish();
+        const native = try platformDeadlineContext(context);
+        const opts: db_types.ScanOptions = .{ .execution_deadline_ns = native.deadline_ns, .cancellation = context.cancellation };
         const proof = try self.captureHistoryCandidate(group, opts, if (comptime kind == .admission) request.minimum_applied_index else null, &timing);
         if (proof.applied_index == 0) {
             if (kind != .admission or proof.quepaxa == null) return error.ReadUnavailable;
@@ -6344,7 +6354,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (comptime kind == .admission) timing.enter(.catalog_ns);
             if (comptime kind == .admission) try @import("completion_owner_admission.zig").require(alloc, self.catalog, table_name, fence, owner_descriptor, requested_owner, context);
             if (comptime kind == .admission) timing.enter(.proof_ns);
-            try validate(barrier.ptr, group, proof, context.deadline_ns, fence.admission_cancellation);
+            try validate(barrier.ptr, group, proof, native.deadline_ns, context.cancellation);
             if (comptime kind == .admission) timing.enter(.catalog_ns);
             try self.validateRoutedRead(alloc, fence, group, table_name);
             return error.ChangefeedCapabilityUnsupported;
@@ -6367,11 +6377,15 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         if (comptime kind == .resolution or kind == .publication or kind == .admission or kind == .decision) if (proof.applied_index < request.minimum_applied_index) return error.StorageReadTemporarilyUnavailable;
         if (comptime kind == .admission) timing.enter(.proof_ns);
-        try validate(barrier.ptr, group, proof, context.deadline_ns, fence.admission_cancellation);
+        try validate(barrier.ptr, group, proof, native.deadline_ns, context.cancellation);
         // The route and applied-index fences qualify this retained read even
         // when topology prevents the owner from publishing catalog changes.
-        var owner_controls: ReadControls = .from(opts);
-        owner_controls.historical_raft_apply = true;
+        const owner_controls: ReadControls = .{
+            .execution_deadline_ns = context.deadline_ns,
+            .execution_io = context.deadline_io,
+            .cancellation = context.cancellation,
+            .historical_raft_apply = true,
+        };
         if (comptime kind == .admission) timing.enter(.owner_ns);
         var lease = if (comptime kind == .admission)
             try self.acquireHistoryProbe(fence, table_name, input.descriptor, owner_controls)
@@ -6434,9 +6448,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (comptime kind == .admission) timing.enter(.catalog_ns);
         if (comptime kind == .publication or kind == .admission or kind == .decision) try @import("completion_owner_admission.zig").require(alloc, self.catalog, table_name, fence, owner_descriptor, requested_owner, context);
         if (comptime kind == .admission) timing.enter(.proof_ns);
-        try validate(barrier.ptr, group, proof, context.deadline_ns, fence.admission_cancellation);
+        try validate(barrier.ptr, group, proof, native.deadline_ns, context.cancellation);
         if (comptime kind == .admission) timing.enter(.catalog_ns);
         try self.validateRoutedRead(alloc, fence, group, table_name);
+        try context.ensureActive();
         // Preserve the actual persisted native cut. Quorum progress is a
         // separate proof and must never be relabelled as a native mutation.
         // Return only after every final owner and quorum fence passes.

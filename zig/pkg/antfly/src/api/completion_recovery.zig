@@ -71,8 +71,7 @@ pub const Recovery = struct {
     }
     pub fn runRetained(self: Recovery, a: A, job: local.storage_history_recovery_wire.Request, original: Context) !Outcome {
         try job.validate();
-        var context = try original.platformDeadline();
-        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s);
+        const context = try publication_ops.Scope.bounded(original, self.catalog.budget(null));
         try self.checkpoint(context);
         var budget = self.catalog.budget(null);
         budget.deadline_ns = @min(budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64), budget.nowNs() +| 5 * std.time.ns_per_s);
@@ -89,8 +88,7 @@ pub const Recovery = struct {
     /// Release only a completed transaction whose owning cursor is durable.
     pub fn releaseRetained(self: Recovery, a: A, job: local.storage_history_recovery_wire.Request, terminal: enum { committed, aborted }, original: Context) !void {
         try job.validate();
-        var context = try original.platformDeadline();
-        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s);
+        const context = try publication_ops.Scope.bounded(original, self.catalog.budget(null));
         try self.checkpoint(context);
         var budget = self.catalog.budget(null);
         budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
@@ -144,7 +142,7 @@ pub const Recovery = struct {
     /// cohort has resolved. This lane only observes ordered owner receipts and
     /// publishes their certificate. It cannot resolve or expire a decision.
     pub fn publishExternal(self: Recovery, a: A, admission: completion.Admission, commit_version: u64, original: Context) !?completion.Digest {
-        const context = try original.platformDeadline();
+        const context = original;
         try self.checkpoint(context);
         const manifest = try admission.manifest(commit_version);
         const manifest_digest = manifest.digest();
