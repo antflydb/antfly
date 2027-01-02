@@ -1278,7 +1278,7 @@ def test_release_admits_only_bound_nonoverlapping_drills(
 
     def focused(candidate, focus):
         result = run(candidate, focus)
-        if focus == gate.local.QUEPAXA_DERIVED_FOCUS and change == "late-finish":
+        if focus == gate._DRILLS[-1][1] and change == "late-finish":
             result["finished_at"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
         completed[focus] = datetime.fromisoformat(result["finished_at"])
         return result
@@ -1902,6 +1902,63 @@ def test_release_requires_native_candidate_before_dispatch_and_audit(
     report["sha256"]["components"] = hashlib.sha256(log.read_bytes()).hexdigest()
     path = tmp_path / "release.json"
     with pytest.raises(ValueError, match=reason):
+        gate.audit(binary, log, path, _save_report(path, report), 3600)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "omitted",
+        "candidate",
+        "cold-probe",
+        "unmounted",
+        "replayed-fleet",
+        "restored-cut",
+    ],
+)
+def test_archived_release_rechecks_local_recovery_and_mounts(release, fault):
+    from test_local_receipts import fleet_report
+
+    binary, log, path, report = release
+    ordinary = report["local_storage"]["local_storage_recovery"]
+    physical = report["volume_replacement"]
+    volumes = physical["local_storage_recovery"]
+    cases = {case: name for name, case in gate.local.LOCAL_STORAGE_CASES.items()}
+    assert set(ordinary) == {cases["lite"], cases["catalog"], cases["data"]}
+    assert set(volumes) == {cases["volumes"]}
+    if fault == "omitted":
+        del ordinary[cases["catalog"]]
+    elif fault == "candidate":
+        ordinary[cases["lite"]]["binary_sha256"] = "a" * 64
+    elif fault == "cold-probe":
+        del ordinary[cases["lite"]]["lite"]["lite_restore"]["lite_probe_sha256"]
+    elif fault == "unmounted":
+        del physical["volume_recovery"]
+    elif fault == "replayed-fleet":
+        # Both reports pass individually, but the data rotation in the
+        # second report was already credited to the first drill.
+        ordinary[cases["data"]] = fleet_report(
+            "data", binary=report["sha256"]["antfly"], seed=3
+        )
+    else:
+        restored = volumes[cases["volumes"]]
+        restored["post_restore_checkpoints"] = restored["restored_checkpoints"]
+    with pytest.raises(
+        ValueError, match="reused local recovery" if fault == "replayed-fleet" else None
+    ):
+        gate.audit(binary, log, path, _save_report(path, report), 3600)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["0" * 64, hashlib.sha256(b"").hexdigest(), hashlib.sha256(b"[]").hexdigest()],
+)
+def test_release_rejects_empty_voter_images(release, invalid):
+    binary, log, path, report = release
+    cases = report["voter_grants"]["voter_read_grants"]
+    row = next(iter(cases.values()))
+    row["modes"]["relational"]["after_sha256"] = invalid
+    with pytest.raises(ValueError):
         gate.audit(binary, log, path, _save_report(path, report), 3600)
 
 

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reconcile kind rotation receipts against the drill's QuePaxa topology."""
+"""Reconcile local rotation receipts against the drill's QuePaxa topology."""
 
 import re
 
@@ -40,20 +40,20 @@ from recovery.quepaxa import (
 )
 
 
-AUTH_ROOT = "/disk/data/metadata/auth"
+AUTH_ROOT = "data/metadata/auth"
 
 
 def auth_receipt(node, owner, row):
     """Require the independent local auth key and retain only public evidence."""
     if not isinstance(row, dict) or not auth_root_id(owner):
-        raise ValueError("missing or invalid kind auth receipt")
+        raise ValueError("missing or invalid local auth receipt")
     dependency = EnvelopeDependency.directory_receipt(row, owner=owner, path=AUTH_ROOT)
     if (
         dependency.key_reference != f"{node}-auth"
         or dependency.cipher != "aes256-gcm"
         or not int(row["store_id"], 16)
     ):
-        raise ValueError("unexpected kind auth key or enrollment")
+        raise ValueError("unexpected local auth key or enrollment")
     return {
         field: row[field]
         for field in (
@@ -74,7 +74,7 @@ def data_groups(report):
     if "groups" in report:
         groups = report["groups"]
         if "group" in report or not isinstance(groups, list) or len(groups) != 3:
-            raise ValueError("invalid kind shard roster")
+            raise ValueError("invalid local shard roster")
     else:
         groups = [report.get("group")]
     return checked_groups(groups)
@@ -82,11 +82,11 @@ def data_groups(report):
 
 def checked_groups(groups):
     if len(groups) not in (1, 3):
-        raise ValueError("invalid kind shard roster")
+        raise ValueError("invalid local shard roster")
     if any(type(g) is not int or not 0 < g < 2**63 for g in groups):
-        raise ValueError("invalid kind data group")
+        raise ValueError("invalid local data group")
     if len(set(groups)) != len(groups):
-        raise ValueError("duplicate kind data group")
+        raise ValueError("duplicate local data group")
     return tuple(groups)
 
 
@@ -107,14 +107,14 @@ def checked_controls(controls):
         or not required <= controls.keys() <= allowed
         or not all(valid_nonempty_pin(pin) for pin in controls.values())
     ):
-        raise ValueError("invalid kind rotation WAL controls")
+        raise ValueError("invalid local rotation WAL controls")
     return controls
 
 
 def _index(rows, voters, per_voter, stores, envelopes):
     indexed = {}
     if len(evidence_rows(rows)) != len(voters) * per_voter:
-        raise ValueError("incomplete kind rotation inventory")
+        raise ValueError("incomplete local rotation inventory")
     for row in rows:
         node, path = row.get("voter"), row.get("store")
         store, envelope = row.get("store_id"), row.get("envelope_sha256")
@@ -132,7 +132,7 @@ def _index(rows, voters, per_voter, stores, envelopes):
             or row.get("old_key_rejected") is not True
             or not isinstance(row.get("key_dependency"), dict)
         ):
-            raise ValueError("invalid or duplicate kind rotation receipt")
+            raise ValueError("invalid or duplicate local rotation receipt")
         checked_controls(row.get("wal_controls"))
         indexed[node, path] = row
         stores.add(store)
@@ -158,7 +158,7 @@ def _verify_targets(index, node, targets):
         ):
             raise ValueError("missing store or wrong successor key")
         EnvelopeDependency.check_replica_policy(row, path, owner=owner)
-        # The kind fixtures provision the default directory envelope suite.
+        # The local fixtures provision the default directory envelope suite.
         EnvelopeDependency.read(
             row,
             "directory_key",
@@ -176,9 +176,11 @@ def verify_reopened(rows, node, targets):
 def verify_receipts(report):
     """Check every successor owner, including shared WAL and per-replica identities."""
     audit = report.get("audit")
-    data = audit in ("kind-data-rotation", "kind-volume-recovery")
-    if not data and (audit != "kind-catalog-rotation" or "catalog_rotations" in report):
-        raise ValueError("unexpected kind rotation inventory")
+    data = audit in ("local-data-rotation", "local-volume-recovery")
+    if not data and (
+        audit != "local-catalog-rotation" or "catalog_rotations" in report
+    ):
+        raise ValueError("unexpected local rotation inventory")
     stores, envelopes = set(), set()
     catalog = _index(
         report.get("catalog_rotations" if data else "rotations"),
@@ -214,7 +216,7 @@ def verify_receipts(report):
             )
         )
         if application >= 2**64:
-            raise ValueError("invalid kind data application")
+            raise ValueError("invalid local data application")
         applications[group] = application
     roots = set()
     for node in range(4, 7):
@@ -225,7 +227,7 @@ def verify_receipts(report):
             r"antfly/data-raft/apply/v1/([0-9a-f]{32})/root",
         )
         if not int(root, 16) or root in roots:
-            raise ValueError("invalid or duplicate kind data root")
+            raise ValueError("invalid or duplicate local data root")
         roots.add(root)
         _verify_targets(
             index, node, data_targets(node, incarnation, applications, root)
@@ -235,8 +237,8 @@ def verify_receipts(report):
 
 
 def drill_identities(report):
-    """Yield independently created identities from one verified kind drill."""
-    if report["audit"] == "kind-lite-recovery":
+    """Yield independently created identities from one verified local drill."""
+    if report["audit"] == "local-lite-recovery":
         return
     # A volume drill includes every data-rotation step. Separate files and
     # audit names alone cannot establish that both workloads actually ran.
@@ -247,16 +249,14 @@ def drill_identities(report):
         parse_consensus_owner(catalog[0]["key_dependency"]["member"])[0],
     )
     for restart in report["rotation_restarts"]:
-        yield "PVC", restart["pvc_uid"]
-        for field in ("inventory_pod_uid", "interrupted_pod_uid", "resumed_pod_uid"):
-            yield "pod", restart[field]
-        yield "checkpoint", restart["checkpoint_sha256"]
+        yield "storage", restart["storage_sha256"]
+        yield "checkpoint", restart["progress"]["checkpoint_sha256"]
         auth = restart["auth"]
         yield "auth root", auth["key_dependency"]["member"]
         yield "store", auth["store_id"]
         yield "envelope", auth["sha256"]
     for volume in report.get("volumes", ()):
-        yield "PVC", volume["restored_uid"]
+        yield "storage", volume["restored_sha256"]
     for row in report["rotations"] + report.get("catalog_rotations", []):
         yield "store", row["store_id"]
         yield "envelope", row["envelope_sha256"]
@@ -265,7 +265,7 @@ def drill_identities(report):
 
 
 class DataProgress:
-    """The kind fixture uses epoch one and writes to every shard during each outage."""
+    """The local fixture uses epoch one and writes to every shard during each outage."""
 
     def __init__(self, applications):
         self.progress = CheckpointProgress(
@@ -299,7 +299,7 @@ class DataProgress:
 
     def after_write(self, reports):
         if self.write_observer()(reports) is None:
-            raise ValueError("kind shard did not advance after recovery write")
+            raise ValueError("local shard did not advance after recovery write")
 
     def after_isolation(self, rows):
         # These are independent cold reads of one unchanged configuration.
@@ -326,12 +326,12 @@ class DataProgress:
             "during",
             "after",
         }:
-            raise ValueError("missing kind restart checkpoints")
+            raise ValueError("missing local restart checkpoints")
         capture = self.prepare_restart(captures["before"], voter)
         if capture.during(captures["during"]) is None:
-            raise ValueError("kind survivors missed the outage write")
+            raise ValueError("local survivors missed the outage write")
         if capture.after(captures["after"]) is None:
-            raise ValueError("kind voter missed the outage cut")
+            raise ValueError("local voter missed the outage cut")
 
 
 def data_roster(groups):
@@ -344,7 +344,7 @@ def verify_data_placement(report, groups, incarnation):
     roster = data_roster(groups)
     digest = placement_digest(incarnation, roster, placement)
     if placement["backend"] != "quepaxa" or digest != report["placement_sha256"]:
-        raise ValueError("unexpected kind placement")
+        raise ValueError("unexpected local placement")
     stage = dict(groups=roster, placement=placement)
     for row in report["rolling_checks"]:
         reports = row.get("placement_reports")
@@ -354,7 +354,7 @@ def verify_data_placement(report, groups, incarnation):
                 "during",
                 "after",
             }:
-                raise ValueError("missing kind placement samples")
+                raise ValueError("missing local placement samples")
             before = check_placement_sample(reports["before"], stage)
             after = check_placement_sample(reports["after"], stage, before)
             check_restart_cut(
@@ -363,5 +363,5 @@ def verify_data_placement(report, groups, incarnation):
         else:
             check_placement_sample(reports, stage)
     check_placement_sample(report["post_recovery_placement"], stage)
-    if report["audit"] == "kind-volume-recovery":
+    if report["audit"] == "local-volume-recovery":
         check_placement_sample(report["post_restore_placement"], stage)

@@ -413,14 +413,7 @@ jobs:
             scripts/ci/test-embedded-sdk-native.sh \
             scripts/ci/test_embedded_sdk_native.py \
             ':(glob)scripts/recovery/**' \
-            scripts/kind_encrypted_recovery.py \
-            scripts/kind_encrypted_voters.py \
-            scripts/kind_encrypted_data.py \
-            scripts/test_kind_recovery.py \
-            scripts/test_kind_receipts.py \
-            scripts/kind_encrypted_volumes.py \
-            scripts/test_kind_volumes.py \
-            scripts/test_kind_wal.py \
+            ':(glob)scripts/test_local_*.py' \
             scripts/revoke_cluster_access.py \
             scripts/test_revoke_cluster_access.py \
             scripts/managed_fleet.py \
@@ -447,7 +440,6 @@ jobs:
             scripts/test_consensus_rotation.py \
             scripts/test_rewrap_stopped_voter.py \
             scripts/test_retained_voter_rotation.py \
-            scripts/test_local_transport.py \
             scripts/test_encryption_release.py \
             scripts/test_native_primary.py \
             scripts/test_native_report.py \
@@ -1093,6 +1085,8 @@ jobs:
             test_backup_restore.py::test_setup_batch_retries_explicit_precommit_rejection
             test_backup_restore.py::test_setup_batch_does_not_retry_ambiguous_outcomes
             test_backup_restore.py::test_setup_batch_observes_unknown_outcomes_without_replaying
+            test_backup_restore.py::test_post_roll_batch_requires_complete_current_routes
+            test_backup_restore.py::test_setup_batch_uncertain_outcome_requires_one_complete_pass
             test_backup_restore.py::test_setup_graph_batch_requires_acknowledgement
             test_backup_restore.py::test_split_graph_waits_for_both_fresh_groups_before_live_writes
             test_backup_restore.py::test_manual_split_lost_reply_observes_the_next_attempt_only
@@ -1165,6 +1159,13 @@ jobs:
             test_managed_enrollment.py::test_checkpoint_prefix_requires_all_voters_in_one_report
             test_managed_enrollment.py::test_checkpoint_document_reconciles_only_explicit_unknowns_after_restart
             test_managed_enrollment.py::test_checkpoint_document_recovery_shares_one_deadline_across_rows
+            test_managed_enrollment.py::test_checkpoint_document_tracks_visibility_without_upgrading_unknown_receipts
+            test_managed_enrollment.py::test_checkpoint_document_visible_prefix_cannot_disappear_or_change
+            test_managed_enrollment.py::test_checkpoint_document_only_admits_authorized_absence_for_unknown_prefix
+            test_managed_enrollment.py::test_checkpoint_document_unknown_absence_requires_both_cold_reads
+            test_managed_enrollment.py::test_checkpoint_document_reconciliation_cannot_replace_direct_confirmations
+            test_managed_enrollment.py::test_checkpoint_document_uncertain_sample_still_requires_presence
+            test_managed_enrollment.py::test_checkpoint_document_cannot_skip_pre_transfer_observation
             test_managed_enrollment.py::test_checkpoint_transfer_reconciles_the_first_write_without_replay
             test_managed_enrollment.py::test_managed_pgwire_startup_retries_only_before_a_session_exists
             test_managed_enrollment.py::test_managed_pgwire_startup_propagates_unproven_refusals
@@ -2896,15 +2897,18 @@ jobs:
           scripts/test_managed_generations.py
           scripts/test_checkpoint_archive.py
           scripts/test_checkpoint_journal_retention.py
-          scripts/test_kind_recovery.py
-          scripts/test_kind_receipts.py
+          scripts/test_local_cluster.py
+          scripts/test_local_data.py
+          scripts/test_local_lite.py
+          scripts/test_local_receipts.py
+          scripts/test_local_rotation.py
+          scripts/test_local_volumes.py
+          scripts/test_local_wal.py
           zig/bench/consensus/test_packaged_voter_recovery.py
           zig/bench/consensus/test_native_raft_return_live.py
           zig/bench/consensus/test_native_raft_return_donors.py
           zig/bench/consensus/test_native_raft_return_fleet.py
           zig/bench/consensus/test_native_raft_return_repair.py
-          scripts/test_kind_volumes.py
-          scripts/test_kind_wal.py
           scripts/test_revoke_cluster_access.py
           scripts/test_raft_placement.py
           scripts/test_rolling_recovery.py
@@ -3742,7 +3746,7 @@ jobs:
           tar -xzf "${RUNNER_TEMP}/libantfly-e2e-full/libantfly-e2e-${{ inputs.full_validation && 'base' || 'full' }}.tar.gz" -C zig/zig-out
           echo "ANTFLY_LIBRARY=${GITHUB_WORKSPACE}/zig/zig-out/lib/libantfly.so" >> "$GITHUB_ENV"
 
-      - name: Verify vector inventories and kind rotation with the candidate CLI and embedded library
+      - name: Verify vector inventories and local recovery with the candidate CLI and embedded library
         if: matrix.suite == 'antfly-recovery-0'
         env:
           ANTFLY_BIN: ${{ github.workspace }}/zig/zig-out/bin/antfly
@@ -3751,7 +3755,8 @@ jobs:
           test -f "$ANTFLY_LIBRARY"
           uv run --project zig/e2e/antfly python -m pytest -q \
             scripts/test_collect_vector_inventory.py scripts/test_repair_checkpoint_inventory.py \
-            scripts/test_kind_recovery.py::test_kind_rotation_authenticates_real_controls_across_interruption
+            scripts/test_local_rotation.py::test_rotation_authenticates_real_controls_across_interruption \
+            scripts/test_local_data.py::test_local_data_enrollment_matches_packaged_root_proof
 
       - name: Report inference memory baseline
         if: startsWith(matrix.suite, 'inference-')

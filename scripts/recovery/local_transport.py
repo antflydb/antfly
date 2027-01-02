@@ -455,7 +455,23 @@ DERIVED_BACKENDS = {
 }
 DATA_ACCOUNT_FOCUS = "data-account-rotation"
 DATA_ACCOUNT_VOTERS = {4: "primary", 5: "metadata", 6: "accounts"}
+LOCAL_STORAGE_FOCUS = "local-storage-recovery"
+LOCAL_VOLUME_FOCUS = "local-volume-replacement"
+_LOCAL_STORAGE_TESTS = {
+    LOCAL_STORAGE_FOCUS: {
+        "test_local_lite_recovery": "lite",
+        "test_local_catalog_rotation": "catalog",
+        "test_local_data_rotation": "data",
+    },
+    LOCAL_VOLUME_FOCUS: {"test_local_volume_replacement": "volumes"},
+}
+LOCAL_STORAGE_CASES = {
+    f"test_local_storage_recovery.py::{test}": case
+    for tests in _LOCAL_STORAGE_TESTS.values()
+    for test, case in tests.items()
+}
 VOLUME_FOCUSES = (
+    LOCAL_VOLUME_FOCUS,
     EMBEDDED_CAPACITY_FOCUS,
     VOTER_GRANT_FOCUS,
     DATA_ACCOUNT_FOCUS,
@@ -841,6 +857,10 @@ SDK_RECOVERY = {
 }
 
 FOCUSED = {
+    **{
+        focus: {"test_local_storage_recovery": {test: (None,) for test in tests}}
+        for focus, tests in _LOCAL_STORAGE_TESTS.items()
+    },
     EMBEDDED_KMS_FOCUS: SDK_RECOVERY,
     **{focus: derived_matrix(backend) for focus, backend in DERIVED_BACKENDS.items()},
     VERIFIER_FOCUS: VERIFIER_ARCHIVE,
@@ -2232,8 +2252,8 @@ def validate_voter_read_grants(name, row, images):
         for key in ("before_sha256", "after_sha256"):
             value = receipt.get(key)
             if (
-                not isinstance(value, str)
-                or not re.fullmatch("[0-9a-f]{64}", value)
+                not valid_nonempty_pin(value)
+                or value == canonical_json_sha256([])
                 or value in images
             ):
                 raise ValueError(error)
@@ -2904,6 +2924,7 @@ def managed_rotation_progress(receipts, backend, claimed):
 # entire report so duplicate or misplaced evidence cannot hide alongside
 # a complete set of passing cases, including in a selected rerun.
 CASE_EVIDENCE = {
+    "local_storage_recovery": "local storage recovery",
     "encryption_migration": "encryption migration",
     "replica_takeover": "controller takeover",
     "released_roll": "released roll",
@@ -3218,6 +3239,15 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 )
         elif markers:
             raise ValueError(f"misplaced encrypted volume evidence: {name}")
+        if storage_case := LOCAL_STORAGE_CASES.get(name):
+            from . import local_cluster
+
+            field = "local_storage_recovery"
+            receipt = release_observation(
+                case, field, pending[field], f"invalid local storage recovery: {name}"
+            )
+            local_cluster.verify(storage_case, receipt)
+            timings.setdefault(field, {})[name] = receipt
         if name == LITE_EXPORT_CASE:
             field = "released_lite_remounts"
             error = f"invalid released Lite remount evidence: {name}"
@@ -3998,6 +4028,18 @@ def qualify_focused(
         raise ValueError("embedded storage inputs changed during qualification")
     if kms_inputs is not None:
         timings = {**timings, "embedded_kms": _embedded_kms_receipt(kms_inputs)}
+    if focus in _LOCAL_STORAGE_TESTS:
+        from . import local_cluster
+
+        receipts = timings.get("local_storage_recovery")
+        if not isinstance(receipts, dict) or receipts.keys() != selected_cases(
+            matrix, selection
+        ):
+            raise ValueError("incomplete local storage recovery evidence")
+        local_cluster.verify_set(
+            {LOCAL_STORAGE_CASES[name]: row for name, row in receipts.items()},
+            builds["antfly"][1],
+        )
     report = report_run(scope, tools, builds, started, cases, timings)
     if inputs is not None:
         fixture, sources, driver = inputs

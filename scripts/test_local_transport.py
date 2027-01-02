@@ -1021,6 +1021,13 @@ def results(path, names, *, volume=False):
     for name in names:
         module, test = name.split(".py::")
         case = ET.SubElement(suite, "testcase", classname=module, name=test)
+        if scenario := local.LOCAL_STORAGE_CASES.get(name):
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="local_storage_recovery",
+                value=json.dumps({"scenario": scenario}),
+            )
         if name in local.RESTORE_CASES or name == local.RESTORE_DRAIN_CASE:
             props = ET.SubElement(case, "properties")
             restore = restore_evidence(name)
@@ -2531,6 +2538,9 @@ def test_statement_evidence_is_bound_to_the_mounted_backend(
         "control",
         "before",
         "after",
+        "zero-pin",
+        "empty-bytes",
+        "empty-rows",
         "same-view",
         "alias",
         "duplicate",
@@ -2572,6 +2582,12 @@ def test_voter_grants_require_distinct_images_and_successful_control(
         sql["gateway"] = "403:403:200"
     elif change in ("before", "after"):
         doc[change + "_sha256"] = "a" * 63
+    elif change == "zero-pin":
+        doc["before_sha256"] = "0" * 64
+    elif change == "empty-bytes":
+        sql["before_sha256"] = hashlib.sha256(b"").hexdigest()
+    elif change == "empty-rows":
+        doc["after_sha256"] = canonical_json_sha256([])
     elif change == "same-view":
         sql["after_sha256"] = sql["before_sha256"]
     elif change == "alias":
@@ -3100,6 +3116,97 @@ def tools(tmp_path, monkeypatch):
         tmp_path / "proxy",
         hashlib.sha256(released.read_bytes()).hexdigest(),
     )
+
+
+@pytest.mark.parametrize(
+    ("focus", "scenarios", "partial"),
+    [
+        ("local-storage-recovery", {"lite", "catalog", "data"}, False),
+        ("local-storage-recovery", {"data"}, True),
+        ("local-volume-replacement", {"volumes"}, False),
+    ],
+)
+def test_local_storage_recovery_focus(tools, monkeypatch, focus, scenarios, partial):
+    from recovery import local_cluster
+
+    mounted = focus == local.LOCAL_VOLUME_FOCUS
+    matrix = local.FOCUSED[focus]
+    identifiers = {
+        "test_local_storage_recovery.py::test_local_lite_recovery": "lite",
+        "test_local_storage_recovery.py::test_local_catalog_rotation": "catalog",
+        "test_local_storage_recovery.py::test_local_data_rotation": "data",
+        "test_local_storage_recovery.py::test_local_volume_replacement": "volumes",
+    }
+    assert local.LOCAL_STORAGE_CASES == identifiers
+    names = {name for name, case in identifiers.items() if case in scenarios}
+    if not partial:
+        assert local.expected_cases(matrix) == names
+    assert names.intersection(local.VOLUME_ONLY_CASES) == (names if mounted else set())
+    verified = []
+    reconciled = []
+
+    def run(command, *, cwd, env, **kwargs):
+        assert cwd == local.E2E and env["ANTFLY_BIN"] == str(tools[0])
+        assert env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == ("1" if mounted else None)
+        junit = next(arg for arg in command if arg.startswith("--junitxml="))
+        assert sorted(command[command.index(junit) + 1 :]) == sorted(names)
+        results(Path(junit.split("=", 1)[1]), names, volume=mounted)
+
+    def verify(case, receipt):
+        assert receipt == {"scenario": case}
+        verified.append(case)
+
+    def reconcile(receipts, digest):
+        assert receipts == {case: {"scenario": case} for case in scenarios}
+        assert sorted(verified) == sorted(scenarios)
+        reconciled.append(digest)
+
+    monkeypatch.setenv("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES", "1")
+    monkeypatch.setattr(local.subprocess, "run", run)
+    monkeypatch.setattr(local_cluster, "verify", verify)
+    monkeypatch.setattr(local_cluster, "verify_set", reconcile)
+    report = local.qualify_focused(
+        tools[0], focus, selection=sorted(names) if partial else None
+    )
+    assert reconciled == [hashlib.sha256(b"candidate").hexdigest()]
+    assert report["local_storage_recovery"] == {
+        name: {"scenario": identifiers[name]} for name in names
+    }
+    assert report["passed"] == sorted(names)
+    assert ("volume_recovery" in report) == mounted
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["missing", "duplicate", "misplaced", "duplicate-key", "wrong-case", "volume"],
+)
+def test_local_storage_recovery_rejects_wrong_evidence(tmp_path, monkeypatch, fault):
+    from recovery import local_cluster
+
+    def verify(case, receipt):
+        if receipt != {"scenario": case}:
+            raise ValueError("invalid local storage recovery")
+
+    monkeypatch.setattr(local_cluster, "verify", verify)
+    matrix = local.FOCUSED[local.LOCAL_VOLUME_FOCUS]
+    selection = sorted(local.expected_cases(matrix))
+    path = tmp_path / "results.xml"
+    suite = results(path, selection, volume=fault != "volume")
+    props = suite.find("testcase/properties")
+    prop = props.find("property[@name='local_storage_recovery']")
+    if fault == "missing":
+        props.remove(prop)
+    elif fault == "duplicate":
+        props.append(prop)
+    elif fault == "misplaced":
+        ET.SubElement(suite, "properties").append(prop)
+    elif fault == "duplicate-key":
+        prop.set("value", '{"scenario":"lite","scenario":"volumes"}')
+    elif fault == "wrong-case":
+        prop.set("value", '{"scenario":"lite"}')
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="local storage recovery|volume evidence"):
+        local.verify_results(path, matrix, selection=selection)
 
 
 @pytest.mark.parametrize(
@@ -8672,6 +8779,11 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "selected-raft-derived",
         "quepaxa-derived-binary",
         "selected-quepaxa-derived",
+        "storage-missing",
+        "storage-substitution",
+        "storage-volume-replay",
+        "storage-no-mount",
+        "storage-corrupt-receipt",
     ],
 )
 def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fault):
@@ -8717,6 +8829,8 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         assert steps["default-text-initial"] == [200] * 8
         assert steps["default-text-cold-revoked"] == [200] + [403] * 7
         assert steps["default-text-regranted"] == [200] * 8
+    for focus in (local.LOCAL_STORAGE_FOCUS, local.LOCAL_VOLUME_FOCUS):
+        expected.extend(sorted(local.expected_cases(local.FOCUSED[focus])))
     assert report["passed"] == expected
     assert "quepaxa_statement_grants" not in report["raft_derived_grants"]
     assert report["quepaxa_derived_grants"]["quepaxa_statement_grants"] == {
@@ -8843,6 +8957,39 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
                 alternate.write_text(log.read_text())
                 os.replace(alternate, log)
             return migration
+        if focus in (local.LOCAL_STORAGE_FOCUS, local.LOCAL_VOLUME_FOCUS):
+            from test_local_lite import lite_report
+            from test_local_receipts import fleet_report
+
+            names = sorted(local.expected_cases(local.FOCUSED[focus]))
+            seeds = {"catalog": 1, "data": 2, "volumes": 3}
+            if fault == "storage-volume-replay":
+                seeds["volumes"] = seeds["data"]
+            observations = {}
+            for name in names:
+                scenario = local.LOCAL_STORAGE_CASES[name]
+                if scenario == "lite":
+                    row = lite_report(digest)
+                    if fault == "storage-corrupt-receipt":
+                        row["lite"]["rejections"].pop("no_destination_key")
+                else:
+                    row = fleet_report(scenario, binary=digest, seed=seeds[scenario])
+                    if fault == "storage-substitution":
+                        row["binary_sha256"] = "a" * 64
+                observations[name] = row
+            if fault == "storage-missing":
+                observations.pop(names[0])
+            package = dict(
+                scope=f"local-loopback/{focus}",
+                passed=names,
+                sha256={"antfly": digest},
+                local_storage_recovery=observations,
+            )
+            if focus == local.LOCAL_VOLUME_FOCUS and fault != "storage-no-mount":
+                package["volume_recovery"] = dict(
+                    local.volume_environment(), verified_cases=1
+                )
+            return package
         # Parse the same JUnit properties as the packaged runner. Alter the
         # normalized result afterwards to exercise the release join itself.
         suite = {

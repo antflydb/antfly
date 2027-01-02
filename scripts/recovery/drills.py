@@ -29,6 +29,7 @@ from pathlib import Path
 from recovery.authority import (
     confirm_recovery_digest,
     managed_inputs,
+    open_pinned,
     pin_executable,
     pin_file,
     read_bytes,
@@ -44,6 +45,7 @@ from recovery.generations import (
 from recovery.evidence import canonical_json_sha256 as document_digest
 from recovery.evidence import (
     VerificationError,
+    bounded_recovery_chunks,
     file_generation,
     remaining_seconds,
     unique_fields,
@@ -416,6 +418,46 @@ def private_download(archive, size):
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
         raise VerificationError("expected a private archive of the pinned size")
     return archive, file_generation(info)
+
+
+def require_fields(value, names):
+    if not isinstance(value, dict) or value.keys() != set(names):
+        raise ValueError("invalid recovery fields")
+
+
+def restore_snapshot(args, source_pins, work, authority):
+    # Inspect a private copy. A lookup alone need not read all encrypted pages.
+    keyring = args.file_keyring
+    target = work / "recovered.aflite"
+    digest = hashlib.sha256()
+    remaining_seconds(args.deadline)
+    with open_pinned(source_pins) as (retained, size):
+        if not size or size != args.archive_size:
+            raise VerificationError("snapshot size differs from inventory")
+        with target.open("xb") as restored:
+            for chunk in bounded_recovery_chunks(retained, size, args.deadline):
+                digest.update(chunk)
+                restored.write(chunk)
+    remaining_seconds(args.deadline)
+    if digest.hexdigest() != args.archive_sha256:
+        raise VerificationError("snapshot differs from inventory")
+    generation = private_download(target, args.archive_size)
+    if not current_generations(authority):
+        raise VerificationError("snapshot keyring changed during acquisition")
+    observed = (*authority, generation)
+    cli = recovery_cli(args, work, observed)
+    canary = check_lite_document(
+        cli,
+        target,
+        keyring,
+        args.document_key,
+        args.document_sha256,
+        observed,
+    )
+    proof = inspect_destination(cli, target, keyring)
+    if proof["sha256"] != args.archive_sha256 or not current_generations([generation]):
+        raise VerificationError("snapshot changed during recovery")
+    return {"lite_restore": lite_restore_evidence(proof, canary)}
 
 
 def load_managed_recovery_checks(path, observed):

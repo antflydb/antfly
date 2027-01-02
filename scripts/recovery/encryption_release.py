@@ -408,6 +408,31 @@ def _derived_drill(focus, consensus):
     return f"{backend}_derived_grants", focus, verify
 
 
+def _storage_drill(name, focus, *, mounted=False):
+    """Keep ordinary process recovery independent of physical disk replacement."""
+
+    def check(report, pins):
+        from . import local_cluster
+
+        cases = local.expected_cases(local.FOCUSED[focus])
+        field = "local_storage_recovery"
+        require_matrix(report, f"local-loopback/{focus}", pins, cases, field)
+        if mounted:
+            _require_volumes(report, cases, remounts=0)
+            drill_report.require_fields(report, field, "volume_recovery")
+        else:
+            drill_report.require_fields(report, field)
+        local_cluster.verify_set(
+            {
+                local.LOCAL_STORAGE_CASES[case]: row
+                for case, row in report[field].items()
+            },
+            pins["antfly"][1],
+        )
+
+    return name, focus, check
+
+
 # Run and replay share the same ordered checks. Validate each scope before
 # admitting the next drill. No receipt can replace a missing or partial scope.
 _DRILLS = (
@@ -423,6 +448,8 @@ _DRILLS = (
     ("managed_grants", local.MANAGED_SQL_FOCUS, _managed_grants),
     _derived_drill(local.RAFT_DERIVED_FOCUS, "Raft"),
     _derived_drill(local.QUEPAXA_DERIVED_FOCUS, "QuePaxa"),
+    _storage_drill("local_storage", local.LOCAL_STORAGE_FOCUS),
+    _storage_drill("volume_replacement", local.LOCAL_VOLUME_FOCUS, mounted=True),
 )
 _SCOPE = "local-loopback/encryption-release"
 
@@ -566,6 +593,7 @@ def _review(pins, started, collect, generations, *, sources=None, boundary=None)
     cursor = started
     reports = {}
     passed = []
+    storage_identities = set()
     for name, focus, verify in _DRILLS:
         # Preserve the caller's original deadline and cancellation. Check
         # the same file generations even when two builds have identical bytes.
@@ -573,6 +601,12 @@ def _review(pins, started, collect, generations, *, sources=None, boundary=None)
         report = collect(name, focus)
         _check_inputs(generations, sources)
         verify(report, pins)
+        if "local_storage_recovery" in report:
+            from .local_cluster import reconcile
+
+            # The volume drill also rotates a whole fleet. Enforce distinct
+            # voters across both independently valid reports.
+            reconcile(report["local_storage_recovery"].values(), storage_identities)
         start = drill_report.run_time(report.get("started_at"))
         finish = drill_report.run_time(report.get("finished_at"))
         if not cursor <= start <= finish:

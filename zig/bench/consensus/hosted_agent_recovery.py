@@ -169,6 +169,12 @@ class MetadataCluster:
                     str(fresh_agent_root / "snapshots"),
                 )
             )
+        self.start_process(node, command, home, {**os.environ, **self.credentials})
+
+    def start_process(self, node, command, home, env):
+        """Start a local voter and keep its lifetime under the cluster guard."""
+        if node in self.processes or str(node) not in self.cluster:
+            raise ValueError("unexpected local voter start")
         for sock in self.sockets[2 * node - 2 : 2 * node]:
             sock.close()
         self.logs[node] = (
@@ -182,7 +188,7 @@ class MetadataCluster:
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
-                env={**os.environ, **self.credentials},
+                env=env,
             )
 
     def stop(self, node):
