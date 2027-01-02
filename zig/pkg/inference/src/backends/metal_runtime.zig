@@ -22206,6 +22206,23 @@ pub extern fn antfly_metal_decode_runtime_apply_bf16_gate_up_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
+/// A BF16 dense slot's projection of many rows, its output clipped to scalar
+/// bounds in the product's store (flags: 1 minimum, 2 maximum). 1 when
+/// encoded, 0 to decline, negative on an encoding failure.
+pub extern fn antfly_metal_decode_runtime_linear_clamp_rows_device(
+    runtime: ?*RawMetalDecodeRuntime,
+    slot: usize,
+    input_handle: ?*anyopaque,
+    input_offset: usize,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+    flags: u32,
+    min_value: f32,
+    max_value: f32,
+) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_linear_multi_row_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
@@ -41032,6 +41049,65 @@ test "metal bounded activation multiply equals the clip, product and clip passes
         const want = try tensorHostSlice(&expected_view);
         try std.testing.expectEqual(want.len, got.len);
         for (want, got) |w, g| try std.testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+    }
+}
+
+test "metal clamped BF16 projection equals the projection and the clamp pass" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+
+    // A vision tower's projection (768 wide, 2,430 rows) and a partial row
+    // tile with an output width that is not a multiple of the 64-column tile.
+    const Shape = struct { rows: usize, in_dim: usize, out_dim: usize };
+    const Bounds = struct { flags: u32, min: f32, max: f32 };
+    const cases = [_]Bounds{ .{ .flags = 3, .min = -1.5, .max = 1.25 }, .{ .flags = 1, .min = -0.5, .max = 0 }, .{ .flags = 2, .min = 0, .max = 0.75 } };
+    for ([_]Shape{ .{ .rows = 2430, .in_dim = 768, .out_dim = 768 }, .{ .rows = 97, .in_dim = 256, .out_dim = 336 } }, 0..) |shape, slot| {
+        const weights = try allocator.alloc(u16, shape.out_dim * shape.in_dim);
+        defer allocator.free(weights);
+        for (weights, 0..) |*bits, i| {
+            const value: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + i / shape.in_dim) % 29)) - 14)) / 96.0;
+            bits.* = @intCast(@as(u32, @bitCast(value)) >> 16);
+        }
+        const bias = try allocator.alloc(f32, shape.out_dim);
+        defer allocator.free(bias);
+        @memset(bias, 0);
+        const bytes = std.mem.sliceAsBytes(weights);
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_bf16(runtime, slot, bytes.ptr, bytes.len, bias.ptr, shape.in_dim, shape.out_dim));
+        const input_data = try allocator.alloc(f32, shape.rows * shape.in_dim);
+        defer allocator.free(input_data);
+        for (input_data, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 3 + i / shape.in_dim) % 17)) - 8)) * 0.0625;
+        const input_shape = [_]i32{ @intCast(shape.rows), @intCast(shape.in_dim) };
+        const output_shape = [_]i32{ @intCast(shape.rows), @intCast(shape.out_dim) };
+        var input = try testDeviceTensorFromSlice(runtime, input_data, &input_shape);
+        defer input.deinit();
+        var projected = try MetalTensor.deviceAllocate(runtime, shape.rows * shape.out_dim * @sizeOf(f32), .private, &output_shape);
+        defer projected.deinit();
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_linear_multi_row_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), shape.rows, shape.in_dim, shape.out_dim, projected.deviceHandle(), projected.deviceByteOffset()));
+        for (cases) |case| {
+            var fused = try MetalTensor.deviceAllocate(runtime, shape.rows * shape.out_dim * @sizeOf(f32), .private, &output_shape);
+            defer fused.deinit();
+            try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_runtime_linear_clamp_rows_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), shape.rows, shape.in_dim, shape.out_dim, fused.deviceHandle(), fused.deviceByteOffset(), case.flags, case.min, case.max));
+            var expected = (try decoderRuntimeGemma4AudioClamp(&provider, projected, if (case.flags & 1 != 0) case.min else null, if (case.flags & 2 != 0) case.max else null)).?;
+            defer expected.deinit();
+            var fused_view = try fused.readView();
+            defer fused_view.deinit();
+            var expected_view = try expected.readView();
+            defer expected_view.deinit();
+            const got = try tensorHostSlice(&fused_view);
+            const want = try tensorHostSlice(&expected_view);
+            try std.testing.expectEqual(want.len, got.len);
+            for (want, got) |w, g| try std.testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+        }
+        // Rows the small-row schedules serve are declined.
+        const few_shape = [_]i32{ 64, @intCast(shape.out_dim) };
+        var few = try MetalTensor.deviceAllocate(runtime, 64 * shape.out_dim * @sizeOf(f32), .private, &few_shape);
+        defer few.deinit();
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_linear_clamp_rows_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), 64, shape.in_dim, shape.out_dim, few.deviceHandle(), few.deviceByteOffset(), 3, -1, 1));
     }
 }
 

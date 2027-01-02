@@ -25262,6 +25262,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
     fn clippedLinearOp(ctx: *anyopaque, input: CT, weight: CT, p: ops.ClippedLinearParams) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (try self.outputClippedRowsLinear(input, weight, p)) |output| return output;
         if (!self.require_f32_linears or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_UNFUSED_LINEAR")) return null;
         const runtime = self.provider_impl.raw_decode_runtime;
         var choice = metal_runtime.antfly_metal_clipped_linear_choice(runtime, &p);
@@ -25319,6 +25320,33 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         else
             self.encodeAudioLinear(ctx, x, &request, .staged);
     }
+    /// A many-row projection of a BF16 slot whose output alone is clipped
+    /// (a vision tower's Q, K, V, O and down projections once their input
+    /// clip has run): the clip runs in the product's store, the same bits as
+    /// the projection and then the clamp kernel. Declines any other request.
+    fn outputClippedRowsLinear(self: *MetalCompute, input: CT, weight: CT, p: ops.ClippedLinearParams) !?CT {
+        if (p.flags & 3 != 0 or p.flags & 12 == 0 or p.rows <= 64) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (metal_runtime.antfly_metal_decode_runtime_ready(runtime) == 0) return null;
+        const x = denseDeviceF32(input) orelse return null;
+        if (!deviceTensorMatchesLinearRows(&x, p.rows, p.in_dim)) return null;
+        var bias_view: Buf = undefined;
+        var bias_shape: [1]i64 = undefined;
+        const bias = try self.borrowedZeroBiasBuf(&bias_view, &bias_shape, p.out_dim);
+        const slot = (try self.ensureDynamicLinearSlot(weight, bias, p.in_dim, p.out_dim)) orelse return null;
+        if (self.provider_impl.raw_linear_slot_kinds[slot] != .dense or
+            !metal_runtime.decoderRuntimeLinearSlotPrepared(self.provider_impl, slot, p.in_dim, p.out_dim)) return null;
+        const shape = [_]i32{ std.math.cast(i32, p.rows) orelse return null, std.math.cast(i32, p.out_dim) orelse return null };
+        var output = try MetalTensor.deviceAllocate(runtime, @as(usize, p.rows) * p.out_dim * @sizeOf(f32), .private, &shape);
+        const rc = metal_runtime.antfly_metal_decode_runtime_linear_clamp_rows_device(runtime, slot, x.deviceHandle(), x.deviceByteOffset(), p.rows, p.in_dim, p.out_dim, output.deviceHandle(), output.deviceByteOffset(), (p.flags >> 2) & 3, p.output_min, p.output_max);
+        if (rc != 1) {
+            self.retireTemporaryWorkspaceValue(&output);
+            if (rc < 0) return error.MetalEncodeFailed;
+            return null;
+        }
+        return try self.ctFromOwnedMetalTensor(output);
+    }
+
     fn clampSiluOp(ctx: *anyopaque, input: CT, min_value: ?f32, max_value: ?f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         var x = (try self.gemma4AudioDeviceOperand(input)) orelse return null;

@@ -2018,6 +2018,7 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> lightonocr3_tiled_pipelines[17];
     id<MTLComputePipelineState> lightonocr3_mpp_f32_pipeline;
     id<MTLComputePipelineState> lightonocr3_mpp_f32_two_groups_pipeline;
+    id<MTLComputePipelineState> bf16_affine_clamp_pipeline;
     id<MTLComputePipelineState> f16_encoder_mpp_pipeline;
     // The float16 tile with a half store: rows of a float16 slot written
     // straight into a half plane (a planned half cross-attention cache).
@@ -8655,10 +8656,12 @@ static NSString *antfly_metal_tensor_program_source(void) {
         "    return isfinite(y) ? y : 0.0f;\n"
         "}\n"
         "// Modes: 0 bare product, 1 bias then exact GELU, 2 bias then residual,\n"
-        "// 3 bias then tanh GELU, 4 bias. Input, weight and output storage are\n"
-        "// static; accumulation is F32 and a half output rounds once, at the store.\n"
+        "// 3 bias then tanh GELU, 4 bias, 5 bias then the scalar clip of the clamp\n"
+        "// kernel (`bounds`: minimum, maximum, and whether each applies; max then\n"
+        "// min). Input, weight and output storage are static; accumulation is F32\n"
+        "// and a half output rounds once, at the store.\n"
         "template<uint Rows, uint Columns, uint Groups, uint Mode, typename Input = float, typename Weight = float, typename Output = float>\n"
-        "__attribute__((always_inline)) inline void antfly_mpp_affine_epilogue(device Input*x,device Weight*w,device float*bias,device float*residual,device Output*y,constant Params&p,uint2 group) {\n"
+        "__attribute__((always_inline)) inline void antfly_mpp_affine_epilogue(device Input*x,device Weight*w,device float*bias,device float*residual,device Output*y,constant Params&p,uint2 group,float4 bounds=float4(0.0f)) {\n"
         " tensor<device Input,dextents<int,2>,tensor_inline> a(x,dextents<int,2>(p.in_dim,p.rows),array<int,2>{1,int(p.in_dim)});\n"
         " tensor<device Weight,dextents<int,2>,tensor_inline> b(w,dextents<int,2>(p.in_dim,p.out_dim),array<int,2>{1,int(p.in_dim)});\n"
         " tensor<device Output,dextents<int,2>,tensor_inline> c(y,dextents<int,2>(p.out_dim,p.rows),array<int,2>{1,int(p.out_dim)});\n"
@@ -8669,7 +8672,7 @@ static NSString *antfly_metal_tensor_program_source(void) {
         " op.run(left,right,result);\n"
         " if(Mode!=0u){\n"
         " #pragma unroll\n"
-        " for(ushort i=0;i<result.get_capacity();i++){auto coord=result.get_multidimensional_index(i);int col=int(group.x)*Columns+coord[0],row=int(group.y)*Rows+coord[1];if(coord[0]>=0 && coord[0]<Columns && coord[1]>=0 && coord[1]<Rows && col<int(p.out_dim) && row<int(p.rows)){float value=result[i]+bias[col];result[i]=Mode==1u?antfly_mpp_gelu_exact(value):Mode==3u?antfly_mpp_gelu_tanh(value):Mode==4u?value:value+residual[uint(row)*p.out_dim+uint(col)];}}\n"
+        " for(ushort i=0;i<result.get_capacity();i++){auto coord=result.get_multidimensional_index(i);int col=int(group.x)*Columns+coord[0],row=int(group.y)*Rows+coord[1];if(coord[0]>=0 && coord[0]<Columns && coord[1]>=0 && coord[1]<Rows && col<int(p.out_dim) && row<int(p.rows)){float value=result[i]+bias[col];if(Mode==5u){if(bounds.z!=0.0f)value=max(value,bounds.x);if(bounds.w!=0.0f)value=min(value,bounds.y);}result[i]=Mode==1u?antfly_mpp_gelu_exact(value):Mode==3u?antfly_mpp_gelu_tanh(value):Mode==4u||Mode==5u?value:value+residual[uint(row)*p.out_dim+uint(col)];}}\n"
         " }\n"
         " if constexpr (is_same_v<Output,float>) { result.store(dest); } else {\n"
         "  auto rounded=op.template get_destination_cooperative_tensor<decltype(left),decltype(right),Output>();\n"
@@ -8698,6 +8701,9 @@ static NSString *antfly_metal_tensor_program_source(void) {
            // tile-codegen:begin projection.direct.33 family (do not edit; run: zig build tile-kernel-codegen -- --write)
         "kernel void antfly_f16_affine_f16_output_tile32x64(device float*x[[buffer(0)]],device half*w[[buffer(1)]],device float*bias[[buffer(2)]],device half*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<32,64,4,4,float,half,half>(x,w,bias,bias,y,p,group); }\n"
            // tile-codegen:end projection.direct.33 family
+           // tile-codegen:begin projection.direct.34 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+        "kernel void antfly_bf16_affine_clamp_tile32x64(device float*x[[buffer(0)]],device bfloat*w[[buffer(1)]],device float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant Params&p[[buffer(4)]],constant float4&bounds[[buffer(5)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<32,64,2,5,float,bfloat,float>(x,w,bias,bias,y,p,group,bounds); }\n"
+           // tile-codegen:end projection.direct.34 family
     ;
 }
 
@@ -42475,6 +42481,8 @@ static void antfly_metal_initialize_lightonocr3_mpp(antfly_metal_decode_runtime 
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_lightonocr3_mpp_float_32_64");
             runtime->lightonocr3_mpp_f32_two_groups_pipeline =
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_lightonocr3_mpp_float_32_64_two_groups");
+            runtime->bf16_affine_clamp_pipeline =
+                antfly_metal_make_pipeline(device, tensor_library, @"antfly_bf16_affine_clamp_tile32x64");
             runtime->lightonocr3_down_split32_pipeline =
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_lightonocr3_down_split32");
             runtime->lightonocr3_down_split64_pipeline =
@@ -43913,6 +43921,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
 
     runtime->lightonocr3_mpp_f32_pipeline = nil;
     runtime->lightonocr3_mpp_f32_two_groups_pipeline = nil;
+    runtime->bf16_affine_clamp_pipeline = nil;
     runtime->f16_encoder_mpp_pipeline = nil;
     runtime->f16_affine_f16_output_pipeline = nil;
     runtime->f16_affine_gelu_tanh_pipeline = nil;
@@ -54065,10 +54074,13 @@ static int antfly_metal_try_lightonocr3_prefill_gate(antfly_metal_decode_runtime
 }
 
 // Return zero to decline, one on success, negative on an encoding failure.
-static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime, size_t slot,
+// `clamp` (minimum, maximum, and whether each applies) clips the stored
+// product as the clamp kernel would; it is served only where the plain call
+// takes the two-group F32 tile, whose arithmetic the clamped tile repeats.
+static int antfly_metal_try_lightonocr3_mpp_epilogue(antfly_metal_decode_runtime *runtime, size_t slot,
                                              id<MTLBuffer> input, size_t input_offset, size_t rows,
                                              size_t in_dim, size_t out_dim, id<MTLBuffer> output,
-                                             size_t output_offset) {
+                                             size_t output_offset, const float *clamp) {
     const int prefill_gate_rc=antfly_metal_try_lightonocr3_prefill_gate(runtime,slot,input,input_offset,rows,in_dim,out_dim,output,output_offset);
     if(prefill_gate_rc!=0)return prefill_gate_rc;
     const bool prefill_post=rows>=32&&rows<=2048&&in_dim==2048&&out_dim==1024;
@@ -54148,6 +54160,10 @@ static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime
     id<MTLComputePipelineState> pipeline =
         segment4 ? runtime->lightonocr3_four_row_segment_pipeline : small_tile ? small_pipeline : bf16 ? (n32 ? runtime->lightonocr3_mpp_bf16_n32_pipeline : runtime->lightonocr3_mpp_bf16_pipeline)
              : (n32 ? runtime->lightonocr3_mpp_f32_n32_pipeline : two_groups ? runtime->lightonocr3_mpp_f32_two_groups_pipeline : runtime->lightonocr3_mpp_f32_pipeline);
+    if (clamp != NULL) {
+        if (!two_groups || runtime->bf16_affine_clamp_pipeline == nil) return 0;
+        pipeline = runtime->bf16_affine_clamp_pipeline;
+    }
     if (pipeline == nil || pipeline.threadExecutionWidth != 32 || pipeline.maxTotalThreadsPerThreadgroup < ((small_tile || segment4) ? 32 : two_groups ? 64 : 128) ||
         (bf16 && runtime->lightonocr3_pack_bf16_pipeline == nil))
         return 0;
@@ -54241,6 +54257,7 @@ static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime
     [enc setBuffer:runtime->linear_bias_buffers[slot] offset:0 atIndex:2];
     [enc setBuffer:output offset:output_offset atIndex:3];
     [enc setBytes:&params length:sizeof(params) atIndex:4];
+    if (clamp != NULL) [enc setBytes:clamp length:4 * sizeof(float) atIndex:5];
     size_t tm = (small_tile || segment4) ? 8 : (n32 ? 64 : 32), tn = segment4 ? 8 : small_tile ? (four_row_mpp ? 16 : 32) : (n32 ? 32 : 64);
     antfly_metal_dispatch_threadgroups(enc, MTLSizeMake((out_dim + tn - 1) / tn, (rows + tm - 1) / tm, 1), MTLSizeMake((small_tile || segment4) ? 32 : two_groups ? 64 : 128, 1, 1));
     if (!planned) [enc endEncoding];
@@ -54250,7 +54267,7 @@ static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime
         antfly_metal_decode_runtime_release_buffer(runtime, (__bridge_retained void *)packed);
     }
     antfly_metal_maybe_trace_dense_linear_dispatch("linear_multi_row_device", slot, rows, in_dim, out_dim,
-                                                    segment4 ? "lightonocr3_four_row_segment" : small_tile ? (four_row_mpp ? "lightonocr3_mpp_four_row" : "lightonocr3_mpp_small_tile") : (bf16 ? "lightonocr3_mpp_bf16" : "lightonocr3_mpp_f32"), !owned,
+                                                    clamp != NULL ? "bf16_affine_clamp" : segment4 ? "lightonocr3_four_row_segment" : small_tile ? (four_row_mpp ? "lightonocr3_mpp_four_row" : "lightonocr3_mpp_small_tile") : (bf16 ? "lightonocr3_mpp_bf16" : "lightonocr3_mpp_f32"), !owned,
                                                     false, false, false, false);
     int rc = antfly_metal_decode_runtime_finish_command_buffer(cb, owned, -12);
     if (rc == 0) {
@@ -54265,6 +54282,41 @@ static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime
         else runtime->lightonocr3_wide_mpp_projection_calls = antfly_metal_u64_saturating_add(runtime->lightonocr3_wide_mpp_projection_calls, 1);
     }
     return rc == 0 ? 1 : rc;
+}
+
+static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime, size_t slot,
+                                             id<MTLBuffer> input, size_t input_offset, size_t rows,
+                                             size_t in_dim, size_t out_dim, id<MTLBuffer> output,
+                                             size_t output_offset) {
+    return antfly_metal_try_lightonocr3_mpp_epilogue(runtime, slot, input, input_offset, rows, in_dim, out_dim,
+        output, output_offset, NULL);
+}
+
+// A BF16 slot's projection of many rows with its output clipped to scalar
+// bounds in the product's store (flags: 1 minimum, 2 maximum): the same bits
+// as the projection followed by the clamp kernel. 1 when encoded, 0 to
+// decline (shapes the plain projection serves with another schedule),
+// negative on an encoding failure.
+int antfly_metal_decode_runtime_linear_clamp_rows_device(
+    antfly_metal_decode_runtime *runtime, size_t slot, void *input_handle, size_t input_offset, size_t rows,
+    size_t in_dim, size_t out_dim, void *output_handle, size_t output_offset, uint32_t flags, float min_value,
+    float max_value
+) {
+    if (runtime == NULL || input_handle == NULL || output_handle == NULL || (flags & 3u) == 0 || (flags & ~3u) != 0) return 0;
+    // Fewer rows take the small-row schedules first (`encode_linear_multi_row_device`).
+    if (slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || rows <= 64u || rows > UINT32_MAX || in_dim == 0 || out_dim == 0) return 0;
+    if (antfly_metal_linear_slot_prepared(runtime, slot) == 0 || runtime->linear_in_dims[slot] != in_dim ||
+        runtime->linear_out_dims[slot] != out_dim || runtime->linear_weight_dtypes[slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_BF16) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
+        id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
+        if (input_buffer == output_buffer) return 0;
+        if (input_offset > input_buffer.length || rows * in_dim * sizeof(float) > input_buffer.length - input_offset) return 0;
+        if (output_offset > output_buffer.length || rows * out_dim * sizeof(float) > output_buffer.length - output_offset) return 0;
+        const float clamp[4] = { min_value, max_value, (flags & 1u) ? 1.0f : 0.0f, (flags & 2u) ? 1.0f : 0.0f };
+        return antfly_metal_try_lightonocr3_mpp_epilogue(runtime, slot, input_buffer, input_offset, rows, in_dim, out_dim,
+            output_buffer, output_offset, clamp);
+    }
 }
 
 int antfly_metal_decode_runtime_apply_linear(
