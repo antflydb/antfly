@@ -115,6 +115,38 @@ fn has(names: []const []const u8, name: []const u8) bool {
     return false;
 }
 
+/// True when `expr` reads no variable but `subject.*`, which is set to the
+/// first one found. Forms that bind variables of their own are refused, so
+/// the result is always safe to evaluate wherever that one variable is bound.
+fn only(expr: *const ast.Expr, subject: *?[]const u8) bool {
+    switch (expr.value) {
+        .literal, .parameter => return true,
+        .variable => |name| {
+            if (subject.*) |known| return std.mem.eql(u8, known, name);
+            subject.* = name;
+            return true;
+        },
+        .property => |property| return only(property.base, subject),
+        .index => |index| return only(index.base, subject) and only(index.index, subject),
+        .unary => |unary| return only(unary.operand, subject),
+        .binary => |binary| return only(binary.left, subject) and only(binary.right, subject),
+        .comparison => |comparison| {
+            for (comparison.operands) |operand| if (!only(operand, subject)) return false;
+            return true;
+        },
+        .call => |call| {
+            if (call.star or call.distinct) return false;
+            for (call.args) |argument| if (!only(argument, subject)) return false;
+            return true;
+        },
+        .list => |items| {
+            for (items) |item| if (!only(item, subject)) return false;
+            return true;
+        },
+        else => return false,
+    }
+}
+
 const Expander = struct {
     a: std.mem.Allocator,
     admitted: Admitted,
@@ -248,7 +280,8 @@ const Expander = struct {
     ///
     /// The patterns left after removing derived predicates are the pieces. A
     /// piece is an anchor when it holds a node the statement already has, or
-    /// one that inline properties or an equality in `WHERE` pin down. Anchors
+    /// one that inline properties or a selective test in `WHERE` pin down
+    /// (an equality, `IN`, or a string match that reads only that node). Anchors
     /// are matched first. Each derived predicate then becomes, in order of
     /// preference: a condition, when all its nodes are matched; a subquery
     /// that starts from the matched node and produces the other; or a
@@ -281,7 +314,7 @@ const Expander = struct {
         }
         if (!found) return out.append(self.a, .{ .span = span, .operation = .{ .match = result } });
 
-        // Equalities in WHERE that pin a node of this clause.
+        // Tests in WHERE that pin a node of this clause.
         var pins: std.ArrayList(struct { alias: []const u8, holds: *const ast.Expr }) = .empty;
         if (input.predicate) |predicate| {
             var pending: std.ArrayList(*const ast.Expr) = .empty;
@@ -292,10 +325,11 @@ const Expander = struct {
                         try pending.append(self.a, binary.left);
                         try pending.append(self.a, binary.right);
                     },
-                    .eq => for ([2]*const ast.Expr{ binary.left, binary.right }, [2]*const ast.Expr{ binary.right, binary.left }) |side, other| {
-                        if (side.value != .property or side.value.property.base.value != .variable) continue;
-                        if (other.value != .literal and other.value != .parameter) continue;
-                        try pins.append(self.a, .{ .alias = side.value.property.base.value.variable, .holds = item });
+                    // A selective test on one node of this clause: an
+                    // equality, a membership or a string match.
+                    .eq, .in, .starts_with, .ends_with, .contains, .regex => {
+                        var subject: ?[]const u8 = null;
+                        if (only(item, &subject)) if (subject) |alias| try pins.append(self.a, .{ .alias = alias, .holds = item });
                     },
                     else => {},
                 },
@@ -579,6 +613,8 @@ test "derived relationships and labels are produced from stored facts" {
     for ([_][]const u8{
         "MATCH (s:Node {id: 'a'})-[:owner]->(p) RETURN p.id",
         "MATCH (s:Node)-[:owner]->(p) WHERE s.id = $id AND p.id <> 'x' RETURN p.id",
+        "MATCH (s:Node)-[:owner]->(p) WHERE toLower(s.id) CONTAINS 'a' RETURN p.id",
+        "MATCH (s:Node)-[:owner]->(p) WHERE s.id IN ['a', 'b'] RETURN p.id",
     }) |statement| {
         const pinned = try expandForTest(a, statement, &diagnostic);
         try testing.expectEqualStrings("match subquery match project", try kinds(a, pinned.clauses));
