@@ -594,6 +594,80 @@ fn stepForward(cb: *const ops.ComputeBackend, a: std.mem.Allocator, input: []con
     return cb.toFloat32(again, a);
 }
 
+/// A readout-update-shaped step of tiny calls: an upload, a product, a host
+/// read of it, a second upload, a contraction, an update of a foreign weight
+/// and two small host reads. The work is negligible, so the time is the
+/// host's per call.
+fn overheadStep(cb: *const ops.ComputeBackend, a: std.mem.Allocator, weight: ops.CT, x: []const f32, rows: usize, width: usize, options: usize) !f32 {
+    const r: i64 = @intCast(rows);
+    const w: i64 = @intCast(width);
+    const o: i64 = @intCast(options);
+    const input = try cb.fromFloat32Shape(x, &.{ @intCast(rows), @intCast(width) });
+    defer cb.free(input);
+    const logits = try cb.primDotGeneral(input, weight, &.{ r, w }, &.{ o, w }, &.{1}, &.{1}, &.{}, &.{});
+    defer cb.free(logits);
+    const values = try cb.toFloat32(logits, a);
+    defer a.free(values);
+    for (values) |*v| v.* = 0.01 * v.*;
+    const dy = try cb.fromFloat32Shape(values, &.{ @intCast(rows), @intCast(options) });
+    defer cb.free(dy);
+    const dw = try cb.primDotGeneral(dy, input, &.{ r, o }, &.{ r, w }, &.{0}, &.{0}, &.{}, &.{});
+    defer cb.free(dw);
+    const squared = try cb.multiply(dw, dw);
+    defer cb.free(squared);
+    const moved = try cb.add(weight, dw);
+    defer cb.free(moved);
+    const updated = try cb.relu(moved);
+    defer cb.free(updated);
+    const norm = try cb.toFloat32(squared, a);
+    defer a.free(norm);
+    const check = try cb.toFloat32(updated, a);
+    defer a.free(check);
+    return norm[0] + check[0];
+}
+
+test "plan compute overhead of a small training-shaped step" {
+    if (!platform.env.getenvBoolDefault("ANTFLY_PLAN_OVERHEAD_BENCH", false)) return error.SkipZigTest;
+    const a = std.heap.c_allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const rows = 8;
+    const width = 16;
+    const options = 4;
+    var weight_values: [options * width]f32 = undefined;
+    for (&weight_values, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)));
+    const weight = try native.cb.fromFloat32Shape(&weight_values, &.{ options, width });
+    defer native.cb.free(weight);
+    var x: [rows * width]f32 = undefined;
+    const steps: usize = platform.env.getenvUsize("ANTFLY_PLAN_OVERHEAD_STEPS") orelse 2000;
+    var options_plan = optionsFor(&native.cb);
+    options_plan.adopt_foreign = true;
+    options_plan.frames = false;
+    options_plan.device_arena = false;
+    options_plan.profile = stats_requested();
+    const plan = try PlanCompute.create(a, native.cb, options_plan);
+    defer plan.destroy();
+    const planned = plan.backend();
+    var times: [2][3]u64 = undefined;
+    var sums: [2]f32 = .{ 0, 0 };
+    for (0..3) |rep| for (0..2) |arm| {
+        const start = platform.time.monotonicNs();
+        for (0..steps) |index| {
+            for (&x, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i + index)));
+            if (arm == 1) plan.begin(0x6f76657268656164);
+            const value = try overheadStep(if (arm == 1) &planned else &native.cb, a, weight, &x, rows, width, options);
+            if (arm == 1) try plan.end();
+            if (rep == 0) sums[arm] += value;
+        }
+        times[arm][rep] = platform.time.monotonicNs() - start;
+    };
+    try std.testing.expectEqual(@as(u32, @bitCast(sums[0])), @as(u32, @bitCast(sums[1])));
+    for (&times) |*arm| std.mem.sort(u64, arm, {}, std.sort.asc(u64));
+    const per = [2]f64{ @as(f64, @floatFromInt(times[0][1])) / @as(f64, @floatFromInt(steps)) / 1000, @as(f64, @floatFromInt(times[1][1])) / @as(f64, @floatFromInt(steps)) / 1000 };
+    std.debug.print("plan_overhead_bench steps={d} direct_us={d:.2} planned_us={d:.2} overhead_us={d:.2} (11 calls, 4 host reads a step)\n", .{ steps, per[0], per[1], per[1] - per[0] });
+    if (stats_requested()) logStats(plan);
+}
+
 test "plan compute matches eager execution and drops unread work" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
