@@ -29600,8 +29600,97 @@ tree. The grouped flash image was regenerated with
 `regen_cuda_standalone.py --family unmasked_gqa_flash --write` (NVCC 13.0.88)
 after tile codegen; its check passes.
 
+### The rows round 5 left queued, and E2B/E4B at the window, 2027-01-02
+
+No code change; every row is the planned path of the round 5 build
+(`new` = `efe9b12838` code, ReleaseFast full install; `base` = plan-2106
+`be7344dd2b`), glowworm, exclusive priority lane, quiet GPU and no other
+tenant (`others=0`) on every request, vLLM 0.35 and llama.cpp v1.2.0.
+
+**Why the queued jobs had not run.** They were waiting in the GPU lock, not
+skipping: the wrapper serves the oldest waiter first (priority jobs count
+30 minutes older), and older shared and priority work kept them behind for
+about two hours. What would have lost them is their quiet-GPU check: inside
+the hold it waited up to 30 minutes and then skipped the whole job. The
+job scripts now wait at most 10 minutes and run anyway, marking the log
+(no row below needed it).
+
+**DiffusionGemma at 259,930 prompt tokens** (`dgfinal.sh`, 512 tokens,
+one request an arm after the 121-token warm-up, nonce 1000):
+
+| Arm | Request, s | Prefill, s | Passes | Pass, ms (median) | Device MiB |
+|---|---:|---:|---:|---:|---:|
+| new | **214.5** | 199.1 | 26 | 545 | 61,765 |
+| vLLM | 332.9 (first token 330.5) | | | | 64,883 (pool) |
+
+The whole request is 0.64 of vLLM's, at 95% of its device memory. Both
+answers start with the history of Paris.
+
+**DiffusionGemma images and video** (`dgmedia.sh`, 4 requests a case,
+medians, ms; every answer found all its marks):
+
+| Case | Prompt tokens | Base | New | vLLM | New / vLLM | Device MiB: new / vLLM |
+|---|---:|---:|---:|---:|---:|---|
+| 8 images | 2,129 | 2,375 | **2,230** | 3,074 | 0.73 | 51,107 / 61,397 (pool) |
+| 4-frame video | 326 | 824 | **779** | 967 | 0.81 | 51,107 / 61,397 |
+| 16-frame video | 1,202 | 1,525 | **1,432** | 1,814 | 0.79 | 51,418 / 61,401 |
+
+The 4-frame video gap (1,084 against 1,017 ms, before the shared planned
+tower and the 64-row flash entry) is gone.
+
+**E2B and E4B at the window** (`win.sh`: one request after a 122-token
+warm-up, 2,845 paragraphs, 65 tokens; llama.cpp `-c 131200`, measured two
+hours earlier in the same night, also alone on the device):
+
+| Model | Prompt tokens ours / llama.cpp | Prefill, s: ours / llama.cpp | Decode, ms a token | Device MiB | Device / llama.cpp |
+|---|---|---|---|---|---:|
+| E2B | 130,900 / 130,907 | **13.64** / 17.70 | 16.56 / 16.85 | 2,687 / 2,625 | 1.02 |
+| E4B | 130,900 / 130,907 | **26.76** / 31.33 | 31.49 / 30.76 | 5,469 / 5,350 | 1.02 |
+
+Prefill was 20.1 against 17.6 s (E2B) and 34.4 against 32.1 s (E4B) on the
+pre-plan route (d94c9d5212); on the planned prefill with the 64-row
+width-512 flash entry it is 23% (E2B) and 15% (E4B) ahead. Device memory at
+the window was 1.30 and 1.28 times llama.cpp's; it is now 1.02 on both (the
+sliding layers' window stores and the F16 key rows since). E4B's decode
+step at the window is 2.4% behind. The responses differ from llama.cpp's
+because llama-server's chat template (seven more tokens) starts a thinking
+turn; they were not compared. No profile was needed.
+
+**Resumed checkpoint steps.** On A4B `POST /ai/v1/generate/context/checkpoint`
+returns `INVALID_KV_CHECKPOINT` / `CompactionQueryLimit`: the query
+collector's 64 MiB bound (`attention_match_queries.Options.max_bytes`) is
+below what 320 samples of A4B's five global layers need (5 x 16 x 512 F32
+values a sample, 52 MB, plus a 16.8 MB capture of 512 rows), so A4B
+checkpoints are refused before any fit. On E4B (`checkpoint_resume_steps.py`,
+the `fact` fixture, 8,189 tokens, 128 tokens, f16 checkpoint, prepare 30.9
+s, savings 1.83x):
+
+| Request | Prefill, ms | Decode, ms (128 tokens) | ms a token |
+|---|---:|---:|---:|
+| resumed | 160 to 174 | 2,938 to 2,956 | 23.2 |
+| plain | 831 to 847 | 1,933 to 1,935 | 15.2 |
+
+A resumed step is 1.5 times a plain one. A sync-after-launch profile
+(graphs off) puts the difference in `attention_match_partial_word_f16`:
+1,156 ms of the resumed request's 3.3 s of kernels (41 launches a step,
+about 9 ms a step), where the plain request's decode attention
+(`antfly_gqa_attention_decode_f16_staged_group_stage1_f32` and its second
+stage) takes about 1.9 ms a step. The kernel runs one CTA per 256 kept rows
+and query head (24 CTAs on a sliding layer) and walks its rows serially.
+Overlapping the row loads inside that structure (four rows a warp, eight
+rows a batch in the value sum; local tag `wip-fitted-attention-ilp`) was
+0.86 to 1.12 times as fast on the F16 shapes in a standalone harness and
+not bit-identical with a softcap, so it was dropped. The fix is more CTAs
+(shorter splits) or a KV-head-grouped read like the plain decode kernel.
+
 ### Not done
 
+- A4B native KV checkpoints are refused (`CompactionQueryLimit`, above).
+- The resumed-checkpoint decode step on E4B is 1.5 times a plain step: the
+  fitted-cache attention kernel needs more parallelism (above).
+- The DiffusionGemma refinement pass (about 35 ms over vLLM's at short and
+  mid prompts) was not started: the GPU queue did not allow it.
+- E4B's decode step at the window is 2.4% behind llama.cpp.
 - A video oracle, which needs a working video decoder for transformers
   on the host.
 - The A4B Metal lanes are done: one schedule, bit-identical prefill logits
@@ -32851,3 +32940,285 @@ families: their ids match the old route, which was the brief's first oracle.
   timed; only one read at a time.
 - Native timings for Qwen3-VL (eager at base, planned here) are noise on a
   shared host and not reported.
+
+## LightOnOCR-3: the planned recurrent step's copies, the CUDA temporaries' idle allowance, and concurrent reads on the plan route, 2027-01-01 (round 8)
+
+Branch `plan-2106-locr8` from plan-2106 8b0723217c (round 7 merged).
+
+### Round 7's CUDA filtered tests
+
+Round 7's queued CUDA job timed out in the shared lane (`gpu-lock: timed out
+waiting 7200s`) without running. It ran again on round 7's Debug test
+binary (`-Dtest-architectures=gpt`, glowworm): "Qwen 3.5 GGUF ssm_a loads as
+A_log on the GPU-hosted lazy path" and "LightOnOCR-3 GGUF validation
+accepts Q8_0 (file type 7) and Q4_K_M, and rejects mixed serializations"
+pass, as do the LightOnOCR-3 CUDA tests. The failures are the pruned
+binary's `ArchitectureNotBuilt` (BERT and DeBERTa model-selection tests) and
+"Native quantized BF16 prefill agrees with independently rounded GGUF rows"
+(its ARM Q6_K tolerance, fixed by native round 11, which round 7's tree
+predates). None involves `ssm_a`.
+
+### Metal decode: where a step's time goes
+
+stinkbug (M4 Max), ReleaseFast, the 0.8B Q8_0 GGUF on dense page 0 at depths
+4,110 to 5,300 tokens, planned steps. GPU time per encoder
+(`ANTFLY_METAL_TRACE_ENCODER_TIMING=1` with `_SCOPES=1` and `_SEQUENCE=1`,
+which wait for each frame, so they give device time, not wall time), one
+step of the base:
+
+| Part of a step | GPU µs each | Count | µs a step |
+|---|---|---|---|
+| vocabulary head (final norm, 248,320-row Q8_0 projection) and the last layer's MLP | 934 | 1 | 934 |
+| MLP (residual, norm, gate/up pair, activation, down) | 44–53 | 24 | ~1,100 |
+| recurrent layer inputs (residual, norm, four projections) | 43–48 | 18 | ~790 |
+| recurrent step (`antfly_lightonocr3_recurrent_parallel`) | 14–16 | 18 | ~270 |
+| recurrent output projection | 10 | 18 | ~180 |
+| full-attention layer: Q/K/V, head norms, rotary | 48 + 8 | 6 | ~340 |
+| full-attention layer: KV append and split attention | 90–105 | 6 | ~590 |
+| full-attention layer: output gate and projection | 12 | 6 | ~70 |
+| frame total | | 103 encoders, 18 blits | 4,240 |
+
+The attention grows with depth (4.4k keys here; the dense read ends at
+11.3k). The host encodes a step in 0.64 ms (`plan host us` exec) while the
+frame streams in 15 parts (`ANTFLY_METAL_TRACE_FRAME_LIFECYCLE=1`); served
+wall time was 4.84 ms a token at this depth against 4.24 ms of device time.
+
+The 18 blits were the planned step's recurrent state: each step copied the
+input slot into the output slot (1 MiB a layer) and advanced the output slot
+in place. Every blit ended the frame's planned compute encoder, so each
+recurrent layer took three encoders instead of sharing one.
+
+### The planned recurrent step reads its input slot
+
+`antfly_lightonocr3_recurrent_parallel_from` (lib/tile
+`gated_delta_recurrence.zig`) is the parallel step reading each row's state
+from a source buffer and writing the row's state buffer. It shares one body
+with the in-place entry; every lane reads each state element it writes
+before writing it, so the values are the same. `gatedDeltaStepOp` takes it
+for a one-token step with distinct slots
+(`antfly_metal_decode_runtime_qwen35_step_from_device`) and skips the
+unused conv, gate and core stores; steps the kernel declines keep the copy
+and the ordinary core. A step is now 67 encoders and no blits.
+
+Test: "Metal gated delta one-token step reads its input slot directly when
+the parallel step serves" (16 key and 16 value heads, the step kernels
+enabled, chunks of 5, 1, 1 and 1 rows against the native step).
+
+### One-row Q8_0 projections: more rows a threadgroup
+
+`antfly_q8_0_linear_mmv` computed two output rows a threadgroup and the
+gate/up pair (`antfly_q8_0_pair_linear_mmv`) two rows of each projection.
+They now compute eight and four. Every row keeps its lane split, fold order
+and reductions, so no output bit changes (the dense pages' texts below are
+the base's). The vocabulary head's encoder went from 934 to 722 µs. Alone,
+without the copy-free step, the wider projections gave 0.4 to 0.8% on the
+dense reads. The copy-free step with eight-row projections only from 4,096
+outputs and two-row pairs (the per-encoder timings had the MLP encoders 3 to
+5 µs slower with eight rows) measured level with the base (session 2: 40.65
+/ 39.90 and 40.14 against 40.34 / 40.22 and 40.06 s on pages 0 / 1), so the
+gain needs both (inferred) and that variant was dropped.
+Test: "metal_compute: GGUF Q8_0 linearNoBias matches the dequantized
+weights at step, prompt and narrow widths" gains a 13-row width that ends
+inside an eight-row group.
+
+### Metal against the base and llama.cpp
+
+stinkbug, ReleaseFast, warm servers, the 0.8B Q8_0 GGUF; ours, the base
+(8b0723217c) and llama.cpp v1.2.0 (same GGUF and F16 mmproj) interleaved
+twice under the host's GPU lock and the timing slot, in two sessions (the
+second ran about 4% slower for every arm, llama.cpp included). Ours is
+planned throughout. Seconds; texts as sha256 prefixes.
+
+| 0.8B Q8_0 | Base | This branch | llama.cpp |
+|---|---|---|---|
+| 1,024 rows, full read (warm) | 2.75–2.86 s, 540 tokens | 2.66–2.79 s, 540 tokens | 2.63–2.76 s, 527 tokens |
+| dense page 0, full read, session 1 | 38.43 / 38.47 s | 36.94 / 36.98 s | 34.97 / 35.09 s |
+| dense page 1, full read, session 1 | 38.23 / 38.40 s | 36.70 / 36.70 s | 34.84 / 34.93 s |
+| dense page 0, full read, session 2 | 40.06 / 40.34 s | 38.95 / 39.07 s | 35.22 / 36.44 s |
+| dense page 1, full read, session 2 | 39.73 / 40.22 s | 37.99 / 39.07 s | 35.75 / 36.38 s |
+| tokens, text (pages 0 / 1) | 7,211 / 7,165, `add74511b0cb` / `aea493082857` | same | 7,214 / 7,182 |
+| peak footprint | 1,981–2,006 MB | 2,084–2,089 MB | 1,819–1,829 MB |
+
+The branch is 2.5 to 4.4% faster than the base on the dense reads with the
+BF16 route's text, byte for byte and at the same token counts on both pages.
+It is still 5 to 8% behind llama.cpp there (decode 195 to 206 against 211 to
+220 tokens/s). Its footprint is 100 MB above the base's (the copy-free
+step; not attributed further) and 14% above llama.cpp's, at the edge of the
+bar.
+
+The BF16 route, same host, base against this branch interleaved twice:
+dense page 0 49.10 / 49.37 against 48.17 / 48.70 s (1.4 to 1.9%), the
+1,024-row page 3.55 / 3.56 against 3.46 / 3.47 s, same texts, footprint
+3,168 to 3,173 against 3,169 MB.
+
+### CUDA: the 0.8B device peak was the temporaries' idle allowance
+
+Request high-water reuse (`request_high_water.zig`) let a forward keep up to
+the ordinary temporary cache budget (1 GiB) idle beside its in-use peak, and
+trimmed the cache to that budget at each forward's end. A 16 Mpx page's
+tower planes (up to 1 GiB each) then sat idle beside the next forward's
+peak. First tokens of one 0.8B server (glowworm, round 7's ReleaseFast
+binary): device peak 1,664 MiB after the 1,024-row page, 2,702 after the
+dense page, 4,634 after the first 16 Mpx page and 5,088 from the second.
+
+`release_idle`, set for the LightOnOCR-3 CUDA profile, keeps idle
+temporaries only under the forward's in-use peak (no ordinary-budget
+allowance beside it) and releases them all at the forward's end. The Decider
+and DiffusionGemma keep the old allowance. Exclusive priority lane, quiet
+GPU, no gate running; one server per arm, arms interleaved twice; first
+tokens (`max_tokens` 1) as the client saw them, seconds; device peak of the
+server's processes sampled every 0.5 s. "Base" is 8b0723217c; the two other
+arms were temporary switches of one build (no ordinary-budget allowance
+inside a forward, then also nothing cached after it, which is what landed):
+
+| 0.8B | Base | No allowance in a forward | Landed (`release_idle`) |
+|---|---|---|---|
+| 1,024 rows | 1.8–1.9 / 0.1 | 1.7–1.8 / 0.1 | 1.7–1.9 / 0.1 |
+| dense 4,096 rows | 0.6 / 0.6 | 0.6 / 0.6 | 0.6 / 0.6 |
+| 16 Mpx, three in a row | 4.4–4.5 / 4.4–4.5 / 3.9 | 4.0 / 3.9 / 3.9 | 3.9–4.0 / 3.9–4.0 / 3.9–4.0 |
+| device peak (MiB) | 5,088 | 3,979 | 3,915 |
+
+| 4B | Base | No allowance in a forward | Landed (`release_idle`) |
+|---|---|---|---|
+| 1,024 rows | 8.3–8.5 / 0.3 | 9.1–9.3 / 0.3 | 8.4–8.9 / 0.3 |
+| dense 4,096 rows | 1.5–1.6 / 1.6 | 1.6 / 1.6 | 1.6–1.7 / 1.6 |
+| 16 Mpx, three in a row | 11.5–11.8 / 12.0 / 12.0 | 10.4–11.1 / 10.3 / 10.3–11.4 | 10.3–10.6 / 10.3–10.5 / 10.3–10.5 |
+| device peak (MiB) | 12,113–12,163 | 12,350 | 11,886–11,898 |
+
+(The 1,024-row first requests include loading the model.) Against vLLM's
+fair figures: 0.8B 3,915 against 4,180 MiB (0.94, was 1.22), 4B 11,892
+against 12,513 (0.95, was 0.97). The 16 Mpx first token is also faster: the
+idle planes did not fit the next block's sizes and made its allocations miss (inferred, not
+profiled; 0.8B 3.9–4.0 against 4.4–4.5 s on the first two pages, 4B
+10.3–10.6 against 11.5–12.0 s). This supersedes the unbounded cross-request carry
+(`locr6-with-carry`, 4B 13,577 MiB and 10.2–10.4 s on repeated pages): it
+is as fast on repeated pages at 1.7 GB less, and faster on the first.
+
+The landed code, measured again (its own exclusive hold, quiet GPU): 0.8B
+3,915 MiB and 4.1 / 3.9 / 4.0 s on the three 16 Mpx pages, 4B 11,886 MiB and
+10.5 / 10.5 / 10.6 s. Full 0.8B reads give round 7's texts and times: dense
+page 0 7,210 tokens (`c5545172ac04`) in 67.4 s on both, the 16 Mpx page
+3,898 tokens (`752a2205b11f`, the text 2026-12-31 found equal to vLLM's) in
+43.5 against 43.9 s.
+
+Test: "request high-water release keeps idle bytes under the in-use peak
+and none after the request" and "CUDA request high-water release keeps
+layers' temporaries and leaves none idle after the request".
+
+### Concurrent reads on the Metal plan route: refused, wrong, or a crash (task 4)
+
+stinkbug, BF16 0.8B, ReleaseFast, four `d2040` pages (2,054 prompt tokens;
+3,313 to 3,520 output tokens alone), `max_tokens` 4,096, one server per arm:
+
+| Arm | Four pages one at a time | Four at once | Eight at once |
+|---|---|---|---|
+| plan route, default limits | 21.0 / 22.2 / 21.7 / 21.8 s | all four 503 (`inference_admission`) | one admitted (21.8 s, correct), seven 503 |
+| plan route, `--max-work-units 128` | same | all four repeat (base: four at 4,096 tokens; this branch: three at 4,096, one at 4,058 with other text), 140–142 s | worker crash (base and this branch SIGSEGV; this branch once SIGABRT: "A command encoder is already encoding to this command buffer") |
+| `ANTFLY_LIGHTONOCR3_THROUGHPUT=1`, `--max-work-units 128` | 20.9 / 22.3 / 21.8 / 21.8 s | all four correct (the single-read texts), 38.1 s wall | six admitted: four correct in 43.7–46.0 s, two `d3060` pages at 4,096 tokens; two 503 |
+
+The plan-route failures are on the base (8b0723217c) as well as this branch,
+and with this branch's copy-free step switched off. The default limits do
+not prevent them: on the base with default limits, four concurrent
+1,024-row reads (`max_tokens` 1,024, 8 units each, all admitted; 540 to 598
+tokens and 4.6 to 5.7 s each alone) crashed the worker twice in a row with
+the same Metal assertion (SIGABRT, `-[AGXG16XFamilyCommandBuffer
+blitCommandEncoderCommon:]: A command encoder is already encoding to this
+command buffer`): a blit encoder opened on a command buffer whose compute
+encoder was still open, which points at two requests encoding into one
+frame (inferred).
+
+- **Admission.** A 4,096-token read reserves
+  `max(images × ceil(max_tokens / 256), estimateGenerateAdmissionUnits)` =
+  20 of the default 32 units, so the default server admits one such read.
+  Four arriving together were all refused: each reserved its byte-sized
+  units first and then failed to grow to 20 while the others held theirs
+  (inferred from the two 503 messages).
+- **Correctness.** With the capacity raised, concurrent plan-route pages
+  repeat to the limit: the pages' decode moves from their own planned steps
+  to the scheduler's shared steps, and the state they continue from is
+  wrong (inferred; the planned step keeps a Qwen 3.5 page's recurrent state
+  in `PlainRecurrentState` slots). Writing that state back before the
+  generation pipeline's scheduled greedy step (`runScheduledDecodeBatch`)
+  did not change it (built and measured, then dropped), so the concurrent
+  pages take another route; not found this round.
+- So the admission was not loosened: more concurrency on the plan route
+  only reaches the wrong text and the crash sooner. The throughput switch
+  and the non-plan batched reader stay: they are 2.3 times the plan route's
+  throughput at four pages and the only correct concurrent route.
+
+### After merging `plan-followups`
+
+`plan-followups` (4134cf4b0e) removed `ANTFLY_LIGHTONOCR3_PLANNED_DECODE`
+(the reader epoch always makes its planned batch) and stopped mixing prefill
+and decode in one scheduler step. The merge deletes the LightOnOCR executor
+flags that became dead (`single_frame_lighton_decode`,
+`gpu_token_burst_lighton_decode`, `gpu_token_burst_width`,
+`gpu_greedy_stream_lighton_decode`). Both arms rebuilt (ReleaseFast, laptop)
+and run on stinkbug: the base is `plan-followups`, ours the merge.
+
+| 0.8B Q8_0, interleaved twice with llama.cpp | Base | Ours | llama.cpp |
+|---|---|---|---|
+| 1,024 rows, full read | 3.18–3.87 s, 540 tokens | 3.07–3.09 s, 540 tokens | 2.67 s, 527 tokens |
+| dense page 0 | 39.14 / 38.54 s | 37.01 / 36.98 s | 35.07 / 35.10 s |
+| dense page 1 | 38.34 / 38.52 s | 36.60 / 37.06 s | 34.98 / 34.95 s |
+| texts | `add74511b0cb` / `aea493082857` | same | |
+| peak footprint | 1,968 MB | 2,053–2,054 MB | 1,800–1,804 MB |
+
+Ours is 3.8 to 5.5% faster than the merged base and 4.6 to 6.0% behind
+llama.cpp. BF16 single reads of the four `d2040` pages: 20.8 to 22.0 s
+against the base's 21.3 to 22.7 s, same texts.
+
+Concurrent reads (BF16, as above) are still broken on both:
+
+| | Base (`plan-followups`) | Ours |
+|---|---|---|
+| default limits, four 1,024-row reads at once, twice | both rounds: worker SIGABRT, `blitCommandEncoderCommon: A command encoder is already encoding to this command buffer` | both rounds: all four run to 1,024 tokens (540 to 598 alone), 34.8 s |
+| `--max-work-units 128`, four `d2040` pages at once | worker SIGABRT at once | worker SIGABRT at once, `tryCoalescingPreviousComputeCommandEncoderWithConfig: A command encoder is already encoding to this command buffer` |
+
+Our crash comes from a compute encoder rather than a blit (the copy-free step
+removed the blits), and it has the same cause: two requests encoding into
+one command buffer at the same time (inferred from the assertion).
+
+### Not done
+
+- **Concurrent plan-route reads on Metal** give the wrong text or crash the
+  worker (above), with the default limits too. Not fixed; it blocks
+  loosening the admission and deleting the throughput switch and the
+  non-plan batched reader. Reproduction: a BF16 0.8B server with default
+  limits and four `/ai/v1/read` requests of the four 1,024-row pages at
+  `max_tokens` 1,024 sent at once.
+- **Metal decode** is still 5 to 8% behind llama.cpp on the dense reads.
+  The remaining device time is the vocabulary head (722 µs a step), the
+  full-attention layers' split attention (90 to 105 µs a layer at 4.4k keys,
+  growing with depth; `antfly_lightonocr3_gqa_split_stage` caps a layer at
+  32 splits of 32-key chunks, 64 threadgroups), the MLP and input
+  projections, and about 0.6 ms a step of host time not hidden by the
+  streamed frame. More splits change the softmax merge order, so they need
+  the dense texts checked again.
+- **CUDA 4B first token**: 10.3 to 10.6 s at 16 Mpx against vLLM's 8.1 to
+  8.3 s. The pooled allocation shared by the tower, the prompt chunks and the
+  KV, and a BF16 output on the width-2560 RMS norm, were not tried (the
+  latter regenerates the CUDA images and their evidence receipts).
+- **CUDA page batching** (task 5): not tried.
+- The Q8_0 route's footprint rose 100 MB with the copy-free step; not
+  attributed.
+
+### Validation
+
+- `zig build check -Dstrip=true`, plain and `-Dcuda=true`, on macOS (laptop).
+- `scripts/check_pruned_builds.sh --jobs 2` on glowworm: 68 builds, 0 failed.
+- Metal filtered tests, full Debug test binary (laptop, M4 Max): "gated
+  delta", "Q8_0", "LightOnOCR", "Qwen 3.5", "GGUF", "recurrence", "request
+  high-water": 439 selected, 336 passed, 103 skipped (CUDA-only and model
+  fixtures), 0 failed.
+- CUDA filtered tests, full Debug test binary of the pre-merge head
+  (glowworm): "LightOnOCR3", "LightOnOCR-3", "Qwen 3.5", "GGUF", "request
+  high-water", "gated delta", "Q8_0": 435 selected, 381 passed, 51 skipped.
+  Two gated delta tests failed at CUDA context creation
+  (`CUDA_ERROR_OUT_OF_MEMORY`, other users' memory) and passed when run again
+  ("gated delta": 16 selected, 12 passed, 4 skipped). "request high-water
+  release keeps idle bytes under the in-use peak and none after the request"
+  failed in that binary, which was compiled before the test's expectation
+  was corrected; the corrected test passed in the Metal run above.
+- After merging `plan-followups`: `zig build check -Dstrip=true`, plain and
+  `-Dcuda=true`, on macOS, and the Metal artifacts regenerated.

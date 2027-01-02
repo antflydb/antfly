@@ -1035,6 +1035,11 @@ pub fn prepareWithOptions(
     // every block, past the ordinary 1 GiB cache, and gave each back to the
     // driver after use.
     cuda_compute.request_high_water.enabled = model_manifest.decider_declared or cuda_profile == .lightonocr3;
+    // LightOnOCR-3 keeps idle temporaries only under each forward's in-use
+    // peak and releases them at its end: the ordinary budget's idle planes
+    // otherwise sat beside the next page's peak (0.8B 16 Mpx pages 5,088
+    // against 3,915 MiB) and made its tower's allocations slower.
+    cuda_compute.request_high_water.release_idle = cuda_profile == .lightonocr3;
     cuda_compute.decider.grouped_chunk16 = model_manifest.decider_declared and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
     cuda_compute.decider.stream_mapped_upload = c_file.supports_posix_file_advice and model_manifest.decider_declared and !decider_fp32;

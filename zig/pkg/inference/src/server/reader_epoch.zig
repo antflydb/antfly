@@ -1364,10 +1364,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 .packed_prefill_items = ctx.features.packed_prefill_items,
                 .prepared_qwen_prefill_chunk_rows = ctx.features.prepared_prefill_chunk_rows,
                 .packed_shared_frame = ctx.features.packed_shared_frame,
-                .single_frame_lighton_decode = ctx.features.single_frame,
-                .gpu_token_burst_lighton_decode = ctx.features.gpu_token_burst,
-                .gpu_token_burst_width = ctx.features.gpu_token_burst_width,
-                .gpu_greedy_stream_lighton_decode = ctx.features.gpu_greedy_stream,
             };
             // Decode steps run as planned steps (`planned_batch.zig`): the
             // executor has no eager decode batch.

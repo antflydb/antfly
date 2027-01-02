@@ -178,7 +178,7 @@
            "}\n"
 // native-program:entry antfly_q8_0_pair_linear_mmv
            ANTFLY_MSL_ABI_QUANT_PAIR_PROJECTION_REDUCE(antfly_q8_0_pair_linear_mmv) "\n"
-           "    antfly_q8_0_mmv_pair(input, weight_a + p.weight_offset, weight_b + p.second_weight_offset, output_a, output_b, p.rows, p.in_dim, p.out_dim, p.row_blocks, shmem, lane, sgitg, tg.x * 2u, tg.y);\n"
+           "    antfly_q8_0_mmv_pair<4u>(input, weight_a + p.weight_offset, weight_b + p.second_weight_offset, output_a, output_b, p.rows, p.in_dim, p.out_dim, p.row_blocks, shmem, lane, sgitg, tg.x * 4u, tg.y);\n"
            "}\n"
 // native-program:entry antfly_i2_s_linear
            ANTFLY_MSL_ABI_QUANT_LINEAR_SCALAR(antfly_i2_s_linear) "\n"
