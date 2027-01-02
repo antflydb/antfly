@@ -690,6 +690,13 @@ pub const Options = struct {
     /// activations go back to the backend's own allocator after it instead
     /// of staying in an arena sized to its peak.
     device_arena: bool = true,
+    /// With `frames`: open each segment's frame as the wrapped backend's
+    /// resident training batch (`residentTrainingBeginBatch`, committed with
+    /// `residentTrainingEndBatch`) instead of a command frame with a shared
+    /// compute scope. A training step's resident entries refuse any frame
+    /// they do not own; inside their own batch they run, so a step recorded
+    /// on Metal encodes its forward and backward into one frame each.
+    resident_batch_frames: bool = false,
 };
 
 const plan_magic = "ANTPLAN\x00";
@@ -850,6 +857,9 @@ pub const PlanCompute = struct {
     temporaries_open: bool = false,
     /// The open frame is the backend's `regions.plan_segment`.
     segment_submission: bool = false,
+    /// The open frame is the backend's resident training batch
+    /// (`Options.resident_batch_frames`).
+    resident_frame: bool = false,
     /// The open command frame holds a compute scope for its whole length.
     frame_scope: bool = false,
     /// The forward's own calls take the parallel row kernels its frames
@@ -2715,6 +2725,10 @@ pub const PlanCompute = struct {
             return self.segment_submission;
         }
         if (self.inner.decoderRuntimeHasActiveFrame()) return false;
+        if (self.options.resident_batch_frames) {
+            self.resident_frame = self.inner.residentTrainingBeginBatch() catch false;
+            return self.resident_frame;
+        }
         if (!(self.inner.decoderRuntimeBeginFrame() catch false)) return false;
         // One compute scope for the frame: calls that would each open and
         // close their own pass share it.
@@ -2741,6 +2755,10 @@ pub const PlanCompute = struct {
     }
 
     fn submitFrame(self: *PlanCompute, outputs: ?[]const CT) !void {
+        if (self.resident_frame) {
+            self.resident_frame = false;
+            return self.inner.residentTrainingEndBatch(true);
+        }
         if (self.segment_submission) {
             self.segment_submission = false;
             if (self.inner.vtable.regions.plan_segment.submit) |submit| try submit(self.inner.ptr, outputs);
@@ -2816,6 +2834,11 @@ pub const PlanCompute = struct {
 
     fn cancelFrame(self: *PlanCompute) void {
         self.carried_frame = false;
+        if (self.resident_frame) {
+            self.resident_frame = false;
+            self.inner.residentTrainingEndBatch(false) catch {};
+            return;
+        }
         if (self.segment_submission) {
             self.segment_submission = false;
             if (self.inner.vtable.regions.plan_segment.cancel) |cancel| cancel(self.inner.ptr) catch {};

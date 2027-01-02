@@ -47,6 +47,13 @@ pub const Limits = struct {
     /// The enclosing trainer subtracts its reserved backend host metadata.
     max_device_allocation_bytes: usize = 4 * 1024 * mib,
     primitive: ops.resident_training.Limits = .{},
+    /// A planned execution's segments run as the backend's resident
+    /// training batches (`PlanCompute.Options.resident_batch_frames`): one
+    /// Metal frame per segment instead of a command buffer per call. For a
+    /// step whose calls are ordinary operators between its host reads
+    /// (Laya's interpreted graph); the boundary trainer's resident programs
+    /// batch themselves.
+    plan_frames: bool = false,
 };
 pub const Admission = struct {
     execution: Execution,
@@ -220,10 +227,12 @@ pub const Owner = struct {
             if (execution.isPlanned()) {
                 // Every resident entry of a step is recorded by the plan;
                 // the host reads losses and norms mid-step, so its segments
-                // run unframed, allocating from the backend.
+                // allocate from the backend and run unframed, or each as one
+                // resident batch (`plan_frames`).
                 var options = plan_mod.optionsFor(&self.cb);
                 options.adopt_foreign = true;
-                options.frames = false;
+                options.frames = limits.plan_frames;
+                options.resident_batch_frames = limits.plan_frames;
                 options.device_arena = false;
                 self.plan = try plan_mod.PlanCompute.create(a, self.cb, options);
                 self.cb = self.plan.?.backend();

@@ -44,6 +44,10 @@ pub const Config = struct {
     calibration_file: ?[]const u8 = null,
     resume_from: ?[]const u8 = null,
     backend: enum { cpu, metal } = .cpu,
+    /// `backend: metal`: record each step with a plan over the Metal
+    /// backend (one frame per segment), or issue its calls on the backend
+    /// directly.
+    planned: bool = false,
     epochs: u32 = 4,
     batch_size: u32 = 1,
     /// Group records of similar length into each batch, so a batch pads to
@@ -877,8 +881,8 @@ pub fn execute(gpa: std.mem.Allocator, io: std.Io, c: Config, admission: *memory
     const originals = try permanent.alloc(run.Parameter, selected.len);
     for (selected, originals) |p, *o| o.* = .{ .name = p.name, .canonical_name = p.name, .dimensions = p.dimensions, .values = p.values, .kind = .original };
     var store = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
-    const execution: training.controller.Execution = if (c.backend == .metal) .resident_metal else .native;
-    const owner = try backend.Owner.init(a, &store, originals, selected, execution, .{}, null);
+    const execution: training.controller.Execution = if (c.backend != .metal) .native else if (c.planned) .planned_metal else .resident_metal;
+    const owner = try backend.Owner.init(a, &store, originals, selected, execution, .{ .plan_frames = true }, null);
     defer owner.deinit();
     var cpu_vtable: @import("../../ops/ops.zig").ComputeBackend.VTable = undefined;
     @import("cpu.zig").install(&owner.cb, &cpu_vtable);
