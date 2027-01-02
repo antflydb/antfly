@@ -30253,6 +30253,7 @@ fn gatedResidualThreeOp(ctx: *anyopaque, request: *const ops.GatedResidualThreeR
 
 fn logScaledHeadNormOp(ctx: *anyopaque, request: *const ops.LogScaledHeadNormRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.second_input != null) return logScaledHeadNormPair(self, request);
     var output = try bf16Output(self, request.rows, @as(usize, request.heads) * request.dim, false);
     defer output.deinit();
     const norm: @import("head_norm_bf16.zig").Request = .{
@@ -30280,6 +30281,45 @@ fn logScaledHeadNormOp(ctx: *anyopaque, request: *const ops.LogScaledHeadNormReq
         plan_frame_mod.breakStepFor(self, "head norm rows");
     }
     try self.head_norm.run(&self.ctx, norm);
+    const result = output.intoTensor();
+    tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
+/// Both planes of a paired request in one launch of the pair program,
+/// whose planes each run `run`'s per-head arithmetic.
+fn logScaledHeadNormPair(self: *CudaCompute, request: *const ops.LogScaledHeadNormRequest) anyerror!?CT {
+    const second = request.second_input orelse return null;
+    // Reference arithmetic has no device-position pair program.
+    if (self.head_norm.reference_arithmetic) return null;
+    const first_values = try checkedMul(@as(usize, request.rows) * request.heads, request.dim);
+    const second_values = try checkedMul(@as(usize, request.rows) * request.heads, request.second_dim);
+    var output = try bf16Output(self, 1, first_values + second_values, false);
+    defer output.deinit();
+    const common: @import("head_norm_bf16.zig").Request = .{
+        .input = tensorFromCt(request.input).buffer,
+        .output = try output.buffer.borrowRange(0, first_values * 2),
+        .gamma = if (request.gamma) |t| tensorFromCt(t).buffer else .{},
+        .rows = request.rows,
+        .heads = request.heads,
+        .dim = request.dim,
+        .position = request.position,
+        .log_floor = request.log_floor,
+        .log_alpha = request.log_alpha,
+        .clip = request.clip,
+        .eps = request.epsilon,
+    };
+    var other = common;
+    other.input = tensorFromCt(second).buffer;
+    other.output = try output.buffer.borrowRange(first_values * 2, second_values * 2);
+    other.gamma = if (request.second_gamma) |t| tensorFromCt(t).buffer else .{};
+    other.dim = request.second_dim;
+    other.clip = request.second_clip;
+    // As `logScaledHeadNormOp`: a decode step's row reads its position
+    // from the step's words.
+    const bank = plan_frame_mod.stepScalars(self, request.position);
+    if (bank != null and request.rows != 1) plan_frame_mod.breakStepFor(self, "head norm rows");
+    try self.head_norm.runPair(&self.ctx, common, other, if (request.rows == 1) bank orelse .{} else .{});
     const result = output.intoTensor();
     tensorFromCt(result).dtype = .bf16;
     return result;

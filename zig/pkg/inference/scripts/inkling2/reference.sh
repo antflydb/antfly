@@ -37,7 +37,8 @@
 #
 # ANTFLY_BIN is antfly-inference-dev (a `-Ddev-architectures=inkling2` build
 # is enough for `ids`; `depth ours` serves, so it needs the default build). MODEL is the checkpoint directory
-# (default the shared model store), GGUF the llama.cpp file. CTX is the
+# (default the shared model store), GGUF the llama.cpp file. OURS_PORT is our
+# server's port (default 28991; images.sh reads it too). CTX is the
 # reference server's context in tokens (default 140000): vLLM sizes its KV
 # pool for it at start and llama-server allocates it. VLLM_SHARE is vLLM's
 # --gpu-memory-utilization (default 0.4). The vision tower is disabled in
@@ -85,8 +86,8 @@ case $cmd in
     case $kind in ours) name=inkling-ours;; vllm) name=inkling-vllm;; llama) name=inkling-llama;; esac
     case $kind in
       ours)
-        "$ref/server.sh" start inkling-ours 28991 ours x
-        arm="ours=ours=http://127.0.0.1:28991=thinkingmachines/Inkling-2-Mini=$(cat "$WORK/srv/inkling-ours.pid")"
+        "$ref/server.sh" start inkling-ours "${OURS_PORT:-28991}" ours x
+        arm="ours=ours=http://127.0.0.1:${OURS_PORT:-28991}=thinkingmachines/Inkling-2-Mini=$(cat "$WORK/srv/inkling-ours.pid")"
         ours_body=${OURS_BODY:-}; [ -n "$ours_body" ] || ours_body='{"reasoning_effort":0}'
         body="{\"ours\":$ours_body}"; name=inkling-ours;;
       vllm)
