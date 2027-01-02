@@ -625,7 +625,7 @@ fn readFrame(select: *const local.sql_ast.Select, depth: usize, outer: bool, inp
 }
 
 pub const PointWrite = ManagedOperation.Ticket.Action;
-const api = @import("../../http_server.zig").ApiHttpServer;
+const api = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer;
 
 pub const TrackedExecution = struct {
     ticket: api.ManagedOperationTicketInput,
@@ -1677,7 +1677,7 @@ fn checkRangeConditionBytes(conditions: []const range_wire.Request.Condition) !v
     }
 }
 
-fn captureRange(root: *Adapter, a: A, identity: *const @import("../../http_server.zig").AuthenticatedIdentity, entry: catalog.StatementScan, expected_revision: ?u64) !*Range {
+fn captureRange(root: *Adapter, a: A, identity: *const @import("antfly_source_root").antfly_sources.http_server.AuthenticatedIdentity, entry: catalog.StatementScan, expected_revision: ?u64) !*Range {
     if (entry.request.include_primary_digest or root.managed_point_write != null) return error.UnsupportedSqlExecution;
     const scope = entry.table.scope orelse return error.InvalidSqlBackendResponse;
     const expected = entry.table.managed_relational orelse return error.InvalidSqlBackendResponse;
@@ -2013,7 +2013,7 @@ fn validateScan(root: *Adapter, entry: catalog.StatementScan) !bool {
     return mutation_preimage;
 }
 
-fn retainRange(root: *Adapter, a: A, identity: *const @import("../../http_server.zig").AuthenticatedIdentity, logical: catalog.StatementScan, revision: ?u64) !*Range {
+fn retainRange(root: *Adapter, a: A, identity: *const @import("antfly_source_root").antfly_sources.http_server.AuthenticatedIdentity, logical: catalog.StatementScan, revision: ?u64) !*Range {
     var arena = std.heap.ArenaAllocator.init(local.sql_memory_budget.reclaimingAllocator(a));
     errdefer arena.deinit();
     const scan = try physicalScan(arena.allocator(), try asRange(logical));

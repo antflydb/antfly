@@ -961,7 +961,7 @@ fn PredicateResolver(comptime Set: type) type {
     return struct {
         const Self = @This();
         const PredicateResult = struct { bitmap: Set, exact: bool = true, residual: ?Compiled = null };
-        server: *@import("http_server.zig").ApiHttpServer,
+        server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer,
         table: local.sql_catalog.Table,
         source: *local.serverless_query_lake_serving.ServingSource,
         context: local.api_operation.RequestContext,

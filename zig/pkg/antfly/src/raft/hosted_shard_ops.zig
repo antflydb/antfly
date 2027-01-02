@@ -948,7 +948,7 @@ comptime {
 }
 
 fn qualifyRemoteHostedShardOperations() !void {
-    const api_http_server = @import("../api/http_server.zig");
+    const api_http_server = @import("antfly_source_root").antfly_sources.http_server;
     const http_test_runtime = @import("../api/http_test_runtime.zig");
     const metadata_table_manager = @import("../metadata/table_manager.zig");
     const raft_reconciler = @import("reconciler.zig");

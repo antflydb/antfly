@@ -230,20 +230,8 @@ pub const StepDisposition = enum {
     quarantined,
 };
 
-pub const GroupQuarantineStatus = struct {
-    group_id: core.types.GroupId,
-    quarantine: scheduler_mod.GroupQuarantine,
-    current_limit: usize,
-    max_recovery_bytes: usize,
-    can_resume: bool,
-};
-
-pub const ResumeQuarantineOptions = struct {
-    expected_incident_id: u64,
-    /// Optional one-shot allowance for this incident's retained Ready. The
-    /// process-wide safety limit is never changed.
-    new_limit_bytes: ?usize = null,
-};
+pub const GroupQuarantineStatus = @import("quarantine.zig").GroupQuarantineStatus;
+pub const ResumeQuarantineOptions = @import("quarantine.zig").ResumeQuarantineOptions;
 
 const RecoveryPermitKey = struct {
     group_id: core.types.GroupId,

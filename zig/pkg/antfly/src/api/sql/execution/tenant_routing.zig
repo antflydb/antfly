@@ -17,7 +17,7 @@
 //! publication, capability or physical name is supplied by a client.
 const std = @import("std");
 const record_reader = @import("antfly-json").records;
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const local = @import("antfly_local_sources");
 const Adapter = @import("execution.zig").Adapter;
 const grants = @import("tenant_grant.zig");

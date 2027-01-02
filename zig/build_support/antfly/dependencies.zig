@@ -854,6 +854,43 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     });
+    // Separate modules and archives keep changes to any one operation
+    // independent of the other two and of the protocol adapters.
+    inline for (.{ "restore", "backup", "query" }) |operation| {
+        const name = if (comptime std.mem.eql(u8, operation, "query")) "antfly_query_coordinator" else "antfly_" ++ operation;
+        const path = "pkg/antfly-embedded/src/" ++ operation ++ "/";
+        const contract = b.addModule(name, .{
+            .root_source_file = b.path(path ++ "contract.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const owner = b.createModule(.{
+            .root_source_file = b.path(path ++ "coordinator.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .pic = true,
+        });
+        const coordinator = b.addLibrary(.{
+            .name = "antfly-" ++ operation ++ "-coordinator",
+            .linkage = .static,
+            .root_module = owner,
+            .use_llvm = @import("../embedded/shared_library.zig").llvmBackend(target.result),
+            .max_rss = 256 * 1024 * 1024,
+        });
+        contract.linkLibrary(coordinator);
+        b.step("runtime-unit-" ++ operation, "Compile the " ++ operation ++ " coordinator").dependOn(&coordinator.step);
+        const tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(path ++ "coordinator_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .imports = &.{.{ .name = name, .module = contract }},
+        }) });
+        const check = b.step(operation ++ "-coordinator-test", "Check " ++ operation ++ " transitions and module ownership");
+        check.dependOn(&@import("../embedded/embedded_boundary.zig").add(b, owner).step);
+        check.dependOn(&b.addRunArtifact(tests).step);
+    }
     const runtime_tables = b.addModule("antfly_runtime_tables", .{
         .root_source_file = b.path("lib/runtime_tables.zig"),
         .target = target,

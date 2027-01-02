@@ -925,19 +925,7 @@ pub const Function = enum {
     }
 
     pub fn volatility(self: Function) Volatility {
-        // Function is dense. Fold effect classification once, including
-        // advisory functions, without adding metadata to each instruction.
-        const classes = comptime blk: {
-            @setEvalBranchQuota(20_000);
-            var entries: [std.meta.tags(Function).len]Volatility = undefined;
-            for (std.meta.tags(Function)) |id| entries[@backingInt(id)] = id.classifyVolatility();
-            for (std.meta.tags(@import("advisory_effects.zig").Function)) |tag| {
-                const id = @field(Function, @tagName(tag));
-                entries[@backingInt(id)] = .@"volatile";
-            }
-            break :blk entries;
-        };
-        return classes[@backingInt(self)];
+        return @fromBackingInt(@intCast(functionMetadata().volatility[@backingInt(self)]));
     }
 
     fn classifyVolatility(self: Function) Volatility {
@@ -1593,6 +1581,7 @@ fn requireInstructionKind(descriptor: Type, expected: ast.ColumnType) !void {
     if (descriptor.kind != null and descriptor.kind != expected) return error.InvalidSqlProgram;
 }
 
+const ConstantMap = @import("constant_map.zig").ConstantMap;
 const TextTranslation = std.AutoHashMapUnmanaged(u21, []const u8);
 
 const ConstantPool = struct {
@@ -1654,9 +1643,9 @@ pub const Program = struct {
     /// registered slices before publishing its immutable execution frame.
     invocation: ?*@import("parameter_binding.zig").Invocation = null,
     /// Derived execution caches are never part of serialized instructions.
-    translations: std.AutoHashMapUnmanaged(u32, *const TextTranslation) = .empty,
-    constant_arrays: std.AutoHashMapUnmanaged(u32, *const arrays.Value) = .empty,
-    constant_numerics: std.AutoHashMapUnmanaged(u32, *const @import("numeric/value.zig").Value) = .empty,
+    translations: ConstantMap(TextTranslation) = .empty,
+    constant_arrays: ConstantMap(arrays.Value) = .empty,
+    constant_numerics: ConstantMap(@import("numeric/value.zig").Value) = .empty,
     constant_memberships: std.AutoHashMapUnmanaged(u32, *arrays.Membership) = .empty,
     constant_pool: ?*ConstantPool = null,
     constant_inputs: std.AutoHashMapUnmanaged(u32, Datum) = .empty,
@@ -4364,26 +4353,86 @@ test "SQL scalar regex functions preserve PostgreSQL values OIDs NULLs and error
     }
 }
 
+// Binder and evaluator use the same dense function inventory. Share only
+// immutable bytes across native archives. Request state and error identities
+// remain local. Counts beyond the largest bounded signature depend on parity
+// (jsonb_build_object) or accept all trailing arguments.
+const FunctionMetadata = extern struct {
+    const size = std.meta.tags(Function).len;
+    const undefined_function: u16 = 1 << 10;
+    arity: [size]u16,
+    volatility: [size]u8,
+
+    fn build() @This() {
+        @setEvalBranchQuota(500_000);
+        if (arrays.max_rank + 1 > 7) @compileError("expand SQL function arity mask");
+        var result: @This() = undefined;
+        for (std.meta.tags(Function)) |id| {
+            const i = @backingInt(id);
+            result.volatility[i] = @backingInt(if (id.advisoryEffect() != null) Volatility.@"volatile" else id.classifyVolatility());
+            var mask: u16 = 0;
+            for (0..10) |count| {
+                switch (arityRule(id, count)) {
+                    .valid => mask |= @as(u16, 1) << @intCast(count),
+                    .unknown => mask |= undefined_function,
+                    .invalid => {},
+                }
+            }
+            result.arity[i] = mask;
+        }
+        return result;
+    }
+};
+
+const local_metadata = FunctionMetadata.build();
+const metadata_symbol = "antfly_sql_function_metadata_v1";
+
+inline fn functionMetadata() *const FunctionMetadata {
+    const root = @import("root");
+    if (@hasDecl(root, "antfly_shared_sql_metadata") and root.antfly_shared_sql_metadata and !@inComptime())
+        return @extern(*const FunctionMetadata, .{ .name = metadata_symbol, .visibility = .hidden });
+    return &local_metadata;
+}
+
+pub fn provideFunctionMetadata() void {
+    @export(&local_metadata, .{ .name = metadata_symbol, .visibility = .hidden });
+}
+
 pub fn validateFunctionArity(function: Function, count: usize) !void {
+    const mask = functionMetadata().arity[@backingInt(function)];
+    const bit: u4 = @intCast(if (count < 8) count else 8 + (count & 1));
+    if (mask & (@as(u16, 1) << bit) != 0) return;
+    return if (mask & FunctionMetadata.undefined_function != 0) error.SqlUndefinedFunction else error.InvalidSqlParameters;
+}
+
+pub fn checkFunctionArity(function: Function, count: usize) error{ SqlUndefinedFunction, InvalidSqlParameters }!void {
+    switch (arityRule(function, count)) {
+        .valid => {},
+        .invalid => return error.InvalidSqlParameters,
+        .unknown => return error.SqlUndefinedFunction,
+    }
+}
+
+fn arityRule(function: Function, count: usize) enum { valid, invalid, unknown } {
     if (function.advisoryEffect()) |advisory| {
-        if (!advisory.validArity(count)) return error.SqlUndefinedFunction;
-        return;
+        if (!advisory.validArity(count)) return .unknown;
+        return .valid;
     }
     if (rangeConstructor(function) != null) {
-        if (count != 2 and count != 3) return error.SqlUndefinedFunction;
-        return;
+        if (count != 2 and count != 3) return .unknown;
+        return .valid;
     }
     if (rangeInformation(function)) {
-        if (count != 1) return error.SqlUndefinedFunction;
-        return;
+        if (count != 1) return .unknown;
+        return .valid;
     }
     if (regexFunction(function)) |regex| {
-        if (!regex_functions.validArity(regex, count)) return error.SqlUndefinedFunction;
-        return;
+        if (!regex_functions.validArity(regex, count)) return .unknown;
+        return .valid;
     }
     if (pgpSignature(function) != null) {
-        if (count != 2 and count != 3) return error.SqlUndefinedFunction;
-        return;
+        if (count != 2 and count != 3) return .unknown;
+        return .valid;
     }
     const valid_signature: ?bool = switch (function) {
         .armor => count == 1 or count == 3,
@@ -4396,8 +4445,8 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         else => null,
     };
     if (valid_signature) |matches| {
-        if (!matches) return error.SqlUndefinedFunction;
-        return;
+        if (!matches) return .unknown;
+        return .valid;
     }
     const valid = switch (function) {
         .sha224, .sha256, .sha384, .sha512 => unreachable,
@@ -4453,7 +4502,8 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         .coalesce, .greatest, .least => count > 0,
         .concat => count > 0,
     };
-    if (!valid) return if (function == .soundex or function == .difference or function == .convert_from or function == .convert_to or function == .encode or function == .decode or function == .date_bin or clockFunction(function) != null or arrayCompatibleFunction(function) or function == .uuid_extract_version or function == .uuid_extract_timestamp or function == .gen_random_uuid or function == .uuidv7 or function == .starts_with or function == .md5 or function == .jsonb_exists_any or function == .jsonb_exists_all or function == .jsonb_array_length or function == .initcap or function == .jsonb_extract_path or function == .jsonb_extract_path_text) error.SqlUndefinedFunction else error.InvalidSqlParameters;
+    if (!valid) return if (function == .soundex or function == .difference or function == .convert_from or function == .convert_to or function == .encode or function == .decode or function == .date_bin or clockFunction(function) != null or arrayCompatibleFunction(function) or function == .uuid_extract_version or function == .uuid_extract_timestamp or function == .gen_random_uuid or function == .uuidv7 or function == .starts_with or function == .md5 or function == .jsonb_exists_any or function == .jsonb_exists_all or function == .jsonb_array_length or function == .initcap or function == .jsonb_extract_path or function == .jsonb_extract_path_text) .unknown else .invalid;
+    return .valid;
 }
 
 const Binder = struct {
@@ -4472,7 +4522,7 @@ const Binder = struct {
     uses_nested_effects: bool = false,
     uses_nested_ordered_effects: bool = false,
     sequence_references: std.AutoHashMapUnmanaged(u32, @import("sequence_effects.zig").Reference) = .empty,
-    translations: std.AutoHashMapUnmanaged(u32, *const TextTranslation) = .empty,
+    translations: ConstantMap(TextTranslation) = .empty,
     dependencies: std.ArrayList(u32) = .empty,
     parameters: [1024]Type = @splat(.{}),
     enum_inputs: bool = false,

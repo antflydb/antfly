@@ -260,7 +260,7 @@ fn native(x: Access, q: engine.Query) !engine.Terms {
         req.opts.relational_query.?.tenant_vector = filter;
         digest = filter.digest();
     }
-    if (x.filter) |f| try @import("../../http_server.zig").injectRowFilterIntoScanRequest(x.a, &req, f);
+    if (x.filter) |f| try @import("antfly_source_root").antfly_sources.http_server.injectRowFilterIntoScanRequest(x.a, &req, f);
     const source = x.server.table_reads orelse return error.ReadUnavailable;
     const view = (try source.openRelationalRead(x.a, x.table.physical_name, req.from, req.to, req.opts, .read_index)) orelse return error.SqlStatementReadUnavailable;
     defer view.deinit();

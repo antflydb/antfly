@@ -24,7 +24,7 @@ pub const Binding = struct {
 
     pub fn open(
         a: std.mem.Allocator,
-        config: @import("../api/http_server.zig").ApiHttpServerConfig,
+        config: @import("antfly_source_root").antfly_sources.http_server.ApiHttpServerConfig,
         override: ?retention.Store,
     ) !Binding {
         const wire = config.pgwire orelse if (config.node_config) |node| node.pgwire else null;

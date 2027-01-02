@@ -499,7 +499,7 @@ fn publishRuntimeStatusRefreshForTest(
     defer result.deinit();
     try std.testing.expect(!result.hasRejectedTables());
 }
-const http_server = @import("http_server.zig");
+const http_server = @import("antfly_source_root").antfly_sources.http_server;
 const http_client = @import("http_client.zig");
 const http_common = @import("../raft/transport/http_common.zig");
 const std_http_listener = @import("../raft/transport/std_http_listener.zig");

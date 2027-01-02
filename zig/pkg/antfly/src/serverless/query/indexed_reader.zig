@@ -36,10 +36,7 @@ pub const ScoredDoc = struct {
     distance: ?f32 = null,
 };
 
-const ScoredDocValue = struct {
-    score: u32,
-    distance: ?f32 = null,
-};
+const ranking = @import("top_docs.zig");
 
 pub const ScoredCluster = struct {
     cluster_index: usize,
@@ -384,15 +381,6 @@ fn searchSparseAlloc(alloc: Allocator, session: *runtime_mod.QuerySession, req: 
     return try searchSparseArtifactAlloc(alloc, session, sparse_index, req);
 }
 
-fn searchHybridAlloc(alloc: Allocator, session: *runtime_mod.QuerySession, req: query_request.QueryRequest, stats: *SearchExecutionStats) ![]ScoredDoc {
-    return try searchHybridAllocResolved(alloc, session, req, .{
-        .mode = .hybrid,
-        .use_text = std.mem.trim(u8, req.text, &std.ascii.whitespace).len != 0,
-        .use_vector = req.vector != null and req.vector.?.len != 0,
-        .use_sparse = req.sparse != null and req.sparse.?.len != 0,
-    }, stats);
-}
-
 fn searchHybridAllocResolved(
     alloc: Allocator,
     session: *runtime_mod.QuerySession,
@@ -403,20 +391,22 @@ fn searchHybridAllocResolved(
     var merged = std.StringArrayHashMapUnmanaged(f32).empty;
     defer freeScoreMap(alloc, &merged);
 
+    // Fusion needs each lane's prefix, including hits before the page.
+    // Only the merged order can consume the offset. RRF ranks start at one.
+    var lane = req;
+    lane.offset = 0;
+    lane.limit = if (req.limit == 0) 0 else req.offset +| req.limit;
     if (lanes.use_text) {
-        const text_hits = try searchTextAlloc(alloc, session, req);
-        defer freeScoredDocs(alloc, text_hits);
-        try fuseHitsAlloc(alloc, &merged, text_hits, req.text_weight, req.fusion_strategy);
+        const text_hits = try searchTextAlloc(alloc, session, lane);
+        try fuseOwnedHits(alloc, &merged, text_hits, req.text_weight, req.fusion_strategy);
     }
     if (lanes.use_vector) {
-        const vector_hits = try searchVectorAlloc(alloc, session, req, stats);
-        defer freeScoredDocs(alloc, vector_hits);
-        try fuseHitsAlloc(alloc, &merged, vector_hits, req.vector_weight, req.fusion_strategy);
+        const vector_hits = try searchVectorAlloc(alloc, session, lane, stats);
+        try fuseOwnedHits(alloc, &merged, vector_hits, req.vector_weight, req.fusion_strategy);
     }
     if (lanes.use_sparse) {
-        const sparse_hits = try searchSparseAlloc(alloc, session, req);
-        defer freeScoredDocs(alloc, sparse_hits);
-        try fuseHitsAlloc(alloc, &merged, sparse_hits, req.sparse_weight, req.fusion_strategy);
+        const sparse_hits = try searchSparseAlloc(alloc, session, lane);
+        try fuseOwnedHits(alloc, &merged, sparse_hits, req.sparse_weight, req.fusion_strategy);
     }
 
     return try ownedScoredDocsFromFloatMap(alloc, merged, req.offset, req.limit);
@@ -933,9 +923,9 @@ fn searchVectorSegmentAlloc(
     const shortlist_count = if (normalizedSearchEffort(req.search_effort) == 1) candidates.items.len else vectorShortlistCount(candidates.items.len, probes, req.limit, req.offset, vector_segment.shortlist_multiplier);
     stats.actual_shortlist_count = shortlist_count;
 
-    var scored = std.ArrayListUnmanaged(ScoredDoc).empty;
+    // The decoded blocks stay pinned until the selected IDs are copied.
+    var scored: ranking.TopDocs = .{ .capacity = needed };
     defer scored.deinit(alloc);
-    errdefer freeOwnedScoredDocItems(alloc, scored.items);
     var exact_blocks = try alloc.alloc(?[]vector_segment_mod.Entry, vector_segment.clusters.len);
     defer {
         for (exact_blocks) |maybe_block| {
@@ -950,7 +940,7 @@ fn searchVectorSegmentAlloc(
 
     for (candidates.items[0..shortlist_count], 0..) |candidate, candidate_index| {
         if (candidate_index % 64 == 0) try cancellation.check();
-        if (normalizedSearchEffort(req.search_effort) != 1 and optimisticScoreCannotBeatFloor(candidate, vector_segment.metric, scored.items, needed)) break;
+        if (normalizedSearchEffort(req.search_effort) != 1 and optimisticScoreCannotBeatFloor(candidate, vector_segment.metric, scored.items.items, needed)) break;
         if (exact_blocks[candidate.cluster_index] == null) {
             const cluster = vector_segment.clusters[candidate.cluster_index];
             exact_blocks[candidate.cluster_index] = try vector_segment_mod.decodeExactEntriesAlloc(
@@ -963,20 +953,12 @@ fn searchVectorSegmentAlloc(
         const block = exact_blocks[candidate.cluster_index].?;
         const entry = block[candidate.local_index];
         const similarity = similarityForQuery(effective_query, query_measure, entry.vector, vector_segment.metric);
-        if (similarity <= 0) continue;
+        if (!(similarity > 0)) continue;
         const distance = vector_types.distanceToQuery(effective_query, query_measure, entry.vector, vector_segment.metric);
         stats.exact_rerank_count += 1;
-        try appendOwnedScoredDocAlloc(
-            alloc,
-            &scored,
-            entry.doc_id,
-            @intFromFloat(similarity * 1000.0),
-            distance,
-        );
-        stable_sort.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
-        trimScoredDocsToNeeded(alloc, &scored, needed);
+        try scored.add(alloc, .{ .doc_id = entry.doc_id, .score = scoreFromSimilarity(similarity), .distance = distance });
     }
-    return try clipScoredDocsAlloc(alloc, scored.items, req.offset, req.limit, req.min_score);
+    return copyRankedPage(alloc, scored.sorted(), req.offset, req.limit, req.min_score);
 }
 
 pub fn searchVectorSegmentDocIdsAlloc(
@@ -1165,11 +1147,10 @@ fn searchVectorArtifactAlloc(
     const shortlist_count = if (normalizedSearchEffort(req.search_effort) == 1) candidates.items.len else vectorShortlistCount(candidates.items.len, probes, req.limit, req.offset, header.shortlist_multiplier);
     stats.actual_shortlist_count = shortlist_count;
 
-    var scored = std.ArrayListUnmanaged(ScoredDoc).empty;
-    defer {
-        for (scored.items) |hit| alloc.free(hit.doc_id);
-        scored.deinit(alloc);
-    }
+    // The same document can appear in multiple artifact blocks. Count
+    // distinct winners before the floor becomes eligible for pruning.
+    var scored: ranking.OwnedTopDocs = .{ .capacity = needed, .max_id_bytes = std.math.maxInt(usize) };
+    defer scored.deinit(alloc);
     var exact_blocks = try alloc.alloc(?[]vector_segment_mod.Entry, clusters.len);
     defer {
         for (exact_blocks) |maybe_block| {
@@ -1184,7 +1165,7 @@ fn searchVectorArtifactAlloc(
 
     for (candidates.items[0..shortlist_count], 0..) |candidate, candidate_index| {
         if (candidate_index % 64 == 0) try session.checkCancellation();
-        if (normalizedSearchEffort(req.search_effort) != 1 and optimisticScoreCannotBeatFloor(candidate, header.metric, scored.items, needed)) break;
+        if (normalizedSearchEffort(req.search_effort) != 1 and optimisticScoreCannotBeatFloor(candidate, header.metric, scored.rows.items, needed)) break;
         if (exact_blocks[candidate.cluster_index] == null) {
             const cluster = clusters[candidate.cluster_index];
             const exact_block_id = try vectorBlockIdAlloc(alloc, .exact, candidate.cluster_index);
@@ -1201,36 +1182,15 @@ fn searchVectorArtifactAlloc(
         const block = exact_blocks[candidate.cluster_index].?;
         const entry = block[candidate.local_index];
         const similarity = similarityForQuery(effective_query, query_measure, entry.vector, header.metric);
-        if (similarity <= 0) continue;
+        if (!(similarity > 0)) continue;
         const distance = vector_types.distanceToQuery(effective_query, query_measure, entry.vector, header.metric);
         stats.exact_rerank_count += 1;
-        try appendOwnedScoredDocAlloc(
-            alloc,
-            &scored,
-            entry.doc_id,
-            @intFromFloat(similarity * 1000.0),
-            distance,
-        );
-        stable_sort.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
-        trimScoredDocsToNeeded(alloc, &scored, needed);
+        try scored.add(alloc, .{ .doc_id = entry.doc_id, .score = scoreFromSimilarity(similarity), .distance = distance });
     }
-    var merged = std.StringArrayHashMapUnmanaged(ScoredDocValue).empty;
-    defer freeScoredDocValueMap(alloc, &merged);
-    for (scored.items) |hit| {
-        if (merged.getPtr(hit.doc_id)) |existing| {
-            if (hit.score > existing.score) {
-                existing.* = .{ .score = hit.score, .distance = hit.distance };
-            }
-            continue;
-        }
-        try merged.ensureUnusedCapacity(alloc, 1);
-        const owned_doc_id = try alloc.dupe(u8, hit.doc_id);
-        merged.putAssumeCapacityNoClobber(owned_doc_id, .{ .score = hit.score, .distance = hit.distance });
-    }
-    const merged_owned = try ownedScoredDocsFromValueMap(alloc, merged, 0, merged.count());
-    errdefer freeScoredDocs(alloc, merged_owned);
-    const clipped = try clipScoredDocsAlloc(alloc, merged_owned, req.offset, req.limit, req.min_score);
-    alloc.free(merged_owned);
+    stable_sort.sort(ScoredDoc, scored.rows.items, {}, lessScoredDoc);
+    const clipped = try clipScoredDocsAlloc(alloc, scored.rows.items, req.offset, req.limit, req.min_score);
+    // clipScoredDocsAlloc freed skipped IDs and transferred the winners.
+    scored.rows.clearRetainingCapacity();
     return clipped;
 }
 
@@ -1587,56 +1547,45 @@ fn optimisticScoreCannotBeatFloor(
 ) bool {
     if (needed == 0 or scored.len < needed) return false;
     const optimistic_distance = if (metric == .inner_product) candidate.distance - candidate.error_bound else @max(@as(f32, 0), candidate.distance - candidate.error_bound);
-    return scoreFromSimilarity(vector_types.similarityFromDistance(optimistic_distance, metric)) < scored[needed - 1].score;
+    return scoreFromSimilarity(vector_types.similarityFromDistance(optimistic_distance, metric)) < scored[0].score;
 }
 
 pub fn scoreFromSimilarity(similarity: f32) u32 {
-    if (similarity <= 0) return 0;
+    if (!(similarity > 0)) return 0;
     const scaled = similarity * 1000.0;
     // maxInt(u32) rounds up in f32; clamp before converting that endpoint.
     if (scaled >= @as(f32, @floatFromInt(std.math.maxInt(u32)))) return std.math.maxInt(u32);
     return @intFromFloat(scaled);
 }
 
-fn trimScoredDocsToNeeded(alloc: Allocator, scored: *std.ArrayListUnmanaged(ScoredDoc), needed: usize) void {
-    if (needed == 0 or scored.items.len <= needed) return;
-    for (scored.items[needed..]) |*entry| {
-        alloc.free(entry.doc_id);
-    }
-    scored.shrinkRetainingCapacity(needed);
-}
-
 const reciprocal_rank_k: f32 = 60.0;
 
-fn fuseHitsAlloc(
+/// Consume a lane even on error. The map keeps the first occurrence of
+/// each owned ID, so deep prefixes do not need a second copy of every ID.
+fn fuseOwnedHits(
     alloc: Allocator,
     merged: *std.StringArrayHashMapUnmanaged(f32),
-    hits: []const ScoredDoc,
+    hits: []ScoredDoc,
     weight: f32,
     strategy: query_request.QueryFusionStrategy,
 ) !void {
-    if (weight <= 0 or hits.len == 0) return;
+    if (!(weight > 0)) return freeScoredDocs(alloc, hits);
+    defer alloc.free(hits);
     for (hits, 0..) |hit, rank| {
+        errdefer freeOwnedScoredDocItems(alloc, hits[rank..]);
         const contribution = switch (strategy) {
             .weighted_rrf => weight / (reciprocal_rank_k + @as(f32, @floatFromInt(rank + 1))),
             .weighted_sum => weight * @as(f32, @floatFromInt(hit.score)),
         };
-        if (merged.getPtr(hit.doc_id)) |existing| {
-            existing.* += contribution;
-            continue;
-        }
-        try merged.ensureUnusedCapacity(alloc, 1);
-        const owned_doc_id = try alloc.dupe(u8, hit.doc_id);
-        merged.putAssumeCapacityNoClobber(owned_doc_id, contribution);
+        const entry = try merged.getOrPut(alloc, hit.doc_id);
+        if (entry.found_existing) {
+            entry.value_ptr.* += contribution;
+            alloc.free(hit.doc_id);
+        } else entry.value_ptr.* = contribution;
     }
 }
 
 fn freeScoreMap(alloc: Allocator, merged: *std.StringArrayHashMapUnmanaged(f32)) void {
-    for (merged.keys()) |key| alloc.free(key);
-    merged.deinit(alloc);
-}
-
-fn freeScoredDocValueMap(alloc: Allocator, merged: *std.StringArrayHashMapUnmanaged(ScoredDocValue)) void {
     for (merged.keys()) |key| alloc.free(key);
     merged.deinit(alloc);
 }
@@ -1647,49 +1596,50 @@ fn ownedScoredDocsFromFloatMap(
     offset: usize,
     limit: usize,
 ) ![]ScoredDoc {
-    var scored = try alloc.alloc(ScoredDoc, merged.count());
-    errdefer alloc.free(scored);
-    var initialized: usize = 0;
-    errdefer {
-        for (scored[0..initialized]) |hit| alloc.free(hit.doc_id);
+    if (limit == 0 or offset >= merged.count()) return alloc.alloc(ScoredDoc, 0);
+    // A complete response needs every ID. Build and sort the final slice
+    // directly so a full page does not require a second allocation or copy.
+    if (offset == 0 and limit >= merged.count()) {
+        const out = try alloc.alloc(ScoredDoc, merged.count());
+        var initialized: usize = 0;
+        errdefer {
+            freeOwnedScoredDocItems(alloc, out[0..initialized]);
+            alloc.free(out);
+        }
+        for (merged.keys(), merged.values(), out) |doc_id, score, *hit| {
+            hit.* = .{ .doc_id = try alloc.dupe(u8, doc_id), .score = scoreFromSimilarity(score) };
+            initialized += 1;
+        }
+        stable_sort.sort(ScoredDoc, out, {}, lessScoredDoc);
+        return out;
     }
-    for (merged.keys(), merged.values(), 0..) |doc_id, score, idx| {
-        const scaled = @min(score * 1_000.0, @as(f32, @floatFromInt(std.math.maxInt(u32))));
-        scored[idx] = .{
-            .doc_id = try alloc.dupe(u8, doc_id),
-            .score = @intFromFloat(scaled),
-        };
-        initialized += 1;
+    const window = boundedRequestedCount(merged.count(), offset, limit);
+    var selected: ranking.TopDocs = .{ .capacity = window };
+    defer selected.deinit(alloc);
+    try selected.items.ensureTotalCapacityPrecise(alloc, window);
+    for (merged.keys(), merged.values()) |doc_id, score| {
+        const hit: ScoredDoc = .{ .doc_id = doc_id, .score = scoreFromSimilarity(score) };
+        if (window == merged.count()) selected.items.appendAssumeCapacity(hit) else try selected.add(alloc, hit);
     }
-    stable_sort.sort(ScoredDoc, scored, {}, lessScoredDoc);
-    const out = try clipScoredDocsAlloc(alloc, scored, offset, limit, 0);
-    alloc.free(scored);
-    return out;
+    return copyRankedPage(alloc, selected.sorted(), offset, limit, 0);
 }
 
-fn ownedScoredDocsFromValueMap(
-    alloc: Allocator,
-    merged: std.StringArrayHashMapUnmanaged(ScoredDocValue),
-    offset: usize,
-    limit: usize,
-) ![]ScoredDoc {
-    var scored = try alloc.alloc(ScoredDoc, merged.count());
-    errdefer alloc.free(scored);
+/// The map or pinned blocks own every input ID through this call.
+fn copyRankedPage(alloc: Allocator, sorted: []const ScoredDoc, offset: usize, limit: usize, min_score: u32) ![]ScoredDoc {
+    const start = @min(offset, sorted.len);
+    var end = @min(sorted.len, start +| limit);
+    while (end > start and sorted[end - 1].score < min_score) end -= 1;
+    const out = try alloc.alloc(ScoredDoc, end - start);
     var initialized: usize = 0;
     errdefer {
-        for (scored[0..initialized]) |hit| alloc.free(hit.doc_id);
+        freeOwnedScoredDocItems(alloc, out[0..initialized]);
+        alloc.free(out);
     }
-    for (merged.keys(), merged.values(), 0..) |doc_id, value, idx| {
-        scored[idx] = .{
-            .doc_id = try alloc.dupe(u8, doc_id),
-            .score = value.score,
-            .distance = value.distance,
-        };
+    for (sorted[start..end], out) |hit, *dest| {
+        dest.* = hit;
+        dest.doc_id = try alloc.dupe(u8, hit.doc_id);
         initialized += 1;
     }
-    stable_sort.sort(ScoredDoc, scored, {}, lessScoredDoc);
-    const out = try clipScoredDocsAlloc(alloc, scored, offset, limit, 0);
-    alloc.free(scored);
     return out;
 }
 
@@ -1756,33 +1706,66 @@ pub fn freeScoredDocs(alloc: Allocator, hits: []ScoredDoc) void {
     alloc.free(hits);
 }
 
+test "serverless similarity scoring handles non-finite values and the u32 rounding boundary" {
+    try std.testing.expectEqual(0, scoreFromSimilarity(std.math.nan(f32)));
+    try std.testing.expectEqual(0, scoreFromSimilarity(-std.math.inf(f32)));
+    try std.testing.expectEqual(500, scoreFromSimilarity(0.5));
+    try std.testing.expectEqual(std.math.maxInt(u32), scoreFromSimilarity(4294967.5));
+    try std.testing.expectEqual(std.math.maxInt(u32), scoreFromSimilarity(std.math.inf(f32)));
+}
+
 test "serverless indexed reader merges duplicate vector doc hits by best score" {
     const alloc = std.testing.allocator;
-    var merged = std.StringArrayHashMapUnmanaged(ScoredDocValue).empty;
-    defer freeScoredDocValueMap(alloc, &merged);
+    var selected: ranking.OwnedTopDocs = .{ .capacity = 2, .max_id_bytes = 32 };
+    defer selected.deinit(alloc);
+    try selected.add(alloc, .{ .doc_id = "doc-a", .score = 400, .distance = 0.6 });
+    try selected.add(alloc, .{ .doc_id = "doc-a", .score = 900, .distance = 0.1 });
+    try selected.add(alloc, .{ .doc_id = "doc-a", .score = 899, .distance = 0.101 });
+    try selected.add(alloc, .{ .doc_id = "doc-b", .score = 700, .distance = 0.3 });
+    stable_sort.sort(ScoredDoc, selected.rows.items, {}, lessScoredDoc);
+    try std.testing.expectEqual(2, selected.rows.items.len);
+    try std.testing.expectEqualStrings("doc-a", selected.rows.items[0].doc_id);
+    try std.testing.expectEqualStrings("doc-b", selected.rows.items[1].doc_id);
+    try std.testing.expectEqual(@as(?f32, 0.1), selected.rows.items[0].distance);
+}
 
-    {
-        const gop = try merged.getOrPut(alloc, "doc-a");
-        gop.key_ptr.* = try alloc.dupe(u8, "doc-a");
-        gop.value_ptr.* = .{ .score = 400, .distance = 0.6 };
+test "serverless hybrid pages select by score then ID before copying only the visible page" {
+    const alloc = std.testing.allocator;
+    var merged = std.StringArrayHashMapUnmanaged(f32).empty;
+    defer merged.deinit(alloc);
+    try merged.put(alloc, "z", 3);
+    try merged.put(alloc, "b", 1);
+    try merged.put(alloc, "a", 1);
+    try merged.put(alloc, "c", 1);
+    try merged.put(alloc, "big", std.math.floatMax(f32));
+    for ([_]usize{ 0, 1, 2, 5, std.math.maxInt(usize) }) |offset| {
+        for ([_]usize{ 0, 1, 3, 5, std.math.maxInt(usize) }) |limit| {
+            const page = try ownedScoredDocsFromFloatMap(alloc, merged, offset, limit);
+            defer freeScoredDocs(alloc, page);
+            const ids = [_][]const u8{ "big", "z", "a", "b", "c" };
+            const start = @min(ids.len, offset);
+            const expected = ids[start..@min(ids.len, start +| limit)];
+            try std.testing.expectEqual(expected.len, page.len);
+            for (page, expected) |hit, id| try std.testing.expectEqualStrings(id, hit.doc_id);
+        }
     }
-    {
-        const gop = try merged.getOrPut(alloc, "doc-a");
-        try std.testing.expect(gop.found_existing);
-        if (900 > gop.value_ptr.score) gop.value_ptr.* = .{ .score = 900, .distance = 0.1 };
-    }
-    {
-        const gop = try merged.getOrPut(alloc, "doc-b");
-        gop.key_ptr.* = try alloc.dupe(u8, "doc-b");
-        gop.value_ptr.* = .{ .score = 700, .distance = 0.3 };
-    }
+}
 
-    const merged_owned = try ownedScoredDocsFromValueMap(alloc, merged, 0, merged.count());
-    defer freeScoredDocs(alloc, merged_owned);
-    try std.testing.expectEqual(@as(usize, 2), merged_owned.len);
-    try std.testing.expectEqualStrings("doc-a", merged_owned[0].doc_id);
-    try std.testing.expectEqual(@as(u32, 900), merged_owned[0].score);
-    try std.testing.expectEqual(@as(?f32, 0.1), merged_owned[0].distance);
+test "serverless full and bounded pages release partially copied IDs on allocation failure" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            var scores = std.StringArrayHashMapUnmanaged(f32).empty;
+            defer scores.deinit(a);
+            for ([_][]const u8{ "c", "b", "a", "d" }) |id| try scores.put(a, id, 1);
+            for ([_]usize{ 2, 4 }) |limit| {
+                const page = try ownedScoredDocsFromFloatMap(a, scores, 0, limit);
+                defer freeScoredDocs(a, page);
+                try std.testing.expectEqual(limit, page.len);
+                try std.testing.expectEqualStrings("a", page[0].doc_id);
+            }
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 fn accumulateAnyTerms(
@@ -2097,11 +2080,19 @@ test "serverless indexed reader owned results clean up every allocation failure"
 
             var merged = std.StringArrayHashMapUnmanaged(f32).empty;
             defer freeScoreMap(alloc, &merged);
-            try fuseHitsAlloc(alloc, &merged, &.{
+            const lane = try copyRankedPage(alloc, &.{
                 .{ .doc_id = "doc-a", .score = 10 },
                 .{ .doc_id = "doc-a", .score = 9 },
                 .{ .doc_id = "doc-b", .score = 8 },
-            }, 1.0, .weighted_rrf);
+                .{ .doc_id = "doc-c", .score = 7 },
+                .{ .doc_id = "doc-d", .score = 6 },
+                .{ .doc_id = "doc-e", .score = 5 },
+                .{ .doc_id = "doc-f", .score = 4 },
+                .{ .doc_id = "doc-g", .score = 3 },
+                .{ .doc_id = "doc-h", .score = 2 },
+                .{ .doc_id = "doc-i", .score = 1 },
+            }, 0, 10, 0);
+            try fuseOwnedHits(alloc, &merged, lane, 1.0, .weighted_rrf);
         }
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
@@ -2398,23 +2389,82 @@ test "indexed reader scores sparse segment by weighted postings" {
     try std.testing.expectEqualStrings("doc-a", hits[0].doc_id);
 }
 
+test "hybrid applies the offset once and preserves absolute ranks across paged indexes" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/hybrid", .{tmp.sub_path});
+    defer a.free(path);
+    var fs = try @import("../artifacts/fs_store.zig").FsStore.init(a, path);
+    var store = fs.artifactStore();
+    defer store.deinit();
+    const PageStore = @import("../graph_segment/page_store.zig").PageStore;
+    var reads: u64 = 16 * 1024 * 1024;
+    var writes: u64 = 16 * 1024 * 1024;
+    var pages = PageStore{ .domain = PageStore.namespaceDomain("docs"), .attempt = @splat(1), .artifacts = &store, .remaining_read_bytes = &reads, .remaining_write_bytes = &writes };
+    const builder = @import("../build/builder.zig");
+    const docs = [_]materializer_mod.Document{
+        .{ .doc_id = @constCast("a"), .body = @constCast("{\"text\":\"alpha alpha\",\"sparse_embedding\":{\"alpha\":2}}"), .last_lsn = 1, .last_timestamp_ns = 1 },
+        .{ .doc_id = @constCast("b"), .body = @constCast("{\"text\":\"alpha\",\"sparse_embedding\":{\"alpha\":1}}"), .last_lsn = 2, .last_timestamp_ns = 2 },
+    };
+    var text = try builder.allocTextSegmentAlloc(a, &docs, .{ .name = @constCast("fts"), .config_json = @constCast("{}") }, null);
+    defer text.deinit(a);
+    var sparse = (try builder.allocSparseSegmentAlloc(a, &docs, .{ .index_name = "sparse", .document_source = .sparse_embedding }, null)).?;
+    defer sparse.deinit(a);
+    const text_ref = try @import("../text_segment/paged.zig").publishAlloc(a, &pages, null, text, &.{});
+    defer builder.freeArtifactRef(a, text_ref);
+    const sparse_ref = try @import("../sparse_segment/paged.zig").publishAlloc(a, &pages, null, sparse, &.{}, "sparse", @splat(1));
+    defer builder.freeArtifactRef(a, sparse_ref);
+    var refs = [_]@import("../manifest/mod.zig").ArtifactRef{ text_ref, sparse_ref };
+    var session = runtime_mod.QuerySession{ .alloc = a, .artifacts = &store, .owns_manifest = false, .manifest = .{ .namespace = "docs", .version = 1, .built_at_ns = 1, .wal_start_lsn = 1, .wal_end_lsn = 2, .stats = .{ .document_count = 2 }, .artifacts = &refs } };
+    const terms = [_]query_request.SparseTermWeight{.{ .term = @constCast("alpha"), .weight = 1 }};
+    const lanes: ResolvedSearchLanes = .{ .mode = .hybrid, .use_text = true, .use_sparse = true, .use_vector = false };
+    var stats: SearchExecutionStats = .{};
+    for ([_]query_request.QueryFusionStrategy{ .weighted_rrf, .weighted_sum }) |strategy| {
+        // Keep ranks one and two distinct after converting RRF to integer scores.
+        var req = query_request.QueryRequest{
+            .mode = .hybrid,
+            .text = @constCast("alpha"),
+            .sparse = @constCast(&terms),
+            .fusion_strategy = strategy,
+            .text_weight = 10,
+            .sparse_weight = 10,
+            .limit = 2,
+        };
+        const full = try searchHybridAllocResolved(a, &session, req, lanes, &stats);
+        defer freeScoredDocs(a, full);
+        try std.testing.expectEqual(2, full.len);
+        try std.testing.expect(full[0].score > full[1].score);
+        req.limit = 1;
+        req.offset = 1;
+        const second = try searchHybridAllocResolved(a, &session, req, lanes, &stats);
+        defer freeScoredDocs(a, second);
+        try std.testing.expectEqual(1, second.len);
+        try std.testing.expectEqualStrings(full[1].doc_id, second[0].doc_id);
+        try std.testing.expectEqual(full[1].score, second[0].score);
+        req.offset = std.math.maxInt(usize);
+        const past_end = try searchHybridAllocResolved(a, &session, req, lanes, &stats);
+        defer freeScoredDocs(a, past_end);
+        try std.testing.expectEqual(0, past_end.len);
+    }
+}
+
 test "indexed reader hybrid mode merges text and vector hits" {
     const alloc = std.testing.allocator;
     var merged = std.StringArrayHashMapUnmanaged(f32).empty;
     defer freeScoreMap(alloc, &merged);
-    const text_hits = try alloc.dupe(ScoredDoc, &.{
+    const text_hits = try copyRankedPage(alloc, &.{
         .{ .doc_id = "doc-a", .score = 300 },
         .{ .doc_id = "doc-b", .score = 200 },
-    });
-    defer alloc.free(text_hits);
-    const vector_hits = try alloc.dupe(ScoredDoc, &.{
+    }, 0, 2, 0);
+    const id = text_hits[0].doc_id.ptr;
+    try fuseOwnedHits(alloc, &merged, text_hits, 1.0, .weighted_rrf);
+    const vector_hits = try copyRankedPage(alloc, &.{
         .{ .doc_id = "doc-b", .score = 900 },
         .{ .doc_id = "doc-a", .score = 100 },
-    });
-    defer alloc.free(vector_hits);
-
-    try fuseHitsAlloc(alloc, &merged, text_hits, 1.0, .weighted_rrf);
-    try fuseHitsAlloc(alloc, &merged, vector_hits, 8.0, .weighted_rrf);
+    }, 0, 2, 0);
+    try fuseOwnedHits(alloc, &merged, vector_hits, 8.0, .weighted_rrf);
+    try std.testing.expect(merged.keys()[0].ptr == id);
 
     const hits = try ownedScoredDocsFromFloatMap(alloc, merged, 0, 10);
     defer freeScoredDocs(alloc, hits);
@@ -2481,8 +2531,8 @@ test "search effort controls serverless vector probe count" {
 
 test "optimistic bound pruning rejects hopeless candidates once floor exists" {
     const scored = [_]ScoredDoc{
-        .{ .doc_id = "doc-a", .score = 800 },
         .{ .doc_id = "doc-b", .score = 700 },
+        .{ .doc_id = "doc-a", .score = 800 },
     };
     try std.testing.expect(optimisticScoreCannotBeatFloor(.{
         .cluster_index = 0,
@@ -2502,18 +2552,15 @@ test "hybrid weighted sum favors higher raw modality score" {
     const alloc = std.testing.allocator;
     var merged = std.StringArrayHashMapUnmanaged(f32).empty;
     defer freeScoreMap(alloc, &merged);
-    const text_hits = try alloc.dupe(ScoredDoc, &.{
+    const text_hits = try copyRankedPage(alloc, &.{
         .{ .doc_id = "doc-a", .score = 5000 },
         .{ .doc_id = "doc-b", .score = 100 },
-    });
-    defer alloc.free(text_hits);
-    const vector_hits = try alloc.dupe(ScoredDoc, &.{
+    }, 0, 2, 0);
+    try fuseOwnedHits(alloc, &merged, text_hits, 1.0, .weighted_sum);
+    const vector_hits = try copyRankedPage(alloc, &.{
         .{ .doc_id = "doc-b", .score = 3000 },
-    });
-    defer alloc.free(vector_hits);
-
-    try fuseHitsAlloc(alloc, &merged, text_hits, 1.0, .weighted_sum);
-    try fuseHitsAlloc(alloc, &merged, vector_hits, 0.25, .weighted_sum);
+    }, 0, 1, 0);
+    try fuseOwnedHits(alloc, &merged, vector_hits, 0.25, .weighted_sum);
     const hits = try ownedScoredDocsFromFloatMap(alloc, merged, 0, 10);
     defer freeScoredDocs(alloc, hits);
     try std.testing.expectEqualStrings("doc-a", hits[0].doc_id);
@@ -2544,15 +2591,27 @@ test "serverless full effort reranks every quantized candidate and matches brute
     var oracle = std.ArrayList(ScoredDoc).empty;
     defer oracle.deinit(a);
     for (segment.entries) |entry| {
-        const similarity = similarityForQuery(normalized, measure, entry.vector, .cosine);
+        // Exact blocks persist f16 components. Round the original inputs
+        // independently of the decoder before comparing close neighbors.
+        var stored: [dims]f32 = undefined;
+        for (entry.vector, &stored) |src, *dst| dst.* = @floatCast(@as(f16, @floatCast(src)));
+        const similarity = similarityForQuery(normalized, measure, &stored, .cosine);
         if (similarity <= 0) continue;
-        try oracle.append(a, .{ .doc_id = entry.doc_id, .score = scoreFromSimilarity(similarity), .distance = vector_types.distanceToQuery(normalized, measure, entry.vector, .cosine) });
+        try oracle.append(a, .{ .doc_id = entry.doc_id, .score = scoreFromSimilarity(similarity), .distance = vector_types.distanceToQuery(normalized, measure, &stored, .cosine) });
     }
     std.mem.sort(ScoredDoc, oracle.items, {}, lessScoredDoc);
-    var stats: SearchExecutionStats = .{};
-    const hits = try searchVectorSegmentDocIdsAlloc(a, segment, &query, 0, 10, 0, 1, 1, &stats);
-    defer freeScoredDocs(a, hits);
-    try std.testing.expectEqual(@as(usize, 512), stats.quantized_candidate_count);
-    try std.testing.expectEqual(oracle.items.len, stats.exact_rerank_count);
-    for (hits, oracle.items[0..hits.len]) |actual, expected| try std.testing.expectEqualStrings(expected.doc_id, actual.doc_id);
+    for ([_]usize{ 0, 10, 97, 512 }, [_]usize{ 10, 100, 512, 1 }) |offset, limit| {
+        var stats: SearchExecutionStats = .{};
+        const hits = try searchVectorSegmentDocIdsAlloc(a, segment, &query, offset, limit, 0, 1, 1, &stats);
+        defer freeScoredDocs(a, hits);
+        try std.testing.expectEqual(@as(usize, 512), stats.quantized_candidate_count);
+        try std.testing.expectEqual(oracle.items.len, stats.exact_rerank_count);
+        const start = @min(offset, oracle.items.len);
+        const page = oracle.items[start..@min(start + limit, oracle.items.len)];
+        try std.testing.expectEqual(page.len, hits.len);
+        for (hits, page) |actual, expected| {
+            try std.testing.expectEqualStrings(expected.doc_id, actual.doc_id);
+            try std.testing.expectEqual(expected.score, actual.score);
+        }
+    }
 }

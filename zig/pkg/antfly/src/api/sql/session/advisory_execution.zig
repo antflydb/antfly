@@ -346,7 +346,7 @@ pub fn invoke(raw: *anyopaque, a: A, function: effects.Function, args: []const s
         .frame = .{
             .source = store,
             .connection = connection,
-            .principal = @import("../../http_server.zig").transactionPrincipal(root.identity.*) orelse "",
+            .principal = @import("antfly_source_root").antfly_sources.http_server.transactionPrincipal(root.identity.*) orelse "",
             .instance = try root.server.sql_connection_admission.executionInstance(io),
             .fence = fence.*,
             .actor = try @import("../recovery/authorization_recovery.zig").lockActor(root.server, root.identity.*),

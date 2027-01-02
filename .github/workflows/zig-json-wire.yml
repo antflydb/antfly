@@ -11,6 +11,10 @@ on:
       - 'zig/lib/runtime_mp3_probe.zig'
       - 'zig/lib/audio/src/mp3/synthesis.zig'
       - 'zig/lib/audio/src/aacplus/*.zig'
+      - 'scripts/report_zig_archive_costs.py'
+      - 'scripts/test_report_zig_archive_costs.py'
+      - 'scripts/zig_archive_sections.py'
+      - 'zig/pkg/antfly-embedded/src/sql_metadata_probe.zig'
       - 'zig/pkg/antfly-embedded/src/runtime_functions_probe.zig'
       - 'zig/pkg/antfly-embedded/src/common/full_text_projection.zig'
       - 'zig/lib/httpx/src/tls_prefix_root.zig'
@@ -22,6 +26,7 @@ on:
       - 'zig/lib/json/bench/*.zig'
       - 'zig/pkg/antfly-embedded/src/common/stable_sort.zig'
       - 'zig/pkg/antfly-embedded/src/common/string_pointer_map.zig'
+      - 'zig/pkg/antfly-embedded/src/sql/constant_map.zig'
       - 'zig/lib/json/src/record_layout.zig'
       - 'zig/pkg/antfly-client/src/openapi/generated/antfly_client_openapi/*.zig'
       - 'zig/pkg/antfly-server-api/src/openapi/generated/antfly_public_server_openapi/*.zig'
@@ -80,6 +85,8 @@ jobs:
         working-directory: zig
         run: |
           python3 tools/test_analyze_server_size.py
+          (cd ../scripts && python3 -m unittest test_report_zig_archive_costs)
+          python3 tools/measure_runtime_tables.py --sql | tee -a "$GITHUB_STEP_SUMMARY"
           python3 tools/measure_runtime_tables.py | tee -a "$GITHUB_STEP_SUMMARY"
           python3 tools/measure_runtime_tables.py --aacplus | tee -a "$GITHUB_STEP_SUMMARY"
           python3 tools/measure_runtime_tables.py --mp3 | tee -a "$GITHUB_STEP_SUMMARY"

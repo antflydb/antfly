@@ -136,13 +136,30 @@ pub fn shallowLayoutId(comptime T: type) u64 {
 /// varies between compilations, so a field typed with one gives the owner and
 /// its clients different layout ids. Such fields must use a named type.
 fn requireStableFieldTypeName(comptime T: type, comptime field: []const u8, comptime Field: type) void {
-    const name = @typeName(Field);
-    for ([_][]const u8{ "__struct_", "__union_", "__enum_", "__opaque_" }) |marker| {
-        if (std.mem.indexOf(u8, name, marker) != null) @compileError(
-            "native ABI field " ++ @typeName(T) ++ "." ++ field ++ " has anonymous type " ++ name ++
-                "; declare it as a named type so its layout id is stable across compilations",
-        );
+    if (hasAnonymousTypeName(@typeName(Field))) @compileError(
+        "native ABI field " ++ @typeName(T) ++ "." ++ field ++ " has anonymous type " ++ @typeName(Field) ++
+            "; declare it as a named type so its layout id is stable across compilations",
+    );
+}
+
+// Scan each distinct field type once. Function pointers often have long
+// signatures, and most signatures contain none of these generated names.
+fn hasAnonymousTypeName(comptime name: []const u8) bool {
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, name, start, "__")) |pos| {
+        for ([_][]const u8{ "struct_", "union_", "enum_", "opaque_" }) |marker| {
+            if (std.mem.startsWith(u8, name[pos + 2 ..], marker)) return true;
+        }
+        start = pos + 1;
     }
+    return false;
+}
+
+test "anonymous markers anywhere in native signatures remain unstable" {
+    inline for (.{ "a__struct_2", "___union_3", "*const fn (b__enum_1) void", "__other__opaque_4" }) |name| {
+        try std.testing.expect(comptime hasAnonymousTypeName(name));
+    }
+    try std.testing.expect(!comptime hasAnonymousTypeName("a_struct_2__stable"));
 }
 
 fn computeShallowLayoutId(comptime T: type) u64 {

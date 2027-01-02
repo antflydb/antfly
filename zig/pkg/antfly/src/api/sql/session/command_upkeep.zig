@@ -17,7 +17,7 @@
 //! rounds; it neither borrows request memory nor evaluates an abandoned body.
 const std = @import("std");
 const source = @import("command_producer.zig");
-const Server = @import("../../http_server.zig").ApiHttpServer;
+const Server = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer;
 const time = @import("antfly_platform").time;
 const A = std.mem.Allocator;
 pub const concurrency = 8;
