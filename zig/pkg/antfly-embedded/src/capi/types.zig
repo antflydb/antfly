@@ -547,6 +547,7 @@ fn classifyError(err: anyerror) ErrorCode {
         error.IdentityNamespaceMismatch,
         error.InvalidDocIdentity,
         error.InvalidDocIdentityBatch,
+        error.InvalidDocumentMutationRevision,
         error.InvalidInternalUserKey,
         error.InvalidMetadataBatch,
         // Index/enrichment config translation and validation errors (see

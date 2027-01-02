@@ -307,9 +307,38 @@ pub fn normalizeEmbeddedSchema(alloc: Allocator, store: anytype, table_id: u64) 
     defer alloc.free(raw);
     const frame = try store.get(alloc, schema.schema_key);
     defer alloc.free(frame);
+    const updated = try normalizedBinding(alloc, raw, frame, table_id) orelse return;
+    defer alloc.free(updated);
+    try store.putBatch(&.{.{ .key = key, .value = updated }}, &.{});
+}
+
+/// Check the binding before converting the first released mutation record.
+/// Only an exclusively held directory can publish the prepared change.
+pub fn prepareDirectoryUpgrade(alloc: Allocator, store: anytype, table_id: u64) !?[]u8 {
+    const schema = @import("../../../schema.zig");
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    const frame = read.get(schema.schema_key) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => return err,
+    };
+    if (frame.len < 8 or !std.mem.startsWith(u8, frame, "ASCH") or
+        std.mem.readInt(u32, frame[4..8], .little) != schema.released_restore_schema_version) return null;
+    // A second point read can invalidate the first borrowed value.
+    const original = try alloc.dupe(u8, frame);
+    defer alloc.free(original);
+    const raw = read.get(key) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => return err,
+    };
+    return normalizedBinding(alloc, raw, original, table_id);
+}
+
+fn normalizedBinding(alloc: Allocator, raw: []const u8, frame: []const u8, table_id: u64) !?[]u8 {
+    const schema = @import("../../../schema.zig");
     const stored = try schema.deserializeSchema(alloc, frame);
     defer schema.freeSchema(alloc, stored);
-    if (stored.decoded_format_version == schema.storage_format_version) return;
+    if (stored.decoded_format_version == schema.storage_format_version) return null;
     var catalog = try decode(alloc, raw);
     defer catalog.deinit();
     if (catalog.schema_version != stored.version or
@@ -317,12 +346,10 @@ pub fn normalizeEmbeddedSchema(alloc: Allocator, store: anytype, table_id: u64) 
     const canonical = try schema.serializeSchema(alloc, stored);
     defer alloc.free(canonical);
     const expected = digest(canonical);
-    if (std.mem.eql(u8, &catalog.schema_digest, &expected)) return;
+    if (std.mem.eql(u8, &catalog.schema_digest, &expected)) return null;
     if (!std.mem.eql(u8, &catalog.schema_digest, &digest(frame))) return error.InvalidBackupRequest;
     catalog.schema_digest = expected;
-    const updated = try encode(alloc, catalog);
-    defer alloc.free(updated);
-    try store.putBatch(&.{.{ .key = key, .value = updated }}, &.{});
+    return try encode(alloc, catalog);
 }
 
 pub const Update = struct {

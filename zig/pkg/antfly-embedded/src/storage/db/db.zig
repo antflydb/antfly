@@ -887,6 +887,9 @@ pub const OpenOptions = struct {
     /// outside their capture fence. Opening retains the durable replay debt.
     defer_index_backfill_on_open: bool = false,
     lite_query_snapshot: ?LiteQuerySnapshot = null,
+    /// The embedded root and its named directories share this admission
+    /// policy. Replicas and immutable snapshots retain their own authorities.
+    embedded_directory_upgrade: ?types.CancellationToken = null,
     /// Captured native handles leave replay to their independent maintenance
     /// owner; opening a namespace must not rebuild an unrelated projection.
     defer_derived_replay_on_open: bool = false,
@@ -4908,6 +4911,15 @@ pub const DB = struct {
                 &opened_primary.store,
                 opts.require_existing_catalog or openModeRequiresReadOnlyBackends(opts.open_mode),
             );
+            if (opts.embedded_directory_upgrade) |control| {
+                try @import("../document_mutation_revision.zig").admitReleasedDirectory(
+                    alloc,
+                    &opened_primary.store,
+                    opts.require_existing_catalog or openModeRequiresReadOnlyBackends(opts.open_mode),
+                    control,
+                    (opts.identity_namespace orelse doc_identity.default_namespace).table_id,
+                );
+            }
             // Identity images written before the live directory existed
             // (released v0.2.x servers) store a namespace without its ALD1
             // marker. A writable owner builds the directory once, before range

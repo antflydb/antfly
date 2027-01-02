@@ -88,7 +88,10 @@ pub const cascade_agreement_reader_version: u32 = 31;
 pub const candidate_key_prefix_reader_version: u32 = 32;
 pub const dag_constraint_reader_version: u32 = 33;
 pub const shared_domain_reader_version: u32 = 34;
-pub const supported_reader_version: u32 = shared_domain_reader_version;
+/// A converted directory must not admit a writer that advances the
+/// released counter without updating its combined mutation record.
+pub const directory_revision_reader_version: u32 = 35;
+pub const supported_reader_version: u32 = directory_revision_reader_version;
 
 const reader_version_encodings = blk: {
     @setEvalBranchQuota(10000);
