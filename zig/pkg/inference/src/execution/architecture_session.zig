@@ -4792,17 +4792,9 @@ fn archRunResidentTextEmbeddingImpl(
         self.plans_unsupported.store(true, .monotonic);
         break :planned null;
     } else null;
-    const embedding = planned orelse (try nomic_bert_arch.forwardEmbeddingCT(
-        cb,
-        allocator,
-        cfg,
-        bert_inputs.input_ids,
-        bert_inputs.attention_mask,
-        bert_inputs.token_type_ids,
-        bert_inputs.batch,
-        bert_inputs.seq_len,
-        request.normalize,
-    )) orelse {
+    // The planned route is the only one; without it the caller takes the
+    // generic encoder and pools on the host.
+    const embedding = planned orelse {
         cb.deinit();
         allocator.destroy(cb);
         return null;
