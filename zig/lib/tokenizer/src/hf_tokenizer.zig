@@ -168,8 +168,10 @@ pub const HfTokenizer = struct {
     max_input_chars_per_word: usize,
     // BPE fields.
     /// Maps merge pairs ("a<space>b") to their priority (lower rank = higher
-    /// priority). Drives the priority-queue BPE merger in O(symbols log
-    /// symbols) instead of an O(merges * symbols) sweep.
+    /// priority) where `merge_pairs` cannot answer: merges whose pieces or
+    /// result are absent from the vocabulary, and keys with more than one
+    /// space (the legacy lookup also matches their other splits). A merge
+    /// `merge_pairs` holds is not repeated here.
     merge_ranks: std.StringHashMapUnmanaged(u32),
     /// Hot-path merge table keyed by two packed vocabulary IDs. Unlike
     /// `merge_ranks`, lookups do not compose and hash "left right" strings.
@@ -1458,11 +1460,17 @@ pub const HfTokenizer = struct {
                             self.bpe_merge_boundaries.set((@as(usize, raw_key[index - 1]) << 8) | raw_key[index + 1]);
                         }
                     }
-                    const key = try self.dupeArenaString(raw_key);
-                    // Earlier merges win ties because getOrPut is no-op on existing.
-                    const gop = try self.merge_ranks.getOrPut(self.allocator, key);
-                    if (!gop.found_existing) gop.value_ptr.* = rank;
-                    try self.insertPackedBpeMerge(left_piece, right_piece, rank);
+                    // A lookup reaches the string table only when the packed
+                    // table misses, which for a one-space key means this
+                    // merge is not packed. Keys with more spaces stay for
+                    // the other splits they match.
+                    const packed_merge = try self.insertPackedBpeMerge(left_piece, right_piece, rank);
+                    if (!packed_merge or std.mem.count(u8, raw_key, " ") > 1) {
+                        // Earlier merges win ties.
+                        if (!self.merge_ranks.contains(raw_key)) {
+                            try self.merge_ranks.put(self.allocator, try self.dupeArenaString(raw_key), rank);
+                        }
+                    }
                     rank += 1;
                 }
             }
@@ -1474,10 +1482,10 @@ pub const HfTokenizer = struct {
         left_piece: []const u8,
         right_piece: []const u8,
         rank: u32,
-    ) !void {
-        const left_id = self.vocab.get(left_piece) orelse return;
-        const right_id = self.vocab.get(right_piece) orelse return;
-        const pair_key = bpePairKey(left_id, right_id) orelse return;
+    ) !bool {
+        const left_id = self.vocab.get(left_piece) orelse return false;
+        const right_id = self.vocab.get(right_piece) orelse return false;
+        const pair_key = bpePairKey(left_id, right_id) orelse return false;
 
         var stack_buf: [256]u8 = undefined;
         var heap_buf: ?[]u8 = null;
@@ -1494,12 +1502,13 @@ pub const HfTokenizer = struct {
             @memcpy(owned[left_piece.len..], right_piece);
             break :blk owned;
         };
-        const result_id = self.vocab.get(merged) orelse return;
+        const result_id = self.vocab.get(merged) orelse return false;
 
         const gop = try self.merge_pairs.getOrPut(self.allocator, pair_key);
         if (!gop.found_existing) {
             gop.value_ptr.* = .{ .rank = rank, .result_id = result_id };
         }
+        return true;
     }
 
     // =====================================================================
@@ -7417,7 +7426,7 @@ pub const HfTokenizer = struct {
             // longest-vocab-piece fallback is only valid for legacy/generated
             // vocab-only configs; using it when merges exist can select pieces
             // that the ranked merge sequence would never produce.
-            self.merge_ranks.count() == 0 and
+            self.merge_ranks.count() == 0 and self.merge_pairs.count() == 0 and
             self.replace_space_with != null and
             self.pre_tokenizer_type == .none and
             self.continuing_prefix.len == 0 and
