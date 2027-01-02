@@ -63,6 +63,62 @@ fn slots(comptime T: type, a: std.mem.Allocator, keys: *const [128][8]u8) !u64 {
     return sum;
 }
 
+// Scalar programs borrow three distinct kinds of folded constant. Include
+// negative lookups because most instructions have no entry in any one map.
+fn constants(comptime T: type, a: std.mem.Allocator) !u64 {
+    const Map = if (baseline) std.AutoHashMapUnmanaged(u32, *const T) else @import("constant_map").ConstantMap(T);
+    var map: Map = .empty;
+    defer map.deinit(a);
+    var values: [128]T = undefined;
+    for (&values, 0..) |*v, i| {
+        v.* = .{ .index = @intCast(i + 1) };
+        try map.put(a, @intCast(i * 7), v);
+    }
+    var sum: u64 = map.count();
+    for (0..512) |i| {
+        const k: u32 = @intCast((i * 41 % 256) * 7);
+        if (map.get(k)) |entry| sum +%= entry.index;
+        sum +%= @intFromBool(map.contains(k));
+    }
+    return sum;
+}
+
+// Model the before-image index used by graph writes and trigger preparation.
+// Capture one observation per distinct key, then look up the original order.
+fn captured(a: std.mem.Allocator, keys: []const [8]u8) !u64 {
+    const Row = struct { version: u64, json: []const u8, digest: [32]u8, null_fields: []const []const u8 };
+    var positions: std.StringHashMapUnmanaged(usize) = .empty;
+    defer positions.deinit(a);
+    var previous: std.StringHashMapUnmanaged(?Row) = .empty;
+    defer previous.deinit(a);
+    var distinct: std.StringHashMapUnmanaged(void) = .empty;
+    defer distinct.deinit(a);
+    for (0..2) |_| for (keys) |*key| {
+        if (baseline) try distinct.put(a, key, {}) else try positions.put(a, key, 0);
+    };
+    const dense = if (baseline) &.{} else try a.alloc(?Row, positions.count());
+    defer if (!baseline) a.free(dense);
+    var it = if (baseline) distinct.iterator() else positions.iterator();
+    var i: usize = 0;
+    while (it.next()) |entry| : (i += 1) {
+        const key = entry.key_ptr.*;
+        const row: ?Row = if (key[0] % 4 == 1) null else .{ .version = @as(u64, key[0]) + 1, .json = "{}", .digest = @splat(key[0]), .null_fields = &.{} };
+        if (baseline) {
+            try previous.put(a, key, row);
+            try positions.put(a, key, i);
+        } else {
+            entry.value_ptr.* = i;
+            dense[i] = row;
+        }
+    }
+    var sum: u64 = positions.count();
+    for (keys) |*key| {
+        const row = if (baseline) previous.get(key).? else dense[positions.get(key).?];
+        sum = sum *% 31 +% (if (row) |v| v.version else 0);
+    }
+    return sum;
+}
+
 fn envelope(comptime T: type, a: std.mem.Allocator, sequence: usize) !u64 {
     const writer = if (baseline) std.json.Stringify else @import("json").recordWriter;
     const value: T = .{ .schema_version = 3, .request = .{}, .payload = .{ .sequence = @intCast(sequence) } };
@@ -95,6 +151,24 @@ pub fn run(comptime now: fn () u64) !void {
         }
     }
     std.debug.print("map-slots {d} {d}\n", .{ (now() - slot_start) / rounds, sum });
+
+    sum = 0;
+    const folded_start = now();
+    for (0..rounds) |_| {
+        inline for (.{ u16, u32, u64 }) |I| {
+            pool.reset();
+            sum +%= try constants(struct { index: I }, pool.allocator());
+        }
+    }
+    std.debug.print("folded-constants {d} {d}\n", .{ (now() - folded_start) / rounds, sum });
+
+    sum = 0;
+    const capture_start = now();
+    for (0..rounds) |_| {
+        pool.reset();
+        sum +%= try captured(pool.allocator(), keys[0..64]);
+    }
+    std.debug.print("captured-rows {d} {d}\n", .{ (now() - capture_start) / rounds, sum });
 
     sum = 0;
     const write_start = now();

@@ -17,7 +17,7 @@
 //! authority. Publishing IMMEDIATE atomically validates the pending overlay.
 const std = @import("std");
 const record_reader = @import("antfly-json").records;
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const sessions = @import("../../transactions.zig");
 const sql = @import("antfly_local_sources").sql_session;
 const integrity = @import("antfly_local_sources").api_relational_integrity_commit;

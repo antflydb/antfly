@@ -31,7 +31,7 @@ const Allocator = std.mem.Allocator;
 const Context = local.api_operation.RequestContext;
 const max_catalog_bytes = native.max_catalog_bytes;
 const max_catalog_wire = native.max_catalog_wire;
-const max_portable_bytes = local.storage_lite_restore_staging.max_afb_file_bytes;
+const max_portable_bytes = local.api_backup_contract.max_afb_file_bytes;
 
 pub const Keyrings = struct {
     catalog: []const u8,

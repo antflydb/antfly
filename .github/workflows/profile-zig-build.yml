@@ -7,11 +7,24 @@ on:
       step:
         type: choice
         default: memory-test
-        options: [products, compiled-pdf-native-test, compiled-template-pdf-test, opaque-pdf-session-test, opaque-pdf-consumer-compile, runtime-unit-enrichment_compute, memory-test, unit-storage-compile, public-api-parity-compile, local-query-contract-test, local-query-owner-test, opaque-query-consumer-compile, opaque-query-owner-test, aggregation-plan-test, query-paging-test, mutation-plan-test, antfly-storage-owner-test, antfly-storage-owner-source-test, capi-test, runtime-unit-local_query, runtime-unit-api_kernel, runtime-unit-storage-engine, runtime-unit-inference-core, runtime-archives, antfly]
+        options: [products, compiled-pdf-native-test, compiled-template-pdf-test, opaque-pdf-session-test, opaque-pdf-consumer-compile, runtime-unit-enrichment_compute, memory-test, unit-storage-compile, public-api-parity-compile, local-query-contract-test, local-query-owner-test, opaque-query-consumer-compile, opaque-query-owner-test, aggregation-plan-test, query-paging-test, mutation-plan-test, antfly-storage-owner-test, antfly-storage-owner-source-test, capi-test, runtime-unit-local_query, runtime-unit-api_kernel, runtime-unit-storage-engine, runtime-unit-inference-core, remote-units, remote-units-staged, operation-cache, operation-costs, restore-costs, runtime-archives, antfly]
       optimize:
         type: choice
         default: debug
         options: [debug, fast, safe]
+      restore_baseline:
+        description: Baseline for restore-costs or operation-costs within the last 16 commits
+        type: string
+        default: HEAD^
+      operation_unit:
+        description: Limit operation-costs to a single changed consumer
+        type: choice
+        default: all
+        options: [all, runtime-unit-api_kernel, runtime-unit-storage-adapter, runtime-unit-distributed, runtime-unit-serverless]
+      candidate_only:
+        description: Skip the control compile when reusing a recorded operation baseline
+        type: boolean
+        default: false
       test_filter:
         description: Optional literal test filter for capi-test or antfly-storage-owner-source-test
         type: string
@@ -71,7 +84,21 @@ env:
 jobs:
   profile:
     runs-on: arc-antfly-heavy
-    timeout-minutes: 120
+    # A single stripped ReleaseFast owner can take an hour on ARC. Give
+    # each one an independent cache, timeout and measurement artifact.
+    strategy:
+      fail-fast: false
+      matrix:
+        unit: >-
+          ${{ fromJSON(
+            inputs.step == 'operation-costs' && inputs.operation_unit != 'all' && format('["{0}"]', inputs.operation_unit) ||
+            inputs.step == 'operation-costs' && '["runtime-unit-storage-adapter","runtime-unit-serverless","runtime-unit-api_kernel","runtime-unit-distributed"]' ||
+            inputs.step == 'remote-units' && inputs.optimize == 'fast' && '["runtime-unit-storage-adapter","runtime-unit-serverless","runtime-unit-api_kernel"]' ||
+            '[""]'
+          ) }}
+    env:
+      PROFILE_UNIT: ${{ matrix.unit }}
+    timeout-minutes: ${{ ((inputs.step == 'restore-costs' || inputs.step == 'operation-costs') || (matrix.unit != '' && inputs.time_report)) && 240 || 120 }}
     permissions:
       contents: read
       id-token: write
@@ -79,6 +106,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ (inputs.step == 'restore-costs' || inputs.step == 'operation-costs') && 16 || 1 }}
           submodules: true
       - uses: ./.github/actions/load-toolchain-policy
         id: toolchain
@@ -113,7 +141,7 @@ jobs:
           echo "$zig_path/bin" >> "$GITHUB_PATH"
       - name: Keep experiment output on the ARC cache volume
         run: |
-          profile_cache="/mnt/cache/antfly/zig/profile-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          profile_cache="/mnt/cache/antfly/zig/profile-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}${PROFILE_UNIT:+-$PROFILE_UNIT}"
           mkdir -p "$profile_cache/local" "$profile_cache/global" "$profile_cache/out"
           ln -s "$profile_cache/local" zig/.zig-cache
           ln -s "$profile_cache/global" zig/.zig-global-cache
@@ -150,11 +178,52 @@ jobs:
             printf 'shared_image_operations=%s\nshared_lake_execution=%s\n' "$SHARED_IMAGE_OPERATIONS" "$SHARED_LAKE_EXECUTION"
             printf 'test_filter=%s\n' "$ANTFLY_PROFILE_TEST_FILTER"
             printf 'merge_recovery_case=%s\n' "$ANTFLY_PROFILE_MERGE_RECOVERY_CASE"
+            if [[ "$BUILD_STEP" = remote-units || "$BUILD_STEP" = remote-units-staged || "$BUILD_STEP" = operation-cache || "$BUILD_STEP" = restore-costs || "$BUILD_STEP" = operation-costs ]]; then
+              printf 'local_inference=false\njobs=1\nunit=%s\n' "${PROFILE_UNIT:-all}"
+            fi
             cat /proc/meminfo
             cat /proc/self/cgroup
-            zig env
+            # Zig seeks to offset zero on regular files. Preserve the profile header.
+            zig env | cat
           } > .benchmark-results/compile-costs/profile.txt
+      - name: Verify incremental compilation across operation owners
+        if: ${{ inputs.step == 'operation-cache' }}
+        env:
+          SUPPORTED: ${{ inputs.target == 'x86_64-linux-gnu' && inputs.strip && inputs.optimize == 'debug' && !inputs.time_report && inputs.cli_optimize == 'inherit' && inputs.shared_pdf_templates && !inputs.shared_pdf_sessions && !inputs.shared_image_operations && !inputs.shared_lake_execution }}
+        run: |
+          if [ "$SUPPORTED" != true ]; then
+            echo "::error::operation-cache requires default stripped x86_64 Linux Debug settings"
+            exit 1
+          fi
+          python3 zig/tools/check_query_owner_cache.py --operations --linux-baseline \
+            --report .benchmark-results/compile-costs/operation-cache.json
+      - name: Check coordinator boundaries and artifact page selection
+        if: ${{ inputs.step == 'operation-cache' }}
+        working-directory: zig
+        run: |
+          python3 tools/run_bounded_zig_build.py -- build \
+            backup-coordinator-test query-coordinator-test restore-coordinator-test antfly-serverless-ranking-test \
+            -Dtarget=x86_64-linux-gnu -Dcpu=baseline -Doptimize=debug -Dstrip=true \
+            -Dlocal-inference=false -Dmetal=false -Dcuda=false -Dsystem-blas=false -j1 --summary all
+      - name: Compare stripped operation units with the selected baseline
+        if: ${{ (inputs.step == 'restore-costs' || inputs.step == 'operation-costs') }}
+        env:
+          RESTORE_BASELINE: ${{ inputs.restore_baseline }}
+          CANDIDATE_ONLY: ${{ inputs.candidate_only }}
+          BUILD_OPTIMIZE: ${{ inputs.optimize }}
+          SUPPORTED: ${{ inputs.target == 'x86_64-linux-gnu' && inputs.strip && inputs.optimize != 'safe' && !inputs.time_report && inputs.cli_optimize == 'inherit' && inputs.shared_pdf_templates && !inputs.shared_pdf_sessions && !inputs.shared_image_operations && !inputs.shared_lake_execution }}
+        run: |
+          if [ "$SUPPORTED" != true ]; then
+            echo "::error::Operation comparison requires default stripped x86_64 Linux Debug or Fast settings"
+            exit 1
+          fi
+          control="--baseline=$RESTORE_BASELINE"
+          if [ "$CANDIDATE_ONLY" = true ]; then control=--candidate-only; fi
+          python3 zig/tools/measure_restore_units.py --linux-baseline --optimize "$BUILD_OPTIMIZE" \
+            --unit="${PROFILE_UNIT:-runtime-unit-api_kernel}" "$control" \
+            --report .benchmark-results/compile-costs/restore-costs.json
       - name: Measure selected build without changing concurrency
+        if: ${{ inputs.step != 'operation-cache' && inputs.step != 'restore-costs' && inputs.step != 'operation-costs' }}
         env:
           BUILD_STEP: ${{ inputs.step }}
           BUILD_OPTIMIZE: ${{ inputs.optimize }}
@@ -168,6 +237,12 @@ jobs:
         run: |
           steps=("$BUILD_STEP")
           if [ "$BUILD_STEP" = products ]; then steps=(antfly capi runtime-archives); fi
+          if [[ "$BUILD_STEP" = remote-units || "$BUILD_STEP" = remote-units-staged ]]; then
+            units=(runtime-unit-storage-adapter runtime-unit-serverless runtime-unit-api_kernel)
+            if [ -n "$PROFILE_UNIT" ]; then units=("$PROFILE_UNIT"); fi
+            steps=("${units[@]}" -Dlocal-inference=false -j1)
+            if [ "$BUILD_STEP" = remote-units-staged ]; then steps+=(-Dstage-remote-debug=true); fi
+          fi
           args=(build "${steps[@]}" "-Dtarget=$BUILD_TARGET" -Dcpu=baseline "-Doptimize=$BUILD_OPTIMIZE" "-Dstrip=$BUILD_STRIP" "-Dshared-pdf-templates=$SHARED_PDF_TEMPLATES" "-Dshared-pdf-sessions=$SHARED_PDF_SESSIONS" "-Dshared-image-operations=$SHARED_IMAGE_OPERATIONS" "-Dshared-lake-execution=$SHARED_LAKE_EXECUTION" -Dmetal=false -Dcuda=false -Dsystem-blas=false --summary all)
           if [ "$CLI_OPTIMIZE" != inherit ]; then args+=("-Dcli-optimize=$CLI_OPTIMIZE"); fi
           if [ -n "$ANTFLY_PROFILE_TEST_FILTER" ]; then
@@ -278,6 +353,12 @@ jobs:
         run: |
           steps=("$BUILD_STEP")
           if [ "$BUILD_STEP" = products ]; then steps=(antfly capi runtime-archives); fi
+          if [[ "$BUILD_STEP" = remote-units || "$BUILD_STEP" = remote-units-staged ]]; then
+            units=(runtime-unit-storage-adapter runtime-unit-serverless runtime-unit-api_kernel)
+            if [ -n "$PROFILE_UNIT" ]; then units=("$PROFILE_UNIT"); fi
+            steps=("${units[@]}" -Dlocal-inference=false -Dprofile-compiler-time=true -j1)
+            if [ "$BUILD_STEP" = remote-units-staged ]; then steps+=(-Dstage-remote-debug=true); fi
+          fi
           args=(build "${steps[@]}" "-Dtarget=$BUILD_TARGET" -Dcpu=baseline "-Doptimize=$BUILD_OPTIMIZE" "-Dstrip=$BUILD_STRIP" "-Dshared-pdf-templates=$SHARED_PDF_TEMPLATES" "-Dshared-pdf-sessions=$SHARED_PDF_SESSIONS" "-Dshared-image-operations=$SHARED_IMAGE_OPERATIONS" "-Dshared-lake-execution=$SHARED_LAKE_EXECUTION" -Dmetal=false -Dcuda=false -Dsystem-blas=false)
           if [ "$CLI_OPTIMIZE" != inherit ]; then args+=("-Dcli-optimize=$CLI_OPTIMIZE"); fi
           if [ -n "$ANTFLY_PROFILE_TEST_FILTER" ]; then
@@ -348,11 +429,11 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           retention-days: 14
-          name: compile-costs-${{ inputs.step }}-${{ inputs.optimize }}-${{ inputs.target }}-strip-${{ inputs.strip }}-${{ inputs.cli_optimize }}-shared-pdf-${{ inputs.shared_pdf_templates }}-retained-${{ inputs.shared_pdf_sessions }}
+          name: compile-costs-${{ inputs.step }}${{ matrix.unit && format('-{0}', matrix.unit) || '' }}-${{ inputs.optimize }}-${{ inputs.target }}-strip-${{ inputs.strip }}-${{ inputs.cli_optimize }}-shared-pdf-${{ inputs.shared_pdf_templates }}-retained-${{ inputs.shared_pdf_sessions }}
           path: .benchmark-results/compile-costs/
           if-no-files-found: error
       - name: Remove this experiment's disposable compiler output
         if: always()
         run: |
-          rm -rf -- "/mnt/cache/antfly/zig/profile-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          rm -rf -- "/mnt/cache/antfly/zig/profile-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}${PROFILE_UNIT:+-$PROFILE_UNIT}"
           rm -rf -- .cache/profile-e2e

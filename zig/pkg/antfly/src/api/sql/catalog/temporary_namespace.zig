@@ -21,7 +21,7 @@ const local = @import("antfly_local_sources");
 const domain = local.system_catalog_domain;
 const lifetimes = @import("relation_lifetimes.zig");
 const ordinary = @import("ordinary_catalog.zig");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const catalog = local.sql_catalog;
 
 fn exists(server: *http.ApiHttpServer, context: local.api_operation.RequestContext, a: std.mem.Allocator, database: []const u8, name: []const u8, owner: lifetimes.Owner) !bool {

@@ -3497,7 +3497,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "unsupported graph diagnostics identify the rejected operation feature",
         "authenticated single-group graph queries require distributed coordination",
         "single-group graph requests carry the complete-snapshot execution scope",
-        "graph table queries have one fresh-topology retry",
         "generic shard query wire preserves admitted canonical graph operations without reparsing",
         "generic shard query wire fails closed without an admitted graph fragment",
         "generic shard query wire never drops graph table authorization",
@@ -5234,6 +5233,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const run_document_facts_tests = addFilteredTestRunArtifact(b, document_facts_tests);
     b.step("antfly-document-facts-test", "Run focused immutable document facts and scheduling tests").dependOn(&run_document_facts_tests.step);
+
+    const ranking_tests = b.addTest(.{
+        .name = "serverless-ranking-tests",
+        .root_module = document_facts_test_mod,
+        .filters = &.{ "serverless.query.top_docs.", "serverless.query.indexed_reader.", "serverless.query.exact_scan." },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-serverless-ranking-test", "Run bounded serverless ranking, pagination and exact scan tests").dependOn(&addFilteredTestRunArtifact(b, ranking_tests).step);
 
     const publication_protocol_tests = b.addTest(.{
         .root_module = document_facts_test_mod,

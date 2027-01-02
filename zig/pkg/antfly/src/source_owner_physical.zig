@@ -30,3 +30,7 @@ pub const local_test_sources = if (@import("builtin").is_test) @import("local_te
 
 pub const storage_engine = @import("antfly_local_sources").storage_engine;
 pub const storage_test_provider = if (@import("builtin").is_test) @import("capi/server_owner.zig") else struct {};
+
+pub const http_server = @import("api/http_server.zig");
+
+pub const lite_restore_staging = @import("antfly_local_sources").storage_lite_restore_staging;

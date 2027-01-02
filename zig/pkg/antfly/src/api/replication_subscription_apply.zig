@@ -23,7 +23,7 @@ const receipts = @import("replication_source_apply_attestation.zig");
 const forwarding = @import("internal_batch_forwarding.zig");
 const time = @import("antfly_platform").time;
 const A = std.mem.Allocator;
-const Server = @import("http_server.zig").ApiHttpServer;
+const Server = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer;
 const Context = local.api_operation.RequestContext;
 const admission = @import("replication_subscription_admission.zig");
 const Query = @FieldType(installation.SlotRead, "subscription_apply");
@@ -923,7 +923,7 @@ const foreign = @import("../foreign/source.zig");
 /// feedback. libpq invokes this again while holding the publisher slot lock.
 pub const WalAuthority = struct {
     allocator: A,
-    source: @import("http_server.zig").StatusSource,
+    source: @import("status_source.zig").StatusSource,
     context: Context,
     reference: registry.ReplicationReference,
     checkpoint: u64,

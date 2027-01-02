@@ -50,7 +50,7 @@ pub const Credential = struct {
         privileges: u16,
     };
 
-    server: ?*@import("http_server.zig").ApiHttpServer = null,
+    server: ?*@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer = null,
     auth_enabled: bool,
     manager: ?*UserManager,
     actor: Actor,
@@ -82,13 +82,13 @@ pub const Credential = struct {
 /// All provider attempts originate from the committed metadata control lane.
 pub const CaptureControl = struct {
     const ExportAction = @FieldType(@FieldType(Publisher.Control, "transition_subscription_export"), "action");
-    source: @import("http_server.zig").StatusSource,
+    source: @import("status_source.zig").StatusSource,
     io: std.Io,
     realm: Publisher.Realm,
     context: Context,
     auth_enabled: bool = false,
     user_manager: ?*UserManager = null,
-    server: ?*@import("http_server.zig").ApiHttpServer = null,
+    server: ?*@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer = null,
 
     pub fn credential(self: @This(), actor: Actor) Credential {
         return .{ .server = self.server, .auth_enabled = self.auth_enabled, .manager = self.user_manager, .actor = actor };

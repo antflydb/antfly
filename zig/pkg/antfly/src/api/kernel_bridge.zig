@@ -21,7 +21,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const runtime_http_bridge = @import("antfly_runtime_abi").http_bridge;
 const abi = @import("kernel_abi.zig");
-const server_mod = @import("http_server.zig");
+const server_mod = @import("antfly_source_root").antfly_sources.http_server;
 const handler_mod = @import("httpx_handler.zig");
 const table_reads = @import("antfly_local_sources").api_table_read_source;
 const table_writes = @import("antfly_local_sources").api_table_write_source;
@@ -79,7 +79,7 @@ const OpaqueApiHttpServer = struct {
     alloc: std.mem.Allocator,
     cfg: server_mod.ApiHttpServerConfig,
 
-    pub const RequestStats = server_mod.ApiHttpServer.RequestStats;
+    pub const RequestStats = @import("server_contract.zig").RequestStats;
     pub const AdmissionStats = server_mod.RequestAdmission.Stats;
 
     pub fn initWithConfig(
@@ -127,9 +127,9 @@ const OpaqueApiHttpServer = struct {
         return out;
     }
 
-    pub fn pgwireStats(self: *const OpaqueApiHttpServer) ?server_mod.ApiHttpServer.PgwireStats {
+    pub fn pgwireStats(self: *const OpaqueApiHttpServer) ?@import("server_contract.zig").PgwireStats {
         if (!abi.validFunctionTable(self.functions, abi.Capability.pgwire_stats)) return null;
-        var out: ?server_mod.ApiHttpServer.PgwireStats = null;
+        var out: ?@import("server_contract.zig").PgwireStats = null;
         callInfallible(void, @TypeOf(out), self.functions.pgwire_stats, self.opaque_handle, null, &out);
         return out;
     }

@@ -16,7 +16,7 @@
 //! Production worker integration fixture: real metadata Raft/apply store,
 //! immutable native seals, scoped owners, and distributed integrity activation.
 const std = @import("std");
-const http = @import("http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const metadata_service = @import("../metadata/service.zig");
 
 /// Runs metadata rounds until the cluster incarnation the lifecycle driver

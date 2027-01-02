@@ -89,7 +89,7 @@ pub const State = struct {
             // work may use only identities captured at submission.
             if (action != .read) return error.Forbidden;
             if (self.route.attempt) |attempt| try attempt.source(name.table, null);
-            const http = @import("../../http_server.zig");
+            const http = @import("antfly_source_root").antfly_sources.http_server;
             if (!try http.tablePermissionCurrentlyAllowed(self.access.caller.*, name.table, .read)) return error.Forbidden;
             const a = self.access.a;
             const resolved = try self.adapter.resolveMany(a, &.{.{ .database = "default", .namespace = "public", .table = name.table }}, .read);
