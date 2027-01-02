@@ -22415,7 +22415,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     ) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (!routedExpertsSharedFfn(self) or
-            request.dim == 0) return null;
+            request.dim == 0 or request.round_bf16) return null;
         const values = [_]CT{
             request.shared,
             request.shared_weight,

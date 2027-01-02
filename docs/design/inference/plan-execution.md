@@ -29939,6 +29939,259 @@ not bit-identical with a softcap, so it was dropped. The fix is more CTAs
 - The A4B Metal lanes are done: one schedule, bit-identical prefill logits
   and identical greedy ids in both residencies, and no 5 GB streamed peak.
 
+### DiffusionGemma's refinement pass as a fused layer, and E4B decode at the window, 2027-01-02 (round 7)
+
+Branch `followups-gemma-cuda7` (on plan-followups `0d239bbddb`). GB10,
+glowworm, exclusive priority lane, quiet GPU before each process. Every row
+of ours is the planned path (planned refinement passes, planned decode).
+
+**Where the pass went (base).** A sync-after-launch profile (the temporary
+`cuLaunchKernel` wrapper of round 5, extended to time `cublasLtMatmul` the
+same way; graphs off; `diffusion_gemma generate`, 113-token raw prompt) of
+one unconditioned pass and of a 48-pass block (per pass):
+
+| Kernels (base, per pass) | ms | Launches |
+|---|---:|---:|
+| BF16 grouped experts (paired tiles; a random canvas) | 99.0 | 90 |
+| vocabulary projection (cuBLASLt) | 8.2 | 1 |
+| attention output and shared down projections | 8.1 | 60 |
+| shared gate/up projections | 5.0 | 60 |
+| router projection, 128 columns | 4.5 | 30 |
+| Q, K, V projections | 9.2 | 85 |
+| RMS norms | 3.6 | 181 |
+| route sum (F32 route rows) | 2.7 | 30 |
+| final softcap | 2.3 | 1 |
+| F32 to BF16 projection inputs | 2.1 | 176 |
+| head norm and rotary | 2.0 | 60 |
+| experts' activation product | 1.4 | 30 |
+| other norms and elementwise | 4.9 | 304 |
+| route grouping and selection | 1.3 | 150 |
+| total (grouped attention is not timed by the wrapper) | 154.3 | 1,258 |
+| conditioned passes add: vocabulary softmax | 4.9 | 1 |
+| sampler (after the pass) | 4.8 | 1 |
+| BF16 pack of the probabilities | 1.8 | 1 |
+| soft-signal GEMM (cuBLAS, not timed by the wrapper) | | 1 |
+
+vLLM's kernels at the same shapes, CUDA events (`torch` 0.35 venv: Triton
+`fused_experts` with its default config, as the server prints, and
+`torch.matmul` over BF16 operands, which is cuBLASLt with a workspace and
+BF16 output), 256 rows:
+
+| Component, 256 rows | vLLM's kernel | Ours (base) |
+|---|---:|---:|
+| routed experts, 75 experts touched, a layer | 4.40 ms (203 GB/s) | 4.37 ms (131.2 a pass, round 4 harness) |
+| Q projection, sliding layer | 121 us | 155 us |
+| K or V projection, sliding layer | 64 us | 74 us |
+| attention output projection, sliding layer | 126 us | 134 us |
+| router projection | 13 us | 150 us |
+| shared gate or up projection | 64 us | 84 us |
+| vocabulary projection | 8.8 ms | 8.2 ms |
+| soft-signal GEMM (probabilities x table) | 10.7 ms | cuBLAS, the same call |
+| softmax over 256 x 262,144 F32 | 4.9 ms | 4.9 ms |
+
+So the experts are level with vLLM's (both at about 203 GB/s on 75 touched
+experts a layer; a plain 2 GiB read reaches 234 GB/s), and the gap is
+everything around them: about 10 ms of projections (ours write F32 results on
+a workspace-free cuBLASLt plan; the 128-column router took 150 us against 13),
+about 11 ms of full-vocabulary passes vLLM does not make (its sampler computes
+argmax, sample, entropy and the BF16 softmax in one pass over the logits and
+feeds the soft-signal GEMM from that), and about 20 ms of norms, casts and
+small elementwise kernels (roughly 1,260 launches a pass).
+
+**The fused layer.** Each change below keeps the bits of the kernels it
+replaces (each has a CUDA test comparing words), except the router (last):
+
+- *Canvas experts as one gated pair.* The canvas's gate and up projections
+  and `launchActivationMultiplyF32` are one paired tile
+  (`antfly_bf16_grouped_gated_mm_paired`: the paired tile's 128 weight rows
+  are 64 gate then the same 64 up columns, each warp 16 of each, so every sum
+  is the paired projection's in the same K order) writing act(gate) * up as
+  the BF16 rows the down projection rounds its F32 input to; the down tile
+  reads them (`antfly_bf16_grouped_mm_paired_bf16_input`). The tanh GELU is
+  the decoder activation kernel's as nvcc contracts it, written in explicit
+  roundings (`antfly_gelu_tanh_contracted_f32`) because the grouped image is
+  built with `--fmad=false`. Two launches and 29 MB of F32 route rows a layer
+  are gone. Test: "CUDA BF16 routed experts on paired canvas tiles (the gated
+  pair and BF16 down rows) match the 64-row tiles bit for bit".
+- *One denominator for the three FFN norms.* The shared branch's, the
+  experts' and the router's norms of the residual row, the router's
+  1/sqrt(width) and the BF16 copies the shared pair and the router read are
+  one row pass (`rmsNormTripleProjection`,
+  `antfly_rms_norm_triple_projection_f32`; `rmsNormTriple` on CUDA is no
+  longer gated on the A4B runtime, only on rows `launchRmsNormF32` takes on
+  the same shared tree).
+- *The FFN epilogue.* The two branches' post norms, their sum, its norm plus
+  the residual, the layer scale and the BF16 residual stream are one row pass
+  (`parallelFfnPostResidual` with `output_scale` and the new `round_bf16`,
+  `antfly_rms_norm_branch_pair_residual_scale_f32`, in the separate kernels'
+  roundings; A4B's request without them keeps its kernel).
+- *BF16 projection inputs from the norm.* The layer's input norm and the
+  final norm write the BF16 roundings the Q, K, V and vocabulary projections
+  would stage (`rmsNormProjectionInput`, the shared-tree
+  `antfly_rms_norm_f32_bf16`), so those projections stage nothing.
+- *The shared branch's product* is one `activationMultiply` (the same tanh
+  GELU, then one multiply) instead of `geluNew` and `multiply`.
+- *BF16 conditioning and probabilities.* The sampler's conditioning rows
+  were F32 holding BF16 values; they are BF16 storage
+  (`antfly_categorical_entropy_bf16_rows_256`), the next pass's softmax reads
+  them and writes BF16 probabilities
+  (`antfly_row_softmax_bf16_vec4_block1024_bf16`: each lane reads the same
+  values in the same order as the F32 entry), and the soft-signal GEMM reads
+  BF16 rows in place (`sourceLinear` skips the pack). A vocabulary pass of
+  F32 probabilities and the pack (1.8 ms) are gone. Test: "DiffusionGemma
+  soft signal from the sampler's BF16 conditioning rows equals the F32 rows'
+  bit for bit on CUDA".
+- *The final softcap in the sampler.* The device sampler reads every logit
+  twice anyway; it caps each as it reads it
+  (`sampleCategoricalEntropyRowsCapped`, the BF16-logit softcap entry's
+  roundings), and the pass returns the uncapped logits
+  (`Planned.refineUncapped`), so the 268 MB capped copy is never written.
+  Host readers (no device sampling, the first-refinement hook) still get
+  capped logits. Test: "CUDA categorical entropy capping raw logits as it
+  reads them equals it over softcapped logits bit for bit".
+- *The router* goes through the BF16 source GEMM (`tryBf16SourceLinear`:
+  cuBLAS with its workspace, logits published as BF16 values, which is what
+  route selection reads anyway, and what vLLM's router publishes). This is
+  the one arithmetic change: the logits' accumulation order is cuBLAS's.
+
+Tried and dropped: a 32 MiB cuBLASLt workspace for the planned forward's
+projections. The same ids and the same pass times as without it (the
+plans' algorithms did not change), so it is not kept.
+
+Test "CUDA fused layer entries (shared-denominator norms, projection-input
+norm, branch-pair residual, activation product) keep the separate kernels'
+bits" covers the norms, the epilogue and the product at 256 x 2,816 and
+37 x 1,536.
+
+**Results, in process.** `diffusion_gemma generate --full-generate
+--max-tokens 256 --repeat N` (one 256-token block, the chat template
+applied, `ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES` on every arm), ReleaseFast
+pruned dev CLIs, one process an arm, the arms in one hold, quiet GPU before
+each. Refinement pass = the planned forward; sample = the device sampler
+and its readback; medians of the replaying runs:
+
+| Prompt | Arm | Passes | First pass, ms | Conditioned pass, ms | Sample, ms | Ids |
+|---|---|---:|---:|---:|---:|---|
+| 122 tokens | base (`0d239bbddb`) | 7 | 166.8 | 206.2 | 4.7 | — |
+| 122 tokens | fusions | 7 | 159.7 | 197.3 | 4.7 | = base |
+| 122 tokens | + BF16 conditioning and probabilities | 7 | 158.2 | 192.5 | 3.9 | = base |
+| 122 tokens | + softcap in the sampler, router GEMM (head) | 4 | 151.6 | 190.8 | 3.9 | differ |
+| 3,480 tokens | base | 6 | 179.1 | 221.2 | 5.8 | — |
+| 3,480 tokens | fusions | 6 | 163.2 | 208.2 | 4.9 | = base |
+| 3,480 tokens | head | 6 | 158.8 | 197.1 | 3.9 | differ |
+
+The bit-identical changes keep every id of every pass, so the answers and
+pass counts are the base's (also on a 28-token question, 2 passes). The router's
+arithmetic change takes a different trajectory: the 122-token summary in 4
+passes instead of 7 with the same summary reworded in one clause; the
+3,480-token one in the same 6 passes; "17 times 3" (51), the capital of
+France (Paris) and the first five primes are right.
+
+**Served, against vLLM in the same hold** (`diffusion_depth.sh` with the
+head's ReleaseFast full install, then vLLM 0.35, 512 tokens, end of turn
+ignored, the same five nonces on both arms, medians; quiet GPU and no other
+tenant on every request):
+
+| Prompt tokens | Round 5 ours, s | Head, s | vLLM, s | Head / vLLM | First commit, s: head / vLLM | Device MiB: head / vLLM |
+|---:|---:|---:|---:|---:|---|---|
+| 122 | 2.14 | **1.99** | 2.55 | 0.78 | 1.53 / 2.08 | 49,645 / 65,273 (pool) |
+| 3,480 | 3.44 | **2.89** | 3.00 | 0.96 | 2.41 / 2.51 | 51,456 / 65,273 (pool) |
+
+Whole requests are now ahead of vLLM at both prompt sizes (round 5: 0.97
+and 1.11), with every answer a summary of the paragraph. A request's time
+is its passes times the pass: ours takes fewer passes a request than vLLM
+(round 5: 161 against 202 over 16 prompts), and the pass itself is still
+the slower of the two (below).
+
+**E4B decode at the window.** The decode step against depth in one hold,
+ours in process (planned decode, `gpt generate`, the plan-followups base
+binary, 65 tokens, the decode time over 64 steps, chat prompt of
+`prompts.deep(n)`) and llama.cpp v1.2.0 (`llama-bench -fa 1 -p 0 -n 64 -d
+...`, two repetitions), ms a token:
+
+| Depth (tokens) | Ours | llama-bench | Ours / llama-bench |
+|---:|---:|---:|---:|
+| ~130 / 0 | 14.94 | 14.35 | 1.04 |
+| 32,700 / 32,768 | 18.56 | 18.92 | 0.98 |
+| 65,400 / 65,536 | 22.63 | 23.56 | 0.96 |
+| 130,900 | 30.61 | 40.08 | 0.76 |
+
+Our step grows by 0.113 to 0.122 ms per 1,000 keys. The sync-after-launch
+profile at 130,900 puts the seven global layers' staged-group attention at
+2.24 ms each, 537 MB of F16 keys and values each, 240 GB/s (a plain read
+reaches 234): the attention is at the bandwidth, and llama-server's 30.76 ms
+at the window (round 6; llama-bench, which sizes its cache differently,
+gives 40.08 here) is 0.125 ms per 1,000 keys over llama-bench's short step.
+Served on the head (`depth_bench.py`, one server, 3 requests a depth, the
+same model store GGUF):
+
+| Prompt tokens | Prefill, s | Decode, ms a token | Device MiB |
+|---:|---:|---:|---:|
+| 123 | 0.044 | 14.30 | 3,015 |
+| 130,901 | 25.89 | **30.87** | 5,468 |
+
+So the decode step at the window is 30.87 against llama-server's 30.76 (0.4%,
+llama-server not rerun this session) and the short step 14.30 against
+llama-bench's 14.35; round 6's 31.49 was not reproduced (this round changed no
+code on E4B's path). Prefill at the window stays 17% ahead of llama.cpp's
+31.33 s and device memory 1.02 times its 5,350 MiB. The in-process short step
+(14.94 against llama-bench's 14.35) sits in small kernels and their
+launches: 794 a token at depth (126 activation quantizations to q8_1,
+85 + 84 + 42 fused norms, 66 head norms, 101 + 42 row GEMVs, 42 gate/up
+pairs, 42 + 42 attention stages), with no one projection below the
+bandwidth (the gate/up pair at 217 GB/s, the Q6_K head at 230).
+
+**Where the rest of the gap is.** A conditioned pass and its sampling are
+195 ms at 122 prompt tokens and 201 ms at 3,480 (in process) against vLLM's
+173 and 183 (round 5, from its served requests). What separates them, from the base profile less what this round
+removed: the projections on workspace-free cuBLASLt plans with F32 results
+(about 6 ms over vLLM's BF16-output calls at these shapes; a workspace
+did not change the plans), about 5 ms of small kernels left (head norms and
+rotary, the F16 key/value conversions, route grouping over four launches,
+the F32 route sum), the separate vocabulary softmax (about 2.4 ms now,
+vLLM computes it inside its one sampling pass) and the sampler's two reads
+of the logits.
+
+**Prompt prefill** replays in the same runs: 3,480 tokens 977 ms (base) to
+856 to 899 ms (head), 122 tokens 192 to 200 to 177 to 182 ms; the prompt
+chunks run the same fused norms, epilogue and projection inputs (their
+experts keep the staged fused pair). The 259,930-token request and the
+image and video rows of round 6 were not re-measured (inferred not slower:
+their prefill runs these kernels, the vision tower is unchanged).
+
+**Tests and checks** (GB10, Debug `-Dtest-architectures=diffusion_gemma,gpt`
+test binary of the head, shared lane; filters `DiffusionGemma`, `paired
+canvas`, `fused layer entries`, `routed experts over BF16`, `retained F16`,
+`grouped attention`, `width-512`, `categorical entropy`, `logit softcap`,
+`BF16 grouped`, `block diffusion`, `canvas sampling`, `plan compute
+represents the training optimizer`, `source linear`, `A4B`): 119 selected,
+91 passed, 25 skipped, 3 failed: two Metal A4B fixture tests
+(`FileNotFound` on the CUDA host) and "Native source linear assigned scratch
+preserves all source conversions without transient allocations"
+(`PreparedKernelBindingChanged`, the CPU backend, which this branch does not
+touch); every new and DiffusionGemma test passed. Peak RSS 1.1 GB. `zig build
+check -Dstrip=true` with and without `-Dcuda=true` and
+`scripts/check_pruned_builds.sh --jobs 2` (68 builds, 0 failed) pass on the
+head; `regen-cuda-artifacts.sh --write --all` (NVCC 13.0.88 PTX, 13.5
+native) then `--check --all` pass, and the grouped BF16 image was
+regenerated with `regen_cuda_standalone.py --family grouped_bf16_matmul
+--write` after tile codegen. The plan-root test "plan compute represents
+the training optimizer entries" needed a larger comptime branch quota once
+the backend interface grew by two entries.
+
+### Not done
+
+- The DiffusionGemma refinement pass (with its sampling) is still 22 and
+  18 ms (13% and 10%) over vLLM's at 122 and 3,480 prompt tokens, though
+  whole requests are ahead (above). Next: BF16 projection outputs and
+  BF16 weighted route rows (both vLLM's arithmetic, so a reference-validated
+  change, not bit-identical), folding the head norms' F16 key/value
+  conversions into the norms, and one launch for route grouping.
+- E4B decode at the window: 30.87 against llama-server's 30.76 ms (0.4%,
+  cross-session); fewer small launches a token is the remaining lever.
+- A4B native KV checkpoints and the resumed-checkpoint decode step (owned by
+  the Gemma leftovers agent this round).
+
 
 ## Gemma 4 26B-A4B Metal prefill against llama.cpp, re-measured, 2026-12-31
 

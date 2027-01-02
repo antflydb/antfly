@@ -411,6 +411,8 @@ pub const Bf16SourceLinear = struct {
 /// Softmax over each row of a `[rows, width]` F32 matrix whose rows are too
 /// wide for one ordinary row reduction (a vocabulary). The backend keeps its
 /// own wide-row schedule; null declines and the caller keeps `primSoftmax`.
+/// A backend that keeps BF16 tensors (CUDA) takes BF16 rows too and returns
+/// BF16 probabilities: the F32 rows' probabilities rounded to BF16.
 pub const WideRowSoftmaxRequest = struct {
     input: CT,
     width: usize,
@@ -577,6 +579,19 @@ pub const RmsNormTripleResult = struct {
     third: CT,
 };
 
+/// `rmsNormTriple` for results that feed projections: `third_scale`
+/// multiplies the third result after its weight (one rounding, as
+/// `multiplyScalar` would), and the results marked in `projection_input`
+/// keep their BF16 roundings beside them (`rmsNormProjectionInput`).
+pub const RmsNormTripleRequest = struct {
+    input: CT,
+    weights: [3]CT,
+    dim: usize,
+    eps: f32,
+    third_scale: ?f32 = null,
+    projection_input: [3]bool = .{ false, false, false },
+};
+
 /// Exact NCHW transposed-convolution request. Weights use the ONNX layout
 /// [in_channels, out_channels / groups, kernel...]. Only the first
 /// `num_spatial` entries of each spatial array are used.
@@ -674,6 +689,10 @@ pub const ParallelFfnPostResidualRequest = struct {
     /// `parallel-ffn-post-residual-scale` rewrite sets it). A backend that
     /// does not apply it declines the request.
     output_scale: ?CT = null,
+    /// Publish each result rounded to a BF16 value (in F32 storage), as
+    /// `tryRoundBf16F32` of the result would. A backend that does not
+    /// round declines the request.
+    round_bf16: bool = false,
 };
 
 /// The multi-stream hyper-connection read: normalize each of `streams`
@@ -4737,6 +4756,17 @@ pub const ComputeBackend = struct {
         /// One token's Q, K and V head norms in one entry (`QkvHeadsNormRopeRequest`).
         rmsNormQkvHeadsRope: ?*const fn (ctx: *anyopaque, request: *const QkvHeadsNormRopeRequest) anyerror!?LinearNoBiasTripleResult = null,
 
+        /// `rmsNorm` whose result feeds BF16 projections: the backend may
+        /// keep the result's BF16 roundings beside it, written by the norm,
+        /// so the projections that read it stage nothing. The F32 result is
+        /// `rmsNorm`'s; null where the backend keeps no such copy.
+        rmsNormProjectionInput: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, dim: usize, eps: f32) anyerror!?CT = null,
+
+        /// `RmsNormTripleRequest`: three norms of one row sharing its
+        /// denominator, with the third's scale and BF16 projection copies;
+        /// each result the separate ops' bits. Null declines.
+        rmsNormTripleProjection: ?*const fn (ctx: *anyopaque, request: *const RmsNormTripleRequest) anyerror!?RmsNormTripleResult = null,
+
         /// Applies three RMSNorm weights to the same input. Backends may share
         /// the denominator reduction used by parallel FFN/router branches.
         rmsNormTriple: ?*const fn (ctx: *anyopaque, input: CT, first_weight: CT, second_weight: CT, third_weight: CT, dim: usize, eps: f32) anyerror!?RmsNormTripleResult = null,
@@ -7329,6 +7359,16 @@ pub const ComputeBackend = struct {
     pub fn rmsNormConsumeInput(self: *const ComputeBackend, input: CT, weight: CT, dim: usize, eps: f32) !?CT {
         if (self.vtable.rmsNormConsumeInput) |f| return f(self.ptr, input, weight, dim, eps);
         return null;
+    }
+
+    pub fn rmsNormTripleProjection(self: *const ComputeBackend, request: *const RmsNormTripleRequest) !?RmsNormTripleResult {
+        const op = self.vtable.rmsNormTripleProjection orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn rmsNormProjectionInput(self: *const ComputeBackend, input: CT, weight: CT, dim: usize, eps: f32) !?CT {
+        const op = self.vtable.rmsNormProjectionInput orelse return null;
+        return op(self.ptr, input, weight, dim, eps);
     }
 
     pub fn rmsNormTriple(self: *const ComputeBackend, input: CT, first_weight: CT, second_weight: CT, third_weight: CT, dim: usize, eps: f32) !?RmsNormTripleResult {

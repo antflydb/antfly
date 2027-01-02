@@ -430,6 +430,13 @@ pub const TextRequest = struct {
         try self.sink.publish(self.sink.context, ids);
     }
 
+    /// Whether the device sampler applies the final softcap itself (it
+    /// reads every logit once anyway), so the pass returns uncapped logits.
+    fn samplerCaps(self: *const TextRequest) bool {
+        const cap = self.weights.cfg.final_logit_softcapping;
+        return self.device_sampling and self.sink.first_refinement == null and std.math.isFinite(cap) and cap > 0;
+    }
+
     pub fn decodePass(self: *TextRequest, canvas: *const Tokens, temperature_value: f32, pass: *Pass) !void {
         var ids: [canvas_length]i64 = undefined;
         for (&ids, canvas) |*dst, id| dst.* = id;
@@ -441,7 +448,13 @@ pub const TextRequest = struct {
             else
                 null;
             defer if (host_soft) |value| self.cb.free(value);
-            const refined = try self.planned.refine(&ids, &self.planned_cache, self.device_signal orelse host_soft);
+            // The device sampler caps each logit as it reads it; a host
+            // reader (no device sampling, or the first-refinement hook)
+            // takes the capped logits.
+            const refined = if (self.samplerCaps())
+                try self.planned.refineUncapped(&ids, &self.planned_cache, self.device_signal orelse host_soft)
+            else
+                try self.planned.refine(&ids, &self.planned_cache, self.device_signal orelse host_soft);
             self.clearDeviceSignal();
             break :logits refined;
         };
@@ -472,7 +485,7 @@ pub const TextRequest = struct {
             const cuda = @import("../ops/cuda/cuda_compute.zig");
             var outcomes: [canvas_length]cuda.CategoricalPosition = undefined;
             try self.check();
-            self.device_signal = try cuda.sampleCategoricalEntropyRows(self.cb, logits, &uniforms, &outcomes, vocab, temperature_value);
+            self.device_signal = try cuda.sampleCategoricalEntropyRowsCapped(self.cb, logits, &uniforms, &outcomes, vocab, temperature_value, if (self.samplerCaps()) self.weights.cfg.final_logit_softcapping else null);
             errdefer self.clearDeviceSignal();
             if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PASSES")) {
                 std.debug.print("diffusion CUDA sampler rows={d} conditioning_bytes={d} result_readback_bytes={d}\n", .{ outcomes.len, @as(usize, vocab) * outcomes.len * @sizeOf(f32), @sizeOf(@TypeOf(outcomes)) });
@@ -823,6 +836,43 @@ test "CUDA categorical entropy and BF16 conditioning match ordered host sampling
     const invalid = try cb.fromFloat32Shape(&.{std.math.nan(f32)}, &.{ 1, 1 });
     defer cb.free(invalid);
     try std.testing.expectError(error.InvalidLogits, cuda.sampleCategoricalEntropyRows(&cb, invalid, uniforms[0..1], positions[0..1], 1, 1));
+}
+
+test "CUDA categorical entropy capping raw logits as it reads them equals it over softcapped logits bit for bit" {
+    if (!@import("build_options").enable_cuda) return error.SkipZigTest;
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    const allocator = std.testing.allocator;
+    var compute = cuda.CudaCompute.testing.init(allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    if (!cuda.supportsCategoricalEntropyRows(&cb)) return error.SkipZigTest;
+    const rows = 4;
+    const width = 8192;
+    const cap: f32 = 30;
+    const values = try allocator.alloc(f32, rows * width);
+    defer allocator.free(values);
+    var prng = std.Random.DefaultPrng.init(11);
+    // Logits past the cap's knee and near zero, where the expansions differ.
+    for (values, 0..) |*value, i| value.* = prng.random().floatNorm(f32) * @as(f32, if (i % 3 == 0) 40 else 2);
+    const raw = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(values, &.{ rows, width }));
+    defer cb.free(raw);
+    const capped = (try cb.logitSoftcap(&.{ .input = raw, .cap = cap, .bf16_input = true })) orelse return error.SkipZigTest;
+    defer cb.free(capped);
+    const uniforms = [_]f32{ 0.2, 0.5, 0.75, 0.999 };
+    for ([_]f32{ 1.0, 0.73 }) |temperature| {
+        var want_positions: [rows]cuda.CategoricalPosition = undefined;
+        var got_positions: [rows]cuda.CategoricalPosition = undefined;
+        const want = try cuda.sampleCategoricalEntropyRows(&cb, capped, &uniforms, &want_positions, width, temperature);
+        defer cb.free(want);
+        const got = try cuda.sampleCategoricalEntropyRowsCapped(&cb, raw, &uniforms, &got_positions, width, temperature, cap);
+        defer cb.free(got);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&want_positions), std.mem.sliceAsBytes(&got_positions));
+        const want_rows = try cb.toFloat32(want, allocator);
+        defer allocator.free(want_rows);
+        const got_rows = try cb.toFloat32(got, allocator);
+        defer allocator.free(got_rows);
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want_rows)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got_rows)));
+    }
 }
 
 test "CUDA categorical entropy matches full captured refinement logits" {
