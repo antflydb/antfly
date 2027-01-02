@@ -7052,9 +7052,77 @@ def _commit_failure(cluster, response):
     return response.status_code, reason, dict(counts)
 
 
+_SEED_RETRY_SCOPES = {
+    "topology_changed": "topology",
+    "participant_unavailable": "participant",
+    "doc_identity_unavailable": "doc_identity",
+    "session_lease_lost": "session",
+}
+
+
+def _seed_conflict_delay(receipt):
+    """Only a terminal, retryable TransactionSessionCommitResponse can be restaged."""
+    conflict = receipt.get("conflict")
+    if receipt.keys() != {"transaction_id", "status", "conflict"} or not isinstance(
+        conflict, dict
+    ):
+        return None
+    kind = conflict.get("kind")
+    # Never log the key, participant, raw diagnostic or a server-supplied label.
+    label = (
+        kind
+        if kind
+        in (
+            *_SEED_RETRY_SCOPES,
+            "transaction_conflict",
+            "intent_conflict",
+            "version_conflict",
+            "torn_state",
+        )
+        else "unknown"
+    )
+    print("tenant source conflict", label, flush=True)
+    if (
+        not isinstance(kind, str)
+        or kind not in _SEED_RETRY_SCOPES
+        or conflict.get("retry_scope") != _SEED_RETRY_SCOPES[kind]
+        or conflict.get("retryable") is not True
+        or conflict.get("table") not in ("", "tenant_docs")
+        or not isinstance(conflict.get("key"), str)
+        or not isinstance(conflict.get("message"), str)
+        or conflict.keys()
+        - {
+            "kind",
+            "retry_scope",
+            "retryable",
+            "retry_after_ms",
+            "table",
+            "key",
+            "message",
+            "participant",
+        }
+    ):
+        return None
+    if "participant" in conflict:
+        participant = conflict["participant"]
+        if (
+            not isinstance(participant, dict)
+            or not participant
+            or participant.keys() - {"group_id", "phase"}
+            or participant.get("phase", "begin") not in ("begin", "prepare", "resolve")
+            or type(participant.get("group_id", 1)) is not int
+            or not 0 < participant.get("group_id", 1) < 2**64
+        ):
+            return None
+    delay = conflict.get("retry_after_ms")
+    if type(delay) is not int or not 0 < delay < 2**32:
+        return None
+    return max(0.1, delay / 1000)
+
+
 def _seed_abort_delay(reply, tx):
-    """Accept only a retryable TransactionWriteError for this exact session."""
-    if reply.status_code != 503 or not isinstance(reply.content, bytes):
+    """Accept only an explicit retryable abort for this exact session."""
+    if reply.status_code not in (409, 503) or not isinstance(reply.content, bytes):
         return None
     if (
         len(reply.content) > 4096
@@ -7065,8 +7133,16 @@ def _seed_abort_delay(reply, tx):
         receipt = json.loads(reply.content, object_pairs_hook=_unique_object)
     except (ValueError, RecursionError):
         return None
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("transaction_id") != tx
+        or receipt.get("status") != "aborted"
+    ):
+        return None
+    if reply.status_code == 409:
+        return _seed_conflict_delay(receipt)
     code = "transaction_precommit_aborted"
-    if not isinstance(receipt, dict) or receipt.keys() - {
+    if receipt.keys() - {
         "transaction_id",
         "status",
         "code",
@@ -7078,9 +7154,7 @@ def _seed_abort_delay(reply, tx):
         return None
     delay = receipt.get("retry_after_ms", 500)
     if (
-        receipt.get("transaction_id") != tx
-        or receipt.get("status") != "aborted"
-        or receipt.get("code") != code
+        receipt.get("code") != code
         or receipt.get("error", code) != code
         or not isinstance(receipt.get("message"), str)
         or receipt.get("retryable") is not True
@@ -7091,7 +7165,7 @@ def _seed_abort_delay(reply, tx):
     return max(0.1, delay / 1000)
 
 
-def _seed_tenant_restore_page(admin, endpoint, docs):
+def _seed_tenant_restore_page(admin, endpoint, docs, *, refresh=None):
     """Share one deadline across fresh admissions and same-ID reconciliation."""
     deadline = time.monotonic() + 120
 
@@ -7133,8 +7207,10 @@ def _seed_tenant_restore_page(admin, endpoint, docs):
         retired.add(tx)
         if len(retired) >= 4 or time.monotonic() + delay >= deadline:
             pytest.fail("tenant source page rejected before commit")
-        print("tenant source page precommit abort", len(retired), flush=True)
+        print("tenant source page confirmed abort", len(retired), flush=True)
         time.sleep(delay)
+        if refresh is not None:
+            root = refresh(timeout()) + "/transactions"
 
 
 def _commit_tenant_restore_page(admin, session, tx, timeout):
@@ -7332,6 +7408,98 @@ def test_tenant_restore_page_only_restages_a_confirmed_abort(monkeypatch, case):
 
 
 @pytest.mark.parametrize(
+    "kind,scope",
+    [
+        ("topology_changed", "topology"),
+        ("participant_unavailable", "participant"),
+        ("doc_identity_unavailable", "doc_identity"),
+        ("session_lease_lost", "session"),
+    ],
+)
+def test_tenant_source_conflict_refreshes_only_confirmed_retryable_aborts(
+    monkeypatch, capsys, kind, scope
+):
+    from unittest.mock import Mock
+
+    first, second = "a" * 32, "b" * 32
+    conflict = dict(
+        kind=kind,
+        table="tenant_docs",
+        key="sensitive-key",
+        message="sensitive-message",
+        retryable=True,
+        retry_after_ms=250,
+        retry_scope=scope,
+        participant={"group_id": 4, "phase": "prepare"},
+    )
+    receipt = dict(transaction_id=first, status="aborted", conflict=conflict)
+
+    def response(code, row):
+        reply = requests.Response()
+        reply.status_code = code
+        reply.headers["Content-Type"] = "application/json"
+        reply._content = json.dumps(row).encode()
+        return reply
+
+    for change in (
+        {"status": "committed"},
+        {"transaction_id": second},
+        {"tables": {}},
+        {"conflict": None},
+        *(
+            {"conflict": dict(conflict, **edit)}
+            for edit in (
+                {"kind": "intent_conflict"},
+                {"kind": "sensitive-reason"},
+                {"kind": "torn_state"},
+                {"retry_scope": "other"},
+                {"table": "other"},
+                {"retryable": False},
+                {"retryable": 1},
+                {"retry_after_ms": 0},
+                {"retry_after_ms": True},
+                {"retry_after_ms": 2**32},
+                {"reason": "unique_constraint_violation"},
+                {"participant": {"phase": "other"}},
+                {"participant": {"group_id": False}},
+            )
+        ),
+    ):
+        assert _seed_abort_delay(response(409, dict(receipt, **change)), first) is None
+    assert _seed_abort_delay(response(503, receipt), first) is None
+    duplicate = response(409, receipt)
+    duplicate._content = duplicate.content.replace(
+        b'"retryable": true', b'"retryable": false, "retryable": true'
+    )
+    assert _seed_abort_delay(duplicate, first) is None
+
+    delays = []
+    monkeypatch.setattr(time, "sleep", delays.append)
+    refresh = Mock(return_value="http://replacement")
+    admin = Mock()
+    admin.post.side_effect = [
+        response(201, dict(transaction_id=first)),
+        response(200, dict(transaction_id=first, status="staged")),
+        response(409, receipt),
+        response(201, dict(transaction_id=second)),
+        response(200, dict(transaction_id=second, status="staged")),
+        response(200, dict(transaction_id=second, status="committed")),
+    ]
+    _seed_tenant_restore_page(admin, "http://origin", {"a": {}}, refresh=refresh)
+    calls = admin.post.call_args_list
+    assert [call.args[0] for call in calls] == [
+        f"http://{host}/transactions/{suffix}"
+        for host, tx in (("origin", first), ("replacement", second))
+        for suffix in ("begin", f"{tx}/stage", f"{tx}/commit")
+    ]
+    assert calls[1].kwargs["json"] == calls[4].kwargs["json"]
+    assert delays == [0.25]
+    refresh.assert_called_once()
+    admin.get.assert_not_called()
+    assert "sensitive" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
     "case",
     ["lost", "active", "pending", "denied", "aborted", "foreign", "volatile", "repair"],
 )
@@ -7465,9 +7633,16 @@ def _check_large_tenant_restore(cluster, archive, properties):
         )
         assert topology, c.debug_logs()
         (group,) = topology[1]
+
         # Keep source Raft proposals near 128 KiB. Archive frames and
         # restore transactions still contain up to 64 rows. Refresh the
         # reported leader before staging each independent source session.
+        def refresh(timeout):
+            report = c.wait_for_group_leader(group, timeout_s=timeout)
+            return c.data_api_urls[
+                c.data_node_ids.index(int(report["leader_store_id"]))
+            ]
+
         batch_size = 32
         for start in range(0, 8192, batch_size):
             if start and start % 1024 == 0:
@@ -7503,7 +7678,7 @@ def _check_large_tenant_restore(cluster, archive, properties):
                 }
                 for i in range(start, start + batch_size)
             }
-            _seed_tenant_restore_page(admin, endpoint, docs)
+            _seed_tenant_restore_page(admin, endpoint, docs, refresh=refresh)
 
             # Confirm each batch is visible before scheduling another.
             # Only the read is repeated, including after a leadership change.
