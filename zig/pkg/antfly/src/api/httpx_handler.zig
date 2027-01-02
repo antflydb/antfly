@@ -29835,7 +29835,7 @@ test "httpx agent generation routes durable planning through the configured infe
             .closing = if (background) &closing else null,
         };
         try group.concurrent(io, Upstream.serve, .{ &upstream, &upstream_failure });
-        var generated = try worker.iface().executeChain(a, &.{.{ .generator = .{ .provider = .antfly, .model = "fixture", .tools_json = "[]" } }}, &.{.{ .role = .user, .content = .{ .text = "synthetic" } }});
+        var generated = try worker.iface().executeChain(a, &.{.{ .generator = .{ .provider = .antfly, .model = "fixture", .url = "" } }}, &.{.{ .role = .user, .content = .{ .text = "synthetic" } }});
         defer generated.deinit();
         try group.await(io);
         if (upstream_failure) |err| return err;
