@@ -37,6 +37,22 @@ one candidate passed the entire release contract.
 
 Each result below identifies its scope and the build or inputs used.
 
+### Stripped Debug package with the snapshot handoff fix
+
+Both Macs verified CLI `7327bd352b23`, library `21c98396da1d` and
+the four-stage log `eadf381070ba`. The manifest `9e4433e32d35`
+covers 7,581 native files, including the
+[checked mapping change](https://github.com/antflydb/antfly/commit/ed1cef5cf4).
+The build ran on spiderbeetle with one Zig job, stripping enabled
+and local inference disabled. The library matched the earlier build.
+
+All 403 required outcomes passed. The log records 10,356 passes
+including repeats, 12 skips, zero failures and zero leaks across
+171 groups. This includes the retained-reader checks for all three
+replication modes. Both 4,096-range state-machine runs reproduced the
+page counts, wire sizes and checkpoint positions below. These results
+cover the engine checks. The fourteen packaged drills run separately.
+
 ### First stripped Debug package after the capacity changes
 
 Both Macs verified CLI `f30633e83de7`, library `21c98396da1d` and the
@@ -121,8 +137,8 @@ for a CLI without explicit disk opt-in. All 22 plan, selection and
 evidence checks passed (`3491319b110f`). This verifies scheduling
 and prerequisites. It does not count as a Linux recovery result.
 
-[The updated runner](https://github.com/antflydb/antfly/commit/7559ebd34a7c59a126ec2246641aab4b2e0d3924)
-pins 671 inputs (`c8f1a44a1d20`), including eight public proof fixtures
+[The updated runner](https://github.com/antflydb/antfly/commit/2670b2419858f8216438576c2fb91bbe0a4cf5bb)
+pins 672 inputs (`5aa170017a03`), including eight public proof fixtures
 from v0.3.12. Both Macs reproduced this inventory. The packaged release
 requires 151 cases in 14 ordered drills. A 12-drill report cannot
 satisfy the current contract. For a resumable run, use the
@@ -130,15 +146,23 @@ satisfy the current contract. For a resumable run, use the
 and keep its exact CLI and component log together.
 
 The stripped ReleaseFast CLI `ddb375be3164` passed both scopes on macOS
-arm64 with the stricter rotation checks. The first ran with an empty executable
+arm64 before the predecessor checks changed. The first ran with an empty executable
 search path. The second used only the system tool directories for
 encrypted APFS. Both runs used local credentials and loopback listeners.
-The joint replay verified 294 distinct identities.
+Replay with the latest verifier checked 396 distinct identities,
+including 102 predecessor envelopes.
 
 | Scope | Result | Report SHA-256 prefix |
 | --- | --- | --- |
 | Ordinary storage | All three cases passed in 78.98 s. The catalog accepted its eighth write after restart. The data fleet reached 24 rows, including nine written during voter outages. | `2b6a520c0168` |
 | Encrypted APFS | The replacement case passed in 128.41 s. All six voters reopened their restored disks. Three more writes brought the total to 27 rows. | `a3ecab3fff5d` |
+
+On spiderbeetle the same CLI passed all four cases with the updated
+runner. Ordinary recovery took 48.91 s (`780a58fd8a7c`).
+Encrypted APFS replacement took 69.54 s (`5ee3d8b4664b`).
+The second Mac reproduced the joint audit digest `c0a0f2c4833d`.
+The two independent runs shared no identities across 792 checks,
+including 438 envelope digests and 234 store IDs.
 
 The runner checks for repeated store identities and envelopes before
 each voter starts rewrapping and again before restart. The check runs
@@ -147,6 +171,22 @@ unchanged. The packaged rotation, journal and release tests passed
 981 cases (`056bf4304f99`). These include a synthetic build invocation
 for each of the two release stages. ShellCheck passed and Bash
 parsed all five release and local storage examples.
+
+The [storage verifier](../../scripts/recovery/storage_qualification.py)
+accepted both saved reports with an empty executable search path
+(`ad2bff7bce92`). It runs the same case and cross-fleet checks as
+the release audit. Both the storage and tenant verifiers pin the files,
+check freshness and recheck all generations before returning a summary.
+The earlier [offline suite](https://github.com/antflydb/antfly/commit/ace81790c0) passed
+2,795 release, transport and upgrade tests (`5211b81c8485`).
+The updated verifier checks predecessor and successor envelopes against
+every voter and account store, including across both fleets. The order
+of the two file arguments is immaterial. Volume replacement must start
+after ordinary recovery finishes. All 64 focused checks passed
+(`6b986958f201`), including overlapping and reversed drills.
+The combined rotation, receipt, transport, release and upgrade run
+passed 2,988 cases (`5cf5e7a1f384`). The real-control interruption
+case requires the packaged CLI and library and skipped in that run.
 
 The first volume run stopped when a live QuePaxa voter atomically
 published its next application checkpoint during a read. The
@@ -213,7 +253,15 @@ abort for the original ID. Lost replies stay on that ID and a missing
 session still fails the run. A subsequent run stopped on HTTP 409.
 Neither run recorded the reason. The fixture now checks the structured
 conflict kind, retry scope and delay before refreshing the group leader.
-All 40 focused tests passed (`4e57397a7e50`).
+All 40 focused tests passed (`4e57397a7e50`). The next run reached
+7,168 rows and then returned HTTP 503 followed by HTTP 404. The
+[updated diagnostics](https://github.com/antflydb/antfly/commit/d2a80a065a)
+record only the batch offset and a bounded set of error categories.
+All 45 targeted tests passed (`b627073ddfa8`). A live rerun confirmed
+two retryable participant aborts. At row 6,656 the coordinator could
+not confirm its decision and the status endpoint returned 404. That
+response supplied no evidence to repeat the write. This happened
+during source creation, before export or restore.
 
 The last direct-pod run on Linux arm64 restored the six voter volumes
 and checked all 48 envelopes (`b1c3ce300cf7`). The disposable cluster
@@ -3340,7 +3388,7 @@ check that no retained copy still depends on it.
 ### Release qualification
 
 - [ ] Verify released plaintext migration, interruption and recovery with the same backend. Check rows and indexes after cold reopen.
-- [ ] Run the packaged regression and local kind recovery checks. Record exact binaries, SDK versions and compatibility limits.
+- [ ] Run the packaged regression, native local recovery and encrypted volume replacement checks. Record exact binaries, SDK versions and compatibility limits.
 - [ ] Measure encrypted indexes, queries, backup throughput and restore memory with stripped ReleaseFast builds.
 
 The v0.3.12 mixed-version plaintext batch regression passed on
