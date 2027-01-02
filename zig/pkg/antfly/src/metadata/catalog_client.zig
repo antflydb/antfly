@@ -65,7 +65,7 @@ pub fn complete(comptime methods: anytype) @TypeOf(methods) {
 
 test "catalog client binds schema and lease conveniences to the final transport" {
     const tables = @import("../api/tables.zig");
-    const Surface = @import("../api/http_server.zig").StatusSource;
+    const Surface = @import("../api/status_source.zig").StatusSource;
     const Fixture = struct {
         lease: ?Lease = null,
         writes: u8 = 0,

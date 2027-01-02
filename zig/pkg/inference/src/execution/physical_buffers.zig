@@ -17,6 +17,7 @@
 //! Frames are reusable only after their values have released every lease, and
 //! device submission dependencies are established before an address is reused.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ml = @import("ml");
 const ops = @import("../ops/ops.zig");
 const buffers = @import("buffer_plan.zig");
@@ -1467,6 +1468,8 @@ pub const Pool = struct {
                 };
             };
         }
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_DENSE_SCHEDULE_TRACE") and child.payload_coverage != .complete)
+            std.debug.print("dense_schedule: payload coverage {any} regions={d} device_inputs={d}\n", .{ child.payload_coverage, child.regions.len, child.device_input_plans.len });
         if (child.metal_frame_dispatch and child.device_input_plans.len != 0 and (child.payload_coverage != .complete or (profile == .synchronous and child.regions.len != 0))) return null;
 
         if (profile == .unknown and child.metal_frame_dispatch and child.regions.len != 0 and child.payload_coverage != .complete) return null;
@@ -4050,7 +4053,7 @@ test "prepared physical frame metadata allocation failures release every owner" 
             try std.testing.expectEqual(@as(u64, 1), usage.host_workspace.leases_released);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 const TestHostIngress = struct {
@@ -4183,7 +4186,7 @@ test "prepared host ingress frame owner validates metadata retains outputs and u
             try std.testing.expectEqual(@as(usize, 32), refined.host_scratch_bytes);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "prepared ingress cancellation and confirmed faults reuse or reclaim exact quota before retry" {
@@ -4471,7 +4474,7 @@ const RegionFrameFixture = struct {
 test "frozen region frame pins transfer to completion and uncertain errors drain without replay" {
     if (comptime @import("build_options").enable_wasm) return error.SkipZigTest;
     try RegionFrameFixture.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, RegionFrameFixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, RegionFrameFixture.run, .{});
 }
 
 test "shared host arena shrinks obsolete kernels while preserving real region preparation scratch" {
@@ -5077,8 +5080,8 @@ test "region-only physical output banks alias views and workspace share exact co
 
 test "region-only physical bank acquisition unwinds cold metadata and view allocation failures" {
     if (comptime @import("build_options").enable_wasm) return error.SkipZigTest;
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, regionOnlyDeclaredStorageCase, .{false});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, regionOnlyDeclaredStorageCase, .{true});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, regionOnlyDeclaredStorageCase, .{false});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, regionOnlyDeclaredStorageCase, .{true});
 }
 
 const TerminalReceivingFixture = struct {
@@ -5204,7 +5207,7 @@ const TerminalReceivingFixture = struct {
 test "operation receiving precedes adoption failure rolls back old facts and preserves harmless physical probes" {
     if (comptime @import("build_options").enable_wasm) return error.SkipZigTest;
     try TerminalReceivingFixture.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, TerminalReceivingFixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, TerminalReceivingFixture.run, .{});
 }
 
 const TerminalReuseFixture = struct {
@@ -5288,7 +5291,7 @@ const TerminalReuseFixture = struct {
 test "pending exact managed operation blocks warm credit and sole-bank reuse until actual terminal publication" {
     if (comptime @import("build_options").enable_wasm) return error.SkipZigTest;
     try TerminalReuseFixture.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, TerminalReuseFixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, TerminalReuseFixture.run, .{});
 }
 
 fn privateNativePreparationCase(a: std.mem.Allocator, borrowable: bool) !void {

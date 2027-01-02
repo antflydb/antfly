@@ -20,7 +20,7 @@ const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const domain = local.system_catalog_domain;
 const Context = local.api_operation.RequestContext;
-const server_mod = @import("../../http_server.zig");
+const server_mod = @import("antfly_source_root").antfly_sources.http_server;
 const birth = @import("../../../metadata/managed_table_birth.zig");
 const Call = @import("../../../system_catalog/server_call.zig").Call;
 

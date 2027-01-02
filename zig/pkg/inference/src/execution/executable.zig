@@ -16,6 +16,7 @@
 //! Prepare once; repeated submission reuses optimization, graph analysis,
 //! partition implementations, physical planning and backend command caches.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ops = @import("../ops/ops.zig");
 const interpreter = @import("../graph/interpreter.zig");
 const ModelProgram = @import("program.zig").ModelProgram;
@@ -1577,7 +1578,6 @@ test "prepared CUDA gather uses assigned control scratch and validates current e
 
 fn qualifyCudaVendorReplay(with_bias: bool, evict_before_capture: bool) !void {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    if (!@import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CUBLASLT", true)) return error.SkipZigTest;
     const a = std.testing.allocator;
     const ml = @import("ml");
     var context = @import("../backends/compute_context.zig").BackendContext.init(a, .cuda, null) catch |err| switch (err) {
@@ -1914,7 +1914,7 @@ test "prepared physical Metal lease construction and retained views unwind every
             try std.testing.expectEqualSlices(f32, &.{ -1, 2, -3, 4 }, &values);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{ cb, input });
+    try platform.allocator.checkAllAllocationFailures(a, Case.run, .{ cb, input });
 }
 test "prepared physical Metal executor allocation failures cancel owned frames before bank reuse" {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
@@ -1958,7 +1958,7 @@ test "prepared physical Metal executor allocation failures cancel owned frames b
             for (zero) |value| try std.testing.expectEqual(@as(f32, 0), value);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{ &executable, &program, &cb, x, input });
+    try platform.allocator.checkAllAllocationFailures(a, Case.run, .{ &executable, &program, &cb, x, input });
 }
 test "prepared physical warm claims lend exact bank quota without a release or capacity gap" {
     if (comptime @import("build_options").enable_wasm) return error.SkipZigTest;
@@ -2338,7 +2338,7 @@ test "prepared immutable literal construction and independent publication unwind
             try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, values);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "prepared immutable literal selections lend only their own pinned bank credit" {
@@ -4546,24 +4546,12 @@ test "prepared Metal F32 MPS projection uses the assigned graph output" {
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     const ml = @import("ml");
-    const Env = struct {
-        extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-        extern "c" fn unsetenv([*:0]const u8) c_int;
-    };
-    const enable_mps = "ANTFLY_METAL_ENABLE_DENSE_MPS_LINEAR";
-    const previous = if (std.c.getenv(enable_mps)) |value| try a.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (previous) |value| {
-        _ = Env.setenv(enable_mps, value.ptr, 1);
-        a.free(value);
-    } else {
-        _ = Env.unsetenv(enable_mps);
-    };
-    try std.testing.expectEqual(@as(c_int, 0), Env.setenv(enable_mps, "1", 1));
-
     var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
     defer context.deinit(a);
     const cb = context.computeBackend();
     const runtime = context.metal_hosted.compute.provider_impl.raw_decode_runtime;
+    const previous_mps = metal.antfly_metal_swap_dense_mps_linear_preference(runtime, true);
+    defer _ = metal.antfly_metal_swap_dense_mps_linear_preference(runtime, previous_mps);
     const rows = 128;
     const width = 64;
     var data: [rows * width]f32 = undefined;

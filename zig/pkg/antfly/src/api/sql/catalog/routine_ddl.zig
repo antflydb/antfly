@@ -220,7 +220,7 @@ test "SQL planner SUPPORT pins exact point lookup and never turns failed reads i
     try path.append(try @import("../../../pgwire/search_path.zig").Namespace.init("helpers"));
     for ([_]Mode{ .absent, .unavailable, .revision_changed, .incarnation_changed }) |mode| {
         var source: Source = .{ .mode = mode };
-        const http = @import("../../http_server.zig");
+        const http = @import("antfly_source_root").antfly_sources.http_server;
         var server = http.ApiHttpServer.init(a, .{}, .{ .ptr = &source, .vtable = &.{ .status = Source.status, .system_catalog = Source.call, .supports_sql_routines = true } }, null, null);
         defer server.deinit();
         var identity: ?http.AuthenticatedIdentity = null;

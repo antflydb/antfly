@@ -151,6 +151,9 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     const antfly_client_pkg_mod = options.antfly_client_pkg_mod;
     const capi_mod = options.capi_mod;
     const local_inference = production_antfly_imports.local_inference;
+    const stage_remote = b.option(bool, "stage-remote-debug", "Split stripped remote Debug API and storage compilation at LLVM bitcode") orelse false;
+    if (stage_remote and production_antfly_imports.stripped_remote != .darwin_debug and production_antfly_imports.stripped_remote != .linux_debug)
+        std.process.fatal("-Dstage-remote-debug requires the native stripped remote Debug profile", .{});
     const main_module_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("pkg/antfly/src/main.zig"),
         .target = target,
@@ -189,6 +192,20 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     // Experiment on the cold command entry module without changing the
     // optimization of shared storage/search/inference dependencies or tests.
     const cli_optimize = b.option(std.lang.Optimize, "cli-optimize", "Optimization of the CLI runtime entry module (defaults to product mode)") orelse optimize;
+    // Zig records every literal import, even in unused declarations. Keep
+    // the observer and direct imports on the same Raft type definitions.
+    const raft_contracts = b.createModule(.{
+        .root_source_file = b.path("lib/raft/src/contracts.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "replication_checkpoint", .module = production_antfly_imports.replication_checkpoint }},
+    });
+    const read_observer = b.createModule(.{
+        .root_source_file = b.path("lib/raft/src/read_state_observer.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "raft_engine", .module = raft_contracts }},
+    });
     inline for (std.meta.tags(RuntimeLibraryUnit)) |unit| {
         // The server executable and focused server artifacts reuse their owning
         // runtime units. Public embedded products have independent owners.
@@ -203,6 +220,10 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         // The storage kernel provides audio kernels for the other server archives.
         if (unit == .storage_kernel) role_mod.addImport("inference_audio", production_antfly_imports.inference_audio);
         var role_imports = production_antfly_imports;
+        if (unit == .api_kernel or unit == .storage_kernel) {
+            role_imports.raft_engine = raft_contracts;
+            role_imports.read_state_observer = read_observer;
+        }
         role_imports.boundary_profile = switch (unit) {
             .cli, .inference => .common,
             .distributed, .api_kernel, .serverless => .owner,
@@ -324,7 +345,13 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         if (unit == .api_kernel and strip and optimize == .debug and
             target.result.cpu.arch == .aarch64 and target.result.os.tag == .linux)
             role_artifact.link_function_sections = true;
-        if (unit == .api_kernel and runtime_memory.separateApiCodegen(memory_profile)) {
+        if (stage_remote and (unit == .api_kernel or unit == .storage_kernel)) {
+            // Release Zig's frontend before LLVM emits the two largest adapters.
+            // Keep both steps inside the existing owner and link contract.
+            const name = b.fmt("{s}-bc", .{role_artifact.name});
+            runtime_bitcode[@backingInt(unit)] = shared_library.stageArchive(b, role_artifact, name, compile_max_rss);
+            role_artifact.root_module.strip = true;
+        } else if (unit == .api_kernel and runtime_memory.separateApiCodegen(memory_profile)) {
             runtime_bitcode[@backingInt(unit)] = shared_library.stageArchive(b, role_artifact, "antfly-api-bitcode", runtime_memory.api_bitcode_max_rss);
         } else if (unit == .storage_kernel and production_antfly_imports.linux_cpu_debug_archives and !strip) {
             runtime_bitcode[@backingInt(unit)] = shared_library.stageArchive(b, role_artifact, "antfly-storage-kernel-bitcode", shared_library.linux_storage_bitcode_rss);

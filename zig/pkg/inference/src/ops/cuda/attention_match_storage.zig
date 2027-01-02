@@ -17,7 +17,8 @@
 //! serving binding: bias/coverage-aware dispatch must be qualified separately.
 //! Caller holds the CUDA context and source cache exclusively through upload.
 const std = @import("std");
-const half_exact = @import("half_exact.zig");
+const half_exact = @import("../../runtime/kv/half_exact.zig");
+const device_bytes = @import("../../runtime/kv/attention_match_device_bytes.zig");
 const context_mod = @import("context.zig");
 const buffer_mod = @import("buffer.zig");
 const checkpoint = @import("../../runtime/kv/attention_match_checkpoint.zig");
@@ -25,7 +26,8 @@ const packed_storage = checkpoint.packed_storage;
 const rotated = @import("../../runtime/kv/turboquant_rotated.zig");
 const Control = @import("../../runtime/kv/attention_match.zig").Control;
 
-pub const Precision = enum { f16, f32 };
+pub const Precision = device_bytes.Precision;
+pub const allocationBytesWithControl = device_bytes.allocationBytesWithControl;
 pub const Head = struct {
     layer: u32 = 0,
     head: u32 = 0,
@@ -392,38 +394,6 @@ fn mul(a: usize, b: usize) !usize {
     return std.math.mul(usize, a, b) catch error.CudaMemoryLimitExceeded;
 }
 
-/// CPU-only storage preflight, also used before committing HTTP response headers.
-/// No CUDA allocation or silent f16 rounding is allowed before this succeeds.
-pub fn allocationBytesWithControl(state: checkpoint.State, precision: Precision, limits: checkpoint.Limits, control: Control) !usize {
-    try state.validateWithControl(limits, control);
-    if (try state.residentBytes() > limits.max_state_bytes) return error.KvCheckpointLimit;
-    var bytes: usize = 0;
-    for (state.donors) |donor| for (donor.heads) |head| {
-        try control.check();
-        const exact_elements = try mul(head.positions.len - head.compressed.rows(), head.dim);
-        bytes = try add(bytes, try add(head.compressed.bytes(), try add(try mul(exact_elements, if (precision == .f16) 4 else 8), try mul(head.positions.len, 20))));
-        if (precision == .f16) {
-            for ([_][]const f32{ head.keys, head.values }) |values| {
-                var runs = head.compressed.exactRuns(head.positions.len);
-                while (runs.next()) |run| {
-                    var offset = run.first * head.dim;
-                    const limit = offset + run.rows * head.dim;
-                    while (offset < limit) {
-                        try control.check();
-                        const end = offset + @min(@as(usize, 4096), limit - offset);
-                        for (values[offset..end]) |value| {
-                            if (!half_exact.isRepresentable(value)) return error.KvStoragePrecisionMismatch;
-                        }
-                        offset = end;
-                    }
-                }
-            }
-        }
-    };
-    try control.check();
-    return bytes;
-}
-
 pub const Backend = struct {
     allocator: std.mem.Allocator,
     context: *context_mod.CudaContext,
@@ -532,94 +502,6 @@ pub const Backend = struct {
         try self.context.synchronize();
     }
 };
-
-test "attention match CUDA storage preflight checks precision before device allocation" {
-    const state: checkpoint.State = .{
-        .identity = .{ .weights = @splat(1), .tokenizer = @splat(2), .template = @splat(3), .layout = @splat(4) },
-        .logical_length = 2,
-        .tokens = &.{ 0, 1 },
-        .logits = &.{ 0, 1 },
-        .layer_donors = &.{0},
-        .donors = &.{.{ .layer = 0, .window = 2, .heads = &.{.{
-            .dim = 1,
-            .compacted_until = 0,
-            .positions = &.{ 0, 1 },
-            .coverage_ends = &.{ 1, 2 },
-            .keys = &.{ 0, 1 },
-            .values = &.{ -2, 3 },
-            .bias = &.{ 0, 0 },
-        }} }},
-    };
-    try std.testing.expectEqual(@as(usize, 48), try allocationBytesWithControl(state, .f16, .{}, .{}));
-    try std.testing.expectEqual(@as(usize, 56), try allocationBytesWithControl(state, .f32, .{}, .{}));
-    var changed = state;
-    var donor = state.donors[0];
-    var head = donor.heads[0];
-    head.keys = &.{ 0, 0.1 };
-    donor.heads = (&head)[0..1];
-    changed.donors = (&donor)[0..1];
-    try std.testing.expectError(error.KvStoragePrecisionMismatch, allocationBytesWithControl(changed, .f16, .{}, .{}));
-    try std.testing.expectEqual(@as(usize, 56), try allocationBytesWithControl(changed, .f32, .{}, .{}));
-    head.keys = &.{ 0, 1 };
-    head.values = &.{ -2, 0.1 };
-    try std.testing.expectError(error.KvStoragePrecisionMismatch, allocationBytesWithControl(changed, .f16, .{}, .{}));
-    try std.testing.expectError(error.KvCheckpointLimit, allocationBytesWithControl(state, .f16, .{ .max_state_bytes = 1 }, .{}));
-}
-
-test "attention match CUDA storage preflight cancellation covers large arrays" {
-    const count = 5000;
-    const allocator = std.testing.allocator;
-    const positions = try allocator.alloc(u64, count);
-    defer allocator.free(positions);
-    const ends = try allocator.alloc(u64, count);
-    defer allocator.free(ends);
-    const tokens = try allocator.alloc(u32, count);
-    defer allocator.free(tokens);
-    const values = try allocator.alloc(f32, count);
-    defer allocator.free(values);
-    for (positions, ends, tokens, values, 0..) |*position, *end, *token, *value, i| {
-        position.* = i;
-        end.* = i + 1;
-        token.* = @intCast(i % 2);
-        value.* = 0;
-    }
-    const state: checkpoint.State = .{
-        .identity = .{ .weights = @splat(1), .tokenizer = @splat(2), .template = @splat(3), .layout = @splat(4) },
-        .logical_length = count,
-        .tokens = tokens,
-        .logits = &.{ 0, 1 },
-        .layer_donors = &.{0},
-        .donors = &.{.{ .layer = 0, .window = count, .heads = &.{.{
-            .dim = 1,
-            .compacted_until = 0,
-            .positions = positions,
-            .coverage_ends = ends,
-            .keys = values,
-            .values = values,
-            .bias = values,
-        }} }},
-    };
-    const Cancel = struct {
-        calls: usize = 0,
-        fail_at: usize = std.math.maxInt(usize),
-        fn check(raw: ?*anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            const call = self.calls;
-            self.calls += 1;
-            if (call == self.fail_at) return error.Cancelled;
-        }
-        fn control(self: *@This()) Control {
-            return .{ .context = self, .check_fn = check };
-        }
-    };
-    var completed: Cancel = .{};
-    try std.testing.expectEqual(@as(usize, count * 24), try allocationBytesWithControl(state, .f16, .{}, completed.control()));
-    try std.testing.expect(completed.calls > 4);
-    for (0..completed.calls) |fail_at| {
-        var cancel: Cancel = .{ .fail_at = fail_at };
-        try std.testing.expectError(error.Cancelled, allocationBytesWithControl(state, .f16, .{}, cancel.control()));
-    }
-}
 
 fn exactHead(head: Head) Head {
     var result = head;

@@ -22,15 +22,23 @@ const std = @import("std");
 /// The repository also ships a NeMo-named GGUF; the transformers checkpoint
 /// is the supported payload, so the default names it explicitly.
 pub const default_model = "nvidia/Nemotron-3-Diarization:safetensors";
-pub const algorithm = "antfly-speaker-activity-v1";
+pub const algorithm = "antfly-speaker-activity-v2";
 pub const max_speakers = 8;
+/// Largest `Config.min_silence_ms` a request may ask for.
+pub const max_min_silence_ms = 10_000;
 pub const max_spans = 65536;
 pub const Config = struct {
     model: ?[]const u8 = null,
     model_identity: ?[]const u8 = null,
     max_speakers: u8 = max_speakers,
+    /// Pauses within one speaker's speech shorter than this are reported
+    /// as speech; null takes the diarizer profile's value, 0 disables the
+    /// merge (strict). Part of the configuration's JSON, so analyses made
+    /// under different values are cached apart.
+    min_silence_ms: ?u32 = null,
     pub fn validate(self: Config) !void {
         if (self.max_speakers == 0 or self.max_speakers > max_speakers) return error.InvalidDiarizationConfig;
+        if (self.min_silence_ms) |ms| if (ms > max_min_silence_ms) return error.InvalidDiarizationConfig;
         if (self.model_identity) |identity| {
             var digest: [32]u8 = undefined;
             if (identity.len != 64) return error.InvalidDiarizationConfig;
@@ -38,6 +46,24 @@ pub const Config = struct {
         }
         if (self.model) |model| if (model.len == 0 or model.len > 4096) return error.InvalidDiarizationConfig;
     }
+    /// The fields in order, with `min_silence_ms` only when set: a
+    /// configuration that does not set it keeps the recipe and cache
+    /// identities it had before the field existed.
+    pub fn jsonStringify(self: Config, jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("model");
+        try jw.write(self.model);
+        try jw.objectField("model_identity");
+        try jw.write(self.model_identity);
+        try jw.objectField("max_speakers");
+        try jw.write(self.max_speakers);
+        if (self.min_silence_ms) |ms| {
+            try jw.objectField("min_silence_ms");
+            try jw.write(ms);
+        }
+        try jw.endObject();
+    }
+
     /// Bits of the speakers this configuration reports.
     pub fn mask(self: Config) u8 {
         return if (self.max_speakers >= 8) 0xff else (@as(u8, 1) << @intCast(self.max_speakers)) - 1;
@@ -136,6 +162,27 @@ pub const Span = struct {
     start_ns: i64,
     end_ns: i64,
     speakers: u8 = 0,
+    /// Speech of a voice the diarizer had no slot left for is heard here;
+    /// it is reported under the labels of `speakers`.
+    unseparated: bool = false,
+
+    /// Whether two regions report the same thing (they merge when adjacent).
+    pub fn sameState(self: Span, other: Span) bool {
+        return self.speakers == other.speakers and self.unseparated == other.unseparated;
+    }
+
+    /// The speaker set and the unseparated flag as one stored word: the set
+    /// in the low byte, the flag in bit 8. A span without the flag stores
+    /// what it stored before the flag existed.
+    pub fn stateWord(self: Span) u32 {
+        return @as(u32, self.speakers) | (@as(u32, @intFromBool(self.unseparated)) << 8);
+    }
+
+    /// Inverse of `stateWord`; null for a word no span stores.
+    pub fn fromStateWord(start_ns: i64, end_ns: i64, word: u32) ?Span {
+        if (word > 0x1ff) return null;
+        return .{ .start_ns = start_ns, .end_ns = end_ns, .speakers = @truncate(word), .unseparated = word & 0x100 != 0 };
+    }
 
     /// The speaker alone in this region, if exactly one.
     pub fn single(self: Span) ?u8 {
@@ -308,7 +355,7 @@ pub const Timeline = struct {
         if (self.spans.items.len != 0) {
             const last = &self.spans.items[self.spans.items.len - 1];
             if (last.end_ns != span.start_ns) return error.InvalidSpeakerTimeline;
-            if (last.speakers == span.speakers) {
+            if (last.sameState(span)) {
                 last.end_ns = span.end_ns;
                 return;
             }
@@ -383,4 +430,18 @@ test "diarization coordinates preserve descending speaking time through JSON" {
     var parsed = try std.json.parseFromSlice(SpeakerSet, a, json, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(heard.speakerSet(), parsed.value);
+}
+
+test "diarization configuration identity names the pause merge only when it is set" {
+    const a = std.testing.allocator;
+    const plain = try std.json.Stringify.valueAlloc(a, Config{}, .{});
+    defer a.free(plain);
+    try std.testing.expectEqualStrings("{\"model\":null,\"model_identity\":null,\"max_speakers\":8}", plain);
+    const strict = try std.json.Stringify.valueAlloc(a, Config{ .min_silence_ms = 0 }, .{});
+    defer a.free(strict);
+    try std.testing.expectEqualStrings("{\"model\":null,\"model_identity\":null,\"max_speakers\":8,\"min_silence_ms\":0}", strict);
+    const parsed = try std.json.parseFromSlice(Config, a, strict, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(?u32, 0), parsed.value.min_silence_ms);
+    try std.testing.expectError(error.InvalidDiarizationConfig, (Config{ .min_silence_ms = max_min_silence_ms + 1 }).validate());
 }

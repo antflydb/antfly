@@ -1,0 +1,2236 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Typed renderer for generated CUDA quant kernels.
+//!
+//! A `RenderPlan` owns the route identity and the complete launch contract.
+//! Rendering composes common metadata, include directives, helper fragments,
+//! and one kernel body. Production-bundle validation consumes the same helper
+//! and body fragments, so standalone candidates and promoted kernels cannot
+//! silently diverge in support code.
+
+const std = @import("std");
+const kernel_reduction = @import("kernel_reduction.zig");
+const kernel_math = @import("native_math.zig");
+const quant_recipe = @import("quant_recipe.zig");
+const quant_matmul = @import("quant_dispatch.zig");
+const quant_kernel_op = @import("quant_kernel_op.zig");
+const q4_0_projection_rows = @import("q4_0_projection_rows.zig");
+
+pub const EpilogueKind = quant_kernel_op.Epilogue;
+
+pub const KernelKind = enum {
+    q4_k_small_batch_bias_gelu,
+    q4_k_mmv,
+    q4_0_down_q8_1,
+    q4_0_q8_1_argmax_e2b_tile8,
+};
+
+pub const GridMapping = enum {
+    /// grid.x selects an output-column tile; grid.y selects an input row tile.
+    output_cols_by_rows,
+    /// grid.x selects an output-column tile. The route owns one input row.
+    output_cols,
+    /// grid.x flattens `(input row, output-column block)`.
+    flattened_rows_by_output_blocks,
+    /// grid.x flattens `(batch, query row, attention head)`.
+    batch_query_heads,
+    /// grid.x flattens `(batch, KV head, split-KV partition)`.
+    batch_kv_heads_by_splits,
+    /// grid.x flattens `(batch, query head, split-KV partition)`.
+    batch_query_heads_by_splits,
+    /// grid.x selects `(batch, query head)` and grid.y selects a contiguous
+    /// output-dimension tile within that head.
+    batch_query_heads_by_output_tiles,
+    /// grid.x selects one query head and grid.y selects a contiguous query-row
+    /// tile. The qualified Gemma 4 Flash prefill contract fixes batch to one.
+    query_heads_by_query_tiles,
+};
+
+pub const DimensionConstraint = struct {
+    min: u32 = 0,
+    max: u32 = 0,
+    multiple_of: u32 = 1,
+    fixed: u32 = 0,
+
+    pub fn validate(self: DimensionConstraint) !void {
+        if (self.multiple_of == 0) return error.InvalidDimensionMultiple;
+        if (self.max != 0 and self.min > self.max) return error.InvalidDimensionBounds;
+        if (self.fixed != 0) {
+            if (self.fixed < self.min) return error.FixedDimensionBelowMinimum;
+            if (self.max != 0 and self.fixed > self.max) return error.FixedDimensionAboveMaximum;
+            if (self.fixed % self.multiple_of != 0) return error.FixedDimensionMisaligned;
+        }
+    }
+};
+
+/// Exact launch ABI for a generated CUDA kernel. Unlike the generic compiler
+/// schedule, this records specialized blocks such as the 640-thread fused FFN
+/// route and its 32-output tile.
+pub const LaunchMetadata = struct {
+    grid: GridMapping,
+    threads_per_block: u16,
+    output_rows_per_block: u16,
+    output_cols_per_block: u16,
+    static_shared_memory_bytes: u32,
+    /// All current generated CUDA families use static `__shared__` arrays.
+    /// Future attention/tiling plans must record their launch-time allocation.
+    dynamic_shared_memory_bytes: u32 = 0,
+    rows: DimensionConstraint,
+    input_dim: DimensionConstraint,
+    output_dim: DimensionConstraint,
+
+    pub fn validate(self: LaunchMetadata) !void {
+        if (self.threads_per_block == 0 or self.threads_per_block > 1024 or self.threads_per_block % 32 != 0) {
+            return error.InvalidCudaThreadCount;
+        }
+        if (self.output_rows_per_block == 0 or self.output_cols_per_block == 0) {
+            return error.InvalidCudaOutputTile;
+        }
+        try self.rows.validate();
+        try self.input_dim.validate();
+        try self.output_dim.validate();
+    }
+};
+
+pub const Route = struct {
+    format: quant_matmul.Format,
+    row_bucket: quant_matmul.RowBucket,
+    epilogue: EpilogueKind,
+    dispatch: quant_matmul.DispatchKind,
+};
+
+pub const QuantDecodePrimitive = enum {
+    q4_k_scale_min,
+    /// Historical Antfly 36-byte activation block. Bytes 2..3 are zero and
+    /// Q4 nibbles are centered before DP4A.
+    q4_0_q8_zp_dp4a,
+};
+
+pub const ReductionPrimitive = enum {
+    shared_tree,
+    warp_then_shared,
+    warp_sum_and_max,
+    warp_sum_then_argmax_pairs,
+};
+
+pub const Q4KSmallBatchLowering = struct {
+    decode: QuantDecodePrimitive = .q4_k_scale_min,
+    reduction: ReductionPrimitive = .shared_tree,
+    block_values: u16 = 256,
+};
+
+pub const DownQ8Lowering = struct {
+    decode: QuantDecodePrimitive = .q4_0_q8_zp_dp4a,
+    reduction: ReductionPrimitive = .warp_then_shared,
+    input_blocks: u16,
+    columns_per_block: u8,
+};
+
+pub const Q4Q8ArgmaxLowering = struct {
+    decode: QuantDecodePrimitive = .q4_0_q8_zp_dp4a,
+    reduction: ReductionPrimitive = .warp_sum_then_argmax_pairs,
+    input_blocks: u16,
+    columns_per_block: u8,
+    warps_per_block: u8,
+};
+
+pub const KernelLowering = union(enum) {
+    q4_k_small_batch: Q4KSmallBatchLowering,
+    q4_k_projection: Q4KSmallBatchLowering,
+    q4_0_down_q8_1: DownQ8Lowering,
+    q4_0_q8_1_argmax: Q4Q8ArgmaxLowering,
+
+    pub fn validate(self: KernelLowering) !void {
+        switch (self) {
+            .q4_k_small_batch => |lowering| {
+                if (lowering.decode != .q4_k_scale_min or lowering.reduction != .shared_tree or lowering.block_values != 256) {
+                    return error.InvalidQ4KLowering;
+                }
+            },
+            .q4_k_projection => |lowering| {
+                if (lowering.decode != .q4_k_scale_min or lowering.reduction != .shared_tree or lowering.block_values != 256) {
+                    return error.InvalidQ4KLowering;
+                }
+            },
+            .q4_0_down_q8_1 => |lowering| {
+                if (lowering.decode != .q4_0_q8_zp_dp4a or
+                    lowering.reduction != .warp_then_shared or
+                    lowering.input_blocks == 0 or lowering.columns_per_block != 4)
+                {
+                    return error.InvalidDownQ8Lowering;
+                }
+            },
+            .q4_0_q8_1_argmax => |lowering| {
+                if (lowering.decode != .q4_0_q8_zp_dp4a or
+                    lowering.reduction != .warp_sum_then_argmax_pairs or
+                    lowering.input_blocks == 0 or lowering.columns_per_block != 8 or
+                    lowering.warps_per_block == 0)
+                {
+                    return error.InvalidQ4Q8ArgmaxLowering;
+                }
+            },
+        }
+    }
+};
+
+pub const RenderPlan = struct {
+    kind: KernelKind,
+    route: Route,
+    kernel_id: []const u8,
+    production_baseline: []const u8,
+    production_enabled: bool,
+    launch: LaunchMetadata,
+    lowering: KernelLowering,
+
+    pub fn validate(self: RenderPlan) !void {
+        try self.launch.validate();
+        try self.lowering.validate();
+        try validatePlanOwnedLowering(self.launch, self.lowering);
+        const expected = planFor(self.kind);
+        if (!std.meta.eql(self.route, expected.route)) return error.CudaRouteDoesNotMatchKind;
+        if (!std.mem.eql(u8, self.kernel_id, expected.kernel_id)) return error.CudaKernelIdDoesNotMatchKind;
+        if (!std.mem.eql(u8, self.production_baseline, expected.production_baseline)) return error.CudaBaselineDoesNotMatchKind;
+        if (self.production_enabled != expected.production_enabled) return error.CudaPromotionStateDoesNotMatchKind;
+        if (!std.meta.eql(self.launch, expected.launch)) return error.CudaLaunchDoesNotMatchKind;
+        if (!std.meta.eql(self.lowering, expected.lowering)) return error.CudaLoweringDoesNotMatchKind;
+    }
+};
+
+fn validatePlanOwnedLowering(launch: LaunchMetadata, lowering: KernelLowering) !void {
+    switch (lowering) {
+        .q4_0_down_q8_1 => |down| {
+            if (launch.rows.fixed != 1 or launch.rows.min > 1 or
+                (launch.rows.max != 0 and launch.rows.max != 1) or
+                launch.input_dim.fixed == 0 or launch.output_dim.fixed == 0 or
+                launch.input_dim.fixed % 32 != 0 or
+                launch.input_dim.fixed / 32 != down.input_blocks or
+                launch.output_cols_per_block != down.columns_per_block)
+            {
+                return error.DownQ8ShapeDoesNotMatchLowering;
+            }
+            const warps = launch.threads_per_block / 32;
+            const expected_shared = @as(u32, down.columns_per_block) * warps * @sizeOf(f32);
+            if (launch.threads_per_block < 32 or launch.threads_per_block % 32 != 0 or
+                launch.static_shared_memory_bytes != expected_shared)
+            {
+                return error.DownQ8TopologyDoesNotMatchLowering;
+            }
+        },
+        .q4_0_q8_1_argmax => |argmax| {
+            if (launch.rows.fixed != 1 or launch.rows.min > 1 or
+                (launch.rows.max != 0 and launch.rows.max != 1) or
+                launch.input_dim.fixed == 0 or launch.output_dim.fixed == 0 or
+                launch.input_dim.fixed % 32 != 0 or
+                launch.input_dim.fixed / 32 != argmax.input_blocks or
+                launch.output_cols_per_block != argmax.columns_per_block)
+            {
+                return error.Q4Q8ArgmaxShapeDoesNotMatchLowering;
+            }
+            const expected_threads = @as(u32, argmax.warps_per_block) * 32;
+            const expected_shared = @as(u32, argmax.columns_per_block) * argmax.warps_per_block * @sizeOf(f32);
+            if (launch.threads_per_block != expected_threads or
+                launch.static_shared_memory_bytes != expected_shared)
+            {
+                return error.Q4Q8ArgmaxTopologyDoesNotMatchLowering;
+            }
+        },
+        else => {},
+    }
+}
+
+/// The generated serial/split-KV decode candidates (split2/4/8) were deleted
+/// on 2026-12-29: on GB10 Gemma 4 E2B/E4B plan-path decode they gave the same
+/// tokens and no speedup.
+pub const AttentionKernelKind = enum {
+    /// Exact decode candidate: score each key in parallel, then retain the
+    /// chronological online softmax/value recurrence used by the fast baseline.
+    gqa_decode_score_prework_hd256_f32,
+    gqa_decode_score_prework_hd512_f32,
+};
+
+pub const AttentionReduction = enum {
+    parallel_scores_then_serial,
+};
+
+pub const AttentionSoftmax = enum {
+    online_chronological,
+};
+
+/// Storage is part of the attention semantic plan. Paged compressed keys use
+/// a distinct value because their pointer and page-table ABI is not F32.
+pub const AttentionStorage = enum {
+    f32,
+    f16,
+    bf16,
+    /// Page-table-addressed raw F16 rows with an exact runtime format tag.
+    paged_f16,
+    paged_f16_or_polar4,
+    /// Paged values consumed through the runtime format tag. The exact score
+    /// prework route keeps F32 as a control and accepts the production F16 KV
+    /// cache without changing the chronological F32 recurrence/output ABI.
+    paged_f16_or_f32,
+};
+
+/// The decode attention schedule tag. Only score prework remains; its value
+/// is the score chunk count, kept so workspace and launch contracts stay typed.
+pub const AttentionSplitVariant = enum(u8) {
+    score_prework = 128,
+
+    pub fn kvSplits(self: AttentionSplitVariant) u8 {
+        return @backingInt(self);
+    }
+
+    pub fn sourceTag(self: AttentionSplitVariant) []const u8 {
+        return switch (self) {
+            .score_prework => "score_prework",
+        };
+    }
+};
+
+pub fn attentionSplitVariantFor(kv_splits: u8) ?AttentionSplitVariant {
+    return switch (kv_splits) {
+        128 => .score_prework,
+        else => null,
+    };
+}
+
+/// Maximum supported GQA ratio. The score-prework kernels map one query head
+/// to each block, so every positive divisor up to this value is supported.
+pub const generated_attention_query_heads_per_kv_head: u8 = 16;
+pub const generated_attention_workspace_max_batch: u8 = 1;
+pub const generated_attention_workspace_max_query_heads: u8 = 32;
+pub const generated_attention_workspace_max_head_dim: u16 = 512;
+pub const generated_attention_score_prework_chunks: u8 = 128;
+/// Keeping this power-of-two score capacity fixed preserves CUDA graph launch
+/// topology.
+pub const generated_attention_score_prework_max_kv_tokens: u16 = 4096;
+pub const generated_attention_score_prework_tiled64_tile_size: u16 = 64;
+pub const generated_attention_score_prework_tiled64_hd256_max_kv_tokens: u16 = 512;
+pub const generated_attention_score_prework_tiled64_hd512_max_kv_tokens: u16 = 4096;
+/// The exact consumer materializes the chronological online-softmax
+/// coefficients once per head, then lets every value lane replay the same
+/// recurrence without a block-wide barrier for every key. Two coefficient
+/// arrays plus the final maximum/denominator fit comfortably below the CUDA
+/// per-block shared-memory limit on the qualified sm_89 route.
+pub const generated_attention_score_prework_recurrence_shared_bytes: u32 =
+    (@as(u32, 2) * generated_attention_score_prework_max_kv_tokens + 2) * @sizeOf(f32);
+
+pub fn generatedAttentionScorePreworkTiled64MaxKvTokens(head_dim: u16) ?u16 {
+    return switch (head_dim) {
+        256 => generated_attention_score_prework_tiled64_hd256_max_kv_tokens,
+        512 => generated_attention_score_prework_tiled64_hd512_max_kv_tokens,
+        else => null,
+    };
+}
+
+pub fn generatedAttentionScorePreworkTiled64SharedBytes(head_dim: u16) ?u32 {
+    const max_kv_tokens = generatedAttentionScorePreworkTiled64MaxKvTokens(head_dim) orelse return null;
+    return (@as(u32, 2) * max_kv_tokens + 2) * @sizeOf(f32);
+}
+
+pub const generated_attention_hd256_score_prework_kernel_id = "antfly_gqa_attention_decode_turboquant_score_prework_hd256_f32_v1";
+pub const generated_attention_hd256_score_prework_serial_kernel_id = "antfly_gqa_attention_decode_turboquant_score_prework_serial_hd256_f32_v1";
+pub const generated_attention_hd256_score_prework_tiled64_kernel_id = "antfly_gqa_attention_decode_turboquant_score_prework_tiled64_hd256_f32_v1";
+pub const generated_attention_hd512_score_prework_kernel_id = "antfly_gqa_attention_decode_turboquant_score_prework_hd512_f32_v1";
+pub const generated_attention_hd512_score_prework_serial_kernel_id = "antfly_gqa_attention_decode_turboquant_score_prework_serial_hd512_f32_v1";
+pub const generated_attention_hd512_score_prework_tiled64_kernel_id = "antfly_gqa_attention_decode_turboquant_score_prework_tiled64_hd512_f32_v1";
+
+pub const AttentionWorkspaceLayout = struct {
+    partial_values_offset: usize,
+    partial_max_offset: usize,
+    partial_denom_offset: usize,
+    total_bytes: usize,
+};
+
+/// Returns the exact workspace contract for a schedule's chunk count (only
+/// score prework remains).
+pub fn generatedAttentionWorkspaceLayoutFor(kv_splits: u8) ?AttentionWorkspaceLayout {
+    _ = attentionSplitVariantFor(kv_splits) orelse return null;
+    const score_bytes = @as(usize, generated_attention_workspace_max_batch) *
+        @as(usize, generated_attention_workspace_max_query_heads) *
+        @as(usize, generated_attention_score_prework_max_kv_tokens) *
+        @sizeOf(f32);
+    return .{
+        .partial_values_offset = 0,
+        .partial_max_offset = score_bytes,
+        .partial_denom_offset = score_bytes,
+        .total_bytes = score_bytes,
+    };
+}
+
+pub const AttentionLowering = struct {
+    kind: quant_kernel_op.AttentionKind,
+    reduction: AttentionReduction,
+    softmax: AttentionSoftmax,
+    head_dim: u16,
+    device_decode_scalars: bool,
+    split_variant: AttentionSplitVariant,
+    kv_splits: u8,
+    query_heads_per_kv_head: u8,
+    query_storage: AttentionStorage,
+    key_storage: AttentionStorage,
+    value_storage: AttentionStorage,
+    output_storage: AttentionStorage,
+    max_kv_tokens: u16,
+
+    pub fn validate(self: AttentionLowering) !void {
+        if (self.kind != .decode_1x or
+            (self.head_dim != 256 and self.head_dim != 512) or
+            !self.device_decode_scalars or
+            self.kv_splits != self.split_variant.kvSplits() or
+            self.query_heads_per_kv_head == 0 or
+            self.query_heads_per_kv_head > generated_attention_query_heads_per_kv_head or
+            self.query_storage != .f32 or self.output_storage != .f32)
+        {
+            return error.InvalidCudaAttentionLowering;
+        }
+        switch (self.reduction) {
+            .parallel_scores_then_serial => {
+                if (self.softmax != .online_chronological or self.split_variant != .score_prework or
+                    self.kv_splits != generated_attention_score_prework_chunks or
+                    self.key_storage != .paged_f16_or_polar4 or
+                    self.value_storage != .paged_f16_or_f32 or
+                    self.max_kv_tokens != generated_attention_score_prework_max_kv_tokens)
+                {
+                    return error.InvalidCudaAttentionLowering;
+                }
+            },
+        }
+    }
+};
+
+/// Typed plan for generated CUDA attention. It is intentionally separate from
+/// the quant-matmul `RenderPlan`: attention has no quant format, row bucket, or
+/// epilogue, and must not acquire placeholder values for those fields.
+pub const AttentionRenderPlan = struct {
+    kind: AttentionKernelKind,
+    /// Stable source-level identity. Unlike the legacy split-8 entry point
+    /// names, this always carries the schedule split count.
+    source_id: []const u8,
+    kernel_id: []const u8,
+    production_baseline: []const u8,
+    production_enabled: bool,
+    serial_kernel_id: []const u8,
+    serial_launch: LaunchMetadata,
+    launch: LaunchMetadata,
+    reduction_kernel_id: []const u8,
+    reduction_launch: LaunchMetadata,
+    /// Optional exact consumer that repeats the chronological scalar
+    /// recurrence per output tile. It shares the serial consumer ABI and score
+    /// workspace, so choosing it changes launch topology but not graph data.
+    tiled64_kernel_id: ?[]const u8 = null,
+    tiled64_launch: ?LaunchMetadata = null,
+    lowering: AttentionLowering,
+
+    pub fn validate(self: AttentionRenderPlan) !void {
+        try self.serial_launch.validate();
+        try self.launch.validate();
+        try self.reduction_launch.validate();
+        if (self.tiled64_launch) |launch| try launch.validate();
+        try self.lowering.validate();
+        if (self.source_id.len == 0 or
+            !std.mem.containsAtLeast(u8, self.source_id, 1, self.lowering.split_variant.sourceTag()))
+        {
+            return error.CudaAttentionSourceIdDoesNotMatchSplitCount;
+        }
+        const expected = attentionPlanFor(self.kind);
+        if (!std.mem.eql(u8, self.source_id, expected.source_id)) return error.CudaAttentionSourceIdDoesNotMatchKind;
+        if (!std.mem.eql(u8, self.kernel_id, expected.kernel_id)) return error.CudaKernelIdDoesNotMatchKind;
+        if (!std.mem.eql(u8, self.production_baseline, expected.production_baseline)) return error.CudaBaselineDoesNotMatchKind;
+        if (self.production_enabled != expected.production_enabled) return error.CudaPromotionStateDoesNotMatchKind;
+        if (!std.mem.eql(u8, self.serial_kernel_id, expected.serial_kernel_id)) return error.CudaKernelIdDoesNotMatchKind;
+        if (!std.meta.eql(self.serial_launch, expected.serial_launch)) return error.CudaLaunchDoesNotMatchKind;
+        if (!std.meta.eql(self.launch, expected.launch)) return error.CudaLaunchDoesNotMatchKind;
+        if (!std.mem.eql(u8, self.reduction_kernel_id, expected.reduction_kernel_id)) return error.CudaKernelIdDoesNotMatchKind;
+        if (!std.meta.eql(self.reduction_launch, expected.reduction_launch)) return error.CudaLaunchDoesNotMatchKind;
+        if ((self.tiled64_kernel_id == null) != (expected.tiled64_kernel_id == null)) return error.CudaKernelIdDoesNotMatchKind;
+        if (self.tiled64_kernel_id) |kernel_id| {
+            if (!std.mem.eql(u8, kernel_id, expected.tiled64_kernel_id.?)) return error.CudaKernelIdDoesNotMatchKind;
+        }
+        if (!std.meta.eql(self.tiled64_launch, expected.tiled64_launch)) return error.CudaLaunchDoesNotMatchKind;
+        if (!std.meta.eql(self.lowering, expected.lowering)) return error.CudaLoweringDoesNotMatchKind;
+    }
+};
+
+/// Dedicated single-kernel Flash-prefill family. It intentionally does not use
+/// `AttentionKernelKind`: decode plans own serial/producer/consumer/reduction
+/// fields that have no meaning for this one-launch production ABI.
+pub const FlashPrefillKernelKind = enum {
+    gqa_prefill_flash_sm89_e4b_hd256_swa512_f32,
+    gqa_prefill_flash_sm89_e4b_hd512_global_f32,
+    gqa_prefill_flash_sm89_hd256_swa512_f32,
+    gqa_prefill_flash_sm89_hd512_global_f32,
+    gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32,
+    gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32,
+};
+
+pub const generated_flash_prefill_q16_hd256_kernel_id = "antfly_gqa_attention_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32_v1";
+pub const generated_flash_prefill_q16_hd512_kernel_id = "antfly_gqa_attention_prefill_flash_sm121_q16_kv2_hd512_global_f32_v1";
+pub const generated_flash_prefill_hd256_kernel_id =
+    "antfly_gqa_attention_prefill_flash_sm89_hd256_swa512_f32_v1";
+pub const generated_flash_prefill_hd512_kernel_id =
+    "antfly_gqa_attention_prefill_flash_sm89_hd512_global_f32_v1";
+pub const generated_flash_prefill_e4b_hd256_kernel_id =
+    "antfly_gqa_attention_prefill_flash_sm89_e4b_hd256_swa512_f32_v1";
+pub const generated_flash_prefill_e4b_hd512_kernel_id =
+    "antfly_gqa_attention_prefill_flash_sm89_e4b_hd512_global_f32_v1";
+pub const generated_flash_prefill_query_tile: u16 = 16;
+pub const generated_flash_prefill_key_tile: u16 = 16;
+pub const generated_flash_prefill_page_size_tokens: u16 = 16;
+pub const generated_flash_prefill_threads: u16 = 256;
+pub const generated_flash_prefill_format_f16: u32 = 2;
+
+pub const FlashPrefillQueryLengthPolicy = @import("quant_kernel_schedule.zig").FlashPrefillQueryLengthPolicy;
+
+pub fn generatedFlashPrefillDynamicSharedBytes(head_dim: u16) ?u32 {
+    if (head_dim != 256 and head_dim != 512) return null;
+    return 2 * generated_flash_prefill_query_tile * @as(u32, head_dim) * @sizeOf(f16) +
+        generated_flash_prefill_query_tile * generated_flash_prefill_key_tile * @sizeOf(f32) +
+        generated_flash_prefill_query_tile * generated_flash_prefill_key_tile * @sizeOf(f16) +
+        8 * generated_flash_prefill_query_tile * 16 * @sizeOf(f32) +
+        3 * generated_flash_prefill_query_tile * @sizeOf(u32) +
+        4 * generated_flash_prefill_query_tile * @sizeOf(f32) +
+        @sizeOf(u32);
+}
+
+pub const generated_flash_prefill_e4b_query_tile: u16 = 64;
+
+pub fn generatedFlashPrefillE4bDynamicSharedBytes(head_dim: u16) ?u32 {
+    if (head_dim != 256 and head_dim != 512) return null;
+    const query_rows: u32 = generated_flash_prefill_e4b_query_tile;
+    const key_rows: u32 = generated_flash_prefill_key_tile;
+    return (query_rows + 2 * key_rows) * @as(u32, head_dim) * @sizeOf(f16) +
+        query_rows * key_rows * @sizeOf(f16) + (key_rows + 1) * @sizeOf(u32) + 3 * query_rows * @sizeOf(f32);
+}
+
+pub fn generatedFlashPrefillQ16DynamicSharedBytes(head_dim: u16) ?u32 {
+    const base = generatedFlashPrefillE4bDynamicSharedBytes(head_dim) orelse return null;
+    const residual_bytes = if (head_dim == 256) @as(u32, generated_flash_prefill_e4b_query_tile) * head_dim * @sizeOf(f16) else 0;
+    return base + residual_bytes;
+}
+
+pub const FlashPrefillLowering = struct {
+    kind: quant_kernel_op.AttentionKind,
+    head_dim: u16,
+    query_heads: u8,
+    kv_heads: u8,
+    query_tile: u16,
+    key_tile: u16,
+    page_size_tokens: u16,
+    sliding_window: u16,
+    query_length_policy: FlashPrefillQueryLengthPolicy,
+    query_storage: AttentionStorage,
+    key_storage: AttentionStorage,
+    value_storage: AttentionStorage,
+    output_storage: AttentionStorage,
+    format: u32,
+    value_format: u32,
+    required_compute_major: u8,
+    required_compute_minor: u8,
+
+    pub fn validate(self: FlashPrefillLowering) !void {
+        const q16 = self.query_heads == 16;
+        if (self.kind != .prefill_flash or
+            (self.head_dim != 256 and self.head_dim != 512) or
+            (if (q16) self.kv_heads != @as(u8, if (self.head_dim == 256) 8 else 2) else self.query_heads != 8 or (self.kv_heads != 1 and self.kv_heads != 2)) or
+            self.query_length_policy != @as(FlashPrefillQueryLengthPolicy, if (q16) .paged_f16_q2_to_2048_256k else if (self.kv_heads == 2) .paged_f16_q2_to_8192_128k_v2 else .gemma4_q512_or_q3_v1) or
+            self.query_tile != (if (self.kv_heads != 1) generated_flash_prefill_e4b_query_tile else generated_flash_prefill_query_tile) or
+            self.key_tile != generated_flash_prefill_key_tile or
+            self.page_size_tokens != generated_flash_prefill_page_size_tokens or
+            self.sliding_window != @as(u16, if (self.head_dim == 512) 0 else if (q16) 1024 else 512) or
+            self.query_storage != .f32 or self.key_storage != .paged_f16 or
+            self.value_storage != .paged_f16 or self.output_storage != .f32 or
+            self.format != generated_flash_prefill_format_f16 or
+            self.value_format != generated_flash_prefill_format_f16 or
+            self.required_compute_major != @as(u8, if (q16) 12 else 8) or self.required_compute_minor != @as(u8, if (q16) 1 else 9))
+        {
+            return error.InvalidCudaFlashPrefillLowering;
+        }
+    }
+};
+
+pub const FlashPrefillRenderPlan = struct {
+    kind: FlashPrefillKernelKind,
+    source_id: []const u8,
+    namespace_id: []const u8,
+    kernel_id: []const u8,
+    production_baseline: []const u8,
+    production_enabled: bool,
+    runtime_default_enabled: bool,
+    /// The HMMA path intentionally rounds F32 Q to F16. Exact parity remains a
+    /// hard requirement for any runtime default; the paged-prefill differential
+    /// passed every guard/page-table/adversarial/determinism case
+    /// bitwise-identical, which qualified this route as the automatic default.
+    exact_token_parity_required_for_default: bool,
+    exact_token_parity_qualified: bool,
+    launch: LaunchMetadata,
+    lowering: FlashPrefillLowering,
+
+    pub fn validate(self: FlashPrefillRenderPlan) !void {
+        try self.launch.validate();
+        try self.lowering.validate();
+        if (self.runtime_default_enabled and
+            (!self.production_enabled or !self.exact_token_parity_required_for_default or
+                !self.exact_token_parity_qualified))
+        {
+            return error.CudaFlashPrefillDefaultRequiresExactTokenParity;
+        }
+        const expected = flashPrefillPlanFor(self.kind);
+        if (!std.meta.eql(self, expected)) return error.CudaFlashPrefillPlanDoesNotMatchKind;
+    }
+};
+
+pub const SourceFragment = struct {
+    name: []const u8,
+    source: []const u8 = "",
+    recipe: ?quant_recipe.Recipe = null,
+
+    pub fn renderAlloc(self: SourceFragment, allocator: std.mem.Allocator) ![]u8 {
+        if (self.recipe) |recipe| return quant_recipe.render(allocator, recipe, .cuda, self.name);
+        return allocator.dupe(u8, self.source);
+    }
+
+    /// The bundle uses the existing byte type spelling; standalone CUDA keeps
+    /// uint8_t/uint16_t so previously qualified sources remain byte-identical.
+    pub fn renderRuntimeAlloc(self: SourceFragment, allocator: std.mem.Allocator) ![]u8 {
+        const original = try self.renderAlloc(allocator);
+        defer allocator.free(original);
+        const bytes = try std.mem.replaceOwned(u8, allocator, original, "uint8_t", "unsigned char");
+        defer allocator.free(bytes);
+        return std.mem.replaceOwned(u8, allocator, bytes, "uint16_t", "unsigned short");
+    }
+
+    pub fn append(self: SourceFragment, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) !void {
+        if (self.recipe) |recipe| {
+            const generated = try quant_recipe.render(allocator, recipe, .cuda, self.name);
+            defer allocator.free(generated);
+            try out.appendSlice(allocator, generated);
+        } else try out.appendSlice(allocator, self.source);
+    }
+};
+
+pub const KernelSupport = struct {
+    includes: []const []const u8,
+    helpers: []const SourceFragment,
+};
+
+const license_header =
+    \\// Copyright 2026 Antfly, Inc.
+    \\//
+    \\// Licensed under the Apache License, Version 2.0 (the "License");
+    \\// you may not use this file except in compliance with the License.
+    \\// You may obtain a copy of the License at
+    \\//
+    \\//     http://www.apache.org/licenses/LICENSE-2.0
+    \\//
+    \\// Unless required by applicable law or agreed to in writing, software
+    \\// distributed under the License is distributed on an "AS IS" BASIS,
+    \\// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    \\// See the License for the specific language governing permissions and
+    \\// limitations under the License.
+;
+
+const includes_cuda_fp16_stdint = [_][]const u8{ "<cuda_fp16.h>", "<stdint.h>" };
+const includes_cuda_fp16_math_stdint = [_][]const u8{ "<cuda_fp16.h>", "<math.h>", "<stdint.h>" };
+const includes_cuda_fp16 = [_][]const u8{"<cuda_fp16.h>"};
+const includes_math = [_][]const u8{"<math.h>"};
+
+const ProjectionVariant = struct {
+    id: []const u8,
+    baseline: []const u8,
+    format: quant_matmul.Format,
+    bucket: quant_matmul.RowBucket,
+    rows: DimensionConstraint,
+    shared: u32,
+    row_tile: u16 = 1,
+    columns: u16 = 4,
+    pair: bool = false,
+};
+
+/// Static identity/eligibility/resource ownership for the projection family.
+fn projectionVariantPlan(kind: KernelKind, v: ProjectionVariant) RenderPlan {
+    const small = kind == .q4_k_small_batch_bias_gelu;
+    return .{
+        .kind = kind,
+        .route = .{ .format = v.format, .row_bucket = v.bucket, .epilogue = if (small) .bias_gelu else if (v.pair) .pair else .none, .dispatch = if (small) .small_batch else if (v.row_tile > 1) .mm else .mmv },
+        .kernel_id = v.id,
+        .production_baseline = v.baseline,
+        .production_enabled = false,
+        .launch = .{
+            .grid = if (small or v.row_tile > 1) .output_cols_by_rows else .output_cols,
+            .threads_per_block = if (small) 128 else 256,
+            .output_rows_per_block = v.row_tile,
+            .output_cols_per_block = v.columns,
+            .static_shared_memory_bytes = v.shared,
+            .rows = v.rows,
+            .input_dim = .{ .multiple_of = if (v.format == .q4_k) 256 else 32 },
+            .output_dim = .{},
+        },
+        .lowering = if (small) .{ .q4_k_small_batch = .{} } else .{ .q4_k_projection = .{} },
+    };
+}
+
+pub fn planFor(kind: KernelKind) RenderPlan {
+    return switch (kind) {
+        .q4_k_small_batch_bias_gelu => projectionVariantPlan(kind, .{ .id = "antfly_q4_k_small_batch_bias_gelu_f32_v1", .baseline = "antfly_linear_q4_k_bias_gelu_f32_tile4_r2", .format = .q4_k, .bucket = .rows_2_8, .rows = .{ .min = 2, .max = 8 }, .shared = 512, .columns = 1 }),
+        .q4_k_mmv => projectionVariantPlan(kind, .{ .id = "antfly_q4_k_mmv_f32_v1", .baseline = "antfly_linear_q4_k_f32_tile4", .format = .q4_k, .bucket = .rows_1, .rows = .{ .min = 1, .max = 1, .fixed = 1 }, .shared = 1024, .columns = 1 }),
+        .q4_0_down_q8_1 => downQ8Plan(
+            kind,
+            "antfly_q4_0_down_q8_1_mmv_v1",
+            10240,
+            2560,
+            256,
+            .q4_0_q8_zp_dp4a,
+            true,
+        ),
+        .q4_0_q8_1_argmax_e2b_tile8 => .{
+            .kind = kind,
+            .route = .{ .format = .q4_0, .row_bucket = .rows_1, .epilogue = .argmax, .dispatch = .mmv },
+            .kernel_id = "antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1",
+            .production_baseline = "antfly_linear_q4_0_q8_1_f32_tile4+antfly_argmax_last_row_f32",
+            .production_enabled = false,
+            .launch = .{
+                .grid = .flattened_rows_by_output_blocks,
+                .threads_per_block = 96,
+                .output_rows_per_block = 1,
+                .output_cols_per_block = 8,
+                .static_shared_memory_bytes = 96,
+                .rows = .{ .min = 1, .max = 1, .fixed = 1 },
+                .input_dim = .{ .multiple_of = 32, .fixed = 1536 },
+                .output_dim = .{ .multiple_of = 8, .fixed = 262144 },
+            },
+            .lowering = .{ .q4_0_q8_1_argmax = .{
+                .input_blocks = 48,
+                .columns_per_block = 8,
+                .warps_per_block = 3,
+            } },
+        },
+    };
+}
+
+fn downQ8Plan(
+    kind: KernelKind,
+    kernel_id: []const u8,
+    input_dim: u16,
+    output_dim: u16,
+    threads_per_block: u16,
+    decode: QuantDecodePrimitive,
+    production_enabled: bool,
+) RenderPlan {
+    const input_blocks = input_dim / 32;
+    const warps = threads_per_block / 32;
+    return .{
+        .kind = kind,
+        .route = .{ .format = .q4_0, .row_bucket = .rows_1, .epilogue = .gated_down, .dispatch = .mmv },
+        .kernel_id = kernel_id,
+        .production_baseline = "antfly_linear_q4_0_q8_1_f32_row_w8",
+        .production_enabled = production_enabled,
+        .launch = .{
+            .grid = .output_cols,
+            .threads_per_block = threads_per_block,
+            .output_rows_per_block = 1,
+            .output_cols_per_block = 4,
+            .static_shared_memory_bytes = @as(u32, 4) * warps * @sizeOf(f32),
+            .rows = .{ .min = 1, .max = 1, .fixed = 1 },
+            .input_dim = .{ .multiple_of = 32, .fixed = input_dim },
+            .output_dim = .{ .fixed = output_dim },
+        },
+        .lowering = .{ .q4_0_down_q8_1 = .{
+            .decode = decode,
+            .input_blocks = input_blocks,
+            .columns_per_block = 4,
+        } },
+    };
+}
+
+pub fn attentionPlanFor(kind: AttentionKernelKind) AttentionRenderPlan {
+    return switch (kind) {
+        .gqa_decode_score_prework_hd256_f32 => scorePreworkAttentionPlan(
+            kind,
+            256,
+            "antfly_gqa_attention_decode_turboquant_score_prework_hd256_f32_v2",
+            generated_attention_hd256_score_prework_kernel_id,
+            generated_attention_hd256_score_prework_serial_kernel_id,
+            generated_attention_hd256_score_prework_tiled64_kernel_id,
+        ),
+        .gqa_decode_score_prework_hd512_f32 => scorePreworkAttentionPlan(
+            kind,
+            512,
+            "antfly_gqa_attention_decode_turboquant_score_prework_hd512_f32_v2",
+            generated_attention_hd512_score_prework_kernel_id,
+            generated_attention_hd512_score_prework_serial_kernel_id,
+            generated_attention_hd512_score_prework_tiled64_kernel_id,
+        ),
+    };
+}
+
+fn scorePreworkAttentionPlan(
+    kind: AttentionKernelKind,
+    head_dim: u16,
+    source_id: []const u8,
+    score_kernel_id: []const u8,
+    serial_kernel_id: []const u8,
+    tiled64_kernel_id: []const u8,
+) AttentionRenderPlan {
+    const threads: u16 = if (head_dim == 256) 256 else 512;
+    const tiled64_shared_bytes = generatedAttentionScorePreworkTiled64SharedBytes(head_dim) orelse unreachable;
+    return .{
+        .kind = kind,
+        .source_id = source_id,
+        .kernel_id = score_kernel_id,
+        .production_baseline = "antfly_gqa_attention_decode_turboquant_fast_f32",
+        // Promoted composite: the runtime automatic selector engages this
+        // route by default for the qualified SM89 Gemma 4 F16 geometry at the
+        // 512-token KV crossover.
+        .production_enabled = true,
+        // The reduction field names predate this two-kernel lowering. Both
+        // refer to the one chronological recurrence consumer; emitting it once
+        // keeps the ABI explicit without inventing a fake merge kernel.
+        .serial_kernel_id = serial_kernel_id,
+        .serial_launch = .{
+            .grid = .batch_query_heads,
+            .threads_per_block = threads,
+            .output_rows_per_block = 1,
+            .output_cols_per_block = head_dim,
+            .static_shared_memory_bytes = generated_attention_score_prework_recurrence_shared_bytes,
+            .rows = .{ .min = 1, .max = 1, .fixed = 1 },
+            .input_dim = .{ .min = head_dim, .max = head_dim, .fixed = head_dim },
+            .output_dim = .{},
+        },
+        .launch = .{
+            .grid = .batch_query_heads_by_splits,
+            .threads_per_block = threads,
+            .output_rows_per_block = 1,
+            .output_cols_per_block = 1,
+            .static_shared_memory_bytes = @as(u32, threads / 32) * @sizeOf(f32),
+            .rows = .{ .min = 1, .max = 1, .fixed = 1 },
+            .input_dim = .{ .min = head_dim, .max = head_dim, .fixed = head_dim },
+            .output_dim = .{},
+        },
+        .reduction_kernel_id = serial_kernel_id,
+        .reduction_launch = .{
+            .grid = .batch_query_heads,
+            .threads_per_block = threads,
+            .output_rows_per_block = 1,
+            .output_cols_per_block = head_dim,
+            .static_shared_memory_bytes = generated_attention_score_prework_recurrence_shared_bytes,
+            .rows = .{ .min = 1, .max = 1, .fixed = 1 },
+            .input_dim = .{ .min = head_dim, .max = head_dim, .fixed = head_dim },
+            .output_dim = .{},
+        },
+        .tiled64_kernel_id = tiled64_kernel_id,
+        .tiled64_launch = .{
+            .grid = .batch_query_heads_by_output_tiles,
+            .threads_per_block = generated_attention_score_prework_tiled64_tile_size,
+            .output_rows_per_block = 1,
+            .output_cols_per_block = generated_attention_score_prework_tiled64_tile_size,
+            .static_shared_memory_bytes = tiled64_shared_bytes,
+            .rows = .{ .min = 1, .max = 1, .fixed = 1 },
+            .input_dim = .{ .min = head_dim, .max = head_dim, .fixed = head_dim },
+            .output_dim = .{},
+        },
+        .lowering = .{
+            .kind = .decode_1x,
+            .reduction = .parallel_scores_then_serial,
+            .softmax = .online_chronological,
+            .head_dim = head_dim,
+            .device_decode_scalars = true,
+            .split_variant = .score_prework,
+            .kv_splits = generated_attention_score_prework_chunks,
+            .query_heads_per_kv_head = generated_attention_query_heads_per_kv_head,
+            .query_storage = .f32,
+            .key_storage = .paged_f16_or_polar4,
+            .value_storage = .paged_f16_or_f32,
+            .output_storage = .f32,
+            .max_kv_tokens = generated_attention_score_prework_max_kv_tokens,
+        },
+    };
+}
+
+pub fn flashPrefillPlanFor(kind: FlashPrefillKernelKind) FlashPrefillRenderPlan {
+    return switch (kind) {
+        .gqa_prefill_flash_sm89_hd256_swa512_f32 => flashPrefillPlan(
+            kind,
+            256,
+            512,
+            "antfly_gqa_attention_prefill_flash_sm89_hd256_swa512_f32_v1",
+            "antfly_flash_prefill_sm89_hd256_swa512_f32_v1",
+            generated_flash_prefill_hd256_kernel_id,
+        ),
+        .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32 => flashPrefillPlan(
+            kind,
+            256,
+            1024,
+            "antfly_gqa_attention_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32_v1",
+            "antfly_flash_prefill_sm121_q16_kv8_hd256_swa1024_f32_v1",
+            generated_flash_prefill_q16_hd256_kernel_id,
+        ),
+        .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32 => flashPrefillPlan(
+            kind,
+            256,
+            512,
+            "antfly_gqa_attention_prefill_flash_sm89_e4b_hd256_swa512_f32_v1",
+            "antfly_flash_prefill_sm89_e4b_hd256_swa512_f32_v1",
+            generated_flash_prefill_e4b_hd256_kernel_id,
+        ),
+        .gqa_prefill_flash_sm89_hd512_global_f32 => flashPrefillPlan(
+            kind,
+            512,
+            0,
+            "antfly_gqa_attention_prefill_flash_sm89_hd512_global_f32_v1",
+            "antfly_flash_prefill_sm89_hd512_global_f32_v1",
+            generated_flash_prefill_hd512_kernel_id,
+        ),
+        .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 => flashPrefillPlan(
+            kind,
+            512,
+            0,
+            "antfly_gqa_attention_prefill_flash_sm121_q16_kv2_hd512_global_f32_v1",
+            "antfly_flash_prefill_sm121_q16_kv2_hd512_global_f32_v1",
+            generated_flash_prefill_q16_hd512_kernel_id,
+        ),
+        .gqa_prefill_flash_sm89_e4b_hd512_global_f32 => flashPrefillPlan(
+            kind,
+            512,
+            0,
+            "antfly_gqa_attention_prefill_flash_sm89_e4b_hd512_global_f32_v1",
+            "antfly_flash_prefill_sm89_e4b_hd512_global_f32_v1",
+            generated_flash_prefill_e4b_hd512_kernel_id,
+        ),
+    };
+}
+
+fn flashPrefillPlan(
+    kind: FlashPrefillKernelKind,
+    head_dim: u16,
+    sliding_window: u16,
+    source_id: []const u8,
+    namespace_id: []const u8,
+    kernel_id: []const u8,
+) FlashPrefillRenderPlan {
+    const q16 = kind == .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32 or kind == .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32;
+    const wide = q16 or kind == .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32 or
+        kind == .gqa_prefill_flash_sm89_e4b_hd512_global_f32;
+    return .{
+        .kind = kind,
+        .source_id = source_id,
+        .namespace_id = namespace_id,
+        .kernel_id = kernel_id,
+        .production_baseline = if (wide)
+            "antfly_gqa_attention_prefill_turboquant_fast_f32"
+        else
+            "antfly_gqa_attention_prefill_tiled_f16_warp_f32",
+        .production_enabled = !wide,
+        .runtime_default_enabled = !wide,
+        .exact_token_parity_required_for_default = true,
+        .exact_token_parity_qualified = !wide,
+        .launch = .{
+            .grid = .query_heads_by_query_tiles,
+            .threads_per_block = generated_flash_prefill_threads,
+            .output_rows_per_block = if (wide) generated_flash_prefill_e4b_query_tile else generated_flash_prefill_query_tile,
+            .output_cols_per_block = head_dim,
+            .static_shared_memory_bytes = 0,
+            .dynamic_shared_memory_bytes = if (q16) generatedFlashPrefillQ16DynamicSharedBytes(head_dim).? else if (wide) generatedFlashPrefillE4bDynamicSharedBytes(head_dim).? else generatedFlashPrefillDynamicSharedBytes(head_dim).?,
+            .rows = .{ .min = if (wide) 2 else 3, .max = if (q16) 2048 else if (wide) 8192 else 512 },
+            .input_dim = .{ .min = head_dim, .max = head_dim, .fixed = head_dim },
+            .output_dim = .{},
+        },
+        .lowering = .{
+            .kind = .prefill_flash,
+            .head_dim = head_dim,
+            .query_heads = if (q16) 16 else 8,
+            .kv_heads = if (q16 and head_dim == 256) 8 else if (wide) 2 else 1,
+            .query_tile = if (wide) generated_flash_prefill_e4b_query_tile else generated_flash_prefill_query_tile,
+            .key_tile = generated_flash_prefill_key_tile,
+            .page_size_tokens = generated_flash_prefill_page_size_tokens,
+            .sliding_window = sliding_window,
+            .query_length_policy = if (q16) .paged_f16_q2_to_2048_256k else if (wide) .paged_f16_q2_to_8192_128k_v2 else .gemma4_q512_or_q3_v1,
+            .query_storage = .f32,
+            .key_storage = .paged_f16,
+            .value_storage = .paged_f16,
+            .output_storage = .f32,
+            .format = generated_flash_prefill_format_f16,
+            .value_format = generated_flash_prefill_format_f16,
+            .required_compute_major = if (q16) 12 else 8,
+            .required_compute_minor = if (q16) 1 else 9,
+        },
+    };
+}
+
+fn sourceKind(plan: RenderPlan) []const u8 {
+    return if (plan.production_enabled)
+        "Promoted generated kernel"
+    else
+        "Dev-only generated kernel candidate";
+}
+
+fn promotionComment(kind: KernelKind) []const u8 {
+    return switch (kind) {
+        .q4_k_small_batch_bias_gelu =>
+        \\// Not compiled into production artifacts until correctness and benchmark gates
+        \\// beat the handwritten CUDA baseline.
+        ,
+        .q4_k_mmv =>
+        \\// Decode candidate for Q4_K-backed Gemma 4 projections. It remains dev-only
+        \\// until target-specific microbench and full-model promotion gates pass.
+        ,
+        .q4_0_q8_1_argmax_e2b_tile8 =>
+        \\// Runtime-wired E2B candidate behind ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX;
+        \\// production stays disabled until exact-token and full-chain benchmark gates pass.
+        ,
+        .q4_0_down_q8_1 =>
+        \\// Qualified on sequential benchmark evidence vs the handwritten CUDA baseline;
+        \\// runtime dispatch requires ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_DOWN_Q8=1.
+        ,
+    };
+}
+
+pub fn planId(plan: RenderPlan, allocator: std.mem.Allocator) ![]u8 {
+    return std.fmt.allocPrint(allocator, "cuda/{s}/{s}/{s}/{s}", .{
+        @tagName(plan.route.format),
+        @tagName(plan.route.row_bucket),
+        @tagName(plan.route.epilogue),
+        @tagName(plan.route.dispatch),
+    });
+}
+
+pub fn renderKernel(allocator: std.mem.Allocator, plan: RenderPlan) ![]u8 {
+    try plan.validate();
+    const support = supportFor(plan.lowering);
+    const route_id = try planId(plan, allocator);
+    defer allocator.free(route_id);
+
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, license_header);
+    try out.appendSlice(allocator, "\n\n// ");
+    try out.appendSlice(allocator, sourceKind(plan));
+    try out.appendSlice(allocator, " from graph/quant_kernel_compiler.zig.\n// plan_id=");
+    try out.appendSlice(allocator, route_id);
+    try out.appendSlice(allocator, "\n// kernel_id=");
+    try out.appendSlice(allocator, plan.kernel_id);
+    try out.appendSlice(allocator, "\n// production_baseline=");
+    try out.appendSlice(allocator, plan.production_baseline);
+    try out.appendSlice(allocator, if (plan.production_enabled) "\n// production_enabled=true\n" else "\n// production_enabled=false\n");
+    try out.appendSlice(allocator, promotionComment(plan.kind));
+    try out.appendSlice(allocator, "\n\n");
+    for (support.includes) |include| {
+        try appendCudaInclude(allocator, &out, include);
+    }
+    try out.append(allocator, '\n');
+    for (support.helpers) |helper| {
+        try helper.append(allocator, &out);
+        try out.appendSlice(allocator, "\n\n");
+    }
+    try renderBody(allocator, &out, plan);
+    if (out.items.len == 0 or out.items[out.items.len - 1] != '\n') try out.append(allocator, '\n');
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn attentionPlanId(plan: AttentionRenderPlan, allocator: std.mem.Allocator) ![]u8 {
+    return switch (plan.lowering.reduction) {
+        .parallel_scores_then_serial => std.fmt.allocPrint(allocator, "cuda/attention/{s}/hd{d}/gqa{d}/score-prework/max{d}/consumers-serial+tiled{d}-max{d}/{s}/device_scalars", .{
+            @tagName(plan.lowering.kind),
+            plan.lowering.head_dim,
+            plan.lowering.query_heads_per_kv_head,
+            plan.lowering.max_kv_tokens,
+            generated_attention_score_prework_tiled64_tile_size,
+            generatedAttentionScorePreworkTiled64MaxKvTokens(plan.lowering.head_dim) orelse 0,
+            @tagName(plan.lowering.query_storage),
+        }),
+    };
+}
+
+// NVRTC provides device math declarations. Host math headers can erase CUDA
+// annotations through libc compatibility macros and must remain AOT-only.
+fn appendCudaInclude(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), include: []const u8) !void {
+    const host_math = std.mem.eql(u8, include, "<math.h>");
+    if (host_math) try out.appendSlice(allocator, "#ifndef __CUDACC_RTC__\n");
+    try out.appendSlice(allocator, "#include ");
+    try out.appendSlice(allocator, include);
+    try out.append(allocator, '\n');
+    if (host_math) try out.appendSlice(allocator, "#endif\n");
+}
+
+pub fn renderAttentionKernel(allocator: std.mem.Allocator, plan: AttentionRenderPlan) ![]u8 {
+    try plan.validate();
+    const route_id = try attentionPlanId(plan, allocator);
+    defer allocator.free(route_id);
+
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, license_header);
+    try out.appendSlice(allocator, if (plan.production_enabled)
+        "\n\n// Production generated attention kernel from graph/quant_kernel_compiler.zig.\n// plan_id="
+    else
+        "\n\n// Dev-only generated attention kernel from graph/quant_kernel_compiler.zig.\n// plan_id=");
+    try out.appendSlice(allocator, route_id);
+    try out.appendSlice(allocator, "\n// source_id=");
+    try out.appendSlice(allocator, plan.source_id);
+    try out.appendSlice(allocator, "\n// kernel_id=");
+    try out.appendSlice(allocator, plan.kernel_id);
+    try out.appendSlice(allocator, "\n// serial_kernel_id=");
+    try out.appendSlice(allocator, plan.serial_kernel_id);
+    if (plan.tiled64_kernel_id) |kernel_id| {
+        try out.appendSlice(allocator, "\n// tiled64_kernel_id=");
+        try out.appendSlice(allocator, kernel_id);
+    }
+    try out.appendSlice(allocator, "\n// reduction_kernel_id=");
+    try out.appendSlice(allocator, plan.reduction_kernel_id);
+    try out.appendSlice(allocator, "\n// production_baseline=");
+    try out.appendSlice(allocator, plan.production_baseline);
+    try out.appendSlice(allocator, if (plan.production_enabled) "\n// production_enabled=true\n" else "\n// production_enabled=false\n");
+    try out.appendSlice(
+        allocator,
+        "// Default-on automatic SM89 selection; rollback: ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK=0.\n" ++
+            "// Tiled consumer opt-in: ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK_CONSUMER=tiled64.\n\n",
+    );
+    for (includes_math) |include| {
+        try appendCudaInclude(allocator, &out, include);
+    }
+    try out.appendSlice(allocator, "#include <cuda_fp16.h>\n");
+    try out.append(allocator, '\n');
+    for (attention_runtime_external_helpers) |helper| {
+        try helper.append(allocator, &out);
+        try out.appendSlice(allocator, "\n\n");
+    }
+    for (attention_score_prework_runtime_external_helpers) |helper| {
+        try helper.append(allocator, &out);
+        try out.appendSlice(allocator, "\n\n");
+    }
+    try renderAttentionBody(allocator, &out, plan, true);
+    if (out.items.len == 0 or out.items[out.items.len - 1] != '\n') try out.append(allocator, '\n');
+    return out.toOwnedSlice(allocator);
+}
+
+/// Runtime/JIT payloads already publish both shared scalar phase guards.
+/// The canonical header keeps its fallback include for standalone compilation;
+/// embedding it must not introduce a relative include into the assembled unit.
+fn assembledAttentionTemplate(comptime source: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        const fallback = "#if !defined(ANTFLY_CAUSAL_KEY_WINDOW_PHASES) || !defined(ANTFLY_DECODE_REPLAY_PHASES)\n#include \"cuda_attention_scalar_phases.cuh\"\n#endif\n";
+        const begin = std.mem.indexOf(u8, source, fallback) orelse @compileError("missing canonical scalar helper fallback");
+        if (std.mem.count(u8, source, fallback) != 1) @compileError("repeated scalar helper fallback");
+        return source[0..begin] ++ source[begin + fallback.len ..];
+    }
+}
+
+/// The flash prefill template as checked in, for the standalone prototype harness.
+pub const flash_prefill_f16_sm89_template_source = @embedFile("templates/cuda_gqa_flash_prefill_f16_sm89.cuh");
+const flash_prefill_f16_sm89_template = assembledAttentionTemplate(flash_prefill_f16_sm89_template_source);
+
+pub fn flashPrefillPlanId(plan: FlashPrefillRenderPlan, allocator: std.mem.Allocator) ![]u8 {
+    try plan.validate();
+    if (plan.lowering.query_heads == 16) return std.fmt.allocPrint(
+        allocator,
+        "cuda/attention/prefill_flash/sm121/hd{d}/gqa16-kv{d}/page16/q2-2048-kv4k/swa{d}/f32q-f16kv-hmma",
+        .{ plan.lowering.head_dim, plan.lowering.kv_heads, plan.lowering.sliding_window },
+    );
+    if (plan.lowering.kv_heads == 2) return std.fmt.allocPrint(
+        allocator,
+        "cuda/attention/prefill_flash/sm89/e4b/hd{d}/gqa8-kv2/page16/q2-8192-kv128k/swa{d}/f32q-f16kv-hmma",
+        .{ plan.lowering.head_dim, plan.lowering.sliding_window },
+    );
+    return std.fmt.allocPrint(
+        allocator,
+        "cuda/attention/prefill_flash/sm89/hd{d}/gqa8/page16/q512-or-q3/swa{d}/f32q-f16kv-hmma",
+        .{ plan.lowering.head_dim, plan.lowering.sliding_window },
+    );
+}
+
+pub fn renderFlashPrefillBodyAlloc(
+    allocator: std.mem.Allocator,
+    plan: FlashPrefillRenderPlan,
+) ![]u8 {
+    return renderFlashPrefillPartsAlloc(allocator, plan, true);
+}
+
+/// Runtime bundles emit the policy-independent WMMA templates once, followed
+/// by each ABI wrapper. Standalone kernels retain the complete template.
+fn appendAttentionTemplate(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    template: []const u8,
+    common: []const u8,
+    include_common: bool,
+) !void {
+    if (include_common) return out.appendSlice(allocator, template);
+    const begin = std.mem.indexOf(u8, template, common).?;
+    try out.appendSlice(allocator, template[0..begin]);
+    try out.appendSlice(allocator, template[begin + common.len ..]);
+}
+
+pub fn flashPrefillCommonSource() []const u8 {
+    const begin = std.mem.indexOf(u8, flash_prefill_f16_sm89_template, "// antfly-flash:begin common\n").?;
+    const end = std.mem.indexOf(u8, flash_prefill_f16_sm89_template, "// antfly-flash:end common\n").? + "// antfly-flash:end common\n".len;
+    return flash_prefill_f16_sm89_template[begin..end];
+}
+
+pub fn renderFlashPrefillInstantiationAlloc(
+    allocator: std.mem.Allocator,
+    plan: FlashPrefillRenderPlan,
+) ![]u8 {
+    return renderFlashPrefillPartsAlloc(allocator, plan, false);
+}
+
+fn renderFlashPrefillPartsAlloc(
+    allocator: std.mem.Allocator,
+    plan: FlashPrefillRenderPlan,
+    include_common: bool,
+) ![]u8 {
+    try plan.validate();
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(allocator);
+    if (plan.lowering.query_heads == 16) try out.appendSlice(allocator, "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)\n");
+    try appendFmt(allocator, &out,
+        \\#define ANTFLY_FLASH_NAMESPACE {s}
+        \\#define ANTFLY_FLASH_KERNEL {s}
+        \\#define ANTFLY_FLASH_QUERY_HEADS {d}
+        \\#define ANTFLY_FLASH_KV_HEADS {d}
+        \\#define ANTFLY_FLASH_HEAD_DIM {d}
+        \\#define ANTFLY_FLASH_SLIDING_WINDOW {d}
+        \\
+    , .{
+        plan.namespace_id,
+        plan.kernel_id,
+        plan.lowering.query_heads,
+        plan.lowering.kv_heads,
+        plan.lowering.head_dim,
+        plan.lowering.sliding_window,
+    });
+    try appendAttentionTemplate(allocator, &out, flash_prefill_f16_sm89_template, flashPrefillCommonSource(), include_common);
+    if (out.items.len == 0 or out.items[out.items.len - 1] != '\n') try out.append(allocator, '\n');
+    try out.appendSlice(allocator,
+        \\#undef ANTFLY_FLASH_SLIDING_WINDOW
+        \\#undef ANTFLY_FLASH_QUERY_HEADS
+        \\#undef ANTFLY_FLASH_KV_HEADS
+        \\#undef ANTFLY_FLASH_HEAD_DIM
+        \\#undef ANTFLY_FLASH_KERNEL
+        \\#undef ANTFLY_FLASH_NAMESPACE
+        \\
+    );
+    if (plan.lowering.query_heads == 16) try out.appendSlice(allocator, "#endif\n");
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn renderFlashPrefillKernel(
+    allocator: std.mem.Allocator,
+    plan: FlashPrefillRenderPlan,
+) ![]u8 {
+    try plan.validate();
+    const route_id = try flashPrefillPlanId(plan, allocator);
+    defer allocator.free(route_id);
+    const body = try renderFlashPrefillBodyAlloc(allocator, plan);
+    defer allocator.free(body);
+
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(allocator);
+    try appendFmt(allocator, &out,
+        \\// {s} generated Flash prefill from graph/quant_kernel_compiler.zig.
+        \\// plan_id={s}
+        \\// source_id={s}
+        \\// kernel_id={s}
+        \\// production_baseline={s}
+        \\// runtime_default_enabled={s}
+        \\// exact_token_parity_qualified={s}
+        \\
+    , .{
+        if (plan.production_enabled) "Production" else "Default-off",
+        route_id,
+        plan.source_id,
+        plan.kernel_id,
+        plan.production_baseline,
+        if (plan.runtime_default_enabled) "true" else "false",
+        if (plan.exact_token_parity_qualified) "true" else "false",
+    });
+    if (plan.runtime_default_enabled) {
+        try out.appendSlice(
+            allocator,
+            "// Default-on automatic SM89 selection; rollback: ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE=off.\n",
+        );
+    }
+    try helper_attention_scalar_phases.append(allocator, &out);
+    try out.append(allocator, '\n');
+    try out.appendSlice(allocator, body);
+    return out.toOwnedSlice(allocator);
+}
+
+const helper_half_le_to_float = SourceFragment{
+    .name = "antfly_half_le_to_float",
+    .source = quant_recipe.cuda_half_source,
+};
+
+const helper_warp_reduce_sum = SourceFragment{
+    .name = "antfly_warp_reduce_sum",
+    .source = kernel_reduction.cudaWarpSource("antfly_warp_reduce_sum", .sum, .lane_zero, .static_device, "value"),
+};
+
+const helper_gelu = SourceFragment{
+    .name = "antfly_gelu",
+    .source = kernel_math.guardedGeluSource(kernel_math.cuda, "static __device__ __forceinline__", "antfly_gelu", false),
+};
+
+const helper_q4_k_dequant_lane = SourceFragment{
+    .name = "antfly_q4_k_dequant_lane",
+    .recipe = quant_recipe.forFormat(.q4_k),
+};
+
+const q4_k_helpers = [_]SourceFragment{ helper_half_le_to_float, helper_gelu, helper_q4_k_dequant_lane };
+const q4_k_projection_helpers = [_]SourceFragment{ helper_half_le_to_float, helper_q4_k_dequant_lane };
+
+// Preserve stable helper names and arithmetic in standalone artifacts and
+// in the shared runtime helper region. Both copies are generated here.
+const helper_antfly_half_to_float = SourceFragment{
+    .name = "antfly_half_to_float",
+    .source =
+    \\__device__ __forceinline__ float antfly_half_to_float(unsigned short h) {
+    \\    return __half2float(__ushort_as_half(h));
+    \\}
+    ,
+};
+
+const helper_antfly_warp_reduce_sum = SourceFragment{
+    .name = "antfly_device_warp_reduce_sum",
+    .source = kernel_reduction.cudaWarpSource("antfly_device_warp_reduce_sum", .sum, .lane_zero, .device, "v"),
+};
+
+const helper_antfly_q4_0_value_nibble = SourceFragment{
+    .name = "antfly_q4_0_value_nibble",
+    .source =
+    \\__device__ __forceinline__ float antfly_q4_0_value_nibble(
+    \\    const unsigned char* bp,
+    \\    unsigned int q_offset,
+    \\    unsigned int high_nibble
+    \\) {
+    \\    unsigned short h = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
+    \\    float d = antfly_half_to_float(h);
+    \\    unsigned char packed = bp[q_offset];
+    \\    int q = high_nibble != 0u ? (int)(packed >> 4) : (int)(packed & 0x0fu);
+    \\    return (float)(q - 8) * d;
+    \\}
+    ,
+};
+
+const helper_antfly_decoder_activation_f32 = SourceFragment{
+    .name = "antfly_decoder_activation_precise_f32",
+    .source = kernel_math.decoderActivationSource(kernel_math.cuda, "__device__ __forceinline__", "antfly_decoder_activation_precise_f32"),
+};
+
+const helper_half_bits_to_float = SourceFragment{
+    .name = "antfly_half_bits_to_float",
+    .source =
+    \\static __device__ __forceinline__ float antfly_half_bits_to_float(unsigned short bits) {
+    \\    return __half2float(__ushort_as_half(bits));
+    \\}
+    ,
+};
+
+const helper_warp_reduce_sum_f32 = SourceFragment{
+    .name = "antfly_warp_reduce_sum_f32",
+    .source = kernel_reduction.cudaWarpSource("antfly_warp_reduce_sum_f32", .sum, .lane_zero, .static_device, "value"),
+};
+
+// Standalone attention artifacts and the shared runtime helper region emit
+// these exact definitions. Attention bodies reuse the runtime definitions.
+const helper_antfly_warp_reduce_sum_f32 = SourceFragment{
+    .name = "antfly_device_warp_reduce_sum_f32",
+    .source = kernel_reduction.cudaWarpSource("antfly_device_warp_reduce_sum_f32", .sum, .lane_zero, .device, "value"),
+};
+
+const helper_antfly_block_reduce_sum_f32 = SourceFragment{
+    .name = "antfly_block_reduce_sum_f32",
+    .source =
+    \\__device__ __forceinline__ float antfly_block_reduce_sum_f32(float value, float* warp_sums) {
+    \\    unsigned int lane = threadIdx.x & 31u;
+    \\    unsigned int warp = threadIdx.x >> 5;
+    \\    unsigned int warp_count = (blockDim.x + 31u) >> 5;
+    \\    value = antfly_device_warp_reduce_sum_f32(value);
+    \\    if (lane == 0u) warp_sums[warp] = value;
+    \\    __syncthreads();
+    \\    value = (warp == 0u && lane < warp_count) ? warp_sums[lane] : 0.0f;
+    \\    if (warp == 0u) value = antfly_device_warp_reduce_sum_f32(value);
+    \\    return value;
+    \\}
+    ,
+};
+
+const helper_attention_scalar_phases = SourceFragment{
+    .name = "ANTFLY_CAUSAL_KEY_WINDOW",
+    .source = @import("native_attention.zig").CausalWindow.cudaSource() ++ @import("native_attention.zig").DecodeReplay.cudaSource(),
+};
+
+pub const attention_runtime_external_helpers = [_]SourceFragment{
+    helper_attention_scalar_phases,
+    helper_antfly_warp_reduce_sum_f32,
+    helper_antfly_block_reduce_sum_f32,
+};
+
+// The paged F32-KV score-prework candidate consumes the same block-table and
+// key encoding helpers as the production TurboQuant fast path. Keep these
+// fragments text-compatible with inference_cuda_kernels.cu: standalone
+// generated sources need definitions, whereas the runtime region reuses the
+// handwritten copies before its codegen marker.
+const helper_antfly_tq_decode_polar4_scalar = SourceFragment{
+    .name = "antfly_tq_decode_polar4_scalar",
+    .source =
+    \\__device__ __forceinline__ float antfly_tq_decode_polar4_scalar(unsigned char code) {
+    \\    return ((float)(code & 0x0fu) / 7.5f) - 1.0f;
+    \\}
+    ,
+};
+
+const helper_antfly_tq_decode_polar4_at = SourceFragment{
+    .name = "antfly_tq_decode_polar4_at",
+    .source =
+    \\__device__ __forceinline__ float antfly_tq_decode_polar4_at(const unsigned char* encoded, unsigned int value_index) {
+    \\    unsigned char packed = encoded[value_index >> 1];
+    \\    unsigned char code = (value_index & 1u) == 0u ? (packed & 0x0fu) : ((packed >> 4) & 0x0fu);
+    \\    return antfly_tq_decode_polar4_scalar(code);
+    \\}
+    ,
+};
+
+const helper_antfly_tq_physical_token = SourceFragment{
+    .name = "antfly_tq_physical_token",
+    .source = @import("source_template.zig").render(
+        \\__device__ __forceinline__ unsigned int antfly_tq_physical_token(
+        \\    unsigned int logical_token,
+        \\    const unsigned int* block_table,
+        \\    unsigned int block_count,
+        \\    unsigned int page_size_tokens,
+        \\    unsigned int physical_token_capacity
+        \\) {
+        \\{{page_body}}
+        \\}
+    , .{ .page_body = std.mem.trimEnd(u8, (@import("layout.zig").PageTable{ .unit = .blocks }).native(.{ .wide = true, .page_size = "page_size_tokens", .block_count = "block_count" }), "\n") }),
+};
+
+const helper_antfly_tq_f16_value = SourceFragment{
+    .name = "antfly_tq_f16_value",
+    .source =
+    \\__device__ __forceinline__ float antfly_tq_f16_value(const unsigned char* row, unsigned int value_index) {
+    \\    const unsigned char* src = row + value_index * 2u;
+    \\    unsigned short raw = (unsigned short)src[0] | ((unsigned short)src[1] << 8);
+    \\    return __half2float(__ushort_as_half(raw));
+    \\}
+    ,
+};
+
+pub const attention_score_prework_runtime_external_helpers = [_]SourceFragment{
+    helper_antfly_tq_decode_polar4_scalar,
+    helper_antfly_tq_decode_polar4_at,
+    helper_antfly_tq_physical_token,
+    helper_antfly_tq_f16_value,
+};
+
+pub const attention_score_prework_runtime_external_declarations = [_]SourceFragment{
+    .{
+        .name = "antfly_tq_decode_polar4_scalar_declaration",
+        .source = "__device__ __forceinline__ float antfly_tq_decode_polar4_scalar(unsigned char code);",
+    },
+    .{
+        .name = "antfly_tq_decode_polar4_at_declaration",
+        .source = "__device__ __forceinline__ float antfly_tq_decode_polar4_at(const unsigned char* encoded, unsigned int value_index);",
+    },
+    .{
+        .name = "antfly_tq_physical_token_declaration",
+        .source =
+        \\__device__ __forceinline__ unsigned int antfly_tq_physical_token(
+        \\    unsigned int logical_token,
+        \\    const unsigned int* block_table,
+        \\    unsigned int block_count,
+        \\    unsigned int page_size_tokens,
+        \\    unsigned int physical_token_capacity
+        \\);
+        ,
+    },
+    .{
+        .name = "antfly_tq_f16_value_declaration",
+        .source = "__device__ __forceinline__ float antfly_tq_f16_value(const unsigned char* row, unsigned int value_index);",
+    },
+};
+
+const helper_warp_reduce_max_f32 = SourceFragment{
+    .name = "antfly_warp_reduce_max_f32",
+    .source = kernel_reduction.cudaWarpSource("antfly_warp_reduce_max_f32", .maximum, .broadcast, .static_device, "value"),
+};
+
+const helper_decoder_activation_f32 = SourceFragment{
+    .name = "antfly_decoder_activation_f32",
+    .source = kernel_math.decoderActivationSource(kernel_math.cuda_fast, "static __device__ __forceinline__", "antfly_decoder_activation_f32"),
+};
+
+const helper_q4_0_word_u16 = SourceFragment{
+    .name = "antfly_q4_0_word_u16",
+    .source =
+    \\// q4_0 payload bytes live at bp+2; bp is always 2-byte aligned (18-byte
+    \\// blocks), so every 4-byte word can be assembled from two aligned u16 loads.
+    \\static __device__ __forceinline__ unsigned int antfly_q4_0_word_u16(const unsigned char *payload) {
+    \\    const unsigned short *halves = (const unsigned short *)payload;
+    \\    return (unsigned int)halves[0] | ((unsigned int)halves[1] << 16);
+    \\}
+    ,
+};
+
+// One four-DP4A traversal. Acquisition and scale correction are static
+// profiles: aligned centered words, aligned GGML words, or legacy byte pairs.
+const helper_q4_0_q8_dot16 = SourceFragment{ .name = "antfly_q4_0_q8_dot16", .source = @import("q4_0_q8_1_dot.zig").source(.centered_words) };
+
+const q8_legacy_policy = SourceFragment{ .name = "antfly_q8_legacy", .source = q4_0_projection_rows.legacy_policy };
+const q4_q8_projection_native = SourceFragment{ .name = "antfly_q4_q8_projection_native", .source = q4_0_projection_rows.ffn_schedules };
+const q4_0_q8_helpers = [_]SourceFragment{
+    helper_half_bits_to_float,
+    helper_warp_reduce_sum_f32,
+    helper_warp_reduce_max_f32,
+    helper_decoder_activation_f32,
+    helper_q4_0_word_u16,
+    helper_q4_0_q8_dot16,
+    q8_legacy_policy,
+    q4_q8_projection_native,
+};
+const q4_0_down_q8_helpers = q4_0_q8_helpers;
+
+const q6_recipe = quant_recipe.forFormat(.q6_k);
+const helper_q6_k_sub_scale_f32 = SourceFragment{
+    .name = "antfly_q6_k_sub_scale_f32",
+    .recipe = quant_recipe.q6SubblockScale(),
+};
+const helper_antfly_q8_0_value = SourceFragment{
+    .name = "antfly_q8_0_value",
+    .recipe = quant_recipe.forFormat(.q8_0),
+};
+const helper_antfly_q4k_value = SourceFragment{
+    .name = "antfly_q4k_value",
+    .recipe = quant_recipe.forFormat(.q4_k),
+};
+const helper_antfly_q4k_scale = SourceFragment{
+    .name = "antfly_q4k_scale",
+    .recipe = quant_recipe.scaleMinHeaderInteger(false),
+};
+const helper_antfly_q4k_min = SourceFragment{
+    .name = "antfly_q4k_min",
+    .recipe = quant_recipe.scaleMinHeaderInteger(true),
+};
+const helper_antfly_q4_0_value = SourceFragment{
+    .name = "antfly_q4_0_value",
+    .recipe = quant_recipe.forFormat(.q4_0),
+};
+const helper_antfly_q6k_value = SourceFragment{
+    .name = "antfly_q6k_value",
+    .recipe = q6_recipe,
+};
+const helper_antfly_q6k_quant_i32 = SourceFragment{
+    .name = "antfly_q6k_quant_i32",
+    .recipe = q6_recipe.component(q6_recipe.integer_component.?),
+};
+const helper_antfly_q6k_sub_scale_f32 = SourceFragment{
+    .name = "antfly_q6k_sub_scale_f32",
+    .recipe = quant_recipe.q6SubblockScale(),
+};
+
+/// One definition per helper in the runtime bundle. Standalone artifacts use
+/// these same fragments; the code generator owns the runtime copies as well.
+pub const runtime_shared_helpers = [_]SourceFragment{
+    helper_attention_scalar_phases,
+    helper_half_le_to_float,
+    helper_warp_reduce_sum,
+    helper_antfly_half_to_float,
+    helper_antfly_warp_reduce_sum,
+    helper_antfly_q4_0_value_nibble,
+    helper_antfly_q4_0_value,
+    helper_antfly_q8_0_value,
+    helper_antfly_q4k_value,
+    helper_antfly_q4k_scale,
+    helper_antfly_q4k_min,
+    helper_antfly_q6k_value,
+    helper_antfly_q6k_quant_i32,
+    helper_antfly_q6k_sub_scale_f32,
+    helper_antfly_decoder_activation_f32,
+    helper_half_bits_to_float,
+    helper_warp_reduce_sum_f32,
+    helper_antfly_warp_reduce_sum_f32,
+    helper_antfly_block_reduce_sum_f32,
+    helper_warp_reduce_max_f32,
+    helper_decoder_activation_f32,
+    helper_q4_0_word_u16,
+    helper_q4_0_q8_dot16,
+    helper_q6_k_sub_scale_f32,
+};
+
+/// One kernel of the generated CUDA attention region, by schedule family.
+pub const RuntimeAttentionKernel = union(enum) {
+    decode: AttentionKernelKind,
+    flash: FlashPrefillKernelKind,
+};
+
+/// The generated CUDA attention region's kernels, in bundle order (the quant
+/// compiler's runtime-wired CUDA attention artifacts must be exactly these).
+pub const runtime_attention_kernels = [_]RuntimeAttentionKernel{
+    .{ .decode = .gqa_decode_score_prework_hd256_f32 },
+    .{ .decode = .gqa_decode_score_prework_hd512_f32 },
+    .{ .flash = .gqa_prefill_flash_sm89_hd256_swa512_f32 },
+    .{ .flash = .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32 },
+    .{ .flash = .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32 },
+    .{ .flash = .gqa_prefill_flash_sm89_hd512_global_f32 },
+    .{ .flash = .gqa_prefill_flash_sm89_e4b_hd512_global_f32 },
+    .{ .flash = .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 },
+};
+
+/// The generated CUDA attention region of the runtime bundle: the
+/// score-prework common source, then each kernel with its plan metadata;
+/// repeated bodies are folded. A tile region rendered at generator run time
+/// (formerly quant-kernel-codegen).
+pub fn renderRuntimeAttentionRegion(allocator: std.mem.Allocator) ![]u8 {
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, attentionScorePreworkCommonSource());
+    var flash_common_emitted = false;
+    for (runtime_attention_kernels, 0..) |kernel, index| {
+        if (index != 0) try out.append(allocator, '\n');
+        const production = switch (kernel) {
+            .decode => |kind| attentionPlanFor(kind).production_enabled,
+            .flash => |kind| flashPrefillPlanFor(kind).production_enabled,
+        };
+        try out.appendSlice(allocator, if (production)
+            "// Production generated attention route from graph/quant_kernel_compiler.zig.\n"
+        else
+            "// Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.\n");
+        switch (kernel) {
+            .flash => |kind| {
+                const plan = flashPrefillPlanFor(kind);
+                try plan.validate();
+                const plan_id = try flashPrefillPlanId(plan, allocator);
+                defer allocator.free(plan_id);
+                if (!flash_common_emitted) {
+                    try out.appendSlice(allocator, flashPrefillCommonSource());
+                    flash_common_emitted = true;
+                }
+                const body = try renderFlashPrefillInstantiationAlloc(allocator, plan);
+                defer allocator.free(body);
+                try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
+                try out.appendSlice(allocator, body);
+            },
+            .decode => |kind| {
+                const plan = attentionPlanFor(kind);
+                const plan_id = try attentionPlanId(plan, allocator);
+                defer allocator.free(plan_id);
+                const body = try renderAttentionInstantiationAlloc(allocator, plan);
+                defer allocator.free(body);
+                try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
+                try out.appendSlice(allocator, body);
+                if (kind == .gqa_decode_score_prework_hd512_f32)
+                    try out.appendSlice(allocator, longPagedScorePreworkSource());
+            },
+        }
+    }
+    // Plans bake their shape constants in; share each repeated body.
+    const raw = try out.toOwnedSlice(allocator);
+    defer allocator.free(raw);
+    return @import("cuda_kernel_fold.zig").fold(allocator, raw);
+}
+
+pub const AttentionRegionOwner = struct {
+    pub const path = "src/ops/cuda/artifacts/inference_cuda_kernels.cu";
+    pub const indent = "";
+    pub const family = "quant_cuda.attention_runtime";
+    pub const render = renderRuntimeAttentionRegion;
+};
+
+/// The shared CUDA helper region of the runtime bundle, a tile region
+/// rendered at generator run time (formerly quant-kernel-codegen).
+pub const SharedHelpersOwner = struct {
+    pub const path = "src/ops/cuda/artifacts/inference_cuda_kernels.cu";
+    pub const indent = "";
+    pub const family = "quant_cuda.shared_helpers";
+    pub const render = renderRuntimeSharedHelpers;
+};
+
+pub fn renderRuntimeSharedHelpers(allocator: std.mem.Allocator) ![]u8 {
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(allocator);
+    for (runtime_shared_helpers) |helper| {
+        const source = try helper.renderRuntimeAlloc(allocator);
+        defer allocator.free(source);
+        try out.appendSlice(allocator, source);
+        try out.appendSlice(allocator, "\n\n");
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn renderAttentionBodyAlloc(allocator: std.mem.Allocator, plan: AttentionRenderPlan) ![]u8 {
+    return renderAttentionPartsAlloc(allocator, plan, true);
+}
+
+pub fn renderAttentionInstantiationAlloc(allocator: std.mem.Allocator, plan: AttentionRenderPlan) ![]u8 {
+    return renderAttentionPartsAlloc(allocator, plan, false);
+}
+
+fn renderAttentionPartsAlloc(allocator: std.mem.Allocator, plan: AttentionRenderPlan, include_common: bool) ![]u8 {
+    try plan.validate();
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(allocator);
+    try renderAttentionBody(allocator, &out, plan, include_common);
+    return out.toOwnedSlice(allocator);
+}
+
+fn renderAttentionBody(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    plan: AttentionRenderPlan,
+    include_common: bool,
+) !void {
+    switch (plan.lowering.reduction) {
+        .parallel_scores_then_serial => {
+            if (include_common) try out.appendSlice(allocator, attention_score_prework_source);
+            return renderAttentionScorePreworkBody(allocator, out, plan);
+        },
+    }
+}
+
+const attention_score_prework_source = assembledAttentionTemplate(@embedFile("templates/cuda_gqa_score_prework_f32.cuh"));
+pub fn attentionScorePreworkCommonSource() []const u8 {
+    return attention_score_prework_source;
+}
+
+/// Emits an exact two-kernel candidate for decode attention. The score stage
+/// uses the bundle's same block reduction as `antfly_gqa_attention_decode_*
+/// fast_f32`; the consumer deliberately keeps the chronological online
+/// softmax/value recurrence instead of merging independently normalized
+/// partials. This is the important numerical boundary: parallel dot products
+/// are safe, a reordered softmax merge is not bitwise compatible.
+fn renderAttentionScorePreworkBody(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    plan: AttentionRenderPlan,
+) !void {
+    if (plan.lowering.reduction != .parallel_scores_then_serial) return error.InvalidCudaAttentionLowering;
+    const tiled_kernel = plan.tiled64_kernel_id orelse return error.InvalidCudaAttentionLowering;
+    const tiled_launch = plan.tiled64_launch orelse return error.InvalidCudaAttentionLowering;
+    const tiled_capacity = generatedAttentionScorePreworkTiled64MaxKvTokens(plan.lowering.head_dim) orelse
+        return error.InvalidCudaAttentionLowering;
+    try appendFmt(allocator, out,
+        \\extern "C" __global__ void {s}(ANTFLY_GQA_SCORE_PARAMS) {{
+        \\    antfly_gqa_score_prework<{d}u, {d}u, {d}u, {d}u, {d}u, {d}u>(ANTFLY_GQA_SCORE_ARGS);
+        \\}}
+        \\extern "C" __global__ void {s}(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {{
+        \\    antfly_gqa_score_consumer<{d}u, {d}u, {d}u, {d}u, {d}u, false>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
+        \\}}
+        \\extern "C" __global__ void {s}(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {{
+        \\    antfly_gqa_score_consumer<{d}u, {d}u, {d}u, {d}u, {d}u, true>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
+        \\}}
+        \\
+    , .{
+        plan.kernel_id,                                  plan.lowering.head_dim,                        plan.launch.threads_per_block,
+        plan.lowering.query_heads_per_kv_head,           generated_attention_workspace_max_query_heads, generated_attention_score_prework_chunks,
+        generated_attention_score_prework_max_kv_tokens, plan.reduction_kernel_id,                      plan.lowering.head_dim,
+        plan.reduction_launch.threads_per_block,         plan.lowering.query_heads_per_kv_head,         generated_attention_workspace_max_query_heads,
+        generated_attention_score_prework_max_kv_tokens, tiled_kernel,                                  plan.lowering.head_dim,
+        tiled_launch.threads_per_block,                  plan.lowering.query_heads_per_kv_head,         generated_attention_workspace_max_query_heads,
+        tiled_capacity,
+    });
+}
+
+pub fn longPagedScorePreworkSource() []const u8 {
+    return @embedFile("templates/cuda_paged_f16_warp_key_score.cuh") ++
+        \\// The long-prefix SM121 schedule shares the paged score and serial value
+        \\// programs above. Keep shorter contexts on their original shared-memory size.
+        \\#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        \\extern "C" __global__ void antfly_paged_score_hd512_cap5120(ANTFLY_GQA_SCORE_PARAMS) {
+        \\    antfly_gqa_score_prework<512u, 512u, 16u, 32u, 128u, 5120u>(ANTFLY_GQA_SCORE_ARGS);
+        \\}
+        \\extern "C" __global__ void antfly_paged_value_serial_hd512_cap5120(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+        \\    antfly_gqa_score_consumer<512u, 512u, 16u, 32u, 5120u, false>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
+        \\}
+        \\#endif
+        \\
+    ;
+}
+
+const body_q4_k_small_batch_bias_gelu = SourceFragment{
+    .name = "antfly_q4_k_small_batch_bias_gelu_f32_v1",
+    .source =
+    \\extern "C" __global__ void antfly_q4_k_small_batch_bias_gelu_f32_v1(
+    \\    const float *input,
+    \\    const uint8_t *weight_q4_k,
+    \\    const float *bias,
+    \\    float *output,
+    \\    int rows,
+    \\    int in_dim,
+    \\    int out_dim
+    \\) {
+    \\    const int row = blockIdx.y;
+    \\    const int col = blockIdx.x;
+    \\    if (row >= rows || rows < 2 || rows > 8 || col >= out_dim) return;
+    \\    if (blockDim.x != 128) return;
+    \\    if ((in_dim & 255) != 0) return;
+    \\
+    \\    float acc = 0.0f;
+    \\    const int block_count = in_dim >> 8;
+    \\    for (int block_idx = 0; block_idx < block_count; ++block_idx) {
+    \\        const uint8_t *block = weight_q4_k + ((col * block_count + block_idx) * 144);
+    \\        const int base = block_idx << 8;
+    \\        for (int lane = threadIdx.x; lane < 256; lane += blockDim.x) {
+    \\            acc += input[row * in_dim + base + lane] * antfly_q4_k_dequant_lane(block, lane);
+    \\        }
+    \\    }
+    \\
+    \\    __shared__ float partial[128];
+    \\    partial[threadIdx.x] = acc;
+    \\    __syncthreads();
+    \\    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    \\        if (threadIdx.x < stride) partial[threadIdx.x] += partial[threadIdx.x + stride];
+    \\        __syncthreads();
+    \\    }
+    \\    if (threadIdx.x == 0) output[row * out_dim + col] = antfly_gelu(partial[0] + bias[col]);
+    \\}
+    ,
+};
+
+const body_q4_k_mmv = SourceFragment{
+    .name = "antfly_q4_k_mmv_f32_v1",
+    .source =
+    \\extern "C" __global__ void antfly_q4_k_mmv_f32_v1(
+    \\    float *output,
+    \\    const float *input,
+    \\    const uint8_t *weight_q4_k,
+    \\    unsigned int rows,
+    \\    unsigned int in_dim,
+    \\    unsigned int out_dim
+    \\) {
+    \\    const unsigned int col = blockIdx.x;
+    \\    const unsigned int tid = threadIdx.x;
+    \\    if (rows != 1u || col >= out_dim || blockDim.x != 256u || (in_dim & 255u) != 0u) return;
+    \\
+    \\    float acc = 0.0f;
+    \\    const unsigned int block_count = in_dim >> 8u;
+    \\    for (unsigned int block_idx = 0u; block_idx < block_count; ++block_idx) {
+    \\        const uint8_t *block = weight_q4_k + ((size_t)col * block_count + block_idx) * 144u;
+    \\        const unsigned int input_index = (block_idx << 8u) + tid;
+    \\        acc += input[input_index] * antfly_q4_k_dequant_lane(block, tid);
+    \\    }
+    \\
+    \\    __shared__ float partial[256];
+    \\    partial[tid] = acc;
+    \\    __syncthreads();
+    \\    for (unsigned int stride = 128u; stride > 0u; stride >>= 1u) {
+    \\        if (tid < stride) partial[tid] += partial[tid + stride];
+    \\        __syncthreads();
+    \\    }
+    \\    if (tid == 0u) output[col] = partial[0];
+    \\}
+    ,
+};
+
+fn appendFmt(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    comptime fmt: []const u8,
+    args: anytype,
+) !void {
+    const chunk = try std.fmt.allocPrint(allocator, fmt, args);
+    defer allocator.free(chunk);
+    try out.appendSlice(allocator, chunk);
+}
+
+pub fn supportFor(lowering: KernelLowering) KernelSupport {
+    return switch (lowering) {
+        .q4_k_small_batch => .{ .includes = &includes_cuda_fp16_math_stdint, .helpers = &q4_k_helpers },
+        .q4_k_projection => .{ .includes = &includes_cuda_fp16_stdint, .helpers = &q4_k_projection_helpers },
+        .q4_0_down_q8_1 => .{ .includes = &includes_cuda_fp16, .helpers = &q4_0_down_q8_helpers },
+        .q4_0_q8_1_argmax => .{ .includes = &includes_cuda_fp16, .helpers = &q4_0_down_q8_helpers },
+    };
+}
+
+pub fn renderBodyAlloc(allocator: std.mem.Allocator, plan: RenderPlan) ![]u8 {
+    try plan.validate();
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(allocator);
+    try renderBody(allocator, &out, plan);
+    return out.toOwnedSlice(allocator);
+}
+
+fn renderBody(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), plan: RenderPlan) !void {
+    switch (plan.lowering) {
+        .q4_k_small_batch => try out.appendSlice(allocator, body_q4_k_small_batch_bias_gelu.source),
+        .q4_k_projection => try out.appendSlice(allocator, body_q4_k_mmv.source),
+        .q4_0_down_q8_1 => try renderDownQ8Body(allocator, out, plan),
+        .q4_0_q8_1_argmax => try renderTileCandidateBody(allocator, out, plan),
+    }
+}
+
+fn renderDownQ8Body(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), plan: RenderPlan) !void {
+    const lowering = switch (plan.lowering) {
+        .q4_0_down_q8_1 => |value| value,
+        else => return error.InvalidDownQ8Lowering,
+    };
+    try appendFmt(allocator, out, q4_0_projection_rows.down_shell_format, .{ plan.kernel_id, plan.launch.threads_per_block, lowering.columns_per_block, q4_0_projection_rows.Decode.legacy.policy() });
+}
+
+/// The Q4_0 argmax candidate is a lib/tile q4_0_projection_rows source, found
+/// by kernel id.
+fn renderTileCandidateBody(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), plan: RenderPlan) !void {
+    inline for (q4_0_projection_rows.candidates) |entry| {
+        if (std.mem.eql(u8, entry.kernel_id, plan.kernel_id)) {
+            if (std.meta.activeTag(entry.kernel) != .argmax or plan.lowering != .q4_0_q8_1_argmax) return error.TileCandidatePlanDrift;
+            return out.appendSlice(allocator, comptime q4_0_projection_rows.candidateSource(entry));
+        }
+    }
+    return error.MissingTileCandidateSource;
+}
+
+test "cuda renderer exposes exact launch metadata for every kernel family" {
+    const expected = [_]struct {
+        kind: KernelKind,
+        threads: u16,
+        rows: u16,
+        cols: u16,
+        shared: u32,
+    }{
+        .{ .kind = .q4_k_small_batch_bias_gelu, .threads = 128, .rows = 1, .cols = 1, .shared = 512 },
+        .{ .kind = .q4_k_mmv, .threads = 256, .rows = 1, .cols = 1, .shared = 1024 },
+        .{ .kind = .q4_0_down_q8_1, .threads = 256, .rows = 1, .cols = 4, .shared = 128 },
+        .{ .kind = .q4_0_q8_1_argmax_e2b_tile8, .threads = 96, .rows = 1, .cols = 8, .shared = 96 },
+    };
+    for (expected) |item| {
+        const plan = planFor(item.kind);
+        try plan.validate();
+        try std.testing.expectEqual(item.threads, plan.launch.threads_per_block);
+        try std.testing.expectEqual(item.rows, plan.launch.output_rows_per_block);
+        try std.testing.expectEqual(item.cols, plan.launch.output_cols_per_block);
+        try std.testing.expectEqual(item.shared, plan.launch.static_shared_memory_bytes);
+    }
+}
+
+test "cuda renderer emits model-neutral Q4_K decode MMV" {
+    const plan = planFor(.q4_k_mmv);
+    try plan.validate();
+    const source = try renderKernel(std.testing.allocator, plan);
+    defer std.testing.allocator.free(source);
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "extern \"C\" __global__ void antfly_q4_k_mmv_f32_v1("));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q4_k_dequant_lane(block, tid)"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "rows != 1u"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "#include <math.h>"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "antfly_gelu"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "gemma"));
+}
+
+test "cuda renderer rejects launch and lowering drift" {
+    var bad_launch = planFor(.q4_0_down_q8_1);
+    bad_launch.launch.threads_per_block = 128;
+    try std.testing.expectError(error.DownQ8TopologyDoesNotMatchLowering, bad_launch.validate());
+
+    var bad_lowering = planFor(.q4_0_down_q8_1);
+    bad_lowering.lowering.q4_0_down_q8_1.input_blocks = 192;
+    try std.testing.expectError(error.DownQ8ShapeDoesNotMatchLowering, bad_lowering.validate());
+}
+
+test "cuda renderer specializes the native Q8 FFN down owner" {
+    const allocator = std.testing.allocator;
+    inline for (.{KernelKind.q4_0_down_q8_1}) |kind| {
+        const plan = planFor(kind);
+        const body = try renderBodyAlloc(allocator, plan);
+        defer allocator.free(body);
+        const call = switch (plan.lowering) {
+            .q4_0_down_q8_1 => |lowering| try std.fmt.allocPrint(allocator, "antfly_q4_q8_down<{d}u, {d}u, antfly_q8_legacy>(ANTFLY_Q4_Q8_DOWN_ARGS)", .{ plan.launch.threads_per_block, lowering.columns_per_block }),
+            else => unreachable,
+        };
+        defer allocator.free(call);
+        try std.testing.expect(std.mem.containsAtLeast(u8, body, 1, plan.kernel_id));
+        try std.testing.expect(std.mem.containsAtLeast(u8, body, 1, call));
+        try std.testing.expect(body.len < 300);
+        const support = supportFor(plan.lowering);
+        var owners: usize = 0;
+        for (support.helpers) |helper| if (std.mem.eql(u8, helper.name, q4_q8_projection_native.name)) {
+            owners += 1;
+        };
+        try std.testing.expectEqual(@as(usize, 1), owners);
+    }
+}
+
+test "cuda renderer owns the E2B Q4_0 Q8_1 argmax contract" {
+    const plan = planFor(.q4_0_q8_1_argmax_e2b_tile8);
+    try plan.validate();
+    try std.testing.expectEqual(@as(u32, 1536), plan.launch.input_dim.fixed);
+    try std.testing.expectEqual(@as(u32, 262144), plan.launch.output_dim.fixed);
+    try std.testing.expectEqual(@as(u16, 48), plan.lowering.q4_0_q8_1_argmax.input_blocks);
+    try std.testing.expectEqual(@as(u8, 8), plan.lowering.q4_0_q8_1_argmax.columns_per_block);
+    try std.testing.expectEqual(@as(u8, 3), plan.lowering.q4_0_q8_1_argmax.warps_per_block);
+
+    const body = try renderBodyAlloc(std.testing.allocator, plan);
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(std.mem.containsAtLeast(u8, body, 1, "in_dim != 1536u"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, body, 1, "out_dim != 262144u"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, body, 1, "__shared__ float warp_partial[8][3]"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, body, 1, "value == best_value && col < best_index"));
+
+    var bad_shape = plan;
+    bad_shape.launch.input_dim.fixed = 2560;
+    try std.testing.expectError(error.Q4Q8ArgmaxShapeDoesNotMatchLowering, bad_shape.validate());
+    var bad_topology = plan;
+    bad_topology.launch.threads_per_block = 128;
+    try std.testing.expectError(error.Q4Q8ArgmaxTopologyDoesNotMatchLowering, bad_topology.validate());
+}
+
+test "cuda renderer emits each helper once" {
+    const allocator = std.testing.allocator;
+    const source = try renderKernel(allocator, planFor(.q4_0_down_q8_1));
+    defer allocator.free(source);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "float antfly_warp_reduce_sum_f32("));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "float antfly_q4_0_q8_dot16("));
+}
+
+test "cuda renderer emits paged score prework with chronological softmax" {
+    const kinds = [_]AttentionKernelKind{
+        .gqa_decode_score_prework_hd256_f32,
+        .gqa_decode_score_prework_hd512_f32,
+    };
+    for (kinds) |kind| {
+        const plan = attentionPlanFor(kind);
+        try plan.validate();
+        try std.testing.expectEqual(AttentionReduction.parallel_scores_then_serial, plan.lowering.reduction);
+        try std.testing.expectEqual(AttentionSoftmax.online_chronological, plan.lowering.softmax);
+        try std.testing.expectEqual(AttentionSplitVariant.score_prework, plan.lowering.split_variant);
+        try std.testing.expectEqual(generated_attention_score_prework_chunks, plan.lowering.kv_splits);
+        try std.testing.expectEqual(GridMapping.batch_query_heads_by_splits, plan.launch.grid);
+        try std.testing.expectEqual(GridMapping.batch_query_heads, plan.reduction_launch.grid);
+        const tiled64_launch = plan.tiled64_launch orelse return error.MissingTiled64ConsumerPlan;
+        try std.testing.expectEqual(GridMapping.batch_query_heads_by_output_tiles, tiled64_launch.grid);
+        try std.testing.expectEqual(generated_attention_score_prework_tiled64_tile_size, tiled64_launch.threads_per_block);
+        try std.testing.expectEqual(generated_attention_score_prework_tiled64_tile_size, tiled64_launch.output_cols_per_block);
+        try std.testing.expectEqual(
+            generatedAttentionScorePreworkTiled64SharedBytes(plan.lowering.head_dim).?,
+            tiled64_launch.static_shared_memory_bytes,
+        );
+        try std.testing.expectEqual(generated_attention_score_prework_max_kv_tokens, plan.lowering.max_kv_tokens);
+        try std.testing.expectEqual(AttentionStorage.paged_f16_or_polar4, plan.lowering.key_storage);
+        try std.testing.expectEqual(AttentionStorage.paged_f16_or_f32, plan.lowering.value_storage);
+        try std.testing.expectEqual(
+            generated_attention_score_prework_recurrence_shared_bytes,
+            plan.serial_launch.static_shared_memory_bytes,
+        );
+        try std.testing.expectEqual(plan.serial_launch.static_shared_memory_bytes, plan.reduction_launch.static_shared_memory_bytes);
+        try std.testing.expectEqualStrings("antfly_gqa_attention_decode_turboquant_fast_f32", plan.production_baseline);
+        // Promoted for the qualified SM89 automatic selector; see the
+        // score-prework promotion accounting in quant_kernel_compiler.zig.
+        try std.testing.expect(plan.production_enabled);
+
+        const source = try renderAttentionKernel(std.testing.allocator, plan);
+        defer std.testing.allocator.free(source);
+        const stage1 = try std.fmt.allocPrint(std.testing.allocator, "extern \"C\" __global__ void {s}(", .{plan.kernel_id});
+        defer std.testing.allocator.free(stage1);
+        const stage2 = try std.fmt.allocPrint(std.testing.allocator, "extern \"C\" __global__ void {s}(", .{plan.reduction_kernel_id});
+        defer std.testing.allocator.free(stage2);
+        const tiled64 = try std.fmt.allocPrint(std.testing.allocator, "extern \"C\" __global__ void {s}(", .{plan.tiled64_kernel_id.?});
+        defer std.testing.allocator.free(tiled64);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, stage1));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, stage2));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, tiled64));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 2, "const unsigned int* block_table"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 2, "antfly_tq_physical_token("));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "unsigned long long physical = (unsigned long long)logical_token;"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "physical_block * (unsigned long long)page_size_tokens"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "physical > 0xffffffffull"));
+        try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "physical = block_table[block_index] * page_size_tokens"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "format != 0u && format != 2u"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "value_format != 0u && value_format != 2u"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_tq_f16_value(v_row, value_index)"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 2, "(ki - key_start)"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "visible_count > score_capacity"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "chunk_count != Chunks"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "for (unsigned int ki = chunk_begin; ki < chunk_end; ++ki)"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "for (unsigned int ki = key_start; ki < key_end; ++ki)"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "__shared__ float shared_alpha[MaxScores];"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "__shared__ float shared_beta[MaxScores];"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "shared_denom = shared_denom * shared_alpha[recurrence_index] + shared_beta[recurrence_index];"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "acc *= shared_alpha[recurrence_index];"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "shared_denom = shared_denom * shared_alpha[recurrence_index] + shared_beta[recurrence_index];"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "acc *= shared_alpha[recurrence_index];"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const unsigned int output_tile = blockIdx.y;"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const unsigned int lane = Tiled ? output_tile * 64u + tile_lane : tile_lane;"));
+        try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "shared_alpha = "));
+        try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "partial_max"));
+        try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "partial_denom"));
+    }
+
+    try std.testing.expectEqual(@as(?u16, 512), generatedAttentionScorePreworkTiled64MaxKvTokens(256));
+    try std.testing.expectEqual(@as(?u16, 4096), generatedAttentionScorePreworkTiled64MaxKvTokens(512));
+    try std.testing.expectEqual(@as(?u32, 4104), generatedAttentionScorePreworkTiled64SharedBytes(256));
+    try std.testing.expectEqual(@as(?u32, 32776), generatedAttentionScorePreworkTiled64SharedBytes(512));
+
+    const workspace = generatedAttentionWorkspaceLayoutFor(generated_attention_score_prework_chunks) orelse return error.MissingScorePreworkWorkspace;
+    try std.testing.expectEqual(@as(usize, 0), workspace.partial_values_offset);
+    try std.testing.expectEqual(@as(usize, 524_288), workspace.partial_max_offset);
+    try std.testing.expectEqual(workspace.partial_max_offset, workspace.partial_denom_offset);
+    try std.testing.expectEqual(@as(usize, 524_288), workspace.total_bytes);
+}
+
+test "cuda renderer rejects attention launch drift" {
+    var plan = attentionPlanFor(.gqa_decode_score_prework_hd256_f32);
+    plan.launch.threads_per_block = 128;
+    try std.testing.expectError(error.CudaLaunchDoesNotMatchKind, plan.validate());
+
+    var reduction = attentionPlanFor(.gqa_decode_score_prework_hd256_f32);
+    reduction.reduction_launch.threads_per_block = 128;
+    try std.testing.expectError(error.CudaLaunchDoesNotMatchKind, reduction.validate());
+
+    var serial = attentionPlanFor(.gqa_decode_score_prework_hd256_f32);
+    serial.serial_launch.threads_per_block = 128;
+    try std.testing.expectError(error.CudaLaunchDoesNotMatchKind, serial.validate());
+
+    var storage = attentionPlanFor(.gqa_decode_score_prework_hd256_f32);
+    storage.lowering.key_storage = .f16;
+    try std.testing.expectError(error.InvalidCudaAttentionLowering, storage.validate());
+
+    var split_count = attentionPlanFor(.gqa_decode_score_prework_hd256_f32);
+    split_count.lowering.kv_splits = 4;
+    try std.testing.expectError(error.InvalidCudaAttentionLowering, split_count.validate());
+
+    var source_id = attentionPlanFor(.gqa_decode_score_prework_hd256_f32);
+    source_id.source_id = "antfly_gqa_attention_decode_kv_hd256_f32_v1";
+    try std.testing.expectError(error.CudaAttentionSourceIdDoesNotMatchSplitCount, source_id.validate());
+}
+
+test "cuda renderer owns promoted SM89 Flash prefill contracts" {
+    const hd256 = flashPrefillPlanFor(.gqa_prefill_flash_sm89_hd256_swa512_f32);
+    const hd512 = flashPrefillPlanFor(.gqa_prefill_flash_sm89_hd512_global_f32);
+    try hd256.validate();
+    try hd512.validate();
+
+    try std.testing.expectEqualStrings(generated_flash_prefill_hd256_kernel_id, hd256.kernel_id);
+    try std.testing.expectEqualStrings(generated_flash_prefill_hd512_kernel_id, hd512.kernel_id);
+    try std.testing.expectEqual(@as(u16, 512), hd256.lowering.sliding_window);
+    try std.testing.expectEqual(@as(u16, 0), hd512.lowering.sliding_window);
+    try std.testing.expectEqual(GridMapping.query_heads_by_query_tiles, hd256.launch.grid);
+    try std.testing.expectEqual(@as(u16, 256), hd256.launch.threads_per_block);
+    try std.testing.expectEqual(@as(u16, 16), hd256.launch.output_rows_per_block);
+    try std.testing.expectEqual(@as(?u32, 26_564), generatedFlashPrefillDynamicSharedBytes(256));
+    try std.testing.expectEqual(@as(?u32, 42_948), generatedFlashPrefillDynamicSharedBytes(512));
+    try std.testing.expectEqual(@as(?u32, null), generatedFlashPrefillDynamicSharedBytes(128));
+    try std.testing.expect(hd256.production_enabled);
+    try std.testing.expect(hd256.runtime_default_enabled);
+    try std.testing.expect(hd256.exact_token_parity_required_for_default);
+    try std.testing.expect(hd256.exact_token_parity_qualified);
+    try std.testing.expect(hd512.production_enabled);
+    try std.testing.expect(hd512.runtime_default_enabled);
+
+    const policy = FlashPrefillQueryLengthPolicy.gemma4_q512_or_q3_v1;
+    inline for ([_]usize{ 0, 512, 1024, 1536 }) |offset| {
+        try std.testing.expect(policy.accepts(512, offset));
+    }
+    try std.testing.expect(policy.accepts(3, 2048));
+    try std.testing.expect(!policy.accepts(1, 2050));
+    try std.testing.expect(!policy.accepts(512, 1));
+    try std.testing.expect(!policy.accepts(3, 1536));
+
+    // A runtime default without exact-token-parity qualification must remain
+    // unrepresentable even now that the promoted plans carry the evidence.
+    var unsafe_default = hd256;
+    unsafe_default.exact_token_parity_qualified = false;
+    try std.testing.expectError(
+        error.CudaFlashPrefillDefaultRequiresExactTokenParity,
+        unsafe_default.validate(),
+    );
+    var unqualified_production = hd256;
+    unqualified_production.exact_token_parity_required_for_default = false;
+    try std.testing.expectError(
+        error.CudaFlashPrefillDefaultRequiresExactTokenParity,
+        unqualified_production.validate(),
+    );
+}
+
+test "cuda renderer emits the production Flash prefill ABI from its owned template" {
+    const source = try renderFlashPrefillKernel(
+        std.testing.allocator,
+        flashPrefillPlanFor(.gqa_prefill_flash_sm89_hd256_swa512_f32),
+    );
+    defer std.testing.allocator.free(source);
+
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, generated_flash_prefill_hd256_kernel_id));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "#define ANTFLY_FLASH_HEAD_DIM 256"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "#define ANTFLY_FLASH_SLIDING_WINDOW 512"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const float* q"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "__float2half_rn(q["));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "wmma::mma_sync("));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 4, "index += kThreads"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "index += blockDim.x"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "// Production generated Flash prefill"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime_default_enabled=true"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "exact_token_parity_qualified=true"));
+    try std.testing.expect(std.mem.containsAtLeast(
+        u8,
+        source,
+        1,
+        "rollback: ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE=off",
+    ));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "_prototype"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "prefill_reference_f16"));
+}
+
+test "E4B Flash bounds and plan identity keep E2B qualification separate" {
+    const policy = FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2;
+    try std.testing.expect(policy.accepts(2048, 30720));
+    try std.testing.expect(policy.accepts(8192, 24576));
+    try std.testing.expect(!policy.accepts(8192, 122881));
+    try std.testing.expect(policy.accepts(2045, 6144));
+    try std.testing.expect(policy.accepts(3, 131069));
+    try std.testing.expect(!policy.accepts(1, 32767));
+    try std.testing.expect(!policy.accepts(8193, 0));
+    try std.testing.expect(!policy.accepts(2048, 129025));
+    try std.testing.expect(!policy.accepts(512, std.math.maxInt(usize)));
+    inline for (.{ FlashPrefillKernelKind.gqa_prefill_flash_sm89_e4b_hd256_swa512_f32, FlashPrefillKernelKind.gqa_prefill_flash_sm89_e4b_hd512_global_f32 }) |kind| {
+        const plan = flashPrefillPlanFor(kind);
+        try plan.validate();
+        try std.testing.expectEqual(@as(u8, 2), plan.lowering.kv_heads);
+        try std.testing.expectEqual(@as(u16, 64), plan.launch.output_rows_per_block);
+        try std.testing.expectEqual(@as(u32, if (plan.lowering.head_dim == 256) 52_036 else 101_188), plan.launch.dynamic_shared_memory_bytes);
+        try std.testing.expect(!plan.runtime_default_enabled);
+        const id = try flashPrefillPlanId(plan, std.testing.allocator);
+        defer std.testing.allocator.free(id);
+        try std.testing.expect(std.mem.containsAtLeast(u8, id, 1, "e4b"));
+    }
+}
+
+// Execution requirements belong to the lowering; benchmark targets remain
+// immutable evidence metadata. Exhaustive switches make new kernels declare
+// their instruction and register-layout contract explicitly.
+pub const CudaExecutionContract = @import("cuda_execution_contract.zig").CudaExecutionContract;
+
+pub fn kernelExecutionContract(kind: KernelKind) CudaExecutionContract {
+    return switch (kind) {
+        .q4_k_small_batch_bias_gelu, .q4_k_mmv, .q4_0_down_q8_1, .q4_0_q8_1_argmax_e2b_tile8 => .portable_simt_sm75,
+    };
+}
+
+pub fn attentionExecutionContract(kind: AttentionKernelKind) CudaExecutionContract {
+    return switch (kind) {
+        .gqa_decode_score_prework_hd256_f32, .gqa_decode_score_prework_hd512_f32 => .portable_simt_sm75,
+    };
+}
+
+pub fn flashPrefillExecutionContract(kind: FlashPrefillKernelKind) CudaExecutionContract {
+    return switch (kind) {
+        .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32, .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 => .wmma_fragment_sm89,
+        .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32, .gqa_prefill_flash_sm89_e4b_hd512_global_f32, .gqa_prefill_flash_sm89_hd256_swa512_f32, .gqa_prefill_flash_sm89_hd512_global_f32 => .wmma_fragment_sm89,
+    };
+}
+
+test "SM121 Q16 Flash accounts for the compensated query tile" {
+    const local = flashPrefillPlanFor(.gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32);
+    const global = flashPrefillPlanFor(.gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32);
+    try std.testing.expectEqual(@as(u32, 84_804), local.launch.dynamic_shared_memory_bytes);
+    try std.testing.expectEqual(@as(u32, 101_188), global.launch.dynamic_shared_memory_bytes);
+}

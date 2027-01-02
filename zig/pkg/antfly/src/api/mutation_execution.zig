@@ -18,7 +18,7 @@
 //! port. A failed proposal is never an instruction to try a different write.
 const std = @import("std");
 const local = @import("antfly_local_sources");
-const http = @import("http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const txn = @import("distributed_txn.zig");
 const constraints = @import("mutation_constraints.zig");
 

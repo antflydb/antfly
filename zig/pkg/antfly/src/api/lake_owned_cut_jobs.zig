@@ -17,7 +17,7 @@
 //! The cleanup owner joins these bounded jobs before freeing the API server.
 const std = @import("std");
 const local = @import("antfly_local_sources");
-const server_api = @import("http_server.zig");
+const server_api = @import("antfly_source_root").antfly_sources.http_server;
 const sync = @import("antfly_platform").sync;
 fn ownsRecovery(mode: local.common_config.DeploymentMode, status: @import("../metadata/api.zig").MetadataStatus, node: u64) bool {
     return switch (mode) {

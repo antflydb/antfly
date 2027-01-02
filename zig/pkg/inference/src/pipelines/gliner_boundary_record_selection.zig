@@ -427,6 +427,7 @@ fn resultMask(result: Result) u64 {
 }
 
 test "gliner boundary record selection exact and complete beam match exhaustive tied graphs" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var seed: u64 = 0x23b6eadf81c029;
     for (0..128) |case| {
@@ -459,6 +460,7 @@ test "gliner boundary record selection exact and complete beam match exhaustive 
 }
 
 test "gliner boundary record selection preserves alternatives and distinguishes exhaustion" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const candidates = [_]Candidate{
         .{ .identity = 0, .resources = &.{0}, .score = 0.9 },
@@ -499,3 +501,5 @@ test "gliner boundary record selection preserves alternatives and distinguishes 
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.run, .{&candidates});
 }
+
+const built_architectures = @import("../architectures/built.zig");

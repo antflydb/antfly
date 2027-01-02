@@ -147,6 +147,7 @@ fn help() void {
         \\usage: antfly-inference finetune train gliner25 <job.json> [--stop-after-microbatches N] [--shutdown-grace-seconds N]
         \\The version-1 job specifies absolute source/data/output paths and FP32 training settings.
         \\execution defaults to native; resident_metal and resident_cuda require the respective GPU build and admitted device budgets.
+        \\Optional qat.format q8_0 or q4_k selects merged CUDA LoRA projections with zero adapter dropout.
         \\The output directory must be new. To resume, set resume_from to latest.safetensors and choose a new output directory.
         \\A cooperative stop preserves unfinished accumulation; a completed run exports a portable model or PEFT adapter.
         \\SIGINT/SIGTERM requests a checkpoint at the next safe boundary; a second signal forces termination.

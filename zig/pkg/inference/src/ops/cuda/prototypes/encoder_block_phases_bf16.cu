@@ -41,7 +41,7 @@ __device__ __forceinline__ float element(uint2 p, unsigned j) {
   unsigned bits = j < 2 ? p.x : p.y;
   return __uint_as_float(((bits >> ((j & 1) * 16)) & 0xffffu) << 16);
 }
-extern "C" __global__ __launch_bounds__(128) void lighton_bf16_vision_norm(
+extern "C" __global__ __launch_bounds__(128) void antfly_layer_norm_welford_vec4_bf16(
     __nv_bfloat16 *out, const __nv_bfloat16 *input, const float *gamma,
     const float *beta, unsigned rows, unsigned dim, float eps) {
   unsigned row = blockIdx.x, thread = threadIdx.x, lane = thread & 31u,
@@ -98,7 +98,7 @@ extern "C" __global__ __launch_bounds__(128) void lighton_bf16_vision_norm(
   }
 }
 
-extern "C" __global__ void lighton_bf16_vision_add(__nv_bfloat16 *out,
+extern "C" __global__ void antfly_add_bf16(__nv_bfloat16 *out,
                                                    const __nv_bfloat16 *a,
                                                    const __nv_bfloat16 *b,
                                                    unsigned count) {
@@ -107,7 +107,7 @@ extern "C" __global__ void lighton_bf16_vision_add(__nv_bfloat16 *out,
     out[i] =
         __float2bfloat16_rn(__bfloat162float(a[i]) + __bfloat162float(b[i]));
 }
-extern "C" __global__ void lighton_bf16_vision_gelu(__nv_bfloat16 *out,
+extern "C" __global__ void antfly_gelu_tanh_bf16(__nv_bfloat16 *out,
                                                     const __nv_bfloat16 *input,
                                                     unsigned count) {
   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -120,7 +120,7 @@ extern "C" __global__ void lighton_bf16_vision_gelu(__nv_bfloat16 *out,
 }
 
 extern "C" __global__ void
-lighton_bf16_vision_qkv_rope(__nv_bfloat16 *q, __nv_bfloat16 *k,
+antfly_bf16_qkv_rope_two_axis_bf16(__nv_bfloat16 *q, __nv_bfloat16 *k,
                              __nv_bfloat16 *v, const __nv_bfloat16 *packed,
                              const unsigned *positions, unsigned rows,
                              unsigned heads, unsigned dim, float theta) {

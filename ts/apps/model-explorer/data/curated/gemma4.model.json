@@ -343,7 +343,7 @@
           "source": {
             "path": "zig/pkg/inference/src/architectures/gpt.zig"
           },
-          "envFlagNames": ["ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION"],
+          "envFlagNames": ["ANTFLY_A4B_SCHEDULE_OFF"],
           "backend": "metal",
           "attrs": {
             "note": "Q and K are separate fused calls when eligible. Q has 8 heads; K has the model-specific KV head count. V is not a RoPE input."
@@ -432,7 +432,7 @@
               }
             ]
           },
-          "envFlagNames": ["ANTFLY_METAL_DISABLE_A4B_RMS_NORM_ADD_FUSION"],
+          "envFlagNames": ["ANTFLY_A4B_SCHEDULE_OFF"],
           "backend": "metal"
         },
         {

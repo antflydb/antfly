@@ -18,9 +18,11 @@
 // Model-family paths live in their own files; see each file's module doc.
 const deberta_family = @import("native/families/deberta.zig");
 const embedding_gemma2_family = @import("native/families/embedding_gemma2.zig");
+const gliner_family = @import("native/families/gliner.zig");
 test {
     _ = deberta_family;
     _ = embedding_gemma2_family;
+    _ = gliner_family;
 }
 // Family entry points reached from the model-independent code below.
 const debertaDisentangledAttentionBlasMaterialized = deberta_family.debertaDisentangledAttentionBlasMaterialized;
@@ -87,6 +89,7 @@ const quant_codec = @import("../gguf/quant_codec.zig");
 const tensor_mod = @import("../backends/tensor.zig");
 const large_tensor_log_threshold: usize = 5_000_000;
 const native_aarch64_dotprod = builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .dotprod);
+const native_aarch64_i8mm = builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .i8mm);
 
 const ExpertCoord = moe_residency.ExpertCoord;
 const ResidencyTier = tier_planner.ResidencyTier;
@@ -656,8 +659,8 @@ fn quantizedDequantSgemmEnabled() bool {
         1 => return true,
         else => {},
     }
-    const value = std.c.getenv("ANTFLY_QUANT_DEQUANT_SGEMM") orelse return false;
-    return !std.mem.eql(u8, std.mem.span(value), "0");
+    const value = platform.env.getenv("ANTFLY_QUANT_DEQUANT_SGEMM") orelse return false;
+    return !std.mem.eql(u8, value, "0");
 }
 
 fn quantDequantDenseCacheEnabled() bool {
@@ -670,8 +673,8 @@ fn quantDequantSgemmScratchEnabled() bool {
         1 => return true,
         else => {},
     }
-    const value = std.c.getenv("ANTFLY_QUANT_DEQUANT_SGEMM_SCRATCH") orelse return false;
-    return !std.mem.eql(u8, std.mem.span(value), "0");
+    const value = platform.env.getenv("ANTFLY_QUANT_DEQUANT_SGEMM_SCRATCH") orelse return false;
+    return !std.mem.eql(u8, value, "0");
 }
 
 fn quantDequantDenseCacheMaxBytes() usize {
@@ -908,7 +911,7 @@ pub const WeightStore = struct {
     embeddinggemma2_f32_class_bytes: [3]usize = @splat(0),
     embeddinggemma2_f32_readers: usize = 0,
     embeddinggemma2_f32_cache_lock: std.atomic.Mutex = .unlocked,
-    prefetch: PrefetchQueue = undefined,
+    prefetch: PrefetchQueue = .uninstalled,
     prefetch_initialized: bool = false,
     tensor_store: ?tensor_store_mod.TensorStore = null,
     moe_num_experts: usize = 0,
@@ -922,7 +925,7 @@ pub const WeightStore = struct {
     discard_file_cache_under_pressure: std.atomic.Value(bool) = .init(false),
     /// Bound cgroup probing to one caller per interval. Tensor handles are
     /// released far more frequently than pressure state needs to be sampled.
-    last_file_cache_pressure_probe_ns: std.atomic.Value(u64) = .init(0),
+    last_file_cache_pressure_probe_ns: platform.atomic.Value(u64) = .init(0),
     allow_direct_quant: bool = true,
     prefer_tiled_paged_prefill: bool = false,
     gliner_head_dense_cache: std.StringHashMapUnmanaged(DenseDequantCacheEntry) = .{},
@@ -1121,6 +1124,8 @@ const Buf = struct {
     weight_retirement: ?*WeightRetirement = null,
     dense_storage: ?*DenseStorage = null,
     writable_kv_plane: bool = false,
+    /// A view of paged KV storage (`pagedKvViewOp`): no data of its own.
+    paged_kv: ?PagedKvBinding = null,
     physical_lease: ?*ops.physical_storage.Lease = null,
     retained_host_root: bool = false,
     // Private synchronous host Source fallback only. One original owning Buf
@@ -3835,6 +3840,15 @@ fn shouldUseQ8_0ActivationQuant(rows: usize, out_dim: usize, row_blocks: usize) 
     return true;
 }
 
+/// Q4_0 projections quantize their activation rows to int8 blocks at every
+/// shape, as llama.cpp's q4_0 x q8_0 does. Below the shared 512-column floor
+/// (Gemma 4's 256-wide key, value and per-layer gate projections) the F32
+/// typed dot took a fifth of E2B prefill.
+fn shouldUseLegacyActivationQuant(known: gguf_tensor_types.KnownTensorType, rows: usize, out_dim: usize, row_blocks: usize) bool {
+    if (known == .Q4_0) return q8_0ActivationQuantEnabled() and rows > 0 and out_dim > 0 and row_blocks > 0;
+    return shouldUseQ8_0ActivationQuant(rows, out_dim, row_blocks);
+}
+
 fn shouldUseQ8_0GroupedActivationPair(rows: usize, out_dim: usize, row_blocks: usize) bool {
     if (!shouldUseQ8_0ActivationQuant(rows, out_dim, row_blocks)) return false;
     if (rows >= 77 and out_dim >= 512) return false;
@@ -3906,15 +3920,12 @@ fn shouldUseQ4_Q5_KQ8KActivationQuant(rows: usize, out_dim: usize, row_blocks: u
 }
 
 fn usePreparedKBlockQ8KActivation(kind: gguf_tensor_types.KnownTensorType, rows: usize, out_dim: usize, row_blocks: usize) bool {
-    // ARM decoder projections amortize a Q8_K input conversion across
-    // hundreds of output channels, including full-page prefill batches.
-    const wide_projection = switch (row_blocks) {
-        4 => out_dim == 512 or out_dim == 2048 or out_dim == 3584 or out_dim == 4096 or out_dim == 6144,
-        8, 14 => out_dim == 1024,
-        else => false,
-    };
-    if (builtin.cpu.arch == .aarch64 and kind == .Q4_K and wide_projection and
-        (rows == 1 or (rows >= 64 and rows <= 4096))) return q4_q5_kQ8KActivationQuantEnabled();
+    // ARM Q4_K projections take llama.cpp's q4_K x q8_K route at every
+    // shape: the activation rows quantize to Q8_K once and the dots are
+    // integer. Qualified on first-token distributions against llama.cpp's
+    // CPU build and the F32-activation kernels (plan-execution.md, "Native
+    // CPU kernels, round 3").
+    if (builtin.cpu.arch == .aarch64 and kind == .Q4_K and rows > 0 and out_dim > 0 and row_blocks > 0) return q4_q5_kQ8KActivationQuantEnabled();
     return shouldUseQ4_Q5_KQ8KActivationQuant(rows, out_dim, row_blocks);
 }
 
@@ -4085,7 +4096,7 @@ test "native dense input leases unwind converted aliased and borrowed inputs" {
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 fn borrowTensorF32IfAligned(tensor: *const tensor_mod.Tensor) ?[]const f32 {
@@ -4104,8 +4115,12 @@ fn tensorF32View(self: *NativeCompute, tensor: *const tensor_mod.Tensor) !Weight
 /// Row count from which f16 source-tensor linears convert weight blocks to
 /// f32 and use system BLAS instead of the direct f16 kernel.
 const f16_direct_gemm_max_rows_with_blas: usize = 32;
+/// BF16 rows below this many read the BF16 words directly; from it, with
+/// system BLAS, the blocked F32 conversion and BLAS are faster (LightOnOCR-3
+/// 0.8B, a 23-row prompt chunk: 473 against 374 ms prefill, M4 Max CPU).
+const bf16_direct_gemm_max_rows_with_blas: usize = 8;
 
-const SourceLinearFamily = enum { aligned_f16, borrowed_f32, converted_f32, packed_bf16 };
+const SourceLinearFamily = enum { aligned_f16, direct_bf16, borrowed_f32, converted_f32, packed_bf16 };
 const SourceLinearGeometry = struct { rows: usize, in_dim: usize, out_dim: usize };
 const SourceLinearWorkspacePlan = struct {
     family: SourceLinearFamily,
@@ -4119,7 +4134,7 @@ const SourceLinearWorkspacePlan = struct {
 
     pub fn init(family: SourceLinearFamily, geometry: SourceLinearGeometry, use_blas: bool) !SourceLinearWorkspacePlan {
         var plan = SourceLinearWorkspacePlan{ .family = family, .geometry = geometry, .use_blas = use_blas };
-        if (geometry.rows == 0 or geometry.out_dim == 0 or family == .aligned_f16) return plan;
+        if (geometry.rows == 0 or geometry.out_dim == 0 or family == .aligned_f16 or family == .direct_bf16) return plan;
         // Preserve the original 8 MiB-derived geometry even when borrowed
         // weights eliminate the allocation/copy. SourceLinearGeometry is a performance
         // policy; actual owned bytes are a separate accounting quantity.
@@ -4141,6 +4156,8 @@ const SourceLinearWorkspacePlan = struct {
         };
         const family: SourceLinearFamily = if (tensor.dtype == .f16 and (geometry.rows < f16_direct_gemm_max_rows_with_blas or !use_blas) and tensor.asFloat16IfAligned() != null)
             .aligned_f16
+        else if (tensor.dtype == .bf16 and (geometry.rows < bf16_direct_gemm_max_rows_with_blas or !use_blas) and bf16WordsIfAligned(tensor) != null)
+            .direct_bf16
         else if (borrowTensorF32IfAligned(tensor) != null)
             .borrowed_f32
         else
@@ -4155,6 +4172,13 @@ const SourceLinearWorkspacePlan = struct {
         return .{ .weights = floats[0..self.weight_elements], .output = floats[self.weight_elements..][0..self.output_elements] };
     }
 };
+
+/// A BF16 matrix's words, where they are two-byte aligned.
+fn bf16WordsIfAligned(tensor: *const tensor_mod.Tensor) ?[]const linalg.Bf16 {
+    if (tensor.dtype != .bf16 or !tensor.isAlignedFor(u16)) return null;
+    const aligned: []align(@alignOf(u16)) const u8 = @alignCast(tensor.data);
+    return std.mem.bytesAsSlice(linalg.Bf16, aligned);
+}
 
 fn useStoredBf16Prefill(compute: *const NativeCompute, tensor: *const tensor_mod.Tensor, geometry: SourceLinearGeometry) bool {
     return tensor.dtype == .bf16 and compute.bf16_decoder_prefill and compute.quantized_activation_policy != .strict_f32 and
@@ -4251,6 +4275,17 @@ fn linearNoBiasSourceTensorWithWorkspace(
         }
     }
 
+    // BF16 weights below the BLAS row bound widen on chip, as F16 weights
+    // do: a decode step read every BF16 matrix through a per-call F32
+    // conversion slab (LightOnOCR-3 0.8B: 4.5 tok/s on an M4 Max CPU).
+    if (tensor.dtype == .bf16 and (rows < bf16_direct_gemm_max_rows_with_blas or !native.useBlas())) {
+        if (bf16WordsIfAligned(tensor)) |words| {
+            if (prepared) |plan| if (plan.family != .direct_bf16) return error.PreparedKernelBindingChanged;
+            try self.dispatchSgemmTransBBf16Weights(rows, out_dim, in_dim, 1.0, input, words, 0.0, output);
+            return;
+        }
+    }
+
     // Stable contiguous F32 source rows need no conversion buffer. Preserve
     // the existing block geometry and GEMM calls; borrowing changes only the
     // source address. Overlapping output keeps the historical staging path.
@@ -4267,7 +4302,7 @@ fn linearNoBiasSourceTensorWithWorkspace(
         return;
     };
     const scratch_plan = if (prepared) |selected| selected.* else try SourceLinearWorkspacePlan.init(if (borrowed_weight != null) .borrowed_f32 else .converted_f32, .{ .rows = rows, .in_dim = in_dim, .out_dim = out_dim }, native.useBlas());
-    if (scratch_plan.use_blas != native.useBlas() or scratch_plan.geometry.rows != rows or scratch_plan.geometry.in_dim != in_dim or scratch_plan.geometry.out_dim != out_dim or scratch_plan.family == .aligned_f16 or scratch_plan.family == .packed_bf16 or (scratch_plan.family == .borrowed_f32 and borrowed_weight == null)) return error.PreparedKernelBindingChanged;
+    if (scratch_plan.use_blas != native.useBlas() or scratch_plan.geometry.rows != rows or scratch_plan.geometry.in_dim != in_dim or scratch_plan.geometry.out_dim != out_dim or scratch_plan.family == .aligned_f16 or scratch_plan.family == .direct_bf16 or scratch_plan.family == .packed_bf16 or (scratch_plan.family == .borrowed_f32 and borrowed_weight == null)) return error.PreparedKernelBindingChanged;
     const block_rows = scratch_plan.block_rows;
     const scratch_bytes = scratch_plan.byte_size;
     var legacy_scratch: ?NativeCompute.LinearScratch = null;
@@ -4714,16 +4749,6 @@ pub const NativeCompute = struct {
         return @import("ml").graph.Shape.init(.f32, shape);
     }
 
-    /// SDK-free immutable-source metadata, before the original tracer asks for
-    /// a lookup header. Packed/lazy sources retain their original route.
-    pub fn authoredResidentF32Shape(backend: *const ops.ComputeBackend, name: []const u8) !@import("ml").graph.Shape {
-        if (backend.vtable != &vtable_impl) return error.UnsupportedAuthoredNativeTarget;
-        const self: *NativeCompute = @ptrCast(@alignCast(backend.ptr));
-        const data = self.data;
-        if (data.prefetch_initialized) data.prefetch.lock();
-        defer if (data.prefetch_initialized) data.prefetch.unlock();
-        return authoredResidentF32ShapeLocked(data, name);
-    }
     fn authoredSourceLoadedLocked(data: *WeightStore, name: []const u8) !*LoadedWeight {
         return data.resident_weights.getPtr(name) orelse {
             if (data.lazy_weights.contains(name)) return error.UnsupportedAuthoredWeight;
@@ -4778,34 +4803,6 @@ pub const NativeCompute = struct {
         return .{ .name = name, .shape = try authoredResidentF32ShapeFromLoaded(loaded) };
     }
 
-    /// Actual whole-program cold ownership preflight. Generic route selection
-    /// still returns null for unsupported worker ownership as it always did;
-    /// only the authored constructor consumes this typed decline result.
-    pub fn validateResidentQuantizedTaskOwnership(backend: *const ops.ComputeBackend, weight: CT, descriptor: ops.kernel_descriptor.Descriptor) !void {
-        if (backend.vtable != &vtable_impl) return error.UnsupportedAuthoredNativeTarget;
-        if (descriptor.operation != .linear) return;
-        const self: *NativeCompute = @ptrCast(@alignCast(backend.ptr));
-        const linear = descriptor.operation.linear;
-        if (linear.rows != 1 or linear.bias or self.quantized_activation_policy != .automatic or !nativeResidentDenseLinearRouteSupported(self, &descriptor)) return;
-        const q8 = metadata: {
-            ResidentWeightPreparation.lock(self.data);
-            defer ResidentWeightPreparation.unlock(self.data);
-            const storage = toBuf(weight).quantized_storage orelse break :metadata false;
-            if (!storage.tensor_type.eql(.{ .known = .Q8_0 })) break :metadata false;
-            if (namedResidentQuantizedStorageLocked(self, weight) == null) return error.UnsupportedAuthoredWeight;
-            if (shouldUseLayaDequantSgemm(toBuf(weight).name) or shouldUseQuantizedDequantSgemm(toBuf(weight).name, linear.rows, linear.out_dim, storage)) break :metadata false;
-            break :metadata true;
-        };
-        if (q8 and originalQ8NeedsTasks(self.io, linear.rows, linear.in_dim, linear.out_dim)) return error.OwnedNativeIoTaskUnavailable;
-    }
-
-    pub fn authoredQuantizedIdentity(backend: *const ops.ComputeBackend, name: []const u8, witness: CT) !AuthoredQuantizedIdentity {
-        if (backend.vtable != &vtable_impl) return error.UnsupportedAuthoredNativeTarget;
-        const self: *NativeCompute = @ptrCast(@alignCast(backend.ptr));
-        ResidentWeightPreparation.lock(self.data);
-        defer ResidentWeightPreparation.unlock(self.data);
-        return authoredQuantizedIdentityLocked(self, name, witness);
-    }
     fn authoredQuantizedIdentityLocked(self: *NativeCompute, name: []const u8, witness: CT) !AuthoredQuantizedIdentity {
         return authoredQuantizedIdentityFromLoadedLocked(self, name, witness, null);
     }
@@ -4819,46 +4816,6 @@ pub const NativeCompute = struct {
             lengths[i] = value.bytes.len;
         };
         return .{ .raw_pointer = @intFromPtr(storage.raw_bytes.ptr), .raw_bytes = storage.raw_bytes.len, .prepared_pointers = pointers, .prepared_lengths = lengths, .panel_epoch = storage.panel16_epoch.load(.acquire) };
-    }
-
-    /// One metadata exclusion window certifies the complete original query
-    /// transcript, including absent optional weights. This does not pin model
-    /// payload against concurrent mutation; actual Model/caller exclusion is
-    /// still required exactly as for the original Native forward.
-    pub fn validateAuthoredSourceQueries(backend: *const ops.ComputeBackend, queries: anytype) !void {
-        if (backend.vtable != &vtable_impl) return error.UnsupportedAuthoredNativeTarget;
-        const self: *NativeCompute = @ptrCast(@alignCast(backend.ptr));
-        const data = self.data;
-        ResidentWeightPreparation.lock(data);
-        defer ResidentWeightPreparation.unlock(data);
-        for (queries) |entry| {
-            const query: AuthoredSourceQuery = if (@TypeOf(entry) == AuthoredSourceQuery) entry else entry.fact;
-            // One actual lookup for this name under the SAME metadata
-            // window. The slot is consumed here only, never saved in Program
-            // or Template; every positive and MissingWeight answer is checked.
-            const loaded: ?*const LoadedWeight = authoredSourceLoadedLocked(data, query.name) catch |err| switch (err) {
-                error.WeightNotFound => null,
-                error.UnsupportedAuthoredWeight => return error.AuthoredResidentTopologyChanged,
-            };
-            const actual: ?AuthoredSourceQuery = if (loaded) |source| authoredResidentSourceQueryFromLoaded(query.name, source) catch |err| switch (err) {
-                error.UnsupportedAuthoredWeight => return error.AuthoredResidentTopologyChanged,
-                else => return err,
-            } else null;
-            if (query.shape) |expected| {
-                if (actual == null or !expected.eq(actual.?.shape.?) or !std.meta.eql(query.quantized, actual.?.quantized)) return error.AuthoredResidentTopologyChanged;
-            } else if (actual != null or query.quantized != null) return error.AuthoredResidentTopologyChanged;
-            if (@TypeOf(entry) != AuthoredSourceQuery) {
-                if ((query.shape != null) != (entry.witness != null)) return error.AuthoredResidentTopologyChanged;
-                if (entry.witness) |witness| {
-                    if (query.quantized != null) {
-                        const physical = try authoredQuantizedIdentityFromLoadedLocked(self, query.name, witness, loaded.?);
-                        if (@hasField(@TypeOf(entry), "physical")) {
-                            if (entry.physical == null or !std.meta.eql(physical, entry.physical.?)) return error.AuthoredResidentWeightChanged;
-                        } else return error.AuthoredResidentWeightChanged;
-                    } else _ = try authoredResidentF32PlaneFromLoaded(query.name, witness, actual.?.shape.?, loaded.?);
-                }
-            }
-        }
     }
 
     /// Immutable named-model input. The receiving program keeps the actual
@@ -4891,17 +4848,6 @@ pub const NativeCompute = struct {
     fn authoredResidentF32PlaneFromLoaded(name: []const u8, value: CT, shape: @import("ml").graph.Shape, source: *const LoadedWeight) !@import("../execution/storage_ownership.zig").Plane {
         try validateAuthoredResidentF32FromLoaded(name, value, source);
         return residentF32PlaneFromValidated(shape, source);
-    }
-
-    pub fn authoredLinearPairSupported(backend: *const ops.ComputeBackend, a: CT, b: CT, descriptor: *const ops.kernel_descriptor.Descriptor) !bool {
-        if (backend.vtable != &vtable_impl) return error.UnsupportedAuthoredNativeTarget;
-        const self: *NativeCompute = @ptrCast(@alignCast(backend.ptr));
-        const first = (try quantizedSingleRecipe(self, a, descriptor)) orelse return false;
-        const second = (try quantizedSingleRecipe(self, b, descriptor)) orelse return false;
-        // Q6 joint producers have different original pack/panel/task ownership.
-        // This slice admits genuine singles/rows only, never split pairs.
-        if (first.kind == .Q6_K or second.kind == .Q6_K) return false;
-        return first.kind == second.kind and first.q8_activation == second.q8_activation and !originalPairNeedsTasks(self, descriptor, first, second);
     }
 
     /// Borrow only one exact retained immutable F32 weight primary. This is
@@ -5080,11 +5026,6 @@ pub const NativeCompute = struct {
         }
     };
 
-    pub fn validateAuthoredAttention(backend: *const ops.ComputeBackend, geometry: ops.kernel_descriptor.PagedAttention, attention: *const AttentionContext) !void {
-        if (backend.vtable != &vtable_impl) return error.UnsupportedAuthoredNativeTarget;
-        _ = try validateAssignedPagedAttention(geometry, attention);
-    }
-
     pub fn init(allocator: std.mem.Allocator, data: *WeightStore, run_budget: ?*run_memory.RunBudget) NativeCompute {
         initPrefetchQueue(data, allocator);
         return .{ .allocator = allocator, .data = data, .run_budget = run_budget };
@@ -5118,6 +5059,7 @@ pub const NativeCompute = struct {
         var prepacked = self.prepacked_matrices.valueIterator();
         while (prepacked.next()) |bytes| self.allocator.free(bytes.*);
         self.prepacked_matrices.deinit(self.allocator);
+        self.prepacked_matrices = .empty;
         self.mapped_scans.deinit(self.allocator);
         self.mapped_scans = .empty;
         self.releaseMirrorSourceClaim();
@@ -5209,6 +5151,23 @@ pub const NativeCompute = struct {
             return native.sgemmTransBF16Weights(io, m, n, k, alpha, a, b, beta, c_out);
         }
         native.sgemmTransBF16WeightsSync(m, n, k, alpha, a, b, beta, c_out);
+    }
+
+    inline fn dispatchSgemmTransBBf16Weights(
+        self: *const NativeCompute,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: []const f32,
+        b: []const linalg.Bf16,
+        beta: f32,
+        c_out: []f32,
+    ) error{Canceled}!void {
+        if (self.io) |io| {
+            return native.sgemmTransBBf16Weights(io, m, n, k, alpha, a, b, beta, c_out);
+        }
+        native.sgemmTransBBf16WeightsSync(m, n, k, alpha, a, b, beta, c_out);
     }
 
     /// Backend deinit also destroys self and requires an allocator-created
@@ -7918,15 +7877,98 @@ fn quantizedStorageBudgetBytes(storage: *const QuantizedStorage) usize {
         const count: usize = @max(@as(usize, 1), @as(usize, @intCast(packed_view.expert_count)));
         return @max(@as(usize, 1), storage.raw_bytes.len / count) + prepared_bytes + group_cache_bytes;
     }
+    // Mapped blocks repacked in column pairs are released once copied
+    // (`preparePairInterleaved`): the repacked bytes stand for them.
+    if (storage.raw_mmap_backed and storage.preparedBytes(.pair_interleaved) != null) return prepared_bytes + group_cache_bytes;
     return storage.raw_bytes.len + prepared_bytes + group_cache_bytes;
 }
+
+/// ARM layer matrices (GGUF `blk.*` tensors) in Q4_0 are repacked at model
+/// load (`prepareReplacingLayoutsAtLoad`) into column pairs whose quant bytes
+/// are in SMMLA operand order (`Q4_0Pairs`). The repacked copy replaces the
+/// GGUF blocks: it is read from the file with plain reads, so the mapped
+/// pages are never faulted in. An untied output head (GGUF `output.weight`)
+/// is a matrix too and is repacked the same way; embedding tables (gathered
+/// rows, including a tied head's) keep their GGUF blocks. Needs i8mm, an even
+/// column count and a whole-block row.
+fn pairRepackServes(storage: *const QuantizedStorage) bool {
+    if (comptime !native_aarch64_i8mm) return false;
+    if (storage.packed_expert != null or storage.shape.len != 2 or storage.shape[0] <= 0 or storage.shape[1] <= 0) return false;
+    const name = storage.source_name orelse return false;
+    if (!std.mem.startsWith(u8, name, "blk.") and !std.mem.eql(u8, name, "output.weight")) return false;
+    const out_dim: usize = @intCast(storage.shape[0]);
+    const in_dim: usize = @intCast(storage.shape[1]);
+    if (out_dim % 2 != 0) return false;
+    if (storage.tensor_type.eql(.{ .known = .Q4_0 })) {
+        return Q4_0Pairs.servesShape(1, in_dim, out_dim) and storage.raw_bytes.len == out_dim * (in_dim / 32) * Q4_0Pairs.block_bytes;
+    }
+    if (storage.tensor_type.eql(.{ .known = .Q8_0 })) {
+        return Q8_0Pairs.servesShape(1, in_dim, out_dim) and storage.raw_bytes.len == out_dim * (in_dim / 32) * Q8_0Pairs.block_bytes;
+    }
+    return false;
+}
+
+fn preparePairInterleaved(storage: *QuantizedStorage) !void {
+    if (storage.preparedBytes(.pair_interleaved) != null) return;
+    const out_dim: usize = @intCast(storage.shape[0]);
+    const in_dim: usize = @intCast(storage.shape[1]);
+    const bytes = try storage.allocator.alloc(u8, storage.raw_bytes.len);
+    errdefer storage.allocator.free(bytes);
+    const row_blocks = in_dim / 32;
+    const c_file = @import("../util/c_file.zig");
+    const file: ?PairFileSource = if (storage.raw_file_fd) |fd| if (storage.raw_mmap_source_bytes) |mapping|
+        if (c_file.mappedSliceOffset(mapping, storage.raw_bytes)) |offset| .{ .fd = fd, .offset = offset } else null
+    else
+        null else null;
+    if (storage.tensor_type.eql(.{ .known = .Q8_0 }))
+        try Q8_0Pairs.repack(storage.allocator, bytes, storage.raw_bytes, file, out_dim, row_blocks)
+    else
+        try Q4_0Pairs.repack(storage.allocator, bytes, storage.raw_bytes, file, out_dim, row_blocks);
+    storage.setPreparedBytes(.pair_interleaved, bytes, 2, @intCast(row_blocks));
+}
+
+/// Builds, at model load, the prepared layouts that replace a matrix's GGUF
+/// blocks (`pairRepackServes`), so no request pays for them and the mapped
+/// blocks are never read. Other layouts stay prepared at first use.
+pub fn prepareReplacingLayoutsAtLoad(data: *WeightStore) !void {
+    var it = data.resident_weights.valueIterator();
+    while (it.next()) |weight| {
+        const storage = if (weight.quantized_storage) |*value| value else continue;
+        if (!pairRepackServes(storage)) continue;
+        try preparePairInterleaved(storage);
+    }
+}
+
+/// ARM Q4_K, Q5_K and Q6_K build no prepared copies: their projections read the
+/// GGUF blocks (`KRawQ8K`). Packed experts keep theirs.
+fn kReadsGgufBlocks(storage: *const QuantizedStorage) bool {
+    if (builtin.is_test and q4k_prepared_copies_for_test) return false;
+    return builtin.cpu.arch == .aarch64 and storage.packed_expert == null and
+        (storage.tensor_type.eql(.{ .known = .Q4_K }) or storage.tensor_type.eql(.{ .known = .Q5_K }) or storage.tensor_type.eql(.{ .known = .Q6_K }));
+}
+
+/// Tests of the prepared Q4_K/Q5_K/Q6_K programs (still the x86 route) build and
+/// dispatch the prepared copies on ARM too.
+var q4k_prepared_copies_for_test = false;
+pub fn preparedQ4KCopiesForTest() PreparedQ4KCopiesForTest {
+    q4k_prepared_copies_for_test = true;
+    return .{};
+}
+const PreparedQ4KCopiesForTest = struct {
+    pub fn done(_: @This()) void {
+        q4k_prepared_copies_for_test = false;
+    }
+};
 
 fn preparedKBlockAdditionalBytes(storage: *const QuantizedStorage) usize {
     const known = switch (storage.tensor_type) {
         .known => |value| value,
         else => return 0,
     };
-    if (known != .Q1_0 and known != .Q4_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1 and known != .Q8_K) return 0;
+    // A pair repack of mapped blocks replaces them byte for byte.
+    if (pairRepackServes(storage)) return if (storage.raw_mmap_backed or storage.preparedBytes(.pair_interleaved) != null) 0 else storage.raw_bytes.len;
+    if (kReadsGgufBlocks(storage)) return 0;
+    if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1 and known != .Q8_K) return 0;
     if ((known == .Q1_0 or known == .Q4_0 or known == .Q4_1 or known == .Q5_0 or known == .Q5_1 or known == .Q2_K or known == .Q3_K) and storage.packed_expert != null) return 0;
     if ((known == .Q5_K or known == .Q6_K) and storage.packed_expert != null) return 0;
     if ((known == .Q8_0 or known == .Q8_1 or known == .Q8_K) and storage.packed_expert != null) return 0;
@@ -8134,6 +8176,15 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .reshape2D = null,
     .allocUninitF32Shape = &allocUninitF32ShapeOp,
     .copyRows2D = &copyRows2DOp,
+    .cacheWrite = &cacheWriteOp,
+    .gatedDeltaStep = &gatedDeltaStepOp,
+    .cacheAttention = &cacheAttentionOp,
+    .cacheAppendAttentionRows = &cacheAppendAttentionRowsOp,
+    .cacheAttentionRows = &cacheAttentionRowsOp,
+    .kvCacheWrite = &kvCacheWriteOp,
+    .pagedKvView = &pagedKvViewOp,
+    .unmaskedAttentionRetrieval = &embeddingGemma2VisionAttentionOp,
+    .unmaskedAttentionReduced = &unmaskedAttentionReducedOp,
     .concatRows2D = &concatRows2DOp,
     .sliceRows2D = &sliceRows2DOp,
     .mulMatId = &mulMatIdOp,
@@ -8141,6 +8192,8 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .moeLinearNoBiasPair = null,
     .moeScatterAdd = null,
     .moeSelectRoutes = null,
+    .moeSelectRoutesTensor = &moeSelectRoutesTensorOp,
+    .moeRoutedExperts = &moeRoutedExpertsOp,
     .layerNorm = &layerNormOp,
     .layerNormConsumeInput = &layerNormConsumeInputOp,
     .layerNormBackward = &layerNormBackwardOp,
@@ -8154,6 +8207,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .modelScalarBounds = &modelScalarBoundsOp,
     .clampSilu = &clampSiluOp,
     .multiplyScalar = &multiplyScalarOp,
+    .clampScalar = &clampScalarOp,
     .reshape2d = &reshape2dOp,
     .rmsNormConsumeInput = &rmsNormConsumeInputOp,
     .gelu = &geluOp,
@@ -8191,18 +8245,13 @@ pub const vtable_impl: ComputeBackend.VTable = .{
             .trainingBackward = &modernBertTrainingAttentionBackwardV1Op,
         },
 
-        .vision = .{
-            .splitRotaryQkv = &splitRotaryQkvOp,
-            .unmaskedRetrieval = &embeddingGemma2VisionAttentionOp,
-        },
         .relative_encoder = .{
             .trainingAttention = &debertaTrainingAttentionV1Op,
             .trainingAttentionBackward = &debertaTrainingAttentionBackwardV1Op,
         },
-        .audio_attention = .{
-            .localRelative = &gemma4AudioLocalAttentionOp,
-        },
     },
+    .splitRotaryQkv = &splitRotaryQkvOp,
+    .localRelativeAttention = &gemma4AudioLocalAttentionOp,
     .causalSelfAttention = &causalSelfAttentionOp,
     .crossAttention = &crossAttentionOp,
     .relativePositionBias = &relativePositionBiasOp,
@@ -8247,6 +8296,12 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .segmentAttention = &segmentAttentionOp,
     .segmentAttentionGrouped = &segmentAttentionGroupedOp,
     .toFloat32 = &toFloat32Op,
+    .trainingFreshF32 = &trainingFreshF32Op,
+    .trainingAccumulateF32 = &trainingAccumulateF32Op,
+    .trainingAdamWManyF32 = &trainingAdamWManyF32Op,
+    .trainingAccumulateIntoManyF32 = &trainingAccumulateIntoManyF32Op,
+    .trainingAdamWIntoManyF32 = &trainingAdamWIntoManyF32Op,
+    .trainingSumSquaresManyF32 = &trainingSumSquaresManyF32Op,
     .exportTensorData = &exportTensorDataOp,
     .tensorDType = &tensorDTypeOp,
     .tensorShape = &tensorShapeOp,
@@ -8275,6 +8330,12 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .reduceMaxOp = &primReduceMaxOp,
     .reduceMeanOp = &primReduceMeanOp,
     .argmaxOp = &primArgMaxOp,
+    .transducerJointInput = &transducerJointInputOp,
+    .transducerGreedyAdvance = &transducerGreedyAdvanceOp,
+    .transducerBiasedAdvance = &transducerBiasedAdvanceOp,
+    .transducerCheckpointRows = &transducerCheckpointRowsOp,
+    .lstmStepMasked = &lstmStepMaskedOp,
+    .transducerJointHead = &transducerJointHeadOp,
     .reshapeOp = &primReshapeOp,
     .transposeOp = &primTransposeOp,
     .broadcastInDimOp = &primBroadcastInDimOp,
@@ -8289,6 +8350,17 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .logSoftmaxOp = &primLogSoftmaxOp,
     .maskedBceWithLogitsLoss = &maskedBceWithLogitsLossOp,
     .maskedBceWithLogitsBackward = &maskedBceWithLogitsBackwardOp,
+    .boundaryUpload = &gliner_family.boundaryUploadOp,
+    .boundaryWeight = &gliner_family.boundaryWeightOp,
+    .boundaryActivation = &gliner_family.boundaryActivationOp,
+    .boundaryDownload = &gliner_family.boundaryDownloadOp,
+    .boundaryLinear = &gliner_family.boundaryLinearOp,
+    .boundaryQkv = &gliner_family.boundaryQkvOp,
+    .boundaryFusedFfn = &gliner_family.boundaryFusedFfnOp,
+    .boundaryFusedFfnAvailable = &gliner_family.boundaryFusedFfnAvailableOp,
+    .boundaryEmbedding = &gliner_family.boundaryEmbeddingOp,
+    .boundaryKernel = &gliner_family.boundaryKernelOp,
+    .relativeBoundaryAttention = &gliner_family.relativeBoundaryAttentionOp,
 };
 
 fn enableRuntimeObservationOp(ctx: *anyopaque) void {
@@ -9031,23 +9103,12 @@ pub fn ensureLazyWeightLoadedLocked(data: *WeightStore, run_budget: ?*run_memory
 }
 
 fn ensureLazyWeightLoadedForUseLocked(data: *WeightStore, run_budget: ?*run_memory.RunBudget, entry: *LazyWeightEntry, prepare_matrix: bool) !void {
-    const trace = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_LAZY_TRACE");
-    const trace_start = platform.time.monotonicNs();
-    if (trace) {
-        std.log.info("native_lazy_trace: ensure_start name={s} active_tier={s} loaded={} ref_mb={d}", .{
-            entry.tensor_ref.name,
-            @tagName(entry.active_tier),
-            entry.loaded != null,
-            entry.tensor_ref.byte_len / (1024 * 1024),
-        });
-    }
     if (entry.expert_coord) |coord| {
         if (data.residency) |*residency| {
             try residency.noteTouch(coord, data.moe_num_experts);
         }
     }
     if (entry.loaded != null) {
-        if (trace) std.log.info("native_lazy_trace: ensure_hit name={s}", .{entry.tensor_ref.name});
         return;
     }
     const tensor_store = data.tensor_store orelse return error.MissingWeight;
@@ -9132,13 +9193,6 @@ fn ensureLazyWeightLoadedForUseLocked(data: *WeightStore, run_budget: ?*run_memo
             entry.loaded.?.quantized = false;
         }
         entry.loaded_bytes = entry.loaded.?.tensor.data.len;
-    }
-    if (trace) {
-        std.log.info("native_lazy_trace: loaded name={s} loaded_mb={d} total_ms={d}", .{
-            entry.tensor_ref.name,
-            entry.loaded_bytes / (1024 * 1024),
-            (platform.time.monotonicNs() - trace_start) / 1_000_000,
-        });
     }
     entry.active_tier = .host;
     if (data.tier_cache) |*tier_cache| {
@@ -10588,7 +10642,7 @@ test "native owned dense output adapters release every partial allocation" {
             defer freeTensor(&compute, result);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 fn layerNormOp(ctx: *anyopaque, input: CT, gamma: CT, beta: CT, dim: usize, eps: f32) anyerror!CT {
@@ -10706,8 +10760,11 @@ const ElementwiseChunks = struct {
     const chunk = 4096;
     input: []const f32,
     output: []f32,
-    kind: enum { silu, scale },
+    kind: enum { silu, scale, clamp },
     factor: f32 = 1,
+    /// `.clamp` bounds, each optional.
+    low: ?f32 = null,
+    high: ?f32 = null,
 
     fn runRows(self: ElementwiseChunks, start: usize, end: usize) void {
         const from = start * chunk;
@@ -10721,6 +10778,15 @@ const ElementwiseChunks = struct {
             },
             .scale => for (out, self.input[from..to]) |*value, x| {
                 value.* = x * self.factor;
+            },
+            .clamp => {
+                @memcpy(out, self.input[from..to]);
+                if (self.low) |low| for (out) |*value| {
+                    value.* = @max(value.*, low);
+                };
+                if (self.high) |high| for (out) |*value| {
+                    value.* = @min(value.*, high);
+                };
             },
         }
     }
@@ -10845,7 +10911,7 @@ noinline fn shortLayerNormBackward(self: *NativeCompute, input: []const f32, gam
 }
 
 // Prepare fallible reads separately so dense slices keep their register ABI.
-inline fn prepareDataRead(ct: CT) !void {
+pub inline fn prepareDataRead(ct: CT) !void {
     const buf = toBuf(ct);
     if (buf.view_strides != null or buf.data.len == 0) try prepareDataReadCold(ct);
 }
@@ -10985,7 +11051,7 @@ test "native layer norm backward short scratch cleans partial output ownership" 
             try std.testing.expectEqualSlices(f32, &dy, data[26..]);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "native layer norm backward rejects malformed geometry before allocation" {
@@ -11301,7 +11367,7 @@ test "native packed GeGLU releases output on every allocation failure" {
             try std.testing.expectEqualSlices(f32, &values, try getDataChecked(input));
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 fn geluNewOp(ctx: *anyopaque, input: CT) anyerror!CT {
@@ -12499,8 +12565,8 @@ test "native grouped projection outputs release every partial allocation and han
             return run(a, 3);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.pair, .{});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.triple, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.pair, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.triple, .{});
 }
 
 fn linearNoBiasPairOp(
@@ -12821,6 +12887,110 @@ fn mulMatIdOp(ctx: *anyopaque, request: *const ops.MulMatIdRequest) anyerror!?CT
         }
     }
     return try self.makeBuf(out, true);
+}
+
+/// Routes of each logits row (`lib/tile` `route_select`, the selection the
+/// Metal and CUDA selectors render), the per-expert scale folded into the
+/// weights as on CUDA.
+fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const k = request.top_k;
+    if (request.total == 0 or k == 0 or k > 8 or k > request.num_experts or
+        (request.scoring == .biased_sigmoid and request.route_bias == null) or
+        (request.bf16_logits and request.scoring != .softmax)) return null;
+    const logits = try getDataChecked(request.router_logits);
+    if (logits.len < request.total * request.num_experts) return error.InvalidShape;
+    const bias: []const f32 = if (request.route_bias) |b| try getDataChecked(b) else &.{};
+    if (request.route_bias != null and bias.len < request.num_experts) return error.InvalidShape;
+    const scale: ?[]const f32 = if (request.expert_scale) |sc| try getDataChecked(sc) else null;
+    if (scale) |values| if (values.len < request.num_experts) return error.InvalidShape;
+    const routes = request.total * k;
+    const ids = try self.allocator.alloc(i32, routes);
+    defer self.allocator.free(ids);
+    const weights = try self.allocator.alloc(f32, routes);
+    errdefer self.allocator.free(weights);
+    const scoring: @import("antfly_tile").route_select.Scoring = switch (request.scoring) {
+        .softmax => .softmax,
+        .biased_sigmoid => .biased_sigmoid,
+    };
+    for (0..request.total) |row| {
+        var row_ids: [8]u32 = undefined;
+        var row_weights: [8]f32 = undefined;
+        @import("antfly_tile").route_select.referenceLogits(scoring, request.bf16_logits, logits[row * request.num_experts ..][0..request.num_experts], bias, request.router_logit_scale, request.route_scale, k, row_ids[0..k], row_weights[0..k]);
+        for (0..k) |slot| {
+            const expert = row_ids[slot];
+            ids[row * k + slot] = @intCast(expert);
+            weights[row * k + slot] = row_weights[slot] * (if (scale) |values| values[expert] else 1.0);
+        }
+    }
+    const ids_ct = (try fromInt32ShapeOp(ctx, ids, &.{ @intCast(request.total), @intCast(k) })) orelse return error.InvalidShape;
+    errdefer freeTensor(ctx, ids_ct);
+    return .{ .ids = ids_ct, .weights = try self.makeOwnedBuf(weights) };
+}
+
+/// Routed experts over packed expert banks: each route's input row through
+/// gate and up (`mulMatId`, the expert projections the host-routed MoE
+/// uses), the gated activation, down per route, then each token's sum over
+/// its routes in route order. Route weights already carry any per-expert
+/// scale.
+fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    if (request.block_scaled_format != null or request.packed_gate_up) return null;
+    const activate: *const fn (*anyopaque, CT) anyerror!CT = switch (request.activation) {
+        .silu => &siluOp,
+        .gelu => &geluOp,
+        .gelu_new => &geluNewOp,
+        else => return null,
+    };
+    const k = request.top_k;
+    const routes = request.total * k;
+    if (routes == 0 or k > 8) return null;
+    const route_ids = try getDataChecked(request.route_ids);
+    const route_weights = try getDataChecked(request.route_weights);
+    const input = try getDataChecked(request.input);
+    if (route_ids.len != routes or route_weights.len != routes or input.len < request.total * request.hidden_size) return error.InvalidShape;
+    const expert_ids = try self.allocator.alloc(u32, routes);
+    defer self.allocator.free(expert_ids);
+    for (expert_ids, route_ids) |*id, value| {
+        if (!(value >= 0) or value >= @as(f32, @floatFromInt(request.num_experts))) return error.InvalidPackedExpertTensor;
+        id.* = @intFromFloat(value);
+    }
+    const repeated = try self.allocator.alloc(f32, routes * request.hidden_size);
+    var repeated_live = true;
+    errdefer if (repeated_live) self.allocator.free(repeated);
+    for (0..routes) |route| @memcpy(repeated[route * request.hidden_size ..][0..request.hidden_size], input[(route / k) * request.hidden_size ..][0..request.hidden_size]);
+    repeated_live = false;
+    const rows = try self.makeOwnedBuf(repeated);
+    defer freeTensor(ctx, rows);
+    const project = struct {
+        fn run(c: *anyopaque, x: CT, ids: []const u32, weight: CT, n: usize, in_dim: usize, out_dim: usize) !CT {
+            return (try mulMatIdOp(c, &.{ .input = x, .expert_ids = ids, .weight = weight, .rows = n, .in_dim = in_dim, .out_dim = out_dim })) orelse error.UnsupportedOperation;
+        }
+    }.run;
+    const gate = try project(ctx, rows, expert_ids, request.w1, routes, request.hidden_size, request.inter_size);
+    defer freeTensor(ctx, gate);
+    const up = try project(ctx, rows, expert_ids, request.w3, routes, request.hidden_size, request.inter_size);
+    defer freeTensor(ctx, up);
+    const activated = try activate(ctx, gate);
+    defer freeTensor(ctx, activated);
+    const gated = try multiplyOp(ctx, activated, up);
+    defer freeTensor(ctx, gated);
+    const down = try project(ctx, gated, expert_ids, request.w2, routes, request.inter_size, request.hidden_size);
+    defer freeTensor(ctx, down);
+    const down_values = try getDataChecked(down);
+    if (down_values.len < routes * request.hidden_size) return error.UnexpectedOutputShape;
+    const out = try self.allocator.alloc(f32, request.total * request.hidden_size);
+    errdefer self.allocator.free(out);
+    for (0..request.total) |row| {
+        const dst = out[row * request.hidden_size ..][0..request.hidden_size];
+        @memset(dst, 0);
+        for (0..k) |slot| {
+            const route = row * k + slot;
+            const weight = route_weights[route];
+            for (dst, down_values[route * request.hidden_size ..][0..request.hidden_size]) |*value, projected| value.* += projected * weight;
+        }
+    }
+    return try self.makeOwnedBuf(out);
 }
 
 fn linearPairOp(
@@ -13409,6 +13579,10 @@ fn linearNoBiasQuantizedWithWorkspace(
         storage.tensor_type.eql(.{ .known = .Q5_K }) or
         storage.tensor_type.eql(.{ .known = .Q6_K }))
     {
+        if (useKRawQ8K(storage, policy, rows, in_dim, out_dim)) {
+            try linearNoBiasKRawQ8KRoute(storage.allocator, io, input, &.{storage}, &.{output}, rows, in_dim, out_dim, activation_workspace);
+            return true;
+        }
         if (storage.tensor_type.eql(.{ .known = .Q6_K }) and storage.packed_expert == null) {
             const values_per_block = gguf_tensor_types.valuesPerBlock(storage.tensor_type).?;
             if (in_dim % values_per_block != 0) return error.InvalidQuantizedLinearShape;
@@ -13544,9 +13718,24 @@ fn linearNoBiasQuantizedWithWorkspace(
             const values_per_block: usize = 32;
             if (in_dim % values_per_block != 0) return error.InvalidQuantizedLinearShape;
             const row_blocks = in_dim / values_per_block;
-            if ((policy == .automatic and shouldUseQ8_0ActivationQuant(rows, out_dim, row_blocks))) {
-                if (storage.preparedBytes(.row_major_blocks)) |prepared_blocks| {
-                    try linearNoBiasLegacyPreparedActivation(storage.allocator, io, input, prepared_blocks, storage.preparedBytes(.panel4), known != .Q4_0, output, rows, in_dim, out_dim);
+            if ((policy == .automatic and shouldUseLegacyActivationQuant(known, rows, out_dim, row_blocks))) {
+                // One row reads the GGUF Q4_0 blocks (18 bytes per 32 values)
+                // instead of the prepared int8 copy (40 bytes): the
+                // projection is bandwidth bound, and the values are the same.
+                // Q4_0 reads its GGUF blocks (18 bytes per 32 values) at
+                // every row count (`Q4_0Raw`) and holds no prepared copy.
+                if (known == .Q4_0) {
+                    if (try Q4_0Pairs.routeStorages(storage.allocator, io, input, &.{storage}, &.{null}, &.{output}, rows, in_dim, out_dim)) {
+                        noteNativeQuantOuterDispatch(.legacy_activation, .successful_return);
+                        return true;
+                    }
+                    if (storage.raw_bytes.len == out_dim * row_blocks * Q4_0RawLegacyBlocks.block_bytes) {
+                        try Q4_0Raw.route(storage.allocator, io, input, &.{storage.raw_bytes}, &.{null}, &.{output}, rows, in_dim, out_dim);
+                        noteNativeQuantOuterDispatch(.legacy_activation, .successful_return);
+                        return true;
+                    }
+                } else if (storage.preparedBytes(.row_major_blocks)) |prepared_blocks| {
+                    try linearNoBiasLegacyPreparedActivation(storage.allocator, io, input, prepared_blocks, storage.preparedBytes(.panel4), true, .prepared, output, rows, in_dim, out_dim);
                     noteNativeQuantOuterDispatch(.legacy_activation, .successful_return);
                     return true;
                 }
@@ -13575,6 +13764,10 @@ fn linearNoBiasQuantizedWithWorkspace(
     if (storage.tensor_type.eql(.{ .known = .Q8_0 }) and storage.packed_expert == null) {
         if (storage.shape.len != 2) return false;
         if (storage.shape[0] != out_dim or storage.shape[1] != in_dim) return false;
+        if (policy == .automatic and try Q8_0Pairs.routeStorages(storage.allocator, io, input, &.{storage}, &.{null}, &.{output}, rows, in_dim, out_dim)) {
+            noteNativeQuantOuterDispatch(.q8_0_direct, .successful_return);
+            return true;
+        }
         try linearNoBiasQ8_0WithWorkspace(policy, storage.allocator, io, input, storage.raw_bytes, storage.preparedBytes(.row_major_blocks), storage.preparedBytes(.panel4), storage.preparedBytes(.panel8), output, rows, in_dim, out_dim, activation_workspace);
         noteNativeQuantOuterDispatch(.q8_0_direct, .successful_return);
         return true;
@@ -13776,6 +13969,10 @@ fn linearNoBiasQuantizedPairWithWorkspace(
     };
     if (!(try projections.admit(in_dim, out_dim))) return false;
 
+    if (useKRawQ8K(storage_a, .automatic, rows, in_dim, out_dim) and useKRawQ8K(storage_b, .automatic, rows, in_dim, out_dim) and storage_a.tensor_type.eql(storage_b.tensor_type)) {
+        try linearNoBiasKRawQ8KRoute(allocator, io, input, &.{ storage_a, storage_b }, &.{ output_a, output_b }, rows, in_dim, out_dim, activation_workspace);
+        return true;
+    }
     if (storage_a.tensor_type.eql(.{ .known = .Q4_K }) or storage_a.tensor_type.eql(.{ .known = .Q5_K })) {
         // The old Q4_K pair helper shares some block reads, but it bypasses
         // the prepared single-kernel row/column dispatch and is slower on
@@ -13792,7 +13989,7 @@ fn linearNoBiasQuantizedPairWithWorkspace(
                 };
                 const q8_block_size: usize = 292;
                 const q_input_len = rows * row_blocks * q8_block_size;
-                // quant-kernel-codegen:begin CPU activation linearNoBiasQuantizedPair pipeline 1
+                // tile-codegen:begin quant_cpu.activation_linearNoBiasQuantizedPair_pipeline_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
                 if (activation_workspace) |q_input| {
                     if (q_input.len != q_input_len) return error.InvalidAssignedHostWorkspace;
                     try runPreparedKBlockPairActivation(io, input, q_input, storage_a, storage_b, output_a, output_b, rows, in_dim, out_dim, known);
@@ -13807,7 +14004,7 @@ fn linearNoBiasQuantizedPairWithWorkspace(
                     noteNativeQuantPhase(.q8k_activation_alloc, alloc_start);
                     try runPreparedKBlockPairActivation(io, input, q_input, storage_a, storage_b, output_a, output_b, rows, in_dim, out_dim, known);
                 }
-                // quant-kernel-codegen:end CPU activation linearNoBiasQuantizedPair pipeline 1
+                // tile-codegen:end quant_cpu.activation_linearNoBiasQuantizedPair_pipeline_1 family
                 noteNativeQuantOuterDispatch(.q4_q5_k_q8k_activation_pair, .successful_return);
                 return true;
             }
@@ -13827,7 +14024,7 @@ fn linearNoBiasQuantizedPairWithWorkspace(
                 const use_panel16 = q6KPanel16GroupedEnabledForShape(rows, out_dim, row_blocks, 2);
                 const panel16_a = if (use_panel16) storage_a.preparedBytes(.panel16) else null;
                 const panel16_b = if (use_panel16) storage_b.preparedBytes(.panel16) else null;
-                // quant-kernel-codegen:begin CPU activation linearNoBiasQuantizedPair pipeline 2
+                // tile-codegen:begin quant_cpu.activation_linearNoBiasQuantizedPair_pipeline_2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
                 if (q_input_len <= q8_k_activation_stack_max_bytes) {
                     var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
                     const q_input = q_input_buf[0..q_input_len];
@@ -13845,7 +14042,7 @@ fn linearNoBiasQuantizedPairWithWorkspace(
                     noteNativeQuantPhase(.q8k_activation_quant, quant_start);
                     try linearKPreparedQ8KActivationPairDispatch(true, io, q_input, storage_a.preparedBytes(.row_major_blocks).?, storage_a.preparedBytes(.panel4), storage_a.preparedBytes(.panel8), panel16_a, output_a, storage_b.preparedBytes(.row_major_blocks).?, storage_b.preparedBytes(.panel4), storage_b.preparedBytes(.panel8), panel16_b, output_b, rows, in_dim, out_dim, null);
                 }
-                // quant-kernel-codegen:end CPU activation linearNoBiasQuantizedPair pipeline 2
+                // tile-codegen:end quant_cpu.activation_linearNoBiasQuantizedPair_pipeline_2 family
                 return true;
             }
             try linearNoBiasQ6KPrepared(io, input, storage_a.preparedBytes(.row_major_blocks).?, output_a, rows, in_dim, out_dim);
@@ -13948,10 +14145,23 @@ fn linearNoBiasQuantizedPairWithWorkspace(
                             in_dim,
                             out_dim,
                             known == .Q5_0 or known == .Q5_1,
+                            .prepared,
                         );
                         noteNativeQuantOuterDispatch(.legacy_activation_pair, .successful_return);
                         return true;
                     }
+                }
+            }
+            if (known == .Q4_0 and q8_0ActivationQuantEnabled()) {
+                if (try Q4_0Pairs.routeStorages(allocator, io, input, &.{ storage_a, storage_b }, &.{ null, null }, &.{ output_a, output_b }, rows, in_dim, out_dim)) {
+                    noteNativeQuantOuterDispatch(.legacy_activation_pair, .successful_return);
+                    return true;
+                }
+                const raw_bytes = out_dim * row_blocks * Q4_0RawLegacyBlocks.block_bytes;
+                if (storage_a.raw_bytes.len == raw_bytes and storage_b.raw_bytes.len == raw_bytes) {
+                    try Q4_0Raw.route(allocator, io, input, &.{ storage_a.raw_bytes, storage_b.raw_bytes }, &.{ null, null }, &.{ output_a, output_b }, rows, in_dim, out_dim);
+                    noteNativeQuantOuterDispatch(.legacy_activation_pair, .successful_return);
+                    return true;
                 }
             }
             if (known == .Q4_0 or known == .Q4_1) {
@@ -13967,6 +14177,10 @@ fn linearNoBiasQuantizedPairWithWorkspace(
             const values_per_block: usize = 32;
             if (in_dim % values_per_block != 0) return error.InvalidQuantizedLinearShape;
             const row_blocks = in_dim / values_per_block;
+            if (try Q8_0Pairs.routeStorages(allocator, io, input, &.{ storage_a, storage_b }, &.{ null, null }, &.{ output_a, output_b }, rows, in_dim, out_dim)) {
+                noteNativeQuantOuterDispatch(.q8_0_pair, .successful_return);
+                return true;
+            }
             if (!shouldUseQ8_0GroupedActivationPair(rows, out_dim, row_blocks)) {
                 if (!(try projections.applyIndependent(io, input, rows, in_dim, out_dim))) return false;
                 return true;
@@ -14205,6 +14419,15 @@ fn linearQuantizedTripleWithCleanup(
     };
     if (!(try projections.admit(in_dim, out_dim))) return false;
 
+    if (useKRawQ8K(storage_a, .automatic, rows, in_dim, out_dim) and useKRawQ8K(storage_b, .automatic, rows, in_dim, out_dim) and useKRawQ8K(storage_c, .automatic, rows, in_dim, out_dim) and
+        storage_a.tensor_type.eql(storage_b.tensor_type) and storage_a.tensor_type.eql(storage_c.tensor_type))
+    {
+        try linearNoBiasKRawQ8KRoute(storage_a.allocator, io, input, &.{ storage_a, storage_b, storage_c }, &.{ output_a, output_b, output_c }, rows, in_dim, out_dim, null);
+        if (bias_a) |bias| addLinearBiasRows(output_a, bias, rows, out_dim);
+        if (bias_b) |bias| addLinearBiasRows(output_b, bias, rows, out_dim);
+        if (bias_c) |bias| addLinearBiasRows(output_c, bias, rows, out_dim);
+        return true;
+    }
     if (storage_a.tensor_type.eql(.{ .known = .Q4_K }) or storage_a.tensor_type.eql(.{ .known = .Q5_K })) {
         if (storage_a.preparedBytes(.row_major_blocks) != null and storage_b.preparedBytes(.row_major_blocks) != null and storage_c.preparedBytes(.row_major_blocks) != null) {
             const values_per_block = gguf_tensor_types.valuesPerBlock(storage_a.tensor_type).?;
@@ -14225,7 +14448,7 @@ fn linearQuantizedTripleWithCleanup(
             if (usePreparedKBlockQ8KActivation(storage_a.tensor_type.known, rows, out_dim, row_blocks) or (use_packed_qkv_panel16 and packed_qkv_blocks != null)) {
                 const q8_block_size: usize = 292;
                 const q_input_len = rows * row_blocks * q8_block_size;
-                // quant-kernel-codegen:begin CPU activation linearQuantizedTriple pipeline 1
+                // tile-codegen:begin quant_cpu.activation_linearQuantizedTriple_pipeline_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
                 if (q_input_len <= q8_k_activation_stack_max_bytes) {
                     var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
                     const q_input = q_input_buf[0..q_input_len];
@@ -14261,7 +14484,7 @@ fn linearQuantizedTripleWithCleanup(
                         if (bias_c) |bias| addLinearBiasRows(output_c, bias, rows, out_dim);
                     }
                 }
-                // quant-kernel-codegen:end CPU activation linearQuantizedTriple pipeline 1
+                // tile-codegen:end quant_cpu.activation_linearQuantizedTriple_pipeline_1 family
                 noteNativeQuantOuterDispatch(.q4_q5_k_q8k_activation_triple, .successful_return);
                 return true;
             }
@@ -14304,7 +14527,7 @@ fn linearQuantizedTripleWithCleanup(
                 const panel16_a = if (use_panel16) storage_a.preparedBytes(.panel16) else null;
                 const panel16_b = if (use_panel16) storage_b.preparedBytes(.panel16) else null;
                 const panel16_c = if (use_panel16) storage_c.preparedBytes(.panel16) else null;
-                // quant-kernel-codegen:begin CPU activation linearQuantizedTriple pipeline 2
+                // tile-codegen:begin quant_cpu.activation_linearQuantizedTriple_pipeline_2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
                 if (q_input_len <= q8_k_activation_stack_max_bytes) {
                     var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
                     const q_input = q_input_buf[0..q_input_len];
@@ -14322,7 +14545,7 @@ fn linearQuantizedTripleWithCleanup(
                     noteNativeQuantPhase(.q8k_activation_quant, quant_start);
                     try linearKPreparedQ8KActivationTripleDispatch(true, io, q_input, storage_a.preparedBytes(.row_major_blocks).?, storage_a.preparedBytes(.panel4), storage_a.preparedBytes(.panel8), panel16_a, null, output_a, storage_b.preparedBytes(.row_major_blocks).?, storage_b.preparedBytes(.panel4), storage_b.preparedBytes(.panel8), panel16_b, null, output_b, storage_c.preparedBytes(.row_major_blocks).?, storage_c.preparedBytes(.panel4), storage_c.preparedBytes(.panel8), panel16_c, null, false, null, output_c, rows, in_dim, out_dim, null);
                 }
-                // quant-kernel-codegen:end CPU activation linearQuantizedTriple pipeline 2
+                // tile-codegen:end quant_cpu.activation_linearQuantizedTriple_pipeline_2 family
                 if (bias_a) |bias| addLinearBiasRows(output_a, bias, rows, out_dim);
                 if (bias_b) |bias| addLinearBiasRows(output_b, bias, rows, out_dim);
                 if (bias_c) |bias| addLinearBiasRows(output_c, bias, rows, out_dim);
@@ -14434,7 +14657,17 @@ fn linearQuantizedTripleWithCleanup(
             if (in_dim % values_per_block != 0) return error.InvalidQuantizedLinearShape;
             const row_blocks = in_dim / values_per_block;
             if (shouldUseQ8_0ActivationQuant(rows, out_dim, row_blocks)) {
-                if (projections.prepared(.row_major_blocks)) |prepared| {
+                if (known == .Q4_0 and try Q4_0Pairs.routeStorages(storage_a.allocator, io, input, &.{ storage_a, storage_b, storage_c }, &.{ bias_a, bias_b, bias_c }, &.{ output_a, output_b, output_c }, rows, in_dim, out_dim)) {
+                    noteNativeQuantOuterDispatch(.legacy_activation_triple, .successful_return);
+                    return true;
+                }
+                const raw_bytes = out_dim * row_blocks * Q4_0RawLegacyBlocks.block_bytes;
+                if (known == .Q4_0 and storage_a.raw_bytes.len == raw_bytes and storage_b.raw_bytes.len == raw_bytes and storage_c.raw_bytes.len == raw_bytes) {
+                    try Q4_0Raw.route(storage_a.allocator, io, input, &.{ storage_a.raw_bytes, storage_b.raw_bytes, storage_c.raw_bytes }, &.{ bias_a, bias_b, bias_c }, &.{ output_a, output_b, output_c }, rows, in_dim, out_dim);
+                    noteNativeQuantOuterDispatch(.legacy_activation_triple, .successful_return);
+                    return true;
+                }
+                if (known != .Q4_0) if (projections.prepared(.row_major_blocks)) |prepared| {
                     const prepared_a = prepared[0];
                     const prepared_b = prepared[1];
                     const prepared_c = prepared[2];
@@ -14457,11 +14690,12 @@ fn linearQuantizedTripleWithCleanup(
                         rows,
                         in_dim,
                         out_dim,
-                        known != .Q4_0,
+                        true,
+                        .prepared,
                     );
                     noteNativeQuantOuterDispatch(.legacy_activation_triple, .successful_return);
                     return true;
-                }
+                };
             }
             if (genericQuantPairDotFn(storage_a.tensor_type)) |dot_fn| {
                 try projections.applyGeneric(io, input, rows, in_dim, out_dim, dot_fn);
@@ -14471,6 +14705,10 @@ fn linearQuantizedTripleWithCleanup(
             const values_per_block: usize = 32;
             if (in_dim % values_per_block != 0) return error.InvalidQuantizedLinearShape;
             const row_blocks = in_dim / values_per_block;
+            if (try Q8_0Pairs.routeStorages(storage_a.allocator, io, input, &.{ storage_a, storage_b, storage_c }, &.{ bias_a, bias_b, bias_c }, &.{ output_a, output_b, output_c }, rows, in_dim, out_dim)) {
+                noteNativeQuantOuterDispatch(.q8_0_triple, .successful_return);
+                return true;
+            }
             if (!shouldUseQ8_0GroupedActivationTriple(rows, out_dim, row_blocks)) {
                 if (!(try projections.applyIndependent(io, input, rows, in_dim, out_dim))) return false;
                 return true;
@@ -14864,7 +15102,13 @@ fn prepareNativeQuantizedStorageInPlace(storage: *QuantizedStorage) !void {
         if (q8KPanel16PreparedEnabled()) try prepareQ8_KPanel16PackedStorage(storage);
         return;
     }
-    if (known != .Q1_0 and known != .Q4_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1) return;
+    // ARM Q4_0 and Q8_0 layer matrices are repacked into column pairs, which
+    // replace the GGUF blocks (`pairRepackServes`).
+    // Other Q4_0 matrices and ARM K-quants build no prepared copy: they read
+    // the GGUF blocks (`Q4_0Raw`, `kReadsGgufBlocks`).
+    if (pairRepackServes(storage)) return preparePairInterleaved(storage);
+    if (kReadsGgufBlocks(storage)) return;
+    if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1) return;
     if ((known == .Q1_0 or known == .Q4_0 or known == .Q4_1 or known == .Q5_0 or known == .Q5_1 or known == .Q2_K or known == .Q3_K) and storage.packed_expert != null) return;
     if ((known == .Q5_K or known == .Q6_K) and storage.packed_expert != null) return;
     if ((known == .Q8_0 or known == .Q8_1) and storage.packed_expert != null) return;
@@ -14931,6 +15175,8 @@ fn prepareNativeQuantizedStorageInPlace(storage: *QuantizedStorage) !void {
 }
 
 fn nativePreparedStorageComplete(storage: *const QuantizedStorage, known: gguf_tensor_types.KnownTensorType) bool {
+    if (pairRepackServes(storage)) return storage.preparedBytes(.pair_interleaved) != null;
+    if (kReadsGgufBlocks(storage) or known == .Q4_0) return true;
     if (known == .Q8_K) {
         if (storage.preparedBytes(.panel4) == null) return preparedKBlockAdditionalBytes(storage) == 0;
         if (q8KPanel8DirectEnabled() and storage.shape.len == 2 and storage.shape[0] > 0 and storage.shape[1] > 0 and @rem(storage.shape[1], 256) == 0) {
@@ -15937,6 +16183,7 @@ fn canPrepareQ4Q5QKVPanel16Cache(
     out_dim: usize,
     rows: usize,
 ) bool {
+    if (kReadsGgufBlocks(storage_a)) return false;
     if (!useQ4Q5Panel16DirectForShape(rows, out_dim, in_dim / 256, true)) return false;
     if (key_b.len == 0 or key_c.len == 0) return false;
     if (!storage_a.tensor_type.eql(storage_b.tensor_type) or !storage_a.tensor_type.eql(storage_c.tensor_type)) return false;
@@ -16437,11 +16684,10 @@ fn dispatchAndCheckQuantWorkers(
 // No proxy/context/record storage on the disabled path. The original pool and
 // context-error tail remain shared, preserving cancellation/error precedence.
 fn dispatchAndCheckQuantWorkersBody(io: ?std.Io, jobs: []const linalg.pool.Job, contexts: anytype) !void {
-    if (io) |runtime_io| {
-        try linalg.pool.dispatchJobsIo(runtime_io, jobs);
-    } else {
-        linalg.pool.dispatchJobs(jobs);
-    }
+    // Quantized projection workers are short leaf jobs: the spinning pool
+    // hands them over in microseconds, where an Io group's parked workers
+    // wake after the one-row projection would have finished on one core.
+    try linalg.pool.dispatchKernelJobs(io, jobs);
     for (contexts) |ctx| {
         if (ctx.err) |err| return err;
     }
@@ -16470,7 +16716,7 @@ noinline fn observeQuantWorkerBatch(io: ?std.Io, jobs: []const linalg.pool.Job, 
         slots[index] = .{ .original = job };
         forwarded[index] = .{ .fn_ptr = QuantWorkerObservationSlot.run, .ctx = @ptrCast(&slots[index]) };
     }
-    // Body returns only after dispatchJobsIo's existing cancellation drain.
+    // Body returns only after the dispatch drained every job.
     // Read private worker/context values then publish on the submitting thread;
     // no observer TLS/callback/clock/allocator runs in the original workers.
     defer for (slots[0..jobs.len], contexts) |slot, ctx| {
@@ -16589,7 +16835,10 @@ fn chooseQuantLinearParallelPlan(
     if (!requested) return .disabled();
     if (rows <= 1 or out_dim == 0 or row_blocks == 0 or max_workers <= 1) return .disabled();
 
-    const cpu_count = std.Thread.getCpuCount() catch 1;
+    // The kernel pool's budget (performance cores on Apple hosts, cgroup
+    // and ANTFLY_INFERENCE_CPU_THREADS limits): a plan wider than the pool
+    // ran its batch off the spinning workers.
+    const cpu_count = linalg.pool.cachedCpuCount();
     const capped_cpu_count = @max(@as(usize, 1), @min(cpu_count, max_workers));
     if (capped_cpu_count <= 1) return .disabled();
 
@@ -16603,8 +16852,12 @@ fn chooseQuantLinearParallelPlan(
 
 // A single decoder row can still contain millions of independent weights.
 // The ordinary work threshold and worker budget decide whether to split it.
+/// One-row Q4_K/Q6_K projections split their columns over workers on
+/// panel boundaries, so each column sums as the serial path does. Every
+/// ARM host: on macOS the Gemma 4 E2B Q6_K head ran on one core (16% of a
+/// decode step's main-thread time at 1k tokens, M4 Max).
 fn singleRowPackedKColumns(known: ?gguf_tensor_types.KnownTensorType, in_dim: usize, out_dim: usize) bool {
-    return builtin.os.tag == .linux and builtin.cpu.arch == .aarch64 and
+    return builtin.cpu.arch == .aarch64 and
         (known == .Q4_K or known == .Q6_K) and in_dim >= 1024 and out_dim >= 1024;
 }
 
@@ -16663,7 +16916,7 @@ fn chooseQuantLinearColumnParallelPlanWithMaxRows(
     else
         quantParallelMinWorkUnitsPerWorker();
     if (quantWorkProvablyBelow(rows, out_dim, row_blocks, min_work_units_per_worker)) return .disabled();
-    const cpu_count = std.Thread.getCpuCount() catch 1;
+    const cpu_count = linalg.pool.cachedCpuCount();
     const capped_cpu_count = @max(@as(usize, 1), @min(cpu_count, max_workers));
     if (capped_cpu_count <= 1) return .disabled();
 
@@ -16684,7 +16937,7 @@ fn chooseActivationQuantParallelPlan(
     if (!requested) return .disabled();
     if (rows <= 1 or in_dim == 0 or max_workers <= 1) return .disabled();
 
-    const cpu_count = std.Thread.getCpuCount() catch 1;
+    const cpu_count = linalg.pool.cachedCpuCount();
     const capped_cpu_count = @max(@as(usize, 1), @min(cpu_count, max_workers));
     if (capped_cpu_count <= 1) return .disabled();
 
@@ -16784,7 +17037,7 @@ fn quantizedLinearPairWorker(ctx: *QuantizedLinearPairWorkerCtx) void {
     ctx.err = null;
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasKPreparedParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasKPreparedParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasKPreparedParallel(
     comptime kind: gguf_tensor_types.KnownTensorType,
     io: ?std.Io,
@@ -16873,7 +17126,7 @@ fn linearNoBiasKPreparedParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasKPreparedParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasKPreparedParallel family
 
 fn linearNoBiasQ4KPreparedParallel(
     io: ?std.Io,
@@ -16899,7 +17152,7 @@ fn linearNoBiasQ6KPreparedParallel(
     return linearNoBiasKPreparedParallel(.Q6_K, io, input, prepared_blocks, output, rows, in_dim, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ4KPreparedTripleParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ4KPreparedTripleParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ4KPreparedTripleParallel(
     io: ?std.Io,
     input: []const f32,
@@ -17008,7 +17261,7 @@ fn linearQ4KPreparedTripleParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ4KPreparedTripleParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ4KPreparedTripleParallel family
 
 // Adapter that turns the format-specialized prepared worker into a
 // `pool.Job.fn_ptr` (`fn(*anyopaque) void`).  Defining one tiny adapter
@@ -17037,7 +17290,7 @@ fn genericQuantPairDotFn(
     };
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasQuantizedGenericParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasQuantizedGenericParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasQuantizedGenericParallel(
     io: ?std.Io,
     input: []const f32,
@@ -17134,13 +17387,13 @@ fn linearNoBiasQuantizedGenericParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasQuantizedGenericParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasQuantizedGenericParallel family
 
 fn quantizedLinearWorkerJob(raw: *anyopaque) void {
     quantizedLinearWorker(@ptrCast(@alignCast(raw)));
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasQuantizedGenericPairParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasQuantizedGenericPairParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasQuantizedGenericPairParallel(
     io: ?std.Io,
     input: []const f32,
@@ -17246,7 +17499,7 @@ fn linearNoBiasQuantizedGenericPairParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasQuantizedGenericPairParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasQuantizedGenericPairParallel family
 
 fn quantizedLinearPairWorkerJob(raw: *anyopaque) void {
     quantizedLinearPairWorker(@ptrCast(@alignCast(raw)));
@@ -17638,6 +17891,11 @@ fn processKPreparedRowPair(
     }
 }
 
+/// F32-activation Q4_K/Q5_K panel projection. Several rows split into
+/// contiguous row ranges on the kernel pool; each range starts on an even
+/// row, so the rows pair (two-row tiles) as in one serial pass and every
+/// value is the serial one. (Qwen3 0.6B Q4_K_M prefill ran these on one
+/// core: 40% of its main-thread time at 1k tokens, M4 Max.)
 fn linearNoBiasQ4Q5KPreparedPanel(
     input: []const f32,
     prepared_blocks: []const u8,
@@ -17653,6 +17911,54 @@ fn linearNoBiasQ4Q5KPreparedPanel(
     const prepared_row_stride = row_blocks * prepared_q4_k_block_bytes;
     if (prepared_blocks.len != out_dim * prepared_row_stride) return error.InvalidQuantizedDataSize;
     if (panel_blocks.len != preparedKPanelByteSize(out_dim, row_blocks)) return error.InvalidQuantizedDataSize;
+    if (input.len < rows * in_dim or output.len < rows * out_dim) return error.InvalidQuantizedLinearShape;
+    const pairs = rows / 2;
+    const work = std.math.mul(usize, std.math.mul(usize, rows, out_dim) catch 0, row_blocks) catch 0;
+    const workers = if (quantParallelEnabled() and pairs >= 2 and work >= 2 * quantParallelMinWorkUnitsPerWorker())
+        @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), pairs)
+    else
+        1;
+    if (workers <= 1) return linearQ4Q5KPreparedPanelRows(input, prepared_blocks, panel_blocks, output, rows, in_dim, out_dim);
+    const Range = struct {
+        input: []const f32,
+        prepared_blocks: []const u8,
+        panel_blocks: []const u8,
+        output: []f32,
+        rows: usize,
+        in_dim: usize,
+        out_dim: usize,
+        err: ?anyerror = null,
+        fn job(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            linearQ4Q5KPreparedPanelRows(self.input, self.prepared_blocks, self.panel_blocks, self.output, self.rows, self.in_dim, self.out_dim) catch |err| {
+                self.err = err;
+            };
+        }
+    };
+    var ranges: [max_q4_k_parallel_workers]Range = undefined;
+    var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
+    for (ranges[0..workers], jobs[0..workers], 0..) |*range, *job, i| {
+        // Even starts; the last range takes the odd row, if any.
+        const first = 2 * (i * pairs / workers);
+        const end = if (i + 1 == workers) rows else 2 * ((i + 1) * pairs / workers);
+        range.* = .{ .input = input[first * in_dim .. end * in_dim], .prepared_blocks = prepared_blocks, .panel_blocks = panel_blocks, .output = output[first * out_dim .. end * out_dim], .rows = end - first, .in_dim = in_dim, .out_dim = out_dim };
+        job.* = .{ .fn_ptr = Range.job, .ctx = range };
+    }
+    try dispatchAndCheckQuantWorkers(null, jobs[0..workers], ranges[0..workers]);
+}
+
+fn linearQ4Q5KPreparedPanelRows(
+    input: []const f32,
+    prepared_blocks: []const u8,
+    panel_blocks: []const u8,
+    output: []f32,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+) !void {
+    const values_per_block: usize = 256;
+    const row_blocks = in_dim / values_per_block;
+    const prepared_row_stride = row_blocks * prepared_q4_k_block_bytes;
 
     var r: usize = 0;
     while (r + 1 < rows) : (r += 2) {
@@ -17734,7 +18040,7 @@ fn linearNoBiasQ4Q5KPreparedPanel(
     }
 }
 
-// quant-kernel-codegen:begin CPU Q4 triple processQ4KTripleRowSingle
+// tile-codegen:begin quant_cpu.Q4_triple_processQ4KTripleRowSingle family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn processQ4KTripleRowSingle(
     input: []const f32,
     prepared_blocks_a: []const u8,
@@ -17846,9 +18152,9 @@ fn processQ4KTripleRowSingle(
         out_c[o] = acc_c + optionalLinearBiasAt(bias_c, o);
     }
 }
-// quant-kernel-codegen:end CPU Q4 triple processQ4KTripleRowSingle
+// tile-codegen:end quant_cpu.Q4_triple_processQ4KTripleRowSingle family
 
-// quant-kernel-codegen:begin CPU Q4 triple processQ4KTripleRowPair
+// tile-codegen:begin quant_cpu.Q4_triple_processQ4KTripleRowPair family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn processQ4KTripleRowPair(
     input: []const f32,
     prepared_blocks_a: []const u8,
@@ -18056,7 +18362,7 @@ fn processQ4KTripleRowPair(
         out_c_r1[o] = acc_c_r1 + bias_c_value;
     }
 }
-// quant-kernel-codegen:end CPU Q4 triple processQ4KTripleRowPair
+// tile-codegen:end quant_cpu.Q4_triple_processQ4KTripleRowPair family
 
 fn linearNoBiasPackedQ4KPrepared(
     input: []const f32,
@@ -18200,6 +18506,19 @@ fn TypedQuantWorker(comptime kind: gguf_tensor_types.KnownTensorType) type {
     };
 }
 
+/// The typed path dots each column on its own (no panels or tails), so any
+/// column split gives the serial values. Small one-row projections the
+/// shared plan leaves serial (under 512 columns or 16k work units: Gemma 4
+/// E2B's per-layer input gates and projections, 13% of a decode step's
+/// main-thread time at 1k tokens on an M4 Max) still split, at 32 columns
+/// and 8k work units per worker or more.
+fn typedColumnParallelPlan(shared: QuantLinearParallelPlan, rows: usize, out_dim: usize, row_blocks: usize) QuantLinearParallelPlan {
+    if (shared.worker_count > 1 or !quantParallelEnabled() or rows == 0 or rows > quant_col_parallel_max_rows) return shared;
+    const work = std.math.mul(usize, std.math.mul(usize, rows, out_dim) catch return shared, row_blocks) catch return shared;
+    const workers = @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), @min(out_dim / 32, work / 8192));
+    return if (workers > 1) .{ .worker_count = workers } else shared;
+}
+
 fn linearNoBiasQuantizedTyped(
     comptime kind: gguf_tensor_types.KnownTensorType,
     io: ?std.Io,
@@ -18218,14 +18537,14 @@ fn linearNoBiasQuantizedTyped(
     const row_stride = row_blocks * block_size;
     if (weight_raw.len != out_dim * row_stride) return error.InvalidQuantizedDataSize;
 
-    const col_plan = chooseQuantLinearColumnParallelPlan(
+    const col_plan = typedColumnParallelPlan(chooseQuantLinearColumnParallelPlan(
         quantParallelEnabled(),
         quantParallelDispatchAvailable(io),
         rows,
         out_dim,
         row_blocks,
         quantParallelMaxWorkers(),
-    );
+    ), rows, out_dim, row_blocks);
     if (col_plan.worker_count > 1) {
         if (quantParallelDebugRequested()) {
             std.debug.print(
@@ -18730,7 +19049,7 @@ fn dotI8I8Block16(q_input: *const [16]u8, q_weight: *const [16]u8) i32 {
     return @reduce(.Add, acc);
 }
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block4_16
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block4_16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block4_16(
     q_input: *const [16]u8,
     q_weight0: *const [16]u8,
@@ -18740,9 +19059,9 @@ fn dotI8I8Block4_16(
 ) struct { i32, i32, i32, i32 } {
     return integerDotTile(struct { i32, i32, i32, i32 }, 1, 4, 16, native_aarch64_dotprod, .{q_input}, .{ q_weight0, q_weight1, q_weight2, q_weight3 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block4_16
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block4_16 family
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block8_16Vec
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block8_16Vec family (do not edit; run: zig build tile-kernel-codegen -- --write)
 inline fn dotI8I8Block8_16Vec(
     q_input: *const [16]u8,
     q_weight0: *const [16]u8,
@@ -18756,7 +19075,7 @@ inline fn dotI8I8Block8_16Vec(
 ) I32x8 {
     return integerDotTile(I32x8, 1, 8, 16, native_aarch64_dotprod, .{q_input}, .{ q_weight0, q_weight1, q_weight2, q_weight3, q_weight4, q_weight5, q_weight6, q_weight7 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block8_16Vec
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block8_16Vec family
 
 inline fn dotI8I8Block8ContiguousVec16(
     q_input: *const [16]u8,
@@ -18871,7 +19190,7 @@ inline fn dotI8I8Block8MR4RowsContiguousVec16(
     );
 }
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block4MR2_16
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block4MR2_16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block4MR2_16(
     q_input_r0: *const [16]u8,
     q_input_r1: *const [16]u8,
@@ -18882,7 +19201,7 @@ fn dotI8I8Block4MR2_16(
 ) struct { i32, i32, i32, i32, i32, i32, i32, i32 } {
     return integerDotTile(struct { i32, i32, i32, i32, i32, i32, i32, i32 }, 2, 4, 16, native_aarch64_dotprod, .{ q_input_r0, q_input_r1 }, .{ q_weight0, q_weight1, q_weight2, q_weight3 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block4MR2_16
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block4MR2_16 family
 
 fn dotI8I8Block4(
     q_input: *const [32]u8,
@@ -18935,7 +19254,7 @@ inline fn dotI8I8Block8ContiguousVec(
     ));
 }
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block4Portable
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block4Portable family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block4Portable(
     q_input: *const [32]u8,
     q_weight0: *const [32]u8,
@@ -18945,9 +19264,9 @@ fn dotI8I8Block4Portable(
 ) struct { i32, i32, i32, i32 } {
     return integerDotTile(struct { i32, i32, i32, i32 }, 1, 4, 32, false, .{q_input}, .{ q_weight0, q_weight1, q_weight2, q_weight3 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block4Portable
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block4Portable family
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block4Aarch64Sdot
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block4Aarch64Sdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block4Aarch64Sdot(
     q_input: *const [32]u8,
     q_weight0: *const [32]u8,
@@ -18957,7 +19276,7 @@ fn dotI8I8Block4Aarch64Sdot(
 ) struct { i32, i32, i32, i32 } {
     return integerDotTile(struct { i32, i32, i32, i32 }, 1, 4, 32, true, .{q_input}, .{ q_weight0, q_weight1, q_weight2, q_weight3 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block4Aarch64Sdot
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block4Aarch64Sdot family
 
 fn dotI8I8Block4MR2(
     q_input_r0: *const [32]u8,
@@ -19155,7 +19474,7 @@ inline fn dotI8I8Block8MR4RowsContiguousVec(
     );
 }
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block4MR2Portable
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block4MR2Portable family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block4MR2Portable(
     q_input_r0: *const [32]u8,
     q_input_r1: *const [32]u8,
@@ -19166,9 +19485,9 @@ fn dotI8I8Block4MR2Portable(
 ) struct { i32, i32, i32, i32, i32, i32, i32, i32 } {
     return integerDotTile(struct { i32, i32, i32, i32, i32, i32, i32, i32 }, 2, 4, 32, false, .{ q_input_r0, q_input_r1 }, .{ q_weight0, q_weight1, q_weight2, q_weight3 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block4MR2Portable
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block4MR2Portable family
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block8MR2Aarch64Sdot
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block8MR2Aarch64Sdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block8MR2Aarch64Sdot(
     q_input_r0: *const [32]u8,
     q_input_r1: *const [32]u8,
@@ -19183,9 +19502,9 @@ fn dotI8I8Block8MR2Aarch64Sdot(
 ) [16]i32 {
     return integerDotTile([16]i32, 2, 8, 32, true, .{ q_input_r0, q_input_r1 }, .{ q_weight0, q_weight1, q_weight2, q_weight3, q_weight4, q_weight5, q_weight6, q_weight7 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block8MR2Aarch64Sdot
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block8MR2Aarch64Sdot family
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block8MR2RowsVecAarch64Sdot
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block8MR2RowsVecAarch64Sdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block8MR2RowsVecAarch64Sdot(
     q_input_r0: *const [32]u8,
     q_input_r1: *const [32]u8,
@@ -19200,9 +19519,9 @@ fn dotI8I8Block8MR2RowsVecAarch64Sdot(
 ) DotI8I8Block8MR2RowsVec {
     return integerDotTile(DotI8I8Block8MR2RowsVec, 2, 8, 32, true, .{ q_input_r0, q_input_r1 }, .{ q_weight0, q_weight1, q_weight2, q_weight3, q_weight4, q_weight5, q_weight6, q_weight7 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block8MR2RowsVecAarch64Sdot
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block8MR2RowsVecAarch64Sdot family
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block8MR2RowsContiguousVecAarch64Sdot
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block8MR2RowsContiguousVecAarch64Sdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block8MR2RowsContiguousVecAarch64Sdot(
     q_input_r0: *const [32]u8,
     q_input_r1: *const [32]u8,
@@ -19211,9 +19530,9 @@ fn dotI8I8Block8MR2RowsContiguousVecAarch64Sdot(
     std.debug.assert(values.len >= 8 * 32);
     return integerDotTile(DotI8I8Block8MR2RowsVec, 2, 8, 32, true, .{ q_input_r0, q_input_r1 }, .{ values[0..][0..32], values[32..][0..32], values[64..][0..32], values[96..][0..32], values[128..][0..32], values[160..][0..32], values[192..][0..32], values[224..][0..32] });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block8MR2RowsContiguousVecAarch64Sdot
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block8MR2RowsContiguousVecAarch64Sdot family
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block4MR4Aarch64Sdot
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block4MR4Aarch64Sdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block4MR4Aarch64Sdot(
     q_input_r0: *const [32]u8,
     q_input_r1: *const [32]u8,
@@ -19226,7 +19545,7 @@ fn dotI8I8Block4MR4Aarch64Sdot(
 ) [16]i32 {
     return integerDotTile([16]i32, 4, 4, 32, true, .{ q_input_r0, q_input_r1, q_input_r2, q_input_r3 }, .{ q_weight0, q_weight1, q_weight2, q_weight3 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block4MR4Aarch64Sdot
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block4MR4Aarch64Sdot family
 
 fn dotI8I8Block8MR4RowsVecAarch64Sdot(
     q_input_r0: *const [32]u8,
@@ -19269,7 +19588,7 @@ fn dotI8I8Block8MR4RowsContiguousVecAarch64Sdot(
     };
 }
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block4MR2Aarch64Sdot
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block4MR2Aarch64Sdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block4MR2Aarch64Sdot(
     q_input_r0: *const [32]u8,
     q_input_r1: *const [32]u8,
@@ -19280,7 +19599,7 @@ fn dotI8I8Block4MR2Aarch64Sdot(
 ) struct { i32, i32, i32, i32, i32, i32, i32, i32 } {
     return integerDotTile(struct { i32, i32, i32, i32, i32, i32, i32, i32 }, 2, 4, 32, true, .{ q_input_r0, q_input_r1 }, .{ q_weight0, q_weight1, q_weight2, q_weight3 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block4MR2Aarch64Sdot
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block4MR2Aarch64Sdot family
 
 /// Static tile ownership for activation-quantized Q8 projections. Raw and
 /// prepared row-major tails share the panel schedule's arithmetic. MR/NR and
@@ -19546,7 +19865,7 @@ fn quantizeQ8_KActivationRows(
     for (0..rows) |r| {
         const input_row = input[r * in_dim ..][0..in_dim];
         for (0..row_blocks) |block_idx| {
-            quant_codec.quantizeQ8_KBlock(
+            quant_codec.quantizeQ8_KActivationBlock(
                 input_row[block_idx * values_per_block ..][0..values_per_block],
                 q_blocks[(r * row_blocks + block_idx) * block_size ..][0..block_size],
             );
@@ -19567,9 +19886,9 @@ fn quantizeQ8_KActivationRows3(
     for (0..rows) |r| {
         const input_row = input[r * in_dim ..][0..in_dim];
         const q_row = q_blocks[r * 3 * block_size ..][0 .. 3 * block_size];
-        quant_codec.quantizeQ8_KBlock(input_row[0..256], q_row[0..292]);
-        quant_codec.quantizeQ8_KBlock(input_row[256..512], q_row[292..584]);
-        quant_codec.quantizeQ8_KBlock(input_row[512..768], q_row[584..876]);
+        quant_codec.quantizeQ8_KActivationBlock(input_row[0..256], q_row[0..292]);
+        quant_codec.quantizeQ8_KActivationBlock(input_row[256..512], q_row[292..584]);
+        quant_codec.quantizeQ8_KActivationBlock(input_row[512..768], q_row[584..876]);
     }
 }
 
@@ -19617,7 +19936,7 @@ fn quantizeQ8_KActivationRowsDispatch(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
 }
 
-// quant-kernel-codegen:begin CPU Q8K projection rows
+// tile-codegen:begin quant_cpu.Q8K_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8KQ8KActivationRange(
     q_input: []const u8,
     weight_raw: []const u8,
@@ -20088,7 +20407,7 @@ fn linearQ8KQ8KActivationRange(
         }
     }
 }
-// quant-kernel-codegen:end CPU Q8K projection rows
+// tile-codegen:end quant_cpu.Q8K_projection_rows family
 
 inline fn preparedKPanelBlock(
     panel_blocks: ?[]const u8,
@@ -20108,7 +20427,7 @@ inline fn preparedKPanelBlock(
     return prepared_blocks[row_base..][0..prepared_q4_k_block_bytes];
 }
 
-// quant-kernel-codegen:begin CPU Q6 projection rows
+// tile-codegen:begin quant_cpu.Q6_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ6KPreparedQ8KActivationRange(
     q_input: []const u8,
     prepared_blocks: []const u8,
@@ -20530,9 +20849,9 @@ fn linearQ6KPreparedQ8KActivationRange(
         }
     }
 }
-// quant-kernel-codegen:end CPU Q6 projection rows
+// tile-codegen:end quant_cpu.Q6_projection_rows family
 
-// quant-kernel-codegen:begin CPU grouped projection linearQ6KPreparedQ8KActivationGroupedRange
+// tile-codegen:begin quant_cpu.grouped_projection_linearQ6KPreparedQ8KActivationGroupedRange family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ6KPreparedQ8KActivationGroupedRange(
     comptime projection_count: usize,
     q_input: []const u8,
@@ -20976,7 +21295,7 @@ fn linearQ6KPreparedQ8KActivationGroupedRange(
         }
     }
 }
-// quant-kernel-codegen:end CPU grouped projection linearQ6KPreparedQ8KActivationGroupedRange
+// tile-codegen:end quant_cpu.grouped_projection_linearQ6KPreparedQ8KActivationGroupedRange family
 
 fn linearQ4Q5KPreparedQ8KActivationRange(
     q_input: []const u8,
@@ -21106,7 +21425,7 @@ fn linearQ4Q5KPreparedQ8KActivationRange(
                     }
                 }
             }
-            // quant-kernel-codegen:begin CPU Q4 Q5 direct panel16 rows
+            // tile-codegen:begin quant_cpu.Q4_Q5_direct_panel16_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
             while (r + 4 <= rows) : (r += 4) {
                 const q_input_row0 = q_input[r * input_row_stride ..][0..input_row_stride];
                 const q_input_row1 = q_input[(r + 1) * input_row_stride ..][0..input_row_stride];
@@ -21353,10 +21672,10 @@ fn linearQ4Q5KPreparedQ8KActivationRange(
                     out_row1[o] = acc1 + bias_value;
                 }
             }
-            // quant-kernel-codegen:end CPU Q4 Q5 direct panel16 rows
+            // tile-codegen:end quant_cpu.Q4_Q5_direct_panel16_rows family
         }
     }
-    // quant-kernel-codegen:begin CPU Q4 Q5 fallback panel rows
+    // tile-codegen:begin quant_cpu.Q4_Q5_fallback_panel_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     while (r + 2 <= rows) : (r += 2) {
         const q_input_row0 = q_input[r * input_row_stride ..][0..input_row_stride];
         const q_input_row1 = q_input[(r + 1) * input_row_stride ..][0..input_row_stride];
@@ -21572,7 +21891,7 @@ fn linearQ4Q5KPreparedQ8KActivationRange(
             out_row[o] = acc + optionalLinearBiasAt(bias, o);
         }
     }
-    // quant-kernel-codegen:end CPU Q4 Q5 fallback panel rows
+    // tile-codegen:end quant_cpu.Q4_Q5_fallback_panel_rows family
 }
 
 /// Compile-time projection arity shares one panel schedule without a runtime
@@ -22498,7 +22817,7 @@ fn linearQ4Q5KPreparedQ8KActivationTriplePanel16Range(
         );
         if (mr4_rows > r) r = mr4_rows;
     }
-    // quant-kernel-codegen:begin CPU Q4 Q5 triple panel16 rows
+    // tile-codegen:begin quant_cpu.Q4_Q5_triple_panel16_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     while (r + 4 <= rows) : (r += 4) {
         const q_input_row0 = q_input[r * input_row_stride ..][0..input_row_stride];
         const q_input_row1 = q_input[(r + 1) * input_row_stride ..][0..input_row_stride];
@@ -22727,7 +23046,7 @@ fn linearQ4Q5KPreparedQ8KActivationTriplePanel16Range(
             out_c[o] = dotQ4Q5KPreparedQ8KPreparedRow(q_input_row, prepared_row_c, row_blocks) + optionalLinearBiasAt(bias_c, o);
         }
     }
-    // quant-kernel-codegen:end CPU Q4 Q5 triple panel16 rows
+    // tile-codegen:end quant_cpu.Q4_Q5_triple_panel16_rows family
 }
 
 fn linearQ8_0Range(
@@ -23496,6 +23815,7 @@ const LegacyPreparedActivationWorkerCtx = struct {
     out_start: usize = 0,
     out_end: usize = 0,
     use_mr4: bool = false,
+    legacy_blocks: LegacyWeightBlocks = .prepared,
     err: ?anyerror = null,
 };
 
@@ -23514,6 +23834,7 @@ fn LegacyPreparedActivationProjectedWorkerCtx(comptime projection_count: usize) 
         out_start: usize = 0,
         out_end: usize = 0,
         use_mr4: bool,
+        legacy_blocks: LegacyWeightBlocks,
         err: ?anyerror = null,
     };
 }
@@ -23909,7 +24230,7 @@ inline fn dotQ8_0Panel8MR1Vec(
     return (@as(F32x8, @splat(input_scale)) * q8_0Panel8WeightScales(panel_block)) * @as(F32x8, @floatFromInt(dots));
 }
 
-// quant-kernel-codegen:begin CPU Q8 grouped projection linearQ8_0QuantizedInputGroupedRange
+// tile-codegen:begin quant_cpu.Q8_grouped_projection_linearQ8_0QuantizedInputGroupedRange family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8_0QuantizedInputGroupedRange(
     comptime prepared: bool,
     comptime projection_count: usize,
@@ -24143,9 +24464,9 @@ fn linearQ8_0QuantizedInputGroupedRange(
         }
     }
 }
-// quant-kernel-codegen:end CPU Q8 grouped projection linearQ8_0QuantizedInputGroupedRange
+// tile-codegen:end quant_cpu.Q8_grouped_projection_linearQ8_0QuantizedInputGroupedRange family
 
-// quant-kernel-codegen:begin CPU Q8 grouped projection linearQ8_0QuantizedInputGroupedPanel8Range
+// tile-codegen:begin quant_cpu.Q8_grouped_projection_linearQ8_0QuantizedInputGroupedPanel8Range family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8_0QuantizedInputGroupedPanel8Range(
     comptime projection_count: usize,
     q_input: []const u8,
@@ -24304,7 +24625,7 @@ fn linearQ8_0QuantizedInputGroupedPanel8Range(
         linearQ8_0QuantizedInputGroupedRange(true, projection_count, q_input, input_scales, weight_blocks, panel_blocks, biases, outputs, rows, in_dim, out_dim, body_end, out_end);
     }
 }
-// quant-kernel-codegen:end CPU Q8 grouped projection linearQ8_0QuantizedInputGroupedPanel8Range
+// tile-codegen:end quant_cpu.Q8_grouped_projection_linearQ8_0QuantizedInputGroupedPanel8Range family
 
 /// The tuned four-column, two-row schedule is specialized at compilation for
 /// each projection arity. Keep weight loads ahead of arithmetic and retain the
@@ -24563,7 +24884,7 @@ inline fn q8KGroupedBias(
     return if (biases[projection_idx]) |bias| bias[out_col] else 0.0;
 }
 
-// quant-kernel-codegen:begin CPU grouped projection linearQ8KQ8KActivationGroupedRange
+// tile-codegen:begin quant_cpu.grouped_projection_linearQ8KQ8KActivationGroupedRange family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8KQ8KActivationGroupedRange(
     comptime projection_count: usize,
     q_input: []const u8,
@@ -25084,7 +25405,7 @@ fn linearQ8KQ8KActivationGroupedRange(
         }
     }
 }
-// quant-kernel-codegen:end CPU grouped projection linearQ8KQ8KActivationGroupedRange
+// tile-codegen:end quant_cpu.grouped_projection_linearQ8KQ8KActivationGroupedRange family
 
 fn q8KQ8KActivationPairApply(
     q_input: []const u8,
@@ -25464,6 +25785,7 @@ fn legacyPreparedActivationWorker(ctx: *LegacyPreparedActivationWorkerCtx) void 
         ctx.out_start,
         ctx.out_end,
         ctx.use_mr4,
+        ctx.legacy_blocks,
     );
 }
 
@@ -25472,7 +25794,7 @@ fn legacyPreparedActivationWorkerJob(raw: *anyopaque) void {
 }
 
 fn legacyPreparedActivationPairWorker(ctx: *LegacyPreparedActivationPairWorkerCtx) void {
-    legacyPreparedActivationGroupedApply(2, ctx.q_values, ctx.input_scales, ctx.input_sums, .{ ctx.prepared_blocks[0], ctx.prepared_blocks[1] }, .{ ctx.prepared_panel_blocks[0], ctx.prepared_panel_blocks[1] }, .{ null, null }, .{ ctx.output[0], ctx.output[1] }, ctx.rows, ctx.in_dim, ctx.out_dim, ctx.out_start, ctx.out_end, ctx.use_mr4);
+    legacyPreparedActivationGroupedApply(2, ctx.q_values, ctx.input_scales, ctx.input_sums, .{ ctx.prepared_blocks[0], ctx.prepared_blocks[1] }, .{ ctx.prepared_panel_blocks[0], ctx.prepared_panel_blocks[1] }, .{ null, null }, .{ ctx.output[0], ctx.output[1] }, ctx.rows, ctx.in_dim, ctx.out_dim, ctx.out_start, ctx.out_end, ctx.use_mr4, ctx.legacy_blocks);
 }
 
 fn legacyPreparedActivationPairWorkerJob(raw: *anyopaque) void {
@@ -25480,7 +25802,7 @@ fn legacyPreparedActivationPairWorkerJob(raw: *anyopaque) void {
 }
 
 fn legacyPreparedActivationTripleWorker(ctx: *LegacyPreparedActivationTripleWorkerCtx) void {
-    legacyPreparedActivationGroupedApply(3, ctx.q_values, ctx.input_scales, ctx.input_sums, .{ ctx.prepared_blocks[0], ctx.prepared_blocks[1], ctx.prepared_blocks[2] }, .{ ctx.prepared_panel_blocks[0], ctx.prepared_panel_blocks[1], ctx.prepared_panel_blocks[2] }, .{ ctx.bias[0], ctx.bias[1], ctx.bias[2] }, .{ ctx.output[0], ctx.output[1], ctx.output[2] }, ctx.rows, ctx.in_dim, ctx.out_dim, ctx.out_start, ctx.out_end, ctx.use_mr4);
+    legacyPreparedActivationGroupedApply(3, ctx.q_values, ctx.input_scales, ctx.input_sums, .{ ctx.prepared_blocks[0], ctx.prepared_blocks[1], ctx.prepared_blocks[2] }, .{ ctx.prepared_panel_blocks[0], ctx.prepared_panel_blocks[1], ctx.prepared_panel_blocks[2] }, .{ ctx.bias[0], ctx.bias[1], ctx.bias[2] }, .{ ctx.output[0], ctx.output[1], ctx.output[2] }, ctx.rows, ctx.in_dim, ctx.out_dim, ctx.out_start, ctx.out_end, ctx.use_mr4, ctx.legacy_blocks);
 }
 
 fn legacyPreparedActivationTripleWorkerJob(raw: *anyopaque) void {
@@ -25505,7 +25827,7 @@ inline fn q8_0ProjectedWorker(comptime projection_count: usize, ctx: *Q8_0Projec
     }
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasQ8_0Parallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasQ8_0Parallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasQ8_0Parallel(
     io: ?std.Io,
     input: []const f32,
@@ -25595,9 +25917,9 @@ fn linearNoBiasQ8_0Parallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasQ8_0Parallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasQ8_0Parallel family
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasQ8_0ActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasQ8_0ActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasQ8_0ActivationParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -25698,7 +26020,7 @@ fn linearNoBiasQ8_0ActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasQ8_0ActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasQ8_0ActivationParallel family
 
 fn linearQ8_0QuantizedInputDispatch(
     io: ?std.Io,
@@ -25732,7 +26054,7 @@ fn linearQ8_0QuantizedInputDispatch(
     }
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ8_0QuantizedInputPairParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ8_0QuantizedInputPairParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8_0QuantizedInputPairParallel(
     io: ?std.Io,
     q_values: []const u8,
@@ -25833,7 +26155,7 @@ fn linearQ8_0QuantizedInputPairParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ8_0QuantizedInputPairParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ8_0QuantizedInputPairParallel family
 
 fn linearQ8_0QuantizedInputPairDispatch(
     io: ?std.Io,
@@ -25859,7 +26181,7 @@ fn linearQ8_0QuantizedInputPairDispatch(
     q8_0ActivationGroupedApply(2, q_values, input_scales, .{ weight_raw_a, weight_raw_b }, .{ prepared_blocks_a, prepared_blocks_b }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b }, .{ prepared_panel8_blocks_a, prepared_panel8_blocks_b }, .{ bias_a, bias_b }, .{ output_a, output_b }, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ8_0QuantizedInputTripleParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ8_0QuantizedInputTripleParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8_0QuantizedInputTripleParallel(
     io: ?std.Io,
     q_values: []const u8,
@@ -25978,7 +26300,7 @@ fn linearQ8_0QuantizedInputTripleParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ8_0QuantizedInputTripleParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ8_0QuantizedInputTripleParallel family
 
 fn linearQ8_0QuantizedInputTripleDispatch(
     io: ?std.Io,
@@ -26010,7 +26332,7 @@ fn linearQ8_0QuantizedInputTripleDispatch(
     q8_0ActivationGroupedApply(3, q_values, input_scales, .{ weight_raw_a, weight_raw_b, weight_raw_c }, .{ prepared_blocks_a, prepared_blocks_b, prepared_blocks_c }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b, prepared_panel_blocks_c }, .{ prepared_panel8_blocks_a, prepared_panel8_blocks_b, prepared_panel8_blocks_c }, .{ bias_a, bias_b, bias_c }, .{ output_a, output_b, output_c }, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasQ8KQ8KActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasQ8KQ8KActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasQ8KQ8KActivationParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -26101,9 +26423,9 @@ fn linearNoBiasQ8KQ8KActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasQ8KQ8KActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasQ8KQ8KActivationParallel family
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ8KQ8KActivationPairParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ8KQ8KActivationPairParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8KQ8KActivationPairParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -26198,7 +26520,7 @@ fn linearQ8KQ8KActivationPairParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ8KQ8KActivationPairParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ8KQ8KActivationPairParallel family
 
 fn linearQ8KQ8KActivationPairDispatch(
     io: ?std.Io,
@@ -26226,7 +26548,7 @@ fn linearQ8KQ8KActivationPairDispatch(
     q8KQ8KActivationApply(q_input, weight_raw_b, panel_blocks_b, panel8_blocks_b, panel16_blocks_b, output_b, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ8KQ8KActivationTripleParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ8KQ8KActivationTripleParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8KQ8KActivationTripleParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -26345,7 +26667,7 @@ fn linearQ8KQ8KActivationTripleParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ8KQ8KActivationTripleParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ8KQ8KActivationTripleParallel family
 
 fn linearQ8KQ8KActivationTripleDispatch(
     io: ?std.Io,
@@ -26376,7 +26698,7 @@ fn linearQ8KQ8KActivationTripleDispatch(
     q8KQ8KActivationTripleApply(q_input, weight_raw_a, panel_blocks_a, panel8_blocks_a, panel16_blocks_a, output_a, weight_raw_b, panel_blocks_b, panel8_blocks_b, panel16_blocks_b, output_b, weight_raw_c, panel_blocks_c, panel8_blocks_c, panel16_blocks_c, bias_a, bias_b, bias_c, output_c, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasQ6KPreparedQ8KActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasQ6KPreparedQ8KActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasQ6KPreparedQ8KActivationParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -26459,9 +26781,9 @@ fn linearNoBiasQ6KPreparedQ8KActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasQ6KPreparedQ8KActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasQ6KPreparedQ8KActivationParallel family
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasQ4Q5KPreparedQ8KActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasQ4Q5KPreparedQ8KActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasQ4Q5KPreparedQ8KActivationParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -26557,7 +26879,7 @@ fn linearNoBiasQ4Q5KPreparedQ8KActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasQ4Q5KPreparedQ8KActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasQ4Q5KPreparedQ8KActivationParallel family
 
 fn linearQ8_0ProjectedParallel(
     comptime projection_count: usize,
@@ -26761,7 +27083,7 @@ fn linearNoBiasQ8KQ8KActivationPair(
     }
 
     const q_input_len = rows * row_blocks * q8_block_size;
-    // quant-kernel-codegen:begin CPU activation linearNoBiasQ8KQ8KActivationPair pipeline 1
+    // tile-codegen:begin quant_cpu.activation_linearNoBiasQ8KQ8KActivationPair_pipeline_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     if (q_input_len <= q8_k_activation_stack_max_bytes) {
         var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
         const q_input = q_input_buf[0..q_input_len];
@@ -26777,7 +27099,7 @@ fn linearNoBiasQ8KQ8KActivationPair(
     defer allocator.free(q_input);
     try quantizeQ8_KActivationRowsDispatch(io, input, q_input, rows, in_dim, row_blocks);
     try linearQ8KQ8KActivationPairDispatch(io, q_input, weight_raw_a, panel_blocks_a, panel8_blocks_a, panel16_blocks_a, output_a, weight_raw_b, panel_blocks_b, panel8_blocks_b, panel16_blocks_b, output_b, rows, in_dim, out_dim);
-    // quant-kernel-codegen:end CPU activation linearNoBiasQ8KQ8KActivationPair pipeline 1
+    // tile-codegen:end quant_cpu.activation_linearNoBiasQ8KQ8KActivationPair_pipeline_1 family
 }
 
 fn linearQ8KQ8KActivationTriple(
@@ -26842,7 +27164,7 @@ fn linearQ8KQ8KActivationTriple(
     }
 
     const q_input_len = rows * row_blocks * q8_block_size;
-    // quant-kernel-codegen:begin CPU activation linearQ8KQ8KActivationTriple pipeline 1
+    // tile-codegen:begin quant_cpu.activation_linearQ8KQ8KActivationTriple_pipeline_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     if (q_input_len <= q8_k_activation_stack_max_bytes) {
         var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
         const q_input = q_input_buf[0..q_input_len];
@@ -26858,7 +27180,7 @@ fn linearQ8KQ8KActivationTriple(
     defer allocator.free(q_input);
     try quantizeQ8_KActivationRowsDispatch(io, input, q_input, rows, in_dim, row_blocks);
     try linearQ8KQ8KActivationTripleDispatch(io, q_input, weight_raw_a, panel_blocks_a, panel8_blocks_a, panel16_blocks_a, output_a, weight_raw_b, panel_blocks_b, panel8_blocks_b, panel16_blocks_b, output_b, weight_raw_c, panel_blocks_c, panel8_blocks_c, panel16_blocks_c, bias_a, bias_b, bias_c, output_c, rows, in_dim, out_dim);
-    // quant-kernel-codegen:end CPU activation linearQ8KQ8KActivationTriple pipeline 1
+    // tile-codegen:end quant_cpu.activation_linearQ8KQ8KActivationTriple_pipeline_1 family
 }
 
 const q8_k_activation_stack_max_bytes: usize = 96 * 1024;
@@ -26913,7 +27235,7 @@ fn linearNoBiasQ6KPreparedQ8KActivationWithWorkspace(
         try runPreparedKBlockSingleActivation(io, input, scratch, prepared_blocks, panel_blocks, panel8_blocks, panel16_blocks, null, output, rows, in_dim, out_dim, .Q6_K, q_input_len > q8_k_activation_stack_max_bytes);
         return;
     }
-    // quant-kernel-codegen:begin CPU activation linearNoBiasQ6KPreparedQ8KActivation pipeline 1
+    // tile-codegen:begin quant_cpu.activation_linearNoBiasQ6KPreparedQ8KActivation_pipeline_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     if (q_input_len <= q8_k_activation_stack_max_bytes) {
         var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
         const q_input = q_input_buf[0..q_input_len];
@@ -26935,7 +27257,7 @@ fn linearNoBiasQ6KPreparedQ8KActivationWithWorkspace(
     try quantizeQ8_KActivationRowsDispatch(io, input, q_input, rows, in_dim, row_blocks);
     noteNativeQuantPhase(.q8k_activation_quant, quant_start);
     try linearQ6KPreparedQ8KActivationDispatch(io, q_input, prepared_blocks, panel_blocks, panel8_blocks, panel16_blocks, output, rows, in_dim, out_dim);
-    // quant-kernel-codegen:end CPU activation linearNoBiasQ6KPreparedQ8KActivation pipeline 1
+    // tile-codegen:end quant_cpu.activation_linearNoBiasQ6KPreparedQ8KActivation_pipeline_1 family
 }
 
 fn linearQ6KPreparedQ8KActivationDispatch(
@@ -26970,6 +27292,438 @@ fn linearNoBiasQ4Q5KPreparedQ8KActivation(
     known: gguf_tensor_types.KnownTensorType,
 ) !void {
     return linearNoBiasQ4Q5KPreparedQ8KActivationWithWorkspace(allocator, io, input, prepared_blocks, panel_blocks, panel8_blocks, panel16_blocks, bias, output, rows, in_dim, out_dim, known, null);
+}
+
+// CPU K-quant x q8_K projections that read the GGUF blocks (Q4_K: 144 bytes,
+// Q6_K: 210 bytes per 256 weights) and need no prepared copy. Each output
+// element takes llama.cpp's per-block program: the sub-block integer dots
+// are exact, the scaled sums stay integer, and the block folds into the F32
+// accumulator in block order (Q4_K: acc = fma(-(dx * dmin), summ, acc) then
+// acc = fma(dx * d, sumi, acc); Q6_K: acc = fma(dx * d, sumi, acc)). The
+// one-row form (dotprod) and the row-pair form (SMMLA, 2 x 8 by 8 x 2 int8)
+// compute each element with the same operations, so a row gives the same
+// bits whatever the row count or column split.
+const k_raw_q8_block_bytes: usize = 292;
+/// Output columns per work item: four SMMLA column pairs.
+const k_raw_panel_cols: usize = 8;
+/// Weight blocks widened per operand group in the row-pair form.
+const k_raw_group_blocks: usize = 8;
+
+inline fn kRawDot16(acc: I32x4, x: U8x16, w: U8x16) I32x4 {
+    if (comptime native_aarch64_dotprod) return aarch64Sdot16(acc, x, w);
+    const xi: @Vector(16, i32) = @as(@Vector(16, i8), @bitCast(x));
+    const wi: @Vector(16, i32) = @as(@Vector(16, i8), @bitCast(w));
+    const p = xi * wi;
+    return acc + @shuffle(i32, p, undefined, [4]i32{ 0, 1, 2, 3 }) + @shuffle(i32, p, undefined, [4]i32{ 4, 5, 6, 7 }) +
+        @shuffle(i32, p, undefined, [4]i32{ 8, 9, 10, 11 }) + @shuffle(i32, p, undefined, [4]i32{ 12, 13, 14, 15 });
+}
+
+/// The two row operands of SMMLA for values `at..at+16` of a row pair:
+/// [r0 k0..8 | r1 k0..8] and [r0 k8..16 | r1 k8..16].
+inline fn kRawRowPair(xb0: *const [292]u8, xb1: *const [292]u8, comptime at: usize) [2]U8x16 {
+    const lo: U8x16 = xb0[4 + at ..][0..16].*;
+    const hi: U8x16 = xb1[4 + at ..][0..16].*;
+    return .{ interleaveHalves(true, lo, hi), interleaveHalves(false, lo, hi) };
+}
+
+inline fn kRawQ8Bsum(x: *const [292]u8, comptime group16: usize) i32 {
+    return std.mem.readInt(i16, x[260 + 2 * group16 ..][0..2], .little);
+}
+
+const Q4KRawFormat = Q4Q5KRawFormat(false);
+const Q5KRawFormat = Q4Q5KRawFormat(true);
+
+/// Q4_K (144 bytes) and Q5_K (176 bytes) share the six-bit scales and
+/// minimums and the per-block program; Q5_K adds a fifth bit per value from
+/// `qh` (bit `s` of byte `l` for value `l` of sub-block `s`), as llama.cpp's
+/// dequantize_row_q5_K.
+fn Q4Q5KRawFormat(comptime high_bit: bool) type {
+    return struct {
+        const block_bytes: usize = if (high_bit) 176 else 144;
+        const qs_offset: usize = if (high_bit) 48 else 16;
+        const ScaleMins = struct { sc: [8]i32, m: [8]i32 };
+
+        /// The six-bit sub-block scales and minimums (llama.cpp's get_scale_min_k4).
+        inline fn scaleMins(scales: *const [12]u8) ScaleMins {
+            var out: ScaleMins = undefined;
+            inline for (0..4) |j| {
+                out.sc[j] = scales[j] & 63;
+                out.m[j] = scales[j + 4] & 63;
+            }
+            inline for (4..8) |j| {
+                out.sc[j] = @as(i32, scales[j + 4] & 0x0f) | (@as(i32, scales[j - 4] >> 6) << 4);
+                out.m[j] = @as(i32, scales[j + 4] >> 4) | (@as(i32, scales[j] >> 6) << 4);
+            }
+            return out;
+        }
+
+        /// The 16 values of 32-value sub-block `s` starting at value `half * 16`.
+        inline fn values(block: *const [block_bytes]u8, comptime s: usize, comptime half: usize) U8x16 {
+            const qs: U8x16 = block[qs_offset + (s / 2) * 32 + half * 16 ..][0..16].*;
+            const low = if (s % 2 == 0) qs & @as(U8x16, @splat(0x0f)) else qs >> @as(@Vector(16, u3), @splat(4));
+            if (comptime !high_bit) return low;
+            const qh: U8x16 = block[16 + half * 16 ..][0..16].*;
+            return low | (((qh >> @as(@Vector(16, u3), @splat(@as(u3, s)))) & @as(U8x16, @splat(1))) << @as(@Vector(16, u3), @splat(4)));
+        }
+
+        inline fn bsum32(x: *const [292]u8, comptime s: usize) i32 {
+            return kRawQ8Bsum(x, 2 * s) + kRawQ8Bsum(x, 2 * s + 1);
+        }
+
+        inline fn fold(acc: f32, block: *const [block_bytes]u8, x: *const [292]u8) f32 {
+            const sm = scaleMins(block[4..16]);
+            // Scaled sub-block dots stay in lanes and reduce once per block:
+            // integer sums, so the same value as a reduction per sub-block.
+            var scaled: I32x4 = @splat(0);
+            var summ: i32 = 0;
+            inline for (0..8) |s| {
+                var dot: I32x4 = @splat(0);
+                inline for (0..2) |half| dot = kRawDot16(dot, x[4 + s * 32 + half * 16 ..][0..16].*, values(block, s, half));
+                scaled += dot * @as(I32x4, @splat(sm.sc[s]));
+                summ += sm.m[s] * bsum32(x, s);
+            }
+            const sumi = @reduce(.Add, scaled);
+            const dx = readF32Le(x[0..4]);
+            const folded = @mulAdd(f32, -(dx * decodeFp16Le(block[2], block[3])), @floatFromInt(summ), acc);
+            return @mulAdd(f32, dx * decodeFp16Le(block[0], block[1]), @floatFromInt(sumi), folded);
+        }
+
+        /// One column pair's operands for one block: chunks
+        /// [c k8j..8j+8 | c+1 k8j..8j+8], scales and minimums as [c, c+1, c, c+1].
+        const Pair = struct {
+            w: [8][4]U8x16,
+            sc: [8]I32x4,
+            m: [8]I32x4,
+            d: F32x4,
+            dmin: F32x4,
+        };
+
+        fn buildPair(dst: *Pair, b0: *const [block_bytes]u8, b1: *const [block_bytes]u8) void {
+            const s0 = scaleMins(b0[4..16]);
+            const s1 = scaleMins(b1[4..16]);
+            inline for (0..8) |s| {
+                inline for (0..2) |half| {
+                    const v0 = values(b0, s, half);
+                    const v1 = values(b1, s, half);
+                    dst.w[s][half * 2] = interleaveHalves(true, v0, v1);
+                    dst.w[s][half * 2 + 1] = interleaveHalves(false, v0, v1);
+                }
+                dst.sc[s] = .{ s0.sc[s], s1.sc[s], s0.sc[s], s1.sc[s] };
+                dst.m[s] = .{ s0.m[s], s1.m[s], s0.m[s], s1.m[s] };
+            }
+            const d0 = decodeFp16Le(b0[0], b0[1]);
+            const d1 = decodeFp16Le(b1[0], b1[1]);
+            const m0 = decodeFp16Le(b0[2], b0[3]);
+            const m1 = decodeFp16Le(b1[2], b1[3]);
+            dst.d = .{ d0, d1, d0, d1 };
+            dst.dmin = .{ m0, m1, m0, m1 };
+        }
+
+        /// Several column pairs against one row pair's block.
+        inline fn foldPairs(comptime pairs: usize, acc: *[pairs]F32x4, ops_: *const [pairs]Pair, xb0: *const [292]u8, xb1: *const [292]u8) void {
+            var sumi: [pairs]I32x4 = @splat(@splat(0));
+            var summ: [pairs]I32x4 = @splat(@splat(0));
+            inline for (0..8) |s| {
+                const a0 = kRawRowPair(xb0, xb1, s * 32);
+                const a1 = kRawRowPair(xb0, xb1, s * 32 + 16);
+                const a = [4]U8x16{ a0[0], a0[1], a1[0], a1[1] };
+                const b0s = bsum32(xb0, s);
+                const b1s = bsum32(xb1, s);
+                const bs: I32x4 = .{ b0s, b0s, b1s, b1s };
+                inline for (0..pairs) |p| {
+                    var dot: I32x4 = @splat(0);
+                    inline for (0..4) |k| dot = aarch64Smmla(dot, a[k], ops_[p].w[s][k]);
+                    sumi[p] += ops_[p].sc[s] * dot;
+                    summ[p] += ops_[p].m[s] * bs;
+                }
+            }
+            const dx0 = readF32Le(xb0[0..4]);
+            const dx1 = readF32Le(xb1[0..4]);
+            const dx: F32x4 = .{ dx0, dx0, dx1, dx1 };
+            inline for (0..pairs) |p| {
+                const folded = @mulAdd(F32x4, -(dx * ops_[p].dmin), @floatFromInt(summ[p]), acc[p]);
+                acc[p] = @mulAdd(F32x4, dx * ops_[p].d, @floatFromInt(sumi[p]), folded);
+            }
+        }
+    };
+}
+
+const Q6KRawFormat = struct {
+    const block_bytes: usize = 210;
+
+    /// The 16 signed values (q - 32) of 16-value sub-block `j`.
+    inline fn values(block: *const [210]u8, comptime j: usize) U8x16 {
+        // Sub-block j covers values 16j..16j+16: half n = j / 8 of 128,
+        // quarter q = (j % 8) / 2 of 32, and lanes l0 = (j % 2) * 16.
+        const n = j / 8;
+        const q = (j % 8) / 2;
+        const l0 = (j % 2) * 16;
+        const ql: U8x16 = block[n * 64 + (q % 2) * 32 + l0 ..][0..16].*;
+        const qh: U8x16 = block[128 + n * 32 + l0 ..][0..16].*;
+        const low = if (q < 2) ql & @as(U8x16, @splat(0x0f)) else ql >> @as(@Vector(16, u3), @splat(4));
+        const high = (qh >> @as(@Vector(16, u3), @splat(@intCast(2 * q)))) & @as(U8x16, @splat(3));
+        return (low | (high << @as(@Vector(16, u3), @splat(4)))) -% @as(U8x16, @splat(32));
+    }
+
+    inline fn scale(block: *const [210]u8, comptime j: usize) i32 {
+        // ql/qh order puts sub-block j's scale at n * 8 + (j % 2) + 2 * q.
+        const n = j / 8;
+        const q = (j % 8) / 2;
+        return @as(i8, @bitCast(block[192 + n * 8 + (j % 2) + 2 * q]));
+    }
+
+    inline fn fold(acc: f32, block: *const [210]u8, x: *const [292]u8) f32 {
+        // Scaled sub-block dots stay in lanes and reduce once per block
+        // (integer sums: the same value as a reduction per sub-block).
+        var scaled: I32x4 = @splat(0);
+        inline for (0..16) |j| {
+            const dot = kRawDot16(@splat(0), x[4 + j * 16 ..][0..16].*, values(block, j));
+            scaled += dot * @as(I32x4, @splat(scale(block, j)));
+        }
+        const sumi = @reduce(.Add, scaled);
+        const dx = readF32Le(x[0..4]);
+        return @mulAdd(f32, dx * decodeFp16Le(block[208], block[209]), @floatFromInt(sumi), acc);
+    }
+
+    const Pair = struct {
+        w: [16][2]U8x16,
+        sc: [16]I32x4,
+        d: F32x4,
+    };
+
+    fn buildPair(dst: *Pair, b0: *const [210]u8, b1: *const [210]u8) void {
+        inline for (0..16) |j| {
+            const v0 = values(b0, j);
+            const v1 = values(b1, j);
+            dst.w[j] = .{ interleaveHalves(true, v0, v1), interleaveHalves(false, v0, v1) };
+            dst.sc[j] = .{ scale(b0, j), scale(b1, j), scale(b0, j), scale(b1, j) };
+        }
+        const d0 = decodeFp16Le(b0[208], b0[209]);
+        const d1 = decodeFp16Le(b1[208], b1[209]);
+        dst.d = .{ d0, d1, d0, d1 };
+    }
+
+    inline fn foldPairs(comptime pairs: usize, acc: *[pairs]F32x4, ops_: *const [pairs]Pair, xb0: *const [292]u8, xb1: *const [292]u8) void {
+        var sumi: [pairs]I32x4 = @splat(@splat(0));
+        inline for (0..16) |j| {
+            const a = kRawRowPair(xb0, xb1, j * 16);
+            inline for (0..pairs) |p| {
+                var dot: I32x4 = @splat(0);
+                dot = aarch64Smmla(dot, a[0], ops_[p].w[j][0]);
+                dot = aarch64Smmla(dot, a[1], ops_[p].w[j][1]);
+                sumi[p] += ops_[p].sc[j] * dot;
+            }
+        }
+        const dx0 = readF32Le(xb0[0..4]);
+        const dx1 = readF32Le(xb1[0..4]);
+        const dx: F32x4 = .{ dx0, dx0, dx1, dx1 };
+        inline for (0..pairs) |p| acc[p] = @mulAdd(F32x4, dx * ops_[p].d, @floatFromInt(sumi[p]), acc[p]);
+    }
+};
+
+fn KRawQ8K(comptime F: type) type {
+    return struct {
+        const bb = F.block_bytes;
+
+        /// Every row of columns `first..end`, one row at a time.
+        fn columns(q_input: []const u8, raw: []const u8, output: []f32, rows: usize, row_blocks: usize, out_dim: usize, first: usize, end: usize) void {
+            const row_bytes = row_blocks * bb;
+            const x_bytes = row_blocks * k_raw_q8_block_bytes;
+            for (0..rows) |r| {
+                const x_row = q_input[r * x_bytes ..][0..x_bytes];
+                var o = first;
+                // Two columns at once: independent chains in flight, each
+                // column's arithmetic unchanged.
+                while (o + 2 <= end) : (o += 2) {
+                    const w0 = raw[o * row_bytes ..][0..row_bytes];
+                    const w1 = raw[(o + 1) * row_bytes ..][0..row_bytes];
+                    var acc0: f32 = 0;
+                    var acc1: f32 = 0;
+                    for (0..row_blocks) |b| {
+                        const xb = x_row[b * k_raw_q8_block_bytes ..][0..k_raw_q8_block_bytes];
+                        acc0 = F.fold(acc0, w0[b * bb ..][0..bb], xb);
+                        acc1 = F.fold(acc1, w1[b * bb ..][0..bb], xb);
+                    }
+                    output[r * out_dim + o] = acc0;
+                    output[r * out_dim + o + 1] = acc1;
+                }
+                while (o < end) : (o += 1) {
+                    const w_row = raw[o * row_bytes ..][0..row_bytes];
+                    var acc: f32 = 0;
+                    for (0..row_blocks) |b| acc = F.fold(acc, w_row[b * bb ..][0..bb], x_row[b * k_raw_q8_block_bytes ..][0..k_raw_q8_block_bytes]);
+                    output[r * out_dim + o] = acc;
+                }
+            }
+        }
+
+        /// Rows in pairs against one eight-column panel with SMMLA; an
+        /// unpaired last row pairs with itself.
+        fn panelRows(q_input: []const u8, raw: []const u8, output: []f32, rows: usize, row_blocks: usize, out_dim: usize, o: usize) void {
+            const row_bytes = row_blocks * bb;
+            const x_bytes = row_blocks * k_raw_q8_block_bytes;
+            const pairs = k_raw_panel_cols / 2;
+            var operands: [k_raw_group_blocks][pairs]F.Pair = undefined;
+            var g: usize = 0;
+            while (g < row_blocks) : (g += k_raw_group_blocks) {
+                const group = @min(k_raw_group_blocks, row_blocks - g);
+                for (0..group) |gb| inline for (0..pairs) |p| {
+                    const b = g + gb;
+                    F.buildPair(&operands[gb][p], raw[(o + 2 * p) * row_bytes + b * bb ..][0..bb], raw[(o + 2 * p + 1) * row_bytes + b * bb ..][0..bb]);
+                };
+                var r: usize = 0;
+                while (r < rows) : (r += 2) {
+                    // An unpaired last row pairs with itself: a row's bits
+                    // are the same at every row count, and the pair form
+                    // reuses the widened operands where the one-row form
+                    // read the blocks again.
+                    const paired = r + 1 < rows;
+                    const r1 = if (paired) r + 1 else r;
+                    const x0 = q_input[r * x_bytes ..][0..x_bytes];
+                    const x1 = q_input[r1 * x_bytes ..][0..x_bytes];
+                    const out0 = output[r * out_dim + o ..][0..k_raw_panel_cols];
+                    const out1 = output[r1 * out_dim + o ..][0..k_raw_panel_cols];
+                    var acc: [pairs]F32x4 = undefined;
+                    inline for (0..pairs) |p| acc[p] = if (g == 0) @splat(0) else .{ out0[2 * p], out0[2 * p + 1], out1[2 * p], out1[2 * p + 1] };
+                    for (0..group) |gb| {
+                        const b = g + gb;
+                        F.foldPairs(pairs, &acc, &operands[gb], x0[b * k_raw_q8_block_bytes ..][0..k_raw_q8_block_bytes], x1[b * k_raw_q8_block_bytes ..][0..k_raw_q8_block_bytes]);
+                    }
+                    inline for (0..pairs) |p| {
+                        out0[2 * p] = acc[p][0];
+                        out0[2 * p + 1] = acc[p][1];
+                        if (paired) {
+                            out1[2 * p] = acc[p][2];
+                            out1[2 * p + 1] = acc[p][3];
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Columns `first..end` of every row: whole eight-column panels in
+        /// row pairs on i8mm hosts, the rest one row at a time.
+        fn range(q_input: []const u8, raw: []const u8, output: []f32, rows: usize, row_blocks: usize, out_dim: usize, first: usize, end: usize) void {
+            var o = first;
+            if (comptime native_aarch64_i8mm) {
+                if (rows >= 2) while (o + k_raw_panel_cols <= end) : (o += k_raw_panel_cols) {
+                    panelRows(q_input, raw, output, rows, row_blocks, out_dim, o);
+                };
+            }
+            if (o < end) columns(q_input, raw, output, rows, row_blocks, out_dim, o, end);
+        }
+
+        /// Q8_K activation rows (already quantized) against the GGUF blocks.
+        /// Workers claim eight-column panels from a shared counter, so P-
+        /// and E-cores finish together.
+        fn dispatch(io: ?std.Io, q_input: []const u8, raw: []const u8, output: []f32, rows: usize, in_dim: usize, out_dim: usize) !void {
+            const row_blocks = in_dim / 256;
+            std.debug.assert(raw.len == out_dim * row_blocks * bb);
+            std.debug.assert(q_input.len == rows * row_blocks * k_raw_q8_block_bytes);
+            const panels = out_dim / k_raw_panel_cols;
+            const work = rows * out_dim * row_blocks;
+            const max_workers: usize = @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), max_q4_k_parallel_workers);
+            const workers: usize = if (quantParallelEnabled() and work >= 4096 and panels >= 2) @min(max_workers, panels) else 1;
+            if (workers <= 1) return range(q_input, raw, output, rows, row_blocks, out_dim, 0, out_dim);
+            const Shared = struct {
+                q_input: []const u8,
+                raw: []const u8,
+                output: []f32,
+                rows: usize,
+                row_blocks: usize,
+                out_dim: usize,
+                panels: usize,
+                step: usize,
+                next: std.atomic.Value(usize) = .init(0),
+            };
+            const Worker = struct {
+                shared: *Shared,
+                err: ?anyerror = null,
+                fn job(ctx: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(ctx));
+                    const s = self.shared;
+                    while (true) {
+                        const i = s.next.fetchAdd(s.step, .monotonic);
+                        if (i >= s.panels) break;
+                        const last = @min(s.panels, i + s.step);
+                        const end = if (last == s.panels) s.out_dim else last * k_raw_panel_cols;
+                        range(s.q_input, s.raw, s.output, s.rows, s.row_blocks, s.out_dim, i * k_raw_panel_cols, end);
+                    }
+                }
+            };
+            // Claims of a few panels each: about eight per worker.
+            var shared = Shared{ .q_input = q_input, .raw = raw, .output = output, .rows = rows, .row_blocks = row_blocks, .out_dim = out_dim, .panels = panels, .step = @max(1, panels / (workers * 8)) };
+            var contexts: [max_q4_k_parallel_workers]Worker = undefined;
+            var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
+            for (contexts[0..workers], jobs[0..workers]) |*ctx, *job| {
+                ctx.* = .{ .shared = &shared };
+                job.* = .{ .fn_ptr = Worker.job, .ctx = ctx };
+            }
+            try dispatchAndCheckQuantWorkers(io, jobs[0..workers], contexts[0..workers]);
+        }
+    };
+}
+
+/// F32 activation rows quantized to Q8_K once, as llama.cpp does, then the
+/// GGUF-block program for each projection sharing them.
+fn linearNoBiasKRawQ8KActivation(comptime F: type, allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, raws: []const []const u8, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize, activation_workspace: ?[]u8) !void {
+    if (in_dim % 256 != 0) return error.InvalidQuantizedLinearShape;
+    const row_blocks = in_dim / 256;
+    for (raws) |raw| if (raw.len != out_dim * row_blocks * F.block_bytes) return error.InvalidQuantizedDataSize;
+    const q_input_len = rows * row_blocks * k_raw_q8_block_bytes;
+    var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
+    var owned: ?[]u8 = null;
+    defer if (owned) |bytes| allocator.free(bytes);
+    const q_input = if (activation_workspace) |scratch| scratch: {
+        if (scratch.len != q_input_len) return error.InvalidAssignedHostWorkspace;
+        break :scratch scratch;
+    } else if (q_input_len <= q8_k_activation_stack_max_bytes) q_input_buf[0..q_input_len] else heap: {
+        owned = try allocator.alloc(u8, q_input_len);
+        break :heap owned.?;
+    };
+    const quant_start = nativeQuantPhaseStart();
+    try quantizeQ8_KActivationRowsDispatch(io, input, q_input, rows, in_dim, row_blocks);
+    noteNativeQuantPhase(.q8k_activation_quant, quant_start);
+    const compute_start = nativeQuantPhaseStart();
+    for (raws, outputs) |raw, output| try KRawQ8K(F).dispatch(io, q_input, raw, output, rows, in_dim, out_dim);
+    noteNativeQuantPhase(.q4q5_q8k_compute, compute_start);
+}
+
+fn linearNoBiasQ4KRawQ8KActivation(allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, raws: []const []const u8, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize, activation_workspace: ?[]u8) !void {
+    return linearNoBiasKRawQ8KActivation(Q4KRawFormat, allocator, io, input, raws, outputs, rows, in_dim, out_dim, activation_workspace);
+}
+
+fn linearNoBiasQ6KRawQ8KActivation(allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, raws: []const []const u8, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize, activation_workspace: ?[]u8) !void {
+    return linearNoBiasKRawQ8KActivation(Q6KRawFormat, allocator, io, input, raws, outputs, rows, in_dim, out_dim, activation_workspace);
+}
+
+/// ARM Q4_K, Q5_K and Q6_K projections read the GGUF blocks: any row count, no
+/// packed experts, the automatic activation policy.
+fn useKRawQ8K(storage: *const QuantizedStorage, policy: QuantizedActivationPolicy, rows: usize, in_dim: usize, out_dim: usize) bool {
+    if (policy != .automatic or !kReadsGgufBlocks(storage)) return false;
+    if (storage.shape.len != 2 or storage.shape[0] != out_dim or storage.shape[1] != in_dim) return false;
+    const block_bytes: usize = if (storage.tensor_type.eql(.{ .known = .Q4_K })) Q4KRawFormat.block_bytes else if (storage.tensor_type.eql(.{ .known = .Q5_K })) Q5KRawFormat.block_bytes else Q6KRawFormat.block_bytes;
+    return rows > 0 and in_dim % 256 == 0 and storage.raw_bytes.len == out_dim * (in_dim / 256) * block_bytes;
+}
+
+/// Projections of one format sharing their activation rows (`useKRawQ8K`).
+fn linearNoBiasKRawQ8KRoute(allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, storages: []const *const QuantizedStorage, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize, activation_workspace: ?[]u8) !void {
+    var raws: [3][]const u8 = undefined;
+    for (storages, 0..) |storage, i| raws[i] = storage.raw_bytes;
+    const q6 = storages[0].tensor_type.eql(.{ .known = .Q6_K });
+    if (q6) {
+        try linearNoBiasQ6KRawQ8KActivation(allocator, io, input, raws[0..storages.len], outputs, rows, in_dim, out_dim, activation_workspace);
+        @import("../execution/runtime_observation.zig").nativeDispatchFamily(@as(enum { q6_k_q8k_activation }, .q6_k_q8k_activation), .successful_return);
+        return;
+    }
+    if (storages[0].tensor_type.eql(.{ .known = .Q5_K }))
+        try linearNoBiasKRawQ8KActivation(Q5KRawFormat, allocator, io, input, raws[0..storages.len], outputs, rows, in_dim, out_dim, activation_workspace)
+    else
+        try linearNoBiasQ4KRawQ8KActivation(allocator, io, input, raws[0..storages.len], outputs, rows, in_dim, out_dim, activation_workspace);
+    noteNativeQuantOuterDispatch(switch (storages.len) {
+        1 => .q4_q5_k_q8k_activation,
+        2 => .q4_q5_k_q8k_activation_pair,
+        else => .q4_q5_k_q8k_activation_triple,
+    }, .successful_return);
 }
 
 fn linearNoBiasQ4Q5KPreparedQ8KActivationWithWorkspace(
@@ -27008,7 +27762,7 @@ fn linearNoBiasQ4Q5KPreparedQ8KActivationWithWorkspace(
         try runPreparedKBlockSingleActivation(io, input, scratch, prepared_blocks, panel_blocks, panel8_blocks, panel16_blocks, bias, output, rows, in_dim, out_dim, known, q_input_len > q8_k_activation_stack_max_bytes);
         return;
     }
-    // quant-kernel-codegen:begin CPU activation linearNoBiasQ4Q5KPreparedQ8KActivation pipeline 1
+    // tile-codegen:begin quant_cpu.activation_linearNoBiasQ4Q5KPreparedQ8KActivation_pipeline_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     if (q_input_len <= q8_k_activation_stack_max_bytes) {
         var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
         const q_input = q_input_buf[0..q_input_len];
@@ -27020,7 +27774,7 @@ fn linearNoBiasQ4Q5KPreparedQ8KActivationWithWorkspace(
     defer allocator.free(q_input);
     noteNativeQuantPhase(.q8k_activation_alloc, alloc_start);
     try runPreparedKBlockSingleActivation(io, input, q_input, prepared_blocks, panel_blocks, panel8_blocks, panel16_blocks, bias, output, rows, in_dim, out_dim, known, true);
-    // quant-kernel-codegen:end CPU activation linearNoBiasQ4Q5KPreparedQ8KActivation pipeline 1
+    // tile-codegen:end quant_cpu.activation_linearNoBiasQ4Q5KPreparedQ8KActivation_pipeline_1 family
 }
 
 fn runPreparedKBlockSingleActivation(io: ?std.Io, input: []const f32, q_input: []u8, prepared_blocks: []const u8, panel_blocks: ?[]const u8, panel8_blocks: ?[]const u8, panel16_blocks: ?[]const u8, bias: ?[]const f32, output: []f32, rows: usize, in_dim: usize, out_dim: usize, known: gguf_tensor_types.KnownTensorType, dispatch_pack: bool) !void {
@@ -27059,7 +27813,7 @@ fn linearQ4Q5KPreparedQ8KActivationDispatch(
     linearQ4Q5KPreparedQ8KActivationRange(q_input, prepared_blocks, panel_blocks, panel8_blocks, panel16_blocks, bias, output, rows, in_dim, out_dim, 0, out_dim, known);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearKPreparedQ8KActivationPairParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearKPreparedQ8KActivationPairParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearKPreparedQ8KActivationPairParallel(
     q6: bool,
     io: ?std.Io,
@@ -27156,7 +27910,7 @@ fn linearKPreparedQ8KActivationPairParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearKPreparedQ8KActivationPairParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearKPreparedQ8KActivationPairParallel family
 
 fn linearKPreparedQ8KActivationPairDispatch(
     q6: bool,
@@ -27203,7 +27957,7 @@ fn linearKPreparedQ8KActivationPairDispatch(
     kPreparedQ8KActivationApply(q6, q_input, prepared_blocks_b, panel_blocks_b, panel8_blocks_b, panel16_blocks_b, output_b, rows, in_dim, out_dim, 0, out_dim, known);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearKPreparedQ8KActivationTripleParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearKPreparedQ8KActivationTripleParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearKPreparedQ8KActivationTripleParallel(
     q6: bool,
     io: ?std.Io,
@@ -27340,7 +28094,7 @@ fn linearKPreparedQ8KActivationTripleParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearKPreparedQ8KActivationTripleParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearKPreparedQ8KActivationTripleParallel family
 
 fn linearKPreparedQ8KActivationTripleDispatch(
     q6: bool,
@@ -27439,23 +28193,80 @@ inline fn preparedLegacyValues(block: []const u8) *const [32]u8 {
     return block[prepared_legacy_values_offset..][0..prepared_legacy_values_bytes];
 }
 
+/// Where the legacy activation tiles (`quant_cpu.legacy_*`) read their
+/// weight blocks. `prepared` is the 40-byte int8 copy (F32 scale, F32
+/// minimum, 32 int8 values) that Q4_1/Q5_0/Q5_1 build. Q4_0 reads its
+/// GGUF blocks in its own family (`Q4_0Raw`, `Q4_0RawLegacyBlocks`).
+const LegacyWeightBlocks = enum(u8) {
+    prepared,
+
+    fn Layout(comptime self: LegacyWeightBlocks) type {
+        return switch (self) {
+            .prepared => PreparedLegacyBlocks,
+        };
+    }
+
+    fn blockBytes(self: LegacyWeightBlocks) usize {
+        return switch (self) {
+            inline else => |tag| tag.Layout().block_bytes,
+        };
+    }
+};
+
+const PreparedLegacyBlocks = struct {
+    const block_bytes = prepared_legacy_block_bytes;
+    inline fn values(block: []const u8) [32]u8 {
+        return preparedLegacyValues(block).*;
+    }
+    inline fn scale(block: []const u8) f32 {
+        return preparedLegacyScale(block);
+    }
+    inline fn min(block: []const u8) f32 {
+        return preparedLegacyMin(block);
+    }
+};
+
+const Q4_0RawLegacyBlocks = struct {
+    const block_bytes = 18;
+    /// Element `i` is `qs[i] & 15`, element `i + 16` is `qs[i] >> 4`, each
+    /// minus 8: `writePreparedLegacyBlock`'s values for Q4_0.
+    inline fn values(block: []const u8) [32]u8 {
+        const packed_bits: U8x16 = block[2..18].*;
+        const low: U8x16 = (packed_bits & @as(U8x16, @splat(0x0f))) -% @as(U8x16, @splat(8));
+        const high: U8x16 = (packed_bits >> @as(@Vector(16, u3), @splat(4))) -% @as(U8x16, @splat(8));
+        return @bitCast(std.simd.join(low, high));
+    }
+    inline fn scale(block: []const u8) f32 {
+        return decodeFp16Le(block[0], block[1]);
+    }
+    /// The prepared copy stores Q4_0's minimum as +0.0; the tiles keep the
+    /// same `min * sum` term so every association matches.
+    inline fn min(block: []const u8) f32 {
+        _ = block;
+        return 0.0;
+    }
+};
+
 fn validatePreparedLegacyActivationBlocks(
     prepared_blocks: []const u8,
     prepared_panel_blocks: ?[]const u8,
     in_dim: usize,
     out_dim: usize,
+    legacy_blocks: LegacyWeightBlocks,
 ) !usize {
     const values_per_block: usize = 32;
     if (in_dim % values_per_block != 0) return error.InvalidQuantizedLinearShape;
     const row_blocks = in_dim / values_per_block;
-    if (prepared_blocks.len != out_dim * row_blocks * prepared_legacy_block_bytes) return error.InvalidQuantizedDataSize;
+    if (prepared_blocks.len != out_dim * row_blocks * legacy_blocks.blockBytes()) return error.InvalidQuantizedDataSize;
     if (prepared_panel_blocks) |blocks| {
+        if (legacy_blocks != .prepared) return error.InvalidQuantizedDataSize;
         if (blocks.len != preparedLegacyPanelByteSize(out_dim, row_blocks)) return error.InvalidQuantizedDataSize;
     }
     return row_blocks;
 }
 
-inline fn preparedLegacyPanelBlock(
+inline fn legacyPanelBlock(
+    comptime Blocks: type,
     panel_blocks: ?[]const u8,
     prepared_blocks: []const u8,
     row_blocks: usize,
@@ -27466,23 +28277,25 @@ inline fn preparedLegacyPanelBlock(
 ) []const u8 {
     if (panel_blocks) |panel| {
         const panel_idx = out_col / prepared_q8_0_panel_nr;
-        const panel_base = (panel_idx * row_blocks + block_idx) * prepared_q8_0_panel_nr * prepared_legacy_block_bytes;
-        return panel[panel_base + lane * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+        const panel_base = (panel_idx * row_blocks + block_idx) * prepared_q8_0_panel_nr * Blocks.block_bytes;
+        return panel[panel_base + lane * Blocks.block_bytes ..][0..Blocks.block_bytes];
     }
-    return prepared_blocks[(out_col + lane) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+    return prepared_blocks[(out_col + lane) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
 }
 
-inline fn dotLegacyPreparedQ8_0Block(
+inline fn dotLegacyQ8_0Block(
+    comptime Blocks: type,
     qx: *const [32]u8,
     input_scale: f32,
     input_sum_f: f32,
     prepared_block: []const u8,
 ) f32 {
-    const dot = dotI8I8Block(qx, preparedLegacyValues(prepared_block));
-    return input_scale * (preparedLegacyScale(prepared_block) * @as(f32, @floatFromInt(dot)) + preparedLegacyMin(prepared_block) * input_sum_f);
+    const dot = dotI8I8Block(qx, &Blocks.values(prepared_block));
+    return input_scale * (Blocks.scale(prepared_block) * @as(f32, @floatFromInt(dot)) + Blocks.min(prepared_block) * input_sum_f);
 }
 
-inline fn addLegacyPreparedQ8_0Block4MR4(
+inline fn addLegacyQ8_0Block4MR4(
+    comptime Blocks: type,
     qx0: *const [32]u8,
     qx1: *const [32]u8,
     qx2: *const [32]u8,
@@ -27495,18 +28308,18 @@ inline fn addLegacyPreparedQ8_0Block4MR4(
     w3: []const u8,
     acc: *[4][4]f32,
 ) void {
-    const dots = dotI8I8Block4MR4(qx0, qx1, qx2, qx3, preparedLegacyValues(w0), preparedLegacyValues(w1), preparedLegacyValues(w2), preparedLegacyValues(w3));
+    const dots = dotI8I8Block4MR4(qx0, qx1, qx2, qx3, &Blocks.values(w0), &Blocks.values(w1), &Blocks.values(w2), &Blocks.values(w3));
     const weight_scales = [_]f32{
-        preparedLegacyScale(w0),
-        preparedLegacyScale(w1),
-        preparedLegacyScale(w2),
-        preparedLegacyScale(w3),
+        Blocks.scale(w0),
+        Blocks.scale(w1),
+        Blocks.scale(w2),
+        Blocks.scale(w3),
     };
     const weight_mins = [_]f32{
-        preparedLegacyMin(w0),
-        preparedLegacyMin(w1),
-        preparedLegacyMin(w2),
-        preparedLegacyMin(w3),
+        Blocks.min(w0),
+        Blocks.min(w1),
+        Blocks.min(w2),
+        Blocks.min(w3),
     };
     inline for (0..4) |rr| {
         inline for (0..4) |cc| {
@@ -27532,12 +28345,13 @@ inline fn legacyPreparedActivationGroupedApply(
     out_start: usize,
     out_end: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) void {
     if (projection_count == 2) {
-        legacyPreparedActivationPairApply(q_values, input_scales, input_sums, prepared_blocks[0], prepared_panels[0], prepared_blocks[1], prepared_panels[1], outputs[0], outputs[1], rows, in_dim, out_dim, out_start, out_end, use_mr4);
+        legacyPreparedActivationPairApply(q_values, input_scales, input_sums, prepared_blocks[0], prepared_panels[0], prepared_blocks[1], prepared_panels[1], outputs[0], outputs[1], rows, in_dim, out_dim, out_start, out_end, use_mr4, legacy_blocks);
     } else {
         comptime std.debug.assert(projection_count == 3);
-        legacyPreparedActivationTripleApply(q_values, input_scales, input_sums, prepared_blocks[0], prepared_panels[0], prepared_blocks[1], prepared_panels[1], prepared_blocks[2], prepared_panels[2], biases[0], biases[1], biases[2], outputs[0], outputs[1], outputs[2], rows, in_dim, out_dim, out_start, out_end, use_mr4);
+        legacyPreparedActivationTripleApply(q_values, input_scales, input_sums, prepared_blocks[0], prepared_panels[0], prepared_blocks[1], prepared_panels[1], prepared_blocks[2], prepared_panels[2], biases[0], biases[1], biases[2], outputs[0], outputs[1], outputs[2], rows, in_dim, out_dim, out_start, out_end, use_mr4, legacy_blocks);
     }
 }
 
@@ -27557,8 +28371,11 @@ fn legacyPreparedActivationPairApply(
     out_start: usize,
     out_end: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) void {
-    legacyPreparedActivationGroupedLoop(2, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b }, .{ null, null }, .{ output_a, output_b }, rows, in_dim, out_dim, out_start, out_end, use_mr4);
+    switch (legacy_blocks) {
+        inline else => |tag| legacyPreparedActivationGroupedLoop(tag.Layout(), 2, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b }, .{ null, null }, .{ output_a, output_b }, rows, in_dim, out_dim, out_start, out_end, use_mr4),
+    }
 }
 
 fn legacyPreparedActivationTripleApply(
@@ -27583,11 +28400,15 @@ fn legacyPreparedActivationTripleApply(
     out_start: usize,
     out_end: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) void {
-    legacyPreparedActivationGroupedLoop(3, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b, prepared_blocks_c }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b, prepared_panel_blocks_c }, .{ bias_a, bias_b, bias_c }, .{ output_a, output_b, output_c }, rows, in_dim, out_dim, out_start, out_end, use_mr4);
+    switch (legacy_blocks) {
+        inline else => |tag| legacyPreparedActivationGroupedLoop(tag.Layout(), 3, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b, prepared_blocks_c }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b, prepared_panel_blocks_c }, .{ bias_a, bias_b, bias_c }, .{ output_a, output_b, output_c }, rows, in_dim, out_dim, out_start, out_end, use_mr4),
+    }
 }
 
 inline fn legacyPreparedActivationGroupedLoop(
+    comptime Blocks: type,
     comptime projection_count: usize,
     q_values: []const u8,
     input_scales: []const f32,
@@ -27619,9 +28440,9 @@ inline fn legacyPreparedActivationGroupedLoop(
 
     const values_per_block: usize = 32;
     const row_blocks = in_dim / values_per_block;
-    const row_stride = row_blocks * prepared_legacy_block_bytes;
+    const row_stride = row_blocks * Blocks.block_bytes;
 
-    // quant-kernel-codegen:begin CPU legacy grouped projection rows
+    // tile-codegen:begin quant_cpu.legacy_grouped_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     var r: usize = 0;
     if (use_mr4 and out_start == 0 and out_end == out_dim and (out_dim % prepared_q8_0_panel_nr) == 0) {
         while (r + 4 <= rows) : (r += 4) {
@@ -27678,21 +28499,21 @@ inline fn legacyPreparedActivationGroupedLoop(
                         @as(f32, @floatFromInt(input_sum_row2[block_idx])),
                         @as(f32, @floatFromInt(input_sum_row3[block_idx])),
                     };
-                    const a0 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 0);
-                    const a1 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 1);
-                    const a2 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 2);
-                    const a3 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 3);
-                    addLegacyPreparedQ8_0Block4MR4(qx0, qx1, qx2, qx3, &input_scales_for_block, &input_sums_for_block, a0, a1, a2, a3, &acc_a);
-                    const b0 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 0);
-                    const b1 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 1);
-                    const b2 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 2);
-                    const b3 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 3);
-                    addLegacyPreparedQ8_0Block4MR4(qx0, qx1, qx2, qx3, &input_scales_for_block, &input_sums_for_block, b0, b1, b2, b3, &acc_b);
-                    const c0 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 0) else {};
-                    const c1 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 1) else {};
-                    const c2 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 2) else {};
-                    const c3 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 3) else {};
-                    if (projection_count == 3) addLegacyPreparedQ8_0Block4MR4(qx0, qx1, qx2, qx3, &input_scales_for_block, &input_sums_for_block, c0, c1, c2, c3, &acc_c);
+                    const a0 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 0);
+                    const a1 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 1);
+                    const a2 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 2);
+                    const a3 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 3);
+                    addLegacyQ8_0Block4MR4(Blocks, qx0, qx1, qx2, qx3, &input_scales_for_block, &input_sums_for_block, a0, a1, a2, a3, &acc_a);
+                    const b0 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 0);
+                    const b1 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 1);
+                    const b2 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 2);
+                    const b3 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 3);
+                    addLegacyQ8_0Block4MR4(Blocks, qx0, qx1, qx2, qx3, &input_scales_for_block, &input_sums_for_block, b0, b1, b2, b3, &acc_b);
+                    const c0 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 0) else {};
+                    const c1 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 1) else {};
+                    const c2 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 2) else {};
+                    const c3 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 3) else {};
+                    if (projection_count == 3) addLegacyQ8_0Block4MR4(Blocks, qx0, qx1, qx2, qx3, &input_scales_for_block, &input_sums_for_block, c0, c1, c2, c3, &acc_c);
                 }
                 inline for (0..4) |lane| {
                     out_row_a0[o + lane] = acc_a[0][lane];
@@ -27727,9 +28548,9 @@ inline fn legacyPreparedActivationGroupedLoop(
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
                 const input_scale = input_scale_row[block_idx];
                 const input_sum_f = @as(f32, @floatFromInt(input_sum_row[block_idx]));
-                acc_a += dotLegacyPreparedQ8_0Block(qx, input_scale, input_sum_f, prepared_blocks_a[o * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes]);
-                acc_b += dotLegacyPreparedQ8_0Block(qx, input_scale, input_sum_f, prepared_blocks_b[o * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes]);
-                if (projection_count == 3) acc_c += dotLegacyPreparedQ8_0Block(qx, input_scale, input_sum_f, prepared_blocks_c[o * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes]);
+                acc_a += dotLegacyQ8_0Block(Blocks, qx, input_scale, input_sum_f, prepared_blocks_a[o * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes]);
+                acc_b += dotLegacyQ8_0Block(Blocks, qx, input_scale, input_sum_f, prepared_blocks_b[o * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes]);
+                if (projection_count == 3) acc_c += dotLegacyQ8_0Block(Blocks, qx, input_scale, input_sum_f, prepared_blocks_c[o * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes]);
             }
             out_row_a[o] = acc_a;
             out_row_b[o] = acc_b;
@@ -27752,33 +28573,33 @@ inline fn legacyPreparedActivationGroupedLoop(
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
                 const input_scale = input_scale_row[block_idx];
                 const input_sum_f = @as(f32, @floatFromInt(input_sum_row[block_idx]));
-                const a0 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 0);
-                const a1 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 1);
-                const a2 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 2);
-                const a3 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 3);
-                const b0 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 0);
-                const b1 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 1);
-                const b2 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 2);
-                const b3 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 3);
-                const c0 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 0) else {};
-                const c1 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 1) else {};
-                const c2 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 2) else {};
-                const c3 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 3) else {};
-                const dots_a = dotI8I8Block4(qx, preparedLegacyValues(a0), preparedLegacyValues(a1), preparedLegacyValues(a2), preparedLegacyValues(a3));
-                const dots_b = dotI8I8Block4(qx, preparedLegacyValues(b0), preparedLegacyValues(b1), preparedLegacyValues(b2), preparedLegacyValues(b3));
-                const dots_c = if (projection_count == 3) dotI8I8Block4(qx, preparedLegacyValues(c0), preparedLegacyValues(c1), preparedLegacyValues(c2), preparedLegacyValues(c3)) else {};
-                acc_a0 += input_scale * (preparedLegacyScale(a0) * @as(f32, @floatFromInt(dots_a[0])) + preparedLegacyMin(a0) * input_sum_f);
-                acc_a1 += input_scale * (preparedLegacyScale(a1) * @as(f32, @floatFromInt(dots_a[1])) + preparedLegacyMin(a1) * input_sum_f);
-                acc_a2 += input_scale * (preparedLegacyScale(a2) * @as(f32, @floatFromInt(dots_a[2])) + preparedLegacyMin(a2) * input_sum_f);
-                acc_a3 += input_scale * (preparedLegacyScale(a3) * @as(f32, @floatFromInt(dots_a[3])) + preparedLegacyMin(a3) * input_sum_f);
-                acc_b0 += input_scale * (preparedLegacyScale(b0) * @as(f32, @floatFromInt(dots_b[0])) + preparedLegacyMin(b0) * input_sum_f);
-                acc_b1 += input_scale * (preparedLegacyScale(b1) * @as(f32, @floatFromInt(dots_b[1])) + preparedLegacyMin(b1) * input_sum_f);
-                acc_b2 += input_scale * (preparedLegacyScale(b2) * @as(f32, @floatFromInt(dots_b[2])) + preparedLegacyMin(b2) * input_sum_f);
-                acc_b3 += input_scale * (preparedLegacyScale(b3) * @as(f32, @floatFromInt(dots_b[3])) + preparedLegacyMin(b3) * input_sum_f);
-                if (projection_count == 3) acc_c0 += input_scale * (preparedLegacyScale(c0) * @as(f32, @floatFromInt(dots_c[0])) + preparedLegacyMin(c0) * input_sum_f);
-                if (projection_count == 3) acc_c1 += input_scale * (preparedLegacyScale(c1) * @as(f32, @floatFromInt(dots_c[1])) + preparedLegacyMin(c1) * input_sum_f);
-                if (projection_count == 3) acc_c2 += input_scale * (preparedLegacyScale(c2) * @as(f32, @floatFromInt(dots_c[2])) + preparedLegacyMin(c2) * input_sum_f);
-                if (projection_count == 3) acc_c3 += input_scale * (preparedLegacyScale(c3) * @as(f32, @floatFromInt(dots_c[3])) + preparedLegacyMin(c3) * input_sum_f);
+                const a0 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 0);
+                const a1 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 1);
+                const a2 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 2);
+                const a3 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 3);
+                const b0 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 0);
+                const b1 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 1);
+                const b2 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 2);
+                const b3 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 3);
+                const c0 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 0) else {};
+                const c1 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 1) else {};
+                const c2 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 2) else {};
+                const c3 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 3) else {};
+                const dots_a = dotI8I8Block4(qx, &Blocks.values(a0), &Blocks.values(a1), &Blocks.values(a2), &Blocks.values(a3));
+                const dots_b = dotI8I8Block4(qx, &Blocks.values(b0), &Blocks.values(b1), &Blocks.values(b2), &Blocks.values(b3));
+                const dots_c = if (projection_count == 3) dotI8I8Block4(qx, &Blocks.values(c0), &Blocks.values(c1), &Blocks.values(c2), &Blocks.values(c3)) else {};
+                acc_a0 += input_scale * (Blocks.scale(a0) * @as(f32, @floatFromInt(dots_a[0])) + Blocks.min(a0) * input_sum_f);
+                acc_a1 += input_scale * (Blocks.scale(a1) * @as(f32, @floatFromInt(dots_a[1])) + Blocks.min(a1) * input_sum_f);
+                acc_a2 += input_scale * (Blocks.scale(a2) * @as(f32, @floatFromInt(dots_a[2])) + Blocks.min(a2) * input_sum_f);
+                acc_a3 += input_scale * (Blocks.scale(a3) * @as(f32, @floatFromInt(dots_a[3])) + Blocks.min(a3) * input_sum_f);
+                acc_b0 += input_scale * (Blocks.scale(b0) * @as(f32, @floatFromInt(dots_b[0])) + Blocks.min(b0) * input_sum_f);
+                acc_b1 += input_scale * (Blocks.scale(b1) * @as(f32, @floatFromInt(dots_b[1])) + Blocks.min(b1) * input_sum_f);
+                acc_b2 += input_scale * (Blocks.scale(b2) * @as(f32, @floatFromInt(dots_b[2])) + Blocks.min(b2) * input_sum_f);
+                acc_b3 += input_scale * (Blocks.scale(b3) * @as(f32, @floatFromInt(dots_b[3])) + Blocks.min(b3) * input_sum_f);
+                if (projection_count == 3) acc_c0 += input_scale * (Blocks.scale(c0) * @as(f32, @floatFromInt(dots_c[0])) + Blocks.min(c0) * input_sum_f);
+                if (projection_count == 3) acc_c1 += input_scale * (Blocks.scale(c1) * @as(f32, @floatFromInt(dots_c[1])) + Blocks.min(c1) * input_sum_f);
+                if (projection_count == 3) acc_c2 += input_scale * (Blocks.scale(c2) * @as(f32, @floatFromInt(dots_c[2])) + Blocks.min(c2) * input_sum_f);
+                if (projection_count == 3) acc_c3 += input_scale * (Blocks.scale(c3) * @as(f32, @floatFromInt(dots_c[3])) + Blocks.min(c3) * input_sum_f);
             }
             out_row_a[o] = acc_a0;
             out_row_a[o + 1] = acc_a1;
@@ -27801,16 +28622,16 @@ inline fn legacyPreparedActivationGroupedLoop(
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
                 const input_scale = input_scale_row[block_idx];
                 const input_sum_f = @as(f32, @floatFromInt(input_sum_row[block_idx]));
-                acc_a += dotLegacyPreparedQ8_0Block(qx, input_scale, input_sum_f, prepared_blocks_a[o * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes]);
-                acc_b += dotLegacyPreparedQ8_0Block(qx, input_scale, input_sum_f, prepared_blocks_b[o * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes]);
-                if (projection_count == 3) acc_c += dotLegacyPreparedQ8_0Block(qx, input_scale, input_sum_f, prepared_blocks_c[o * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes]);
+                acc_a += dotLegacyQ8_0Block(Blocks, qx, input_scale, input_sum_f, prepared_blocks_a[o * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes]);
+                acc_b += dotLegacyQ8_0Block(Blocks, qx, input_scale, input_sum_f, prepared_blocks_b[o * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes]);
+                if (projection_count == 3) acc_c += dotLegacyQ8_0Block(Blocks, qx, input_scale, input_sum_f, prepared_blocks_c[o * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes]);
             }
             out_row_a[o] = acc_a;
             out_row_b[o] = acc_b;
             if (projection_count == 3) out_row_c[o] = acc_c;
         }
     }
-    // quant-kernel-codegen:end CPU legacy grouped projection rows
+    // tile-codegen:end quant_cpu.legacy_grouped_projection_rows family
 }
 
 fn legacyPreparedActivationApply(
@@ -27827,17 +28648,39 @@ fn legacyPreparedActivationApply(
     out_start: usize,
     out_end: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
+) void {
+    switch (legacy_blocks) {
+        inline else => |tag| legacyActivationApplyBlocks(tag.Layout(), q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, bias, output, rows, in_dim, out_dim, out_start, out_end, use_mr4),
+    }
+}
+
+fn legacyActivationApplyBlocks(
+    comptime Blocks: type,
+    q_values: []const u8,
+    input_scales: []const f32,
+    input_sums: []const i32,
+    prepared_blocks: []const u8,
+    prepared_panel_blocks: ?[]const u8,
+    bias: ?[]const f32,
+    output: []f32,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    out_start: usize,
+    out_end: usize,
+    use_mr4: bool,
 ) void {
     if (out_start == 0 and out_end == out_dim) {
-        legacyPreparedActivationApplyFullMR2(q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, bias, output, rows, in_dim, out_dim, use_mr4);
+        legacyPreparedActivationApplyFullMR2(Blocks, q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, bias, output, rows, in_dim, out_dim, use_mr4);
         return;
     }
 
     const values_per_block: usize = 32;
     const row_blocks = in_dim / values_per_block;
-    const row_stride = row_blocks * prepared_legacy_block_bytes;
+    const row_stride = row_blocks * Blocks.block_bytes;
 
-    // quant-kernel-codegen:begin CPU legacy range projection rows
+    // tile-codegen:begin quant_cpu.legacy_range_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     for (0..rows) |r| {
         const out_row = output[r * out_dim ..][0..out_dim];
         const input_q_row = q_values[r * row_blocks * values_per_block ..][0 .. row_blocks * values_per_block];
@@ -27848,11 +28691,11 @@ fn legacyPreparedActivationApply(
             var acc = optionalLinearBiasAt(bias, o);
             const w_off = o * row_stride;
             for (0..row_blocks) |block_idx| {
-                const block = prepared_blocks[w_off + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                const block = prepared_blocks[w_off + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                 const input_scale = input_scale_row[block_idx];
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
-                const dot = dotI8I8Block(qx, preparedLegacyValues(block));
-                acc += input_scale * (preparedLegacyScale(block) * @as(f32, @floatFromInt(dot)) + preparedLegacyMin(block) * @as(f32, @floatFromInt(input_sum_row[block_idx])));
+                const dot = dotI8I8Block(qx, &Blocks.values(block));
+                acc += input_scale * (Blocks.scale(block) * @as(f32, @floatFromInt(dot)) + Blocks.min(block) * @as(f32, @floatFromInt(input_sum_row[block_idx])));
             }
             out_row[o] = acc;
         }
@@ -27863,27 +28706,27 @@ fn legacyPreparedActivationApply(
             var acc3 = optionalLinearBiasAt(bias, o + 3);
             for (0..row_blocks) |block_idx| {
                 const panel_blocks = if (prepared_panel_blocks) |panel| blk: {
-                    const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * prepared_legacy_block_bytes;
-                    break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * prepared_legacy_block_bytes];
+                    const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * Blocks.block_bytes;
+                    break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * Blocks.block_bytes];
                 } else null;
-                const w0 = if (panel_blocks) |panel| panel[0..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w1 = if (panel_blocks) |panel| panel[prepared_legacy_block_bytes..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w2 = if (panel_blocks) |panel| panel[2 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w3 = if (panel_blocks) |panel| panel[3 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                const w0 = if (panel_blocks) |panel| panel[0..][0..Blocks.block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w1 = if (panel_blocks) |panel| panel[Blocks.block_bytes..][0..Blocks.block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w2 = if (panel_blocks) |panel| panel[2 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w3 = if (panel_blocks) |panel| panel[3 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
-                const dots = dotI8I8Block4(qx, preparedLegacyValues(w0), preparedLegacyValues(w1), preparedLegacyValues(w2), preparedLegacyValues(w3));
+                const dots = dotI8I8Block4(qx, &Blocks.values(w0), &Blocks.values(w1), &Blocks.values(w2), &Blocks.values(w3));
                 const input_scale = input_scale_row[block_idx];
                 if (!use_mr4) {
-                    acc0 += input_scale * preparedLegacyScale(w0) * @as(f32, @floatFromInt(dots[0]));
-                    acc1 += input_scale * preparedLegacyScale(w1) * @as(f32, @floatFromInt(dots[1]));
-                    acc2 += input_scale * preparedLegacyScale(w2) * @as(f32, @floatFromInt(dots[2]));
-                    acc3 += input_scale * preparedLegacyScale(w3) * @as(f32, @floatFromInt(dots[3]));
+                    acc0 += input_scale * Blocks.scale(w0) * @as(f32, @floatFromInt(dots[0]));
+                    acc1 += input_scale * Blocks.scale(w1) * @as(f32, @floatFromInt(dots[1]));
+                    acc2 += input_scale * Blocks.scale(w2) * @as(f32, @floatFromInt(dots[2]));
+                    acc3 += input_scale * Blocks.scale(w3) * @as(f32, @floatFromInt(dots[3]));
                 } else {
                     const input_sum_f = @as(f32, @floatFromInt(input_sum_row[block_idx]));
-                    acc0 += input_scale * (preparedLegacyScale(w0) * @as(f32, @floatFromInt(dots[0])) + preparedLegacyMin(w0) * input_sum_f);
-                    acc1 += input_scale * (preparedLegacyScale(w1) * @as(f32, @floatFromInt(dots[1])) + preparedLegacyMin(w1) * input_sum_f);
-                    acc2 += input_scale * (preparedLegacyScale(w2) * @as(f32, @floatFromInt(dots[2])) + preparedLegacyMin(w2) * input_sum_f);
-                    acc3 += input_scale * (preparedLegacyScale(w3) * @as(f32, @floatFromInt(dots[3])) + preparedLegacyMin(w3) * input_sum_f);
+                    acc0 += input_scale * (Blocks.scale(w0) * @as(f32, @floatFromInt(dots[0])) + Blocks.min(w0) * input_sum_f);
+                    acc1 += input_scale * (Blocks.scale(w1) * @as(f32, @floatFromInt(dots[1])) + Blocks.min(w1) * input_sum_f);
+                    acc2 += input_scale * (Blocks.scale(w2) * @as(f32, @floatFromInt(dots[2])) + Blocks.min(w2) * input_sum_f);
+                    acc3 += input_scale * (Blocks.scale(w3) * @as(f32, @floatFromInt(dots[3])) + Blocks.min(w3) * input_sum_f);
                 }
             }
             out_row[o] = acc0;
@@ -27895,19 +28738,20 @@ fn legacyPreparedActivationApply(
             var acc = optionalLinearBiasAt(bias, o);
             const w_off = o * row_stride;
             for (0..row_blocks) |block_idx| {
-                const block = prepared_blocks[w_off + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                const block = prepared_blocks[w_off + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                 const input_scale = input_scale_row[block_idx];
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
-                const dot = dotI8I8Block(qx, preparedLegacyValues(block));
-                acc += input_scale * (preparedLegacyScale(block) * @as(f32, @floatFromInt(dot)) + preparedLegacyMin(block) * @as(f32, @floatFromInt(input_sum_row[block_idx])));
+                const dot = dotI8I8Block(qx, &Blocks.values(block));
+                acc += input_scale * (Blocks.scale(block) * @as(f32, @floatFromInt(dot)) + Blocks.min(block) * @as(f32, @floatFromInt(input_sum_row[block_idx])));
             }
             out_row[o] = acc;
         }
     }
-    // quant-kernel-codegen:end CPU legacy range projection rows
+    // tile-codegen:end quant_cpu.legacy_range_projection_rows family
 }
 
 fn legacyPreparedActivationApplyFullMR2(
+    comptime Blocks: type,
     q_values: []const u8,
     input_scales: []const f32,
     input_sums: []const i32,
@@ -27922,9 +28766,9 @@ fn legacyPreparedActivationApplyFullMR2(
 ) void {
     const values_per_block: usize = 32;
     const row_blocks = in_dim / values_per_block;
-    const row_stride = row_blocks * prepared_legacy_block_bytes;
+    const row_stride = row_blocks * Blocks.block_bytes;
 
-    // quant-kernel-codegen:begin CPU legacy single projection rows
+    // tile-codegen:begin quant_cpu.legacy_single_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     var r: usize = 0;
     if (use_mr4) {
         while (r + 4 <= rows) : (r += 4) {
@@ -27956,18 +28800,18 @@ fn legacyPreparedActivationApplyFullMR2(
                 }
                 for (0..row_blocks) |block_idx| {
                     const panel_blocks = if (prepared_panel_blocks) |panel| blk: {
-                        const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * prepared_legacy_block_bytes;
-                        break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * prepared_legacy_block_bytes];
+                        const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * Blocks.block_bytes;
+                        break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * Blocks.block_bytes];
                     } else null;
-                    const w0 = if (panel_blocks) |panel| panel[0..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                    const w1 = if (panel_blocks) |panel| panel[prepared_legacy_block_bytes..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                    const w2 = if (panel_blocks) |panel| panel[2 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                    const w3 = if (panel_blocks) |panel| panel[3 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                    const w0 = if (panel_blocks) |panel| panel[0..][0..Blocks.block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                    const w1 = if (panel_blocks) |panel| panel[Blocks.block_bytes..][0..Blocks.block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                    const w2 = if (panel_blocks) |panel| panel[2 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                    const w3 = if (panel_blocks) |panel| panel[3 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                     const qx0: *const [32]u8 = input_q_row0[block_idx * values_per_block ..][0..values_per_block];
                     const qx1: *const [32]u8 = input_q_row1[block_idx * values_per_block ..][0..values_per_block];
                     const qx2: *const [32]u8 = input_q_row2[block_idx * values_per_block ..][0..values_per_block];
                     const qx3: *const [32]u8 = input_q_row3[block_idx * values_per_block ..][0..values_per_block];
-                    const dots = dotI8I8Block4MR4(qx0, qx1, qx2, qx3, preparedLegacyValues(w0), preparedLegacyValues(w1), preparedLegacyValues(w2), preparedLegacyValues(w3));
+                    const dots = dotI8I8Block4MR4(qx0, qx1, qx2, qx3, &Blocks.values(w0), &Blocks.values(w1), &Blocks.values(w2), &Blocks.values(w3));
                     const scales = [_]f32{ input_scale_row0[block_idx], input_scale_row1[block_idx], input_scale_row2[block_idx], input_scale_row3[block_idx] };
                     const sums = [_]f32{
                         @as(f32, @floatFromInt(input_sum_row0[block_idx])),
@@ -27975,8 +28819,8 @@ fn legacyPreparedActivationApplyFullMR2(
                         @as(f32, @floatFromInt(input_sum_row2[block_idx])),
                         @as(f32, @floatFromInt(input_sum_row3[block_idx])),
                     };
-                    const weight_scales = [_]f32{ preparedLegacyScale(w0), preparedLegacyScale(w1), preparedLegacyScale(w2), preparedLegacyScale(w3) };
-                    const weight_mins = [_]f32{ preparedLegacyMin(w0), preparedLegacyMin(w1), preparedLegacyMin(w2), preparedLegacyMin(w3) };
+                    const weight_scales = [_]f32{ Blocks.scale(w0), Blocks.scale(w1), Blocks.scale(w2), Blocks.scale(w3) };
+                    const weight_mins = [_]f32{ Blocks.min(w0), Blocks.min(w1), Blocks.min(w2), Blocks.min(w3) };
                     inline for (0..4) |row_idx| {
                         inline for (0..4) |lane| {
                             acc[row_idx][lane] += scales[row_idx] * (weight_scales[lane] * @as(f32, @floatFromInt(dots[row_idx * 4 + lane])) + weight_mins[lane] * sums[row_idx]);
@@ -27997,18 +28841,18 @@ fn legacyPreparedActivationApplyFullMR2(
                 var acc3 = acc0;
                 const w_off = o * row_stride;
                 for (0..row_blocks) |block_idx| {
-                    const block = prepared_blocks[w_off + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                    const qw = preparedLegacyValues(block);
-                    const weight_scale = preparedLegacyScale(block);
-                    const weight_min = preparedLegacyMin(block);
+                    const block = prepared_blocks[w_off + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                    const qw = Blocks.values(block);
+                    const weight_scale = Blocks.scale(block);
+                    const weight_min = Blocks.min(block);
                     const qx0: *const [32]u8 = input_q_row0[block_idx * values_per_block ..][0..values_per_block];
                     const qx1: *const [32]u8 = input_q_row1[block_idx * values_per_block ..][0..values_per_block];
                     const qx2: *const [32]u8 = input_q_row2[block_idx * values_per_block ..][0..values_per_block];
                     const qx3: *const [32]u8 = input_q_row3[block_idx * values_per_block ..][0..values_per_block];
-                    acc0 += input_scale_row0[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx0, qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row0[block_idx])));
-                    acc1 += input_scale_row1[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx1, qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row1[block_idx])));
-                    acc2 += input_scale_row2[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx2, qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row2[block_idx])));
-                    acc3 += input_scale_row3[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx3, qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row3[block_idx])));
+                    acc0 += input_scale_row0[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx0, &qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row0[block_idx])));
+                    acc1 += input_scale_row1[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx1, &qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row1[block_idx])));
+                    acc2 += input_scale_row2[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx2, &qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row2[block_idx])));
+                    acc3 += input_scale_row3[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx3, &qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row3[block_idx])));
                 }
                 out_row0[o] = acc0;
                 out_row1[o] = acc1;
@@ -28038,22 +28882,22 @@ fn legacyPreparedActivationApplyFullMR2(
             var acc13 = acc03;
             for (0..row_blocks) |block_idx| {
                 const panel_blocks = if (prepared_panel_blocks) |panel| blk: {
-                    const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * prepared_legacy_block_bytes;
-                    break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * prepared_legacy_block_bytes];
+                    const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * Blocks.block_bytes;
+                    break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * Blocks.block_bytes];
                 } else null;
-                const w0 = if (panel_blocks) |panel| panel[0..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w1 = if (panel_blocks) |panel| panel[prepared_legacy_block_bytes..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w2 = if (panel_blocks) |panel| panel[2 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w3 = if (panel_blocks) |panel| panel[3 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                const w0 = if (panel_blocks) |panel| panel[0..][0..Blocks.block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w1 = if (panel_blocks) |panel| panel[Blocks.block_bytes..][0..Blocks.block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w2 = if (panel_blocks) |panel| panel[2 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w3 = if (panel_blocks) |panel| panel[3 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                 const qx0: *const [32]u8 = input_q_row0[block_idx * values_per_block ..][0..values_per_block];
                 const qx1: *const [32]u8 = input_q_row1[block_idx * values_per_block ..][0..values_per_block];
-                const dots = dotI8I8Block4MR2(qx0, qx1, preparedLegacyValues(w0), preparedLegacyValues(w1), preparedLegacyValues(w2), preparedLegacyValues(w3));
+                const dots = dotI8I8Block4MR2(qx0, qx1, &Blocks.values(w0), &Blocks.values(w1), &Blocks.values(w2), &Blocks.values(w3));
                 const scale0 = input_scale_row0[block_idx];
                 const scale1 = input_scale_row1[block_idx];
-                const ws0 = preparedLegacyScale(w0);
-                const ws1 = preparedLegacyScale(w1);
-                const ws2 = preparedLegacyScale(w2);
-                const ws3 = preparedLegacyScale(w3);
+                const ws0 = Blocks.scale(w0);
+                const ws1 = Blocks.scale(w1);
+                const ws2 = Blocks.scale(w2);
+                const ws3 = Blocks.scale(w3);
                 if (!use_mr4) {
                     acc00 += scale0 * ws0 * @as(f32, @floatFromInt(dots[0]));
                     acc01 += scale0 * ws1 * @as(f32, @floatFromInt(dots[1]));
@@ -28066,10 +28910,10 @@ fn legacyPreparedActivationApplyFullMR2(
                 } else {
                     const sum0 = @as(f32, @floatFromInt(input_sum_row0[block_idx]));
                     const sum1 = @as(f32, @floatFromInt(input_sum_row1[block_idx]));
-                    const wm0 = preparedLegacyMin(w0);
-                    const wm1 = preparedLegacyMin(w1);
-                    const wm2 = preparedLegacyMin(w2);
-                    const wm3 = preparedLegacyMin(w3);
+                    const wm0 = Blocks.min(w0);
+                    const wm1 = Blocks.min(w1);
+                    const wm2 = Blocks.min(w2);
+                    const wm3 = Blocks.min(w3);
                     acc00 += scale0 * (ws0 * @as(f32, @floatFromInt(dots[0])) + wm0 * sum0);
                     acc01 += scale0 * (ws1 * @as(f32, @floatFromInt(dots[1])) + wm1 * sum0);
                     acc02 += scale0 * (ws2 * @as(f32, @floatFromInt(dots[2])) + wm2 * sum0);
@@ -28094,18 +28938,18 @@ fn legacyPreparedActivationApplyFullMR2(
             var acc1 = acc0;
             const w_off = o * row_stride;
             for (0..row_blocks) |block_idx| {
-                const block = prepared_blocks[w_off + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                const block = prepared_blocks[w_off + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                 const qx0: *const [32]u8 = input_q_row0[block_idx * values_per_block ..][0..values_per_block];
                 const qx1: *const [32]u8 = input_q_row1[block_idx * values_per_block ..][0..values_per_block];
-                const qw = preparedLegacyValues(block);
-                const weight_scale = preparedLegacyScale(block);
+                const qw = Blocks.values(block);
+                const weight_scale = Blocks.scale(block);
                 if (!use_mr4) {
-                    acc0 += input_scale_row0[block_idx] * weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx0, qw)));
-                    acc1 += input_scale_row1[block_idx] * weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx1, qw)));
+                    acc0 += input_scale_row0[block_idx] * weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx0, &qw)));
+                    acc1 += input_scale_row1[block_idx] * weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx1, &qw)));
                 } else {
-                    const weight_min = preparedLegacyMin(block);
-                    acc0 += input_scale_row0[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx0, qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row0[block_idx])));
-                    acc1 += input_scale_row1[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx1, qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row1[block_idx])));
+                    const weight_min = Blocks.min(block);
+                    acc0 += input_scale_row0[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx0, &qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row0[block_idx])));
+                    acc1 += input_scale_row1[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx1, &qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row1[block_idx])));
                 }
             }
             out_row0[o] = acc0;
@@ -28125,21 +28969,21 @@ fn legacyPreparedActivationApplyFullMR2(
             var acc3 = optionalLinearBiasAt(bias, o + 3);
             for (0..row_blocks) |block_idx| {
                 const panel_blocks = if (prepared_panel_blocks) |panel| blk: {
-                    const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * prepared_legacy_block_bytes;
-                    break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * prepared_legacy_block_bytes];
+                    const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * Blocks.block_bytes;
+                    break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * Blocks.block_bytes];
                 } else null;
-                const w0 = if (panel_blocks) |panel| panel[0..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w1 = if (panel_blocks) |panel| panel[prepared_legacy_block_bytes..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w2 = if (panel_blocks) |panel| panel[2 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w3 = if (panel_blocks) |panel| panel[3 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                const w0 = if (panel_blocks) |panel| panel[0..][0..Blocks.block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w1 = if (panel_blocks) |panel| panel[Blocks.block_bytes..][0..Blocks.block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w2 = if (panel_blocks) |panel| panel[2 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w3 = if (panel_blocks) |panel| panel[3 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
-                const dots = dotI8I8Block4(qx, preparedLegacyValues(w0), preparedLegacyValues(w1), preparedLegacyValues(w2), preparedLegacyValues(w3));
+                const dots = dotI8I8Block4(qx, &Blocks.values(w0), &Blocks.values(w1), &Blocks.values(w2), &Blocks.values(w3));
                 const input_scale = input_scale_row[block_idx];
                 const input_sum_f = @as(f32, @floatFromInt(input_sum_row[block_idx]));
-                acc0 += input_scale * (preparedLegacyScale(w0) * @as(f32, @floatFromInt(dots[0])) + preparedLegacyMin(w0) * input_sum_f);
-                acc1 += input_scale * (preparedLegacyScale(w1) * @as(f32, @floatFromInt(dots[1])) + preparedLegacyMin(w1) * input_sum_f);
-                acc2 += input_scale * (preparedLegacyScale(w2) * @as(f32, @floatFromInt(dots[2])) + preparedLegacyMin(w2) * input_sum_f);
-                acc3 += input_scale * (preparedLegacyScale(w3) * @as(f32, @floatFromInt(dots[3])) + preparedLegacyMin(w3) * input_sum_f);
+                acc0 += input_scale * (Blocks.scale(w0) * @as(f32, @floatFromInt(dots[0])) + Blocks.min(w0) * input_sum_f);
+                acc1 += input_scale * (Blocks.scale(w1) * @as(f32, @floatFromInt(dots[1])) + Blocks.min(w1) * input_sum_f);
+                acc2 += input_scale * (Blocks.scale(w2) * @as(f32, @floatFromInt(dots[2])) + Blocks.min(w2) * input_sum_f);
+                acc3 += input_scale * (Blocks.scale(w3) * @as(f32, @floatFromInt(dots[3])) + Blocks.min(w3) * input_sum_f);
             }
             out_row[o] = acc0;
             out_row[o + 1] = acc1;
@@ -28150,20 +28994,20 @@ fn legacyPreparedActivationApplyFullMR2(
             var acc = optionalLinearBiasAt(bias, o);
             const w_off = o * row_stride;
             for (0..row_blocks) |block_idx| {
-                const block = prepared_blocks[w_off + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                const block = prepared_blocks[w_off + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                 const input_scale = input_scale_row[block_idx];
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
-                const dot = dotI8I8Block(qx, preparedLegacyValues(block));
+                const dot = dotI8I8Block(qx, &Blocks.values(block));
                 if (!use_mr4) {
-                    acc += input_scale * preparedLegacyScale(block) * @as(f32, @floatFromInt(dot));
+                    acc += input_scale * Blocks.scale(block) * @as(f32, @floatFromInt(dot));
                 } else {
-                    acc += input_scale * (preparedLegacyScale(block) * @as(f32, @floatFromInt(dot)) + preparedLegacyMin(block) * @as(f32, @floatFromInt(input_sum_row[block_idx])));
+                    acc += input_scale * (Blocks.scale(block) * @as(f32, @floatFromInt(dot)) + Blocks.min(block) * @as(f32, @floatFromInt(input_sum_row[block_idx])));
                 }
             }
             out_row[o] = acc;
         }
     }
-    // quant-kernel-codegen:end CPU legacy single projection rows
+    // tile-codegen:end quant_cpu.legacy_single_projection_rows family
 }
 
 fn quantizeLegacyActivation(
@@ -28201,24 +29045,1096 @@ fn quantizeLegacyActivationInto(
     for (0..rows) |r| {
         const input_row = input[r * in_dim ..][0..in_dim];
         for (0..row_blocks) |block_idx| {
-            const input_block = input_row[block_idx * values_per_block ..][0..values_per_block];
-            var max_abs: f32 = 0.0;
-            for (input_block) |value| max_abs = @max(max_abs, @abs(value));
+            // Whole-block vectors: the maximum is exact and every lane takes
+            // the scalar form's round-then-clamp, so the bytes are the same.
+            const V = @Vector(values_per_block, f32);
+            const block: V = input_row[block_idx * values_per_block ..][0..values_per_block].*;
+            const max_abs: f32 = @reduce(.Max, @abs(block));
             const scale = if (max_abs == 0.0) @as(f32, 1.0) else max_abs / 127.0;
-            const inv_scale = if (max_abs == 0.0) 0.0 else 1.0 / scale;
+            const inv_scale: f32 = if (max_abs == 0.0) 0.0 else 1.0 / scale;
             const q_off = (r * row_blocks + block_idx) * values_per_block;
-            const block_out = q_values[q_off..][0..values_per_block];
             input_scales[r * row_blocks + block_idx] = scale;
-            var sum: i32 = 0;
-            for (input_block, 0..) |value, i| {
-                const q = if (max_abs == 0.0)
-                    @as(i8, 0)
-                else
-                    @as(i8, @intFromFloat(@min(@max(std.math.round(value * inv_scale), -127.0), 127.0)));
-                block_out[i] = @bitCast(q);
-                sum += q;
+            const limit: V = @splat(127.0);
+            const rounded: V = @round(block * @as(V, @splat(inv_scale)));
+            const q: @Vector(values_per_block, i8) = if (max_abs == 0.0) @splat(0) else @intFromFloat(@min(@max(rounded, -limit), limit));
+            q_values[q_off..][0..values_per_block].* = @bitCast(q);
+            input_sums[r * row_blocks + block_idx] = @reduce(.Add, @as(@Vector(values_per_block, i32), q));
+        }
+    }
+}
+
+test "legacy activation quantization in block vectors gives the scalar bytes, scales and sums" {
+    const rows = 3;
+    const in_dim = 256;
+    const blocks = in_dim / 32;
+    var input: [rows * in_dim]f32 = undefined;
+    for (&input, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.71) * (if (i % 37 == 5) @as(f32, 40) else 3);
+    // A zero block and exact half-way products.
+    @memset(input[32..64], 0);
+    input[70] = 0.5;
+    var q: [rows * in_dim]u8 = undefined;
+    var scales: [rows * blocks]f32 = undefined;
+    var sums: [rows * blocks]i32 = undefined;
+    quantizeLegacyActivationInto(&input, &q, &scales, &sums, rows, in_dim, blocks);
+    for (0..rows * blocks) |b| {
+        const block = input[b * 32 ..][0..32];
+        var max_abs: f32 = 0;
+        for (block) |v| max_abs = @max(max_abs, @abs(v));
+        const scale = if (max_abs == 0) @as(f32, 1) else max_abs / 127.0;
+        const inv: f32 = if (max_abs == 0) 0 else 1.0 / scale;
+        try std.testing.expectEqual(@as(u32, @bitCast(scale)), @as(u32, @bitCast(scales[b])));
+        var sum: i32 = 0;
+        for (block, 0..) |v, i| {
+            const want: i8 = if (max_abs == 0) 0 else @intFromFloat(@min(@max(std.math.round(v * inv), -127.0), 127.0));
+            try std.testing.expectEqual(want, @as(i8, @bitCast(q[b * 32 + i])));
+            sum += want;
+        }
+        try std.testing.expectEqual(sum, sums[b]);
+    }
+}
+
+/// Widest activation row `Q4_0Raw` quantizes on the stack.
+const q4_0_raw_row_max_in_dim = 16384;
+
+const q4_0_raw_matmul_max_row_blocks = 512;
+
+inline fn aarch64Smmla(acc_in: I32x4, a: U8x16, b: U8x16) I32x4 {
+    var acc = acc_in;
+    asm (".arch_extension i8mm\n\tsmmla %[acc].4s, %[a].16b, %[b].16b"
+        : [acc] "+w" (acc),
+        : [a] "w" (@as(@Vector(16, i8), @bitCast(a))),
+          [b] "w" (@as(@Vector(16, i8), @bitCast(b))),
+    );
+    return acc;
+}
+
+/// Bytes 0..8 of `x` then bytes 0..8 of `y` (`low`), or bytes 8..16 of each.
+inline fn interleaveHalves(comptime low: bool, x: U8x16, y: U8x16) U8x16 {
+    const base: i32 = if (low) 0 else 8;
+    comptime var mask: [16]i32 = undefined;
+    inline for (0..8) |i| {
+        mask[i] = base + @as(i32, @intCast(i));
+        mask[8 + i] = ~(base + @as(i32, @intCast(i)));
+    }
+    return @shuffle(u8, x, y, mask);
+}
+
+/// Q4_0 projections from the GGUF blocks against int8 activation rows
+/// (`quantizeLegacyActivationInto`). Every output element is one expression
+/// whatever the row count, tiling or worker count:
+/// `acc = fma(input_scale * weight_scale, dot, acc)` over the blocks in
+/// order (integer dots are exact), plus the bias at the end. One row uses
+/// dotprod; on i8mm hosts row pairs use SMMLA on four-column panels with
+/// each panel's nibbles widened once per row tile; an unpaired last row and
+/// tail columns take the one-row form. Workers claim (row tile, column
+/// group) tasks from a shared counter, so P- and E-cores finish together.
+/// (The tiles this replaces copied the prepared program's even column or
+/// row split for bit identity, which left the slower cores' share last.)
+const Q4_0Raw = struct {
+    const block_bytes = Q4_0RawLegacyBlocks.block_bytes;
+    const panel_cols = prepared_q8_0_panel_nr;
+    const group_cols = 4 * panel_cols;
+    const row_tile = 64;
+
+    const Rows = struct {
+        q_values: []const u8,
+        scales: []const f32,
+        in_dim: usize,
+        row_blocks: usize,
+    };
+
+    inline fn weightScale(block: *const [block_bytes]u8) f32 {
+        return Q4_0RawLegacyBlocks.scale(block);
+    }
+
+    /// The one-row form for rows `first_row..end_row`, columns `first..end`.
+    fn columns(x: Rows, raw: []const u8, bias: ?[]const f32, output: []f32, out_dim: usize, first_row: usize, end_row: usize, first: usize, end: usize) void {
+        const row_bytes = x.row_blocks * block_bytes;
+        for (first_row..end_row) |r| {
+            const qx = x.q_values[r * x.in_dim ..][0..x.in_dim];
+            const sx = x.scales[r * x.row_blocks ..][0..x.row_blocks];
+            for (first..end) |o| {
+                const w_row = raw[o * row_bytes ..][0..row_bytes];
+                var acc: f32 = 0;
+                for (0..x.row_blocks) |b| {
+                    const block = w_row[b * block_bytes ..][0..block_bytes];
+                    const dot = dotQ4_0RawBlock(qx[b * 32 ..][0..32], block[2..18]);
+                    acc = @mulAdd(f32, sx[b] * weightScale(block), @as(f32, @floatFromInt(dot)), acc);
+                }
+                output[r * out_dim + o] = if (bias) |values| acc + values[o] else acc;
             }
-            input_sums[r * row_blocks + block_idx] = sum;
+        }
+    }
+
+    /// Row pairs from `first_row` (even) against the four-column panel at
+    /// `o` with SMMLA; an unpaired last row pairs with itself.
+    fn panelRows(x: Rows, raw: []const u8, bias: ?[]const f32, output: []f32, out_dim: usize, first_row: usize, end_row: usize, o: usize) void {
+        const row_bytes = x.row_blocks * block_bytes;
+        var operands: [q4_0_raw_matmul_max_row_blocks * 8]U8x16 = undefined;
+        var weight_scales: [q4_0_raw_matmul_max_row_blocks]F32x4 = undefined;
+        for (0..x.row_blocks) |b| {
+            var halves: [4][2]U8x16 = undefined;
+            var scales: F32x4 = undefined;
+            inline for (0..4) |c| {
+                const block = raw[(o + c) * row_bytes + b * block_bytes ..][0..block_bytes];
+                const values: [32]u8 = Q4_0RawLegacyBlocks.values(block);
+                halves[c] = .{ values[0..16].*, values[16..32].* };
+                scales[c] = weightScale(block);
+            }
+            inline for (0..2) |pair| inline for (0..2) |half| {
+                operands[b * 8 + pair * 4 + half * 2] = interleaveHalves(true, halves[2 * pair][half], halves[2 * pair + 1][half]);
+                operands[b * 8 + pair * 4 + half * 2 + 1] = interleaveHalves(false, halves[2 * pair][half], halves[2 * pair + 1][half]);
+            };
+            weight_scales[b] = scales;
+        }
+        var r = first_row;
+        while (r < end_row) : (r += 2) {
+            // An unpaired last row pairs with itself: each element is the
+            // same expression in both forms, and the pair form reuses the
+            // widened panel where the one-row form read the blocks again.
+            const paired = r + 1 < end_row;
+            const r1 = if (paired) r + 1 else r;
+            const x0 = x.q_values[r * x.in_dim ..][0..x.in_dim];
+            const x1 = x.q_values[r1 * x.in_dim ..][0..x.in_dim];
+            const s0 = x.scales[r * x.row_blocks ..][0..x.row_blocks];
+            const s1 = x.scales[r1 * x.row_blocks ..][0..x.row_blocks];
+            var acc_a: F32x4 = @splat(0);
+            var acc_b: F32x4 = @splat(0);
+            for (0..x.row_blocks) |b| {
+                var a: [4]U8x16 = undefined;
+                inline for (0..2) |half| {
+                    const lo: U8x16 = x0[b * 32 + half * 16 ..][0..16].*;
+                    const hi: U8x16 = x1[b * 32 + half * 16 ..][0..16].*;
+                    a[half * 2] = interleaveHalves(true, lo, hi);
+                    a[half * 2 + 1] = interleaveHalves(false, lo, hi);
+                }
+                var dot_a: I32x4 = @splat(0);
+                var dot_b: I32x4 = @splat(0);
+                inline for (0..4) |k| {
+                    dot_a = aarch64Smmla(dot_a, a[k], operands[b * 8 + k]);
+                    dot_b = aarch64Smmla(dot_b, a[k], operands[b * 8 + 4 + k]);
+                }
+                const ws = weight_scales[b];
+                const rows_scale: F32x4 = .{ s0[b], s0[b], s1[b], s1[b] };
+                acc_a = @mulAdd(F32x4, rows_scale * @shuffle(f32, ws, undefined, [4]i32{ 0, 1, 0, 1 }), @as(F32x4, @floatFromInt(dot_a)), acc_a);
+                acc_b = @mulAdd(F32x4, rows_scale * @shuffle(f32, ws, undefined, [4]i32{ 2, 3, 2, 3 }), @as(F32x4, @floatFromInt(dot_b)), acc_b);
+            }
+            if (bias) |values| {
+                acc_a += F32x4{ values[o], values[o + 1], values[o], values[o + 1] };
+                acc_b += F32x4{ values[o + 2], values[o + 3], values[o + 2], values[o + 3] };
+            }
+            const out0 = output[r * out_dim ..][0..out_dim];
+            out0[o] = acc_a[0];
+            out0[o + 1] = acc_a[1];
+            out0[o + 2] = acc_b[0];
+            out0[o + 3] = acc_b[1];
+            if (paired) {
+                const out1 = output[r1 * out_dim ..][0..out_dim];
+                out1[o] = acc_a[2];
+                out1[o + 1] = acc_a[3];
+                out1[o + 2] = acc_b[2];
+                out1[o + 3] = acc_b[3];
+            }
+        }
+    }
+
+    /// Rows `first_row..end_row` (a tile starting on an even row), columns
+    /// `first..end`.
+    fn tile(x: Rows, raw: []const u8, bias: ?[]const f32, output: []f32, out_dim: usize, first_row: usize, end_row: usize, first: usize, end: usize) void {
+        var o = first;
+        if (comptime native_aarch64_i8mm) {
+            if (end_row - first_row >= 2 and x.row_blocks <= q4_0_raw_matmul_max_row_blocks) while (o + panel_cols <= end) : (o += panel_cols) {
+                panelRows(x, raw, bias, output, out_dim, first_row, end_row, o);
+            };
+        }
+        if (o < end) columns(x, raw, bias, output, out_dim, first_row, end_row, o, end);
+    }
+
+    const Shared = struct {
+        x: Rows,
+        raw: []const u8,
+        bias: ?[]const f32,
+        output: []f32,
+        rows: usize,
+        out_dim: usize,
+        col_width: usize,
+        col_units: usize,
+        tasks: usize,
+        step: usize,
+        next: std.atomic.Value(usize) = .init(0),
+
+        fn run(s: *const Shared, index: usize) void {
+            const row_tile_index = index / s.col_units;
+            const unit = index % s.col_units;
+            const first_row = row_tile_index * row_tile;
+            const first = unit * s.col_width;
+            s.tileAt(first_row, @min(s.rows, first_row + row_tile), first, @min(s.out_dim, first + s.col_width));
+        }
+        fn tileAt(s: *const Shared, first_row: usize, end_row: usize, first: usize, end: usize) void {
+            tile(s.x, s.raw, s.bias, s.output, s.out_dim, first_row, end_row, first, end);
+        }
+    };
+
+    const Worker = struct {
+        shared: *Shared,
+        err: ?anyerror = null,
+        fn job(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const s = self.shared;
+            while (true) {
+                const i = s.next.fetchAdd(s.step, .monotonic);
+                if (i >= s.tasks) break;
+                for (i..@min(s.tasks, i + s.step)) |index| s.run(index);
+            }
+        }
+    };
+
+    fn dispatch(io: ?std.Io, x: Rows, raw: []const u8, bias: ?[]const f32, output: []f32, rows: usize, out_dim: usize) !void {
+        // One row splits columns in groups of eight panels; several rows
+        // tile 64 rows by four panels.
+        const col_width: usize = if (rows == 1) 2 * group_cols else group_cols;
+        const col_units = (out_dim + col_width - 1) / col_width;
+        const row_tiles = (rows + row_tile - 1) / row_tile;
+        const tasks = row_tiles * col_units;
+        const work = rows * out_dim * x.row_blocks;
+        const max_workers: usize = @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), max_q4_k_parallel_workers);
+        const workers: usize = if (quantParallelEnabled() and work >= 2 * 8192 and tasks >= 2) @min(max_workers, tasks) else 1;
+        var shared = Shared{ .x = x, .raw = raw, .bias = bias, .output = output, .rows = rows, .out_dim = out_dim, .col_width = col_width, .col_units = col_units, .tasks = tasks, .step = @max(1, tasks / (workers * 8)) };
+        if (workers <= 1) {
+            var row: usize = 0;
+            while (row < rows) : (row += row_tile) shared.tileAt(row, @min(rows, row + row_tile), 0, out_dim);
+            return;
+        }
+        var contexts: [max_q4_k_parallel_workers]Worker = undefined;
+        var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
+        for (contexts[0..workers], jobs[0..workers]) |*ctx, *job| {
+            ctx.* = .{ .shared = &shared };
+            job.* = .{ .fn_ptr = Worker.job, .ctx = ctx };
+        }
+        try dispatchAndCheckQuantWorkers(io, jobs[0..workers], contexts[0..workers]);
+    }
+
+    const QuantRange = struct {
+        input: []const f32,
+        q_values: []u8,
+        scales: []f32,
+        sums: []i32,
+        in_dim: usize,
+        row_blocks: usize,
+        first: usize,
+        end: usize,
+        err: ?anyerror = null,
+        fn job(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const rb = self.row_blocks;
+            quantizeLegacyActivationInto(self.input[self.first * self.in_dim .. self.end * self.in_dim], self.q_values[self.first * self.in_dim .. self.end * self.in_dim], self.scales[self.first * rb .. self.end * rb], self.sums[self.first * rb .. self.end * rb], self.end - self.first, self.in_dim, rb);
+        }
+    };
+
+    /// Each row quantizes alone, so row ranges split over the pool.
+    fn quantizeRows(io: ?std.Io, input: []const f32, q_values: []u8, scales: []f32, sums: []i32, rows: usize, in_dim: usize, row_blocks: usize) !void {
+        const workers: usize = if (quantParallelEnabled() and rows >= 16 and rows * in_dim >= 64 * 1024) @min(rows, @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), max_q4_k_parallel_workers)) else 1;
+        if (workers <= 1) return quantizeLegacyActivationInto(input, q_values, scales, sums, rows, in_dim, row_blocks);
+        var contexts: [max_q4_k_parallel_workers]QuantRange = undefined;
+        var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
+        for (contexts[0..workers], jobs[0..workers], 0..) |*ctx, *job, i| {
+            ctx.* = .{ .input = input, .q_values = q_values, .scales = scales, .sums = sums, .in_dim = in_dim, .row_blocks = row_blocks, .first = i * rows / workers, .end = (i + 1) * rows / workers };
+            job.* = .{ .fn_ptr = QuantRange.job, .ctx = ctx };
+        }
+        try dispatchAndCheckQuantWorkers(io, jobs[0..workers], contexts[0..workers]);
+    }
+
+    /// Projections of Q4_0 GGUF blocks sharing one quantized activation.
+    fn route(allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, raws: []const []const u8, biases: []const ?[]const f32, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize) !void {
+        if (in_dim % 32 != 0 or rows == 0) return error.InvalidQuantizedLinearShape;
+        const row_blocks = in_dim / 32;
+        for (raws, outputs) |raw, output| if (raw.len != out_dim * row_blocks * block_bytes or output.len < rows * out_dim) return error.InvalidQuantizedDataSize;
+        if (input.len < rows * in_dim) return error.InvalidQuantizedDataSize;
+        var q_stack: [q4_0_raw_row_max_in_dim]u8 align(16) = undefined;
+        var s_stack: [q4_0_raw_row_max_in_dim / 32]f32 = undefined;
+        var m_stack: [q4_0_raw_row_max_in_dim / 32]i32 = undefined;
+        var owned: ?struct { q: []u8, s: []f32, m: []i32 } = null;
+        defer if (owned) |o| {
+            allocator.free(o.q);
+            allocator.free(o.s);
+            allocator.free(o.m);
+        };
+        const on_stack = rows * in_dim <= q4_0_raw_row_max_in_dim;
+        if (!on_stack) {
+            const q = try allocator.alloc(u8, rows * in_dim);
+            errdefer allocator.free(q);
+            const sc = try allocator.alloc(f32, rows * row_blocks);
+            errdefer allocator.free(sc);
+            owned = .{ .q = q, .s = sc, .m = try allocator.alloc(i32, rows * row_blocks) };
+        }
+        const q_values = if (owned) |o| o.q else q_stack[0 .. rows * in_dim];
+        const scales = if (owned) |o| o.s else s_stack[0 .. rows * row_blocks];
+        const sums = if (owned) |o| o.m else m_stack[0 .. rows * row_blocks];
+        const quant_start = nativeQuantPhaseStart();
+        try quantizeRows(io, input[0 .. rows * in_dim], q_values, scales, sums, rows, in_dim, row_blocks);
+        noteNativeQuantPhase(.legacy_activation_quant, quant_start);
+        const compute_start = nativeQuantPhaseStart();
+        const x = Rows{ .q_values = q_values, .scales = scales, .in_dim = in_dim, .row_blocks = row_blocks };
+        for (raws, biases, outputs) |raw, bias, output| try dispatch(io, x, raw, bias, output, rows, out_dim);
+        noteNativeQuantPhase(.legacy_compute, compute_start);
+    }
+};
+
+/// Q4_0 layer matrices repacked into column pairs at load
+/// (`pair_interleaved`). Pair `p` (columns 2p and 2p+1) at block `b` is 36
+/// bytes at `(p * row_blocks + b) * 36`: both columns' f16 scales, then their
+/// quant bytes interleaved in eight-byte chunks ([c qs 0..8 | c+1 qs 0..8 |
+/// c qs 8..16 | c+1 qs 8..16]). One 16-byte load holds two SMMLA weight
+/// operands, one in its low nibbles and one in its high nibbles, so neither
+/// form widens or interleaves weights per call. Row pairs read activations
+/// quantized straight into the SMMLA row-pair order. Every element takes
+/// `Q4_0Raw`'s expression (exact integer block dots, then
+/// `acc = fma(input_scale * weight_scale, dot, acc)` in block order, plus the
+/// bias), so the outputs are bit-identical to it at every row count.
+const PairFormat = enum { q4_0, q8_0 };
+
+/// Where a pair repack reads the GGUF blocks when not through the mapping.
+const PairFileSource = struct { fd: std.posix.fd_t, offset: usize };
+
+const Q4_0Pairs = PairInterleaved(.q4_0);
+const Q8_0Pairs = PairInterleaved(.q8_0);
+
+fn PairInterleaved(comptime format: PairFormat) type {
+    return struct {
+        /// GGUF block bytes: 18 (Q4_0) or 34 (Q8_0).
+        const block_bytes: usize = switch (format) {
+            .q4_0 => Q4_0RawLegacyBlocks.block_bytes,
+            .q8_0 => 34,
+        };
+        const pair_bytes = 2 * block_bytes;
+        /// Column pairs one row-pair pass holds operands for (four columns).
+        const panel_pairs = 2;
+        /// Column pairs one one-row pass computes at once: for Q4_0 two pairs
+        /// fill one folded vector (four, two vectors, streamed 20% slower on
+        /// an M4 Max); Q8_0's twice-as-wide blocks stream best one pair at a
+        /// time.
+        const row_pairs_at_once: usize = if (format == .q8_0) 1 else 2;
+        const row_tile = Q4_0Raw.row_tile;
+        /// Column pairs a task takes: one row 64 columns (32 and 128 were
+        /// slower), several rows 16 columns.
+        const one_row_group_pairs = 32;
+        const one_row_min_group_pairs = 8;
+        /// Blocks x columns below which one row stays on the caller.
+        const one_row_min_parallel_work = 8192;
+        const group_pairs = 8;
+
+        /// One quantized row for the one-row form.
+        const OneRow = struct { xdup: []const U8x16, scales: []const f32 };
+
+        const FileSource = PairFileSource;
+
+        /// Repacks every column pair, split over the kernel pool. With `file`,
+        /// each worker reads its columns' blocks with plain file reads into a
+        /// bounded buffer, so `raw` (a mapping) is never touched.
+        fn repack(allocator: std.mem.Allocator, dst: []u8, raw: []const u8, file: ?FileSource, out_dim: usize, row_blocks: usize) !void {
+            const bb = block_bytes;
+            std.debug.assert(out_dim % 2 == 0 and raw.len == out_dim * row_blocks * bb and dst.len == raw.len);
+            const pairs = out_dim / 2;
+            const pair_row_bytes = 2 * row_blocks * bb;
+            // Pairs one file read covers: about 256 KiB a worker.
+            const chunk_pairs = @max(1, (256 * 1024) / pair_row_bytes);
+            const Range = struct {
+                dst: []u8,
+                raw: []const u8,
+                file: ?FileSource,
+                scratch: []u8,
+                row_blocks: usize,
+                chunk_pairs: usize,
+                first: usize,
+                end: usize,
+                err: ?anyerror = null,
+                fn run(ctx: *anyopaque) void {
+                    const r: *@This() = @ptrCast(@alignCast(ctx));
+                    r.go() catch |e| {
+                        r.err = e;
+                    };
+                }
+                fn go(r: *@This()) !void {
+                    const f = r.file orelse return repackPairs(r.dst, r.raw, 0, r.row_blocks, r.first, r.end);
+                    const prb = 2 * r.row_blocks * block_bytes;
+                    var p = r.first;
+                    while (p < r.end) {
+                        const n = @min(r.chunk_pairs, r.end - p);
+                        const buf = r.scratch[0 .. n * prb];
+                        try @import("../util/c_file.zig").readRegionFromFd(f.fd, buf, f.offset + p * prb);
+                        repackPairs(r.dst, buf, p, r.row_blocks, p, p + n);
+                        p += n;
+                    }
+                }
+            };
+            const workers = if (raw.len >= 1 << 20) @min(pairs, linalg.pool.cachedCpuCount(), linalg.pool.max_workers) else 1;
+            const scratch_each = if (file != null) @min(chunk_pairs, pairs) * pair_row_bytes else 0;
+            const scratch = try allocator.alloc(u8, scratch_each * workers);
+            defer allocator.free(scratch);
+            var ranges: [linalg.pool.max_workers]Range = undefined;
+            var jobs: [linalg.pool.max_workers]linalg.pool.Job = undefined;
+            for (0..workers) |i| {
+                ranges[i] = .{ .dst = dst, .raw = raw, .file = file, .scratch = scratch[i * scratch_each ..][0..scratch_each], .row_blocks = row_blocks, .chunk_pairs = chunk_pairs, .first = i * pairs / workers, .end = (i + 1) * pairs / workers };
+                jobs[i] = .{ .fn_ptr = Range.run, .ctx = &ranges[i] };
+            }
+            if (workers <= 1) Range.run(&ranges[0]) else linalg.pool.dispatchKernelJobs(null, jobs[0..workers]) catch unreachable;
+            for (ranges[0..workers]) |r| if (r.err) |e| return e;
+        }
+
+        /// Pairs `first..end` from `src`, whose first byte is pair `src_first`'s.
+        fn repackPairs(dst: []u8, src: []const u8, src_first: usize, row_blocks: usize, first: usize, end: usize) void {
+            const bb = block_bytes;
+            for (first..end) |p| for (0..row_blocks) |b| {
+                const q = p - src_first;
+                const c0 = src[(2 * q * row_blocks + b) * bb ..][0..bb];
+                const c1 = src[((2 * q + 1) * row_blocks + b) * bb ..][0..bb];
+                const d = dst[(p * row_blocks + b) * pair_bytes ..][0..pair_bytes];
+                @memcpy(d[0..2], c0[0..2]);
+                @memcpy(d[2..4], c1[0..2]);
+                // Eight-byte chunks of quant bytes, the two columns alternating.
+                inline for (0..(bb - 2) / 8) |j| {
+                    @memcpy(d[4 + 16 * j ..][0..8], c0[2 + 8 * j ..][0..8]);
+                    @memcpy(d[12 + 16 * j ..][0..8], c1[2 + 8 * j ..][0..8]);
+                }
+            };
+        }
+
+        /// The four SMMLA weight operands [c k8j..8j+8 | c+1 k8j..8j+8], j = 0..3:
+        /// Q4_0 decodes them from the nibbles of two loads, Q8_0 loads them.
+        inline fn operands(pb: *const [pair_bytes]u8) [4]U8x16 {
+            if (comptime format == .q8_0) return .{ pb[4..20].*, pb[20..36].*, pb[36..52].*, pb[52..68].* };
+            const v0: U8x16 = pb[4..20].*;
+            const v1: U8x16 = pb[20..36].*;
+            const low: U8x16 = @splat(0x0f);
+            const eight: U8x16 = @splat(8);
+            const four: @Vector(16, u3) = @splat(4);
+            return .{ (v0 & low) -% eight, (v1 & low) -% eight, (v0 >> four) -% eight, (v1 >> four) -% eight };
+        }
+
+        inline fn pairBlock(rep: []const u8, row_blocks: usize, p: usize, b: usize) *const [pair_bytes]u8 {
+            return rep[(p * row_blocks + b) * pair_bytes ..][0..pair_bytes];
+        }
+
+        /// One row's activation blocks duplicated into the pair operand order:
+        /// block `b` holds [x 8j..8j+8 | x 8j..8j+8] for j = 0..3, so one row
+        /// against a pair operand puts column c in dot lanes 0-1 and column c+1
+        /// in lanes 2-3. Built once per projection call.
+        fn duplicateRow(qx: []const u8, xdup: []U8x16, row_blocks: usize) void {
+            for (0..row_blocks) |b| {
+                const xb = qx[b * 32 ..][0..32];
+                inline for (0..4) |j| xdup[b * 4 + j] = dupChunk(xb, j);
+            }
+        }
+
+        inline fn dupChunk(x: *const [32]u8, comptime j: usize) U8x16 {
+            const v: U8x16 = x[(j / 2) * 16 ..][0..16].*;
+            const base: i32 = (j % 2) * 8;
+            comptime var mask: [16]i32 = undefined;
+            inline for (0..16) |i| mask[i] = base + @as(i32, @intCast(i % 8));
+            return @shuffle(u8, v, undefined, mask);
+        }
+
+        /// One row, column pairs `first..end`.
+        fn oneRow(xdup: []const U8x16, sx: []const f32, row_blocks: usize, rep: []const u8, bias: ?[]const f32, output: []f32, first: usize, end: usize) void {
+            var p = first;
+            while (p + row_pairs_at_once <= end) : (p += row_pairs_at_once) pairsAt(row_pairs_at_once, xdup, sx, row_blocks, rep, bias, output, p);
+            while (p < end) : (p += 1) pairsAt(1, xdup, sx, row_blocks, rep, bias, output, p);
+        }
+
+        /// `n` column pairs (even `n`, or one) of one row. Two pairs' dots fold
+        /// with one pairwise add into [p c, p c+1, p+1 c, p+1 c+1] and take the
+        /// float steps together: each lane is `Q4_0Raw`'s `fma(sx * d, dot, acc)`.
+        inline fn pairsAt(comptime n: usize, xdup: []const U8x16, sx: []const f32, row_blocks: usize, rep: []const u8, bias: ?[]const f32, output: []f32, p0: usize) void {
+            const lanes = (n + 1) / 2;
+            var acc: [lanes]F32x4 = @splat(@splat(0));
+            for (0..row_blocks) |b| {
+                const xd = xdup[b * 4 ..][0..4];
+                var dot: [2 * lanes]I32x4 = @splat(@splat(0));
+                var half: [2 * lanes]@Vector(2, u16) = @splat(@splat(0));
+                inline for (0..n) |i| {
+                    const pb = pairBlock(rep, row_blocks, p0 + i, b);
+                    const w = operands(pb);
+                    inline for (0..4) |j| dot[i] = kRawDot16(dot[i], xd[j], w[j]);
+                    half[i] = .{ std.mem.readInt(u16, pb[0..2], .little), std.mem.readInt(u16, pb[2..4], .little) };
+                }
+                const sxb: F32x4 = @splat(sx[b]);
+                inline for (0..lanes) |l| {
+                    const folded = foldPairs(dot[2 * l], dot[2 * l + 1]);
+                    const bits: @Vector(4, u16) = @shuffle(u16, half[2 * l], half[2 * l + 1], [4]i32{ 0, 1, -1, -2 });
+                    const d: F32x4 = @floatCast(@as(@Vector(4, f16), @bitCast(bits)));
+                    acc[l] = @mulAdd(F32x4, sxb * d, @as(F32x4, @floatFromInt(folded)), acc[l]);
+                }
+            }
+            inline for (0..n) |i| inline for (0..2) |c| {
+                const o = 2 * (p0 + i) + c;
+                const v = acc[i / 2][(i % 2) * 2 + c];
+                output[o] = if (bias) |values| v + values[o] else v;
+            };
+        }
+
+        /// [a0+a1, a2+a3, c0+c1, c2+c3]: one ADDP on ARM.
+        inline fn foldPairs(a: I32x4, c: I32x4) I32x4 {
+            if (comptime builtin.cpu.arch == .aarch64) return pairwiseAddI32(a, c);
+            return @shuffle(i32, a, c, [4]i32{ 0, 2, -1, -3 }) + @shuffle(i32, a, c, [4]i32{ 1, 3, -2, -4 });
+        }
+
+        /// Activation rows quantized into SMMLA row-pair order: row pair `q` at
+        /// block `b` holds four operands [r0 k8j..8j+8 | r1 k8j..8j+8] (64 bytes)
+        /// and the scales [s0, s0, s1, s1]; an unpaired last row pairs with
+        /// itself.
+        const RowPairs = struct {
+            values: []u8,
+            scales: []F32x4,
+            row_blocks: usize,
+
+            fn pairCount(rows: usize) usize {
+                return (rows + 1) / 2;
+            }
+
+            fn writeRow(self: RowPairs, q_row: []const u8, s_row: []const f32, row: usize, lane: usize) void {
+                const q = row / 2;
+                for (0..self.row_blocks) |b| {
+                    const base = (q * self.row_blocks + b) * 64;
+                    inline for (0..4) |j| @memcpy(self.values[base + j * 16 + lane * 8 ..][0..8], q_row[b * 32 + j * 8 ..][0..8]);
+                    const pair_scales: *[4]f32 = @ptrCast(&self.scales[q * self.row_blocks + b]);
+                    pair_scales[2 * lane] = s_row[b];
+                    pair_scales[2 * lane + 1] = s_row[b];
+                }
+            }
+
+            /// Rows `first..end`, each quantized alone (`quantizeLegacyActivationInto`).
+            fn quantize(self: RowPairs, input: []const f32, rows: usize, in_dim: usize, first: usize, end: usize) void {
+                var q_row: [q4_0_raw_row_max_in_dim]u8 = undefined;
+                var s_row: [q4_0_raw_row_max_in_dim / 32]f32 = undefined;
+                var m_row: [q4_0_raw_row_max_in_dim / 32]i32 = undefined;
+                for (first..end) |r| {
+                    quantizeLegacyActivationInto(input[r * in_dim ..][0..in_dim], q_row[0..in_dim], s_row[0..self.row_blocks], m_row[0..self.row_blocks], 1, in_dim, self.row_blocks);
+                    self.writeRow(q_row[0..in_dim], s_row[0..self.row_blocks], r, r % 2);
+                    if (r + 1 == rows and r % 2 == 0) self.writeRow(q_row[0..in_dim], s_row[0..self.row_blocks], r, 1);
+                }
+            }
+        };
+
+        const QuantTask = struct {
+            x: RowPairs,
+            input: []const f32,
+            rows: usize,
+            in_dim: usize,
+            first: usize,
+            end: usize,
+            err: ?anyerror = null,
+            fn job(ctx: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.x.quantize(self.input, self.rows, self.in_dim, self.first, self.end);
+            }
+        };
+
+        /// Row pairs split over the pool; a few rows already fill it.
+        fn quantizeRowPairs(io: ?std.Io, x: RowPairs, input: []const f32, rows: usize, in_dim: usize) !void {
+            const pairs = RowPairs.pairCount(rows);
+            const workers: usize = if (quantParallelEnabled() and pairs >= 2 and rows * in_dim >= 8192) @min(pairs, @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), max_q4_k_parallel_workers)) else 1;
+            if (workers <= 1) return x.quantize(input, rows, in_dim, 0, rows);
+            var contexts: [max_q4_k_parallel_workers]QuantTask = undefined;
+            var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
+            for (contexts[0..workers], jobs[0..workers], 0..) |*ctx, *job, i| {
+                // Whole row pairs per worker: a pair's two rows write one operand.
+                ctx.* = .{ .x = x, .input = input, .rows = rows, .in_dim = in_dim, .first = @min(rows, 2 * (i * pairs / workers)), .end = @min(rows, 2 * ((i + 1) * pairs / workers)) };
+                job.* = .{ .fn_ptr = QuantTask.job, .ctx = ctx };
+            }
+            try dispatchAndCheckQuantWorkers(io, jobs[0..workers], contexts[0..workers]);
+        }
+
+        /// Row pairs `first_pair..end_pair` against `n` column pairs from `p0`.
+        fn panelRows(comptime n: usize, x: RowPairs, rep: []const u8, bias: ?[]const f32, output: []f32, rows: usize, out_dim: usize, first_pair: usize, end_pair: usize, p0: usize) void {
+            const row_blocks = x.row_blocks;
+            var ops_: [q4_0_raw_matmul_max_row_blocks][n][4]U8x16 = undefined;
+            var ws: [q4_0_raw_matmul_max_row_blocks][n]F32x4 = undefined;
+            for (0..row_blocks) |b| inline for (0..n) |i| {
+                const pb = pairBlock(rep, row_blocks, p0 + i, b);
+                ops_[b][i] = operands(pb);
+                const d0 = decodeFp16Le(pb[0], pb[1]);
+                const d1 = decodeFp16Le(pb[2], pb[3]);
+                ws[b][i] = .{ d0, d1, d0, d1 };
+            };
+            // Two row pairs at a time share each operand load.
+            var q = first_pair;
+            while (q + 2 <= end_pair) : (q += 2) rowPairsAt(n, 2, x, &ops_, &ws, bias, output, rows, out_dim, q, p0);
+            if (q < end_pair) rowPairsAt(n, 1, x, &ops_, &ws, bias, output, rows, out_dim, q, p0);
+        }
+
+        inline fn rowPairsAt(comptime n: usize, comptime m: usize, x: RowPairs, ops_: *const [q4_0_raw_matmul_max_row_blocks][n][4]U8x16, ws: *const [q4_0_raw_matmul_max_row_blocks][n]F32x4, bias: ?[]const f32, output: []f32, rows: usize, out_dim: usize, q0: usize, p0: usize) void {
+            const row_blocks = x.row_blocks;
+            var acc: [m][n]F32x4 = @splat(@splat(@splat(0)));
+            for (0..row_blocks) |b| {
+                inline for (0..m) |k| {
+                    const q = q0 + k;
+                    const a: *const [64]u8 = x.values[(q * row_blocks + b) * 64 ..][0..64];
+                    const av = [4]U8x16{ a[0..16].*, a[16..32].*, a[32..48].*, a[48..64].* };
+                    const rs = x.scales[q * row_blocks + b];
+                    inline for (0..n) |i| {
+                        var dot: I32x4 = @splat(0);
+                        inline for (0..4) |j| dot = aarch64Smmla(dot, av[j], ops_[b][i][j]);
+                        acc[k][i] = @mulAdd(F32x4, rs * ws[b][i], @as(F32x4, @floatFromInt(dot)), acc[k][i]);
+                    }
+                }
+            }
+            inline for (0..m) |k| {
+                const r0 = 2 * (q0 + k);
+                const paired = r0 + 1 < rows;
+                inline for (0..n) |i| {
+                    const o = 2 * (p0 + i);
+                    var v = acc[k][i];
+                    if (bias) |values| v += F32x4{ values[o], values[o + 1], values[o], values[o + 1] };
+                    output[r0 * out_dim + o] = v[0];
+                    output[r0 * out_dim + o + 1] = v[1];
+                    if (paired) {
+                        output[(r0 + 1) * out_dim + o] = v[2];
+                        output[(r0 + 1) * out_dim + o + 1] = v[3];
+                    }
+                }
+            }
+        }
+
+        /// The projections of one call (up to three matrices of one shape
+        /// sharing the quantized activation) run as one task list, so the
+        /// pool is entered once per call.
+        const Shared = struct {
+            one: OneRow,
+            pairs_x: RowPairs,
+            reps: []const []const u8,
+            biases: []const ?[]const f32,
+            outputs: []const []f32,
+            rows: usize,
+            out_dim: usize,
+            col_units: usize,
+            /// Column pairs a task takes.
+            width: usize,
+            /// Tasks of one matrix.
+            matrix_tasks: usize,
+            tasks: usize,
+            step: usize,
+            next: std.atomic.Value(usize) = .init(0),
+
+            fn run(s: *const Shared, task: usize) void {
+                const m = task / s.matrix_tasks;
+                const index = task % s.matrix_tasks;
+                const rep = s.reps[m];
+                const bias = s.biases[m];
+                const output = s.outputs[m];
+                const tile_index = index / s.col_units;
+                const unit = index % s.col_units;
+                const first = unit * s.width;
+                const end = @min(s.out_dim / 2, first + s.width);
+                if (s.rows == 1) return oneRow(s.one.xdup, s.one.scales, s.pairs_x.row_blocks, rep, bias, output, first, end);
+                const first_pair = tile_index * (row_tile / 2);
+                const end_pair = @min(RowPairs.pairCount(s.rows), first_pair + row_tile / 2);
+                var p = first;
+                while (p + panel_pairs <= end) : (p += panel_pairs) panelRows(panel_pairs, s.pairs_x, rep, bias, output, s.rows, s.out_dim, first_pair, end_pair, p);
+                if (p < end) panelRows(1, s.pairs_x, rep, bias, output, s.rows, s.out_dim, first_pair, end_pair, p);
+            }
+        };
+
+        const Worker = struct {
+            shared: *Shared,
+            err: ?anyerror = null,
+            fn job(ctx: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                const s = self.shared;
+                while (true) {
+                    const i = s.next.fetchAdd(s.step, .monotonic);
+                    if (i >= s.tasks) break;
+                    for (i..@min(s.tasks, i + s.step)) |index| s.run(index);
+                }
+            }
+        };
+
+        /// Column pairs a one-row task takes: 64 columns, or fewer when a
+        /// call's matrices are too small to give every worker a task.
+        fn oneRowWidth(pairs: usize, matrices: usize, max_workers: usize) usize {
+            const even = (pairs * matrices + max_workers - 1) / max_workers;
+            return @max(one_row_min_group_pairs, @min(one_row_group_pairs, even + (even & 1)));
+        }
+
+        fn dispatch(io: ?std.Io, one: OneRow, pairs_x: RowPairs, reps: []const []const u8, biases: []const ?[]const f32, outputs: []const []f32, rows: usize, out_dim: usize, row_blocks: usize) !void {
+            const max_workers: usize = @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), max_q4_k_parallel_workers);
+            const width: usize = if (rows == 1) oneRowWidth(out_dim / 2, reps.len, max_workers) else group_pairs;
+            const col_units = (out_dim / 2 + width - 1) / width;
+            const row_tiles = if (rows == 1) 1 else (rows + row_tile - 1) / row_tile;
+            const matrix_tasks = row_tiles * col_units;
+            const tasks = reps.len * matrix_tasks;
+            const work = reps.len * rows * out_dim * row_blocks;
+            // One row: a small matrix (Gemma 4's 256-column per-layer gate,
+            // 1,536 x 256 projection) runs on the pool too; on one core it
+            // took longer than the hand-over.
+            const min_work: usize = if (rows == 1) one_row_min_parallel_work else 2 * 8192;
+            const workers: usize = if (quantParallelEnabled() and work >= min_work and tasks >= 2) @min(max_workers, tasks) else 1;
+            var shared = Shared{ .one = one, .pairs_x = pairs_x, .reps = reps, .biases = biases, .outputs = outputs, .rows = rows, .out_dim = out_dim, .col_units = col_units, .width = width, .matrix_tasks = matrix_tasks, .tasks = tasks, .step = @max(1, tasks / (workers * 8)) };
+            if (workers <= 1) {
+                for (0..tasks) |index| shared.run(index);
+                return;
+            }
+            var contexts: [max_q4_k_parallel_workers]Worker = undefined;
+            var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
+            for (contexts[0..workers], jobs[0..workers]) |*ctx, *job| {
+                ctx.* = .{ .shared = &shared };
+                job.* = .{ .fn_ptr = Worker.job, .ctx = ctx };
+            }
+            try dispatchAndCheckQuantWorkers(io, jobs[0..workers], contexts[0..workers]);
+        }
+
+        /// Shapes the program takes: the row-pair form holds a panel's operands
+        /// for every block of a row.
+        fn servesShape(rows: usize, in_dim: usize, out_dim: usize) bool {
+            return native_aarch64_i8mm and in_dim % 32 == 0 and out_dim % 2 == 0 and rows > 0 and in_dim <= q4_0_raw_row_max_in_dim and
+                in_dim / 32 <= q4_0_raw_matmul_max_row_blocks;
+        }
+
+        /// Projections of one shape whose matrices are all repacked; false
+        /// leaves them to `Q4_0Raw`.
+        fn routeStorages(allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, storages: []const *const QuantizedStorage, biases: []const ?[]const f32, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize) !bool {
+            if (!servesShape(rows, in_dim, out_dim)) return false;
+            var reps: [3][]const u8 = undefined;
+            const known: gguf_tensor_types.KnownTensorType = switch (format) {
+                .q4_0 => .Q4_0,
+                .q8_0 => .Q8_0,
+            };
+            for (storages, 0..) |storage, i| {
+                if (!storage.tensor_type.eql(.{ .known = known })) return false;
+                reps[i] = storage.preparedBytes(.pair_interleaved) orelse return false;
+                if (reps[i].len != out_dim * (in_dim / 32) * block_bytes) return false;
+            }
+            try route(allocator, io, input, reps[0..storages.len], biases, outputs, rows, in_dim, out_dim);
+            return true;
+        }
+
+        /// Projections of repacked Q4_0 matrices sharing one quantized activation.
+        fn route(allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, reps: []const []const u8, biases: []const ?[]const f32, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize) !void {
+            if (in_dim % 32 != 0 or rows == 0 or out_dim % 2 != 0 or in_dim > q4_0_raw_row_max_in_dim) return error.InvalidQuantizedLinearShape;
+            const row_blocks = in_dim / 32;
+            for (reps, outputs) |rep, output| if (rep.len != out_dim * row_blocks * block_bytes or output.len < rows * out_dim) return error.InvalidQuantizedDataSize;
+            if (input.len < rows * in_dim) return error.InvalidQuantizedDataSize;
+            if (rows == 1) {
+                var q_row: [q4_0_raw_row_max_in_dim]u8 align(16) = undefined;
+                var s_row: [q4_0_raw_row_max_in_dim / 32]f32 = undefined;
+                var m_row: [q4_0_raw_row_max_in_dim / 32]i32 = undefined;
+                const quant_start = nativeQuantPhaseStart();
+                quantizeLegacyActivationInto(input[0..in_dim], q_row[0..in_dim], s_row[0..row_blocks], m_row[0..row_blocks], 1, in_dim, row_blocks);
+                noteNativeQuantPhase(.legacy_activation_quant, quant_start);
+                const compute_start = nativeQuantPhaseStart();
+                var xdup: [q4_0_raw_row_max_in_dim / 32 * 4]U8x16 = undefined;
+                duplicateRow(q_row[0..in_dim], xdup[0 .. row_blocks * 4], row_blocks);
+                const one = OneRow{ .xdup = xdup[0 .. row_blocks * 4], .scales = s_row[0..row_blocks] };
+                const row_only = RowPairs{ .values = &.{}, .scales = &.{}, .row_blocks = row_blocks };
+                try dispatch(io, one, row_only, reps, biases, outputs, 1, out_dim, row_blocks);
+                noteNativeQuantPhase(.legacy_compute, compute_start);
+                return;
+            }
+            const pair_count = RowPairs.pairCount(rows);
+            const value_bytes = pair_count * row_blocks * 64;
+            const scale_count = pair_count * row_blocks;
+            var v_stack: [q4_0_raw_row_max_in_dim]u8 align(16) = undefined;
+            var s_stack: [q4_0_raw_row_max_in_dim / 64]F32x4 = undefined;
+            const on_stack = value_bytes <= v_stack.len and scale_count <= s_stack.len;
+            var owned: ?struct { v: []u8, s: []F32x4 } = null;
+            defer if (owned) |o| {
+                allocator.free(o.v);
+                allocator.free(o.s);
+            };
+            if (!on_stack) {
+                const v = try allocator.alloc(u8, value_bytes);
+                errdefer allocator.free(v);
+                owned = .{ .v = v, .s = try allocator.alloc(F32x4, scale_count) };
+            }
+            const x = RowPairs{ .values = if (owned) |o| o.v else v_stack[0..value_bytes], .scales = if (owned) |o| o.s else s_stack[0..scale_count], .row_blocks = row_blocks };
+            const quant_start = nativeQuantPhaseStart();
+            try quantizeRowPairs(io, x, input[0 .. rows * in_dim], rows, in_dim);
+            noteNativeQuantPhase(.legacy_activation_quant, quant_start);
+            const compute_start = nativeQuantPhaseStart();
+            try dispatch(io, .{ .xdup = &.{}, .scales = &.{} }, x, reps, biases, outputs, rows, out_dim, row_blocks);
+            noteNativeQuantPhase(.legacy_compute, compute_start);
+        }
+    };
+}
+
+test "Q4_0 layer matrices repacked at load from the file give the GGUF-block program's bits at every row count" {
+    if (!native_aarch64_i8mm) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const c_file = @import("../util/c_file.zig");
+    var prng = std.Random.DefaultPrng.init(0x7e9a);
+    const random = prng.random();
+    const tt: gguf_tensor_types.TensorType = .{ .known = .Q4_0 };
+    // 1,048 columns: whole panels; 1,050: a two-pair tail; 2: one pair.
+    // 24,576 x 1,536: several file reads a worker.
+    for ([_][2]usize{ .{ 1024, 1048 }, .{ 2048, 1050 }, .{ 512, 2 }, .{ 1536, 24576 } }) |shape| {
+        const k, const n = shape;
+        const weights = try a.alloc(f32, k * n);
+        defer a.free(weights);
+        for (weights) |*v| v.* = (random.float(f32) * 2 - 1) / 16.0;
+        const raw = try quant_codec.quantizeQ4_0FromF32(a, weights);
+        defer a.free(raw);
+        // The blocks sit 100 bytes into a file, as a GGUF tensor does.
+        const file_bytes = try a.alloc(u8, 100 + raw.len);
+        defer a.free(file_bytes);
+        @memset(file_bytes[0..100], 0xa5);
+        @memcpy(file_bytes[100..], raw);
+        var region = try c_file.mmapTempCopy(a, "antfly-q4-0-pairs", file_bytes);
+        defer region.deinit();
+        var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+        defer store.resident_weights.deinit(a);
+        // A named layer matrix over the mapping, and a heap copy; an unnamed
+        // one keeps its GGUF blocks.
+        var mapped = QuantizedStorage{ .allocator = a, .raw_bytes = region.data[100..], .raw_owned = false, .raw_mmap_backed = true, .raw_mmap_source_bytes = region.data, .raw_file_fd = region.fd, .tensor_type = tt, .shape = try a.dupe(i64, &.{ @intCast(n), @intCast(k) }), .source_name = try a.dupe(u8, "blk.0.ffn_up.weight") };
+        defer mapped.deinit();
+        var heap = QuantizedStorage{ .allocator = a, .raw_bytes = try a.dupe(u8, raw), .raw_owned = true, .tensor_type = tt, .shape = try a.dupe(i64, mapped.shape), .source_name = try a.dupe(u8, "blk.0.ffn_up.weight") };
+        defer heap.deinit();
+        try std.testing.expect(pairRepackServes(&mapped));
+        try std.testing.expect(!nativePreparedStorageComplete(&mapped, .Q4_0));
+        try store.resident_weights.put(a, "mapped", .{ .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "mapped", .allocator = a, .owns_data = false, .owns_shape = false }, .quantized = true, .quantized_storage = mapped });
+        try prepareReplacingLayoutsAtLoad(&store);
+        mapped = store.resident_weights.get("mapped").?.quantized_storage.?;
+        try std.testing.expect(nativePreparedStorageComplete(&mapped, .Q4_0));
+        try prepareNativeQuantizedStorage(&heap);
+        const rep = mapped.preparedBytes(.pair_interleaved) orelse return error.TestExpectedRepack;
+        try std.testing.expectEqualSlices(u8, heap.preparedBytes(.pair_interleaved).?, rep);
+        // The mapped blocks stand for no bytes of their own in the budget.
+        try std.testing.expectEqual(raw.len, quantizedStorageBudgetBytes(&mapped));
+        var unnamed = QuantizedStorage{ .allocator = a, .raw_bytes = raw, .raw_owned = false, .tensor_type = tt, .shape = mapped.shape };
+        try std.testing.expect(!pairRepackServes(&unnamed));
+        for ([_]usize{ 1, 2, 3, 7, 15, 24, 66 }) |m| {
+            if (n > 4096 and m > 3) continue;
+            const input = try a.alloc(f32, m * k);
+            defer a.free(input);
+            for (input, 0..) |*v, i| v.* = (random.float(f32) * 2 - 1) * (if (i % 89 == 7) @as(f32, 12) else 1);
+            const expected = try a.alloc(f32, m * n);
+            defer a.free(expected);
+            const actual = try a.alloc(f32, m * n);
+            defer a.free(actual);
+            try Q4_0Raw.route(a, null, input, &.{raw}, &.{null}, &.{expected}, m, k, n);
+            // The storage route reads the repacked bytes, serial and on the pool.
+            for ([_]?std.Io{ null, std.testing.io }) |io| {
+                @memset(actual, std.math.nan(f32));
+                try std.testing.expect(try linearNoBiasQuantized(io, &mapped, input, actual, m, k, n));
+                try std.testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(expected)), @as([]const u32, @ptrCast(actual)));
+            }
+        }
+    }
+}
+
+test "Q8_0 layer matrices repacked at load give each row one expression at every row count" {
+    if (!native_aarch64_i8mm) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const c_file = @import("../util/c_file.zig");
+    var prng = std.Random.DefaultPrng.init(0x5108);
+    const random = prng.random();
+    const tt: gguf_tensor_types.TensorType = .{ .known = .Q8_0 };
+    for ([_][2]usize{ .{ 1024, 1048 }, .{ 2048, 1050 }, .{ 512, 2 } }) |shape| {
+        const k, const n = shape;
+        const weights = try a.alloc(f32, k * n);
+        defer a.free(weights);
+        for (weights) |*v| v.* = (random.float(f32) * 2 - 1) / 16.0;
+        const raw = try quant_codec.quantizeQ8_0FromF32(a, weights);
+        defer a.free(raw);
+        const decoded = try a.alloc(f32, k * n);
+        defer a.free(decoded);
+        try quant_codec.dequantizeToFloat32(tt, raw, decoded);
+        const file_bytes = try a.alloc(u8, 64 + raw.len);
+        defer a.free(file_bytes);
+        @memset(file_bytes[0..64], 0);
+        @memcpy(file_bytes[64..], raw);
+        var region = try c_file.mmapTempCopy(a, "antfly-q8-0-pairs", file_bytes);
+        defer region.deinit();
+        var storage = QuantizedStorage{ .allocator = a, .raw_bytes = region.data[64..], .raw_owned = false, .raw_mmap_backed = true, .raw_mmap_source_bytes = region.data, .raw_file_fd = region.fd, .tensor_type = tt, .shape = try a.dupe(i64, &.{ @intCast(n), @intCast(k) }), .source_name = try a.dupe(u8, "blk.3.attn_q.weight") };
+        defer storage.deinit();
+        try std.testing.expect(pairRepackServes(&storage));
+        try prepareNativeQuantizedStorage(&storage);
+        try std.testing.expect(nativePreparedStorageComplete(&storage, .Q8_0));
+        try std.testing.expectEqual(raw.len, storage.preparedBytes(.pair_interleaved).?.len);
+        var heap = QuantizedStorage{ .allocator = a, .raw_bytes = try a.dupe(u8, raw), .raw_owned = true, .tensor_type = tt, .shape = try a.dupe(i64, storage.shape), .source_name = try a.dupe(u8, "blk.3.attn_q.weight") };
+        defer heap.deinit();
+        try prepareNativeQuantizedStorage(&heap);
+        try std.testing.expectEqualSlices(u8, heap.preparedBytes(.pair_interleaved).?, storage.preparedBytes(.pair_interleaved).?);
+        for ([_]usize{ 1, 2, 3, 15, 66 }) |m| {
+            const input = try a.alloc(f32, m * k);
+            defer a.free(input);
+            for (input, 0..) |*v, i| v.* = (random.float(f32) * 2 - 1) * (if (i % 89 == 7) @as(f32, 12) else 1);
+            const got = try a.alloc(f32, m * n);
+            defer a.free(got);
+            const one = try a.alloc(f32, n);
+            defer a.free(one);
+            for ([_]?std.Io{ null, std.testing.io }) |io| {
+                @memset(got, std.math.nan(f32));
+                try std.testing.expect(try linearNoBiasQuantized(io, &storage, input, got, m, k, n));
+                // Each row alone gives the same bits, and the product is the
+                // Q8_0 activation rows' against the stored weights.
+                for (0..m) |r| {
+                    try std.testing.expect(try linearNoBiasQuantized(io, &storage, input[r * k ..][0..k], one, 1, k, n));
+                    try std.testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(one)), @as([]const u32, @ptrCast(got[r * n ..][0..n])));
+                }
+                var err: f64 = 0;
+                var norm: f64 = 0;
+                for (0..m) |r| for (0..n) |c| {
+                    var expected: f64 = 0;
+                    for (0..k) |j| expected += @as(f64, input[r * k + j]) * decoded[c * k + j];
+                    err += (got[r * n + c] - expected) * (got[r * n + c] - expected);
+                    norm += expected * expected;
+                };
+                try std.testing.expect(@sqrt(err / norm) < 2e-2);
+            }
+        }
+    }
+}
+
+test "an untied output head is repacked like a layer matrix and an embedding table is not" {
+    if (!native_aarch64_i8mm) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const raw = try a.alloc(u8, 64 * (256 / 32) * 34);
+    defer a.free(raw);
+    @memset(raw, 0);
+    const shape = [_]i64{ 64, 256 };
+    for ([_]struct { name: []const u8, served: bool }{
+        .{ .name = "output.weight", .served = true },
+        .{ .name = "blk.7.ffn_down.weight", .served = true },
+        .{ .name = "token_embd.weight", .served = false },
+        .{ .name = "per_layer_token_embd.weight", .served = false },
+    }) |case| {
+        const storage = QuantizedStorage{ .allocator = a, .raw_bytes = raw, .raw_owned = false, .tensor_type = .{ .known = .Q8_0 }, .shape = &shape, .source_name = @constCast(case.name) };
+        try std.testing.expectEqual(case.served, pairRepackServes(&storage));
+    }
+}
+
+test "Q4_0 pair-interleaved matrices give the GGUF-block program's bits at every row count" {
+    if (!native_aarch64_i8mm) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    inline for (.{ 1536, 6144 }) |in_dim| {
+        const row_blocks = in_dim / 32;
+        // 2 columns: one pair; 6: a one-pair panel tail; 300 and 1032 several groups.
+        for ([_]usize{ 2, 6, 300, 1032 }) |out_dim| {
+            const raw = try a.alloc(u8, out_dim * row_blocks * 18);
+            defer a.free(raw);
+            var prng = std.Random.DefaultPrng.init(out_dim + in_dim);
+            const random = prng.random();
+            for (0..out_dim * row_blocks) |b| {
+                const block = raw[b * 18 ..][0..18];
+                const d: f16 = @floatCast(0.001 + random.float(f32) * 0.05);
+                std.mem.writeInt(u16, block[0..2], @bitCast(d), .little);
+                random.bytes(block[2..18]);
+            }
+            const rep = try a.alloc(u8, raw.len);
+            defer a.free(rep);
+            try Q4_0Pairs.repack(a, rep, raw, null, out_dim, row_blocks);
+            const bias = try a.alloc(f32, out_dim);
+            defer a.free(bias);
+            for (bias, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i)));
+            for ([_]usize{ 1, 2, 3, 15, 64, 65, 130 }) |rows| {
+                const input = try a.alloc(f32, rows * in_dim);
+                defer a.free(input);
+                for (input, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.37) * (if (i % 97 == 3) @as(f32, 9) else 2);
+                const want = try a.alloc(f32, rows * out_dim);
+                defer a.free(want);
+                const got = try a.alloc(f32, rows * out_dim);
+                defer a.free(got);
+                for ([_]?[]const f32{ null, bias }) |b| {
+                    try Q4_0Raw.route(a, null, input, &.{raw}, &.{b}, &.{want}, rows, in_dim, out_dim);
+                    @memset(got, std.math.nan(f32));
+                    try Q4_0Pairs.route(a, null, input, &.{rep}, &.{b}, &.{got}, rows, in_dim, out_dim);
+                    try std.testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(want)), @as([]const u32, @ptrCast(got)));
+                    @memset(got, std.math.nan(f32));
+                    try Q4_0Pairs.route(a, std.testing.io, input, &.{rep}, &.{b}, &.{got}, rows, in_dim, out_dim);
+                    try std.testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(want)), @as([]const u32, @ptrCast(got)));
+                }
+            }
+        }
+    }
+}
+
+/// The int8 dot of one activation block with one Q4_0 block's centered
+/// nibbles (element `i` is `qs[i] & 15`, element `i + 16` is `qs[i] >> 4`,
+/// each minus 8).
+inline fn dotQ4_0RawBlock(qx: *const [32]u8, qs: *const [16]u8) i32 {
+    const packed_bits: U8x16 = qs.*;
+    const low: U8x16 = (packed_bits & @as(U8x16, @splat(0x0f))) -% @as(U8x16, @splat(8));
+    const high: U8x16 = (packed_bits >> @as(@Vector(16, u3), @splat(4))) -% @as(U8x16, @splat(8));
+    if (comptime native_aarch64_dotprod) {
+        var acc: I32x4 = @splat(0);
+        acc = aarch64Sdot16(acc, qx[0..16].*, low);
+        acc = aarch64Sdot16(acc, qx[16..32].*, high);
+        return @reduce(.Add, acc);
+    }
+    const x_low: @Vector(16, i32) = @as(@Vector(16, i8), @bitCast(@as(U8x16, qx[0..16].*)));
+    const x_high: @Vector(16, i32) = @as(@Vector(16, i8), @bitCast(@as(U8x16, qx[16..32].*)));
+    const w_low: @Vector(16, i32) = @as(@Vector(16, i8), @bitCast(low));
+    const w_high: @Vector(16, i32) = @as(@Vector(16, i8), @bitCast(high));
+    return @reduce(.Add, x_low * w_low + x_high * w_high);
+}
+
+/// The prepared int8 copy the runtime no longer builds for Q4_0, for tests
+/// that compare the prepared tiles against the GGUF-block tiles.
+fn prepareQ4_0CopyForTest(storage: *QuantizedStorage) !void {
+    if (!storage.tensor_type.eql(.{ .known = .Q4_0 }) or storage.preparedBytes(.row_major_blocks) != null) return;
+    const block_count = storage.raw_bytes.len / Q4_0RawLegacyBlocks.block_bytes;
+    const prepared = try storage.allocator.alloc(u8, block_count * prepared_legacy_block_bytes);
+    errdefer storage.allocator.free(prepared);
+    for (0..block_count) |b| writePreparedLegacyBlock(.Q4_0, prepared[b * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes], storage.raw_bytes[b * Q4_0RawLegacyBlocks.block_bytes ..][0..Q4_0RawLegacyBlocks.block_bytes]);
+    storage.setPreparedBytes(.row_major_blocks, prepared, 0, @intCast(block_count));
+    try prepareLegacyPanelPackedStorage(storage);
+}
+
+test "Q4_0 GGUF-block rows match their one-row form at every tiling and the dequantized product" {
+    const a = std.testing.allocator;
+    inline for (.{ 1536, 6144 }) |in_dim| {
+        const row_blocks = in_dim / 32;
+        for ([_]usize{ 5, 300, 1031 }) |out_dim| {
+            const raw = try a.alloc(u8, out_dim * row_blocks * 18);
+            defer a.free(raw);
+            var prng = std.Random.DefaultPrng.init(out_dim);
+            const random = prng.random();
+            for (0..out_dim * row_blocks) |b| {
+                const block = raw[b * 18 ..][0..18];
+                const d: f16 = @floatCast(0.001 + random.float(f32) * 0.05);
+                std.mem.writeInt(u16, block[0..2], @bitCast(d), .little);
+                random.bytes(block[2..18]);
+            }
+            const bias = try a.alloc(f32, out_dim);
+            defer a.free(bias);
+            for (bias, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i)));
+            for ([_]usize{ 1, 2, 3, 64, 65, 130 }) |rows| {
+                const input = try a.alloc(f32, rows * in_dim);
+                defer a.free(input);
+                for (input, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.31) * 2.5;
+                const got = try a.alloc(f32, rows * out_dim);
+                defer a.free(got);
+                const one = try a.alloc(f32, out_dim);
+                defer a.free(one);
+                for ([_]?[]const f32{ null, bias }) |b| {
+                    try Q4_0Raw.route(a, null, input, &.{raw}, &.{b}, &.{got}, rows, in_dim, out_dim);
+                    // Each row alone gives the same bits.
+                    for (0..rows) |r| {
+                        if (r >= 3 and r + 2 < rows) continue;
+                        try Q4_0Raw.route(a, null, input[r * in_dim ..][0..in_dim], &.{raw}, &.{b}, &.{one}, 1, in_dim, out_dim);
+                        try std.testing.expectEqualSlices(f32, one, got[r * out_dim ..][0..out_dim]);
+                    }
+                }
+                // Against the dequantized product of the quantized rows.
+                const q_values = try a.alloc(u8, rows * in_dim);
+                defer a.free(q_values);
+                const scales = try a.alloc(f32, rows * row_blocks);
+                defer a.free(scales);
+                const sums = try a.alloc(i32, rows * row_blocks);
+                defer a.free(sums);
+                quantizeLegacyActivationInto(input, q_values, scales, sums, rows, in_dim, row_blocks);
+                for (0..@min(rows, 2)) |r| for (0..out_dim) |o| {
+                    if (o % 7 != 0) continue;
+                    var want: f64 = 0;
+                    for (0..row_blocks) |blk| {
+                        const block = raw[(o * row_blocks + blk) * 18 ..][0..18];
+                        const ws: f64 = Q4_0RawLegacyBlocks.scale(block);
+                        const values = Q4_0RawLegacyBlocks.values(block);
+                        for (0..32) |i| want += @as(f64, scales[r * row_blocks + blk]) * ws * @as(f64, @floatFromInt(@as(i8, @bitCast(q_values[r * in_dim + blk * 32 + i])))) * @as(f64, @floatFromInt(@as(i8, @bitCast(values[i]))));
+                    }
+                    want += bias[o];
+                    try std.testing.expectApproxEqAbs(want, @as(f64, got[r * out_dim + o]), 1e-3 * @max(1.0, @abs(want)));
+                };
+            }
         }
     }
 }
@@ -28230,12 +30146,13 @@ fn linearNoBiasLegacyPreparedActivation(
     prepared_blocks: []const u8,
     prepared_panel_blocks: ?[]const u8,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
     output: []f32,
     rows: usize,
     in_dim: usize,
     out_dim: usize,
 ) !void {
-    const row_blocks = try validatePreparedLegacyActivationBlocks(prepared_blocks, prepared_panel_blocks, in_dim, out_dim);
+    const row_blocks = try validatePreparedLegacyActivationBlocks(prepared_blocks, prepared_panel_blocks, in_dim, out_dim, legacy_blocks);
     const values_per_block: usize = 32;
     if (rows == 1 and in_dim <= small_row_q8_0_stack_max_in_dim) {
         var q_values_buf: [small_row_q8_0_stack_max_in_dim]u8 = undefined;
@@ -28248,7 +30165,7 @@ fn linearNoBiasLegacyPreparedActivation(
         quantizeLegacyActivationInto(input, q_values, input_scales, input_sums, rows, in_dim, row_blocks);
         noteNativeQuantPhase(.legacy_activation_quant, quant_start);
         const compute_start = nativeQuantPhaseStart();
-        try linearLegacyPreparedActivationDispatch(io, q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, null, use_mr4, output, rows, in_dim, out_dim);
+        try linearLegacyPreparedActivationDispatch(io, q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, null, use_mr4, legacy_blocks, output, rows, in_dim, out_dim);
         noteNativeQuantPhase(.legacy_compute, compute_start);
         return;
     }
@@ -28257,11 +30174,11 @@ fn linearNoBiasLegacyPreparedActivation(
     defer allocator.free(q.input_scales);
     defer allocator.free(q.input_sums);
     const compute_start = nativeQuantPhaseStart();
-    try linearLegacyPreparedActivationDispatch(io, q.q_values, q.input_scales, q.input_sums, prepared_blocks, prepared_panel_blocks, null, use_mr4, output, rows, in_dim, out_dim);
+    try linearLegacyPreparedActivationDispatch(io, q.q_values, q.input_scales, q.input_sums, prepared_blocks, prepared_panel_blocks, null, use_mr4, legacy_blocks, output, rows, in_dim, out_dim);
     noteNativeQuantPhase(.legacy_compute, compute_start);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearLegacyPreparedActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearLegacyPreparedActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearLegacyPreparedActivationParallel(
     io: ?std.Io,
     q_values: []const u8,
@@ -28271,6 +30188,7 @@ fn linearLegacyPreparedActivationParallel(
     prepared_panel_blocks: ?[]const u8,
     bias: ?[]const f32,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
     output: []f32,
     rows: usize,
     in_dim: usize,
@@ -28297,6 +30215,7 @@ fn linearLegacyPreparedActivationParallel(
                 .prepared_panel_blocks = prepared_panel_blocks,
                 .bias = bias,
                 .use_mr4 = use_mr4,
+                .legacy_blocks = legacy_blocks,
                 .output = output,
                 .rows = rows,
                 .in_dim = in_dim,
@@ -28326,6 +30245,7 @@ fn linearLegacyPreparedActivationParallel(
             .prepared_panel_blocks = prepared_panel_blocks,
             .bias = bias,
             .use_mr4 = use_mr4,
+            .legacy_blocks = legacy_blocks,
             .output = output[chunk.start * out_dim .. chunk.end * out_dim],
             .rows = chunk.end - chunk.start,
             .in_dim = in_dim,
@@ -28338,7 +30258,7 @@ fn linearLegacyPreparedActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearLegacyPreparedActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearLegacyPreparedActivationParallel family
 
 fn linearLegacyPreparedActivationDispatch(
     io: ?std.Io,
@@ -28349,13 +30269,14 @@ fn linearLegacyPreparedActivationDispatch(
     prepared_panel_blocks: ?[]const u8,
     bias: ?[]const f32,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
     output: []f32,
     rows: usize,
     in_dim: usize,
     out_dim: usize,
 ) !void {
-    if (try linearLegacyPreparedActivationParallel(io, q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, bias, use_mr4, output, rows, in_dim, out_dim)) return;
-    legacyPreparedActivationApply(q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, bias, output, rows, in_dim, out_dim, 0, out_dim, use_mr4);
+    if (try linearLegacyPreparedActivationParallel(io, q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, bias, use_mr4, legacy_blocks, output, rows, in_dim, out_dim)) return;
+    legacyPreparedActivationApply(q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, bias, output, rows, in_dim, out_dim, 0, out_dim, use_mr4, legacy_blocks);
 }
 
 fn linearLegacyPreparedActivationProjectedParallel(
@@ -28372,6 +30293,7 @@ fn linearLegacyPreparedActivationProjectedParallel(
     in_dim: usize,
     out_dim: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) !bool {
     comptime std.debug.assert(projection_count == 2 or projection_count == 3);
     const WorkerCtx = LegacyPreparedActivationProjectedWorkerCtx(projection_count);
@@ -28399,6 +30321,7 @@ fn linearLegacyPreparedActivationProjectedParallel(
             contexts[i].out_start = chunk.start;
             contexts[i].out_end = chunk.end;
             contexts[i].use_mr4 = use_mr4;
+            contexts[i].legacy_blocks = legacy_blocks;
             contexts[i].err = null;
             inline for (0..projection_count) |projection| {
                 contexts[i].prepared_blocks[projection] = prepared_blocks_values[projection];
@@ -28431,6 +30354,7 @@ fn linearLegacyPreparedActivationProjectedParallel(
         contexts[i].out_start = 0;
         contexts[i].out_end = out_dim;
         contexts[i].use_mr4 = use_mr4;
+        contexts[i].legacy_blocks = legacy_blocks;
         contexts[i].err = null;
         inline for (0..projection_count) |projection| {
             contexts[i].prepared_blocks[projection] = prepared_blocks_values[projection];
@@ -28459,9 +30383,10 @@ fn linearLegacyPreparedActivationPairDispatch(
     in_dim: usize,
     out_dim: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) !void {
-    if (try linearLegacyPreparedActivationProjectedParallel(2, io, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b }, .{ null, null }, .{ output_a, output_b }, rows, in_dim, out_dim, use_mr4)) return;
-    legacyPreparedActivationGroupedApply(2, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b }, .{ null, null }, .{ output_a, output_b }, rows, in_dim, out_dim, 0, out_dim, use_mr4);
+    if (try linearLegacyPreparedActivationProjectedParallel(2, io, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b }, .{ null, null }, .{ output_a, output_b }, rows, in_dim, out_dim, use_mr4, legacy_blocks)) return;
+    legacyPreparedActivationGroupedApply(2, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b }, .{ null, null }, .{ output_a, output_b }, rows, in_dim, out_dim, 0, out_dim, use_mr4, legacy_blocks);
 }
 
 fn linearLegacyPreparedActivationTripleDispatch(
@@ -28485,9 +30410,10 @@ fn linearLegacyPreparedActivationTripleDispatch(
     in_dim: usize,
     out_dim: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) !void {
-    if (try linearLegacyPreparedActivationProjectedParallel(3, io, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b, prepared_blocks_c }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b, prepared_panel_blocks_c }, .{ bias_a, bias_b, bias_c }, .{ output_a, output_b, output_c }, rows, in_dim, out_dim, use_mr4)) return;
-    legacyPreparedActivationGroupedApply(3, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b, prepared_blocks_c }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b, prepared_panel_blocks_c }, .{ bias_a, bias_b, bias_c }, .{ output_a, output_b, output_c }, rows, in_dim, out_dim, 0, out_dim, use_mr4);
+    if (try linearLegacyPreparedActivationProjectedParallel(3, io, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b, prepared_blocks_c }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b, prepared_panel_blocks_c }, .{ bias_a, bias_b, bias_c }, .{ output_a, output_b, output_c }, rows, in_dim, out_dim, use_mr4, legacy_blocks)) return;
+    legacyPreparedActivationGroupedApply(3, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b, prepared_blocks_c }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b, prepared_panel_blocks_c }, .{ bias_a, bias_b, bias_c }, .{ output_a, output_b, output_c }, rows, in_dim, out_dim, 0, out_dim, use_mr4, legacy_blocks);
 }
 
 fn linearNoBiasLegacyPreparedActivationPair(
@@ -28504,9 +30430,10 @@ fn linearNoBiasLegacyPreparedActivationPair(
     in_dim: usize,
     out_dim: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) !void {
-    const row_blocks = try validatePreparedLegacyActivationBlocks(prepared_blocks_a, prepared_panel_blocks_a, in_dim, out_dim);
-    const row_blocks_b = try validatePreparedLegacyActivationBlocks(prepared_blocks_b, prepared_panel_blocks_b, in_dim, out_dim);
+    const row_blocks = try validatePreparedLegacyActivationBlocks(prepared_blocks_a, prepared_panel_blocks_a, in_dim, out_dim, legacy_blocks);
+    const row_blocks_b = try validatePreparedLegacyActivationBlocks(prepared_blocks_b, prepared_panel_blocks_b, in_dim, out_dim, legacy_blocks);
     if (row_blocks_b != row_blocks) return error.InvalidQuantizedLinearShape;
     const values_per_block: usize = 32;
     if (rows == 1 and in_dim <= small_row_q8_0_stack_max_in_dim) {
@@ -28517,14 +30444,14 @@ fn linearNoBiasLegacyPreparedActivationPair(
         const input_scales = input_scales_buf[0..row_blocks];
         const input_sums = input_sums_buf[0..row_blocks];
         quantizeLegacyActivationInto(input, q_values, input_scales, input_sums, rows, in_dim, row_blocks);
-        try linearLegacyPreparedActivationPairDispatch(io, q_values, input_scales, input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, output_a, output_b, rows, in_dim, out_dim, use_mr4);
+        try linearLegacyPreparedActivationPairDispatch(io, q_values, input_scales, input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, output_a, output_b, rows, in_dim, out_dim, use_mr4, legacy_blocks);
         return;
     }
     const q = try quantizeLegacyActivation(allocator, input, rows, in_dim, row_blocks);
     defer allocator.free(q.q_values);
     defer allocator.free(q.input_scales);
     defer allocator.free(q.input_sums);
-    try linearLegacyPreparedActivationPairDispatch(io, q.q_values, q.input_scales, q.input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, output_a, output_b, rows, in_dim, out_dim, use_mr4);
+    try linearLegacyPreparedActivationPairDispatch(io, q.q_values, q.input_scales, q.input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, output_a, output_b, rows, in_dim, out_dim, use_mr4, legacy_blocks);
 }
 
 fn linearLegacyPreparedActivationTriple(
@@ -28547,10 +30474,11 @@ fn linearLegacyPreparedActivationTriple(
     in_dim: usize,
     out_dim: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) !void {
-    const row_blocks = try validatePreparedLegacyActivationBlocks(prepared_blocks_a, prepared_panel_blocks_a, in_dim, out_dim);
-    const row_blocks_b = try validatePreparedLegacyActivationBlocks(prepared_blocks_b, prepared_panel_blocks_b, in_dim, out_dim);
-    const row_blocks_c = try validatePreparedLegacyActivationBlocks(prepared_blocks_c, prepared_panel_blocks_c, in_dim, out_dim);
+    const row_blocks = try validatePreparedLegacyActivationBlocks(prepared_blocks_a, prepared_panel_blocks_a, in_dim, out_dim, legacy_blocks);
+    const row_blocks_b = try validatePreparedLegacyActivationBlocks(prepared_blocks_b, prepared_panel_blocks_b, in_dim, out_dim, legacy_blocks);
+    const row_blocks_c = try validatePreparedLegacyActivationBlocks(prepared_blocks_c, prepared_panel_blocks_c, in_dim, out_dim, legacy_blocks);
     if (row_blocks_b != row_blocks or row_blocks_c != row_blocks) return error.InvalidQuantizedLinearShape;
     const values_per_block: usize = 32;
     if (rows == 1 and in_dim <= small_row_q8_0_stack_max_in_dim) {
@@ -28561,14 +30489,14 @@ fn linearLegacyPreparedActivationTriple(
         const input_scales = input_scales_buf[0..row_blocks];
         const input_sums = input_sums_buf[0..row_blocks];
         quantizeLegacyActivationInto(input, q_values, input_scales, input_sums, rows, in_dim, row_blocks);
-        try linearLegacyPreparedActivationTripleDispatch(io, q_values, input_scales, input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, prepared_blocks_c, prepared_panel_blocks_c, bias_a, bias_b, bias_c, output_a, output_b, output_c, rows, in_dim, out_dim, use_mr4);
+        try linearLegacyPreparedActivationTripleDispatch(io, q_values, input_scales, input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, prepared_blocks_c, prepared_panel_blocks_c, bias_a, bias_b, bias_c, output_a, output_b, output_c, rows, in_dim, out_dim, use_mr4, legacy_blocks);
         return;
     }
     const q = try quantizeLegacyActivation(allocator, input, rows, in_dim, row_blocks);
     defer allocator.free(q.q_values);
     defer allocator.free(q.input_scales);
     defer allocator.free(q.input_sums);
-    try linearLegacyPreparedActivationTripleDispatch(io, q.q_values, q.input_scales, q.input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, prepared_blocks_c, prepared_panel_blocks_c, bias_a, bias_b, bias_c, output_a, output_b, output_c, rows, in_dim, out_dim, use_mr4);
+    try linearLegacyPreparedActivationTripleDispatch(io, q.q_values, q.input_scales, q.input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, prepared_blocks_c, prepared_panel_blocks_c, bias_a, bias_b, bias_c, output_a, output_b, output_c, rows, in_dim, out_dim, use_mr4, legacy_blocks);
 }
 
 inline fn preparedQ1_0Scale(block: []const u8) f32 {
@@ -28983,7 +30911,7 @@ fn linearNoBiasQ1_0PreparedActivation(
     return linearPreparedActivationProjections(.q1, 1, allocator, io, input, .{prepared_blocks}, .{panel_blocks}, @splat(null), @splat(null), .{output}, rows, in_dim, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ1_0PreparedActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ1_0PreparedActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ1_0PreparedActivationParallel(
     io: ?std.Io,
     q_values: []const u8,
@@ -29054,7 +30982,7 @@ fn linearQ1_0PreparedActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ1_0PreparedActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ1_0PreparedActivationParallel family
 
 fn linearQ1_0PreparedActivationDispatch(
     io: ?std.Io,
@@ -29072,7 +31000,7 @@ fn linearQ1_0PreparedActivationDispatch(
     q1_0PreparedActivationApply(q_values, input_scales, prepared_blocks, panel_blocks, bias, output, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ1_0PreparedActivationPairParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ1_0PreparedActivationPairParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ1_0PreparedActivationPairParallel(
     io: ?std.Io,
     q_values: []const u8,
@@ -29149,7 +31077,7 @@ fn linearQ1_0PreparedActivationPairParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ1_0PreparedActivationPairParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ1_0PreparedActivationPairParallel family
 
 fn linearQ1_0PreparedActivationPairDispatch(
     io: ?std.Io,
@@ -29169,7 +31097,7 @@ fn linearQ1_0PreparedActivationPairDispatch(
     q1_0PreparedActivationPairApply(q_values, input_scales, prepared_blocks_a, panel_blocks_a, prepared_blocks_b, panel_blocks_b, output_a, output_b, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ1_0PreparedActivationTripleParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ1_0PreparedActivationTripleParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ1_0PreparedActivationTripleParallel(
     io: ?std.Io,
     q_values: []const u8,
@@ -29264,7 +31192,7 @@ fn linearQ1_0PreparedActivationTripleParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ1_0PreparedActivationTripleParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ1_0PreparedActivationTripleParallel family
 
 fn linearQ1_0PreparedActivationTripleDispatch(
     io: ?std.Io,
@@ -29552,7 +31480,7 @@ inline fn dotK16PreparedQ8KBlock4WithSums(
     prepared_block2: []const u8,
     prepared_block3: []const u8,
 ) struct { f32, f32, f32, f32 } {
-    // quant-kernel-codegen:begin CPU panel dot dotK16PreparedQ8KBlock4WithSums
+    // tile-codegen:begin quant_cpu.panel_dot_dotK16PreparedQ8KBlock4WithSums family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = k16Block4Rows(1, has_min, .{q8_block}, .{activation_sums}, .{ prepared_block0, prepared_block1, prepared_block2, prepared_block3 });
     return .{
         values[0],
@@ -29560,7 +31488,7 @@ inline fn dotK16PreparedQ8KBlock4WithSums(
         values[2],
         values[3],
     };
-    // quant-kernel-codegen:end CPU panel dot dotK16PreparedQ8KBlock4WithSums
+    // tile-codegen:end quant_cpu.panel_dot_dotK16PreparedQ8KBlock4WithSums family
 }
 
 inline fn dotK16PreparedQ8KBlock4(
@@ -29585,7 +31513,7 @@ inline fn dotK16PreparedQ8KBlock4MR2WithSums(
     prepared_block2: []const u8,
     prepared_block3: []const u8,
 ) struct { f32, f32, f32, f32, f32, f32, f32, f32 } {
-    // quant-kernel-codegen:begin CPU panel dot dotK16PreparedQ8KBlock4MR2WithSums
+    // tile-codegen:begin quant_cpu.panel_dot_dotK16PreparedQ8KBlock4MR2WithSums family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = k16Block4Rows(2, has_min, .{ q8_block_r0, q8_block_r1 }, .{ activation_sums_r0, activation_sums_r1 }, .{ prepared_block0, prepared_block1, prepared_block2, prepared_block3 });
     return .{
         values[0],
@@ -29597,7 +31525,7 @@ inline fn dotK16PreparedQ8KBlock4MR2WithSums(
         values[6],
         values[7],
     };
-    // quant-kernel-codegen:end CPU panel dot dotK16PreparedQ8KBlock4MR2WithSums
+    // tile-codegen:end quant_cpu.panel_dot_dotK16PreparedQ8KBlock4MR2WithSums family
 }
 
 inline fn dotK16PreparedQ8KBlock4MR2(
@@ -29627,10 +31555,10 @@ inline fn dotK16PreparedQ8KBlock4MR4WithSums(
     prepared_block2: []const u8,
     prepared_block3: []const u8,
 ) [16]f32 {
-    // quant-kernel-codegen:begin CPU panel dot dotK16PreparedQ8KBlock4MR4WithSums
+    // tile-codegen:begin quant_cpu.panel_dot_dotK16PreparedQ8KBlock4MR4WithSums family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = k16Block4Rows(4, has_min, .{ q8_block_r0, q8_block_r1, q8_block_r2, q8_block_r3 }, .{ activation_sums_r0, activation_sums_r1, activation_sums_r2, activation_sums_r3 }, .{ prepared_block0, prepared_block1, prepared_block2, prepared_block3 });
     return values;
-    // quant-kernel-codegen:end CPU panel dot dotK16PreparedQ8KBlock4MR4WithSums
+    // tile-codegen:end quant_cpu.panel_dot_dotK16PreparedQ8KBlock4MR4WithSums family
 }
 
 inline fn q3KNoDmnPanelDsc(panel_block: []const u8, sub: usize) F32x4 {
@@ -29812,10 +31740,10 @@ inline fn q8KDotFour(comptime mr: usize, comptime layout: Q8FourLayout, inputs: 
 }
 
 inline fn dotK16PreparedQ8KPanel8Vec(comptime has_min: bool, q8_block: []const u8, panel_block: []const u8) F32x8 {
-    // quant-kernel-codegen:begin CPU panel dot dotK16PreparedQ8KPanel8Vec
+    // tile-codegen:begin quant_cpu.panel_dot_dotK16PreparedQ8KPanel8Vec family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const rows = k16Panel8Rows(1, has_min, .{q8_block}, panel_block);
     return rows[0];
-    // quant-kernel-codegen:end CPU panel dot dotK16PreparedQ8KPanel8Vec
+    // tile-codegen:end quant_cpu.panel_dot_dotK16PreparedQ8KPanel8Vec family
 }
 
 inline fn dotK16PreparedQ8KPanel8MR2Vec(
@@ -29824,13 +31752,13 @@ inline fn dotK16PreparedQ8KPanel8MR2Vec(
     q8_block_r1: []const u8,
     panel_block: []const u8,
 ) Panel8MR2VecSums {
-    // quant-kernel-codegen:begin CPU panel dot dotK16PreparedQ8KPanel8MR2Vec
+    // tile-codegen:begin quant_cpu.panel_dot_dotK16PreparedQ8KPanel8MR2Vec family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const rows = k16Panel8Rows(2, has_min, .{ q8_block_r0, q8_block_r1 }, panel_block);
     return .{
         .r0 = rows[0],
         .r1 = rows[1],
     };
-    // quant-kernel-codegen:end CPU panel dot dotK16PreparedQ8KPanel8MR2Vec
+    // tile-codegen:end quant_cpu.panel_dot_dotK16PreparedQ8KPanel8MR2Vec family
 }
 
 inline fn dotK16PreparedQ8KPanel8MR4Vec(
@@ -29841,7 +31769,7 @@ inline fn dotK16PreparedQ8KPanel8MR4Vec(
     q8_block_r3: []const u8,
     panel_block: []const u8,
 ) Panel8MR4VecSums {
-    // quant-kernel-codegen:begin CPU panel dot dotK16PreparedQ8KPanel8MR4Vec
+    // tile-codegen:begin quant_cpu.panel_dot_dotK16PreparedQ8KPanel8MR4Vec family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const rows = k16Panel8Rows(4, has_min, .{ q8_block_r0, q8_block_r1, q8_block_r2, q8_block_r3 }, panel_block);
     return .{
         .r0 = rows[0],
@@ -29849,7 +31777,7 @@ inline fn dotK16PreparedQ8KPanel8MR4Vec(
         .r2 = rows[2],
         .r3 = rows[3],
     };
-    // quant-kernel-codegen:end CPU panel dot dotK16PreparedQ8KPanel8MR4Vec
+    // tile-codegen:end quant_cpu.panel_dot_dotK16PreparedQ8KPanel8MR4Vec family
 }
 
 fn validatePreparedK16ActivationBlocks(
@@ -30068,7 +31996,7 @@ fn k16PreparedQ8KActivationQ3NoDmnPanelApply(
     }
 }
 
-// quant-kernel-codegen:begin CPU grouped projection k16PreparedQ8KActivationQ3NoDmnPanelGroupedApply
+// tile-codegen:begin quant_cpu.grouped_projection_k16PreparedQ8KActivationQ3NoDmnPanelGroupedApply family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn k16PreparedQ8KActivationQ3NoDmnPanelGroupedApply(
     comptime projection_count: usize,
     q_input: []const u8,
@@ -30327,7 +32255,7 @@ fn k16PreparedQ8KActivationQ3NoDmnPanelGroupedApply(
         }
     }
 }
-// quant-kernel-codegen:end CPU grouped projection k16PreparedQ8KActivationQ3NoDmnPanelGroupedApply
+// tile-codegen:end quant_cpu.grouped_projection_k16PreparedQ8KActivationQ3NoDmnPanelGroupedApply family
 
 fn k16PreparedQ8KActivationQ3NoDmnPanelPairApply(
     q_input: []const u8,
@@ -30423,7 +32351,7 @@ fn k16PreparedQ8KActivationPanel16Apply(
     const row_blocks = in_dim / values_per_block;
     const prepared_row_stride = row_blocks * prepared_k16_block_bytes;
     const input_row_stride = row_blocks * q8_block_size;
-    // quant-kernel-codegen:begin CPU K16 single panel16 projection rows
+    // tile-codegen:begin quant_cpu.K16_single_panel16_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     var r: usize = 0;
     while (r + 4 <= rows) : (r += 4) {
         const q_input_row0 = q_input[r * input_row_stride ..][0..input_row_stride];
@@ -30605,7 +32533,7 @@ fn k16PreparedQ8KActivationPanel16Apply(
             out_row[o] = acc;
         }
     }
-    // quant-kernel-codegen:end CPU K16 single panel16 projection rows
+    // tile-codegen:end quant_cpu.K16_single_panel16_projection_rows family
 }
 
 fn k16PreparedQ8KActivationApply(
@@ -30653,7 +32581,7 @@ inline fn k16PreparedQ8KActivationSchedule(
             return;
         }
     }
-    // quant-kernel-codegen:begin CPU K16 single projection rows
+    // tile-codegen:begin quant_cpu.K16_single_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     var r: usize = 0;
     if (panel8_blocks == null) {
         while (r + 4 <= rows) : (r += 4) {
@@ -31067,10 +32995,10 @@ inline fn k16PreparedQ8KActivationSchedule(
             out_row[o] = acc;
         }
     }
-    // quant-kernel-codegen:end CPU K16 single projection rows
+    // tile-codegen:end quant_cpu.K16_single_projection_rows family
 }
 
-// quant-kernel-codegen:begin CPU grouped projection k16PreparedQ8KActivationGroupedApply
+// tile-codegen:begin quant_cpu.grouped_projection_k16PreparedQ8KActivationGroupedApply family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn k16PreparedQ8KActivationGroupedApply(
     comptime has_min: bool,
     comptime projection_count: usize,
@@ -31440,7 +33368,7 @@ fn k16PreparedQ8KActivationGroupedApply(
         }
     }
 }
-// quant-kernel-codegen:end CPU grouped projection k16PreparedQ8KActivationGroupedApply
+// tile-codegen:end quant_cpu.grouped_projection_k16PreparedQ8KActivationGroupedApply family
 
 fn k16PreparedQ8KActivationPairApply(
     comptime has_min: bool,
@@ -31600,7 +33528,7 @@ fn k16RawQ8KActivationApply(
     }
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearK16RawQ8KActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearK16RawQ8KActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearK16RawQ8KActivationParallel(
     comptime has_min: bool,
     io: ?std.Io,
@@ -31666,7 +33594,7 @@ fn linearK16RawQ8KActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearK16RawQ8KActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearK16RawQ8KActivationParallel family
 
 fn linearK16RawQ8KActivationDispatch(
     comptime has_min: bool,
@@ -31711,7 +33639,7 @@ fn linearNoBiasK16RawQ8KActivation(
     try linearK16RawQ8KActivationDispatch(has_min, io, q_input, weight_raw, output, rows, in_dim, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ3KNoDmnPanelActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ3KNoDmnPanelActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ3KNoDmnPanelActivationParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -31777,7 +33705,7 @@ fn linearQ3KNoDmnPanelActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ3KNoDmnPanelActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ3KNoDmnPanelActivationParallel family
 
 fn linearQ3KNoDmnPanelActivationDispatch(
     io: ?std.Io,
@@ -31793,7 +33721,7 @@ fn linearQ3KNoDmnPanelActivationDispatch(
     k16PreparedQ8KActivationQ3NoDmnPanelApply(q_input, prepared_blocks, q3_panel_blocks, output, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ3KNoDmnPanelActivationPairParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ3KNoDmnPanelActivationPairParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ3KNoDmnPanelActivationPairParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -31868,7 +33796,7 @@ fn linearQ3KNoDmnPanelActivationPairParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ3KNoDmnPanelActivationPairParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ3KNoDmnPanelActivationPairParallel family
 
 fn linearQ3KNoDmnPanelActivationPairDispatch(
     io: ?std.Io,
@@ -31887,7 +33815,7 @@ fn linearQ3KNoDmnPanelActivationPairDispatch(
     k16PreparedQ8KActivationQ3NoDmnPanelPairApply(q_input, prepared_blocks_a, prepared_blocks_b, q3_panel_blocks_a, q3_panel_blocks_b, output_a, output_b, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ3KNoDmnPanelActivationTripleParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ3KNoDmnPanelActivationTripleParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ3KNoDmnPanelActivationTripleParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -31980,7 +33908,7 @@ fn linearQ3KNoDmnPanelActivationTripleParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ3KNoDmnPanelActivationTripleParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ3KNoDmnPanelActivationTripleParallel family
 
 fn linearQ3KNoDmnPanelActivationTripleDispatch(
     io: ?std.Io,
@@ -32100,7 +34028,7 @@ fn linearQ3KNoDmnPanelActivationTriple(
     }
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearK16PreparedQ8KActivationPanel16Parallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearK16PreparedQ8KActivationPanel16Parallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearK16PreparedQ8KActivationPanel16Parallel(
     comptime has_min: bool,
     io: ?std.Io,
@@ -32169,7 +34097,7 @@ fn linearK16PreparedQ8KActivationPanel16Parallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearK16PreparedQ8KActivationPanel16Parallel
+// tile-codegen:end quant_cpu.worker_schedule_linearK16PreparedQ8KActivationPanel16Parallel family
 
 fn linearK16PreparedQ8KActivationPanel16Dispatch(
     comptime has_min: bool,
@@ -32241,7 +34169,7 @@ fn linearNoBiasK16PreparedQ8KActivation(
     try linearK16PreparedQ8KActivationDispatch(has_min, io, q_input, prepared_blocks, panel_blocks, panel8_blocks, null, output, rows, in_dim, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearK16PreparedQ8KActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearK16PreparedQ8KActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearK16PreparedQ8KActivationParallel(
     comptime has_min: bool,
     io: ?std.Io,
@@ -32317,7 +34245,7 @@ fn linearK16PreparedQ8KActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearK16PreparedQ8KActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearK16PreparedQ8KActivationParallel family
 
 fn linearK16PreparedQ8KActivationDispatch(
     comptime has_min: bool,
@@ -32336,7 +34264,7 @@ fn linearK16PreparedQ8KActivationDispatch(
     k16PreparedQ8KActivationApply(has_min, q_input, prepared_blocks, panel_blocks, panel8_blocks, bias, output, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearK16PreparedQ8KActivationPairParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearK16PreparedQ8KActivationPairParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearK16PreparedQ8KActivationPairParallel(
     comptime has_min: bool,
     io: ?std.Io,
@@ -32421,7 +34349,7 @@ fn linearK16PreparedQ8KActivationPairParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearK16PreparedQ8KActivationPairParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearK16PreparedQ8KActivationPairParallel family
 
 fn linearK16PreparedQ8KActivationPairDispatch(
     comptime has_min: bool,
@@ -32443,7 +34371,7 @@ fn linearK16PreparedQ8KActivationPairDispatch(
     k16PreparedQ8KActivationPairApply(has_min, q_input, prepared_blocks_a, panel_blocks_a, panel8_blocks_a, prepared_blocks_b, panel_blocks_b, panel8_blocks_b, output_a, output_b, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearK16PreparedQ8KActivationTripleParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearK16PreparedQ8KActivationTripleParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearK16PreparedQ8KActivationTripleParallel(
     comptime has_min: bool,
     io: ?std.Io,
@@ -32549,7 +34477,7 @@ fn linearK16PreparedQ8KActivationTripleParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearK16PreparedQ8KActivationTripleParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearK16PreparedQ8KActivationTripleParallel family
 
 fn linearK16PreparedQ8KActivationTripleDispatch(
     comptime has_min: bool,
@@ -33498,7 +35426,7 @@ inline fn dotQ8KQ8KBlock4FusedSdot(
     q8_weight2: []const u8,
     q8_weight3: []const u8,
 ) struct { f32, f32, f32, f32 } {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock4FusedSdot
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock4FusedSdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(1, .fused, .{q8_input}, .{ q8_weight0, q8_weight1, q8_weight2, q8_weight3 });
     return .{
         values[0],
@@ -33506,7 +35434,7 @@ inline fn dotQ8KQ8KBlock4FusedSdot(
         values[2],
         values[3],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock4FusedSdot
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock4FusedSdot family
 }
 
 fn dotQ8KQ8KBlock4(
@@ -33516,7 +35444,7 @@ fn dotQ8KQ8KBlock4(
     q8_weight2: []const u8,
     q8_weight3: []const u8,
 ) struct { f32, f32, f32, f32 } {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock4
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(1, .blocks, .{q8_input}, .{ q8_weight0, q8_weight1, q8_weight2, q8_weight3 });
     return .{
         values[0],
@@ -33524,7 +35452,7 @@ fn dotQ8KQ8KBlock4(
         values[2],
         values[3],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock4
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock4 family
 }
 
 inline fn dotQ8KQ8KBlock4MR2FusedSdot(
@@ -33535,7 +35463,7 @@ inline fn dotQ8KQ8KBlock4MR2FusedSdot(
     q8_weight2: []const u8,
     q8_weight3: []const u8,
 ) struct { f32, f32, f32, f32, f32, f32, f32, f32 } {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock4MR2FusedSdot
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR2FusedSdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(2, .fused, .{ q8_input0, q8_input1 }, .{ q8_weight0, q8_weight1, q8_weight2, q8_weight3 });
     return .{
         values[0],
@@ -33547,7 +35475,7 @@ inline fn dotQ8KQ8KBlock4MR2FusedSdot(
         values[6],
         values[7],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock4MR2FusedSdot
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR2FusedSdot family
 }
 
 fn dotQ8KQ8KBlock4MR2(
@@ -33558,7 +35486,7 @@ fn dotQ8KQ8KBlock4MR2(
     q8_weight2: []const u8,
     q8_weight3: []const u8,
 ) struct { f32, f32, f32, f32, f32, f32, f32, f32 } {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock4MR2
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(2, .blocks, .{ q8_input0, q8_input1 }, .{ q8_weight0, q8_weight1, q8_weight2, q8_weight3 });
     return .{
         values[0],
@@ -33570,7 +35498,7 @@ fn dotQ8KQ8KBlock4MR2(
         values[6],
         values[7],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock4MR2
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR2 family
 }
 
 inline fn dotQ8KQ8KBlock4MR4FusedSdot(
@@ -33583,10 +35511,10 @@ inline fn dotQ8KQ8KBlock4MR4FusedSdot(
     q8_weight2: []const u8,
     q8_weight3: []const u8,
 ) [16]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock4MR4FusedSdot
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR4FusedSdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(4, .fused, .{ q8_input0, q8_input1, q8_input2, q8_input3 }, .{ q8_weight0, q8_weight1, q8_weight2, q8_weight3 });
     return values;
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock4MR4FusedSdot
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR4FusedSdot family
 }
 
 fn dotQ8KQ8KBlock4MR4(
@@ -33599,10 +35527,10 @@ fn dotQ8KQ8KBlock4MR4(
     q8_weight2: []const u8,
     q8_weight3: []const u8,
 ) [16]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock4MR4
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(4, .blocks, .{ q8_input0, q8_input1, q8_input2, q8_input3 }, .{ q8_weight0, q8_weight1, q8_weight2, q8_weight3 });
     return values;
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock4MR4
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR4 family
 }
 
 inline fn q8KPanel4WeightScale(panel_block: []const u8, comptime lane: usize) f32 {
@@ -33611,10 +35539,10 @@ inline fn q8KPanel4WeightScale(panel_block: []const u8, comptime lane: usize) f3
 }
 
 inline fn dotQ8KQ8KPanel4(q8_input: []const u8, panel_block: []const u8) [4]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KPanel4
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KPanel4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(1, .panel, .{q8_input}, panel_block);
     return values;
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KPanel4
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KPanel4 family
 }
 
 inline fn dotQ8KQ8KPanel4MR2(
@@ -33622,10 +35550,10 @@ inline fn dotQ8KQ8KPanel4MR2(
     q8_input1: []const u8,
     panel_block: []const u8,
 ) [8]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KPanel4MR2
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KPanel4MR2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(2, .panel, .{ q8_input0, q8_input1 }, panel_block);
     return values;
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KPanel4MR2
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KPanel4MR2 family
 }
 
 inline fn dotQ8KQ8KPanel4MR4(
@@ -33635,10 +35563,10 @@ inline fn dotQ8KQ8KPanel4MR4(
     q8_input3: []const u8,
     panel_block: []const u8,
 ) [16]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KPanel4MR4
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KPanel4MR4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(4, .panel, .{ q8_input0, q8_input1, q8_input2, q8_input3 }, panel_block);
     return values;
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KPanel4MR4
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KPanel4MR4 family
 }
 
 inline fn q8KBlock8WeightScales(weights: [8][]const u8) F32x8 {
@@ -33704,10 +35632,10 @@ inline fn q8KDotWide(comptime mr: usize, comptime nr: usize, comptime blocks: bo
 }
 
 inline fn dotQ8KQ8KBlock8Blocks(q8_input: []const u8, weights: [8][]const u8) [8]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock8Blocks
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock8Blocks family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(1, 8, true, .{q8_input}, weights);
     return result[0];
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock8Blocks
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock8Blocks family
 }
 
 inline fn dotQ8KQ8KBlock8MR2Blocks(
@@ -33715,13 +35643,13 @@ inline fn dotQ8KQ8KBlock8MR2Blocks(
     q8_input1: []const u8,
     weights: [8][]const u8,
 ) Panel8MR2Sums {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock8MR2Blocks
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR2Blocks family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(2, 8, true, .{ q8_input0, q8_input1 }, weights);
     return .{
         .r0 = result[0],
         .r1 = result[1],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock8MR2Blocks
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR2Blocks family
 }
 
 inline fn dotQ8KQ8KBlock8MR4Blocks(
@@ -33731,7 +35659,7 @@ inline fn dotQ8KQ8KBlock8MR4Blocks(
     q8_input3: []const u8,
     weights: [8][]const u8,
 ) Panel8MR4Sums {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock8MR4Blocks
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR4Blocks family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(4, 8, true, .{ q8_input0, q8_input1, q8_input2, q8_input3 }, weights);
     return .{
         .r0 = result[0],
@@ -33739,7 +35667,7 @@ inline fn dotQ8KQ8KBlock8MR4Blocks(
         .r2 = result[2],
         .r3 = result[3],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock8MR4Blocks
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR4Blocks family
 }
 
 inline fn q8KPanel8WeightScales(panel_block: []const u8) F32x8 {
@@ -33748,10 +35676,10 @@ inline fn q8KPanel8WeightScales(panel_block: []const u8) F32x8 {
 }
 
 inline fn dotQ8KQ8KBlock8(q8_input: []const u8, panel_block: []const u8) [8]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock8
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(1, 8, false, .{q8_input}, panel_block);
     return result[0];
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock8
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock8 family
 }
 
 inline fn dotQ8KQ8KBlock8MR2(
@@ -33759,13 +35687,13 @@ inline fn dotQ8KQ8KBlock8MR2(
     q8_input1: []const u8,
     panel_block: []const u8,
 ) Panel8MR2Sums {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock8MR2
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(2, 8, false, .{ q8_input0, q8_input1 }, panel_block);
     return .{
         .r0 = result[0],
         .r1 = result[1],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock8MR2
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR2 family
 }
 
 inline fn dotQ8KQ8KBlock8MR4(
@@ -33775,7 +35703,7 @@ inline fn dotQ8KQ8KBlock8MR4(
     q8_input3: []const u8,
     panel_block: []const u8,
 ) Panel8MR4Sums {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock8MR4
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(4, 8, false, .{ q8_input0, q8_input1, q8_input2, q8_input3 }, panel_block);
     return .{
         .r0 = result[0],
@@ -33783,7 +35711,7 @@ inline fn dotQ8KQ8KBlock8MR4(
         .r2 = result[2],
         .r3 = result[3],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock8MR4
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR4 family
 }
 
 inline fn q8KPanel16WeightScalesLo(panel_block: []const u8) F32x8 {
@@ -33797,10 +35725,10 @@ inline fn q8KPanel16WeightScalesHi(panel_block: []const u8) F32x8 {
 }
 
 inline fn dotQ8KQ8KBlock16(q8_input: []const u8, panel_block: []const u8) [16]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock16
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(1, 16, false, .{q8_input}, panel_block);
     return result[0];
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock16
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock16 family
 }
 
 inline fn dotQ8KQ8KBlock16MR2(
@@ -33808,13 +35736,13 @@ inline fn dotQ8KQ8KBlock16MR2(
     q8_input1: []const u8,
     panel_block: []const u8,
 ) Panel16MR2Sums {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock16MR2
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock16MR2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(2, 16, false, .{ q8_input0, q8_input1 }, panel_block);
     return .{
         .r0 = result[0],
         .r1 = result[1],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock16MR2
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock16MR2 family
 }
 
 inline fn dotQ8KQ8KBlock16MR4(
@@ -33824,7 +35752,7 @@ inline fn dotQ8KQ8KBlock16MR4(
     q8_input3: []const u8,
     panel_block: []const u8,
 ) Panel16MR4Sums {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock16MR4
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock16MR4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(4, 16, false, .{ q8_input0, q8_input1, q8_input2, q8_input3 }, panel_block);
     return .{
         .r0 = result[0],
@@ -33832,7 +35760,7 @@ inline fn dotQ8KQ8KBlock16MR4(
         .r2 = result[2],
         .r3 = result[3],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock16MR4
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock16MR4 family
 }
 
 fn dotIQ4NLBlock(input_block: []const f32, block: []const u8) f32 {
@@ -34230,11 +36158,11 @@ const Panel8MR4VecSums = struct {
 };
 
 inline fn dotQ6KPreparedQ8KPanel8Vec(q8_block: []const u8, panel_block: []const u8) F32x8 {
-    // quant-kernel-codegen:begin CPU panel dot dotQ6KPreparedQ8KPanel8Vec
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel8Vec family (do not edit; run: zig build tile-kernel-codegen -- --write)
     if (q6KPanel8FusedSdotEnabled()) return dotQ6KPreparedQ8KPanel8VecFusedSdot(q8_block, panel_block);
     const rows = q6KPanel8Rows(1, false, .{q8_block}, panel_block);
     return rows[0];
-    // quant-kernel-codegen:end CPU panel dot dotQ6KPreparedQ8KPanel8Vec
+    // tile-codegen:end quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel8Vec family
 }
 
 inline fn dotQ6KPreparedQ8KPanel8(q8_block: []const u8, panel_block: []const u8) [8]f32 {
@@ -34242,14 +36170,14 @@ inline fn dotQ6KPreparedQ8KPanel8(q8_block: []const u8, panel_block: []const u8)
 }
 
 inline fn dotQ6KPreparedQ8KPanel8MR2Vec(q8_block_r0: []const u8, q8_block_r1: []const u8, panel_block: []const u8) Panel8MR2VecSums {
-    // quant-kernel-codegen:begin CPU panel dot dotQ6KPreparedQ8KPanel8MR2Vec
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel8MR2Vec family (do not edit; run: zig build tile-kernel-codegen -- --write)
     if (q6KPanel8FusedSdotEnabled()) return dotQ6KPreparedQ8KPanel8MR2VecFusedSdot(q8_block_r0, q8_block_r1, panel_block);
     const rows = q6KPanel8Rows(2, false, .{ q8_block_r0, q8_block_r1 }, panel_block);
     return .{
         .r0 = rows[0],
         .r1 = rows[1],
     };
-    // quant-kernel-codegen:end CPU panel dot dotQ6KPreparedQ8KPanel8MR2Vec
+    // tile-codegen:end quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel8MR2Vec family
 }
 
 inline fn dotQ6KPreparedQ8KPanel8MR2(q8_block_r0: []const u8, q8_block_r1: []const u8, panel_block: []const u8) Panel8MR2Sums {
@@ -34264,7 +36192,7 @@ inline fn dotQ6KPreparedQ8KPanel8MR4Vec(
     q8_block_r3: []const u8,
     panel_block: []const u8,
 ) Panel8MR4VecSums {
-    // quant-kernel-codegen:begin CPU panel dot dotQ6KPreparedQ8KPanel8MR4Vec
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel8MR4Vec family (do not edit; run: zig build tile-kernel-codegen -- --write)
     if (q6KPanel8FusedSdotEnabled()) return dotQ6KPreparedQ8KPanel8MR4VecFusedSdot(q8_block_r0, q8_block_r1, q8_block_r2, q8_block_r3, panel_block);
     const rows = q6KPanel8Rows(4, false, .{ q8_block_r0, q8_block_r1, q8_block_r2, q8_block_r3 }, panel_block);
     return .{
@@ -34273,7 +36201,7 @@ inline fn dotQ6KPreparedQ8KPanel8MR4Vec(
         .r2 = rows[2],
         .r3 = rows[3],
     };
-    // quant-kernel-codegen:end CPU panel dot dotQ6KPreparedQ8KPanel8MR4Vec
+    // tile-codegen:end quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel8MR4Vec family
 }
 
 inline fn dotQ6KPreparedQ8KPanel8MR4(
@@ -34329,17 +36257,17 @@ inline fn q6KPanel16Rows(comptime mr: usize, inputs: [mr][]const u8, panel: []co
 }
 
 inline fn dotQ6KPreparedQ8KPanel16(q8_block: []const u8, panel_block: []const u8) [16]f32 {
-    // quant-kernel-codegen:begin CPU panel dot dotQ6KPreparedQ8KPanel16
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const acc = q6KPanel16Rows(1, .{q8_block}, panel_block);
     return panel16FromAcc(acc[0][0], acc[1][0]);
-    // quant-kernel-codegen:end CPU panel dot dotQ6KPreparedQ8KPanel16
+    // tile-codegen:end quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel16 family
 }
 
 inline fn dotQ6KPreparedQ8KPanel16MR2(q8_block_r0: []const u8, q8_block_r1: []const u8, panel_block: []const u8) Panel16MR2Sums {
-    // quant-kernel-codegen:begin CPU panel dot dotQ6KPreparedQ8KPanel16MR2
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel16MR2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const acc = q6KPanel16Rows(2, .{ q8_block_r0, q8_block_r1 }, panel_block);
     return panel16MR2FromAcc(acc[0][0], acc[1][0], acc[0][1], acc[1][1]);
-    // quant-kernel-codegen:end CPU panel dot dotQ6KPreparedQ8KPanel16MR2
+    // tile-codegen:end quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel16MR2 family
 }
 
 inline fn dotQ6KPreparedQ8KPanel16MR4(
@@ -34349,10 +36277,10 @@ inline fn dotQ6KPreparedQ8KPanel16MR4(
     q8_block_r3: []const u8,
     panel_block: []const u8,
 ) Panel16MR4Sums {
-    // quant-kernel-codegen:begin CPU panel dot dotQ6KPreparedQ8KPanel16MR4
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel16MR4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const acc = q6KPanel16Rows(4, .{ q8_block_r0, q8_block_r1, q8_block_r2, q8_block_r3 }, panel_block);
     return panel16MR4FromAcc(acc[0][0], acc[1][0], acc[0][1], acc[1][1], acc[0][2], acc[1][2], acc[0][3], acc[1][3]);
-    // quant-kernel-codegen:end CPU panel dot dotQ6KPreparedQ8KPanel16MR4
+    // tile-codegen:end quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel16MR4 family
 }
 
 inline fn q8KBlockSum(q8_block: []const u8, sub32: usize) i32 {
@@ -34747,7 +36675,7 @@ inline fn dotQ4Q5KPreparedQ8KPanel16MR2PreparedSums(
     activation_sum1: *const [8]F32x8,
     panel_block: []const u8,
 ) Panel16MR2Sums {
-    // quant-kernel-codegen:begin CPU panel dot dotQ4Q5KPreparedQ8KPanel16MR2PreparedSums
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ4Q5KPreparedQ8KPanel16MR2PreparedSums family (do not edit; run: zig build tile-kernel-codegen -- --write)
     var acc0_lo: F32x8 = @splat(0.0);
     var acc0_hi: F32x8 = @splat(0.0);
     var acc1_lo: F32x8 = @splat(0.0);
@@ -34778,7 +36706,7 @@ inline fn dotQ4Q5KPreparedQ8KPanel16MR2PreparedSums(
         r1[idx + 8] = r1_hi[idx];
     }
     return .{ .r0 = r0, .r1 = r1 };
-    // quant-kernel-codegen:end CPU panel dot dotQ4Q5KPreparedQ8KPanel16MR2PreparedSums
+    // tile-codegen:end quant_cpu.panel_dot_dotQ4Q5KPreparedQ8KPanel16MR2PreparedSums family
 }
 
 inline fn dotQ4Q5KPreparedQ8KPanel16MR4PreparedSums(
@@ -34792,7 +36720,7 @@ inline fn dotQ4Q5KPreparedQ8KPanel16MR4PreparedSums(
     activation_sum3: *const [8]F32x8,
     panel_block: []const u8,
 ) Panel16MR4Sums {
-    // quant-kernel-codegen:begin CPU panel dot dotQ4Q5KPreparedQ8KPanel16MR4PreparedSums
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ4Q5KPreparedQ8KPanel16MR4PreparedSums family (do not edit; run: zig build tile-kernel-codegen -- --write)
     var acc0_lo: F32x8 = @splat(0.0);
     var acc0_hi: F32x8 = @splat(0.0);
     var acc1_lo: F32x8 = @splat(0.0);
@@ -34843,7 +36771,7 @@ inline fn dotQ4Q5KPreparedQ8KPanel16MR4PreparedSums(
         r3[idx + 8] = r3_hi[idx];
     }
     return .{ .r0 = r0, .r1 = r1, .r2 = r2, .r3 = r3 };
-    // quant-kernel-codegen:end CPU panel dot dotQ4Q5KPreparedQ8KPanel16MR4PreparedSums
+    // tile-codegen:end quant_cpu.panel_dot_dotQ4Q5KPreparedQ8KPanel16MR4PreparedSums family
 }
 
 inline fn q4q5KTriplePanel16Block(panel_a: []const u8, panel_b: []const u8, panel_c: []const u8, panel_off: usize) Q4Q5KTriplePanel16Block {
@@ -35150,6 +37078,41 @@ fn multiplyScalarOp(ctx: *anyopaque, input: CT, scale: f32) anyerror!?CT {
     return owned_output.intoLike(input);
 }
 
+/// Unmasked token-major attention under the reduced contract (the Gemma 4
+/// vision tower's): system BLAS score and value GEMMs over blocks of query
+/// and key rows (`denseAttentionHostWithGemmIo`, EmbeddingGemma 2's tower
+/// schedule) instead of the per-lane flash loop, which ran at about a third
+/// of their rate (E2B, 1440 px, 16 layers of 2,430 rows: 982 of 1,774 ms).
+/// Shapes it does not cover take `sdpaOp`.
+fn unmaskedAttentionReducedOp(ctx: *anyopaque, q: CT, k: CT, v: CT, batch: usize, sequence: usize, heads: usize, dim: usize) anyerror!CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    if (!native.useBlas() or sequence < 32) return sdpaOp(ctx, q, k, v, &.{}, null, batch, sequence, heads, dim);
+    const rows = std.math.mul(usize, batch, sequence) catch return error.InvalidAttentionShape;
+    const hidden = std.math.mul(usize, heads, dim) catch return error.InvalidAttentionShape;
+    const shape = [_]i64{ std.math.cast(i64, rows) orelse return error.InvalidAttentionShape, std.math.cast(i64, hidden) orelse return error.InvalidAttentionShape };
+    for ([_]CT{ q, k, v }) |tensor| {
+        const stored = tensorStoredShape(tensor) orelse return sdpaOp(ctx, q, k, v, &.{}, null, batch, sequence, heads, dim);
+        if (!std.mem.eql(i64, stored, &shape)) return sdpaOp(ctx, q, k, v, &.{}, null, batch, sequence, heads, dim);
+    }
+    const output = try observedAttention(linalg.denseAttentionHostWithGemmIo, linalg.denseAttentionHostWithGemmIoObserved, .{ native.SegmentAttentionGemm, self.allocator, self.io, try getDataChecked(q), try getDataChecked(k), try getDataChecked(v), batch, sequence, heads, dim });
+    const tensor = try self.makeOwnedBuf(output);
+    errdefer freeTensor(self, tensor);
+    return self.withLogicalShape(tensor, &shape);
+}
+
+/// `min(max(x, min_value), max_value)` per element, each bound optional.
+fn clampScalarOp(ctx: *anyopaque, input: CT, min_value: ?f32, max_value: ?f32) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const data = getData(input);
+    var owned_output = try OwnedDenseOutput.alloc(self, data.len);
+    defer owned_output.deinit();
+    // Split over the pool like the other elementwise entries: a Gemma 4
+    // tower clamps every projection's input and output, 14 times a layer
+    // (E2B, 1440 px: 354 of 1,774 ms on one core).
+    try (ElementwiseChunks{ .input = data, .output = owned_output.storage.?, .kind = .clamp, .low = min_value, .high = max_value }).dispatch(self.io);
+    return owned_output.intoLike(input);
+}
+
 fn reshape2dOp(ctx: *anyopaque, input: CT, rows: usize, cols: usize) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     if ((std.math.mul(usize, rows, cols) catch return error.InvalidTensorShape) != getData(input).len) return error.InvalidTensorShape;
@@ -35235,19 +37198,41 @@ fn rmsNormOp(ctx: *anyopaque, input: CT, weight: CT, dim: usize, eps: f32) anyer
     try prepareDataRead(input);
     try prepareDataRead(weight);
     const geometry = try kernel_geometry.DenseRows.init(getData(input).len, dim);
-    var owned_output = try OwnedDenseOutput.copy(self, getData(input));
+    var owned_output = try OwnedDenseOutput.alloc(self, getData(input).len);
     defer owned_output.deinit();
-    const output = owned_output.storage.?;
-    activations_mod.rmsNorm(output, getData(weight), geometry.width, eps);
+    try (RmsNormRows{ .input = getData(input), .output = owned_output.storage.?, .weight = getData(weight), .width = geometry.width, .eps = eps }).dispatch(self.io);
     return owned_output.intoLike(input);
 }
+
+/// `activations.rmsNorm` over row ranges split across the pool; rows are
+/// independent, so the split gives the same bits (a Qwen3 reranker batch
+/// of 8 x 561 rows: 113 norms took 137 ms on one core).
+const RmsNormRows = struct {
+    input: []const f32,
+    output: []f32,
+    weight: []const f32,
+    width: usize,
+    eps: f32,
+
+    fn runRows(self: RmsNormRows, start: usize, end: usize) void {
+        if (start >= end) return;
+        const out = self.output[start * self.width .. end * self.width];
+        if (out.ptr != self.input.ptr) @memcpy(out, self.input[start * self.width .. end * self.width]);
+        activations_mod.rmsNorm(out, self.weight, self.width, self.eps);
+    }
+
+    fn dispatch(self: RmsNormRows, io: ?std.Io) !void {
+        try dispatchRowRanges(RmsNormRows, io, self, self.output.len / self.width, self.output.len);
+    }
+};
 
 fn rmsNormConsumeInputOp(ctx: *anyopaque, input: CT, weight: CT, dim: usize, eps: f32) anyerror!?CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     defer maybeDiscardMappedWeightAfterUse(self, weight);
     const buf = uniqueOwnedDenseBuf(input) orelse return null;
     try prepareDataRead(weight);
-    activations_mod.rmsNorm(buf.data, getData(weight), dim, eps);
+    if (dim == 0 or buf.data.len % dim != 0) return error.InvalidTensorShape;
+    try (RmsNormRows{ .input = buf.data, .output = buf.data, .weight = getData(weight), .width = dim, .eps = eps }).dispatch(self.io);
     return input;
 }
 
@@ -37635,9 +39620,36 @@ fn ropePerItemOp(
         }
     }
 
-    ropeCore(output, positions, head_dim, rope_dim, theta, freq_scale, consecutive_pairs);
+    try (RopeChunks{ .output = output, .positions = positions, .head_dim = head_dim, .rope_dim = rope_dim, .theta = theta, .freq_scale = freq_scale, .consecutive_pairs = consecutive_pairs }).dispatch(self.io);
     return self.makeBuf(output, true);
 }
+
+/// `ropeCore` over head-sized chunks split across the pool: each chunk's
+/// rotation depends only on its own position, so the split gives the same
+/// bits (a Qwen3 reranker batch of 8 x 561 rows: 56 rotations took 173 ms
+/// on one core).
+const RopeChunks = struct {
+    const tokens_per_row = 64;
+    output: []f32,
+    positions: []const usize,
+    head_dim: usize,
+    rope_dim: usize,
+    theta: f32,
+    freq_scale: f32,
+    consecutive_pairs: bool,
+
+    fn runRows(self: RopeChunks, start: usize, end: usize) void {
+        const from = start * tokens_per_row;
+        const to = @min(end * tokens_per_row, self.positions.len);
+        if (from >= to) return;
+        ropeCore(self.output[from * self.head_dim .. to * self.head_dim], self.positions[from..to], self.head_dim, self.rope_dim, self.theta, self.freq_scale, self.consecutive_pairs);
+    }
+
+    fn dispatch(self: RopeChunks, io: ?std.Io) !void {
+        const rows = std.math.divCeil(usize, self.positions.len, tokens_per_row) catch unreachable;
+        try dispatchRowRanges(RopeChunks, io, self, rows, self.output.len);
+    }
+};
 
 fn gqaCausalAttentionOp(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, attn_bias_ct: ?CT, batch: usize, seq_len: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
@@ -37787,23 +39799,23 @@ pub fn flashCausalAttentionHost(
     num_kv_heads: usize,
     head_dim: usize,
 ) ![]f32 {
-    return linalg.flashCausalAttentionHost(
-        allocator,
-        Q,
-        K,
-        V,
-        bias,
-        attn_or_mask,
-        sliding_window,
-        batch,
-        q_seq_len,
-        kv_seq_len,
-        query_position_offset,
-        kv_position_offset,
-        num_heads,
-        num_kv_heads,
-        head_dim,
-    );
+    // Query blocks spread over the spinning kernel pool, each on its own
+    // workspace with the serial schedule's arithmetic, so the output is the
+    // serial program's bit for bit (the Qwen3 reranker's attention was 799
+    // of 1,668 ms on one core, M4 Max).
+    const attention = linalg.attention;
+    const lanes = attention.flashCausalLanes(batch, q_seq_len, kv_seq_len, num_heads, head_dim);
+    const plan = try attention.FlashCausalWorkspace.init(q_seq_len, kv_seq_len, head_dim);
+    const output = try allocator.alloc(f32, try std.math.mul(usize, try std.math.mul(usize, batch, q_seq_len), try std.math.mul(usize, num_heads, head_dim)));
+    errdefer allocator.free(output);
+    // Each lane's slice starts on a 64-byte boundary.
+    const stride = std.mem.alignForward(usize, plan.floats, 16);
+    const scratch = try allocator.alignedAlloc(f32, .@"64", try std.math.mul(usize, stride, lanes));
+    defer allocator.free(scratch);
+    var workspaces: [attention.flash_causal_max_lanes][]align(64) f32 = undefined;
+    for (workspaces[0..lanes], 0..) |*workspace, lane| workspace.* = @alignCast(scratch[lane * stride ..][0..plan.floats]);
+    try attention.flashCausalAttentionHostIntoParallel(null, Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces[0..lanes]);
+    return output;
 }
 
 fn allowsFutureAttention(attn_or_mask: ?[]const u8, total_sequence_len: usize, query_pos: usize, key_pos: usize) bool {
@@ -38039,19 +40051,17 @@ fn gqaPagedAttentionDirect(
     const sink_scores = try attentionSinkScores(attention.attention_sink, num_heads);
     const output = try self.allocator.alloc(f32, q_seq_len * H_q);
     errdefer self.allocator.free(output);
-    const prefer_tiled = if (platform.env.getenv("ANTFLY_INFERENCE_NATIVE_TILED_PAGED_PREFILL")) |value|
-        platform.env.truthy(value)
-    else
-        self.data.prefer_tiled_paged_prefill or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
+    // Prompt chunks of 64 rows or more take the tiled flash schedule over
+    // the gathered pages: the per-key online softmax below reads every key
+    // once per query row (Qwen3 0.6B Q4_K_M prefill spent 35% of its
+    // main-thread time there at 1k tokens, M4 Max).
+    // Every prompt chunk of two rows or more takes it, so a prompt row's
+    // attention does not depend on its chunk (`tryGqaTiledPagedPrefill`).
+    const prefer_tiled = self.data.prefer_tiled_paged_prefill or q_seq_len >= 2 or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
     const tiled = bias == null and sink_scores == null and prefer_tiled and
         try tryGqaTiledPagedPrefill(self, pool, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, output);
-    if (!tiled and attention.query_sequence_len == 1 and attention.kv_sequence_len >= 256 and self.io != null and
-        native_aarch64_dotprod and bias == null and sink_scores == null and attention.attn_or_mask == null and
-        num_heads == 8 and num_kv_heads == 2 and head_dim == 256 and (pool.config.dtype == .f16 or pool.config.dtype == .f32) and
-        pool.config.num_kv_heads == num_kv_heads and pool.config.head_dim == head_dim and
-        pool.config.usesDefaultValueWidths() and pool.config.store_cpu_bytes and pool.hasCanonicalHostBlockOwnership())
-    {
-        try gqaPagedDecodeHeads(self.io.?, pool.hostPool().?, block_ids, layer_index, Q, attention, output);
+    if (!tiled and pagedDecodeSplitAdmits(pool, attention, bias, sink_scores, num_heads, num_kv_heads, head_dim)) {
+        try gqaPagedDecodeSplit(self.io, pool.hostPool().?, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, output, linalg.pool.max_workers);
         return self.makeBuf(output, true);
     }
     if (!tiled) try gqaPagedAttentionDirectInto(pool, block_ids, layer_index, Q, bias, attention, num_heads, num_kv_heads, head_dim, sink_scores, output);
@@ -38070,35 +40080,56 @@ fn tryGqaTiledPagedPrefill(
     head_dim: usize,
     output: []f32,
 ) !bool {
-    const queries = attention.query_sequence_len;
+    const live_queries = attention.query_sequence_len;
     const live_keys = attention.kv_sequence_len;
-    if (attention.mode != .paged_prefill or queries < 16 or queries > attention.total_sequence_len or live_keys == 0 or
+    if (attention.mode != .paged_prefill or live_queries < 2 or live_queries > attention.total_sequence_len or live_keys == 0 or
         attention.kv_position_offset > attention.total_sequence_len or live_keys > attention.total_sequence_len - attention.kv_position_offset or
         (pool.config.dtype != .f16 and pool.config.dtype != .f32)) return false;
-    const query_offset = attention.total_sequence_len - queries;
-    const span = CausalWindow.keySpan(query_offset, attention.total_sequence_len - 1, attention.kv_position_offset, live_keys, attention.sliding_window, attention.attn_or_mask != null);
+    const live_query_offset = attention.total_sequence_len - live_queries;
+    if (try tryBf16CausalPagedPrefill(self, pool, block_ids, layer_index, query, attention, heads, kv_heads, head_dim, output)) return true;
+    const span = CausalWindow.keySpan(live_query_offset, attention.total_sequence_len - 1, attention.kv_position_offset, live_keys, attention.sliding_window, attention.attn_or_mask != null);
     if (span.begin == span.end) return false;
-    const keys = span.end - span.begin;
-    const key_offset = attention.kv_position_offset + span.begin;
+    // Fixed tiles at fixed positions: a prompt row's attention is the same
+    // whichever chunk computes it. Its query block starts at a multiple of
+    // the flash query block and holds that many rows (rows of the block
+    // outside this chunk run on zero queries), its key blocks start
+    // at multiples of the key block, and the last one ends at the query
+    // block's last position (zero rows past the cache, which causality
+    // masks), so every GEMM of the row has one shape and the row one place
+    // in it; nothing is written for the outside rows. A 1,080-row
+    // prompt otherwise took one schedule cold and another as a 24-row
+    // suffix after a prompt-cache hit, or as 64- or 128-row chunks beside
+    // other requests, and the text changed (plan-execution.md, "Native CPU
+    // kernels, round 8"). A visibility override keeps its live extents.
+    const aligned = attention.attn_or_mask == null;
+    const query_offset = if (aligned) live_query_offset - live_query_offset % linalg.attention.flash_block_queries else live_query_offset;
+    const queries = if (aligned) std.mem.alignForward(usize, attention.total_sequence_len, linalg.attention.flash_block_queries) - query_offset else live_queries;
+    const lead_rows = live_query_offset - query_offset;
+    const key_begin = if (aligned) span.begin - span.begin % linalg.attention.flash_block_keys else span.begin;
+    const key_end = if (aligned) std.mem.alignForward(usize, @max(span.end, attention.total_sequence_len -| attention.kv_position_offset), linalg.attention.flash_block_queries) else span.end;
+    const keys = key_end - key_begin;
+    const key_offset = attention.kv_position_offset + key_begin;
 
     const width = try std.math.mul(usize, kv_heads, head_dim);
     const key_values = try std.math.mul(usize, keys, width);
     const packed_elements = try std.math.mul(usize, 2, key_values);
-    const max_scratch = 16 * 1024 * 1024;
+    // Gathered pages plus lane workspaces, reserved against the run budget:
+    // 64 MiB keeps a 16k-token Gemma 4 E2B or 8k-token Qwen3 0.6B chunk on
+    // the tiled schedule (16 MiB sent both to the per-key loop).
+    const max_scratch = 64 * 1024 * 1024;
     if (packed_elements > max_scratch / @sizeOf(f32)) return false;
     const workspace_offset = std.mem.alignForward(usize, packed_elements, 64 / @sizeOf(f32));
-    // The BF16 schedule admits only the full causal prefix. Offsets,
-    // visibility overrides and clipped windows retain their F32 semantics.
-    const bf16_elements = if (self.bf16_decoder_prefill and queries >= 512 and heads == 8 and kv_heads == 2 and head_dim == 256 and
-        queries == keys and query_offset == 0 and key_offset == 0 and attention.attn_or_mask == null and
-        (attention.sliding_window == 0 or attention.sliding_window >= keys) and
-        self.quantized_activation_policy != .strict_f32 and linalg.attention_bf16.supported())
-        (try linalg.attention_bf16.scratchBytes(256, keys, self.io != null)) / @sizeOf(f32)
-    else
-        0;
-    const f32_elements = (try linalg.FlashCausalWorkspace.init(queries, keys, head_dim)).floats;
-    var use_bf16 = false;
-    const scratch = for ([_]usize{ bf16_elements, f32_elements }, 0..) |workspace, index| {
+    // The F32 schedule's query blocks run on lanes of the kernel pool, each
+    // with its own workspace (`flashCausalAttentionHostIntoParallelWithGemm`).
+    const lane_plan = try linalg.FlashCausalWorkspace.init(queries, keys, head_dim);
+    const lane_stride = std.mem.alignForward(usize, lane_plan.floats, 16);
+    const wanted_lanes = linalg.attention.flashCausalLanes(1, queries, keys, heads, head_dim);
+    // A budget too small for every lane's workspace takes one lane: the
+    // values are the same, only slower.
+    const f32_elements = if (wanted_lanes == 1) lane_plan.floats else try std.math.mul(usize, lane_stride, wanted_lanes);
+    const one_lane_elements = if (wanted_lanes > 1) lane_plan.floats else 0;
+    var lanes: usize = wanted_lanes;
+    const scratch = for ([_]usize{ f32_elements, one_lane_elements }, 0..) |workspace, index| {
         if (workspace == 0 or workspace > max_scratch / @sizeOf(f32) - workspace_offset) continue;
         const elements = workspace_offset + workspace;
         const estimate = NativeCompute.scratchEstimate(elements * @sizeOf(f32));
@@ -38107,7 +40138,7 @@ fn tryGqaTiledPagedPrefill(
             if (self.run_budget) |budget| budget.releaseEstimate(estimate);
             continue;
         };
-        use_bf16 = index == 0;
+        if (index == 1) lanes = 1;
         break memory;
     } else return false;
     defer if (self.run_budget) |budget| budget.releaseEstimate(NativeCompute.scratchEstimate(scratch.len * @sizeOf(f32)));
@@ -38117,8 +40148,12 @@ fn tryGqaTiledPagedPrefill(
 
     // Read each compressed KV row once. The storage view is valid only
     // until the next read, so copy both slices before advancing the page.
-    for (0..keys) |index| {
-        const source_index = span.begin + index;
+    // Key rows past the cache stay zero.
+    const stored_keys = @min(keys, live_keys - key_begin);
+    @memset(k[stored_keys * width ..], 0);
+    @memset(v[stored_keys * width ..], 0);
+    for (0..stored_keys) |index| {
+        const source_index = key_begin + index;
         const page = source_index / pool.config.page_size_tokens;
         if (page >= block_ids.len) return error.InvalidPagedKvState;
         const row = try pool.readToken(block_ids[page], layer_index, source_index % pool.config.page_size_tokens);
@@ -38127,12 +40162,64 @@ fn tryGqaTiledPagedPrefill(
         @memcpy(v[index * width ..][0..width], row.v[0..width]);
     }
 
-    if (use_bf16) {
-        var storage = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(scratch[workspace_offset..]));
-        try linalg.attention_bf16.causalGrouped256(storage.allocator(), self.io, query, k, v, keys, heads, kv_heads, output);
+    var workspaces: [linalg.attention.flash_causal_max_lanes][]align(64) f32 = undefined;
+    for (workspaces[0..lanes], 0..) |*workspace, lane| workspace.* = @alignCast(scratch[workspace_offset + lane * lane_stride ..][0..lane_plan.floats]);
+    if (!aligned) {
+        try linalg.attention.flashCausalAttentionHostIntoParallelWithGemm(native.SegmentAttentionGemm, self.io, query, k, v, null, attention.attn_or_mask, attention.sliding_window, 1, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, workspaces[0..lanes]);
         return true;
     }
-    try linalg.flashCausalAttentionHostIntoWithGemm(native.SegmentAttentionGemm, query, k, v, null, attention.attn_or_mask, attention.sliding_window, 1, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, @alignCast(scratch[workspace_offset..]));
+    try linalg.attention.flashCausalAttentionAlignedRowsParallelWithGemm(native.SegmentAttentionGemm, self.io, query, k, v, attention.sliding_window, queries, lead_rows, live_queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, workspaces[0..lanes]);
+    return true;
+}
+
+/// BF16 operands over the whole causal prefix for decoders that opt into BF16
+/// prefill (width-256 heads, four query heads per KV head). Its query tiles
+/// sit at absolute positions and every row attends keys from position 0
+/// (`attention_bf16.causalGrouped256Rows`), so a prompt row gets the same bits
+/// whichever chunk computes it, as on the F32 schedule's fixed blocks.
+/// Admission depends only on the layer's shape, its window and the policy,
+/// never on the chunk: offsets, visibility overrides and windows keep the F32
+/// schedule for every chunk.
+fn tryBf16CausalPagedPrefill(
+    self: *NativeCompute,
+    pool: *runtime.kv.storage.KvStorage,
+    block_ids: []const runtime.kv.block.KvBlockId,
+    layer_index: usize,
+    query: []const f32,
+    attention: AttentionContext,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    output: []f32,
+) !bool {
+    if (!self.bf16_decoder_prefill or heads != 8 or kv_heads != 2 or head_dim != 256 or attention.attn_or_mask != null or
+        attention.sliding_window != 0 or attention.kv_position_offset != 0 or attention.kv_sequence_len != attention.total_sequence_len or
+        self.quantized_activation_policy == .strict_f32 or !linalg.attention_bf16.supported()) return false;
+    const keys = attention.total_sequence_len;
+    const queries = attention.query_sequence_len;
+    const width = kv_heads * head_dim;
+    const key_values = try std.math.mul(usize, keys, width);
+    const workspace_offset = std.mem.alignForward(usize, 2 * key_values, 64 / @sizeOf(f32));
+    const elements = workspace_offset + (try linalg.attention_bf16.scratchBytes(256, keys, self.io != null)) / @sizeOf(f32);
+    const max_scratch = 64 * 1024 * 1024;
+    if (elements > max_scratch / @sizeOf(f32)) return false;
+    const estimate = NativeCompute.scratchEstimate(elements * @sizeOf(f32));
+    if (self.run_budget) |budget| budget.reserveEstimate(estimate) catch return false;
+    defer if (self.run_budget) |budget| budget.releaseEstimate(estimate);
+    const scratch = self.allocator.alignedAlloc(f32, .@"64", elements) catch return false;
+    defer self.allocator.free(scratch);
+    const k = scratch[0..key_values];
+    const v = scratch[key_values..][0..key_values];
+    for (0..keys) |index| {
+        const page = index / pool.config.page_size_tokens;
+        if (page >= block_ids.len) return error.InvalidPagedKvState;
+        const row = try pool.readToken(block_ids[page], layer_index, index % pool.config.page_size_tokens);
+        if (row.k.len < width or row.v.len < width) return error.InvalidPagedKvState;
+        @memcpy(k[index * width ..][0..width], row.k[0..width]);
+        @memcpy(v[index * width ..][0..width], row.v[0..width]);
+    }
+    var storage = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(scratch[workspace_offset..]));
+    try linalg.attention_bf16.causalGrouped256Rows(storage.allocator(), self.io, query, k, v, keys - queries, queries, heads, kv_heads, output);
     return true;
 }
 
@@ -38154,12 +40241,14 @@ fn gqaPagedAttentionDirectInto(
 ) !void {
     const q_seq_len = attention.query_sequence_len;
     const kv_seq_len = attention.kv_sequence_len;
-    const query_position_offset = attention.total_sequence_len - q_seq_len;
-    const kv_position_offset = attention.kv_position_offset;
     const H_q = num_heads * head_dim;
     const heads_per_group = num_heads / num_kv_heads;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
     if (output.len != q_seq_len * H_q) return error.InvalidAttentionOutputSize;
+    // The planned route's one-row kernel, so authored and planned decode
+    // agree bit for bit.
+    if (pagedDecodeSplitAdmits(pool, attention, bias, sink_scores, num_heads, num_kv_heads, head_dim))
+        return gqaPagedDecodeSplit(null, pool.hostPool().?, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, output, linalg.pool.max_workers);
     @memset(output, 0.0);
     if (q_seq_len == 1 and pool.config.dtype == .f16 and heads_per_group >= 4 and
         num_heads <= grouped_decode_max_heads and bias == null and sink_scores == null)
@@ -38167,40 +40256,99 @@ fn gqaPagedAttentionDirectInto(
         return gqaPagedDecodeReuseRows(pool, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, scale, output);
     }
 
-    for (0..num_heads) |h| {
-        const kv_h = h / heads_per_group;
-        for (0..q_seq_len) |qi| {
-            const q_ptr = Q[qi * H_q + h * head_dim ..].ptr;
-            const out_ptr = output[qi * H_q + h * head_dim ..].ptr;
-            var accumulator: PagedAttentionAccumulator = .{
-                .maximum = if (sink_scores) |scores| scores[h] else -std.math.inf(f32),
-                .sum = if (sink_scores != null) 1 else 0,
+    var heads = PagedAttentionHeads{ .pool = pool, .block_ids = block_ids, .layer_index = layer_index, .Q = Q, .bias = bias, .attention = attention, .num_heads = num_heads, .head_dim = head_dim, .heads_per_group = heads_per_group, .scale = scale, .sink_scores = sink_scores, .output = output };
+    // Heads are independent online softmaxes over the same keys, each
+    // writing only its own output columns, so splitting them over the
+    // kernel pool keeps every value. F32 pages are read in place; F16 and
+    // FP8 rows widen into the pool's one shared scratch row, so those stay
+    // on one thread. (Gemma 4 E2B decode at 1k tokens spent 36% of its
+    // main-thread time here, on one core, M4 Max.)
+    const work = std.math.mul(usize, std.math.mul(usize, num_heads, q_seq_len) catch 0, std.math.mul(usize, kv_seq_len, head_dim) catch 0) catch 0;
+    const workers = if (pool.config.dtype == .f32 and work >= 64 * 1024) @min(num_heads, @min(linalg.pool.cachedCpuCount(), linalg.pool.max_workers)) else 1;
+    if (workers <= 1) return heads.run(0, num_heads);
+    var ranges: [linalg.pool.max_workers]PagedAttentionHeads.Range = undefined;
+    var jobs: [linalg.pool.max_workers]linalg.pool.Job = undefined;
+    for (ranges[0..workers], jobs[0..workers], 0..) |*range, *job, i| {
+        range.* = .{ .heads = &heads, .first = i * num_heads / workers, .end = (i + 1) * num_heads / workers };
+        job.* = .{ .fn_ptr = PagedAttentionHeads.Range.job, .ctx = range };
+    }
+    try linalg.pool.dispatchKernelJobs(null, jobs[0..workers]);
+    for (ranges[0..workers]) |range| if (range.failure) |err| return err;
+}
+
+/// The per-head online softmax of `gqaPagedAttentionDirectInto`'s general
+/// route, over a range of query heads.
+const PagedAttentionHeads = struct {
+    pool: *runtime.kv.storage.KvStorage,
+    block_ids: []const runtime.kv.block.KvBlockId,
+    layer_index: usize,
+    Q: []const f32,
+    bias: ?[]const f32,
+    attention: AttentionContext,
+    num_heads: usize,
+    head_dim: usize,
+    heads_per_group: usize,
+    scale: f32,
+    sink_scores: ?[]const f32,
+    output: []f32,
+
+    const Range = struct {
+        heads: *const PagedAttentionHeads,
+        first: usize,
+        end: usize,
+        failure: ?anyerror = null,
+        fn job(raw: *anyopaque) void {
+            const self: *Range = @ptrCast(@alignCast(raw));
+            self.heads.run(self.first, self.end) catch |err| {
+                self.failure = err;
             };
-            const query_pos = query_position_offset + qi;
+        }
+    };
 
-            const span = CausalWindow.keySpan(query_pos, query_pos, kv_position_offset, kv_seq_len, attention.sliding_window, attention.attn_or_mask != null);
-            for (span.begin..span.end) |token_idx| {
-                const key_pos = kv_position_offset + token_idx;
-                if (key_pos > query_pos and !allowsFutureAttention(attention.attn_or_mask, attention.total_sequence_len, query_pos, key_pos)) continue;
-                const block_idx = token_idx / pool.config.page_size_tokens;
-                const token_offset = token_idx % pool.config.page_size_tokens;
-                if (block_idx >= block_ids.len) return error.InvalidPagedKvState;
-                const block_id = block_ids[block_idx];
-                const row = try pool.readToken(block_id, layer_index, token_offset);
-                const k_ptr = row.k[kv_h * head_dim ..].ptr;
-                const v_ptr = row.v[kv_h * head_dim ..].ptr;
+    fn run(self: *const PagedAttentionHeads, first_head: usize, end_head: usize) !void {
+        const pool = self.pool;
+        const attention = self.attention;
+        const head_dim = self.head_dim;
+        const q_seq_len = attention.query_sequence_len;
+        const kv_seq_len = attention.kv_sequence_len;
+        const query_position_offset = attention.total_sequence_len - q_seq_len;
+        const kv_position_offset = attention.kv_position_offset;
+        const H_q = self.num_heads * head_dim;
+        for (first_head..end_head) |h| {
+            const kv_h = h / self.heads_per_group;
+            for (0..q_seq_len) |qi| {
+                const q_ptr = self.Q[qi * H_q + h * head_dim ..].ptr;
+                const out_ptr = self.output[qi * H_q + h * head_dim ..].ptr;
+                var accumulator: PagedAttentionAccumulator = .{
+                    .maximum = if (self.sink_scores) |scores| scores[h] else -std.math.inf(f32),
+                    .sum = if (self.sink_scores != null) 1 else 0,
+                };
+                const query_pos = query_position_offset + qi;
 
-                var score = linalg.dot(q_ptr[0..head_dim], k_ptr[0..head_dim]) * scale;
-                if (bias) |bias_data| {
-                    score += bias_data[h * q_seq_len * kv_seq_len + qi * kv_seq_len + key_pos];
+                const span = CausalWindow.keySpan(query_pos, query_pos, kv_position_offset, kv_seq_len, attention.sliding_window, attention.attn_or_mask != null);
+                for (span.begin..span.end) |token_idx| {
+                    const key_pos = kv_position_offset + token_idx;
+                    if (key_pos > query_pos and !allowsFutureAttention(attention.attn_or_mask, attention.total_sequence_len, query_pos, key_pos)) continue;
+                    const block_idx = token_idx / pool.config.page_size_tokens;
+                    const token_offset = token_idx % pool.config.page_size_tokens;
+                    if (block_idx >= self.block_ids.len) return error.InvalidPagedKvState;
+                    const block_id = self.block_ids[block_idx];
+                    const row = try pool.readToken(block_id, self.layer_index, token_offset);
+                    const k_ptr = row.k[kv_h * head_dim ..].ptr;
+                    const v_ptr = row.v[kv_h * head_dim ..].ptr;
+
+                    var score = linalg.dot(q_ptr[0..head_dim], k_ptr[0..head_dim]) * self.scale;
+                    if (self.bias) |bias_data| {
+                        score += bias_data[h * q_seq_len * kv_seq_len + qi * kv_seq_len + key_pos];
+                    }
+
+                    accumulator.add(score, v_ptr[0..head_dim], out_ptr[0..head_dim]);
                 }
-
-                accumulator.add(score, v_ptr[0..head_dim], out_ptr[0..head_dim]);
+                accumulator.normalize(out_ptr[0..head_dim]);
             }
-            accumulator.normalize(out_ptr[0..head_dim]);
         }
     }
-}
+};
 
 const PagedAttentionAccumulator = struct {
     maximum: f32 = -std.math.inf(f32),
@@ -38225,89 +40373,350 @@ const PagedAttentionAccumulator = struct {
     }
 };
 
-// One worker owns each query head across the entire cache. Each head visits
-// keys in token order, just as in the serial online softmax. Encoded host
-// pages are read-only. F32 rows can be consumed directly, and F16 rows
-// widen in worker-local storage.
-const PagedDecodeHeadWork = struct {
-    io: std.Io,
+const grouped_decode_max_heads = 64;
+
+/// One-row paged decode attention over F32 or F16 host pages, any head
+/// geometry. Keys split into fixed 128-token chunks of the cache index, so
+/// the arithmetic does not depend on the worker count. A task is one KV head
+/// and one chunk: each key row is read (and widened from F16) once for every
+/// query head of the group, the chunk's scores give its maximum, then its
+/// exponentials, their sum and the weighted values are accumulated in key
+/// order. The merge folds the chunks of each head in order. Workers claim
+/// tasks from a shared counter, so P- and E-cores finish together.
+/// (Qwen3 0.6B decode at 3k tokens spent about 85% of its busy samples in
+/// the per-key online softmax this replaces: one page lookup per key and
+/// head, every query head rereading its KV rows, heads split statically.)
+const paged_decode_block_tokens = 128;
+/// Chunk records live on the stack: a long cache takes longer chunks (a
+/// multiple of the 128-key block) rather than more records.
+const paged_decode_record_floats = 32 * 1024;
+const paged_decode_max_group = 16;
+const paged_decode_max_head_dim = 512;
+
+fn pagedDecodeSplitAdmits(pool: *runtime.kv.storage.KvStorage, attention: AttentionContext, bias: ?[]const f32, sink_scores: ?[]const f32, num_heads: usize, num_kv_heads: usize, head_dim: usize) bool {
+    if (attention.query_sequence_len != 1 or attention.total_sequence_len == 0 or bias != null or sink_scores != null or attention.attn_or_mask != null) return false;
+    if (num_kv_heads == 0 or num_heads % num_kv_heads != 0 or num_heads / num_kv_heads > paged_decode_max_group or head_dim == 0 or head_dim % 4 != 0 or head_dim > paged_decode_max_head_dim) return false;
+    if (num_heads * (head_dim + 2) > paged_decode_record_floats) return false;
+    // A pool whose rows are wider than this layer's heads (Gemma 4's local
+    // layers in a pool sized for its global ones) keeps the layer's heads at
+    // the front of each row: the split reads them with the row's stride.
+    const layer_width = num_kv_heads * head_dim;
+    return (pool.config.dtype == .f16 or pool.config.dtype == .f32) and pool.config.num_kv_heads == num_kv_heads and
+        layer_width <= pool.config.keyValuesPerToken() and layer_width <= pool.config.valueValuesPerToken() and
+        (pool.config.usesDefaultValueWidths() or pool.config.head_dim == head_dim or pool.config.num_kv_heads == 1) and
+        pool.config.store_cpu_bytes and pool.hasCanonicalHostBlockOwnership() and pool.hostPool() != null;
+}
+
+const PagedDecodeSplit = struct {
     pool: *const runtime.kv.pool.KvPool,
     blocks: []const runtime.kv.block.KvBlockId,
     layer: usize,
-    first_token: usize,
-    end_token: usize,
     query: []const f32,
-    output: []f32,
-    first_head: usize,
-    end_head: usize,
-    failure: ?anyerror = null,
+    kv_heads: usize,
+    head_dim: usize,
+    /// Values per token row of the key and value planes.
+    key_stride: usize,
+    value_stride: usize,
+    group: usize,
+    scale: f32,
+    first: usize,
+    end: usize,
+    chunk_tokens: usize,
+    first_chunk: usize,
+    chunks: usize,
+    /// Query heads of a KV head are split into this many parts, each its
+    /// own task: a head's record does not depend on which task computes it,
+    /// and a few long chunks of one KV head no longer leave workers idle.
+    head_parts: usize = 1,
+    /// `[head][chunk]` records of `head_dim + 2` floats: maximum, sum, values.
+    partials: []f32,
+    next: std.atomic.Value(usize) = .init(0),
 
-    fn run(raw: *anyopaque) void {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        const result = if (self.pool.config.dtype == .f32) self.compute(f32) else self.compute(f16);
-        result catch |err| {
-            self.failure = err;
-        };
+    const Worker = struct {
+        split: *PagedDecodeSplit,
+        failure: ?anyerror = null,
+        fn job(raw: *anyopaque) void {
+            const self: *Worker = @ptrCast(@alignCast(raw));
+            const split = self.split;
+            const tasks = split.kv_heads * split.chunks * split.head_parts;
+            while (true) {
+                const index = split.next.fetchAdd(1, .monotonic);
+                if (index >= tasks) return;
+                const result = if (split.pool.config.dtype == .f32) split.task(f32, index) else split.task(f16, index);
+                result catch |err| {
+                    self.failure = err;
+                    return;
+                };
+            }
+        }
+    };
+
+    fn record(self: *const PagedDecodeSplit, head: usize, chunk: usize) []f32 {
+        return self.partials[(head * self.chunks + chunk) * (self.head_dim + 2) ..][0 .. self.head_dim + 2];
     }
 
-    fn compute(self: *@This(), comptime Element: type) !void {
-        const dim = 256;
-        for (self.first_head..self.end_head) |h| {
-            const q = self.query[h * dim ..][0..dim];
-            const out = self.output[h * dim ..][0..dim];
-            @memset(out, 0);
-            var accumulator: PagedAttentionAccumulator = .{};
-            var token = self.first_token;
-            while (token < self.end_token) {
-                try self.io.checkCancel();
-                const page_size = self.pool.config.page_size_tokens;
-                const page = token / page_size;
-                if (page >= self.blocks.len) return error.InvalidPagedKvState;
-                const offset = token % page_size;
-                const count = @min(page_size - offset, self.end_token - token);
-                const span = try self.pool.readEncodedTokens(self.blocks[page], self.layer, offset, count);
-                // The host pool allocates both byte planes with four-byte alignment.
-                const keys = std.mem.bytesAsSlice(Element, @as([]align(@alignOf(Element)) const u8, @alignCast(span.k_bytes)));
-                const values = std.mem.bytesAsSlice(Element, @as([]align(@alignOf(Element)) const u8, @alignCast(span.v_bytes)));
-                for (0..count) |row| {
-                    const start = (row * 2 + h / 4) * dim;
-                    if (Element == f32) {
-                        accumulator.add(linalg.dot(q, keys[start..][0..dim]) * (1.0 / 16.0), values[start..][0..dim], out);
-                        continue;
-                    }
-                    var key: [dim]f32 = undefined;
-                    var value: [dim]f32 = undefined;
-                    for (0..dim / 8) |g| {
-                        key[8 * g ..][0..8].* = @as(@Vector(8, f32), @floatCast(@as(@Vector(8, f16), keys[start + 8 * g ..][0..8].*)));
-                        value[8 * g ..][0..8].* = @as(@Vector(8, f32), @floatCast(@as(@Vector(8, f16), values[start + 8 * g ..][0..8].*)));
-                    }
-                    accumulator.add(linalg.dot(q, &key) * (1.0 / 16.0), &value, out);
-                }
-                token += count;
+    /// The cache rows of tokens `begin..stop` of one plane, a page segment
+    /// at a time: `segment(first_token, rows, count)`, where `rows` holds
+    /// `count` token rows of every KV head.
+    fn forSegments(self: *const PagedDecodeSplit, comptime Element: type, comptime plane: enum { keys, values }, begin: usize, stop: usize, context: anytype) !void {
+        const page_size = self.pool.config.page_size_tokens;
+        var token = begin;
+        while (token < stop) {
+            const page = token / page_size;
+            if (page >= self.blocks.len) return error.InvalidPagedKvState;
+            const offset = token % page_size;
+            const count = @min(page_size - offset, stop - token);
+            const span = try self.pool.readEncodedTokens(self.blocks[page], self.layer, offset, count);
+            const bytes = if (plane == .keys) span.k_bytes else span.v_bytes;
+            // The host pool allocates both byte planes with four-byte alignment.
+            const rows = std.mem.bytesAsSlice(Element, @as([]align(@alignOf(Element)) const u8, @alignCast(bytes)));
+            context.segment(token - begin, rows, count);
+            token += count;
+        }
+    }
+
+    const lanes = 4;
+    const Lanes = @Vector(lanes, f32);
+
+    inline fn loadLanes(comptime Element: type, values: []const Element, at: usize) Lanes {
+        if (Element == f32) return values[at..][0..lanes].*;
+        const half: @Vector(lanes, f16) = values[at..][0..lanes].*;
+        return @floatCast(half);
+    }
+
+    /// Scores of `H` query heads against `K` key rows: each sum over the
+    /// head dimension runs in four lanes, then across them.
+    inline fn scoreTile(comptime Element: type, comptime H: usize, comptime K: usize, queries: [H][]const f32, rows: []const Element, first_row: usize, stride: usize, dim: usize) [H][K]f32 {
+        var sums: [H][K]Lanes = @splat(@splat(@splat(0)));
+        var d: usize = 0;
+        while (d < dim) : (d += lanes) {
+            var q: [H]Lanes = undefined;
+            inline for (0..H) |h| q[h] = queries[h][d..][0..lanes].*;
+            inline for (0..K) |k| {
+                const key = loadLanes(Element, rows, (first_row + k) * stride + d);
+                inline for (0..H) |h| sums[h][k] = @mulAdd(Lanes, q[h], key, sums[h][k]);
             }
-            accumulator.normalize(out);
+        }
+        var out: [H][K]f32 = undefined;
+        inline for (0..H) |h| inline for (0..K) |k| {
+            out[h][k] = @reduce(.Add, sums[h][k]);
+        };
+        return out;
+    }
+
+    /// `H` heads' probability-weighted sums of `count` value rows, sixteen
+    /// dimensions at a time, added to their records.
+    inline fn valueTile(comptime Element: type, comptime H: usize, records: [H][]f32, weights: [H][]const f32, rows: []const Element, count: usize, stride: usize, dim: usize) void {
+        const width = 4;
+        var d: usize = 0;
+        while (d < dim) : (d += width * lanes) {
+            const parts = @min(width, (dim - d) / lanes);
+            var sums: [H][width]Lanes = @splat(@splat(@splat(0)));
+            for (0..count) |t| {
+                var value: [width]Lanes = undefined;
+                inline for (0..width) |w| value[w] = if (w < parts) loadLanes(Element, rows, t * stride + d + w * lanes) else @splat(0);
+                inline for (0..H) |h| {
+                    const weight: Lanes = @splat(weights[h][t]);
+                    inline for (0..width) |w| sums[h][w] = @mulAdd(Lanes, weight, value[w], sums[h][w]);
+                }
+            }
+            inline for (0..H) |h| inline for (0..width) |w| if (w < parts) {
+                const at = d + w * lanes;
+                const current: Lanes = records[h][at..][0..lanes].*;
+                records[h][at..][0..lanes].* = current + sums[h][w];
+            };
+        }
+    }
+
+    fn task(self: *const PagedDecodeSplit, comptime Element: type, index: usize) !void {
+        const part = index % self.head_parts;
+        const kv_head = index / self.head_parts / self.chunks;
+        const chunk = index / self.head_parts % self.chunks;
+        const chunk_begin = @max(self.first, (self.first_chunk + chunk) * self.chunk_tokens);
+        const chunk_end = @min(self.end, (self.first_chunk + chunk + 1) * self.chunk_tokens);
+        const dim = self.head_dim;
+        const group = self.group;
+        // This task's query heads of the KV head, `head_first..head_end`.
+        const head_first = part * self.group / self.head_parts;
+        const head_end = (part + 1) * self.group / self.head_parts;
+        for (head_first..head_end) |h| {
+            const out = self.record(kv_head * group + h, chunk);
+            out[0] = -std.math.inf(f32);
+            out[1] = 0;
+            @memset(out[2..][0..dim], 0);
+        }
+        // Blocks of 128 keys in order: scores, the block maximum, then the
+        // running maximum rescales the record at most once per block.
+        var scores: [paged_decode_max_group][paged_decode_block_tokens]f32 = undefined;
+        var begin = chunk_begin;
+        while (begin < chunk_end) {
+            const stop = @min(chunk_end, (begin / paged_decode_block_tokens + 1) * paged_decode_block_tokens);
+            const Scores = struct {
+                split: *const PagedDecodeSplit,
+                scores: *[paged_decode_max_group][paged_decode_block_tokens]f32,
+                kv_head: usize,
+                head_first: usize,
+                head_end: usize,
+                fn segment(context: @This(), first: usize, rows: []const Element, count: usize) void {
+                    const split = context.split;
+                    const stride = split.key_stride;
+                    const base = context.kv_head * split.head_dim;
+                    const keys = rows[base..];
+                    var h: usize = context.head_first;
+                    while (h < context.head_end) {
+                        const heads = @min(2, context.head_end - h);
+                        inline for (1..3) |H| if (heads == H) {
+                            var queries: [H][]const f32 = undefined;
+                            inline for (0..H) |i| queries[i] = split.query[(context.kv_head * split.group + h + i) * split.head_dim ..][0..split.head_dim];
+                            var t: usize = 0;
+                            while (t + 4 <= count) : (t += 4) {
+                                const tile = scoreTile(Element, H, 4, queries, keys, t, stride, split.head_dim);
+                                inline for (0..H) |i| inline for (0..4) |k| {
+                                    context.scores[h + i][first + t + k] = tile[i][k] * split.scale;
+                                };
+                            }
+                            while (t < count) : (t += 1) {
+                                const tile = scoreTile(Element, H, 1, queries, keys, t, stride, split.head_dim);
+                                inline for (0..H) |i| {
+                                    context.scores[h + i][first + t] = tile[i][0] * split.scale;
+                                }
+                            }
+                        };
+                        h += heads;
+                    }
+                }
+            };
+            try self.forSegments(Element, .keys, begin, stop, Scores{ .split = self, .scores = &scores, .kv_head = kv_head, .head_first = head_first, .head_end = head_end });
+            const block_keys = stop - begin;
+            for (head_first..head_end) |h| {
+                const out = self.record(kv_head * group + h, chunk);
+                var block_max: f32 = -std.math.inf(f32);
+                for (scores[h][0..block_keys]) |score| block_max = @max(block_max, score);
+                const maximum = @max(out[0], block_max);
+                if (out[0] != maximum and out[1] != 0) {
+                    const rescale = @exp(out[0] - maximum);
+                    out[1] *= rescale;
+                    for (out[2..][0..dim]) |*value| value.* *= rescale;
+                }
+                out[0] = maximum;
+                var sum: f32 = 0;
+                for (scores[h][0..block_keys]) |*score| {
+                    score.* = @exp(score.* - maximum);
+                    sum += score.*;
+                }
+                out[1] += sum;
+            }
+            const Values = struct {
+                split: *const PagedDecodeSplit,
+                scores: *const [paged_decode_max_group][paged_decode_block_tokens]f32,
+                kv_head: usize,
+                chunk: usize,
+                head_first: usize,
+                head_end: usize,
+                fn segment(context: @This(), first: usize, rows: []const Element, count: usize) void {
+                    const split = context.split;
+                    const stride = split.value_stride;
+                    const values = rows[context.kv_head * split.head_dim ..];
+                    var h: usize = context.head_first;
+                    while (h < context.head_end) {
+                        const heads = @min(2, context.head_end - h);
+                        inline for (1..3) |H| if (heads == H) {
+                            var records: [H][]f32 = undefined;
+                            var weights: [H][]const f32 = undefined;
+                            inline for (0..H) |i| {
+                                records[i] = split.record(context.kv_head * split.group + h + i, context.chunk)[2..][0..split.head_dim];
+                                weights[i] = context.scores[h + i][first..][0..count];
+                            }
+                            valueTile(Element, H, records, weights, values, count, stride, split.head_dim);
+                        };
+                        h += heads;
+                    }
+                }
+            };
+            try self.forSegments(Element, .values, begin, stop, Values{ .split = self, .scores = &scores, .kv_head = kv_head, .chunk = chunk, .head_first = head_first, .head_end = head_end });
+            begin = stop;
+        }
+    }
+
+    /// Fold each head's chunk records in chunk order.
+    fn merge(self: *const PagedDecodeSplit, heads: usize, output: []f32) void {
+        const dim = self.head_dim;
+        for (0..heads) |head| {
+            const out = output[head * dim ..][0..dim];
+            @memset(out, 0);
+            var maximum: f32 = -std.math.inf(f32);
+            for (0..self.chunks) |chunk| maximum = @max(maximum, self.record(head, chunk)[0]);
+            var sum: f32 = 0;
+            for (0..self.chunks) |chunk| {
+                const part = self.record(head, chunk);
+                const weight = @exp(part[0] - maximum);
+                sum += weight * part[1];
+                linalg.axpy(weight, part[2..][0..dim], out);
+            }
+            const inverse = 1.0 / sum;
+            for (out) |*value| value.* *= inverse;
         }
     }
 };
 
-fn gqaPagedDecodeHeads(io: std.Io, pool: *const runtime.kv.pool.KvPool, blocks: []const runtime.kv.block.KvBlockId, layer: usize, query: []const f32, attention: AttentionContext, output: []f32) !void {
-    const heads = 8;
-    if (query.len != heads * 256 or output.len != query.len or attention.total_sequence_len == 0) return error.InvalidAttentionShape;
-    const pos = attention.total_sequence_len - 1;
-    const first = if (attention.sliding_window == 0) 0 else (pos -| (attention.sliding_window - 1)) -| attention.kv_position_offset;
-    const end = @min(attention.kv_sequence_len, attention.total_sequence_len -| attention.kv_position_offset);
-    const workers = @min(heads, linalg.pool.cachedCpuCount(), linalg.pool.max_workers);
-    var work: [heads]PagedDecodeHeadWork = undefined;
-    var jobs: [heads]linalg.pool.Job = undefined;
-    for (0..workers) |i| {
-        work[i] = .{ .io = io, .pool = pool, .blocks = blocks, .layer = layer, .first_token = first, .end_token = end, .query = query, .output = output, .first_head = heads * i / workers, .end_head = heads * (i + 1) / workers };
-        jobs[i] = .{ .fn_ptr = PagedDecodeHeadWork.run, .ctx = &work[i] };
+fn gqaPagedDecodeSplit(io: ?std.Io, pool: *const runtime.kv.pool.KvPool, blocks: []const runtime.kv.block.KvBlockId, layer: usize, query: []const f32, attention: AttentionContext, num_heads: usize, num_kv_heads: usize, head_dim: usize, output: []f32, max_workers: usize) !void {
+    if (query.len != num_heads * head_dim or output.len != query.len) return error.InvalidAttentionShape;
+    const query_pos = attention.total_sequence_len - 1;
+    const span = CausalWindow.keySpan(query_pos, query_pos, attention.kv_position_offset, attention.kv_sequence_len, attention.sliding_window, false);
+    if (span.begin >= span.end) {
+        @memset(output, 0);
+        return;
     }
-    try linalg.pool.dispatchJobsIo(io, jobs[0..workers]);
-    for (work[0..workers]) |item| if (item.failure) |err| return err;
+    const record_floats = num_heads * (head_dim + 2);
+    const max_chunks = paged_decode_record_floats / record_floats;
+    const blocks_spanned = (span.end - 1) / paged_decode_block_tokens + 1 - span.begin / paged_decode_block_tokens;
+    const chunk_tokens = paged_decode_block_tokens * ((blocks_spanned + max_chunks - 1) / max_chunks);
+    const first_chunk = span.begin / chunk_tokens;
+    const chunks = (span.end - 1) / chunk_tokens + 1 - first_chunk;
+    var records: [paged_decode_record_floats]f32 = undefined;
+    const partials = records[0 .. chunks * record_floats];
+    var split = PagedDecodeSplit{
+        .pool = pool,
+        .blocks = blocks,
+        .layer = layer,
+        .query = query,
+        .kv_heads = num_kv_heads,
+        .head_dim = head_dim,
+        .key_stride = pool.config.keyValuesPerToken(),
+        .value_stride = pool.config.valueValuesPerToken(),
+        .group = num_heads / num_kv_heads,
+        .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        .first = span.begin,
+        .end = span.end,
+        .chunk_tokens = chunk_tokens,
+        .first_chunk = first_chunk,
+        .chunks = chunks,
+        .partials = partials,
+    };
+    const work = num_heads * (span.end - span.begin) * head_dim;
+    const worker_cap = @min(linalg.pool.cachedCpuCount(), @min(max_workers, linalg.pool.max_workers));
+    // Few (KV head, chunk) tasks: split each KV head's query heads, at least
+    // two to a part, while every part still has a worker of its own. Each
+    // part rereads its chunk's keys and values, so a split that only spreads
+    // the same critical path over more tasks (eight chunks on ten workers)
+    // is not taken. Gemma 4 E2B has one KV head: a short cache is one chunk,
+    // which ran on one core.
+    var head_parts: usize = 1;
+    const group = num_heads / num_kv_heads;
+    while (num_kv_heads * chunks * head_parts * 2 <= worker_cap and group / (2 * head_parts) >= 2 and group % (2 * head_parts) == 0) head_parts *= 2;
+    split.head_parts = head_parts;
+    const tasks = num_kv_heads * chunks * head_parts;
+    const workers = if (work >= 64 * 1024) @max(1, @min(tasks, worker_cap)) else 1;
+    var contexts: [linalg.pool.max_workers]PagedDecodeSplit.Worker = undefined;
+    var jobs: [linalg.pool.max_workers]linalg.pool.Job = undefined;
+    for (contexts[0..workers], jobs[0..workers]) |*context, *job| {
+        context.* = .{ .split = &split };
+        job.* = .{ .fn_ptr = PagedDecodeSplit.Worker.job, .ctx = context };
+    }
+    if (workers == 1) PagedDecodeSplit.Worker.job(&contexts[0]) else try linalg.pool.dispatchKernelJobs(io, jobs[0..workers]);
+    for (contexts[0..workers]) |context| if (context.failure) |err| return err;
+    split.merge(num_heads, output);
 }
-
-const grouped_decode_max_heads = 64;
 
 /// Convert each cache row once while preserving every query head's softmax order.
 fn gqaPagedDecodeReuseRows(
@@ -38354,21 +40763,78 @@ fn gqaPagedDecodeReuseRows(
     for (accumulators[0..num_heads], 0..) |accumulator, head| accumulator.normalize(output[head * head_dim ..][0..head_dim]);
 }
 
-test "Native F16 and F32 paged decode head workers preserve serial softmax across partial pages" {
-    for ([_]runtime.kv.pool.KvDType{ .f16, .f32 }) |dtype| try checkPagedDecodeHeads(dtype);
+test "Native chunked paged decode reads a layer's heads from rows wider than the layer" {
+    const a = std.testing.allocator;
+    const heads = 8;
+    const dim = 64;
+    const width = 128;
+    const keys = 300;
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    // One KV head of 64 values in rows of 128 (a pool sized for wider layers).
+    const pool_id = try manager.addPool(.{ .backend = .native, .dtype = .f16, .page_size_tokens = 16, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = dim, .key_values_per_token = width, .value_values_per_token = width });
+    const sequence = try manager.attachSequence(pool_id);
+    try manager.appendTokens(sequence, keys);
+    const k = try a.alloc(f32, keys * width);
+    defer a.free(k);
+    const v = try a.alloc(f32, k.len);
+    defer a.free(v);
+    var query: [heads * dim]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(0x71de);
+    for ([_][]f32{ k, v, &query }) |values| for (values) |*x| {
+        x.* = rng.random().float(f32) * 2 - 1;
+    };
+    try manager.writeFullLayerKv(sequence, 0, keys, k, v);
+    const pool = manager.getPoolMut(pool_id).?;
+    const ids = manager.blockTable(sequence).?.blocks.items;
+    const attention: AttentionContext = .{ .mode = .paged_decode, .total_sequence_len = keys, .query_sequence_len = 1, .kv_sequence_len = keys, .layer_index = 0 };
+    try std.testing.expect(pagedDecodeSplitAdmits(pool, attention, null, null, heads, 1, dim));
+    var split: [query.len]f32 = undefined;
+    try gqaPagedDecodeSplit(null, pool.hostPool().?, ids, 0, &query, attention, heads, 1, dim, &split, linalg.pool.max_workers);
+    // Against an F64 softmax over the first 64 values of each stored row.
+    for (0..heads) |h| {
+        var scores: [keys]f64 = undefined;
+        var maximum: f64 = -std.math.inf(f64);
+        for (0..keys) |t| {
+            var dot: f64 = 0;
+            for (0..dim) |d| dot += @as(f64, query[h * dim + d]) * @as(f64, @as(f16, @floatCast(k[t * width + d])));
+            scores[t] = dot / @sqrt(@as(f64, dim));
+            maximum = @max(maximum, scores[t]);
+        }
+        var total: f64 = 0;
+        for (&scores) |*score| {
+            score.* = @exp(score.* - maximum);
+            total += score.*;
+        }
+        for (0..dim) |d| {
+            var want: f64 = 0;
+            for (0..keys) |t| want += scores[t] / total * @as(f64, @as(f16, @floatCast(v[t * width + d])));
+            try std.testing.expectApproxEqAbs(want, split[h * dim + d], 2e-5);
+        }
+    }
 }
 
-fn checkPagedDecodeHeads(dtype: runtime.kv.pool.KvDType) !void {
+test "Native chunked paged decode matches the serial softmax and any worker count" {
+    for ([_]runtime.kv.pool.KvDType{ .f16, .f32 }) |dtype| {
+        try checkPagedDecodeSplit(dtype, 8, 2, 256, 273);
+        try checkPagedDecodeSplit(dtype, 16, 8, 128, 700);
+        // Records for three chunks only: 256-key chunks of two blocks.
+        try checkPagedDecodeSplit(dtype, 16, 8, 512, 700);
+        // An odd head group and a head size off the sixteen-lane value tile.
+        try checkPagedDecodeSplit(dtype, 12, 4, 72, 333);
+        // One KV head and few chunks: its query heads split over tasks.
+        try checkPagedDecodeSplit(dtype, 8, 1, 256, 1000);
+        try checkPagedDecodeSplit(dtype, 8, 1, 128, 200);
+    }
+}
+
+fn checkPagedDecodeSplit(dtype: runtime.kv.pool.KvDType, comptime heads: usize, comptime groups: usize, comptime dim: usize, keys: usize) !void {
     const a = std.testing.allocator;
-    const keys = 273;
-    const heads = 8;
-    const groups = 2;
-    const dim = 256;
     var manager = runtime.kv.manager.KvManager.init(a);
     defer manager.deinit();
     const pool_id = try manager.addPool(.{ .backend = .native, .dtype = dtype, .page_size_tokens = 16, .num_layers_packed = 2, .num_kv_heads = groups, .head_dim = dim });
     const sequence = try manager.attachSequence(pool_id);
-    try manager.appendTokens(sequence, keys);
+    try manager.appendTokens(sequence, @intCast(keys));
     const k = try a.alloc(f32, keys * groups * dim);
     defer a.free(k);
     const v = try a.alloc(f32, k.len);
@@ -38382,14 +40848,52 @@ fn checkPagedDecodeHeads(dtype: runtime.kv.pool.KvDType) !void {
     const pool = manager.getPoolMut(pool_id).?;
     const ids = manager.blockTable(sequence).?.blocks.items;
     var serial: [query.len]f32 = undefined;
-    var parallel: [query.len]f32 = undefined;
+    var one: [query.len]f32 = undefined;
+    var many: [query.len]f32 = undefined;
     for ([_]usize{ 0, 2, 65, 300 }) |window| {
         const attention: AttentionContext = .{ .mode = .paged_decode, .total_sequence_len = keys + 7, .query_sequence_len = 1, .kv_sequence_len = keys, .kv_position_offset = 7, .sliding_window = window, .layer_index = 1 };
+        try std.testing.expect(pagedDecodeSplitAdmits(pool, attention, null, null, heads, groups, dim));
         @memset(&serial, 0);
-        try gqaPagedDecodeReuseRows(pool, ids, 1, &query, attention, heads, groups, dim, 1.0 / 16.0, &serial);
-        try gqaPagedDecodeHeads(std.testing.io, pool.hostPool().?, ids, 1, &query, attention, &parallel);
-        try std.testing.expectEqualSlices(f32, &serial, &parallel);
-        try std.testing.expectError(error.InvalidPagedKvState, gqaPagedDecodeHeads(std.testing.io, pool.hostPool().?, ids[0 .. ids.len - 1], 1, &query, attention, &parallel));
+        try gqaPagedDecodeReuseRows(pool, ids, 1, &query, attention, heads, groups, dim, 1.0 / @sqrt(@as(f32, dim)), &serial);
+        try gqaPagedDecodeSplit(null, pool.hostPool().?, ids, 1, &query, attention, heads, groups, dim, &one, 1);
+        // Fixed chunks: the worker count never changes a bit.
+        for ([_]usize{ 4, 8, linalg.pool.max_workers }) |workers| {
+            try gqaPagedDecodeSplit(null, pool.hostPool().?, ids, 1, &query, attention, heads, groups, dim, &many, workers);
+            try std.testing.expectEqualSlices(f32, &one, &many);
+        }
+        for (serial, many) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-6);
+        // Against an F64 softmax of the stored rows, no worse than the
+        // serial online softmax.
+        const span = CausalWindow.keySpan(keys + 6, keys + 6, 7, keys, window, false);
+        var serial_error: f64 = 0;
+        var split_error: f64 = 0;
+        for (0..heads) |h| {
+            const group = h / (heads / groups);
+            const weights = try a.alloc(f64, keys);
+            defer a.free(weights);
+            var maximum: f64 = -std.math.inf(f64);
+            for (span.begin..span.end) |t| {
+                const row = try pool.readToken(ids[t / 16], 1, t % 16);
+                var dot: f64 = 0;
+                for (0..dim) |d| dot += @as(f64, query[h * dim + d]) * row.k[group * dim + d];
+                weights[t] = dot / @sqrt(@as(f64, dim));
+                maximum = @max(maximum, weights[t]);
+            }
+            var sum: f64 = 0;
+            for (span.begin..span.end) |t| {
+                weights[t] = @exp(weights[t] - maximum);
+                sum += weights[t];
+            }
+            for (0..dim) |d| {
+                var want: f64 = 0;
+                for (span.begin..span.end) |t| want += weights[t] * (try pool.readToken(ids[t / 16], 1, t % 16)).v[group * dim + d];
+                want /= sum;
+                serial_error = @max(serial_error, @abs(want - serial[h * dim + d]));
+                split_error = @max(split_error, @abs(want - many[h * dim + d]));
+            }
+        }
+        try std.testing.expect(split_error <= serial_error * 1.25 + 1e-7);
+        try std.testing.expectError(error.InvalidPagedKvState, gqaPagedDecodeSplit(null, pool.hostPool().?, ids[0 .. ids.len - 1], 1, &query, attention, heads, groups, dim, &many, 1));
     }
 }
 
@@ -38453,6 +40957,115 @@ test "Native tiled paged prefill preserves grouped F16 rows and mask positions" 
     try std.testing.expectEqualSlices(f32, want[0..width], got[0..width]);
 }
 
+test "Native paged prefill gives a prompt row the same bits whichever chunk computes it" {
+    const a = std.testing.allocator;
+    const total = 300;
+    const heads = 4;
+    const kv_heads = 2;
+    const head_dim = 32;
+    const width = heads * head_dim;
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    const pool_id = try manager.addPool(.{ .backend = .native, .dtype = .f16, .page_size_tokens = 16, .num_layers_packed = 1, .num_kv_heads = kv_heads, .head_dim = head_dim });
+    const sequence = try manager.attachSequence(pool_id);
+    try manager.appendTokens(sequence, total);
+    const k = try a.alloc(f32, total * kv_heads * head_dim);
+    defer a.free(k);
+    const v = try a.alloc(f32, k.len);
+    defer a.free(v);
+    const query = try a.alloc(f32, total * width);
+    defer a.free(query);
+    var rng = std.Random.DefaultPrng.init(0x5eed);
+    for ([_][]f32{ k, v, query }) |values| for (values) |*x| {
+        x.* = rng.random().float(f32) * 2 - 1;
+    };
+    try manager.writeFullLayerKv(sequence, 0, total, k, v);
+    const pool = manager.getPoolMut(pool_id).?;
+    const block_ids = manager.blockTable(sequence).?.blocks.items;
+    var weights = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &weights, null);
+    defer compute.deinit();
+    const whole = try a.alloc(f32, total * width);
+    defer a.free(whole);
+    const chunked = try a.alloc(f32, total * width);
+    defer a.free(chunked);
+    // One chunk of every row, against chunks a prompt cache hit or a shared
+    // schedule would cut (2 rows included).
+    const one = [_]usize{total};
+    const splits = [_][]const usize{ &.{ 64, 64, 64, 64, 44 }, &.{ 24, 2, 128, 146 }, &.{ 37, 101, 162 }, &.{ 256, 44 } };
+    for ([_]usize{ 0, 48 }) |window| {
+        for ([_][]const usize{&one} ++ splits, 0..) |sizes, arm| {
+            const out = if (arm == 0) whole else chunked;
+            var start: usize = 0;
+            for (sizes) |rows| {
+                const end = start + rows;
+                const attention: AttentionContext = .{ .mode = .paged_prefill, .total_sequence_len = end, .query_sequence_len = rows, .kv_sequence_len = end, .sliding_window = window, .layer_index = 0 };
+                try std.testing.expect(try tryGqaTiledPagedPrefill(&compute, pool, block_ids, 0, query[start * width .. end * width], attention, heads, kv_heads, head_dim, out[start * width .. end * width]));
+                start = end;
+            }
+            try std.testing.expectEqual(@as(usize, total), start);
+            if (arm != 0) try std.testing.expectEqualSlices(f32, whole, chunked);
+        }
+    }
+}
+
+test "Native BF16 paged prefill gives a prompt row the same bits whichever chunk computes it" {
+    if (!linalg.attention_bf16.supported()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const total = 300;
+    const heads = 8;
+    const kv_heads = 2;
+    const head_dim = 256;
+    const width = heads * head_dim;
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    const pool_id = try manager.addPool(.{ .backend = .native, .dtype = .f16, .page_size_tokens = 16, .num_layers_packed = 1, .num_kv_heads = kv_heads, .head_dim = head_dim });
+    const sequence = try manager.attachSequence(pool_id);
+    try manager.appendTokens(sequence, total);
+    const k = try a.alloc(f32, total * kv_heads * head_dim);
+    defer a.free(k);
+    const v = try a.alloc(f32, k.len);
+    defer a.free(v);
+    const query = try a.alloc(f32, total * width);
+    defer a.free(query);
+    var rng = std.Random.DefaultPrng.init(0xbf16);
+    for ([_][]f32{ k, v, query }) |values| for (values) |*x| {
+        x.* = rng.random().float(f32) * 2 - 1;
+    };
+    try manager.writeFullLayerKv(sequence, 0, total, k, v);
+    const pool = manager.getPoolMut(pool_id).?;
+    const block_ids = manager.blockTable(sequence).?.blocks.items;
+    var weights = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &weights, null);
+    defer compute.deinit();
+    compute.bf16_decoder_prefill = true;
+    const whole = try a.alloc(f32, total * width);
+    defer a.free(whole);
+    const chunked = try a.alloc(f32, total * width);
+    defer a.free(chunked);
+    const one = [_]usize{total};
+    const splits = [_][]const usize{ &.{ 64, 64, 64, 64, 44 }, &.{ 24, 2, 128, 146 }, &.{ 37, 101, 162 }, &.{ 256, 44 } };
+    for ([_][]const usize{&one} ++ splits, 0..) |sizes, arm| {
+        const out = if (arm == 0) whole else chunked;
+        var start: usize = 0;
+        for (sizes) |rows| {
+            const end = start + rows;
+            const attention: AttentionContext = .{ .mode = .paged_prefill, .total_sequence_len = end, .query_sequence_len = rows, .kv_sequence_len = end, .layer_index = 0 };
+            try std.testing.expect(try tryBf16CausalPagedPrefill(&compute, pool, block_ids, 0, query[start * width .. end * width], attention, heads, kv_heads, head_dim, out[start * width .. end * width]));
+            start = end;
+        }
+        if (arm != 0) try std.testing.expectEqualSlices(f32, whole, chunked);
+    }
+    // The tiled entry selects the BF16 schedule for a two-row chunk too.
+    const first: AttentionContext = .{ .mode = .paged_prefill, .total_sequence_len = 2, .query_sequence_len = 2, .kv_sequence_len = 2, .layer_index = 0 };
+    try std.testing.expect(try tryGqaTiledPagedPrefill(&compute, pool, block_ids, 0, query[0 .. 2 * width], first, heads, kv_heads, head_dim, chunked[0 .. 2 * width]));
+    try std.testing.expectEqualSlices(f32, whole[0 .. 2 * width], chunked[0 .. 2 * width]);
+    // A window keeps the F32 schedule for every chunk.
+    var windowed = first;
+    windowed.sliding_window = 64;
+    try std.testing.expect(!try tryBf16CausalPagedPrefill(&compute, pool, block_ids, 0, query[0 .. 2 * width], windowed, heads, kv_heads, head_dim, chunked[0 .. 2 * width]));
+}
+
 test "Native tiled paged prefill selects strict F32 or a smaller workspace when required" {
     if (!linalg.attention_bf16.supported()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -38482,6 +41095,8 @@ test "Native tiled paged prefill selects strict F32 or a smaller workspace when 
     var weights = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     var compute = NativeCompute.init(a, &weights, null);
     defer compute.deinit();
+    // The BF16 schedule is admitted only for decoders that opt into BF16 prefill.
+    compute.bf16_decoder_prefill = true;
     const bytes = @sizeOf(f32) * (2 * v.len + (try linalg.FlashCausalWorkspace.init(n, n, dim)).floats);
     try std.testing.expect(try linalg.attention_bf16.scratchBytes(dim, n, false) > bytes - @sizeOf(f32) * 2 * v.len);
     var budget = run_memory.RunBudget.init(.{ .scratch_limit_bytes = bytes });
@@ -40800,7 +43415,9 @@ fn primGatherOp(ctx: *anyopaque, input: CT, indices: CT, axis: u8, input_shape: 
 
     if (resolved_indices_shape) |idx_shape| {
         const axis_index = @as(usize, axis);
-        const gather_nd_style = axis == 0 and idx_shape.len >= 1 and idx_shape[idx_shape.len - 1] > 1 and idx_shape[idx_shape.len - 1] <= effective_input_shape.len;
+        // A rank-one list always selects rows. In particular [i, j] on
+        // a matrix selects two rows even when the table has one column.
+        const gather_nd_style = axis == 0 and idx_shape.len >= 2 and idx_shape[idx_shape.len - 1] > 1 and idx_shape[idx_shape.len - 1] <= effective_input_shape.len;
         if (axis_index < resolved_input_shape.len and source_tensor == null and idx_shape.len > 0 and !gather_nd_style) {
             const in_data = getData(input);
 
@@ -40841,7 +43458,7 @@ fn primGatherOp(ctx: *anyopaque, input: CT, indices: CT, axis: u8, input_shape: 
 
     if (axis == 0) {
         if (resolved_indices_shape) |idx_shape| {
-            if (idx_shape.len >= 1) {
+            if (idx_shape.len >= 2) {
                 const index_depth = idx_shape[idx_shape.len - 1];
                 if (index_depth > 1 and index_depth <= effective_input_shape.len) {
                     const in_data = getData(input);
@@ -41601,6 +44218,51 @@ fn fromBorrowedFloat32ShapeOp(ctx: *anyopaque, data: []const f32, shape: []const
     for (shape, logical[0..shape.len]) |dim, *dest| dest.* = dim;
     return self.withLogicalShape(result, logical[0..shape.len]);
 }
+fn gatedDeltaStepOp(ctx: *anyopaque, request: *const ops.GatedDeltaStepRequest) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const r = request.*;
+    const read = struct {
+        fn f(t: CT) ![]const f32 {
+            return (try hostFloat32ReadOp(undefined, t)) orelse error.InvalidTensorShape;
+        }
+    }.f;
+    const conv_state = (try hostFloat32WriteOp(ctx, r.conv_out)) orelse return null;
+    const recurrent_state = (try hostFloat32WriteOp(ctx, r.recurrent_out)) orelse return null;
+    const conv_in = try read(r.conv_in);
+    const recurrent_in = try read(r.recurrent_in);
+    if (conv_in.len != conv_state.len or recurrent_in.len != recurrent_state.len) return error.InvalidTensorShape;
+    if (conv_in.ptr != conv_state.ptr) @memcpy(conv_state, conv_in);
+    if (recurrent_in.ptr != recurrent_state.ptr) @memcpy(recurrent_state, recurrent_in);
+    const value_dim = r.value_heads * r.value_head_dim;
+    const shape = [_]i32{ @intCast(r.rows), @intCast(value_dim) };
+    const output = (try allocUninitF32ShapeOp(ctx, &shape)) orelse return null;
+    errdefer freeTensor(self, output);
+    const target = (try hostFloat32WriteOp(ctx, output)) orelse return error.InvalidTensorShape;
+    try @import("../architectures/gpt.zig").gatedDeltaStepHost(
+        try read(r.mixed),
+        try read(r.z),
+        try read(r.beta),
+        try read(r.a),
+        try read(r.conv_weight),
+        try read(r.a_log),
+        try read(r.dt_bias),
+        try read(r.norm_weight),
+        conv_state,
+        recurrent_state,
+        target,
+        r.rows,
+        r.key_heads,
+        r.value_heads,
+        r.key_head_dim,
+        r.value_head_dim,
+        r.kernel,
+        r.eps,
+        r.head_map,
+        r.gate,
+    );
+    return output;
+}
+
 fn hostFloat32ReadOp(_: *anyopaque, tensor: CT) !?[]const f32 {
     const buf = toBuf(tensor);
     if (buf.view_strides != null or buf.source_tensor != null or buf.quantized_storage != null or buf.data.len == 0) return null;
@@ -41616,6 +44278,141 @@ fn hostFloat32WriteOp(ctx: *anyopaque, tensor: CT) !?[]f32 {
 fn fromFloat32ShapeOp(ctx: *anyopaque, data: []const f32, shape: []const i32) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     return takeFloat32Shape(self, try self.allocator.dupe(f32, data), shape);
+}
+
+// ── Training state updates ──────────────────────────────────────────
+//
+// The host reference for the device optimizer entries, with the same
+// arithmetic (`antfly_tile.native_math.AdamW`) and the same contracts:
+// AdamW and accumulation write their operands in place; the Into forms
+// write the caller's fresh outputs. Without trainingOverwriteF32 and
+// trainingZeroF32 this backend still reports no device training, so the
+// trainers keep their host optimizer here.
+
+fn trainingFreshF32Op(ctx: *anyopaque, shape: []const i32) anyerror!CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    var count: usize = 1;
+    for (shape) |dim| {
+        if (dim < 0) return error.InvalidShape;
+        count = try std.math.mul(usize, count, @intCast(dim));
+    }
+    const data = try self.allocator.alloc(f32, count);
+    @memset(data, 0);
+    return takeFloat32Shape(self, data, shape);
+}
+
+/// The f32 payload of an owned, unshared, writable tensor.
+fn trainingWritable(value: CT, elem_count: usize) ![]f32 {
+    const buf = toBuf(value);
+    if (!buf.owned or buf.source_tensor != null or buf.view_strides != null or buf.weight_handle != null or
+        buf.quantized_storage != null or nativeTensorReadOnly(buf) or
+        (buf.dense_storage != null and buf.dense_storage.?.references.load(.acquire) != 1)) return error.ReadOnlyPhysicalStorage;
+    if (buf.data.len != elem_count) return error.InvalidShape;
+    return buf.data;
+}
+
+fn trainingReadable(value: CT, elem_count: usize) ![]const f32 {
+    const data = try getDataChecked(value);
+    if (data.len != elem_count) return error.InvalidShape;
+    return data;
+}
+
+fn trainingAccumulateF32Op(_: *anyopaque, accum: CT, grad: CT, elem_count: usize, scale: f32, first: bool) anyerror!void {
+    const gradient = try trainingReadable(grad, elem_count);
+    const target = try trainingWritable(accum, elem_count);
+    for (target, gradient) |*out, g| {
+        const value = g * scale;
+        out.* = if (first) value else out.* + value;
+    }
+}
+
+const AdamWMath = @import("antfly_tile").native_math.AdamW;
+
+/// One element of the device AdamW kernel: returns the new weight, m, v.
+inline fn adamWElement(w: f32, g_raw: f32, m: f32, v: f32, options: ops.TrainingAdamWBatchOptions, bias_correction1: f32, bias_correction2: f32) [3]f32 {
+    const g = g_raw * options.grad_scale;
+    const next_m = AdamWMath.first.evaluate(struct {}, .{ .value = g, .beta1 = options.beta1, .m = m, .g = g });
+    const next_v = AdamWMath.second.evaluate(struct {}, .{ .value = g, .beta2 = options.beta2, .v = v, .g = g });
+    const m_hat = next_m / bias_correction1;
+    const v_hat = next_v / bias_correction2;
+    const update = AdamWMath.update.evaluate(struct {}, .{ .value = g, .m_hat = m_hat, .root_v = @sqrt(v_hat), .eps = options.eps, .decay = options.weight_decay, .w = w });
+    return .{ w - options.lr * update, next_m, next_v };
+}
+
+fn trainingAdamWManyF32Op(_: *anyopaque, request: *const ops.TrainingAdamWManyRequest) anyerror!void {
+    try request.validate();
+    if (request.options.pytorch_fused != null) return error.DeviceTrainingUnavailable;
+    // Check the whole batch before the first update.
+    for (0..request.len()) |i| {
+        const input = request.item(i);
+        if (input.bias_correction1 <= 0 or input.bias_correction2 <= 0) return error.InvalidOptimizerState;
+        _ = try trainingReadable(input.grad, input.elem_count);
+        for ([_]CT{ input.weight, input.m, input.v }) |value| _ = try trainingWritable(value, input.elem_count);
+    }
+    for (0..request.len()) |i| {
+        const input = request.item(i);
+        const grad = try trainingReadable(input.grad, input.elem_count);
+        const weight = try trainingWritable(input.weight, input.elem_count);
+        const m = try trainingWritable(input.m, input.elem_count);
+        const v = try trainingWritable(input.v, input.elem_count);
+        for (weight, grad, m, v) |*w, g, *first, *second| {
+            const next = adamWElement(w.*, g, first.*, second.*, request.options, input.bias_correction1, input.bias_correction2);
+            w.* = next[0];
+            first.* = next[1];
+            second.* = next[2];
+        }
+    }
+}
+
+fn trainingAccumulateIntoManyF32Op(_: *anyopaque, request: *const ops.TrainingAccumulateIntoManyRequest) anyerror!void {
+    try request.validate();
+    for (request.previous, request.grads, request.outputs, request.elem_counts) |previous, grad, output, count| {
+        const target = try trainingWritable(output, count);
+        const prior = if (previous) |tensor| try trainingReadable(tensor, count) else null;
+        const gradient = if (grad) |tensor| try trainingReadable(tensor, count) else null;
+        for (target, 0..) |*out, i| {
+            var value: f32 = if (prior) |values| values[i] else 0;
+            if (gradient) |values| value = if (prior != null) value + values[i] / request.divisor else values[i] / request.divisor;
+            out.* = value * request.renormalize;
+        }
+    }
+}
+
+fn trainingAdamWIntoManyF32Op(_: *anyopaque, request: *const ops.TrainingAdamWIntoManyRequest) anyerror!void {
+    try request.validate();
+    if (request.options.pytorch_fused != null) return error.DeviceTrainingUnavailable;
+    const flag = try trainingWritable(request.flag, 1);
+    for (0..request.weights.len) |i| {
+        const count = request.elem_counts[i];
+        if (request.bias_correction1[i] <= 0 or request.bias_correction2[i] <= 0) return error.InvalidOptimizerState;
+        const weight = try trainingReadable(request.weights[i], count);
+        const m = try trainingReadable(request.m[i], count);
+        const v = try trainingReadable(request.v[i], count);
+        const grad = try trainingWritable(request.grads[i], count);
+        const weight_out = try trainingWritable(request.weight_out[i], count);
+        const m_out = try trainingWritable(request.m_out[i], count);
+        const v_out = try trainingWritable(request.v_out[i], count);
+        for (weight, grad, m, v, weight_out, m_out, v_out) |w, *g, first, second, *w_out, *first_out, *second_out| {
+            const next = adamWElement(w, g.*, first, second, request.options, request.bias_correction1[i], request.bias_correction2[i]);
+            w_out.* = next[0];
+            first_out.* = next[1];
+            second_out.* = next[2];
+            g.* = 0;
+            if (!std.math.isFinite(next[0]) or !std.math.isFinite(next[1]) or !std.math.isFinite(next[2])) flag[0] = 1;
+        }
+    }
+}
+
+fn trainingSumSquaresManyF32Op(_: *anyopaque, request: *const ops.TrainingSumSquaresManyRequest) anyerror!f32 {
+    try request.validate();
+    var total: f64 = 0;
+    for (request.tensors, request.elem_counts) |tensor, count| {
+        const data = try trainingReadable(tensor, count);
+        var sum: f32 = 0;
+        for (data) |x| sum += x * x;
+        total += sum;
+    }
+    return @floatCast(total);
 }
 
 fn receiveFloat32Op(receiver: *const ComputeBackend, source: *const ComputeBackend, value: CT, shape: []const i32, count: usize) !?CT {
@@ -41748,7 +44545,7 @@ fn segmentAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *const ops.
     const q_values = try getDataChecked(q);
     const k_values = try getDataChecked(k);
     const v_values = try getDataChecked(v);
-    const short = if (!self.cache_embeddinggemma2_bf16_weights and !platform.env.getenvBool("ANTFLY_INFERENCE_DISABLE_SHORT_SEGMENT_ATTENTION"))
+    const short = if (!self.cache_embeddinggemma2_bf16_weights)
         try @import("short_segment_attention.zig").execute(self.allocator, self.io, q_values, k_values, v_values, request)
     else
         null;
@@ -41910,7 +44707,7 @@ test "embeddinggemma2 CPU segment attention output transfer frees data on alloca
             for (try getDataChecked(output)) |value| try std.testing.expectApproxEqAbs(@as(f32, 0.75), value, 1e-6);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 fn cacheOutputBacking(value: CT) ?*const Buf {
@@ -42228,6 +45025,282 @@ fn gatherDeviceColumnsOp(ctx: *anyopaque, columns: []const ops.KernelBackend.Dev
         if (written != target.data.len) return error.InvalidPhysicalTransferSize;
     }
     return true;
+}
+
+const PagedKvBinding = struct {
+    manager: *runtime.kv.manager.KvManager,
+    sequence_id: runtime.kv.manager.SequenceId,
+    pool_id: runtime.kv.block.KvPoolId,
+    layer_index: usize,
+    plane: @FieldType(ops.PagedKvViewRequest, "plane"),
+
+    fn samePlace(self: PagedKvBinding, other: PagedKvBinding) bool {
+        return self.manager == other.manager and self.sequence_id == other.sequence_id and self.pool_id == other.pool_id and self.layer_index == other.layer_index;
+    }
+};
+
+fn pagedKvViewOp(ctx: *anyopaque, request: *const ops.PagedKvViewRequest) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const view = try self.makeBuf(&.{}, false);
+    toBuf(view).paged_kv = .{ .manager = request.manager, .sequence_id = request.sequence_id, .pool_id = request.pool_id, .layer_index = request.layer_index, .plane = request.plane };
+    return view;
+}
+
+/// Paged views write through `writeLayerKvSuffix`, as `gqaPagedAttention`
+/// does for its step; dense caches take one row copy each.
+fn kvCacheWriteOp(ctx: *anyopaque, k_cache: CT, v_cache: CT, k: CT, v: CT, row: usize, rows: usize, cols: usize) anyerror!void {
+    const keys = toBuf(k_cache).paged_kv;
+    const values = toBuf(v_cache).paged_kv;
+    if (keys == null and values == null) {
+        try cacheWriteOp(ctx, k_cache, k, row, rows, cols);
+        return cacheWriteOp(ctx, v_cache, v, row, rows, cols);
+    }
+    const binding = keys orelse return error.InvalidTensorShape;
+    if (values == null or !binding.samePlace(values.?) or binding.plane != .keys or values.?.plane != .values) return error.InvalidTensorShape;
+    try binding.manager.writeLayerKvSuffix(binding.sequence_id, binding.layer_index, row + rows, rows, try getDataChecked(k), try getDataChecked(v));
+}
+
+/// Attention over the first `length` rows of a KV cache, grouped-query:
+/// query head h reads key head `h / (heads / kv_heads)`. Declines caches
+/// that are not dense f32.
+fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool, window: usize) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    if (heads == 0 or kv_heads == 0 or head_dim == 0 or heads % kv_heads != 0 or q_rows == 0 or length == 0) return error.InvalidTensorShape;
+    if (causal and q_rows > length) return error.InvalidTensorShape;
+    if (toBuf(k_cache).paged_kv) |binding| {
+        // The paged attention `gqaPagedAttention` runs after its own write,
+        // over the block table as it stands now.
+        const values = toBuf(v_cache).paged_kv orelse return error.InvalidTensorShape;
+        if (!causal or !binding.samePlace(values)) return error.InvalidTensorShape;
+        const attention: AttentionContext = .{
+            .mode = if (q_rows == 1 and length > 1) .paged_decode else .paged_prefill,
+            .total_sequence_len = length,
+            .query_sequence_len = q_rows,
+            .kv_sequence_len = length,
+            .layer_index = binding.layer_index,
+            .kv_cache = .{ .sequence_id = binding.sequence_id, .pool_id = binding.pool_id, .logical_block_count = 0, .tail_tokens = 0 },
+            .kv_manager = binding.manager,
+            .sliding_window = window,
+        };
+        return try gqaPagedAttentionDirect(self, binding.manager, binding.layer_index, try getDataChecked(q), null, attention, heads, kv_heads, head_dim);
+    }
+    const queries = getDataChecked(q) catch return null;
+    const keys = getDataChecked(k_cache) catch return null;
+    const values = getDataChecked(v_cache) catch return null;
+    const q_width = heads * head_dim;
+    const kv_width = kv_heads * head_dim;
+    if (queries.len != q_rows * q_width or keys.len < length * kv_width or values.len < length * kv_width) return error.InvalidTensorShape;
+    var owned_output = try OwnedDenseOutput.alloc(self, q_rows * q_width);
+    defer owned_output.deinit();
+    const output = owned_output.storage.?;
+    const scores = try self.allocator.alloc(f32, length);
+    defer self.allocator.free(scores);
+    const group = heads / kv_heads;
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+    for (0..q_rows) |row| {
+        const visible = if (causal) length - q_rows + row + 1 else length;
+        // Keys before the window take no weight.
+        const first = if (window != 0 and visible > window) visible - window else 0;
+        for (0..heads) |head| {
+            const query = queries[row * q_width + head * head_dim ..][0..head_dim];
+            const kv_offset = (head / group) * head_dim;
+            var best: f32 = -std.math.inf(f32);
+            for (scores[first..visible], first..) |*score, key_row| {
+                const key = keys[key_row * kv_width + kv_offset ..][0..head_dim];
+                var dot: f32 = 0;
+                for (query, key) |a, b| dot += a * b;
+                score.* = dot * scale;
+                best = @max(best, score.*);
+            }
+            var total: f32 = 0;
+            for (scores[first..visible]) |*score| {
+                score.* = @exp(score.* - best);
+                total += score.*;
+            }
+            const out = output[row * q_width + head * head_dim ..][0..head_dim];
+            @memset(out, 0);
+            for (scores[first..visible], first..) |weight, key_row| {
+                const value = values[key_row * kv_width + kv_offset ..][0..head_dim];
+                for (out, value) |*o, v| o.* += weight / total * v;
+            }
+        }
+    }
+    return try owned_output.intoShape(&.{ @intCast(q_rows), @intCast(q_width) });
+}
+
+const transducer_step = @import("antfly_tile").transducer_step;
+
+/// Greedy transducer decoding (`lib/tile` `transducer_step`), the CPU
+/// lowering the device programs follow.
+fn transducerJointInputOp(ctx: *anyopaque, request: *const ops.TransducerJointInputRequest) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const w = request.width;
+    const projected = try getDataChecked(request.projected);
+    const hidden = try getDataChecked(request.hidden);
+    const half_projector = transducerHalf(request.projector_weight);
+    const projector_weight: []const f32 = if (half_projector == null) try getDataChecked(request.projector_weight) else &.{};
+    const projector_bias = try getDataChecked(request.projector_bias);
+    const state = try getDataChecked(request.state);
+    const batch = request.batch;
+    if (batch == 0 or batch > transducer_step.max_batch or state.len < batch * transducer_step.State.len or hidden.len < batch * w or
+        @max(projector_weight.len, if (half_projector) |x| x.len else 0) < w * w or projector_bias.len < w or w == 0) return error.InvalidTensorShape;
+    for (0..batch) |b| {
+        const frames: usize = @intFromFloat(state[b * transducer_step.State.len + transducer_step.State.frames]);
+        if (frames > 0 and (batch > 1 and frames > request.frame_stride or projected.len < (b * request.frame_stride + frames) * w)) return error.InvalidTensorShape;
+    }
+    var owned_output = try OwnedDenseOutput.alloc(self, batch * request.window * w);
+    defer owned_output.deinit();
+    const joint_params: transducer_step.JointParams = .{ .window = @intCast(request.window), .width = @intCast(w), .batch = @intCast(batch), .frame_stride = @intCast(request.frame_stride) };
+    if (half_projector) |weight| {
+        transducer_step.jointInputBatch(f16, projected, hidden, weight, projector_bias, state, owned_output.storage.?, joint_params);
+    } else transducer_step.jointInputBatch(f32, projected, hidden, projector_weight, projector_bias, state, owned_output.storage.?, joint_params);
+    return try owned_output.intoShape(&.{ @intCast(batch * request.window), @intCast(w) });
+}
+
+fn transducerGreedyAdvanceOp(_: *anyopaque, request: *const ops.TransducerAdvanceRequest) anyerror!bool {
+    const logits = try getDataChecked(request.logits);
+    const half_table = transducerHalf(request.table);
+    const table: []const f32 = if (half_table == null) try getDataChecked(request.table) else &.{};
+    const table_len = @max(table.len, if (half_table) |x| x.len else 0);
+    const state = try getDataChecked(request.state);
+    const log = try getDataChecked(request.log);
+    const input = try getDataChecked(request.input);
+    if (request.duration_count == 0 or request.duration_count > transducer_step.max_durations or request.outputs != request.vocab + request.duration_count or
+        request.batch == 0 or request.batch > transducer_step.max_batch or
+        logits.len < request.batch * request.window * request.outputs or state.len < request.batch * transducer_step.State.len or
+        log.len < request.batch * request.log_capacity * transducer_step.log_stride or input.len < request.batch * request.width or table_len < request.vocab * request.width)
+        return error.InvalidTensorShape;
+    const advance_params: transducer_step.AdvanceParams = .{
+        .batch = @intCast(request.batch),
+        .window = @intCast(request.window),
+        .vocab = @intCast(request.vocab),
+        .outputs = @intCast(request.outputs),
+        .blank = @intCast(request.blank),
+        .max_symbols = @intCast(request.max_symbols),
+        .duration_count = @intCast(request.duration_count),
+        .width = @intCast(request.width),
+        .log_capacity = @intCast(request.log_capacity),
+        .durations = request.durations,
+    };
+    if (half_table) |values| {
+        transducer_step.greedyAdvanceBatch(f16, logits, values, state, log, input, advance_params);
+    } else transducer_step.greedyAdvanceBatch(f32, logits, table, state, log, input, advance_params);
+    return true;
+}
+
+fn transducerBiasedAdvanceOp(_: *anyopaque, request: *const ops.TransducerBiasedAdvanceRequest) anyerror!bool {
+    const logits = try getDataChecked(request.logits);
+    const half_table = transducerHalf(request.table);
+    const table: []const f32 = if (half_table == null) try getDataChecked(request.table) else &.{};
+    const table_len = @max(table.len, if (half_table) |x| x.len else 0);
+    const state = try getDataChecked(request.state);
+    const log = try getDataChecked(request.log);
+    const input = try getDataChecked(request.input);
+    const phrases = try getDataChecked(request.phrases);
+    const block = try getDataChecked(request.block);
+    const capacity = request.phrase_capacity;
+    if (request.duration_count == 0 or request.duration_count > transducer_step.max_durations or request.outputs != request.vocab + request.duration_count or
+        request.batch == 0 or request.batch > transducer_step.max_batch or capacity == 0 or capacity > transducer_step.Dictionary.max_phrases or
+        logits.len < request.batch * request.window * request.outputs or state.len < request.batch * transducer_step.State.len or
+        log.len < request.batch * request.log_capacity * transducer_step.log_stride or input.len < request.batch * request.width or table_len < request.vocab * request.width or
+        phrases.len < request.batch * capacity * transducer_step.Dictionary.stride or block.len < request.batch * transducer_step.Dictionary.blockLen(capacity))
+        return error.InvalidTensorShape;
+    const params: transducer_step.BiasedAdvanceParams = .{ .advance = .{
+        .batch = @intCast(request.batch),
+        .window = @intCast(request.window),
+        .vocab = @intCast(request.vocab),
+        .outputs = @intCast(request.outputs),
+        .blank = @intCast(request.blank),
+        .max_symbols = @intCast(request.max_symbols),
+        .duration_count = @intCast(request.duration_count),
+        .width = @intCast(request.width),
+        .log_capacity = @intCast(request.log_capacity),
+        .durations = request.durations,
+    }, .phrase_capacity = @intCast(capacity) };
+    if (half_table) |values| {
+        transducer_step.biasedAdvanceBatch(f16, logits, values, state, log, input, phrases, block, params);
+    } else transducer_step.biasedAdvanceBatch(f32, logits, table, state, log, input, phrases, block, params);
+    return true;
+}
+
+fn transducerCheckpointRowsOp(_: *anyopaque, request: *const ops.TransducerCheckpointRowsRequest) anyerror!bool {
+    const hidden = try getDataChecked(request.hidden);
+    const cell = try getDataChecked(request.cell);
+    const saved = try getDataChecked(request.saved);
+    const state = try getDataChecked(request.state);
+    const w = request.width;
+    const batch = request.batch;
+    if (w == 0 or batch == 0 or batch > transducer_step.max_batch or hidden.len < batch * w or cell.len < batch * w or saved.len < batch * 2 * w or
+        state.len < batch * transducer_step.State.len) return error.InvalidTensorShape;
+    transducer_step.checkpointRows(hidden, cell, saved, state, .{ .width = @intCast(w), .batch = @intCast(batch) });
+    return true;
+}
+
+/// The F16 elements of a native tensor that holds F16 storage, else null.
+fn transducerHalf(ct: CT) ?[]const f16 {
+    const buf = toBuf(ct);
+    const source = buf.owned_source_tensor orelse buf.source_tensor orelse return null;
+    if (source.dtype != .f16 or buf.view_strides != null) return null;
+    return source.asFloat16IfAligned();
+}
+
+fn transducerJointHeadOp(ctx: *anyopaque, request: *const ops.TransducerJointHeadRequest) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const weight = transducerHalf(request.weight) orelse return null;
+    const joint = try getDataChecked(request.joint);
+    const bias = try getDataChecked(request.bias);
+    const w = request.width;
+    if (!transducer_step.halfShapes(w, w, request.rows)) return null;
+    if (joint.len < request.rows * w or weight.len < request.outputs * w or bias.len < request.outputs) return error.InvalidTensorShape;
+    var owned_output = try OwnedDenseOutput.alloc(self, request.rows * request.outputs);
+    defer owned_output.deinit();
+    transducer_step.jointHead(f16, joint, weight, bias, owned_output.storage.?, .{ .rows = @intCast(request.rows), .width = @intCast(w), .outputs = @intCast(request.outputs) });
+    return try owned_output.intoShape(&.{ @intCast(request.rows), @intCast(request.outputs) });
+}
+
+fn lstmStepMaskedOp(_: *anyopaque, request: *const ops.LstmStepMaskedRequest) anyerror!bool {
+    const h = request.width;
+    const n = request.input_width;
+    const input = try getDataChecked(request.input);
+    const half_state = transducerHalf(request.state_weight);
+    const half_input = if (request.projected_input) half_state else transducerHalf(request.input_weight);
+    if ((half_state == null) != (half_input == null)) return error.UnsupportedTensorType;
+    const input_weight: []const f32 = if (half_input == null and !request.projected_input) try getDataChecked(request.input_weight) else &.{};
+    const state_weight: []const f32 = if (half_state == null) try getDataChecked(request.state_weight) else &.{};
+    const bias = try getDataChecked(request.bias);
+    const cell = try getDataChecked(request.cell);
+    const hidden_in = try getDataChecked(request.hidden_in);
+    const hidden_out = try getDataChecked(request.hidden_out);
+    const state = try getDataChecked(request.state);
+    const batch = request.batch;
+    const input_weight_len = if (half_input) |x| x.len else input_weight.len;
+    const state_weight_len = if (half_state) |x| x.len else state_weight.len;
+    if (batch == 0 or batch > transducer_step.max_batch or input.len < batch * (if (request.projected_input) 4 * h else n) or (!request.projected_input and input_weight_len < 4 * h * n) or
+        state_weight_len < 4 * h * h or bias.len < 4 * h or cell.len < batch * h or hidden_in.len < batch * h or hidden_out.len < batch * h or
+        state.len < batch * transducer_step.State.len or hidden_in.ptr == hidden_out.ptr) return error.InvalidTensorShape;
+    const step_params: transducer_step.StepParams = .{ .width = @intCast(h), .input_width = @intCast(n), .projected_input = @intFromBool(request.projected_input), .batch = @intCast(batch) };
+    if (half_state) |weights| {
+        transducer_step.lstmStepBatch(f16, input, if (request.projected_input) weights[0..0] else half_input.?, weights, bias, cell, hidden_in, hidden_out, state, step_params);
+    } else transducer_step.lstmStepBatch(f32, input, input_weight, state_weight, bias, cell, hidden_in, hidden_out, state, step_params);
+    return true;
+}
+
+fn cacheWriteOp(ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void {
+    if (!try copyRows2DOp(ctx, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
+}
+
+/// Several sequences' step rows as one entry, one sequence at a time over
+/// this backend (`ComputeBackend.cacheRowsEach`).
+fn cacheAppendAttentionRowsOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const cb = self.computeBackend();
+    return try cb.cacheRowsEach(self.allocator, q, .{ .k = k, .v = v }, k_caches, v_caches, rows, heads, kv_heads, head_dim, window);
+}
+
+fn cacheAttentionRowsOp(ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const cb = self.computeBackend();
+    return try cb.cacheRowsEach(self.allocator, q, null, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window);
 }
 
 fn copyRows2DOp(ctx: *anyopaque, dst: CT, dst_row: usize, src: CT, src_row: usize, rows: usize, cols: usize) anyerror!bool {
@@ -43144,6 +46217,11 @@ test "legacy prepared activation panel path matches row-major prepared path" {
         };
         defer storage.deinit();
         try prepareNativeQuantizedStorage(&storage);
+        // Q4_0 keeps only its GGUF blocks (the tiles widen them at load).
+        if (known == .Q4_0) {
+            try std.testing.expect(storage.preparedBytes(.row_major_blocks) == null and storage.preparedBytes(.panel4) == null);
+            continue;
+        }
         try std.testing.expect(storage.preparedBytes(.row_major_blocks) != null);
         try std.testing.expect(storage.preparedBytes(.panel4) != null);
         try std.testing.expectEqual(out_dim * row_blocks * prepared_legacy_block_bytes, storage.preparedBytes(.row_major_blocks).?.len);
@@ -43154,9 +46232,9 @@ test "legacy prepared activation panel path matches row-major prepared path" {
         defer allocator.free(q.input_scales);
         defer allocator.free(q.input_sums);
         var row_major_output: [rows * out_dim]f32 = @as([(rows * out_dim)]f32, @splat(0.0));
-        legacyPreparedActivationApply(q.q_values, q.input_scales, q.input_sums, storage.preparedBytes(.row_major_blocks).?, null, null, &row_major_output, rows, in_dim, out_dim, 0, out_dim, false);
+        legacyPreparedActivationApply(q.q_values, q.input_scales, q.input_sums, storage.preparedBytes(.row_major_blocks).?, null, null, &row_major_output, rows, in_dim, out_dim, 0, out_dim, false, .prepared);
         var panel_output: [rows * out_dim]f32 = @as([(rows * out_dim)]f32, @splat(0.0));
-        legacyPreparedActivationApply(q.q_values, q.input_scales, q.input_sums, storage.preparedBytes(.row_major_blocks).?, storage.preparedBytes(.panel4), null, &panel_output, rows, in_dim, out_dim, 0, out_dim, false);
+        legacyPreparedActivationApply(q.q_values, q.input_scales, q.input_sums, storage.preparedBytes(.row_major_blocks).?, storage.preparedBytes(.panel4), null, &panel_output, rows, in_dim, out_dim, 0, out_dim, false, .prepared);
 
         for (panel_output, row_major_output) |actual, expected| {
             try std.testing.expectApproxEqAbs(expected, actual, 1e-6);
@@ -43254,9 +46332,13 @@ test "legacy prepared pair and triple activation paths are wired and panel-safe"
         try prepareNativeQuantizedStorage(&storage_a);
         try prepareNativeQuantizedStorage(&storage_b);
         try prepareNativeQuantizedStorage(&storage_c);
-        try std.testing.expect(storage_a.preparedBytes(.row_major_blocks) != null);
-        try std.testing.expect(storage_a.preparedBytes(.panel4) != null);
-        try std.testing.expectEqual(preparedLegacyPanelByteSize(out_dim, format_row_blocks), storage_a.preparedBytes(.panel4).?.len);
+        if (known == .Q4_0) {
+            try std.testing.expect(storage_a.preparedBytes(.row_major_blocks) == null);
+        } else {
+            try std.testing.expect(storage_a.preparedBytes(.row_major_blocks) != null);
+            try std.testing.expect(storage_a.preparedBytes(.panel4) != null);
+            try std.testing.expectEqual(preparedLegacyPanelByteSize(out_dim, format_row_blocks), storage_a.preparedBytes(.panel4).?.len);
+        }
 
         const single_a = try allocator.alloc(f32, rows * out_dim);
         defer allocator.free(single_a);
@@ -45113,6 +48195,90 @@ test "native grouped Q4 projection preserves expert IDs and fused row offset" {
     }
 }
 
+test "native routes and routed experts match a host reference" {
+    const allocator = std.testing.allocator;
+    var weight_store = WeightStore{
+        .allocator = allocator,
+        .resident_weights = .{},
+        .lazy_weights = .{},
+    };
+    var compute = NativeCompute.init(allocator, &weight_store, null);
+    defer compute.deinit();
+    var cb = compute.computeBackend();
+    const experts = 4;
+    const hidden = 8;
+    const inter = 6;
+    const total = 3;
+    const top_k = 2;
+    var prng = std.Random.DefaultPrng.init(11);
+    const random = prng.random();
+    var x: [total * hidden]f32 = undefined;
+    var logits: [total * experts]f32 = undefined;
+    var gate_w: [experts * inter * hidden]f32 = undefined;
+    var up_w: [experts * inter * hidden]f32 = undefined;
+    var down_w: [experts * hidden * inter]f32 = undefined;
+    const scale = [experts]f32{ 0.5, 1.5, 1.0, 2.0 };
+    for ([_][]f32{ &x, &logits, &gate_w, &up_w, &down_w }) |values| for (values) |*v| {
+        v.* = random.floatNorm(f32) * 0.5;
+    };
+    const input_ct = try fromFloat32ShapeOp(&compute, &x, &.{ total, hidden });
+    defer freeTensor(&compute, input_ct);
+    const logits_ct = try fromFloat32ShapeOp(&compute, &logits, &.{ total, experts });
+    defer freeTensor(&compute, logits_ct);
+    const scale_ct = try fromFloat32ShapeOp(&compute, &scale, &.{experts});
+    defer freeTensor(&compute, scale_ct);
+    const gate_ct = try fromFloat32ShapeOp(&compute, &gate_w, &.{ experts * inter, hidden });
+    defer freeTensor(&compute, gate_ct);
+    const up_ct = try fromFloat32ShapeOp(&compute, &up_w, &.{ experts * inter, hidden });
+    defer freeTensor(&compute, up_ct);
+    const down_ct = try fromFloat32ShapeOp(&compute, &down_w, &.{ experts * hidden, inter });
+    defer freeTensor(&compute, down_ct);
+    const routes = (try cb.moeSelectRoutesTensor(&.{ .layer_index = 0, .router_logits = logits_ct, .total = total, .num_experts = experts, .top_k = top_k, .expert_scale = scale_ct })).?;
+    defer cb.free(routes.ids);
+    defer cb.free(routes.weights);
+    const out_ct = (try cb.moeRoutedExperts(&.{
+        .layer_index = 0,
+        .input = input_ct,
+        .route_ids = routes.ids,
+        .route_weights = routes.weights,
+        .w1 = gate_ct,
+        .w3 = up_ct,
+        .w2 = down_ct,
+        .expert_scale = scale_ct,
+        .total = total,
+        .hidden_size = hidden,
+        .inter_size = inter,
+        .num_experts = experts,
+        .top_k = top_k,
+        .activation = .silu,
+    })).?;
+    defer cb.free(out_ct);
+    const out = getData(out_ct);
+    const route_select = @import("antfly_tile").route_select;
+    for (0..total) |row| {
+        var ids: [top_k]u32 = undefined;
+        var weights: [top_k]f32 = undefined;
+        route_select.reference(.softmax, logits[row * experts ..][0..experts], &.{}, 1.0, 1.0, top_k, &ids, &weights);
+        for (0..hidden) |col| {
+            var want: f64 = 0;
+            for (ids, weights) |e, w| {
+                var sum: f64 = 0;
+                for (0..inter) |j| {
+                    var g: f64 = 0;
+                    var u: f64 = 0;
+                    for (0..hidden) |i| {
+                        g += @as(f64, gate_w[(e * inter + j) * hidden + i]) * x[row * hidden + i];
+                        u += @as(f64, up_w[(e * inter + j) * hidden + i]) * x[row * hidden + i];
+                    }
+                    sum += @as(f64, down_w[(e * hidden + col) * inter + j]) * (g / (1 + @exp(-g))) * u;
+                }
+                want += sum * w * scale[e];
+            }
+            try std.testing.expectApproxEqAbs(want, out[row * hidden + col], 1e-4);
+        }
+    }
+}
+
 test "native mulMatId supports ggml expert-last dense layout" {
     const allocator = std.testing.allocator;
     var weight_store = WeightStore{
@@ -45347,6 +48513,8 @@ test "linear q4_k kernel computes direct matmul" {
 }
 
 test "prepared q4_k headers preserve quantized linear output" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows = 2;
     const in_dim = 256;
@@ -45386,7 +48554,8 @@ test "prepared q4_k headers preserve quantized linear output" {
     try std.testing.expectEqual(block_count * prepared_q4_k_block_bytes, storage.preparedBytes(.row_major_blocks).?.len);
 
     var prepared_output: [rows * out_dim]f32 = @as([(rows * out_dim)]f32, @splat(0.0));
-    try std.testing.expect(try linearNoBiasQuantized(null, &storage, &input, &prepared_output, rows, in_dim, out_dim));
+    // The F32-activation prepared program.
+    try std.testing.expect(try linearNoBiasQuantizedWithPolicy(.strict_f32, null, &storage, &input, &prepared_output, rows, in_dim, out_dim));
 
     var raw_output: [rows * out_dim]f32 = @as([(rows * out_dim)]f32, @splat(0.0));
     try linearNoBiasQuantizedGeneric(null, &input, weight_raw, &raw_output, rows, in_dim, out_dim, tensor_type, &dotQ4_KBlock);
@@ -45397,6 +48566,8 @@ test "prepared q4_k headers preserve quantized linear output" {
 }
 
 test "q4_q5_k prepared panel f32 path matches row-major prepared path" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows = 1;
     const in_dim = 256;
@@ -45555,7 +48726,16 @@ test "Native BF16 decoder prefill uses stored weights and respects strict activa
     compute.bf16_decoder_prefill = true;
     var denied = run_memory.RunBudget.init(.{ .scratch_limit_bytes = 8 });
     compute.run_budget = &denied;
-    try std.testing.expectError(error.MemoryBudgetExceeded, linearNoBiasSourceTensorChunked(&compute, x, &tensor, y, rows, depth, columns));
+    // A denied packed-GEMM budget declines to the next route: with vendor
+    // BLAS the F32 conversion slab, which the budget denies too; without it
+    // the on-chip BF16 widening, which needs no scratch.
+    if (native.useBlas()) {
+        try std.testing.expectError(error.MemoryBudgetExceeded, linearNoBiasSourceTensorChunked(&compute, x, &tensor, y, rows, depth, columns));
+    } else {
+        @memset(y, std.math.nan(f32));
+        try linearNoBiasSourceTensorChunked(&compute, x, &tensor, y, rows, depth, columns);
+        for (y) |value| try std.testing.expectEqual(x[0], value);
+    }
     try std.testing.expectEqual(@as(usize, 0), denied.host_scratch_bytes);
     compute.run_budget = null;
     try linearNoBiasSourceTensorChunked(&compute, x, &tensor, y, rows, depth, columns);
@@ -45672,9 +48852,15 @@ test "Native quantized BF16 prefill agrees with independently rounded GGUF rows"
                 // The raw Q6_K dot kernel still fits after the BF16 panel allocation fails.
                 @memset(y, std.math.nan(f32));
                 try std.testing.expect(try dispatchQuantizedLinear(request));
-                var expected: f64 = 0;
-                for (x[0..k], decoded[0..k]) |v, wv| expected += @as(f64, v) * wv;
-                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), y[0], 1e-5);
+                if (builtin.cpu.arch == .aarch64) {
+                    // ARM reads the GGUF blocks against Q8_K activation rows
+                    // (`KRawQ8K`), each row alone.
+                    try expectQ8KActivationProductMatches(a, x[0..k], decoded, y[0..n], 1, k, n);
+                } else {
+                    var expected: f64 = 0;
+                    for (x[0..k], decoded[0..k]) |v, wv| expected += @as(f64, v) * wv;
+                    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), y[0], 1e-5);
+                }
             } else {
                 try std.testing.expect(!try tryBf16QuantizedPrefill(request));
             }
@@ -45691,18 +48877,125 @@ test "Native quantized BF16 prefill agrees with independently rounded GGUF rows"
     }
 }
 
+fn expectQ8KActivationProductMatches(a: std.mem.Allocator, input: []const f32, weights: []const f32, output: []const f32, m: usize, k: usize, n: usize) !void {
+    // The reference quantizes the activation rows as llama.cpp does and
+    // multiplies the dequantized weights in F64, so the route may differ
+    // only by F32 accumulation order.
+    const q = try a.alloc(f64, m * k);
+    defer a.free(q);
+    var block: [292]u8 = undefined;
+    for (0..m * k / 256) |b| {
+        quant_codec.quantizeQ8_KActivationBlock(input[b * 256 ..][0..256], &block);
+        const d: f64 = readF32Le(block[0..4]);
+        for (0..256) |i| q[b * 256 + i] = d * @as(f64, @floatFromInt(@as(i8, @bitCast(block[4 + i]))));
+    }
+    var err: f64 = 0;
+    var norm: f64 = 0;
+    for (0..m) |r| for (0..n) |c| {
+        var expected: f64 = 0;
+        for (0..k) |j| expected += q[r * k + j] * weights[c * k + j];
+        err += (output[r * n + c] - expected) * (output[r * n + c] - expected);
+        norm += expected * expected;
+    };
+    try std.testing.expect(@sqrt(err / norm) < 1e-5);
+}
+
+test "ARM Q4_K Q8_K activation routes compute llama.cpp's q4_K x q8_K product" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x8c51);
+    const random = prng.random();
+    const tt: gguf_tensor_types.TensorType = .{ .known = .Q4_K };
+    // Qwen3 0.6B's projection shapes: Q, K/V, gate/up, O and down.
+    for ([_][2]usize{ .{ 1024, 2048 }, .{ 1024, 1024 }, .{ 1024, 3072 }, .{ 2048, 1024 }, .{ 3072, 1024 } }) |shape| {
+        const k, const n = shape;
+        const blocks = k / 256;
+        var weights: [2][]f32 = undefined;
+        var storage: [2]QuantizedStorage = undefined;
+        for (0..2) |s| {
+            weights[s] = try a.alloc(f32, k * n);
+            for (weights[s]) |*v| v.* = (random.float(f32) * 2 - 1) / 32.0;
+            const raw = try quant_codec.quantizeQ4_KFromF32(a, weights[s]);
+            storage[s] = .{ .allocator = a, .raw_bytes = raw, .raw_owned = true, .tensor_type = tt, .shape = try a.dupe(i64, &.{ @intCast(n), @intCast(k) }) };
+            try prepareNativeQuantizedStorage(&storage[s]);
+            try quant_codec.dequantizeToFloat32(tt, raw, weights[s]);
+        }
+        defer for (0..2) |s| {
+            storage[s].deinit();
+            a.free(weights[s]);
+        };
+        for ([_]usize{ 1, 3, 65, 130 }) |m| {
+            // Decoder-like activations: mostly small, a few large channels.
+            const input = try a.alloc(f32, m * k);
+            defer a.free(input);
+            for (input, 0..) |*v, i| v.* = (random.float(f32) * 2 - 1) * (if (i % 97 == 3) @as(f32, 20) else 1);
+            const out_a = try a.alloc(f32, m * n);
+            defer a.free(out_a);
+            const out_b = try a.alloc(f32, m * n);
+            defer a.free(out_b);
+            try std.testing.expect(usePreparedKBlockQ8KActivation(.Q4_K, m, n, blocks));
+            try std.testing.expect(try linearNoBiasQuantizedWithPolicy(.automatic, null, &storage[0], input, out_a, m, k, n));
+            try expectQ8KActivationProductMatches(a, input, weights[0], out_a, m, k, n);
+            try std.testing.expect(try linearNoBiasQuantizedPair(null, a, &storage[0], &storage[1], input, out_a, out_b, m, k, n));
+            try expectQ8KActivationProductMatches(a, input, weights[0], out_a, m, k, n);
+            try expectQ8KActivationProductMatches(a, input, weights[1], out_b, m, k, n);
+        }
+    }
+}
+
+test "K-quant GGUF-block q8_K rows match their one-row form and llama.cpp's product" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x4b1d);
+    const random = prng.random();
+    inline for (.{ gguf_tensor_types.KnownTensorType.Q4_K, gguf_tensor_types.KnownTensorType.Q5_K, gguf_tensor_types.KnownTensorType.Q6_K }) |known| {
+        const tt: gguf_tensor_types.TensorType = .{ .known = known };
+        const F = switch (known) {
+            .Q4_K => Q4KRawFormat,
+            .Q5_K => Q5KRawFormat,
+            else => Q6KRawFormat,
+        };
+        // 1,048 columns: whole eight-column panels; 1,051: a tail.
+        for ([_][2]usize{ .{ 1024, 1048 }, .{ 2048, 1051 }, .{ 3072, 64 } }) |shape| {
+            const k, const n = shape;
+            const weights = try a.alloc(f32, k * n);
+            defer a.free(weights);
+            for (weights) |*v| v.* = (random.float(f32) * 2 - 1) / 16.0;
+            const raw = switch (known) {
+                .Q4_K => try quant_codec.quantizeQ4_KFromF32(a, weights),
+                .Q5_K => try quant_codec.quantizeQ5_KFromF32(a, weights),
+                else => try quant_codec.quantizeQ6_KFromF32(a, weights),
+            };
+            defer a.free(raw);
+            try quant_codec.dequantizeToFloat32(tt, raw, weights);
+            for ([_]usize{ 2, 3, 7, 66 }) |m| {
+                const input = try a.alloc(f32, m * k);
+                defer a.free(input);
+                for (input, 0..) |*v, i| v.* = (random.float(f32) * 2 - 1) * (if (i % 89 == 7) @as(f32, 12) else 1);
+                const all = try a.alloc(f32, m * n);
+                defer a.free(all);
+                try linearNoBiasKRawQ8KActivation(F, a, null, input, &.{raw}, &.{all}, m, k, n, null);
+                if (m == 7) try expectQ8KActivationProductMatches(a, input, weights, all, m, k, n);
+                const one = try a.alloc(f32, n);
+                defer a.free(one);
+                for (0..m) |r| {
+                    try linearNoBiasKRawQ8KActivation(F, a, null, input[r * k ..][0..k], &.{raw}, &.{one}, 1, k, n, null);
+                    try std.testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(one)), @as([]const u32, @ptrCast(all[r * n ..][0..n])));
+                }
+            }
+        }
+    }
+}
+
 test "ARM Q4_K decoder activation route matches dequantized SGEMM" {
     if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
     const a = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x41d707);
     const random = prng.random();
-    for ([_][2]usize{ .{ 1024, 512 }, .{ 1024, 2048 }, .{ 1024, 3584 }, .{ 1024, 4096 }, .{ 1024, 6144 }, .{ 2048, 1024 }, .{ 3584, 1024 } }) |shape| {
+    for ([_][2]usize{ .{ 1024, 512 }, .{ 1024, 1024 }, .{ 1024, 2048 }, .{ 1024, 3072 }, .{ 1024, 3584 }, .{ 1024, 4096 }, .{ 1024, 6144 }, .{ 2048, 1024 }, .{ 3072, 1024 }, .{ 3584, 1024 } }) |shape| {
         const k, const n = shape;
         const blocks = k / 256;
         try std.testing.expectEqual(shouldUseQ4_Q5_KQ8KActivationQuant(64, n, blocks), usePreparedKBlockQ8KActivation(.Q5_K, 64, n, blocks));
-        try std.testing.expect(usePreparedKBlockQ8KActivation(.Q4_K, 1680, n, blocks));
-        try std.testing.expect(!usePreparedKBlockQ8KActivation(.Q4_K, 4097, n, blocks));
-        try std.testing.expect(!usePreparedKBlockQ8KActivation(.Q4_K, 63, n, blocks));
+        for ([_]usize{ 1, 2, 7, 63, 1680, 4097 }) |m| try std.testing.expect(usePreparedKBlockQ8KActivation(.Q4_K, m, n, blocks));
         const weights = try a.alloc(f32, k * n);
         defer a.free(weights);
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(k)));
@@ -45714,7 +49007,7 @@ test "ARM Q4_K decoder activation route matches dequantized SGEMM" {
         defer storage.deinit();
         try prepareNativeQuantizedStorage(&storage);
         try quant_codec.dequantizeToFloat32(tt, raw, weights);
-        for ([_]usize{ 1, 65 }) |m| {
+        for ([_]usize{ 1, 3, 65 }) |m| {
             try std.testing.expect(usePreparedKBlockQ8KActivation(.Q4_K, m, n, blocks));
             const input = try a.alloc(f32, m * k);
             defer a.free(input);
@@ -45735,6 +49028,8 @@ test "ARM Q4_K decoder activation route matches dequantized SGEMM" {
 }
 
 test "q4_q5_k small-row activation quant route is wired" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows: usize = 1;
     const in_dim: usize = 768;
@@ -45796,6 +49091,8 @@ test "q4_q5_k small-row activation quant route is wired" {
 }
 
 test "q6_q8_k small-row activation quant route is wired" {
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const allocator = std.testing.allocator;
     const rows: usize = 1;
     const in_dim: usize = 768;
@@ -45873,6 +49170,8 @@ test "q6_q8_k small-row activation quant route is wired" {
 }
 
 test "q6_k prepared q8_k grouped pair and triple panel16 paths match singles" {
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const allocator = std.testing.allocator;
     const rows: usize = 5;
     const in_dim: usize = 768;
@@ -46076,6 +49375,8 @@ test "q6_k prepared q8_k grouped pair and triple panel16 paths match singles" {
 //   - the M-tail single-row fallback (last row when rows is odd)
 //   - both the 4-col main tile and the N-head/N-tail single-col path
 test "q4_k mr=2 row tile matches scalar reference for odd rows + mixed col tile" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows: usize = 5; // odd: exercises the M-tail
     const in_dim: usize = 256;
@@ -46113,7 +49414,8 @@ test "q4_k mr=2 row tile matches scalar reference for odd rows + mixed col tile"
     try prepareNativeQuantizedStorage(&storage);
 
     var prepared_output: [rows * out_dim]f32 = @as([(rows * out_dim)]f32, @splat(0.0));
-    try std.testing.expect(try linearNoBiasQuantized(null, &storage, &input, &prepared_output, rows, in_dim, out_dim));
+    // The F32-activation prepared program.
+    try std.testing.expect(try linearNoBiasQuantizedWithPolicy(.strict_f32, null, &storage, &input, &prepared_output, rows, in_dim, out_dim));
 
     var ref_output: [rows * out_dim]f32 = @as([(rows * out_dim)]f32, @splat(0.0));
     try linearNoBiasQuantizedGeneric(null, &input, weight_raw, &ref_output, rows, in_dim, out_dim, tensor_type, &dotQ4_KBlock);
@@ -46164,6 +49466,8 @@ test "aligned quant column chunks preserve panel16 groups" {
 }
 
 test "quantized storage budget bytes include prepared q4_k cache" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const tensor_type: gguf_tensor_types.TensorType = .{ .known = .Q4_K };
     const block_size = gguf_tensor_types.bytesPerBlock(tensor_type).?;
@@ -46195,6 +49499,8 @@ test "quantized storage budget bytes include prepared q4_k cache" {
 }
 
 test "quantized storage budget bytes include packed q4_k qkv panel16 cache" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const tensor_type: gguf_tensor_types.TensorType = .{ .known = .Q4_K };
     const block_size = gguf_tensor_types.bytesPerBlock(tensor_type).?;
@@ -46264,6 +49570,8 @@ test "quantized storage budget bytes include packed q4_k qkv panel16 cache" {
 }
 
 test "prepared q4_k tiled range matches full tiled output" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     inline for (.{ gguf_tensor_types.KnownTensorType.Q4_K, gguf_tensor_types.KnownTensorType.Q6_K }) |kind| {
         const allocator = std.testing.allocator;
         const rows = 2;
@@ -46490,6 +49798,8 @@ test "prepared q4_k fused triple kernel matches biased separate matmuls" {
 }
 
 test "prepared q4_k packed qkv panel16 triple kernel matches unpacked triple dot" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows = 3;
     const in_dim = 768;
@@ -46596,6 +49906,8 @@ test "prepared q4_k packed qkv panel16 triple kernel matches unpacked triple dot
 }
 
 test "prepared q4_q5 packed qkv physical panel16 kernel does not read separate panels" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows = 6;
     const in_dim = 768;
@@ -46728,6 +50040,8 @@ test "prepared q4_q5 packed qkv physical panel16 kernel does not read separate p
 }
 
 test "prepared q4_q5 packed qkv panel16 covers mr tails and multiple panels" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const cases = [_]struct {
         rows: usize,
@@ -46873,6 +50187,9 @@ test "prepared q4_q5 packed qkv panel16 covers mr tails and multiple panels" {
 }
 
 test "prepared q5_k packed qkv panel16 mr2 uses packed cache" {
+    // Tests of the prepared K-quant programs build their copies on ARM too (`kReadsGgufBlocks`).
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const allocator = std.testing.allocator;
     const rows = 2;
     const in_dim = 768;
@@ -46989,6 +50306,8 @@ test "prepared q5_k packed qkv panel16 mr2 uses packed cache" {
 }
 
 test "prepared q4_q5 packed qkv panel16 production dispatch uses packed cache" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows = 6;
     const in_dim = 768;
@@ -47102,7 +50421,7 @@ test "prepared q4_q5 packed qkv panel16 production dispatch uses packed cache" {
         setQ4Q5PackedQKVPanel16OverrideForBench(false);
         try std.testing.expect(try linearQuantizedTriple(null, &storage_a, &storage_b, &storage_c, input, bias_a, bias_b, bias_c, reference_a, reference_b, reference_c, rows, in_dim, out_dim));
         const reference_stats = nativeQuantDispatchStatsForTest();
-        const reference_uses_q8k = shouldUseQ4_Q5_KQ8KActivationQuant(rows, out_dim, row_blocks);
+        const reference_uses_q8k = usePreparedKBlockQ8KActivation(known, rows, out_dim, row_blocks);
         try std.testing.expectEqual(@as(u64, if (reference_uses_q8k) 1 else 0), reference_stats.q4_q5_k_q8k_activation_triple);
 
         try prepareQ4Q5QKVPanel16PackedStorageForBench(&storage_a, &storage_b, &storage_c, "k.weight", "v.weight");
@@ -47220,7 +50539,7 @@ fn expectAutoPackedQKVDispatchBucket(
     resetNativeQuantDispatchStatsForTest();
     try std.testing.expect(try linearQuantizedTriple(null, &storage_a, &storage_b, &storage_c, input, null, null, null, reference_a, reference_b, reference_c, rows, in_dim, out_dim));
     const reference_stats = nativeQuantDispatchStatsForTest();
-    if (shouldUseQ4_Q5_KQ8KActivationQuant(rows, out_dim, row_blocks)) {
+    if (usePreparedKBlockQ8KActivation(known, rows, out_dim, row_blocks)) {
         try std.testing.expectEqual(@as(u64, 1), reference_stats.q4_q5_k_q8k_activation_triple);
     } else {
         try std.testing.expectEqual(@as(u64, 0), reference_stats.q4_q5_k_q8k_activation_triple);
@@ -47276,6 +50595,8 @@ fn expectAutoPackedQKVDispatchBucket(
 }
 
 test "auto packed qkv panel16 production dispatch follows selector buckets" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     try expectAutoPackedQKVDispatchBucket(allocator, .Q4_K, 1, 768, 768, .packed_mr1);
     try expectAutoPackedQKVDispatchBucket(allocator, .Q5_K, 2, 512, 512, .packed_mr2);
@@ -47318,6 +50639,9 @@ test "linear q5_k kernel computes direct matmul" {
 }
 
 test "prepared q5_k headers preserve quantized linear output" {
+    // Tests of the prepared K-quant programs build their copies on ARM too (`kReadsGgufBlocks`).
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const allocator = std.testing.allocator;
     const rows = 3;
     const in_dim = 256;
@@ -47440,6 +50764,8 @@ test "linear q6_k kernel computes direct matmul" {
 }
 
 test "prepared q6_k headers preserve quantized linear output" {
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const allocator = std.testing.allocator;
     const rows = 3;
     const in_dim = 256;
@@ -47519,8 +50845,8 @@ test "q8_k activation quantization overwrites destination bytes" {
 
     var expected: [292]u8 = @as([292]u8, @splat(0x00));
     var poisoned: [292]u8 = @as([292]u8, @splat(0xA5));
-    quant_codec.quantizeQ8_KBlock(&input, &expected);
-    quant_codec.quantizeQ8_KBlock(&input, &poisoned);
+    quant_codec.quantizeQ8_KActivationBlock(&input, &expected);
+    quant_codec.quantizeQ8_KActivationBlock(&input, &poisoned);
     try std.testing.expectEqualSlices(u8, &expected, &poisoned);
 }
 
@@ -47554,6 +50880,8 @@ test "prepared q6_k q8_k activation dot matches q8 dequantized input dot" {
 }
 
 test "prepared q6_k q8_k activation linear output stays close to f32-input path" {
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const allocator = std.testing.allocator;
     const rows = 4;
     const in_dim = 256;
@@ -47598,6 +50926,8 @@ test "prepared q6_k q8_k activation linear output stays close to f32-input path"
 }
 
 test "prepared q4_q5_k q8_k activation linear output stays close to f32-input path" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows = 4;
     const in_dim = 256;
@@ -48259,6 +51589,8 @@ test "panel16 mr8 selector is limited to measured q4/q5 clap text buckets" {
 }
 
 test "q4_k panel16 mr8 activation range matches prepared f32 path" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows: usize = 77;
     const in_dim: usize = 768;
@@ -48322,6 +51654,8 @@ test "q4_k panel16 mr8 activation range matches prepared f32 path" {
 }
 
 test "packed qkv panel16 cache eligibility does not require fused triple fallback" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const out_dim = prepared_k_panel16_nr;
     const in_dim = 256;
@@ -48724,6 +52058,8 @@ test "q8_k q8_k mr4 dot matches narrower tiles" {
 }
 
 test "q6_k prepared q8_k panel8 mr4 dot matches row helpers" {
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     @setEvalBranchQuota(50_000);
     const allocator = std.testing.allocator;
     setQ6KPanel8FusedSdotOverrideForBench(false);
@@ -51932,6 +55268,94 @@ test "layerNormConsumeInput reuses uniquely owned dense buffer" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.3416407), out[3], 1e-4);
 }
 
+test "native clamp, RMS norm and per-item rotation split over the pool give the serial bits" {
+    const a = std.testing.allocator;
+    var weight_store = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &weight_store, null);
+    compute.io = std.testing.io;
+    defer compute.deinit();
+    // Past the 256K-element floor at which the split takes more workers.
+    const rows: usize = 1100;
+    const width: usize = 256;
+    const head_dim: usize = 64;
+    const values = try a.alloc(f32, rows * width);
+    defer a.free(values);
+    var rng = std.Random.DefaultPrng.init(0x636c616d);
+    for (values) |*value| value.* = rng.random().floatNorm(f32) * 3;
+    values[17] = std.math.nan(f32);
+    const input = try compute.makeBuf(values, false);
+    defer freeTensor(&compute, input);
+    _ = try compute.withLogicalShape(input, &.{ @intCast(rows), @intCast(width) });
+
+    for ([_][2]?f32{ .{ -1.5, 2.0 }, .{ null, 0.5 }, .{ -0.25, null } }) |bounds| {
+        const got = (try clampScalarOp(&compute, input, bounds[0], bounds[1])).?;
+        defer freeTensor(&compute, got);
+        for (values, getData(got)) |x, y| {
+            var want = x;
+            if (bounds[0]) |low| want = @max(want, low);
+            if (bounds[1]) |high| want = @min(want, high);
+            try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(y)));
+        }
+    }
+
+    var gamma: [width]f32 = undefined;
+    for (&gamma, 0..) |*value, i| value.* = 0.5 + @as(f32, @floatFromInt(i % 7)) * 0.125;
+    const weight = try compute.makeBuf(gamma[0..], false);
+    defer freeTensor(&compute, weight);
+    values[17] = 1;
+    const normed = try rmsNormOp(&compute, input, weight, width, 1e-6);
+    defer freeTensor(&compute, normed);
+    const serial = try a.dupe(f32, values);
+    defer a.free(serial);
+    activations_mod.rmsNorm(serial, &gamma, width, 1e-6);
+    try std.testing.expectEqualSlices(u32, @ptrCast(serial), @ptrCast(getData(normed)));
+
+    const batch: usize = 4;
+    const lengths = [_]usize{ 275, 200, 275, 1 };
+    const offsets = [_]usize{ 0, 96, 3, 511 };
+    const rotated = try ropePerItemOp(&compute, input, batch, rows / batch, head_dim, head_dim, 1_000_000, 1, &lengths, &offsets, false);
+    defer freeTensor(&compute, rotated);
+    const heads = width / head_dim;
+    const positions = try a.alloc(usize, rows * heads);
+    defer a.free(positions);
+    @memset(positions, 0);
+    for (0..batch) |b| for (0..lengths[b]) |pos| for (0..heads) |h| {
+        positions[(b * (rows / batch) + pos) * heads + h] = offsets[b] + pos;
+    };
+    const want = try a.dupe(f32, values);
+    defer a.free(want);
+    ropeCore(want, positions, head_dim, head_dim, 1_000_000, 1, false);
+    try std.testing.expectEqualSlices(u32, @ptrCast(want), @ptrCast(getData(rotated)));
+}
+
+test "native reduced unmasked attention matches the flash schedule" {
+    const a = std.testing.allocator;
+    var weight_store = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &weight_store, null);
+    compute.io = std.testing.io;
+    defer compute.deinit();
+    const batch: usize = 2;
+    const sequence: usize = 300;
+    const heads: usize = 3;
+    const dim: usize = 64;
+    const count = batch * sequence * heads * dim;
+    var tensors: [3]CT = undefined;
+    var made: usize = 0;
+    defer for (tensors[0..made]) |tensor| freeTensor(&compute, tensor);
+    var rng = std.Random.DefaultPrng.init(0x61747465);
+    while (made < 3) : (made += 1) {
+        const data = try a.alloc(f32, count);
+        for (data) |*value| value.* = rng.random().floatNorm(f32);
+        tensors[made] = try compute.makeOwnedBuf(data);
+        _ = try compute.withLogicalShape(tensors[made], &.{ @intCast(batch * sequence), @intCast(heads * dim) });
+    }
+    const got = try unmaskedAttentionReducedOp(&compute, tensors[0], tensors[1], tensors[2], batch, sequence, heads, dim);
+    defer freeTensor(&compute, got);
+    const want = try sdpaOp(&compute, tensors[0], tensors[1], tensors[2], &.{}, null, batch, sequence, heads, dim);
+    defer freeTensor(&compute, want);
+    for (getData(want), getData(got)) |x, y| try std.testing.expectApproxEqAbs(x, y, 2e-5);
+}
+
 test "rmsNormConsumeInput reuses uniquely owned dense buffer" {
     const allocator = std.testing.allocator;
     var weight_store = WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
@@ -54270,7 +57694,7 @@ test "embeddinggemma2 fused vision allocation failures release output ownership 
             try std.testing.expectEqual(@as(usize, 4), getData(result).len);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 // Paired diagnostic benchmark; opt-in so ordinary correctness runs do not
@@ -54341,7 +57765,7 @@ test "embeddinggemma2 packed GELU product preserves tanh arithmetic and allocati
             for (getData(expected), getData(output)) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 dense vision calibration bounds exploration ignores failures and isolates geometry" {
@@ -54390,7 +57814,7 @@ test "embeddinggemma2 sliced projection rows survive reshape producer release an
             for (getData(reshaped)) |value| try std.testing.expect(std.math.isFinite(value));
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 typed position lookup flattens axes without full F32 mirrors and survives OOM" {
@@ -54420,7 +57844,7 @@ test "embeddinggemma2 typed position lookup flattens axes without full F32 mirro
             return error.TestUnexpectedResult;
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 fused head preparation drains OOM invalid shape cancellation and retry" {
@@ -54447,7 +57871,7 @@ test "embeddinggemma2 fused head preparation drains OOM invalid shape cancellati
             return error.Canceled;
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{std.testing.io});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{std.testing.io});
     var table = std.testing.io.vtable.*;
     table.checkCancel = Case.cancel;
     var io = std.testing.io;
@@ -54586,7 +58010,7 @@ test "embeddinggemma2 fused epilogues unwind allocation failures" {
             defer cb.free(activated);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 panel admission protects unwarmed dense weights" {
@@ -54637,7 +58061,7 @@ test "embeddinggemma2 retained row slices survive parent release and nested resh
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 video host borrows avoid copies and writable views reject shared ownership" {
@@ -55301,6 +58725,10 @@ fn allocateLinearOutputPrepared(ctx: *anyopaque, input: CT, weight: CT, bias: ?C
 
 test "shared packed projection schedules cover arities raw prepared bias and column tails" {
     const a = std.testing.allocator;
+    // The Q4_K and Q5_K cases test the prepared programs, which ARM builds
+    // only on request (`kReadsGgufBlocks`).
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const rows = 5;
     const in_dim = 512;
     const out_dim = 19;
@@ -55456,7 +58884,7 @@ test "native allocating layout adapters release every partial output allocation"
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "K16 shared owner independent F64 tails guards and timing" {
@@ -55549,6 +58977,8 @@ test "K16 shared owner independent F64 tails guards and timing" {
 }
 
 test "Q4Q5 shared owners independent F64 tails guards and timing" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const a = std.testing.allocator;
     const timing = platform.env.getenvBoolDefault("ANTFLY_U_Q4Q5_BENCH", false);
     setQ4Q5Panel16DirectOverrideForBench(true);
@@ -55680,7 +59110,7 @@ test "legacy projection owner independent F64 rows tails guards and timing" {
                 biases[projection] = self.bias;
                 outputs[projection] = self.outputs[projection];
             }
-            legacyPreparedActivationGroupedApply(count, self.q, self.scales, self.sums, blocks, panels, biases, outputs, self.rows, self.width, self.columns, self.start, self.end, self.mr4);
+            legacyPreparedActivationGroupedApply(count, self.q, self.scales, self.sums, blocks, panels, biases, outputs, self.rows, self.width, self.columns, self.start, self.end, self.mr4, .prepared);
         }
     };
     const cases = [_][3]usize{ .{ 0, 1, 8 }, .{ 1, 1, 9 }, .{ 2, 2, 17 }, .{ 3, 8, 33 }, .{ 4, 2, 16 }, .{ 5, 8, 32 }, .{ 7, 2, 16 }, .{ 8, 8, 128 }, .{ 9, 8, 33 } };
@@ -55710,6 +59140,7 @@ test "legacy projection owner independent F64 rows tails guards and timing" {
                     }
                 }
                 try prepareNativeQuantizedStorage(&storage[projection]);
+                try prepareQ4_0CopyForTest(&storage[projection]);
                 decoded_weights[projection] = try a.alloc(f32, columns * width);
                 try quant_codec.dequantizeToFloat32(dtype, raw, decoded_weights[projection]);
             }
@@ -55800,6 +59231,7 @@ test "projection workers preserve bounded row column dispatch and guarded output
                 }
                 storage.* = .{ .tensor_type = dtype, .raw_bytes = raw, .raw_owned = true, .shape = try a.dupe(i64, &.{ @intCast(columns), width }), .allocator = a };
                 try prepareNativeQuantizedStorage(storage);
+                try prepareQ4_0CopyForTest(storage);
             }
             defer for (&storages) |*storage| storage.deinit();
             const input = try a.alloc(f32, rows * width);
@@ -55836,7 +59268,7 @@ test "projection workers preserve bounded row column dispatch and guarded output
                     }
                     for (outputs) |v| @memset(v, -777);
                     const performed = if (legacy)
-                        try linearLegacyPreparedActivationProjectedParallel(count, std.testing.io, q.q_values, q.input_scales, q.input_sums, blocks_full, panels, bias, out, rows, width, columns, true)
+                        try linearLegacyPreparedActivationProjectedParallel(count, std.testing.io, q.q_values, q.input_scales, q.input_sums, blocks_full, panels, bias, out, rows, width, columns, true, .prepared)
                     else
                         try linearQ8_0ProjectedParallel(count, std.testing.io, input, raw, blocks_opt, panels, bias, out, rows, width, columns);
                     if (performed) performed_cases += 1;
@@ -57633,7 +61065,7 @@ test "native owned imports and foreign dense aliases unwind every allocation fai
             try std.testing.expect(source.records.count() == 0 and destination.records.count() == 0);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "native empty scalar and trailing-dimension broadcasts preserve shape and owned publication" {
@@ -57743,7 +61175,9 @@ test "Native aligned source F32 linear borrows weights with unchanged blocked ou
             defer compute.allocator = saved;
             try linearNoBiasSourceTensorChunked(&compute, &input, &aligned, &actual, rows, in_dim, out_dim);
         }
-        try std.testing.expectEqual(@as(usize, if (native.useBlas()) 0 else rows * out_dim * @sizeOf(f32)), counted.allocated_bytes);
+        // Neither route stages: BLAS reads the borrowed matrix in blocks, and
+        // without BLAS one product writes the output in place.
+        try std.testing.expectEqual(@as(usize, 0), counted.allocated_bytes);
         try std.testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
         try std.testing.expectEqualSlices(f32, &expected, &actual);
     }
@@ -58258,6 +61692,8 @@ fn quantizedSingleRecipeForGeometry(self: *NativeCompute, tensor: CT, descriptor
     const blocks = @as(usize, linear.in_dim) / (if (q8) @as(usize, 32) else 256);
     const raw = gguf_tensor_types.byteLen(storage.tensor_type, &.{ linear.out_dim, linear.in_dim }) orelse return null;
     if (storage.raw_bytes.len != raw) return null;
+    // ARM Q4_K, Q5_K and Q6_K read their GGUF blocks through the ordinary dispatch.
+    if (useKRawQ8K(storage, self.quantized_activation_policy, linear.rows, linear.in_dim, linear.out_dim)) return null;
     const row_major = storage.preparedBytes(.row_major_blocks) orelse return null;
     if (q8) {
         _ = try validateQ8_0ProjectionFamily(1, .{storage.raw_bytes}, .{row_major}, .{storage.preparedBytes(.panel4)}, .{storage.preparedBytes(.panel8)}, linear.in_dim, linear.out_dim);
@@ -58924,6 +62360,9 @@ test "native origin baseline nested BF16 row aliases export actual logical sourc
 // The packed cache is numerical copied state. Same key strings are insufficient
 // when the caller supplies different live B/C storages to the grouped kernel.
 test "native origin baseline packed quantized groups validate actual sibling storages" {
+    // Tests of the prepared K-quant programs build their copies on ARM too (`kReadsGgufBlocks`).
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const a = std.testing.allocator;
     const out_dim = 16;
     const in_dim = 256;
@@ -59020,6 +62459,9 @@ test "native origin baseline foreign quantized linear ignores destination same-n
 }
 
 test "native origin qualified packed quantized groups validate actual sibling storages" {
+    // Tests of the prepared K-quant programs build their copies on ARM too (`kReadsGgufBlocks`).
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const a = std.testing.allocator;
     const out_dim = 16;
     const in_dim = 256;
@@ -59213,6 +62655,10 @@ fn originForeignDequantAllocationCase(a: std.mem.Allocator) !void {
 }
 
 fn originPackedGroupAllocationCase(a: std.mem.Allocator) !void {
+    // The packed QKV group is built from prepared K-quant panels, which ARM
+    // builds only for tests of the prepared programs (`kReadsGgufBlocks`).
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const out_dim = 16;
     const in_dim = 256;
     const block_bytes = 144;
@@ -59731,7 +63177,7 @@ test "Native assigned concat slice and exact typed gather share allocating math 
     try nativeAssignedLayoutParity(std.testing.allocator);
 }
 test "Native assigned layout route and payload owners unwind every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeAssignedLayoutParity, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeAssignedLayoutParity, .{});
 }
 test "Native transpose broadcast and full slice retain lazy alias schedules" {
     const a = std.testing.allocator;
@@ -59946,7 +63392,7 @@ test "Native planned typed input owners preserve original free alignment full wi
     try nativeTypedPhysicalOwner(std.testing.allocator);
 }
 test "Native aligned typed banks unwind every owner and metadata allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeTypedPhysicalOwner, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeTypedPhysicalOwner, .{});
 }
 
 test "Native concrete negative slice limit preserves declared partial geometry while symbolic full range stays alias" {
@@ -60487,7 +63933,7 @@ test "Native affine metadata and direct export preserve retained backing without
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 5, 6 }, &spans);
 }
 test "Native affine metadata and export unwind every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeAffineMetadataParity, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeAffineMetadataParity, .{});
 }
 
 const NativeOperationProvider = struct {
@@ -60862,7 +64308,7 @@ test "Native packed GELU observed all-fault unwind preserves original output own
             for (getData(expected), getData(output)) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 fn nativeResidentColdPreparationOomCase(a: std.mem.Allocator) !void {
@@ -61828,6 +65274,10 @@ test "Native Q8 original single shared pair values scales match assigned workspa
 
 test "Native Q6 original stack and heap activation kernels consume exact assigned workspace without allocation" {
     const a = std.testing.allocator;
+    // The prepared Q6_K program, which ARM builds only on request
+    // (`kReadsGgufBlocks`).
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const widths = [_]usize{ 256, (q8_k_activation_stack_max_bytes / 292 + 1) * 256 };
     for (widths) |in_dim| {
         const out_dim: usize = 16;
@@ -61970,7 +65420,7 @@ test "Native canonical panel cold transaction exact cap and cap minus one preser
 
 test "Native canonical panel cold transaction unwinds every allocation failure without false ready" {
     if (native.useBlas()) return error.SkipZigTest;
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativePanelColdTransactionCase, .{false});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativePanelColdTransactionCase, .{false});
 }
 
 test "Native canonical panel shared pack preserves original F32 BF16 and F16 byte decoding" {
@@ -62062,7 +65512,7 @@ test "Native canonical panel cold named siblings publish exact typed mapped lazy
 
 test "Native canonical panel cold typed mapped lazy sources unwind every allocation failure" {
     if (native.useBlas()) return error.SkipZigTest;
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativePanelMappedLazyCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativePanelMappedLazyCase, .{});
 }
 
 fn nativeF32MirrorColdCase(a: std.mem.Allocator, raw_first: bool, below: bool, grow: bool) !void {
@@ -62263,8 +65713,8 @@ test "Native F32 mirror cold key payload map and raw metadata upgrade unwind eve
             try nativeF32MirrorColdCase(a, true, false, false);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.fresh, .{});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.raw, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.fresh, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.raw, .{});
 }
 
 test "Native F32 mirror receiving miss preserves original BF16 and F16 request conversion without cache growth" {
@@ -62422,7 +65872,7 @@ test "Native joined F32 cache staged key values map and source pin unwind every 
             try nativeF32JoinedColdCase(a, 3, false, original);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{expected});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{expected});
 }
 test "Native weight cache failed pre-scope control releases pending source claim and preserves unrelated readers" {
     const a = std.testing.allocator;
@@ -62549,8 +65999,8 @@ test "Native prepared audio constant SAME recipe shape key map payload and consu
             try nativePreparedConstantColdCase(a, true, false);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.fresh, .{});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.raw, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.fresh, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.raw, .{});
 }
 
 test "Native prepared audio constant original count byte and zero payload ceilings are independent" {
@@ -62763,7 +66213,7 @@ test "Native assigned dense attention prefix preserves original mask arithmetic 
 }
 
 test "Native assigned dense attention prefix unwinds all cold metadata allocation failures" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeDensePrefixParity, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeDensePrefixParity, .{});
 }
 
 fn nativeOrdinaryProjectionIntoCase(a: std.mem.Allocator) !void {
@@ -62859,7 +66309,7 @@ test "Native ordinary projection into cache-owned tensors preserves original F32
 }
 
 test "Native ordinary projection into cold cache unwinds all allocation failures" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeOrdinaryProjectionIntoCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeOrdinaryProjectionIntoCase, .{});
 }
 
 fn nativeHeldSourceCase(a: std.mem.Allocator) !void {
@@ -62965,7 +66415,7 @@ test "Native held F32 source stamps revalidate actual resident and pinned lazy o
 }
 
 test "Native held F32 source witnesses unwind every cold allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeHeldSourceCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeHeldSourceCase, .{});
 }
 
 fn nativeHeldGatherDiscardCase(a: std.mem.Allocator) !void {
@@ -63081,7 +66531,7 @@ fn nativeHeldGatherDiscardCase(a: std.mem.Allocator) !void {
 
 test "Direct F32 gather keeps original pinned mapped-source discard policy counts without allocations" {
     try nativeHeldGatherDiscardCase(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeHeldGatherDiscardCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeHeldGatherDiscardCase, .{});
 }
 
 fn nativeDeclaredAttentionRowsCase(a: std.mem.Allocator) !void {
@@ -63149,7 +66599,7 @@ test "Native static causal and multiquery cross attention retain exact routes ma
     try nativeDeclaredAttentionRowsCase(std.testing.allocator);
 }
 test "Native declared multiquery attention cold owner allocation failures release every route and physical root" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeDeclaredAttentionRowsCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeDeclaredAttentionRowsCase, .{});
 }
 
 test "Native compact current spans retain exact complete ownership shape alignment and view checks" {
@@ -63482,7 +66932,7 @@ fn nativeGqaOutputTransferFailureCase(a: std.mem.Allocator) !void {
 
 test "Native GQA flash and sink output transfer retains ownership until metadata succeeds" {
     try nativeGqaOutputTransferFailureCase(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeGqaOutputTransferFailureCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeGqaOutputTransferFailureCase, .{});
 }
 
 fn nativeOwnedPublicationFailureCase(a: std.mem.Allocator) !void {
@@ -63563,7 +67013,7 @@ fn nativeOwnedPublicationFailureCase(a: std.mem.Allocator) !void {
 
 test "Native owning publication adapters unwind raw handle and shape allocation failures" {
     try nativeOwnedPublicationFailureCase(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeOwnedPublicationFailureCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeOwnedPublicationFailureCase, .{});
 }
 
 test "native recurrent decoder projections use bounded BF16 workspace without dense weight copies" {
@@ -63696,7 +67146,7 @@ fn checkLinearScratchAllocationFailures(a: std.mem.Allocator) !void {
 }
 
 test "native linear conversion scratch rolls back every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkLinearScratchAllocationFailures, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkLinearScratchAllocationFailures, .{});
 }
 
 test "native BF16 narrowing preserves ties signed zero NaNs shape and source ownership" {

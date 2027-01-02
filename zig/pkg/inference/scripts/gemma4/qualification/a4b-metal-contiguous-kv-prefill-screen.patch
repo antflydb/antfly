@@ -1,5 +1,5 @@
---- a/zig/pkg/inference/src/graph/templates/metal_paged_decode_native.metal
-+++ b/zig/pkg/inference/src/graph/templates/metal_paged_decode_native.metal
+--- a/zig/lib/tile/src/templates/metal_paged_decode_native.metal
++++ b/zig/lib/tile/src/templates/metal_paged_decode_native.metal
 @@ -25,7 +25,14 @@
          uint(min(ulong(p.kv_tokens), ulong(oldest_delta) + 1ul));
      const uint begin = !clip || oldest_delta < p.sliding_window ? 0u : min(end, oldest_delta - p.sliding_window + 1u);

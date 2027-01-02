@@ -42,10 +42,12 @@ extern "C" __global__ void antfly_zero_f32(float* out, unsigned elements) {
 
 // One block owns a supervised token. Publish log-sum-exp loss and overwrite
 // the additive logits with their VJP, including the softcap derivative.
-extern "C" __global__ void antfly_softcapped_sparse_cross_entropy_f32(
+template<bool Softcap>
+__device__ __forceinline__ void sparse_cross_entropy(
     float* additive, float* losses, const float* base, const unsigned* targets,
     unsigned width, float cap, float inverse_rows
 ) {
+    const float scale = Softcap ? cap : 1.0f;
     const size_t row = (size_t)blockIdx.x * width;
     const unsigned target = targets[blockIdx.x];
     __shared__ float partials[8];
@@ -53,9 +55,10 @@ extern "C" __global__ void antfly_softcapped_sparse_cross_entropy_f32(
 
     float local_max = -INFINITY;
     for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
-        const float t = tanhf((base[row + i] + additive[row + i]) / cap);
+        const float x = base[row + i] + additive[row + i];
+        const float t = Softcap ? tanhf(x / cap) : x;
         additive[row + i] = t;
-        local_max = fmaxf(local_max, cap * t);
+        local_max = fmaxf(local_max, scale * t);
     }
     float max_values[] = {local_max};
     float* const planes[] = {partials};
@@ -65,21 +68,35 @@ extern "C" __global__ void antfly_softcapped_sparse_cross_entropy_f32(
 
     float local_sum = 0.0f;
     for (unsigned i = threadIdx.x; i < width; i += blockDim.x)
-        local_sum += expf(cap * additive[row + i] - maximum);
+        local_sum += expf(scale * additive[row + i] - maximum);
     float sum_values[] = {local_sum};
     antfly_warp_block_statistics<false, 1, 8>(sum_values, planes, [&](const float* value) {
         denominator = value[0];
         losses[blockIdx.x] = target < width
-            ? logf(denominator) + (maximum - cap * additive[row + target])
+            ? logf(denominator) + (maximum - scale * additive[row + target])
             : NAN;
     });
     __syncthreads();
 
     for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
         const float t = additive[row + i];
-        const float p = expf(cap * t - maximum) / denominator;
-        additive[row + i] = (p - (i == target ? 1.0f : 0.0f)) * (1.0f - t * t) * inverse_rows;
+        const float p = expf(scale * t - maximum) / denominator;
+        additive[row + i] = (p - (i == target ? 1.0f : 0.0f)) * (Softcap ? 1.0f - t * t : 1.0f) * inverse_rows;
     }
+}
+
+extern "C" __global__ void antfly_softcapped_sparse_cross_entropy_f32(
+    float* additive, float* losses, const float* base, const unsigned* targets,
+    unsigned width, float cap, float inverse_rows
+) {
+    sparse_cross_entropy<true>(additive, losses, base, targets, width, cap, inverse_rows);
+}
+
+extern "C" __global__ void antfly_sparse_cross_entropy_f32(
+    float* additive, float* losses, const float* base, const unsigned* targets,
+    unsigned width, float cap, float inverse_rows
+) {
+    sparse_cross_entropy<false>(additive, losses, base, targets, width, cap, inverse_rows);
 }
 
 extern "C" __global__ void antfly_round_f32_through_bf16(float* output, const float* input, unsigned count) {

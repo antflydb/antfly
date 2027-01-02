@@ -27,12 +27,6 @@ pub const EagerGemmRows = struct {
         if (rows < 2 or rows > max_bucket) return rows;
         return std.math.ceilPowerOfTwoAssert(usize, rows);
     }
-
-    /// A partial prefill or decode may submit any positive width up to the
-    /// limit. The first width in the largest reachable bucket has the most pad.
-    pub fn maxPadding(limit: usize) usize {
-        return (physical(@min(limit, max_bucket)) / 2) -| 1;
-    }
 };
 
 pub const Device = struct {
@@ -57,24 +51,6 @@ pub const Device = struct {
     pub fn automatic(self: Device, model_supported: bool, cublaslt: bool, requested: ?bool) bool {
         return (requested orelse true) and model_supported and cublaslt and self.portableKernels();
     }
-};
-
-pub const GraphDecision = enum {
-    enabled,
-    operator_disabled,
-    model_unsupported,
-    compute_unsupported,
-    driver_unsupported,
-    attention_disabled,
-    kv_write_disabled,
-    recurrent_batch_disabled,
-    ffn_block_disabled,
-    ffn_inputs_disabled,
-    state_pool_disabled,
-    arithmetic_not_capturable,
-    cublaslt_unavailable,
-    plan_cache_too_small,
-    execution_not_capturable,
 };
 
 test "LightOn CUDA automatic policy follows capabilities and preserves explicit disable" {

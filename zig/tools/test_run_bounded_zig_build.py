@@ -145,11 +145,13 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("lib.zig"), .target = b.graph.host, .optimize = .debug, .strip = true,
     }) });
     app.root_module.linkLibrary(query);
+    const coordinator = b.addLibrary(.{ .name = "antfly-query-coordinator", .root_module = mod, .max_rss = 1024 });
+    app.root_module.linkLibrary(coordinator);
     b.step("runtime-unit-local_query", "Query").dependOn(&query.step);
     const other = b.addLibrary(.{ .name = "antfly-pdf-font-assets", .root_module = mod, .max_rss = 4096 });
     b.getInstallStep().dependOn(&other.step);
     b.getInstallStep().dependOn(&app.step);
-    policy.StrippedRemote.linux_debug.apply(b, &app.step);
+    policy.StrippedRemote.linux_debug.apply(b, &app.step, false);
     policy.applyMemoryOverrides(b);
 }
 """)
@@ -175,6 +177,7 @@ pub fn build(b: *std.Build) void {
                     )
                 )
                 self.assertEqual(int(claims["antfly-runtime-local_query"]), expected)
+                self.assertEqual(int(claims["antfly-query-coordinator"]), 150_000_128)
                 self.assertEqual(int(claims["antfly-pdf-font-assets"]), 4096)
 
     def test_memory_override_changes_only_the_named_compiler(self):

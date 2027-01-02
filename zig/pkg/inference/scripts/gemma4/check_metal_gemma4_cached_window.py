@@ -19,16 +19,97 @@
 import argparse
 from array import array
 import math
+import os
 from pathlib import Path
+import re
+import subprocess
 
-from benchmark_metal_gemma4_lm_head_repack_quality import (
-    PROMPT_IDS_RE,
-    clean_environment,
-    expected_dump_paths,
-    parse_id_line,
-    read_logits,
-    run_logged,
+PROMPT_IDS_RE = re.compile(
+    r"^prompt_token_ids:(?P<ids>(?:\s+-?\d+)*)\s*$", re.MULTILINE
 )
+SAFE_PARENT_ENV = (
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "PATH",
+    "TMPDIR",
+    "TZ",
+)
+
+
+def clean_environment(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {key: os.environ[key] for key in SAFE_PARENT_ENV if key in os.environ}
+    env.setdefault("LC_ALL", "C")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_logged(
+    command: list[str],
+    *,
+    env: dict[str, str],
+    log_path: Path,
+    timeout_seconds: float,
+) -> str:
+    try:
+        completed = subprocess.run(
+            command,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        output = exc.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(output, encoding="utf-8")
+        raise ValueError(
+            f"command timed out after {timeout_seconds}s; output={log_path}"
+        ) from exc
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(completed.stdout, encoding="utf-8")
+    if completed.returncode != 0:
+        raise ValueError(
+            f"command failed with exit {completed.returncode}; output={log_path}"
+        )
+    return completed.stdout
+
+
+def parse_id_line(pattern: re.Pattern[str], output: str, label: str) -> list[int]:
+    matches = list(pattern.finditer(output))
+    if len(matches) != 1:
+        raise ValueError(f"expected exactly one {label} line, found {len(matches)}")
+    raw = matches[0].group("ids").strip()
+    return [int(value) for value in raw.split()] if raw else []
+
+
+def read_logits(path: Path, expected_count: int) -> array:
+    expected_bytes = expected_count * 4
+    if path.stat().st_size != expected_bytes:
+        raise ValueError(
+            f"invalid logit dump size for {path}: {path.stat().st_size} != {expected_bytes}"
+        )
+    values = array("f")
+    with path.open("rb") as source:
+        values.fromfile(source, expected_count)
+    if len(values) != expected_count or any(
+        not math.isfinite(value) for value in values
+    ):
+        raise ValueError(f"non-finite or incomplete logit dump: {path}")
+    return values
+
+
+def expected_dump_paths(base: Path, count: int) -> list[Path]:
+    return [
+        Path(f"{base}.{step}.{'prefill' if step == 0 else 'decode'}.f32")
+        for step in range(count)
+    ]
 
 
 def logits(
@@ -45,7 +126,7 @@ def logits(
     env = {"ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32": str(out)}
     if forced is not None:
         env["ANTFLY_METAL_TEACHER_FORCE_TOKEN_IDS"] = f"{forced},{forced}"
-    output, _ = run_logged(
+    output = run_logged(
         [
             str(binary),
             "generate",

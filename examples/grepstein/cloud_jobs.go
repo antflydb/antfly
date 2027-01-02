@@ -26,11 +26,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
 
 type cloudSourceJob struct {
+	Status           string         `json:"status,omitempty"`
 	ID               string         `json:"id,omitempty"`
 	Name             string         `json:"name"`
 	ProviderAuthID   string         `json:"provider_auth_id"`
@@ -58,6 +60,11 @@ func cloudJobsCmd(args []string) error {
 	if token == "" {
 		return fmt.Errorf("%s is required", *tokenEnv)
 	}
+	unlock, err := corpusLock(filepath.Dir(*planFile))
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	var jobs []cloudSourceJob
 	if err = readCorpusJSON(*planFile, &jobs); err != nil {
 		return err
@@ -65,11 +72,6 @@ func cloudJobsCmd(args []string) error {
 	if len(jobs) == 0 || len(jobs) > 1000 {
 		return fmt.Errorf("invalid job plan")
 	}
-	unlock, err := corpusLock(filepath.Dir(*planFile))
-	if err != nil {
-		return err
-	}
-	defer unlock()
 	client := &http.Client{Timeout: time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return reconcileCloudJobs(client, strings.TrimRight(*endpoint, "/"), token, jobs)
 }
@@ -110,11 +112,41 @@ func cloudJobRequest(client *http.Client, method, endpoint, token string, body a
 
 func reconcileCloudJobs(client *http.Client, endpoint, token string, jobs []cloudSourceJob) error {
 	wanted := map[string]bool{}
+	requireAppend := false
 	for _, job := range jobs {
-		if !strings.HasPrefix(job.Name, "grepstein-") || wanted[job.Name] || job.Mode != "source" || job.ProviderAuthID == "" || job.TargetTable == "" || job.RunPolicy != "scheduled" || job.ScheduleInterval < 60 {
+		_, appendField := job.SourceConfig["append_manifest"]
+		requireAppend = requireAppend || appendField
+		if !strings.HasPrefix(job.Name, "grepstein-") || wanted[job.Name] || ((job.Mode != "source" || appendField) && !validCloudAppend(job)) || job.ProviderAuthID == "" || job.TargetTable == "" || job.RunPolicy != "scheduled" || job.ScheduleInterval < 60 {
 			return fmt.Errorf("invalid or duplicate Grepstein job")
 		}
 		wanted[job.Name] = true
+	}
+	if requireAppend {
+		raw, err := cloudJobRequest(client, "GET", endpoint+"/capabilities", token, nil)
+		if err != nil {
+			return fmt.Errorf("cannot verify Cloud append capability: %w", err)
+		}
+		var caps struct {
+			Data struct {
+				Providers []struct {
+					Provider string
+					Modes    []string
+					Version  int `json:"append_manifest_version"`
+				}
+			}
+		}
+		if err := json.Unmarshal(raw, &caps); err != nil {
+			return err
+		}
+		supported := false
+		for _, provider := range caps.Data.Providers {
+			if provider.Provider == "gcs" && provider.Version == 1 && slices.Contains(provider.Modes, "unstructured") {
+				supported = true
+			}
+		}
+		if !supported {
+			return fmt.Errorf("Cloud must support GCS append manifest v1 before creating an import job")
+		}
 	}
 	raw, err := cloudJobRequest(client, "GET", endpoint, token, nil)
 	if err != nil {
@@ -136,12 +168,7 @@ func reconcileCloudJobs(client *http.Client, endpoint, token string, jobs []clou
 		}
 		byName[job.Name] = job
 	}
-	seen := map[string]bool{}
 	for _, job := range jobs {
-		if !strings.HasPrefix(job.Name, "grepstein-") || seen[job.Name] || job.Mode != "source" || job.ProviderAuthID == "" || job.TargetTable == "" {
-			return fmt.Errorf("invalid or duplicate Grepstein job")
-		}
-		seen[job.Name] = true
 		if current, ok := byName[job.Name]; ok {
 			// Normalize JSON numbers and explicit permissions structs before comparing.
 			a, _ := json.Marshal(current.SourceConfig)
@@ -152,6 +179,9 @@ func reconcileCloudJobs(client *http.Client, endpoint, token string, jobs []clou
 			target := current.TargetTable
 			if target == "" {
 				target = current.TableName
+			}
+			if _, appendJob := job.SourceConfig["append_manifest"]; appendJob && current.Status != "active" {
+				return fmt.Errorf("existing append job %s is not active, inspect its diagnostics before resuming", job.Name)
 			}
 			if current.ID == "" || current.ProviderAuthID != job.ProviderAuthID || target != job.TargetTable || current.Mode != job.Mode || current.RunPolicy != job.RunPolicy || current.ScheduleInterval != job.ScheduleInterval || !reflect.DeepEqual(ac, bc) {
 				return fmt.Errorf("existing job %s differs; review its lifecycle before replacing it", job.Name)
@@ -165,6 +195,9 @@ func reconcileCloudJobs(client *http.Client, endpoint, token string, jobs []clou
 		var created cloudSourceJob
 		if json.Unmarshal(raw, &created) != nil || created.ID == "" {
 			return fmt.Errorf("Cloud returned no created job identity")
+		}
+		if _, appendJob := job.SourceConfig["append_manifest"]; appendJob && created.Status != "active" {
+			return fmt.Errorf("created append job %s has no active schedule", job.Name)
 		}
 		// Scheduled jobs are admitted and run by Colony. Never publish their catalog
 		// directly or infer query readiness from this create response.

@@ -36,6 +36,11 @@ const spin_limit = 64;
 /// and broadcast require that mutex to be held. Every wake returns to the
 /// caller's predicate: a re-entering competitor cannot consume a different
 /// waiter's pending notification after a spurious wake.
+/// Whether this build can start an OS thread. Single-threaded builds and
+/// browser (wasm) or freestanding targets cannot: work split over threads
+/// runs on the caller there, and the spawn must not be compiled.
+pub const can_spawn_threads = !builtin.single_threaded and !builtin.cpu.arch.isWasm() and builtin.os.tag != .freestanding and builtin.os.tag != .wasi;
+
 pub const BroadcastCondition = struct {
     epoch: std.atomic.Value(u32) = .init(0),
     waiters: u32 = 0,

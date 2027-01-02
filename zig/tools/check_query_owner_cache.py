@@ -19,73 +19,169 @@
 The temporary overlay and compiler caches stay inside the task worktree. This
 checks real owner code generation, not cold-build performance or final linking.
 Private DB edits must preserve the independent dispatcher and opaque consumer.
+With --operations, also build the embedded library and check that protocol
+and deployment edits stay outside unrelated compiler inputs.
 """
 
 import argparse
 import json
 import os
-from pathlib import Path
+import re
 import signal
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
-from cache_overlay import link_children, own, compile_state
+from cache_overlay import compile_state, freeze_zig_sources, link_children, own
 
 ZIG_ROOT = Path(__file__).resolve().parents[1]
+
+
+QUERY_UNITS = {
+    "query": ("lib", "antfly-runtime-local_query"),
+    "storage": ("lib", "antfly-storage-kernel"),
+    "consumer": ("test_obj", "opaque-query-owner-tests"),
+}
+QUERY_EDITS = {
+    "dispatch": ("pkg/antfly/src/storage/local_query_dispatch.zig", {"query"}),
+    "execution": ("pkg/antfly/src/storage/local_query_provider.zig", {"storage"}),
+    "storage": ("pkg/antfly/src/capi/server_owner.zig", {"storage"}),
+    "private_layout": ("pkg/antfly-embedded/src/storage/db/db.zig", {"storage"}),
+    "contract": (
+        "pkg/antfly-embedded/src/storage/local_query_abi.zig",
+        set(QUERY_UNITS),
+    ),
+}
+OPERATION_UNITS = {
+    "query": QUERY_UNITS["query"],
+    "storage": QUERY_UNITS["storage"],
+    "api": ("lib", "antfly-runtime-api_kernel"),
+    "distributed": ("lib", "antfly-runtime-distributed"),
+    "restore": ("lib", "antfly-restore-coordinator"),
+    "backup": ("lib", "antfly-backup-coordinator"),
+    "query_page": ("lib", "antfly-query-coordinator"),
+    "serverless": ("lib", "antfly-runtime-serverless"),
+    "embedded": ("lib", "antfly-storage-engine"),
+    "raft": ("test", "raft-library-tests"),
+    "paging": ("test", "query-paging-tests"),
+    "aggregation": ("test_obj", "aggregation-plan-tests"),
+    "mutation": ("test", "mutation_plan-tests"),
+    "transform": ("test", "transform_read_plan-tests"),
+}
+OPERATION_EDITS = {
+    "http": ("pkg/antfly/src/api/http_server.zig", {"api"}),
+    "raft": ("lib/raft/src/core/raft.zig", {"raft", "distributed"}),
+    "backup_coordinator": (
+        "pkg/antfly-embedded/src/backup/coordinator.zig",
+        {"backup"},
+    ),
+    "query_coordinator": (
+        "pkg/antfly-embedded/src/query/coordinator.zig",
+        {"query_page"},
+    ),
+    "restore_coordinator": (
+        "pkg/antfly-embedded/src/restore/coordinator.zig",
+        {"restore"},
+    ),
+    "restore_plan": ("pkg/antfly/src/api/restore_staging_driver.zig", {"api"}),
+    "staging": (
+        "pkg/antfly-embedded/src/storage/lite/restore_staging.zig",
+        {"storage", "embedded"},
+    ),
+}
+
+
+def embedded_link_state(output):
+    # Mach-O uses a separate native link command. On ELF the source-free
+    # shared library step links the storage and provider archives.
+    match = re.search(r"run \S+ \(libantfly\.dylib\) (success|cached)\b", output)
+    return match[1] if match else compile_state(output, "lib", "antfly")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument(
+        "--operations",
+        action="store_true",
+        help="Check HTTP, Raft, backup, query and restore edits against stripped production units",
+    )
+    parser.add_argument(
+        "--linux-baseline",
+        action="store_true",
+        help="Target x86_64 GNU Linux baseline for the operations workflow",
+    )
     args = parser.parse_args()
+    if args.linux_baseline and not args.operations:
+        parser.error("--linux-baseline requires --operations")
+    units = OPERATION_UNITS if args.operations else QUERY_UNITS
+    edits = OPERATION_EDITS if args.operations else QUERY_EDITS
+    steps = ["opaque-query-consumer-compile"]
+    if args.operations:
+        steps = [
+            "runtime-unit-api_kernel",
+            "runtime-unit-distributed",
+            "runtime-unit-serverless",
+            "capi",
+            "lib-raft-test",
+            "query-paging-test",
+            "aggregation-plan-test",
+            "mutation-plan-test",
+            "-Dlocal-inference=false",
+            "-Dstrip=true",
+            "-Dsystem-blas=false",
+            "-j1",
+        ]
+    if args.linux_baseline:
+        steps.extend(
+            [
+                "-Dtarget=x86_64-linux-gnu",
+                "-Dcpu=baseline",
+                "-Dshared-pdf-templates=true",
+                "-Dshared-pdf-sessions=false",
+                "-Dshared-image-operations=false",
+                "-Dshared-lake-execution=false",
+            ]
+        )
     report_path = args.report.resolve()
     report_path.parent.mkdir(parents=True, exist_ok=True)
     cache = ZIG_ROOT / ".zig-cache" / "query-owner-overlays"
     cache.mkdir(parents=True, exist_ok=True)
     report = {
-        "scope": "production query and storage owner codegen",
+        "scope": "production operation boundaries"
+        if args.operations
+        else "production query and storage owner codegen",
+        "steps": steps,
         "passed": False,
         "phases": [],
     }
     with tempfile.TemporaryDirectory(dir=cache) as directory:
         root = Path(directory) / "zig"
+        if args.operations:
+            # API schema inputs and the embedded installation's license files.
+            for name in (
+                "LICENSES",
+                "THIRD_PARTY_NOTICES.md",
+                "scripts",
+                "specs",
+                "openapi.yaml",
+            ):
+                (root.parent / name).symlink_to(ZIG_ROOT.parent / name)
         link_children(ZIG_ROOT, root)
         # Freeze authored code and construction inputs for the complete matrix.
         # Implementation work can continue in the source tree without changing
         # the compiler's inputs halfway through an initial or mutation phase.
         # Assets remain shared; every mutated source is a private overlay copy.
-        sources = [ZIG_ROOT / "build.zig"]
-        for family in ("lib", "pkg", "build_support"):
-            sources.extend((ZIG_ROOT / family).rglob("*.zig"))
-        for source in sources:
-            own(root, source.relative_to(ZIG_ROOT))
+        sources = freeze_zig_sources(ZIG_ROOT, root)
         report["source_snapshot"] = {
             "files": len(sources),
             "bytes": sum(source.stat().st_size for source in sources),
         }
-        provider = own(root, "pkg/antfly/src/storage/local_query_provider.zig")
-        dispatcher = own(root, "pkg/antfly/src/storage/local_query_dispatch.zig")
-        layout = own(root, "pkg/antfly-embedded/src/storage/db/db.zig")
-        storage = own(root, "pkg/antfly/src/capi/server_owner.zig")
-        contract = own(root, "pkg/antfly-embedded/src/storage/local_query_abi.zig")
-        for phase in (
-            "initial",
-            "warm",
-            "dispatch",
-            "execution",
-            "storage",
-            "private_layout",
-            "contract",
-        ):
-            changed = {
-                "dispatch": dispatcher,
-                "execution": provider,
-                "storage": storage,
-                "private_layout": layout,
-                "contract": contract,
-            }.get(phase)
-            if changed:
+        phases = {"initial": (None, set(units)), "warm": (None, set()), **edits}
+        for phase, (path, rebuilt) in phases.items():
+            if path:
+                changed = own(root, path)
                 source = changed.read_text()
                 if phase == "private_layout":
                     marker = (
@@ -106,6 +202,7 @@ def main():
                     )
             print("query owner:", phase, flush=True)
             started = time.monotonic()
+            before = os.times()
             process = subprocess.Popen(
                 [
                     "python3",
@@ -114,7 +211,7 @@ def main():
                     "build",
                     "runtime-unit-local_query",
                     "runtime-unit-storage-adapter",
-                    "opaque-query-consumer-compile",
+                    *steps,
                     "-Doptimize=debug",
                     "-Dmetal=false",
                     "-Dcuda=false",
@@ -133,7 +230,9 @@ def main():
                 start_new_session=True,
             )
             try:
-                output, _ = process.communicate(timeout=1800)
+                output, _ = process.communicate(
+                    timeout=3600 if args.operations else 1800
+                )
             except BaseException:
                 os.killpg(process.pid, signal.SIGTERM)
                 try:
@@ -144,9 +243,12 @@ def main():
                 raise
             log = report_path.with_name(report_path.stem + "-" + phase + ".log")
             log.write_text(output)
+            after = os.times()
             row = {
                 "phase": phase,
                 "elapsed_s": time.monotonic() - started,
+                "child_cpu_s": (after.children_user - before.children_user)
+                + (after.children_system - before.children_system),
                 "returncode": process.returncode,
                 "log": str(log),
             }
@@ -155,48 +257,21 @@ def main():
             if process.returncode:
                 raise RuntimeError("owner compilation failed: " + str(log))
             actual = {
-                "query": compile_state(output, "lib", "antfly-runtime-local_query"),
-                "storage": compile_state(output, "lib", "antfly-storage-kernel"),
-                "consumer": compile_state(
-                    output, "test_obj", "opaque-query-owner-tests"
-                ),
+                key: compile_state(output, kind, name)
+                for key, (kind, name) in units.items()
             }
-            expected = {
-                "initial": {
-                    "query": "success",
-                    "storage": "success",
-                    "consumer": "success",
-                },
-                "warm": {"query": "cached", "storage": "cached", "consumer": "cached"},
-                "dispatch": {
-                    "query": "success",
-                    "storage": "cached",
-                    "consumer": "cached",
-                },
-                "execution": {
-                    "query": "cached",
-                    "storage": "success",
-                    "consumer": "cached",
-                },
-                "storage": {
-                    "query": "cached",
-                    "storage": "success",
-                    "consumer": "cached",
-                },
-                "private_layout": {
-                    "query": "cached",
-                    "storage": "success",
-                    "consumer": "cached",
-                },
-                "contract": {
-                    "query": "success",
-                    "storage": "success",
-                    "consumer": "success",
-                },
-            }[phase]
+            expected = {key: "success" if key in rebuilt else "cached" for key in units}
+            if args.operations:
+                row["embedded_link"] = embedded_link_state(output)
             row["compilers"] = actual
             row["expected"] = expected
             report_path.write_text(json.dumps(report, indent=2) + "\n")
+            if args.operations:
+                expected_link = "success" if "embedded" in rebuilt else "cached"
+                if row["embedded_link"] != expected_link:
+                    raise RuntimeError(
+                        f"{phase}: embedded link expected {expected_link}; see {log}"
+                    )
             if actual != expected:
                 raise RuntimeError(
                     f"{phase}: expected {expected}, observed {actual}; see {log}"

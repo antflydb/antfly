@@ -47,7 +47,8 @@ def run(*args):
 
 
 def previous_sources(ref, dest):
-    """Stage only the reference reader and generated endpoint modules."""
+    """Stage the reference and check the entire reader input inventory."""
+    identical = True
     for directory in (
         "lib/json/src",
         "pkg/antfly-embedded/src/openapi/generated",
@@ -58,10 +59,20 @@ def previous_sources(ref, dest):
         names = run("git", "ls-tree", "--full-tree", "-r", "--name-only", tree)
         output = dest / directory
         output.mkdir(parents=True)
-        for name in names.splitlines():
-            if name.endswith(".zig"):
-                (output / name).parent.mkdir(exist_ok=True, parents=True)
-                (output / name).write_text(run("git", "show", f"{tree}/{name}"))
+        files = {name for name in names.splitlines() if name.endswith(".zig")}
+        local = ROOT / directory
+        local_files = {
+            p.relative_to(local).as_posix() for p in local.rglob("*.zig") if p.is_file()
+        }
+        if files != local_files:
+            identical = False
+        for name in sorted(files):
+            (output / name).parent.mkdir(exist_ok=True, parents=True)
+            data = subprocess.check_output(["git", "show", f"{tree}/{name}"], cwd=ROOT)
+            (output / name).write_bytes(data)
+            if identical and (local / name).read_bytes() != data:
+                identical = False
+    return identical
 
 
 def parse_ns(value):
@@ -70,6 +81,14 @@ def parse_ns(value):
     if not re.fullmatch(r"[0-9]{1,20}(?:\.[0-9]{1,3})?", value):
         raise ValueError(f"invalid ns/op: {value}")
     return float(value) if "." in value else int(value)
+
+
+def compare_executables(previous, current, old_checksums, new_checksums):
+    if old_checksums != new_checksums:
+        raise RuntimeError("reference and current benchmark checksums differ")
+    # Same length alone misses changes to code layout. Compare outside timing
+    # and keep running the regular paired checks even for identical inputs.
+    return previous.read_bytes() == current.read_bytes()
 
 
 def paired_samples(paths, rounds):
@@ -233,7 +252,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
             "internal": 28,
             "collections": 10,
             "structures": 22,
-            "cache-wire": 3,
+            "cache-wire": 5,
             "corpus": 1,
             "components": 7,
             **dict.fromkeys(ENDPOINTS, 1),
@@ -265,6 +284,9 @@ def summary(path, mode, op, before, after):
             f"| Stripped bytes | {change(before['bytes'], after['bytes'])} |",
             file=report,
         )
+        if "identical_executable" in before:
+            match = "identical" if before["identical_executable"] else "different"
+            print(f"| Stripped executables | {match} |", file=report)
         for name, a, b in zip(
             ("Build", "Rebuild"), before["builds"], after["builds"], strict=False
         ):
@@ -586,7 +608,7 @@ def main():
                             else args.rounds
                         )
                         result = measure(mode, op, False, rounds, local, reader)
-                        del result["hashes"]
+                        checksums = result.pop("hashes")
                         variants[reader] = result
                 if previous and op in ("client", "server", "populated"):
                     with tempfile.TemporaryDirectory(
@@ -596,8 +618,20 @@ def main():
                         exe = ROOT / "zig-out/bin/json-wire"
                         current_exe = folder / "current"
                         shutil.copy2(exe, current_exe)
-                        previous_sources(previous, folder)
-                        prior = measure(mode, op, False, 1, None, candidate, folder)
+                        # Different source roots can perturb Debug layout even
+                        # when every benchmark input matches. Use the same paths
+                        # for that control and still time both executable copies.
+                        identical_sources = previous_sources(previous, folder)
+                        prior = measure(
+                            mode,
+                            op,
+                            False,
+                            1,
+                            None,
+                            candidate,
+                            None if identical_sources else folder,
+                        )
+                        prior["identical_sources"] = identical_sources
                         if (
                             prior["ns_per_op"].keys()
                             != variants[candidate]["ns_per_op"].keys()
@@ -605,12 +639,15 @@ def main():
                             raise RuntimeError(
                                 "reference and current inventories differ"
                             )
-                        del prior["hashes"]
+                        old_checksums = prior.pop("hashes")
                         prior["ref"] = previous
                         variants["previous"] = prior
                         references += ("previous",)
                         prior_exe = folder / "earlier"
                         shutil.copy2(exe, prior_exe)
+                        prior["identical_executable"] = compare_executables(
+                            prior_exe, current_exe, old_checksums, checksums
+                        )
                         old, new = paired_samples((prior_exe, current_exe), args.rounds)
                         prior.update(timings(old))
                         variants[candidate].update(timings(new))

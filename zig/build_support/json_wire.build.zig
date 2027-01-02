@@ -51,6 +51,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = pointer_map })).step);
+    const constant_map = b.createModule(.{
+        .root_source_file = workspace.path(b, "pkg/antfly-embedded/src/sql/constant_map.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = constant_map })).step);
     inline for (.{ "pkg/antfly-embedded/src/common/full_text_projection.zig", "lib/httpx/src/tls_prefix_root.zig" }) |path| {
         const unit = b.createModule(.{ .root_source_file = workspace.path(b, path), .target = b.graph.host, .optimize = optimize });
         const check = b.addTest(.{ .root_module = unit, .filters = &.{ "full text projection", "HTTP ALPN" } });
@@ -80,7 +86,10 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "structures", b.option(bool, "structures", "Measure metadata maps and stable sorts") orelse false);
     const cache_wire = b.option(bool, "cache-wire", "Compare borrowed cache maps and replication envelope writers") orelse false;
     opts.addOption(bool, "cache_wire", cache_wire);
-    if (cache_wire) root.addImport("pointer_map", pointer_map);
+    if (cache_wire) {
+        root.addImport("pointer_map", pointer_map);
+        root.addImport("constant_map", constant_map);
+    }
     root.addOptions("options", opts);
     root.addImport("stable", stable);
     if (internal) {

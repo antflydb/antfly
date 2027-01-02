@@ -21,7 +21,7 @@
 
 const std = @import("std");
 const httpx = @import("httpx");
-const http_server = @import("http_server.zig");
+const http_server = @import("antfly_source_root").antfly_sources.http_server;
 const httpx_handler = @import("httpx_handler.zig");
 const http_common = @import("../raft/transport/http_common.zig");
 const std_http_executor = @import("../raft/transport/std_http_executor.zig");

@@ -837,6 +837,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_casbin_test_step.dependOn(&run_lib_casbin_tests.step);
 
     const raft_library_tests = b.addTest(.{
+        .name = "raft-library-tests",
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = raft_engine_mod,
         .filters = selectTestFilters(b, &.{}),
@@ -1093,6 +1094,20 @@ pub fn create(b: *std.Build) ?Artifacts {
 
     const json_bench_step = b.step("json-bench", "Build and install json_bench");
     json_bench_step.dependOn(&b.addInstallArtifact(json_bench, .{}).step);
+
+    inline for (.{ "gemmarilla", "memorilla" }) |name| {
+        const reader_mod = b.createModule(.{
+            .root_source_file = b.path("pkg/inference/src/bench/" ++ name ++ ".zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        reader_mod.addImport("inference_internal", inference_graph.inference_internal_mod);
+        inference_graph.identities.addImports(reader_mod);
+        const reader = b.addExecutable(.{ .name = "antfly-" ++ name, .root_module = reader_mod });
+        b.step("inference-" ++ name, "Build the native " ++ name ++ " reader and decoder")
+            .dependOn(&b.addInstallArtifact(reader, .{}).step);
+    }
 
     const tokenizer_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/tokenizer_benchmark.zig"),
@@ -1567,7 +1582,10 @@ pub fn create(b: *std.Build) ?Artifacts {
             }
         }
     }
-    if (production_antfly_imports.stripped_remote) |profile| profile.apply(b, install_antfly);
+    // Maker can reuse the normal configuration when only --time-report changes.
+    // Key the higher diagnostic reservations into the build graph explicitly.
+    const timed = b.option(bool, "profile-compiler-time", "Reserve memory for --time-report instrumentation") orelse b.graph.time_report;
+    if (production_antfly_imports.stripped_remote) |profile| profile.apply(b, install_antfly, timed);
     @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
     return .{ .runtime = runtime, .inference = inference_graph, .wasm = wasm.artifact, .inference_steps = inference_steps };
 }

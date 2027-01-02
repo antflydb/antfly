@@ -17,6 +17,7 @@
 //! prepare/commit with append/decode (or keep a pinned immutable source and bump
 //! generation on every mutation). This module does not enable a backend route.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const checkpoint = @import("attention_match_checkpoint.zig");
 const engine = @import("attention_match_engine.zig");
 const Control = @import("attention_match.zig").Control;
@@ -190,5 +191,5 @@ fn allocationFailure(allocator: std.mem.Allocator) !void {
     retired.deinit();
 }
 test "attention_match transaction unwinds every host allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationFailure, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, allocationFailure, .{});
 }

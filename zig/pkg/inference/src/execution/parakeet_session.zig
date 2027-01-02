@@ -13,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Managed, single-lane Parakeet inference over normalized mono PCM.
+//! Managed Parakeet inference over normalized mono PCM. Concurrent runs
+//! share the model: their encoder forwards take the device in turn and
+//! their decodes the host decoder in turn (`native_parakeet.Model`), so one
+//! run's encoder overlaps another's decode.
 
 const std = @import("std");
 const backends = @import("../backends/backends.zig");
@@ -30,6 +33,9 @@ const TensorInfo = backends.TensorInfo;
 const Allocator = std.mem.Allocator;
 
 pub const window_seconds = 30;
+
+/// Windows a call may name ahead (`next_lengths`).
+pub const max_next_windows = architecture.max_tdt_batch - 1;
 
 pub fn supportsBackend(backend: backends.BackendType) bool {
     return switch (backend) {
@@ -71,11 +77,41 @@ pub fn open(a: Allocator, io: ?std.Io, artifacts: *PublishedArtifacts, man: *con
     const self = try a.create(Owner);
     errdefer a.destroy(self);
     self.* = .{
-        .model = try native.Model.loadCheckpoint(a, io, config, vocab, path, format, backend, false, control),
+        .model = try native.Model.loadCheckpoint(a, io, config, vocab, path, format, backend, control),
         .backend_type = backend_type,
     };
     for (self.model.vocab.pieces) |piece| self.max_piece_bytes = @max(self.max_piece_bytes, piece.len);
     return .{ .ptr = self, .vtable = &vtable };
+}
+
+/// A session over a model loaded outside the registry (the dev CLI), which
+/// it takes. Windows of it run as the server's do.
+pub fn fromModel(a: Allocator, model: native.Model, backend_type: backends.BackendType) !Session {
+    const self = try a.create(Owner);
+    self.* = .{ .model = model, .backend_type = backend_type };
+    for (self.model.vocab.pieces) |piece| self.max_piece_bytes = @max(self.max_piece_bytes, piece.len);
+    return .{ .ptr = self, .vtable = &vtable };
+}
+
+/// Bias every window of `session` towards `sequences`
+/// (`parakeet_dictionary.compile`), which must outlive its runs. Null when
+/// `session` is not a Parakeet session.
+pub fn setDictionary(session: Session, sequences: []const i32) ?void {
+    if (session.vtable != &vtable) return null;
+    owner(session.ptr).dictionary = sequences;
+}
+
+/// The model a Parakeet session runs.
+pub fn modelOf(session: Session) ?*native.Model {
+    if (session.vtable != &vtable) return null;
+    return &owner(session.ptr).model;
+}
+
+var ahead_owners: std.atomic.Value(u64) = .init(0);
+
+/// An id for one caller's run of windows (`TranscribeOptions.ahead_owner`).
+pub fn aheadOwner() u64 {
+    return ahead_owners.fetchAdd(1, .monotonic) +% 1;
 }
 
 pub fn sampleRate(session: Session) ?u32 {
@@ -87,7 +123,7 @@ const Owner = struct {
     model: native.Model,
     backend_type: backends.BackendType,
     max_piece_bytes: usize = 0,
-    gate: std.atomic.Mutex = .unlocked,
+    dictionary: []const i32 = &.{},
 };
 
 fn owner(ptr: *anyopaque) *Owner {
@@ -126,6 +162,9 @@ fn outputInfo(_: *anyopaque) []const TensorInfo {
     return &.{
         .{ .name = "transcript", .dtype = .u8, .shape = &.{ 1, -1 } },
         .{ .name = "decode_stats", .dtype = .i64, .shape = &.{5} },
+        // One row per word: its bytes `[start, end)` of the transcript and
+        // its start and end in milliseconds from the first sample.
+        .{ .name = "word_spans", .dtype = .i64, .shape = &.{ -1, 4 } },
     };
 }
 
@@ -137,11 +176,25 @@ fn runGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").Shape
 }
 
 fn inputSamples(config: parakeet.Config, inputs: @import("../backends/session.zig").ShapeInputs) !usize {
-    if (inputs.len() != 2) return error.InvalidInputShape;
+    if (inputs.len() != 2 and inputs.len() != 4 and inputs.len() != 5) return error.InvalidInputShape;
     const pcm = inputs.get(0);
     const limit = inputs.get(1);
     if (pcm.dtype != .f32 or pcm.shape.len != 2 or pcm.shape[0] != 1 or limit.dtype != .i64 or !std.mem.eql(i64, limit.shape, &.{1}))
         return error.InvalidInputShape;
+    if (inputs.len() == 5) {
+        // The windows the caller transcribes next, joined, and their lengths
+        // (`TranscribeOptions.next_windows`).
+        const lengths = inputs.get(4);
+        if (lengths.dtype != .i64 or lengths.shape.len != 1 or lengths.shape[0] < 1 or lengths.shape[0] > max_next_windows) return error.InvalidInputShape;
+    }
+    if (inputs.len() >= 4) {
+        // The window the caller transcribes next and the caller's id
+        // (`TranscribeOptions.next`, `ahead_owner`).
+        const next = inputs.get(2);
+        const ahead_owner = inputs.get(3);
+        if (next.dtype != .f32 or next.shape.len != 2 or next.shape[0] != 1 or ahead_owner.dtype != .i64 or !std.mem.eql(i64, ahead_owner.shape, &.{1}))
+            return error.InvalidInputShape;
+    }
     const samples = std.math.cast(usize, pcm.shape[1]) orelse return error.AudioTooLarge;
     if (samples > window_seconds * @as(usize, config.sampling_rate)) return error.AudioTooLong;
     return samples;
@@ -204,9 +257,11 @@ fn estimateRun(config: parakeet.Config, backend: backends.BackendType, samples: 
     // Byte fallback and UTF-8 replacement can expand a decoded byte into a
     // three-byte replacement character, even for a one-byte vocabulary piece.
     const max_text = try std.math.mul(usize, max_tokens, @max(max_piece_bytes, 3));
+    // A word has at least one token; its span is four integers.
+    const max_spans = try std.math.mul(usize, max_tokens, 4 * @sizeOf(i64));
     return .{
         .sequence = rows,
-        .output_bytes = try std.math.add(usize, 5 * @sizeOf(i64), max_text),
+        .output_bytes = try std.math.add(usize, 5 * @sizeOf(i64), try std.math.add(usize, max_text, max_spans)),
         .workspace_bytes = @max(conv_bytes, encoder, decode_bytes),
         .host_preprocess_bytes = host_bytes,
     };
@@ -224,13 +279,44 @@ fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control
     const limit = &inputs[1];
     if (limit.data.len != @sizeOf(i64) or !std.mem.isAligned(@intFromPtr(limit.data.ptr), @alignOf(i64))) return error.InvalidInputShape;
     const max_tokens = if (limit.asInt64()[0] == -1) null else std.math.cast(usize, limit.asInt64()[0]) orelse return error.InvalidInputShape;
-    try control.lockWithPoll(&self.gate, 250 * std.time.ns_per_us);
-    defer self.gate.unlock();
-    var result = try self.model.transcribePcmWithOptions(a, pcm, window_seconds, .{ .control = control, .max_tokens = max_tokens });
+    var next: ?[]const f32 = null;
+    var ahead_owner: u64 = 0;
+    var next_windows: [max_next_windows][]const f32 = undefined;
+    var next_count: usize = 0;
+    if (inputs.len == 5) {
+        const lengths = &inputs[4];
+        if (!std.mem.isAligned(@intFromPtr(lengths.data.ptr), @alignOf(i64))) return error.InvalidInputShape;
+        const joined = inputs[2].asFloat32IfAligned() orelse return error.InvalidInputShape;
+        var at: usize = 0;
+        for (lengths.asInt64()) |length| {
+            const len = std.math.cast(usize, length) orelse return error.InvalidInputShape;
+            if (next_count == max_next_windows or len > joined.len - at or len > window_seconds * @as(usize, self.model.config.sampling_rate)) return error.InvalidInputShape;
+            next_windows[next_count] = joined[at..][0..len];
+            next_count += 1;
+            at += len;
+        }
+        if (at != joined.len) return error.InvalidInputShape;
+    }
+    if (inputs.len >= 4) {
+        const id = &inputs[3];
+        if (id.data.len != @sizeOf(i64) or !std.mem.isAligned(@intFromPtr(id.data.ptr), @alignOf(i64))) return error.InvalidInputShape;
+        // An empty next window names no audio.
+        if (inputs[2].data.len != 0 and next_count == 0) next = inputs[2].asFloat32IfAligned() orelse return error.InvalidInputShape;
+        ahead_owner = @bitCast(id.asInt64()[0]);
+    }
+    try control.check();
+    var result = try self.model.transcribePcmWithOptions(a, pcm, window_seconds, .{ .control = control, .max_tokens = max_tokens, .next = next, .next_windows = next_windows[0..next_count], .ahead_owner = ahead_owner, .dictionary_sequences = self.dictionary });
     errdefer result.deinit(a);
     try control.check();
 
-    const output = try a.alloc(Tensor, 2);
+    const spans = try a.alloc(i64, result.words.len * 4);
+    defer a.free(spans);
+    for (result.words, 0..) |word, index| {
+        spans[index * 4 ..][0..4].* = .{ @intCast(word.start), @intCast(word.end), @intCast(word.start_ms), @intCast(word.end_ms) };
+    }
+    var word_spans = try Tensor.initInt64(a, "word_spans", &.{ @intCast(result.words.len), 4 }, spans);
+    errdefer word_spans.deinit();
+    const output = try a.alloc(Tensor, 3);
     errdefer a.free(output);
     const text_shape = try a.dupe(i64, &.{ 1, @intCast(result.text.len) });
     errdefer a.free(text_shape);
@@ -250,10 +336,14 @@ fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control
         @intCast(result.timing.decode_ns),
         @intCast(result.timing.decode_steps),
     });
+    output[2] = word_spans;
+    a.free(result.words);
+    result.words = &.{};
     return output;
 }
 
 test "Parakeet admission covers host preprocessing and bounds tiled GPU scores" {
+    try built_architectures.skipUnless(.parakeet);
     var config = parakeet.Config{
         .subsampling_conv_channels = 2,
         .num_hidden_layers = 4,
@@ -272,3 +362,5 @@ test "Parakeet admission covers host preprocessing and bounds tiled GPU scores" 
     try std.testing.expect(more_rows.sequence > 1024);
     try std.testing.expect(more_rows.workspace_bytes < more_rows.sequence * more_rows.sequence * config.num_attention_heads * @sizeOf(f32));
 }
+
+const built_architectures = @import("../architectures/built.zig");

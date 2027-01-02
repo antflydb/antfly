@@ -19,6 +19,7 @@ pub const tensor_catalog = @import("tensor_catalog.zig");
 pub const tensor_types = @import("tensor_types.zig");
 pub const quant_codec = @import("quant_codec.zig");
 pub const writer = @import("writer.zig");
+pub const merge = @import("merge.zig");
 
 test {
     _ = format;
@@ -27,5 +28,7 @@ test {
     _ = tensor_types;
     _ = quant_codec;
     _ = writer;
+    _ = merge;
+    _ = @import("merge_test.zig");
     _ = @import("wgsl_dequant_parity_test.zig");
 }

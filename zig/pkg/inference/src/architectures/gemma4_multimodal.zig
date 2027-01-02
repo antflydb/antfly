@@ -17,7 +17,7 @@ const std = @import("std");
 const ops = @import("../ops/ops.zig");
 const tokenizer_mod = @import("inference_tokenizer");
 const gpt_mod = @import("../models/gpt.zig");
-const gemma3_mm = @import("../pipelines/gemma3_multimodal.zig");
+const media_prompt = @import("../pipelines/media_prompt.zig");
 const gemma4_projector = @import("gemma4_projector.zig");
 const prompt_rows = @import("../execution/decoder_prefill.zig");
 
@@ -73,6 +73,7 @@ pub fn expandDiffusionVideoPrompt(allocator: std.mem.Allocator, prompt: []const 
 }
 
 test "gemma4 video prompt preserves timestamps and frame boundaries" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const result = try expandVideoPromptText(a, "User: <|video|> summarize", &.{ 0, 1_500_000, 59_000_000 }, .none);
     defer a.free(result);
@@ -188,7 +189,7 @@ pub fn prepareExpandedPromptEmbeddings(
     expanded_token_ids: []const i32,
     projected_images: ?*const gemma4_projector.ProjectedImages,
     projected_audio: ?*const gemma4_projector.ProjectedAudio,
-) !gemma3_mm.PreparedPrompt {
+) !media_prompt.PreparedPrompt {
     return prepareExpandedPromptEmbeddingsFromRows(
         cb,
         allocator,
@@ -227,6 +228,7 @@ pub fn frameVisibilityMask(allocator: std.mem.Allocator, ids: []const i32, image
 }
 
 test "unified vision visibility grants peers only within a single soft frame" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectError(error.MemoryBudgetExceeded, frameVisibilityMaskBytes(65_536));
     const ids = [_]i32{ 1, 2, 2, 3, 2, 2, 2, 4 };
     const mask = try frameVisibilityMask(std.testing.allocator, &ids, 2);
@@ -235,6 +237,66 @@ test "unified vision visibility grants peers only within a single soft frame" {
         const peers = (q >= 1 and q < 3 and k >= 1 and k < 3) or (q >= 4 and q < 7 and k >= 4 and k < 7);
         try std.testing.expectEqual(@as(u8, @intFromBool(peers)), mask[q * ids.len + k]);
     };
+}
+
+/// Whether a Gemma 4 checkpoint lets an image's soft tokens attend to each
+/// other on its sliding-window layers. The reference implementation does so
+/// for `use_bidirectional_attention: "vision"` (transformers'
+/// `create_masks_for_vision_model`: global layers stay causal), which the
+/// 26B-A4B and 31B checkpoints set and E2B and E4B leave null. GGUF files do
+/// not carry the field; it goes with the layout, and the checkpoints that set
+/// it are the ones without per-layer input embeddings.
+pub fn imageVisibilityOnSlidingLayers(config: gpt_mod.Config) bool {
+    return config.gemma4_channel_protocol and !config.hasPle() and config.sliding_window != 0;
+}
+
+/// The runs of soft tokens `frameVisibilityMask` makes mutually visible, as
+/// `[first, end)` positions, without the square mask.
+pub fn frameVisibleSpans(allocator: std.mem.Allocator, ids: []const i32, image_id: i32) ![][2]u32 {
+    if (ids.len > std.math.maxInt(u32)) return error.InvalidPreparedPrompt;
+    var spans: std.ArrayListUnmanaged([2]u32) = .empty;
+    errdefer spans.deinit(allocator);
+    var first: usize = 0;
+    while (first < ids.len) {
+        if (ids[first] != image_id) {
+            first += 1;
+            continue;
+        }
+        var end = first + 1;
+        while (end < ids.len and ids[end] == image_id) : (end += 1) {}
+        if (end - first > 1) try spans.append(allocator, .{ @intCast(first), @intCast(end) });
+        first = end;
+    }
+    return spans.toOwnedSlice(allocator);
+}
+
+test "visible spans are the runs the frame visibility mask joins" {
+    try built_architectures.skipUnless(.gpt);
+    const ids = [_]i32{ 1, 2, 2, 3, 2, 2, 2, 4, 2, 5 };
+    const spans = try frameVisibleSpans(std.testing.allocator, &ids, 2);
+    defer std.testing.allocator.free(spans);
+    try std.testing.expectEqualSlices([2]u32, &.{ .{ 1, 3 }, .{ 4, 7 } }, spans);
+    const mask = try frameVisibilityMask(std.testing.allocator, &ids, 2);
+    defer std.testing.allocator.free(mask);
+    for (0..ids.len) |q| for (0..ids.len) |k| {
+        var joined = false;
+        for (spans) |span| joined = joined or (q >= span[0] and q < span[1] and k >= span[0] and k < span[1]);
+        // A lone soft token sees only itself, which the causal mask already gives.
+        try std.testing.expectEqual(joined or (q == k and mask[q * ids.len + k] != 0), mask[q * ids.len + k] != 0);
+    };
+}
+
+test "image visibility on sliding layers follows the layout without per-layer embeddings" {
+    try built_architectures.skipUnless(.gpt);
+    const a4b = gpt_mod.Config{ .family = .gemma, .gemma4_channel_protocol = true, .sliding_window = 1024 };
+    try std.testing.expect(imageVisibilityOnSlidingLayers(a4b));
+    var e4b = a4b;
+    e4b.ple_hidden_size = 256;
+    e4b.sliding_window = 512;
+    try std.testing.expect(!imageVisibilityOnSlidingLayers(e4b));
+    var no_channels = a4b;
+    no_channels.gemma4_channel_protocol = false;
+    try std.testing.expect(!imageVisibilityOnSlidingLayers(no_channels));
 }
 
 pub fn copyMediaPromptRows(
@@ -275,7 +337,7 @@ pub fn prepareExpandedPromptEmbeddingsFromRows(
     expanded_token_ids: []const i32,
     projected_images: ?prompt_rows.ProjectedInputRows,
     projected_audio: ?prompt_rows.ProjectedInputRows,
-) !gemma3_mm.PreparedPrompt {
+) !media_prompt.PreparedPrompt {
     if (projected_images == null and projected_audio == null) return error.NoMultimodalInputs;
     const projections = [_]?prompt_rows.ProjectedInputRows{ projected_images, projected_audio };
     for (projections, 0..) |maybe, modality| {
@@ -457,6 +519,7 @@ fn getEmbeddingWeight(cb: *const ComputeBackend, config: gpt_mod.Config) !ops.CT
 }
 
 test "gemma4 expands dynamic image token sequence" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const expanded = try expandPromptText(allocator, "a <|image|> b", &.{3}, &.{});
     defer allocator.free(expanded);
@@ -464,6 +527,7 @@ test "gemma4 expands dynamic image token sequence" {
 }
 
 test "gemma4 expands fallback image marker alias" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const expanded = try expandPromptText(allocator, "a <start_of_image> b", &.{2}, &.{});
     defer allocator.free(expanded);
@@ -471,6 +535,7 @@ test "gemma4 expands fallback image marker alias" {
 }
 
 test "gemma4 expands dynamic audio token sequence" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const expanded = try expandPromptText(allocator, "a <|audio|> b", &.{}, &.{2});
     defer allocator.free(expanded);
@@ -478,6 +543,7 @@ test "gemma4 expands dynamic audio token sequence" {
 }
 
 test "Metal assembles host-projected Gemma media directly on device" {
+    try built_architectures.skipUnless(.gpt);
     const helpers = @import("../ops/media_residency_test.zig");
     const Fixture = struct {
         fn weights(store: *@import("../ops/native_compute.zig").WeightStore) !void {
@@ -520,3 +586,5 @@ test "Metal assembles host-projected Gemma media directly on device" {
     };
     try helpers.onMetal(Fixture.weights, Fixture.check);
 }
+
+const built_architectures = @import("built.zig");

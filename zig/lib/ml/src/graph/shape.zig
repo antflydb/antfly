@@ -106,10 +106,15 @@ pub const Shape = struct {
     dtype: DType = .f32,
     dims: [max_rank]i64 = @splat(0),
     rank_: u8 = 0,
-    /// Optional upper bounds for dynamic dimensions. When bounds[i] > 0
-    /// and dims[i] < 0, the dynamic dimension is guaranteed <= bounds[i].
-    /// Enables memory planning even for variable-length inputs.
-    bounds: [max_rank]i64 = @splat(0),
+    /// Optional upper bound for one dynamic dimension: when `bound_axis` is
+    /// below the rank and dims[bound_axis] < 0, that dimension is guaranteed
+    /// <= `bound_value`. Enables memory planning for variable-length inputs.
+    /// One bounded axis keeps every shape (and each descriptor and graph node
+    /// that holds several) compact; `initBounded` is the only writer.
+    bound_axis: u8 = no_bound_axis,
+    bound_value: i64 = 0,
+
+    pub const no_bound_axis: u8 = std.math.maxInt(u8);
 
     pub fn init(dtype: DType, dims: []const i64) Shape {
         std.debug.assert(dims.len <= max_rank);
@@ -121,8 +126,10 @@ pub const Shape = struct {
     /// Create a shape with a bounded dynamic dimension.
     /// `dim_value` should be negative (dynamic), `max_value` is the bound.
     pub fn initBounded(dtype: DType, dims: []const i64, axis: u8, max_value: i64) Shape {
+        std.debug.assert(axis < dims.len);
         var s = init(dtype, dims);
-        s.bounds[axis] = max_value;
+        s.bound_axis = axis;
+        s.bound_value = max_value;
         return s;
     }
 
@@ -141,9 +148,29 @@ pub const Shape = struct {
 
     /// Return the bound for a dynamic dimension, or null if unbounded.
     pub fn bound(self: Shape, axis: u8) ?i64 {
-        if (axis >= self.rank_) return null;
-        if (self.bounds[axis] > 0) return self.bounds[axis];
+        if (axis >= self.rank_ or axis != self.bound_axis) return null;
+        if (self.bound_value > 0) return self.bound_value;
         return null;
+    }
+
+    /// Drop any bound on `axis`.
+    pub fn clearBound(self: *Shape, axis: u8) void {
+        if (axis == self.bound_axis) {
+            self.bound_axis = no_bound_axis;
+            self.bound_value = 0;
+        }
+    }
+
+    /// Whether any dimension carries a bound.
+    pub fn hasBounds(self: Shape) bool {
+        return self.bound_axis < self.rank_ and self.bound_value > 0;
+    }
+
+    /// Bounds compare equal over the rank (an unbounded axis is 0).
+    pub fn boundsEq(a: Shape, b: Shape) bool {
+        if (a.rank_ != b.rank_) return false;
+        for (0..a.rank_) |axis| if ((a.bound(@intCast(axis)) orelse 0) != (b.bound(@intCast(axis)) orelse 0)) return false;
+        return true;
     }
 
     /// Total number of elements, or null if any dimension is dynamic.
@@ -165,8 +192,8 @@ pub const Shape = struct {
         for (0..self.rank_) |i| {
             const d = self.dims[i];
             if (d < 0) {
-                if (self.bounds[i] > 0) {
-                    n = std.math.mul(i64, n, self.bounds[i]) catch return null;
+                if (self.bound(@intCast(i))) |limit| {
+                    n = std.math.mul(i64, n, limit) catch return null;
                 } else {
                     return null;
                 }
@@ -188,8 +215,8 @@ pub const Shape = struct {
         for (0..self.rank_) |i| {
             if (i > 0) try writer.writeAll(", ");
             if (self.dims[i] < 0) {
-                if (self.bounds[i] > 0) {
-                    try writer.print("?<={d}", .{self.bounds[i]});
+                if (self.bound(@intCast(i))) |limit| {
+                    try writer.print("?<={d}", .{limit});
                 } else {
                     try writer.writeAll("?");
                 }

@@ -60,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, backend, "metal") and session.backend() != .metal) return error.InvalidBackend;
     if (std.mem.eql(u8, backend, "cuda") and session.backend() != .cuda) return error.InvalidBackend;
     const config = try factory.getGlinerSpanConfig(session);
-    if (config != .modern_bert) return error.InvalidModel;
+    if (std.meta.activeTag(config) != .modern_bert) return error.InvalidModel;
     const tokenizer_path = try std.fs.path.join(a, &.{ directory, "tokenizer.json" });
     defer a.free(tokenizer_path);
     const tok_bytes = try inference.util.c_file.readFile(a, tokenizer_path);

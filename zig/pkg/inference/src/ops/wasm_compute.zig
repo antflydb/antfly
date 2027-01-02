@@ -20,10 +20,12 @@
 // delegates heavy ops to WebGPU via JS extern imports.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const build_options = @import("build_options");
 const ops = @import("ops.zig");
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
+const transducer_step = @import("antfly_tile").transducer_step;
 const activations = @import("../backends/activations.zig");
 const tensor_mod = @import("../backends/tensor.zig");
 const linalg = @import("inference_linalg");
@@ -1901,6 +1903,26 @@ pub const WasmCompute = struct {
     /// A kernel's output buffer as a GPU-resident tensor of `len` floats. Its
     /// host copy is allocated by the first download (`ensureHostData`): most
     /// intermediates never leave the GPU.
+    /// A [rows, cols] f32 tensor over a GPU buffer this backend does not
+    /// own, such as a layer of a web KV cache; freeing it leaves the buffer.
+    pub fn borrowGpuBuffer(self: *WasmCompute, id: wasm_extern.GpuBufferId, rows: usize, cols: usize) !CT {
+        if (!build_options.enable_webgpu or id == wasm_extern.invalid_buffer) return error.UnsupportedOperation;
+        const buf = try self.allocator.create(WasmBuf);
+        errdefer self.allocator.destroy(buf);
+        const dims = try self.allocator.dupe(i64, &.{ @intCast(rows), @intCast(cols) });
+        buf.* = .{
+            .allocator = self.allocator,
+            .data = &.{},
+            .len = try std.math.mul(usize, rows, cols),
+            .owned = true,
+            .shape = dims,
+            .gpu_tensor = id,
+            .gpu_tensor_owned = false,
+            .host_data_valid = false,
+        };
+        return fromBuf(buf);
+    }
+
     fn kernelOutput(self: *WasmCompute, result: *GpuTensor, len: usize, shape: ?[]const i64) !CT {
         // Consume the GPU allocation on every path, including failures
         // allocating its wrapper or copying its shape.
@@ -5358,6 +5380,176 @@ pub const WasmCompute = struct {
         return fromBuf(out);
     }
 
+    // Greedy transducer decoding (`lib/tile` `transducer_step`) on the CPU:
+    // the Zig reference over host F32 tensors, as `NativeCompute` runs it.
+    // The decoder's state tensors are updated in place; a GPU backend
+    // declines (the browser decodes on its CPU view).
+
+    fn transducerHost(self: *const WasmCompute, ct: CT, elements: usize) ![]f32 {
+        if (self.use_gpu) return error.UnsupportedOperation;
+        const buf = toBuf(ct);
+        if (buf.gpu_tensor != null or !buf.host_data_valid or buf.f16_data != null or buf.bf16_data != null or buf.quant_type != null or buf.i32_data != null or
+            buf.len < elements or buf.data.len < buf.len) return error.UnsupportedTensorType;
+        return buf.data[0..buf.len];
+    }
+
+    fn transducerJointInputOp(ctx: *anyopaque, request: *const ops.TransducerJointInputRequest) anyerror!?CT {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        if (self.use_gpu) return null;
+        const w = request.width;
+        const batch = request.batch;
+        if (batch == 0 or batch > transducer_step.max_batch or w == 0 or request.window == 0) return error.InvalidTensorShape;
+        const state = try self.transducerHost(request.state, batch * transducer_step.State.len);
+        for (0..batch) |b| {
+            const frames: usize = @intFromFloat(state[b * transducer_step.State.len + transducer_step.State.frames]);
+            if (frames > 0 and batch > 1 and frames > request.frame_stride) return error.InvalidTensorShape;
+        }
+        const projected = try self.transducerHost(request.projected, 0);
+        for (0..batch) |b| {
+            const frames: usize = @intFromFloat(state[b * transducer_step.State.len + transducer_step.State.frames]);
+            if (frames > 0 and projected.len < (b * request.frame_stride + frames) * w) return error.InvalidTensorShape;
+        }
+        const out = try self.allocator.alloc(f32, batch * request.window * w);
+        errdefer self.allocator.free(out);
+        transducer_step.jointInputBatch(
+            f32,
+            projected,
+            try self.transducerHost(request.hidden, batch * w),
+            try self.transducerHost(request.projector_weight, w * w),
+            try self.transducerHost(request.projector_bias, w),
+            state,
+            out,
+            .{ .window = @intCast(request.window), .width = @intCast(w), .batch = @intCast(batch), .frame_stride = @intCast(request.frame_stride) },
+        );
+        return fromBuf(try setBufShape2D(WasmBuf.fromSlice(self.allocator, out, true), batch * request.window, w));
+    }
+
+    fn transducerAdvanceParams(request: anytype) !transducer_step.AdvanceParams {
+        if (request.duration_count == 0 or request.duration_count > transducer_step.max_durations or request.outputs != request.vocab + request.duration_count or
+            request.batch == 0 or request.batch > transducer_step.max_batch) return error.InvalidTensorShape;
+        return .{
+            .batch = @intCast(request.batch),
+            .window = @intCast(request.window),
+            .vocab = @intCast(request.vocab),
+            .outputs = @intCast(request.outputs),
+            .blank = @intCast(request.blank),
+            .max_symbols = @intCast(request.max_symbols),
+            .duration_count = @intCast(request.duration_count),
+            .width = @intCast(request.width),
+            .log_capacity = @intCast(request.log_capacity),
+            .durations = request.durations,
+        };
+    }
+
+    fn transducerGreedyAdvanceOp(ctx: *anyopaque, request: *const ops.TransducerAdvanceRequest) anyerror!bool {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        if (self.use_gpu) return false;
+        const p = try transducerAdvanceParams(request);
+        const batch = request.batch;
+        transducer_step.greedyAdvanceBatch(
+            f32,
+            try self.transducerHost(request.logits, batch * request.window * request.outputs),
+            try self.transducerHost(request.table, request.vocab * request.width),
+            try self.transducerHost(request.state, batch * transducer_step.State.len),
+            try self.transducerHost(request.log, batch * request.log_capacity * transducer_step.log_stride),
+            try self.transducerHost(request.input, batch * request.width),
+            p,
+        );
+        return true;
+    }
+
+    fn transducerBiasedAdvanceOp(ctx: *anyopaque, request: *const ops.TransducerBiasedAdvanceRequest) anyerror!bool {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        if (self.use_gpu) return false;
+        const p = try transducerAdvanceParams(request);
+        const batch = request.batch;
+        const capacity = request.phrase_capacity;
+        const D = transducer_step.Dictionary;
+        if (capacity == 0 or capacity > D.max_phrases) return error.InvalidTensorShape;
+        transducer_step.biasedAdvanceBatch(
+            f32,
+            try self.transducerHost(request.logits, batch * request.window * request.outputs),
+            try self.transducerHost(request.table, request.vocab * request.width),
+            try self.transducerHost(request.state, batch * transducer_step.State.len),
+            try self.transducerHost(request.log, batch * request.log_capacity * transducer_step.log_stride),
+            try self.transducerHost(request.input, batch * request.width),
+            try self.transducerHost(request.phrases, batch * capacity * D.stride),
+            try self.transducerHost(request.block, batch * D.blockLen(capacity)),
+            .{ .advance = p, .phrase_capacity = @intCast(capacity) },
+        );
+        return true;
+    }
+
+    fn transducerCheckpointRowsOp(ctx: *anyopaque, request: *const ops.TransducerCheckpointRowsRequest) anyerror!bool {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        if (self.use_gpu) return false;
+        const w = request.width;
+        const batch = request.batch;
+        if (w == 0 or batch == 0 or batch > transducer_step.max_batch) return error.InvalidTensorShape;
+        transducer_step.checkpointRows(
+            try self.transducerHost(request.hidden, batch * w),
+            try self.transducerHost(request.cell, batch * w),
+            try self.transducerHost(request.saved, batch * 2 * w),
+            try self.transducerHost(request.state, batch * transducer_step.State.len),
+            .{ .width = @intCast(w), .batch = @intCast(batch) },
+        );
+        return true;
+    }
+
+    fn lstmStepMaskedOp(ctx: *anyopaque, request: *const ops.LstmStepMaskedRequest) anyerror!bool {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        if (self.use_gpu) return false;
+        const h = request.width;
+        const n = request.input_width;
+        const batch = request.batch;
+        if (h == 0 or batch == 0 or batch > transducer_step.max_batch) return error.InvalidTensorShape;
+        const hidden_in = try self.transducerHost(request.hidden_in, batch * h);
+        const hidden_out = try self.transducerHost(request.hidden_out, batch * h);
+        if (hidden_in.ptr == hidden_out.ptr) return error.InvalidTensorShape;
+        transducer_step.lstmStepBatch(
+            f32,
+            try self.transducerHost(request.input, batch * (if (request.projected_input) 4 * h else n)),
+            if (request.projected_input) &.{} else try self.transducerHost(request.input_weight, 4 * h * n),
+            try self.transducerHost(request.state_weight, 4 * h * h),
+            try self.transducerHost(request.bias, 4 * h),
+            try self.transducerHost(request.cell, batch * h),
+            hidden_in,
+            hidden_out,
+            try self.transducerHost(request.state, batch * transducer_step.State.len),
+            .{ .width = @intCast(h), .input_width = @intCast(n), .projected_input = @intFromBool(request.projected_input), .batch = @intCast(batch) },
+        );
+        return true;
+    }
+
+    fn cacheWriteOp(ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void {
+        if (!try copyRows2DOp(ctx, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
+    }
+
+    /// Attention over the first `length` rows of dense key and value
+    /// caches on the GPU: the generated flash attention, grouped over key
+    /// heads, causal from the cache's end, with an optional window. The
+    /// result stays on the GPU. Host caches and non-causal reads decline.
+    fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool, window: usize) anyerror!?CT {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        if (!build_options.enable_webgpu or !self.use_gpu or !causal) return null;
+        if (q_rows == 0 or q_rows > length or kv_heads == 0 or heads % kv_heads != 0 or head_dim == 0 or head_dim > WEBGPU_ATTN_MAX_HEAD_DIM) return null;
+        const keys = toBuf(k_cache);
+        const values = toBuf(v_cache);
+        const k_gpu = keys.gpu_tensor orelse return null;
+        const v_gpu = values.gpu_tensor orelse return null;
+        const kv_count = try std.math.mul(usize, length, kv_heads * head_dim);
+        if (keys.len < kv_count or values.len < kv_count) return error.InvalidAttentionShape;
+        const queries = toBuf(q);
+        const q_count = try std.math.mul(usize, q_rows, heads * head_dim);
+        if (queries.len != q_count) return error.InvalidAttentionShape;
+        var q_gpu = GpuInputTensor.fromBuf(queries);
+        defer q_gpu.deinit();
+        var out = GpuTensor.create(try dotGpuByteLen(q_count));
+        if (out.id == wasm_extern.invalid_buffer) return error.OutOfMemory;
+        wasm_extern.gpu_flash_attention(q_gpu.id, k_gpu, v_gpu, out.id, 1, @intCast(q_rows), @intCast(length), @intCast(heads), @intCast(kv_heads), @intCast(head_dim), 1, @intCast(window));
+        return try self.kernelOutput(&out, q_count, &.{ @intCast(q_rows), @intCast(heads * head_dim) });
+    }
+
     fn copyRows2DOp(ctx: *anyopaque, dst: CT, dst_start: usize, src: CT, src_start: usize, rows: usize, cols: usize) anyerror!bool {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const target = toBuf(dst);
@@ -5993,6 +6185,11 @@ pub const WasmCompute = struct {
         .prefetchWeightHint = noopPrefetch,
         .drainPrefetchBudget = noopDrain,
         .embeddingLookup = embeddingLookupOp,
+        .transducerJointInput = transducerJointInputOp,
+        .transducerGreedyAdvance = transducerGreedyAdvanceOp,
+        .transducerBiasedAdvance = transducerBiasedAdvanceOp,
+        .transducerCheckpointRows = transducerCheckpointRowsOp,
+        .lstmStepMasked = lstmStepMaskedOp,
         .embeddingLookupTensor = embeddingLookupTensorOp,
         .takeRows = takeRowsOp,
         .maskedMeanBatch = maskedMeanBatchOp,
@@ -6000,6 +6197,8 @@ pub const WasmCompute = struct {
         .reshape2D = reshape2DOp,
         .allocUninitF32Shape = allocUninitF32ShapeOp,
         .copyRows2D = copyRows2DOp,
+        .cacheWrite = cacheWriteOp,
+        .cacheAttention = cacheAttentionOp,
         .concatRows2D = concatRows2DOp,
         .sliceRows2D = sliceRows2DOp,
         .linear = linearOp,
@@ -6198,7 +6397,7 @@ test "wasm compute conv2d releases partially allocated output on failure" {
             try std.testing.expectEqualSlices(f32, &.{ 3, 5, 7, 9 }, toBuf(output).data);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
 }
 
 test "wasm_compute: acquired weights preserve independent identity and shared residency" {
@@ -6746,5 +6945,5 @@ test "wasm compute kernel output consumes GPU ownership even on allocation failu
             try std.testing.expect(!buf.host_data_valid);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
 }

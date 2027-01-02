@@ -307,15 +307,15 @@ fn residencyEpoch(cache: *local.serverless_query_lake_serving_cache.Cache) u64 {
     // Cache eviction is a hint to retry bounded warming, never read authority.
     return cache.navigation.eviction_epoch.load(.monotonic) +% cache.decoded.eviction_epoch.load(.monotonic) +% cache.text_pages.eviction_epoch.load(.monotonic) +% cache.snapshot().evictions;
 }
-pub fn warmPublication(a: A, server: *@import("http_server.zig").ApiHttpServer, table: local.common_topology_records.TableRecord) !void {
+pub fn warmPublication(a: A, server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, table: local.common_topology_records.TableRecord) !void {
     return warmPublicationWithin(a, server, table, .{});
 }
-pub fn warmPublicationWithin(a: A, server: *@import("http_server.zig").ApiHttpServer, table: local.common_topology_records.TableRecord, caller: local.api_operation.RequestContext) !void {
+pub fn warmPublicationWithin(a: A, server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, table: local.common_topology_records.TableRecord, caller: local.api_operation.RequestContext) !void {
     try @import("lake_index_text_query.zig").refreshOwnedCut(a, server, table, caller);
     return warmNavigationWithin(a, server, table, caller);
 }
 /// Optional navigation warming never owns required serving-cut recovery.
-pub fn warmNavigationWithin(a: A, server: *@import("http_server.zig").ApiHttpServer, table: local.common_topology_records.TableRecord, caller: local.api_operation.RequestContext) !void {
+pub fn warmNavigationWithin(a: A, server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, table: local.common_topology_records.TableRecord, caller: local.api_operation.RequestContext) !void {
     if (server.cfg.node_config) |config| if (!config.lake_indexes.navigation_warming.enabled) return;
     // Initialization may reconcile before lifecycle callbacks are installed.
     // Do not memoize that absence as a completed warmup for this generation.
@@ -352,7 +352,7 @@ pub fn warmNavigationWithin(a: A, server: *@import("http_server.zig").ApiHttpSer
     defer _ = server.lake_navigation_warming.nanoseconds.fetchAdd(@import("antfly_platform").time.monotonicNs() -| started, .monotonic);
     errdefer _ = server.lake_navigation_warming.failures.fetchAdd(1, .monotonic);
     const Stop = struct {
-        owner: *@import("http_server.zig").ApiHttpServer,
+        owner: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer,
         context: local.api_operation.RequestContext,
         fn canceled(raw: *const anyopaque) bool {
             const stop: *const @This() = @ptrCast(@alignCast(raw));

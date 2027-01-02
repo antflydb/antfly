@@ -342,7 +342,7 @@
         <div class="field">
           <label for="imageInput">Image input</label>
           <input type="file" id="imageInput" accept="image/*">
-          <p class="mini" id="imageHint">Optional. Enabled when the loaded model supports the integrated browser multimodal path.</p>
+          <p class="mini" id="imageHint">Optional. Enabled when an external Gemma 4 image projector is loaded.</p>
         </div>
 
         <div class="field">
@@ -425,11 +425,7 @@
     import {
       actionLabelForTask,
       buildExpandedGemma4MultimodalPrompt,
-      buildExpandedMultimodalPrompt,
       computeMediaUiState,
-      hasIntegratedVisionConfig,
-      imageOffsetsFromExpandedTokenIds,
-      isGemma3ProjectorKind,
       isGemma4AudioProjectorKind,
       isGemma4ImageProjectorKind,
       supportsBrowserMultimodal,
@@ -550,26 +546,12 @@
       return projectorHandle != null && typeof projectorKind === 'string' && projectorKind.length > 0;
     }
 
-    function isGemma3Projector() {
-      return isGemma3ProjectorKind(projectorKind);
-    }
-
     function isGemma4ImageProjector() {
       return isGemma4ImageProjectorKind(projectorKind);
     }
 
     function isGemma4AudioProjector() {
       return isGemma4AudioProjectorKind(projectorKind);
-    }
-
-    async function loadSelectedImages() {
-      const files = Array.from(imageInput.files ?? []);
-      if (files.length === 0) return [];
-      const images = [];
-      for (const file of files) {
-        images.push(await createImageBitmap(file));
-      }
-      return images;
     }
 
     async function loadSelectedImageBytes() {
@@ -588,12 +570,6 @@
         bytes.push(new Uint8Array(await file.arrayBuffer()));
       }
       return bytes;
-    }
-
-    function releaseImageBitmaps(bitmaps) {
-      for (const bitmap of bitmaps) {
-        if (bitmap && typeof bitmap.close === 'function') bitmap.close();
-      }
     }
 
     function updateImageAvailability() {
@@ -1519,57 +1495,6 @@
           const eosTokenId = firstTokenId(modelConfig.eos_token_id);
 
           if (hasExternalProjector()) {
-            if (isGemma3Projector()) {
-              const imageBitmaps = await loadSelectedImages();
-              try {
-                if ((audioInput.files?.length ?? 0) > 0) {
-                  throw new Error('The external Gemma 3 browser path does not support audio inputs yet.');
-                }
-                const expandedPrompt = buildExpandedMultimodalPrompt(renderedPrompt, modelConfig, imageBitmaps.length);
-                const rawIds = await Promise.resolve(inferenceRuntime.tokenizeRaw(tokenizerHandle, expandedPrompt, 8192));
-                const promptIds = Array.from(rawIds);
-                const imageOffsets = imageOffsetsFromExpandedTokenIds(promptIds, modelConfig, imageBitmaps.length);
-                const imageSize = Number(modelConfig?.vision_config?.image_size ?? modelConfig?.vision_image_size ?? 0);
-                if (imageSize <= 0) {
-                  throw new Error('Multimodal config does not expose a valid vision image_size');
-                }
-                const imageTensors = imageBitmaps.map((bitmap) => inferenceRuntime.preprocessImageBrowser(bitmap, imageSize));
-                const channels = 3 * imageSize * imageSize;
-                const pixelValues = new Float32Array(imageTensors.length * channels);
-                for (let i = 0; i < imageTensors.length; i++) {
-                  pixelValues.set(imageTensors[i], i * channels);
-                }
-                setStatus(`Encoding ${imageBitmaps.length} image(s) through the external Gemma 3 projector…`);
-                const imageEmbeddings = inferenceRuntime.gptProjectorVisionEncode(modelHandle, projectorHandle, pixelValues, imageBitmaps.length);
-                const maxLen = Math.max(promptIds.length + maxTokens + 8, modelConfig.max_position_embeddings ?? 0, 2048);
-                const generatedIds = [];
-                const start = performance.now();
-                promptMetaEl.textContent = `Prompt tokens: ${promptIds.length}. Running external-projector Gemma 3 multimodal GPT prefill with ${imageBitmaps.length} image(s).`;
-                await inferenceRuntime.gptGenerateMultimodal(modelHandle, vocabSize, promptIds, imageEmbeddings, imageOffsets, {
-                  maxTokens,
-                  maxLen,
-                  temperature,
-                  topK,
-                  topP,
-                  eosTokenId,
-                  onToken: (tokenId, step) => {
-                    generatedIds.push(tokenId);
-                    outputEl.textContent = inferenceRuntime.decodeTokens(tokenizerHandle, generatedIds);
-                    setStatus(`Generating multimodal response… ${step + 1}/${maxTokens} tokens`);
-                  },
-                });
-                const elapsed = performance.now() - start;
-                const finalText = generatedIds.length > 0 ? inferenceRuntime.decodeTokens(tokenizerHandle, generatedIds) : '';
-                outputEl.textContent = finalText || '[No text generated before EOS]';
-                setStatus(
-                  `Generated ${generatedIds.length} multimodal tokens in ${elapsed.toFixed(0)}ms (${generatedIds.length > 0 ? (elapsed / generatedIds.length).toFixed(1) : '0.0'} ms/token).`
-                );
-                return;
-              } finally {
-                releaseImageBitmaps(imageBitmaps);
-              }
-            }
-
             if (isGemma4ImageProjector() || isGemma4AudioProjector()) {
               const imageBytes = await loadSelectedImageBytes();
               const audioBytes = await loadSelectedAudioBytes();
@@ -1630,55 +1555,6 @@
             throw new Error(`External projector kind ${projectorKind} is not wired into the page yet.`);
           }
 
-          if (!hasExternalProjector() && (audioInput.files?.length ?? 0) > 0) {
-            throw new Error('The integrated browser multimodal path does not support audio inputs yet.');
-          }
-
-          const imageBitmaps = await loadSelectedImages();
-          try {
-            const expandedPrompt = buildExpandedMultimodalPrompt(renderedPrompt, modelConfig, imageBitmaps.length);
-            const rawIds = await Promise.resolve(inferenceRuntime.tokenizeRaw(tokenizerHandle, expandedPrompt, 8192));
-            const promptIds = Array.from(rawIds);
-            const imageOffsets = imageOffsetsFromExpandedTokenIds(promptIds, modelConfig, imageBitmaps.length);
-            const imageSize = Number(modelConfig?.vision_config?.image_size ?? modelConfig?.vision_image_size ?? 0);
-            if (imageSize <= 0) {
-              throw new Error('Multimodal config does not expose a valid vision image_size');
-            }
-            const imageTensors = imageBitmaps.map((bitmap) => inferenceRuntime.preprocessImageBrowser(bitmap, imageSize));
-            const channels = 3 * imageSize * imageSize;
-            const pixelValues = new Float32Array(imageTensors.length * channels);
-            for (let i = 0; i < imageTensors.length; i++) {
-              pixelValues.set(imageTensors[i], i * channels);
-            }
-            setStatus(`Encoding ${imageBitmaps.length} image(s) for multimodal generation…`);
-            const imageEmbeddings = inferenceRuntime.gptVisionEncode(modelHandle, pixelValues, imageBitmaps.length);
-            const maxLen = Math.max(promptIds.length + maxTokens + 8, modelConfig.max_position_embeddings ?? 0, 2048);
-            const generatedIds = [];
-            const start = performance.now();
-            promptMetaEl.textContent = `Prompt tokens: ${promptIds.length}. Running integrated multimodal GPT prefill with ${imageBitmaps.length} image(s).`;
-            await inferenceRuntime.gptGenerateMultimodal(modelHandle, vocabSize, promptIds, imageEmbeddings, imageOffsets, {
-              maxTokens,
-              maxLen,
-              temperature,
-              topK,
-              topP,
-              eosTokenId,
-              onToken: (tokenId, step) => {
-                generatedIds.push(tokenId);
-                outputEl.textContent = inferenceRuntime.decodeTokens(tokenizerHandle, generatedIds);
-                setStatus(`Generating multimodal response… ${step + 1}/${maxTokens} tokens`);
-              },
-            });
-            const elapsed = performance.now() - start;
-            const finalText = generatedIds.length > 0 ? inferenceRuntime.decodeTokens(tokenizerHandle, generatedIds) : '';
-            outputEl.textContent = finalText || '[No text generated before EOS]';
-            setStatus(
-              `Generated ${generatedIds.length} multimodal tokens in ${elapsed.toFixed(0)}ms (${generatedIds.length > 0 ? (elapsed / generatedIds.length).toFixed(1) : '0.0'} ms/token).`
-            );
-            return;
-          } finally {
-            releaseImageBitmaps(imageBitmaps);
-          }
         }
 
         const useTemplate = !!chatTemplate && useChatTemplateInput.checked;

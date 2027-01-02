@@ -83,7 +83,9 @@ pub const source_0 = program.join(&.{
     \\    unsigned int block = col / 256u;
     \\    unsigned int value_index = col - block * 256u;
     \\    const unsigned char* bp = weight + (src_row * row_blocks + block) * 210ull;
-    \\    dst[idx] = antfly_q6k_value(bp, value_index) * lhs_scale + rhs[idx] * rhs_scale;
+    \\    // The rounding of the gather then `antfly_add_weighted_scalars_f32`:
+    \\    // the embedding's product fused, the other rounded.
+    \\    dst[idx] = fmaf(antfly_q6k_value(bp, value_index), lhs_scale, rhs[idx] * rhs_scale);
     \\}
     \\
 });

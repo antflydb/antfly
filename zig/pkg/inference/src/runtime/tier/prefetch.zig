@@ -52,6 +52,19 @@ pub fn Queue(comptime Item: type) type {
         priority_fn: ?*const fn (item: Item) u64 = null,
         process_with_lock: bool = true,
 
+        /// A queue nobody has installed: no allocator, executor or callback,
+        /// and both mutexes unlocked, so an owner that takes the queue lock
+        /// around single-threaded work gets it without waiting. As a field
+        /// default this replaces `undefined`, whose mutex words were whatever
+        /// the storage held before and could read as locked: the lock then
+        /// parked forever with nobody to release it.
+        pub const uninstalled: Self = .{
+            .allocator = undefined,
+            .io_impl = undefined,
+            .process_ctx = undefined,
+            .process_fn = undefined,
+        };
+
         pub fn init(
             allocator: std.mem.Allocator,
             process_ctx: *anyopaque,
@@ -108,14 +121,23 @@ pub fn Queue(comptime Item: type) type {
                 self.closing = true;
                 self.signal();
                 self.unlock();
-                if (self.worker) |*worker| worker.await(self.io_impl.io());
+                if (self.worker) |*worker| worker.await(self.queueIo());
                 self.items.deinit(self.allocator);
                 self.io_impl.deinit();
             }
         }
 
+        /// Freestanding (browser) builds run single-threaded with no
+        /// executor and no worker: the queue mutexes are never contended
+        /// and nothing waits on its events, so they take an Io that offers
+        /// no concurrency.
+        fn queueIo(self: *Self) std.Io {
+            if (comptime builtin.os.tag == .freestanding) return std.Io.failing;
+            return self.io_impl.io();
+        }
+
         pub fn lockHandle(self: *Self) LockHandle {
-            return .{ .io = self.io_impl.io(), .mutex = &self.mutex };
+            return .{ .io = self.queueIo(), .mutex = &self.mutex };
         }
 
         pub fn lock(self: *Self) void {
@@ -127,7 +149,7 @@ pub fn Queue(comptime Item: type) type {
         }
 
         pub fn signal(self: *Self) void {
-            self.wake.set(self.io_impl.io());
+            self.wake.set(self.queueIo());
         }
 
         pub fn appendLocked(self: *Self, item: Item) !void {
@@ -144,7 +166,7 @@ pub fn Queue(comptime Item: type) type {
         }
 
         fn startWorker(self: *Self) !void {
-            const io = self.io_impl.io();
+            const io = self.queueIo();
             self.lifecycle_mutex.lockUncancelable(io);
             defer self.lifecycle_mutex.unlock(io);
             self.lock();
@@ -157,7 +179,7 @@ pub fn Queue(comptime Item: type) type {
 
         pub fn stop(self: *Self) void {
             if (comptime builtin.os.tag != .freestanding) {
-                const io = self.io_impl.io();
+                const io = self.queueIo();
                 self.lifecycle_mutex.lockUncancelable(io);
                 defer self.lifecycle_mutex.unlock(io);
                 self.lock();
@@ -170,7 +192,7 @@ pub fn Queue(comptime Item: type) type {
         }
 
         pub fn drainBudget(self: *Self, max_items: usize) void {
-            const io = self.io_impl.io();
+            const io = self.queueIo();
             self.lifecycle_mutex.lockUncancelable(io);
             defer self.lifecycle_mutex.unlock(io);
             self.lock();
@@ -199,7 +221,7 @@ pub fn Queue(comptime Item: type) type {
                         self.lock();
                     }
                     self.worker_processing = false;
-                    self.idle.broadcast(self.io_impl.io());
+                    self.idle.broadcast(self.queueIo());
                     self.unlock();
                     continue;
                 }
@@ -207,7 +229,7 @@ pub fn Queue(comptime Item: type) type {
                 // notification remains latched through the following wait.
                 self.wake.reset();
                 self.unlock();
-                self.wake.waitUncancelable(self.io_impl.io());
+                self.wake.waitUncancelable(self.queueIo());
             }
         }
 

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const backends = @import("../backends/backends.zig");
 const c_file = @import("../util/c_file.zig");
 const metadata_mod = @import("multistage_metadata.zig");
@@ -950,5 +951,5 @@ fn checkOwnedResultTransfer(a: std.mem.Allocator) !void {
 
 test "multistage reader transfers text without cloning and owns post-reader cleanup" {
     try checkOwnedResultTransfer(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkOwnedResultTransfer, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkOwnedResultTransfer, .{});
 }

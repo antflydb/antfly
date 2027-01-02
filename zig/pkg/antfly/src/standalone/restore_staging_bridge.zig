@@ -28,7 +28,7 @@ const direct_impl = if (use_direct_implementation)
 else
     struct {};
 
-pub const max_afb_file_bytes: usize = 64 * 1024 * 1024 * 1024;
+pub const max_afb_file_bytes = @import("antfly_local_sources").api_backup_contract.max_afb_file_bytes;
 
 pub const Status = struct {
     pub const ok: c_int = 0;

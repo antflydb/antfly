@@ -423,6 +423,7 @@ pub fn decode(allocator: std.mem.Allocator, group: Group, options: Options) !Res
 }
 
 test "gliner boundary records solve exclusive fields globally and preserve natural anchors" {
+    try built_architectures.skipUnless(.gliner);
     const Check = struct {
         fn run(a: std.mem.Allocator) !void {
             const group = Group{
@@ -453,6 +454,7 @@ test "gliner boundary records solve exclusive fields globally and preserve natur
 }
 
 test "gliner boundary records deduplicate latent seeds after assignment and enforce output limits" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var group = Group{
         .mode = .latent,
@@ -475,6 +477,7 @@ test "gliner boundary records deduplicate latent seeds after assignment and enfo
 }
 
 test "gliner boundary records stream more than 65k duplicate values under unchanged retained and scratch limits" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const Bounded = @import("../runtime/bounded_allocator.zig").BoundedAllocator;
     const instances = 384;
@@ -552,6 +555,7 @@ const streaming_test_group = Group{
 };
 
 test "gliner boundary records streaming charges unique values at the exact cap and preserves natural multiplicity" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     for ([_]Mode{ .latent, .anchorless }) |mode| {
         var group = streaming_test_group;
@@ -632,6 +636,7 @@ fn expectStreamingExclusive(allocator: std.mem.Allocator, control: ?Control) !vo
 }
 
 test "gliner boundary records streaming preserves complete global assignments and allocation failure cleanup" {
+    try built_architectures.skipUnless(.gliner);
     const Check = struct {
         fn run(allocator: std.mem.Allocator) !void {
             var result = try decode(allocator, streaming_test_group, .{ .max_output_values = 3 });
@@ -648,6 +653,7 @@ test "gliner boundary records streaming preserves complete global assignments an
 }
 
 test "gliner boundary records streaming preserves finite score instance and assignment rejections" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     try std.testing.expectError(error.ExtractionRecordLimitExceeded, decode(a, streaming_test_group, .{ .max_instances = 2 }));
     try std.testing.expectError(error.ExtractionRecordLimitExceeded, decode(a, streaming_test_group, .{ .max_fields = 0 }));
@@ -669,6 +675,7 @@ test "gliner boundary records streaming preserves finite score instance and assi
 }
 
 test "gliner boundary records streaming keeps record key bytes and span multiplicity stable" {
+    try built_architectures.skipUnless(.gliner);
     const original = Record{
         .source_instance = 0,
         .probability = 0.9,
@@ -712,6 +719,7 @@ test "gliner boundary records streaming keeps record key bytes and span multipli
 }
 
 test "gliner boundary records streaming cancellation discards partial retained owners and permits retry" {
+    try built_architectures.skipUnless(.gliner);
     const Bounded = @import("../runtime/bounded_allocator.zig").BoundedAllocator;
     const Gate = struct {
         checks: usize = 0,
@@ -758,3 +766,5 @@ test "gliner boundary records streaming cancellation discards partial retained o
         try std.testing.expectEqual(@as(usize, 0), budget.live);
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

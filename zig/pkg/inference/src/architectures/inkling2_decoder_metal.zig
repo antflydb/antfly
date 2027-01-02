@@ -94,9 +94,9 @@ pub const Layer = struct {
         return if (self.weights[@backingInt(key)]) |*value| value else unreachable;
     }
 
-    fn load(a: std.mem.Allocator, runtime: *Runtime, source: Source, layer: usize, map_experts: bool) !Layer {
+    fn load(a: std.mem.Allocator, runtime: *Runtime, source: Source, layer: usize, map_experts: bool, q8_attention: bool) !Layer {
         var at = try switch (source) {
-            .safetensors => |weights| attention.Layer.load(a, runtime, weights, layer),
+            .safetensors => |weights| attention.Layer.load(a, runtime, weights, layer, q8_attention),
             .gguf => |weights| attention.Layer.loadGguf(a, runtime, weights, layer),
         };
         const experts = switch (source) {
@@ -167,28 +167,27 @@ pub const Decoder = struct {
     visits_per_frame: usize = checkpoint.visit_count,
 
     pub fn load(a: std.mem.Allocator, runtime: *Runtime, source: *const checkpoint.Checkpoint) !Decoder {
-        return loadFrom(a, runtime, .{ .safetensors = source }, false);
+        return loadServing(a, runtime, source, !@import("inkling2_attention_weights.zig").servingKeepsBf16Attention());
+    }
+
+    /// `q8_attention` keeps the attention projections as Q8 blocks, their
+    /// only resident copy. Adapters were trained against the BF16 bits and
+    /// load without it.
+    pub fn loadServing(a: std.mem.Allocator, runtime: *Runtime, source: *const checkpoint.Checkpoint, q8_attention: bool) !Decoder {
+        var result = try loadFrom(a, runtime, .{ .safetensors = source }, false, q8_attention);
+        result.useServingSchedules();
+        return result;
     }
 
     pub fn loadForTraining(a: std.mem.Allocator, runtime: *Runtime, source: *const checkpoint.Checkpoint) !Decoder {
-        var result = try loadFrom(a, runtime, .{ .safetensors = source }, true);
+        var result = try loadFrom(a, runtime, .{ .safetensors = source }, true, false);
         result.useAdapterNumerics();
         return result;
     }
 
     pub fn loadGguf(a: std.mem.Allocator, runtime: *Runtime, source: *const GgufModel) !Decoder {
-        var result = try loadFrom(a, runtime, .{ .gguf = source }, false);
-        // Serving uses the measured packed-expert and matrix schedules on every
-        // Apple GPU; ANTFLY_METAL_DENSE_BF16_MATRIX and
-        // ANTFLY_METAL_ROUTED_EXPERT_MMA roll them back.
-        const tuned = metal.appleSimdgroupDeviceDefault();
-        for (&result.layers) |*layer| {
-            layer.experts.tuned_packed = tuned;
-            layer.attention.prefer_matrix = tuned;
-            for (&layer.controllers) |*slot| if (slot.*) |*controller| {
-                controller.prefer_matrix = tuned;
-            };
-        }
+        var result = try loadFrom(a, runtime, .{ .gguf = source }, false, false);
+        result.useServingSchedules();
         var device: metal.MetalDeviceInfo = .{};
         if (metal.antfly_metal_device_info_get(&device) == 0) {
             // A command buffer can pin all the expert buffers it references.
@@ -200,7 +199,7 @@ pub const Decoder = struct {
         return result;
     }
 
-    fn loadFrom(a: std.mem.Allocator, runtime: *Runtime, source: Source, map_experts: bool) !Decoder {
+    fn loadFrom(a: std.mem.Allocator, runtime: *Runtime, source: Source, map_experts: bool, q8_attention: bool) !Decoder {
         var text = source.textConfig();
         text.model_type = "inkling2_loop_text";
         var result: Decoder = .{
@@ -208,7 +207,10 @@ pub const Decoder = struct {
             .text = text,
             .schedule = try checkpoint.compileVisits(text),
             .endpoints = try switch (source) {
-                .safetensors => |weights| Endpoints.load(a, runtime, weights),
+                // The vocabulary head takes the same Q8 storage unless
+                // ANTFLY_INKLING2_METAL_BF16_HEAD=1.
+                .safetensors => |weights| Endpoints.load(a, runtime, weights, q8_attention and
+                    !@import("antfly_platform").env.getenvBoolDefault("ANTFLY_INKLING2_METAL_BF16_HEAD", false)),
                 .gguf => |weights| Endpoints.loadGguf(a, runtime, weights),
             },
             .layers = undefined,
@@ -224,16 +226,35 @@ pub const Decoder = struct {
         var count: usize = 0;
         errdefer for (result.layers[0..count]) |*layer| layer.deinit();
         for (&result.layers, 0..) |*layer, index| {
-            layer.* = try Layer.load(a, runtime, source, index, map_experts);
+            layer.* = try Layer.load(a, runtime, source, index, map_experts, q8_attention);
             count += 1;
             try layer.bindQueryRows(text, &result.controller_queries, index);
         }
         return result;
     }
 
-    /// The unadapted checkpoint retains its batch-invariant inference schedule.
+    /// Serving uses the packed-expert and matrix schedules on every Apple GPU,
+    /// whether the weights come from the released checkpoint or a GGUF:
+    /// without them a 256-row prompt chunk spends three quarters of its GPU
+    /// time in the scalar grouped expert projection.
+    pub fn useServingSchedules(self: *Decoder) void {
+        self.setTunedSchedules(metal.appleSimdgroupDeviceDefault());
+    }
+
+    fn setTunedSchedules(self: *Decoder, tuned: bool) void {
+        self.endpoints.prefer_matrix = tuned;
+        for (&self.layers) |*layer| {
+            layer.experts.tuned_packed = tuned;
+            layer.attention.prefer_matrix = tuned;
+            for (&layer.controllers) |*slot| if (slot.*) |*controller| {
+                controller.prefer_matrix = tuned;
+            };
+        }
+    }
+
     /// Training and its exported adapters share the shape-aware eager schedule.
     pub fn useAdapterNumerics(self: *Decoder) void {
+        self.setTunedSchedules(false);
         self.endpoints.adapter_numerics = true;
         const short_dot_rows = moe.expertShortDotRows();
         for (&self.layers) |*layer| {
@@ -299,22 +320,13 @@ fn tempDtype(kind: Temp) tensors.DType {
 pub const prefill_chunk_rows = 16;
 const grouped_prefill_chunk_rows = 256;
 
-fn groupedPrefillEnabled() bool {
-    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_METAL_GROUPED_ROUTED_PREFILL", true);
-}
-
 pub fn preferredPrefillRows() u32 {
-    return if (groupedPrefillEnabled()) grouped_prefill_chunk_rows else prefill_chunk_rows;
+    return grouped_prefill_chunk_rows;
 }
 
 pub fn preferredPromptBatchRows(prompt_tokens: usize) u32 {
-    const rows = preferredPrefillRows();
-    // Wider batches amortize routed projections at medium lengths.
-    // Keep the smaller batch where global attention dominates.
-    if (rows == grouped_prefill_chunk_rows and prompt_tokens >= attention.RequestWorkspace.max_rows and prompt_tokens <= 16_384 and
-        @import("antfly_platform").env.getenvBool("ANTFLY_METAL_ROUTED_EXPERT_MMA"))
-        return attention.RequestWorkspace.max_rows;
-    return rows;
+    _ = prompt_tokens;
+    return preferredPrefillRows();
 }
 
 pub fn preferredReductionRows(batch_rows: u32) u32 {
@@ -394,7 +406,7 @@ const WorkPlan = struct {
             .projected = @intCast(shape.projected),
             .logits = if (rows == 1) text.unpadded_vocab_size else 0,
         });
-        const groups = if (experts.ordered_dot or (rows > 1 and groupedPrefillEnabled())) try experts.groupElements() else 0;
+        const groups = if (experts.ordered_dot or rows > 1) try experts.groupElements() else 0;
         const attention_plan = try attention.RequestWorkspace.Plan.init(text, rows, max_tokens, reduction_rows);
         return .{
             .rows = rows,
@@ -1016,7 +1028,14 @@ pub const Request = struct {
     }
 };
 
+/// Largest logit difference the released-checkpoint test accepts between
+/// prefill chunkings under the serving matrix schedules (measured on an M4
+/// Max: 0.49 between row-at-a-time and one 16-row chunk, 1.27 between
+/// 64-row and 256-row chunks of 273 tokens; same winners).
+const serving_batch_logit_tolerance: f32 = 2.0;
+
 test "Inkling Metal resident decoder runs the released text checkpoint" {
+    try built_architectures.skipUnless(.inkling2);
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const dir = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_METAL_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -1097,12 +1116,17 @@ test "Inkling Metal resident decoder runs the released text checkpoint" {
         try std.testing.expect(std.math.isFinite(actual));
         max_delta = @max(max_delta, @abs(expected - actual));
     }
-    try std.testing.expectEqualSlices(f32, reference, candidate);
+    // The untuned schedule is batch invariant. Serving's matrix schedules
+    // order a batch's reductions by tile, so only the winner and a bounded
+    // logit difference carry over from row-at-a-time decoding.
+    const batch_invariant = !decoder.layers[0].experts.tuned_packed;
+    try std.testing.expect(decoder.layers[0].experts.tuned_packed == metal.appleSimdgroupDeviceDefault());
+    if (batch_invariant) try std.testing.expectEqualSlices(f32, reference, candidate) else try std.testing.expect(max_delta < serving_batch_logit_tolerance);
     std.debug.print("Inkling Metal prefill rows={d} serial_ms={d:.3} batched_ms={d:.3} peak_id={d} max_logit_delta={d:.5}\n", .{
         prefix.len, @as(f64, @floatFromInt(serial_ns)) / 1e6, @as(f64, @floatFromInt(batch_ns)) / 1e6, argmax(candidate), max_delta,
     });
 
-    if (groupedPrefillEnabled()) {
+    {
         const reference_rows = 64;
         const tail_rows = 17;
         var tokens: [grouped_prefill_chunk_rows + tail_rows]i32 = undefined;
@@ -1140,7 +1164,10 @@ test "Inkling Metal resident decoder runs the released text checkpoint" {
         const elapsed = time.monotonicNs() - started;
         const grouped = try large.step(last);
         try std.testing.expectEqual(argmax(baseline_logits), argmax(grouped));
-        try std.testing.expectEqualSlices(f32, baseline_logits, grouped);
+        var grouped_delta: f32 = 0;
+        for (baseline_logits, grouped) |expected, actual| grouped_delta = @max(grouped_delta, @abs(expected - actual));
+        std.debug.print("Inkling Metal grouped prefill max_logit_delta={d:.5}\n", .{grouped_delta});
+        if (batch_invariant) try std.testing.expectEqualSlices(f32, baseline_logits, grouped) else try std.testing.expect(grouped_delta < serving_batch_logit_tolerance);
         try std.testing.expectEqual(tokens.len + 1, large.state.sequence.committed_tokens);
         std.debug.print("Inkling Metal grouped prefill rows={d} default_ms={d:.3} grouped_ms={d:.3} next={d}\n", .{
             tokens.len, @as(f64, @floatFromInt(baseline_ns)) / 1e6, @as(f64, @floatFromInt(elapsed)) / 1e6, argmax(grouped),
@@ -1285,6 +1312,7 @@ test "Inkling Metal resident decoder runs the released text checkpoint" {
 }
 
 test "Inkling Metal resident decoder executes the full visit schedule on a synthetic checkpoint" {
+    try built_architectures.skipUnless(.inkling2);
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
@@ -1558,8 +1586,10 @@ test "Inkling Metal resident decoder executes the full visit schedule on a synth
     }));
     const after_fused = metal.runtimeMemorySnapshot(runtime);
     try std.testing.expectEqual(before_fused.frame_submit_count + 1, after_fused.frame_submit_count);
-    try std.testing.expectEqual(@as(u64, 1), after_fused.last_frame_planned_compute_scope_count);
-    try std.testing.expectEqual(@as(u64, 1), after_fused.last_frame_blit_encoder_count);
+    // The frame's one small device copy is a compute dispatch in a scope of
+    // its own rather than a blit encoder.
+    try std.testing.expectEqual(@as(u64, 2), after_fused.last_frame_planned_compute_scope_count);
+    try std.testing.expectEqual(@as(u64, 0), after_fused.last_frame_blit_encoder_count);
     try std.testing.expect(after_fused.last_frame_compute_encoder_count < 12);
     try std.testing.expectEqual(@as(usize, 2), fused.state.sequence.committed_tokens);
     fused.releasePrefill();
@@ -1578,7 +1608,7 @@ test "Inkling Metal resident decoder executes the full visit schedule on a synth
     try std.testing.expectEqual(try tail_plan.prefillWorkspaceBytes(), tail_request.prefillWorkspaceBytes());
     try std.testing.expectEqual(buffers_before_tail, @import("../backends/metal_tensor.zig").memoryStatsSnapshot().device_owned_buffers_created);
     try std.testing.expectEqual(@as(usize, 5), tail_request.state.sequence.committed_tokens);
-    if (groupedPrefillEnabled()) {
+    {
         var group_request: Request = undefined;
         const grouped_plan = (try RequestPlan.initPrefill(&model, 129, 16)).withDeviceSelection();
         try group_request.initWithPlan(a, &model, grouped_plan);
@@ -1648,10 +1678,12 @@ test "Inkling Metal resident decoder executes the full visit schedule on a synth
 }
 
 test {
+    try built_architectures.skipUnless(.inkling2);
     _ = @import("inkling2_gguf.zig");
 }
 
 test "Inkling Metal catalog prefill benchmark" {
+    try built_architectures.skipUnless(.inkling2);
     const platform = @import("antfly_platform");
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const gguf_path = platform.env.getenv("ANTFLY_INKLING2_BENCHMARK_GGUF");
@@ -1745,3 +1777,5 @@ test "Inkling Metal catalog prefill benchmark" {
         try std.testing.expectEqual([_]u32{ 82049, 200010, 200006 }, .{ next, second, third });
     }
 }
+
+const built_architectures = @import("built.zig");

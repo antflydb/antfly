@@ -295,6 +295,16 @@ fn one(cb: *const @import("../ops/ops.zig").ComputeBackend, a: Allocator, config
 
 const Backend = enum { native, metal, cuda };
 
+/// The CPU comparison is exact FP32: open the CUDA session without the F16
+/// tensor-core attention and TF32 projections F32 boundary models default
+/// to, which move near-tie record decisions.
+fn exactF32CudaSession(a: Allocator, directory: []const u8) !@import("../backends/session.zig").Session {
+    const weights = @import("../models/cuda_weights.zig");
+    weights.test_exact_f32_gliner_boundary = true;
+    defer weights.test_exact_f32_gliner_boundary = false;
+    return factory.createGlinerCudaSessionWithPrecision(a, directory, .fp32);
+}
+
 fn runBackend(comptime backend: Backend, directory: []const u8, corpus: *const Corpus) !*Captures {
     const on_device = backend != .native;
     const a = std.testing.allocator;
@@ -314,7 +324,7 @@ fn runBackend(comptime backend: Backend, directory: []const u8, corpus: *const C
     const session = switch (backend) {
         .native => try factory.createNativeSession(a, directory),
         .metal => try factory.createMetalSession(a, directory),
-        .cuda => try factory.createCudaSession(a, directory),
+        .cuda => try exactF32CudaSession(a, directory),
     };
     defer session.close();
     const identity = try factory.getGlinerBoundaryIdentity(session);
@@ -349,7 +359,10 @@ fn runBackend(comptime backend: Backend, directory: []const u8, corpus: *const C
             const baseline = captures.budget.live;
             progress = .{ .cancel_after = 1 };
             try expectFailed(error.Cancelled, one(&managed.backend, output, &config, tokenizer.tokenizer(), identity, case, controlled, &progress, 256));
-            try std.testing.expectEqual(@as(usize, 1), progress.windows);
+            // Windows run in groups (`window_batch_size`), so the first
+            // completed-window cut follows the whole group: all three here,
+            // and cancellation still precedes the merge.
+            try std.testing.expectEqual(@as(usize, 3), progress.windows);
             try std.testing.expectEqual(@as(usize, 0), progress.merges);
             try std.testing.expectEqual(baseline, captures.budget.live);
             progress = .{};
@@ -725,6 +738,7 @@ fn sameSample(a: pipeline.Sample, b: pipeline.Sample) bool {
 }
 
 test "gliner boundary learned multi window comparator retains multiplicity and confidence bounds" {
+    try built_architectures.skipUnless(.gliner);
     var first = pipeline.Value{ .text = "Ada", .confidence = 0.8, .source = .{ .start = 0, .end = 3, .unit = .utf16_codeunits, .byte_start = 0, .byte_end = 3 }, .token_span = null };
     var nearby = first;
     nearby.confidence += 4e-4;
@@ -745,6 +759,7 @@ test "gliner boundary learned multi window comparator retains multiplicity and c
 }
 
 test "gliner boundary learned multi window fixed source profiles plan original endpoints with Unicode overlap" {
+    try built_architectures.skipUnless(.gliner);
     const corpus = try Corpus.create(std.testing.allocator);
     defer corpus.destroy();
     for (corpus.cases) |case| {
@@ -758,6 +773,7 @@ test "gliner boundary learned multi window fixed source profiles plan original e
 }
 
 test "gliner boundary learned multi window native pinned small task ownership and retry" {
+    try built_architectures.skipUnless(.gliner);
     const directory = platform.env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     const corpus = try Corpus.create(std.testing.allocator);
     defer corpus.destroy();
@@ -767,12 +783,14 @@ test "gliner boundary learned multi window native pinned small task ownership an
 }
 
 test "gliner boundary learned multi window Metal pinned small semantic task parity and retry" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const directory = platform.env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     try compareDevice(.metal, directory);
 }
 
 test "gliner boundary learned multi window CUDA pinned small semantic task parity and retry" {
+    try built_architectures.skipUnless(.gliner);
     try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
     const directory = platform.env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse {
         if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return error.RequiredCudaModelUnavailable;
@@ -795,8 +813,15 @@ fn compareDevice(comptime backend: Backend, directory: []const u8) !void {
         try validateCase(std.testing.allocator, case, cpu);
         try validateCase(std.testing.allocator, case, gpu);
         try std.testing.expectEqual(cpu.prompt_tokens, gpu.prompt_tokens);
-        try std.testing.expectEqual(cpu.attention_work_items, gpu.attention_work_items);
+        // CUDA groups classification windows into one padded forward pass;
+        // the CPU runs them serially, so only same-grouping work is equal.
+        if (backend == .cuda and case.compiled.schema.classifications.len != 0)
+            try std.testing.expect(gpu.attention_work_items >= cpu.attention_work_items)
+        else
+            try std.testing.expectEqual(cpu.attention_work_items, gpu.attention_work_items);
         try std.testing.expect(std.meta.eql(cpu.descriptor, gpu.descriptor));
         try std.testing.expect(sameSample(cpu.sample, gpu.sample));
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

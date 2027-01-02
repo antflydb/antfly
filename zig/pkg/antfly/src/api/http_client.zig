@@ -9046,7 +9046,7 @@ fn consumerTests() type {
         test "api http client round-trips public status and internal capability routes" {
             const std_http_executor = @import("../raft/transport/std_http_executor.zig");
             const http_test_runtime = @import("http_test_runtime.zig");
-            const http_server = @import("http_server.zig");
+            const http_server = @import("antfly_source_root").antfly_sources.http_server;
             const metadata_api = @import("../metadata/api.zig");
 
             const FakeSource = struct {
@@ -9097,7 +9097,7 @@ fn consumerTests() type {
         test "api http client round-trips shard median key route" {
             const std_http_executor = @import("../raft/transport/std_http_executor.zig");
             const http_test_runtime = @import("http_test_runtime.zig");
-            const http_server = @import("http_server.zig");
+            const http_server = @import("antfly_source_root").antfly_sources.http_server;
             const metadata_api = @import("../metadata/api.zig");
 
             const FakeSource = struct {
@@ -9172,7 +9172,7 @@ fn consumerTests() type {
         }
 
         test "api http client round-trips public table management routes" {
-            const http_server = @import("http_server.zig");
+            const http_server = @import("antfly_source_root").antfly_sources.http_server;
             const std_http_executor = @import("../raft/transport/std_http_executor.zig");
             const http_test_runtime = @import("http_test_runtime.zig");
             const metadata_api = @import("../metadata/api.zig");
@@ -9445,7 +9445,7 @@ fn consumerTests() type {
         }
 
         test "api http client round-trips public transaction commit route" {
-            const http_server = @import("http_server.zig");
+            const http_server = @import("antfly_source_root").antfly_sources.http_server;
             const std_http_executor = @import("../raft/transport/std_http_executor.zig");
             const http_test_runtime = @import("http_test_runtime.zig");
             const metadata_api = @import("../metadata/api.zig");
@@ -9544,7 +9544,7 @@ fn consumerTests() type {
         }
 
         test "api http client round-trips long-lived public transaction session routes" {
-            const http_server = @import("http_server.zig");
+            const http_server = @import("antfly_source_root").antfly_sources.http_server;
             const std_http_executor = @import("../raft/transport/std_http_executor.zig");
             const http_test_runtime = @import("http_test_runtime.zig");
             const metadata_api = @import("../metadata/api.zig");
@@ -9724,7 +9724,7 @@ fn consumerTests() type {
         test "api http client maps group txn resolve decision conflicts" {
             const std_http_executor = @import("../raft/transport/std_http_executor.zig");
             const http_test_runtime = @import("http_test_runtime.zig");
-            const http_server = @import("http_server.zig");
+            const http_server = @import("antfly_source_root").antfly_sources.http_server;
             const metadata_api = @import("../metadata/api.zig");
 
             const FakeSource = struct {
@@ -11512,7 +11512,7 @@ test "source scope retirement client preserves owned exact recovery and refuses 
 }
 
 test "distributed txn producer HTTP preserves native origin and coordinator roles" {
-    const http_server = @import("http_server.zig");
+    const http_server = @import("antfly_source_root").antfly_sources.http_server;
     const http_test_runtime = @import("http_test_runtime.zig");
     const std_http_executor = @import("../raft/transport/std_http_executor.zig");
     const bound_writes = @import("antfly_local_sources").api_local_table_writes;

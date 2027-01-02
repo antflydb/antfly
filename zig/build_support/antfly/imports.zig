@@ -246,12 +246,18 @@ pub const AntflyRootImports = struct {
         .{ .name = "structlog", .field = "structlog" },
     };
 
+    fn configureCoordinators(mod: *std.Build.Module) void {
+        inline for (.{ "antfly_restore", "antfly_backup", "antfly_query_coordinator" }) |name|
+            mod.addImport(name, mod.owner.modules.get(name).?);
+    }
+
     pub fn configure(self: @This(), b: *std.Build, mod: *std.Build.Module, link_libc: bool) void {
         // The public/test facade exposes the whole implementation. Production
         // archives use the owner constructors below to keep caches independent.
         self.configureBase(mod, link_libc);
         mod.addImport("antfly_inference_host", self.inference_host);
         mod.addImport("antfly_inference_engine", self.inference_engine);
+        configureCoordinators(mod);
         self.configureServerContracts(mod);
         mod.addImport("antfly_build_capabilities", self.build_capabilities);
         inline for (import_table) |entry| mod.addImport(entry.name, @field(self, entry.field));
@@ -418,6 +424,7 @@ pub const AntflyRootImports = struct {
 
     pub fn configureStorage(self: @This(), b: *std.Build, mod: *std.Build.Module, link_libc: bool) void {
         self.configureStorageDependencies(b, mod, link_libc);
+        mod.addImport("antfly_query_coordinator", mod.owner.modules.get("antfly_query_coordinator").?);
         mod.addImport("antfly_build_capabilities", self.build_capabilities);
     }
 
@@ -458,6 +465,7 @@ pub const AntflyRootImports = struct {
 
     pub fn configureApi(self: @This(), mod: *std.Build.Module, link_libc: bool) void {
         self.configureDatabase(mod, link_libc);
+        configureCoordinators(mod);
         self.configureServerContracts(mod);
         inline for (api_imports) |field| self.addImport(mod, field);
         inline for (object_runtime_imports) |field| self.addImport(mod, field);
@@ -483,6 +491,7 @@ pub const AntflyRootImports = struct {
         mod.addImport("antfly_inference_host", self.inference_host);
         mod.addImport("antfly_inference_engine", self.inference_engine);
         self.configureStorageDependencies(b, mod, true);
+        configureCoordinators(mod);
         inline for (api_imports) |field| self.addImport(mod, field);
         mod.addImport("antfly_openapi_specs", self.embedded_openapi);
     }

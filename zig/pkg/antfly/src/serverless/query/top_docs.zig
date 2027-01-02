@@ -57,6 +57,75 @@ pub const TopDocs = struct {
     }
 };
 
+// Unlike borrowed TopDocs, this owns at most k IDs and deduplicates multiple
+// projections of one document, retaining its best exact distance across steps.
+pub const OwnedTopDocs = struct {
+    rows: std.ArrayList(Doc) = .empty,
+    positions: std.StringHashMapUnmanaged(usize) = .empty,
+    capacity: usize,
+    bytes: usize = 0,
+    max_id_bytes: usize,
+    pub fn deinit(self: *@This(), a: std.mem.Allocator) void {
+        for (self.rows.items) |row| a.free(row.doc_id);
+        self.rows.deinit(a);
+        self.positions.deinit(a);
+    }
+    fn swap(self: *@This(), l: usize, r: usize) void {
+        std.mem.swap(Doc, &self.rows.items[l], &self.rows.items[r]);
+        self.positions.getPtr(self.rows.items[l].doc_id).?.* = l;
+        self.positions.getPtr(self.rows.items[r].doc_id).?.* = r;
+    }
+    fn down(self: *@This(), start: usize) void {
+        var i = start;
+        while (i * 2 + 1 < self.rows.items.len) {
+            var child = i * 2 + 1;
+            if (child + 1 < self.rows.items.len and TopDocs.better({}, self.rows.items[child], self.rows.items[child + 1])) child += 1;
+            if (!TopDocs.better({}, self.rows.items[i], self.rows.items[child])) break;
+            self.swap(i, child);
+            i = child;
+        }
+    }
+    pub fn add(self: *@This(), a: std.mem.Allocator, value: Doc) !void {
+        if (self.capacity == 0) return;
+        if (self.positions.get(value.doc_id)) |i| {
+            if (TopDocs.better({}, value, self.rows.items[i])) {
+                self.rows.items[i].score = value.score;
+                self.rows.items[i].distance = value.distance;
+                self.down(i);
+            }
+            return;
+        }
+        const full = self.rows.items.len == self.capacity;
+        if (full and !TopDocs.better({}, value, self.rows.items[0])) return;
+        const removed = if (full) self.rows.items[0].doc_id.len else 0;
+        if (value.doc_id.len > self.max_id_bytes - (self.bytes - removed)) return error.ExactScanStateTooLarge;
+        try self.positions.ensureUnusedCapacity(a, 1);
+        if (!full) try self.rows.ensureUnusedCapacity(a, 1);
+        const id = try a.dupe(u8, value.doc_id);
+        const row = Doc{ .doc_id = id, .score = value.score, .distance = value.distance };
+        if (full) {
+            const old = self.rows.items[0];
+            _ = self.positions.remove(old.doc_id);
+            self.bytes -= old.doc_id.len;
+            a.free(old.doc_id);
+            self.rows.items[0] = row;
+            self.positions.putAssumeCapacity(id, 0);
+            self.down(0);
+        } else {
+            var i = self.rows.items.len;
+            self.rows.appendAssumeCapacity(row);
+            self.positions.putAssumeCapacity(id, i);
+            while (i > 0) {
+                const parent = (i - 1) / 2;
+                if (!TopDocs.better({}, self.rows.items[parent], self.rows.items[i])) break;
+                self.swap(parent, i);
+                i = parent;
+            }
+        }
+        self.bytes += id.len;
+    }
+};
+
 test "serverless bounded ranking matches exhaustive order across ties, offsets and input order" {
     const a = std.testing.allocator;
     var ids: [513][8]u8 = undefined;

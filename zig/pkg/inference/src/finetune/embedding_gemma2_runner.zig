@@ -18,6 +18,7 @@
 const std = @import("std");
 const job = @import("embedding_gemma2_job.zig");
 const data = @import("embedding_gemma2_data.zig");
+const parallel = @import("../ops/cuda/data_parallel.zig");
 const batch_mod = @import("embedding_gemma2_batch.zig");
 const training = @import("embedding_gemma2_training.zig");
 const model = @import("../models/embedding_gemma2.zig");
@@ -41,6 +42,8 @@ pub const Options = struct {
     pause_requested: ?*const fn (?*anyopaque) bool = null,
 };
 pub const Result = struct {
+    qat: ?@import("qat_codec.zig").Schedule = null,
+    qat_updates: u64 = 0,
     optimizer_steps: u64,
     total_steps: u64,
     paused: bool,
@@ -155,6 +158,7 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
     const dataset_digest = std.fmt.bytesToHex(dataset.manifest_sha256, .lower);
     const steps_per_epoch = try std.math.divCeil(u64, manifest.train_records, c.logical_batch_size);
     const total_steps = try std.math.mul(u64, steps_per_epoch, c.epochs);
+    if (c.qat) |schedule| try schedule.check(total_steps);
     if (options.dry_run) {
         try event(io, .{ .event = "admission", .estimate = estimate, .job_fingerprint = &fingerprint, .total_steps = total_steps });
         return .{ .optimizer_steps = 0, .total_steps = total_steps, .paused = false, .tracked_peak_device_bytes = 0, .tracked_peak_host_bytes = budget.peak + external_host_reserve };
@@ -164,22 +168,38 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
     // still emits it through the shared runner used for those dry runs.
     if (comptime !@import("build_options").enable_cuda) return error.CudaTrainingBuildRequired;
     try event(io, .{ .event = "identity", .job_fingerprint = &fingerprint, .base_weight_sha256 = job.base_weight_sha256, .prepared_manifest_sha256 = &dataset_digest, .total_steps = total_steps, .precision = "bf16", .attention = job.attention_implementation, .compute_profile = job.compute_profile, .padding_policy = job.padding_policy, .rank = c.lora.rank, .alpha = c.lora.alpha, .seed = c.seed, .logical_batch_size = c.logical_batch_size, .microbatch_size = c.microbatch_size, .query_max_tokens = c.query_max_tokens, .document_max_tokens = c.document_max_tokens, .max_negatives = c.max_negatives });
-    if (std.Io.Dir.cwd().access(io, c.output_dir, .{})) |_| return error.TrainingOutputAlreadyExists else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
+    const world = try parallel.World.load();
+    if (world.rank == 0) {
+        if (std.Io.Dir.cwd().access(io, c.output_dir, .{})) |_| return error.TrainingOutputAlreadyExists else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        if (std.fs.path.dirname(c.output_dir)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
+        try std.Io.Dir.cwd().createDir(io, c.output_dir, .default_dir);
     }
-    if (std.fs.path.dirname(c.output_dir)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
-    try std.Io.Dir.cwd().createDir(io, c.output_dir, .default_dir);
     // An exclusive directory is retained on failure for diagnostics; durable
     // checkpoints always publish into unique completed-step subdirectories.
     var compute = try cuda.CudaCompute.initWithDeviceMemoryLimit(a, @intCast(c.max_device_bytes - 512 * 1024 * 1024));
     defer compute.deinit();
+    var group = try parallel.Group.init(world, compute.ctx.stream);
+    defer if (group) |*active| active.deinit();
     compute.capability_profile = .embedding_gemma2;
     compute.resident_training_cache = true;
     try loadTextWeights(a, &compute, c.model_dir);
-    const limits = @import("embedding_gemma2_cuda.zig").Limits{ .max_device_bytes = @intCast(c.max_device_bytes), .max_host_bytes = @intCast(c.max_host_bytes), .resident_base_bytes = compute.ctx.device_allocations.snapshot().live };
+    const limits = @import("embedding_gemma2_cuda.zig").Limits{ .max_device_bytes = @intCast(c.max_device_bytes), .max_host_bytes = @intCast(c.max_host_bytes), .resident_base_bytes = compute.ctx.device_allocations.snapshot().live + try job.qatBytes(c) };
     var adapters = try session.ResidentAdapterState.init(a, &compute, config, train_plan, c.microbatch_size, @max(c.query_max_tokens, c.document_max_tokens), limits, c.seed);
     defer adapters.deinit();
+    const qat_cuda = @import("qat_cuda.zig");
+    var qat_arena = std.heap.ArenaAllocator.init(a);
+    defer qat_arena.deinit();
+    var names: [@import("embedding_gemma2_adapter_state.zig").adapter_count][]const u8 = undefined;
+    var matrices = if (c.qat != null) try adapters.qatMatrices(qat_arena.allocator(), c.lora.alpha, &names) else undefined;
+    if (c.qat) |schedule| {
+        for (&matrices) |*m| m.format = schedule.format;
+    }
+    var simulation = if (c.qat != null) try qat_cuda.Resident.init(a, &compute.ctx, &matrices) else null;
+    defer if (simulation) |*resident| resident.deinit(a);
+    const objective_plan = try graph.regions.retrieval(a, true);
     var encoder = try encoder_mod.Encoder.init(a, &compute, config, train_plan, &adapters, limits);
     defer encoder.deinit();
     const train_indices = try a.alloc(u64, @intCast(manifest.train_records));
@@ -195,6 +215,7 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
     defer a.free(order);
     var epoch: u64 = 0;
     var cursor: usize = 0;
+    var restored_digest: ?[64]u8 = null;
     if (options.resume_from) |resume_path| {
         var specs_arena = std.heap.ArenaAllocator.init(a);
         defer specs_arena.deinit();
@@ -207,8 +228,16 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
             loaded.state.optimizer_step != loaded.state.epoch * steps_per_epoch +
                 (try std.math.divCeil(u64, loaded.state.cursor, c.logical_batch_size))) return error.InvalidTrainingResumeCursor;
         try adapters.restore(&loaded);
+        restored_digest = loaded.tensor_file_sha256;
         epoch = loaded.state.epoch;
         cursor = @intCast(loaded.state.cursor);
+    }
+    if (group) |*active| {
+        var identity_hash = std.crypto.hash.sha2.Sha256.init(.{});
+        identity_hash.update(&fingerprint);
+        if (restored_digest) |digest| identity_hash.update(&digest);
+        identity_hash.update(std.mem.asBytes(&adapters.optimizer_step));
+        try active.agree(&compute.ctx, identity_hash.finalResult());
     }
     var invocation_steps: u64 = 0;
     var paused = false;
@@ -217,14 +246,10 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
         job.shuffleEpoch(order, c.seed, epoch);
         while (cursor < order.len) {
             if (control) |value| try value.check();
-            if (options.pause_requested) |requested| if (requested(options.pause_context)) {
-                paused = true;
-                break;
-            };
-            if (options.stop_after_steps) |stop| if (invocation_steps >= stop) {
-                paused = true;
-                break;
-            };
+            const requested = (if (options.pause_requested) |callback| callback(options.pause_context) else false) or
+                (if (options.stop_after_steps) |stop| invocation_steps >= stop else false);
+            paused = if (group) |*active| try active.pause(&compute.ctx, requested) else requested;
+            if (paused) break;
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             const ba = arena.allocator();
@@ -242,13 +267,28 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
             defer objective.deinit();
             try compute.synchronizeEmbeddingGemma2Training();
             const started = clock.monotonicNs();
+            if (simulation) |*resident| {
+                if (c.qat.?.active(adapters.optimizer_step)) {
+                    try refreshFactors(&adapters, &matrices);
+                    try resident.refresh(&matrices);
+                    adapters.merged_weights = resident.weights;
+                }
+            }
             try adapters.beginLogicalBatch(adapters.optimizer_step, adapters.microbatch_step);
             errdefer adapters.abortLogicalBatch();
-            try capture(ba, &encoder, &objective, batch.queries, c.query_max_tokens, c.microbatch_size, true, control);
-            try capture(ba, &encoder, &objective, candidates, c.document_max_tokens, c.microbatch_size, false, control);
-            const loss = try objective.evaluate();
-            try replay(ba, &encoder, &objective, batch.queries, c.query_max_tokens, c.microbatch_size, true, control);
-            try replay(ba, &encoder, &objective, candidates, c.document_max_tokens, c.microbatch_size, false, control);
+            var region = ObjectiveRegion{
+                .program = &objective_plan,
+                .a = ba,
+                .world = world,
+                .group = if (group) |*active| active else null,
+                .encoder = &encoder,
+                .objective = &objective,
+                .sets = .{ batch.queries, candidates },
+                .limits = .{ c.query_max_tokens, c.document_max_tokens },
+                .micro = c.microbatch_size,
+                .control = control,
+            };
+            const loss = try graph.jointVjp(&region, region.sets.len);
             const lr = try job.learningRate(c, adapters.optimizer_step, total_steps);
             _ = try adapters.commitLogicalBatch(.{ .learning_rate = lr, .beta1 = c.optimizer.beta1, .beta2 = c.optimizer.beta2, .epsilon = c.optimizer.epsilon, .weight_decay = c.optimizer.weight_decay, .max_grad_norm = c.optimizer.max_grad_norm }, loss, control);
             try compute.synchronizeEmbeddingGemma2Training();
@@ -261,16 +301,26 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
             }
             try event(io, .{ .event = "step", .step = adapters.optimizer_step - 1, .loss = loss, .learning_rate = lr, .step_ms = elapsed_ms, .queries = batch.queries.len, .candidates = candidates.len, .tracked_device_bytes = compute.ctx.device_allocations.snapshot().live });
             if (adapters.optimizer_step % c.checkpoint_every_steps == 0) {
-                try save(a, c, &adapters, epoch, cursor, total_steps, &fingerprint, &dataset_digest, manifest.preprocessing_sha256, control);
+                if (group) |*active| try active.verifyState(&compute.ctx, adapters.buffers.weights.checkpoint());
+                if (world.rank == 0)
+                    try save(a, c, &adapters, epoch, cursor, total_steps, &fingerprint, &dataset_digest, manifest.preprocessing_sha256, control);
                 last_saved = adapters.optimizer_step;
             }
             if (cursor == 0) break;
         }
         if (paused) break;
     }
-    if (last_saved == null or last_saved.? != adapters.optimizer_step)
-        try save(a, c, &adapters, epoch, cursor, total_steps, &fingerprint, &dataset_digest, manifest.preprocessing_sha256, control);
-    const result = Result{ .optimizer_steps = adapters.optimizer_step, .total_steps = total_steps, .paused = paused, .tracked_peak_device_bytes = compute.ctx.device_allocations.snapshot().peak, .tracked_peak_host_bytes = budget.peak + external_host_reserve };
+    if (last_saved == null or last_saved.? != adapters.optimizer_step) {
+        if (group) |*active| try active.verifyState(&compute.ctx, adapters.buffers.weights.checkpoint());
+        if (world.rank == 0)
+            try save(a, c, &adapters, epoch, cursor, total_steps, &fingerprint, &dataset_digest, manifest.preprocessing_sha256, control);
+    }
+    const result = Result{ .qat = c.qat, .qat_updates = if (c.qat) |schedule| schedule.count(adapters.optimizer_step) else 0, .optimizer_steps = adapters.optimizer_step, .total_steps = total_steps, .paused = paused, .tracked_peak_device_bytes = compute.ctx.device_allocations.snapshot().peak, .tracked_peak_host_bytes = budget.peak + external_host_reserve };
+    if (world.rank != 0) return result;
+    if (simulation) |*resident| {
+        try refreshFactors(&adapters, &matrices);
+        try resident.save(a, io, c.output_dir, &matrices, &names);
+    }
     const report_path = try std.fs.path.join(a, &.{ c.output_dir, "result.json" });
     defer a.free(report_path);
     const report = try std.Io.Dir.cwd().createFile(io, report_path, .{ .exclusive = true });
@@ -284,6 +334,15 @@ pub fn run(backing: std.mem.Allocator, io: std.Io, c: job.Config, options: Optio
     return result;
 }
 
+// Optimizer commits and resume can replace the master allocation.
+fn refreshFactors(adapters: *session.ResidentAdapterState, matrices: []@import("qat_cuda.zig").Matrix) !void {
+    for (matrices, 0..) |*matrix, i| {
+        const pair = try adapters.adapterSlice(i);
+        matrix.a = pair.a_master;
+        matrix.b = pair.b_master;
+    }
+}
+
 fn input(a: std.mem.Allocator, sequences: []const batch_mod.Sequence, maximum: u32) !encoder_mod.PaddedInput {
     var padded = try batch_mod.pad(a, sequences, maximum);
     defer padded.deinit();
@@ -294,32 +353,64 @@ fn input(a: std.mem.Allocator, sequences: []const batch_mod.Sequence, maximum: u
     return .{ .token_ids = ids, .attention_mask = mask, .batch = padded.batch, .sequence = padded.sequence };
 }
 
-fn capture(a: std.mem.Allocator, encoder: *encoder_mod.Encoder, objective: *objective_mod.ResidentObjective, sequences: []const batch_mod.Sequence, maximum: u32, micro: u32, queries: bool, control: ?Control) !void {
-    var start: usize = 0;
-    while (start < sequences.len) {
-        const end = @min(sequences.len, start + micro);
-        const padded = try input(a, sequences[start..end], maximum);
-        defer a.free(padded.token_ids);
-        defer a.free(padded.attention_mask);
-        var output = try encoder.encode(padded, control);
-        defer encoder.releaseOutput(&output);
-        if (queries) try objective.captureQueries(@intCast(start), @intCast(end - start), output.buffer) else try objective.captureCandidates(@intCast(start), @intCast(end - start), output.buffer);
-        start = end;
-    }
-}
+const graph = @import("ml").graph.training;
+const ObjectiveRegion = struct {
+    program: *const objective_mod.Program,
+    a: std.mem.Allocator,
+    world: parallel.World,
+    group: ?*parallel.Group,
+    encoder: *encoder_mod.Encoder,
+    objective: *objective_mod.ResidentObjective,
+    sets: [2][]const batch_mod.Sequence,
+    limits: [2]u32,
+    micro: u32,
+    control: ?Control,
 
-fn replay(a: std.mem.Allocator, encoder: *encoder_mod.Encoder, objective: *objective_mod.ResidentObjective, sequences: []const batch_mod.Sequence, maximum: u32, micro: u32, queries: bool, control: ?Control) !void {
-    var start: usize = 0;
-    while (start < sequences.len) {
-        const end = @min(sequences.len, start + micro);
-        const padded = try input(a, sequences[start..end], maximum);
-        defer a.free(padded.token_ids);
-        defer a.free(padded.attention_mask);
-        const gradient = if (queries) try objective.queryGradient(@intCast(start), @intCast(end - start)) else try objective.candidateGradient(@intCast(start), @intCast(end - start));
-        try encoder.replayBackward(padded, gradient, control);
-        start = end;
+    fn runRows(self: *@This(), i: usize, comptime backward: bool) !void {
+        const queries = i == 0;
+        const sequences = self.sets[i];
+        var schedule = try graph.RowSchedule.init(sequences.len, self.micro);
+        while (schedule.next(self.world)) |span| {
+            const start: u32 = @intCast(span.start);
+            const count: u32 = @intCast(span.end - span.start);
+            if (!span.local) {
+                if (!backward) try self.objective.remoteRows(queries, start, count);
+                continue;
+            }
+            const padded = try input(self.a, sequences[span.start..span.end], self.limits[i]);
+            defer self.a.free(padded.token_ids);
+            defer self.a.free(padded.attention_mask);
+            if (backward) {
+                const gradient = if (queries) try self.objective.queryGradient(start, count) else try self.objective.candidateGradient(start, count);
+                try self.encoder.replayBackward(padded, gradient, self.control);
+            } else {
+                var output = try self.encoder.encode(padded, self.control);
+                defer self.encoder.releaseOutput(&output);
+                if (queries) try self.objective.captureQueries(start, count, output.buffer) else try self.objective.captureCandidates(start, count, output.buffer);
+            }
+        }
     }
-}
+
+    pub fn forward(self: *@This(), i: usize) !void {
+        try self.runRows(i, false);
+    }
+    pub fn join(self: *@This(), comptime op: graph.Reduction) !void {
+        if (op != .sum) @compileError("expected disjoint embeddings");
+        const buffer = self.objective.embeddings;
+        if (self.group) |group| try group.reduce(buffer.ptr, buffer.len / 4, .sum);
+    }
+    pub fn loss(self: *@This()) !f32 {
+        return self.objective.evaluate(self.program);
+    }
+    pub fn vjp(self: *@This(), i: usize) !void {
+        try self.runRows(i, true);
+    }
+    pub fn reduce(self: *@This(), comptime op: graph.Reduction) !void {
+        if (op != .sum) @compileError("joint objective already normalized");
+        const adapters = self.encoder.adapters;
+        if (self.group) |group| try group.reduce(adapters.buffers.current_grad.ptr, @intCast(adapters.layout.total_parameter_elements), .sum);
+    }
+};
 
 pub fn tensorSpecs(a: std.mem.Allocator, layout: @import("embedding_gemma2_adapter_state.zig").Layout) ![]checkpoint.TensorSpec {
     const specs = try a.alloc(checkpoint.TensorSpec, 169 * 6);

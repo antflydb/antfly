@@ -164,6 +164,7 @@ pub fn zspaceMse(a: Allocator, hidden: usize, groups: []const Group, weight: f32
 }
 
 test "feature distillation is z-space MSE with separate word and marker means" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const hidden = 2;
     // Teacher rows (words, then markers): dimension 0 varies, dimension 1 is a
@@ -221,6 +222,7 @@ test "feature distillation is z-space MSE with separate word and marker means" {
 }
 
 test "feature distillation rejects mismatched shapes and bad weights" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const one = [_]f32{ 1, 2 };
     try std.testing.expectError(error.BoundaryDistillationShapeMismatch, zspaceMse(a, 2, &.{.{ .route = .text, .student = &one, .teacher = one[0..1], .valid = &.{true} }}, 1));
@@ -232,3 +234,5 @@ test "feature distillation rejects mismatched shapes and bad weights" {
     try std.testing.expectEqual(@as(f64, 0), empty.value);
     try std.testing.expectEqualSlices(f32, &.{ 0, 0 }, empty.gradients[0]);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

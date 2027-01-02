@@ -20,6 +20,351 @@ starting with L4 and T4. A100 and H100 should be supported by the same portable
 kernel artifacts, then optimized when profiling justifies architecture-specific
 paths.
 
+## Prompt lookup decoding
+
+For copy-heavy text requests, enable prompt lookup in local `generate` or
+`chat` with `--prompt-lookup` or set `GenerationConfig.prompt_lookup = true`.
+The default is off. It needs no draft weights or second KV cache.
+For shared-pipeline comparisons, disable CUDA decode graph replay.
+Apply the same setting to the greedy baseline. Replay can change near-tie
+greedy choices. When the ordinary request selects replay, the decoder
+keeps that route and reports `cuda_graph_replay` instead of proposing.
+
+```sh
+export ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY=off
+export ANTFLY_INFERENCE_JSON_TOKEN_IDS=1
+antfly inference generate "$MODEL_DIR" --prompt-file request.txt \
+  --backend cuda --mode eager --temperature 0 --cache-dtype f16 --max-tokens 128 \
+  --prompt-lookup --speculative-k 8 --speculation-policy auto \
+  --stream --print-token-ids --json-timing lookup.json
+```
+
+The index is private to the request. It holds up to 8,192 continuation
+positions in about 48 KiB and reads token IDs from committed history. It
+matches the longest suffix up to eight tokens, preferring the newest match
+on ties. The proposed continuation ends at the first of the available text,
+the output limit, the backend limit, or `--speculative-k` (1 through 16,
+default 4). The shared CUDA pipeline caps each proposal at eight tokens,
+for at most nine query rows including the pending input. Local generation
+and chat budget for the index, the maximum verification width and all
+logit rows, including a possible host copy on CUDA. Reducing the prefill
+chunk size leaves the verification allowance intact.
+
+The default verifier evaluates the pending token and proposed inputs in
+one causal forward. Dense Gemma 4 keeps [one-query attention](#gemma-4-parity-regressions)
+even when verifying several rows together. The default shared CUDA verifier uses batched row argmax
+with model suppression. If that reduction declines, the decoder reads
+logits from the same forward.
+It keeps the matched KV prefix and publishes the target's first correction
+or, after a full match, its bonus if space remains. Normal per-token
+streaming and stopping rules apply. A miss takes one ordinary step.
+
+- `auto` skips the first decode step for warmup and measures the next
+  two ordinary steps before proposing. It
+  requires a two-token suffix match. After four verification passes it
+  stops proposing if cumulative lookup and verification time per emitted
+  token reaches the ordinary average. Sixteen consecutive misses also
+  turn off lookup for the rest of the request.
+- `force` accepts one-token suffixes and bypasses the cost check. It still
+  checks route support and verifies every proposal.
+- `off` disables lookup even when the flag is present.
+
+The shared native pipeline supports exclusive eager CUDA and CPU text
+requests with greedy selection and full retained paged KV. Sampling,
+penalties, grammar, media, shared execution, prefix caching, checkpoints,
+trimming, and recurrent or compressed target state use ordinary decoding.
+Unqualified Gemma 4 layouts report `target_verification_unavailable`.
+Metal including Gemma 4 A4B remains outside this route. Lookup is mutually
+exclusive with `--draft-model`. Server requests and block diffusion are
+outside this route.
+
+### Qwen4 and Inkling 2 Mini
+
+Both resident CUDA decoders accept the same flag for greedy text. Use
+`--temperature 0 --disable-thinking` with `generate` when comparing visible
+text. Both keep the next prediction pending and reserve space for a bonus.
+Attention matching disables lookup. For example, on the 121 GiB unified
+memory GB10 used below, the 14 GiB default CLI backend budget is too
+small for either checkpoint. The following limits worked on that machine.
+
+```sh
+antfly inference generate "$MODEL_DIR" --prompt-file request.txt \
+  --backend cuda --mode eager --temperature 0 --disable-thinking \
+  --backend-budget-mb 73728 --host-budget-mb 49152 --combined-budget-mb 98304 \
+  --prompt-lookup --speculation-policy auto --max-tokens 64 --stream \
+  --json-timing lookup.json
+```
+
+- Qwen4 uses the default F16 cache. The resident graph checks up to three
+  proposals plus the pending input. It saves the recurrent and convolution
+  state on the device. On rejection it restores that state and the cursor
+  and replays only the accepted inputs. Later writes replace the discarded
+  KV suffix. FP8 cache requests continue with ordinary decoding.
+- Inkling 2 Mini uses the packed greedy head and checks up to seven
+  proposals, limited by the request's append capacity. The target stages
+  convolution history and commits only the accepted KV and history prefix.
+  Verification uses the same packed projections, per-row attention splits
+  and expert router as greedy decode. Batched prefill math can change token
+  choices. Lookup requires SM121, unpenalized text and a total context of
+  at most 8,192 tokens. When lookup is requested, local `generate` and
+  `chat` omit the optional DSpark `mtp.safetensors` from model admission
+  and loading. Omit `--cache-dtype` on this model.
+
+In `speculative` timing JSON, check `draft_source`, `lookup_attempts`,
+`lookup_hits`, `drafted`, `matched`, `accepted`, `verification_passes`,
+`device_verification_passes`, `lookup_ns`, `verification_ns`, and
+`fallback_reason`. Matched counts copied tokens. Accepted also counts
+corrections and bonuses. A zero pass count gives no verification evidence.
+
+### Reproduce the comparison
+
+Run from `zig/pkg/inference` with a ReleaseFast build of the standalone CLI.
+The Linux runner reads peak process RSS through `wait4` and polls NVIDIA
+SMI for per-process GPU memory every 100 ms. It disables graph replay in
+every CUDA process through the shared pipeline setting. The resident decoders
+manage their own graphs. Use `--cache-dtype default` with Inkling.
+Use the same artifact and a quiet GPU for all arms. On large models, the
+benchmark accepts `--backend-budget-mb`, `--host-budget-mb` and
+`--combined-budget-mb` and passes them through to `generate`. Size the
+limits for the resident weights and workspace on the test device.
+
+```sh
+python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
+  "$MODEL_DIR" "$RESULTS_DIR" --trials 3 --tokens 64 --modes k2 k4 k8 auto
+```
+
+The `kN` modes force lookup up to N tokens. Every forced run must verify
+at least one proposal unless `--expect-fallback` is set. An automatic run
+can finish with only misses. The `auto` mode uses the
+default K of four. Set `--auto-k 8` to measure the example configuration.
+Each process runs one streaming request. `summary.json`
+separates generation latency from total time including model load. It
+reports the first visible delta from generation start, decode throughput,
+verification counts, and differences in RSS and sampled GPU memory from
+greedy. RSS includes process and model overhead. Device samples can miss
+short-lived allocations. Inspect individual JSON files for token IDs,
+finish reasons, timings, and policy decisions. The index is populated
+lazily after the first token. Its construction contributes to generation
+time and `lookup_ns` after the first visible delta.
+
+### Resident decoder comparison on GB10
+
+To compare greedy, forced K of 2, 4 and 8, and automatic K of 4 with a
+single resident load, run the following with either `qwen4` or
+`inkling2-mini`. The command checks token IDs, streamed bytes, final text
+and finish reason. Each forced width must run at least one device
+verification pass in every repetition.
+
+```sh
+zig build qualify-resident-decode-build -Dcuda=true -Doptimize=ReleaseFast
+zig-out/bin/qualify-resident-decode lookup qwen4 "$MODEL_DIR" request.txt 64 3
+```
+
+The table shows median decode time in milliseconds for 64 output tokens
+on the benchmark script's `extract` prompt. Each row uses one warmup and
+three measured runs of all modes in the same process. Times exclude prefill
+and model loading. The runs used Nix Zig 0.17.0 ReleaseFast on a shared GB10.
+Requested K is capped by the model as described above.
+
+| Model | Greedy | K2 | K4 | K8 | Auto K4 |
+|---|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B Q4_K_M | 979 | 437 | 366 | 365 | 392 |
+| Inkling 2 Mini NVFP4/MXFP8 | 1,560 | 1,384 | 1,389 | 1,215 | 1,400 |
+
+Both decoders matched greedy token IDs, finish reason, final text and
+streamed bytes on extraction, editing, repeated tool calls, original prose
+and extraction with a longer prefix. The RadixArk Qwen4-35B-A3B NVFP4
+checkpoint passed the same five comparisons with F16 KV. A 256-token
+Inkling story also matched. That story took 6,202 ms to decode with greedy, 6,290 ms with
+automatic lookup and 18,920 ms with forced K8. The automatic policy
+stopped looking after repeated misses. Use the per-request counters to
+check whether lookup helps on a particular workload.
+
+### Checking rejection and rollback on GB10
+
+Run the resident comparison with both `extract` and `prose` from
+`scripts/benchmark_prompt_lookup.py`. Extraction checks long accepted
+prefixes. Prose exercises corrections followed by more decoding, where
+discarded KV or recurrent state can change later tokens. Set `KIND` to
+`qwen4` or `inkling2-mini` and `MODEL_DIR` to its local checkpoint.
+
+```sh
+mkdir -p "$RESULTS_DIR"
+for case in extract prose; do
+  python3 -c 'import sys; from scripts.benchmark_prompt_lookup import PROMPTS; sys.stdout.write(PROMPTS[sys.argv[1]])' "$case" > "$RESULTS_DIR/$case.txt"
+  zig-out/bin/qualify-resident-decode lookup "$KIND" "$MODEL_DIR" "$RESULTS_DIR/$case.txt" 64 1
+done
+```
+
+With upstream `28202b86a4`, all four lookup modes matched greedy IDs,
+finish reason, final text and streamed bytes on both inputs for Qwen4
+NVFP4 and Inkling 2 Mini. Each forced width on prose matched one draft
+token across nine verification passes on Qwen4 and twenty on Inkling.
+Both automatic runs stopped after misses. The extraction runs at K=8
+matched 47 tokens in 16 passes on Qwen4 and 55 in eight passes on Inkling.
+These single runs checked correctness on a shared device.
+
+### Gemma 4 parity regressions
+
+Dense E2B and E4B support lookup on native CPU and CUDA. Dense 12B
+supports it on CUDA. Use eager greedy text generation and F16 paged KV.
+Native CPU defaults to F32, so pass `--cache-dtype f16` to `generate`.
+CPU chat uses the default cache and falls back to ordinary decoding.
+On CUDA, disable graph replay and leave device token handoff enabled.
+
+On GB10 (SM 12.1), the Q4_0 checkpoints with a Q6_K head can verify the
+pending token and up to eight draft tokens in one decoder call. Batched
+projections use the decode quantization and skip prefill weight mirrors.
+Dense projections, including the E2B and E4B per-layer embedding
+projection, keep the single-row reduction schedule. Each KV writer appends
+the suffix once. Each query attends only to its own prefix using the
+ordinary one-query kernel. The head applies token suppression and returns
+the ordered greedy choices in one transfer.
+
+Before reserving speculative KV, the decoder checks each layer's resident
+attention, feed-forward and per-layer input weights. Batching requires
+Q4_0 matrices, a Q6_K head and the qualified GB10 projection settings.
+The E2B and E4B model-wide per-layer input projection stays dense. Shared
+KV layers need no K/V projections, and 12B can reuse K for V where the
+model declares that layout.
+
+Mixed or missing projections, incompatible settings and drafts spanning
+the pending token's page boundary use ordered one-token steps. For example,
+disabling linear DP4A selects different floating-point reductions for one
+row and multiple rows. Before the check, E2B at K=4 first diverged from
+greedy at token 50 with that override. With the check, all 90 verification
+passes used ordered steps and all 256 tokens matched the saved greedy run.
+Set `ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY=0` to force the ordered control.
+Native CPU keeps ordered steps and projects the final hidden rows together.
+A verification pass counts one checked proposal. The timing JSON field
+`cuda_generate.batched_decode_passes` counts the subset that used one
+decoder call. The benchmark flag `--require-batched-verification` checks
+that each active lookup run used at least one batch and returned all
+choices on device. `--require-ordered-verification` requires device
+choices and an explicit zero batch count. The runner records numerical
+overrides in `metadata.json`. Each batch downloads one vector of choices
+in `cuda_generate.argmax_choice_downloads`. Prompt lookup leaves
+`cuda_generate.mtp_verify_commit_choice_downloads` at zero.
+
+CUDA also limits each proposal to the page containing its first draft
+token. Split attention can use the physical KV capacity to choose a
+partition even when the request never replays a graph. A speculative
+write across a page boundary can grow that capacity. Rejecting the
+suffix restores the logical length but leaves the allocation enlarged.
+In a one-query verification run without the page limit, E2B diverged
+at token 157 at K=2, 4 and 8. Running with
+`ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY=0` restored parity
+at all three widths and preserved the greedy baseline. The page limit
+keeps the ordinary capacity policy in effect for both arms.
+
+The original multi-query verifier diverged on GB10. With eager CUDA,
+F16 paged KV and graph replay disabled, Gemma 4
+E2B IT QAT Q4_0 matched greedy for 64 tokens on the prose case. At a
+256-token limit, forced K=2, K=4 and K=8 changed token 105. E4B IT QAT
+Q4_0 also diverged on prose at all three widths. The 12B IT QAT Q4_0
+checkpoint matched greedy on both extraction and prose at 64 tokens
+with K=2 and K=8. Extending prose to 256 tokens changed token 122 from
+43188 to 50921 at K=2, K=4 and K=8. The automatic run stopped after
+16 misses without verifying a proposal.
+
+With the same checkpoints on the native CPU backend and a 24-token limit,
+E2B changed token seven at K=16 in two trials. E4B changed token ten at
+K=4. The new verifier keeps these decisions independent of multi-query
+prefill arithmetic. Model-based speculation has its own eligibility checks.
+
+### Gemma 4 batched verification on GB10
+
+All 36 lookup runs matched greedy token IDs and finish reasons on the
+E2B, E4B and 12B IT QAT Q4_0 GGUF checkpoints. Each model ran 256-token
+prose and 64-token extraction at forced K=2, 4 and 8 and auto K=4.
+The code edit and JSON repetition prompts used a 96-token limit at
+forced K=8 and auto K=4. All six prose and extraction baselines also
+matched greedy outputs saved before batching was added. Auto stopped after
+16 misses on each of the three auto prose runs. The other 33 runs
+exercised batching.
+With the projection checks enabled, 1,112 of 1,206 device verification
+passes ran in batches and 94 used ordered steps. The run recorded 1,112
+row argmax downloads and zero MTP choice downloads. The number of passes
+can vary because auto accounts for verification time.
+
+An earlier batch prototype kept one-query attention but changed E2B
+token 236 and E4B token 67 on prose at all three forced widths.
+The qualified path also keeps the ordinary attention residual and FFN
+slots and the single-row dense projection schedule.
+
+The table reports median decode time in milliseconds for 64-token
+extraction at `fa7e1a5486`, before the projection checks, with
+Nix Zig 0.17.0 ReleaseFast and NVIDIA driver 580.178.04.
+Three trials rotated greedy, ordered K=8 and batched K=8,
+with a fresh process per run. Decode excludes loading and prefill.
+All 27 runs matched the corresponding greedy output. All K=8 extraction
+passes used batches when enabled. The checkpoints copied 55/55, 55/55
+and 56/56 proposed tokens respectively.
+
+| Model | Greedy | Ordered K=8 | Batched K=8 | Speedup vs greedy |
+|---|---:|---:|---:|---:|
+| E2B | 2,277 | 2,044 | 1,210 | 1.88× |
+| E4B | 3,872 | 4,195 | 2,466 | 1.57× |
+| 12B | 3,231 | 3,297 | 3,337 | 0.97× |
+
+These shared-device timings varied with concurrent workloads.
+E2B greedy ranged from 1,241 to 2,343 ms. The 12B greedy range was
+2,911–9,048 ms, so the data show no clear 12B speedup.
+On prose, forced K=8 matched only 12/520, 14/555 and 7/605 draft
+tokens and slowed all three models. Use auto for mixed requests.
+
+### Ordered verification baseline
+
+At `5ee4f56dca` on a shared GB10 using Nix Zig 0.17.0 ReleaseFast and
+the IT QAT Q4_0 GGUF checkpoints, all 36 lookup runs matched the ten greedy baselines
+on token IDs and finish reason. All 26 forced runs verified proposals.
+Auto verified proposals on all five extraction cases and stopped after
+16 misses on each prose case. The 1,044 verification passes included
+1,008 on CUDA, all returning device choices.
+
+Each row below shows one fresh process per mode. Request time includes
+prefill and excludes model loading. The matched counts and lookup times
+use forced K=8 on CUDA and K=16 on CPU. The extraction timings show
+no consistent speedup. Forcing lookup on prose adds work on rejected
+tokens, so prefer auto for mixed requests.
+
+| Backend | Model | Extraction matched / proposed | Extraction greedy / lookup (ms) | Prose matched / proposed | Prose greedy / lookup (ms) |
+|---|---|---:|---:|---:|---:|
+| CUDA | E2B | 55 / 55 | 1,506 / 1,497 | 12 / 520 | 5,440 / 14,294 |
+| CUDA | E4B | 55 / 55 | 2,281 / 2,334 | 14 / 555 | 8,381 / 24,725 |
+| CUDA | 12B | 56 / 56 | 5,638 / 5,685 | 7 / 605 | 18,083 / 59,726 |
+| CPU | E2B | 22 / 22 | 4,592 / 4,562 | 0 / 26 | 5,171 / 8,049 |
+| CPU | E4B | 22 / 22 | 17,063 / 17,182 | 0 / 29 | 17,952 / 24,743 |
+
+### Reproducing the Gemma 4 checks
+
+Run the GB10 CUDA regression with E2B, E4B or 12B and the CPU regression
+with E2B or E4B. Each lookup request must match greedy token IDs and
+finish reason. Every forced width must verify proposals. Repeat with
+`--cases extract` and a 64-token CUDA or 24-token CPU limit to exercise
+long accepted prefixes. Use a separate result directory for each case.
+For the ordered CUDA control, set `ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY=0`
+and replace `--require-batched-verification` with `--require-ordered-verification`.
+The second command checks the E2B regression with the batching switch
+left at its default so the runtime must select ordered steps on its own.
+
+```sh
+python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
+  "$MODEL_DIR" "$RESULTS_DIR" --cases prose --tokens 256 --trials 1 \
+  --backend-budget-mb 49152 --combined-budget-mb 81920 --host-budget-mb 49152 \
+  --modes k2 k4 k8 auto --require-batched-verification
+
+ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_DP4A=0 \
+  python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
+  "$MODEL_DIR" "$RESULTS_DIR/linear-off" --cases prose --tokens 256 --trials 1 \
+  --backend-budget-mb 49152 --combined-budget-mb 81920 --host-budget-mb 49152 \
+  --modes k4 --require-ordered-verification
+
+python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
+  "$MODEL_DIR" "$RESULTS_DIR/native" --backend native --cases prose --tokens 24 \
+  --trials 1 --modes k4 k16 auto
+```
+
 ## Research Basis
 
 The current design is based on:
@@ -201,7 +546,7 @@ Use this layout:
 | `pkg/inference/src/ops/cuda/kernels.zig` | Embedded PTX/fatbin module loading and diagnostics |
 | `pkg/inference/src/ops/cuda/quant.zig` | GGUF format descriptors for CUDA |
 | `pkg/inference/src/ops/cuda/cuda_compute.zig` | `ComputeBackend` implementation |
-| `pkg/inference/src/ops/cuda/families/<family>/` | Model-family dispatch and `State`; Qwen3.5 checkpoints (LightOnOCR, GLiDE) under `families/qwen35/` |
+| `pkg/inference/src/ops/cuda/families/<family>/` | Model-family dispatch and `State`; Qwen3.5 checkpoints (LightOnOCR, Perplexity Decider) under `families/qwen35/` |
 | `pkg/inference/src/ops/cuda/gated_delta_core.zig` | Gated DeltaNet linear-attention core shared by Qwen3.5 models |
 | `pkg/inference/src/ops/cuda/kernels/*.cu` | Developer kernel sources |
 | `pkg/inference/src/ops/cuda/artifacts/*.ptx` | Checked-in portable PTX |
@@ -222,8 +567,7 @@ Build flags:
 
 Use `scripts/regen-cuda-artifacts.sh --check` to verify CUDA artifacts and
 `scripts/regen-cuda-artifacts.sh --write` to update them. Set `NVCC` or
-`CUDA_HOME` for CUDA 13.2.86. For `--all` (the default) and `--sm89`, also set
-`GLINER_NVCC` to the CUDA 13.2.78 compiler for the GLiNER cubins. The script
+`CUDA_HOME` for CUDA 13.2.86. The script
 verifies portable PTX ISA `9.2` and `.target sm_75`, supported SM targets in the
 fatbin, and required CUDA symbols before updating checked-in artifacts. CUDA-enabled CI may verify checked-in artifact freshness, but normal
 CI should not need CUDA.
@@ -249,12 +593,12 @@ Q2/Q3/Q4/Q5/Q6/Q8 families, plus opt-in generated RMSNorm, decode-1x paged
 attention, and flash-prefill attention. `QUANT_KERNEL_COMPILER.md` is the
 authoritative route and evidence inventory.
 
-Use `zig build quant-kernel-codegen -- --check` to verify generated sources and
-manifests, or `zig build quant-kernel-codegen -- --write` after intentionally
-changing the spec. Standalone generated CUDA source files are never direct
-artifact inputs. The canonical `artifacts/inference_cuda_kernels.cu` contains
+Use `zig build tile-kernel-codegen -- --check` to verify generated regions, or
+`zig build tile-kernel-codegen -- --write` after intentionally changing the
+spec. Generated artifacts have no standalone checked-in copies; they render in
+memory. The canonical `artifacts/inference_cuda_kernels.cu` contains
 both benchmark-qualified generated kernels and a compiler-managed region of
-default-off, runtime-wired dev candidates; the manifest records the distinction.
+default-off, runtime-wired dev candidates; the artifact registry records the distinction.
 Promotion requires correctness and sequential benchmark evidence, then CUDA
 13.2 artifact regeneration.
 
@@ -726,12 +1070,12 @@ envelope fails model load instead of selecting host MoE execution.
 The default CUDA A4B load policy is full residency loaded through a bounded
 pinned-host pipeline; an explicit A4B budget flag is unnecessary for the
 qualified model, although the global backend/combined budgets must still
-admit the allocation. `--a4b-load-strategy legacy` is the rollback to the
+admit the allocation. `ANTFLY_A4B_LOAD_STRATEGY=legacy` is the rollback to the
 prior loader. `pipeline` fails closed on pinned-staging/worker/host-allocation
 problems, while `auto` falls back to `legacy` only in those same cases.
 
-`--a4b-prepared-pack` controls whether an offline-built balanced expert pack
-(`antfly-inference-dev a4b-pack`) is used instead of the canonical GGUF. The
+`ANTFLY_A4B_PREPARED_PACK` (auto, off, required) controls whether an offline-built balanced expert pack
+(`antfly-inference-dev gpt pack --model <dir>`) is used instead of the canonical GGUF. The
 default `auto` policy uses `$MODEL/a4b-cuda-pack-v2` when present; an absent
 pack uses the canonical GGUF normally, and a stale, malformed, or
 geometry-mismatched optional pack emits a warning before falling back to the
@@ -742,7 +1086,7 @@ per-shard SHA-256 digests for offline verification.
 
 For rolling workers, clean checkpoint pages remain in the reclaimable kernel
 page cache after a successful full-residency upload. Use
-`--a4b-drop-host-cache-after-load` when host-memory pressure matters more
+`ANTFLY_A4B_DROP_HOST_CACHE_AFTER_LOAD=1` when host-memory pressure matters more
 than replacement-worker admission. Server `startup_strategy: "prefetch"` can
 warm the canonical GGUF or an installed prepared pack without creating a CUDA
 session; this is an operator-controlled cache-warming mechanism, not a
@@ -1531,7 +1875,8 @@ Use `--targets all` to train the four attention projections in each of the
 and traverses all 48 visits in CUDA. A shared adapter receives every tied
 visit's gradient before one AdamW update. The native path uses cuBLASLt
 and resident CUDA kernels for tensor arithmetic, loss, and the optimizer.
-Python is used for offline comparisons and checkpoint materialization.
+The same Zig executable merges the trained adapter into a serving checkpoint.
+Training and merging require no Python packages.
 
 The default `--targets head` mode caches the final BF16 decoder features for
 the supervised tokens and trains only `model.llm.unembed`.
@@ -1542,6 +1887,8 @@ zig build -Dcuda=true -Doptimize=ReleaseFast inference-inkling2-train-cuda
 zig-out/bin/antfly-inference-inkling2-train-cuda \
   "$INKLING2_MODEL_DIR" "$TRAIN_JSONL" "$OUTPUT_DIR" \
   --targets all --eval-dataset "$EVAL_JSONL" --rank 8 --steps 32
+zig-out/bin/antfly-inference-inkling2-train-cuda merge-adapter \
+  "$INKLING2_MODEL_DIR" "$OUTPUT_DIR" "$MERGED_MODEL_DIR"
 zig build -Dcuda=true -Doptimize=ReleaseFast inference-test-cuda-frozen-head-training
 ```
 
@@ -1550,8 +1897,11 @@ supervise. Each update consumes one conversation. The command writes
 PEFT-compatible A and B tensors, the adapter config, and a results
 file to a fresh output directory. It reloads the tensors and verifies
 the loss after export. Both target modes export the unpadded Transformers
-`lm_head`. The native checkpoint materializer in
-`scripts/inkling2/merge_attention_adapter.py` accepts either export.
+`lm_head`. The CUDA merge command accepts either export and verifies the frozen byte ranges before publishing the checkpoint.
+Keep `result.json` with the adapter. Both CUDA training modes record a BLAKE3
+fingerprint of the parsed model configuration and the complete decoder shard.
+CUDA merge requires a matching fingerprint. Older adapters without this field
+must be re-exported from training with the updated trainer.
 Full training accepts up to 2,304 input tokens, excluding the final label.
 
 ### Native Inkling decoder backward qualification
@@ -1876,12 +2226,6 @@ by ClipClap, GLiNER2, and DeBERTa reranker sessions:
   runtime-default-off behind positive per-kernel opt-ins, with per-kernel and
   master disable gates; see `QUANT_KERNEL_COMPILER.md` (Current CUDA State) for
   measured speedups, qualification evidence, and exact gate names
-- an opt-in generated GQA decode-attention candidate specialized for
-  `q_seq_len=1`, `head_dim=256`, and the nullable device-scalar ABI. Enable it
-  with `ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1`; module loading
-  fails closed if the generated symbol is missing. On an NVIDIA L4 it measured
-  modestly faster than the hand-written route with exact token parity; it
-  remains opt-in pending broader model, context-length, and masking coverage.
 - GLiNER-oriented DeBERTa attention/head helper kernels
 
 Required common kernels are loaded eagerly when the CUDA module is loaded. If a
@@ -2122,14 +2466,12 @@ CUDA-present tests:
 
 ## Generated Decode And Continuous Batching
 
-Gemma 4 CUDA decode can opt into the generated head-dimension-256 online
-softmax attention kernel with
-`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1`. The generated Q4_0
-Q8_1 pair/down FFN kernels accept runtime row, input, and output dimensions,
-but the fused Q8_1 precompute route remains experimental because its long-run
-E2B throughput gate is slower than the established FFN route. Enable it with
-`ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE=1`; force it
-off with `ANTFLY_INFERENCE_CUDA_DISABLE_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE=1`.
+The generated serial/split-KV GQA decode-attention route
+(`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE`) and the SM89 split-K
+online decode profile (`ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE`) were deleted
+on 2026-12-29: the generated route gave the same tokens and no gain on GB10
+Gemma 4 E2B/E4B decode through the plan path, and the split-K online route was
+never reached by the plan path.
 
 Server continuous batching is typed configuration and defaults off:
 

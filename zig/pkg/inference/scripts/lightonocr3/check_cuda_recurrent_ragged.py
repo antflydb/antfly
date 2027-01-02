@@ -49,7 +49,7 @@ def launch_fused_decode(gpu, params):
         "cuModuleGetFunction",
         c.byref(function),
         gpu.module,
-        c.c_char_p(b"lighton_decode_fused_p2"),
+        c.c_char_p(b"antfly_gdn_decode_fused_p2"),
     )
     packet = (c.c_void_p * 1)(c.addressof(params))
     gpu.call(
@@ -183,7 +183,7 @@ def main():
                             int(initialized[page]),
                         )
                         gpu.launch(
-                            "lighton_normalize",
+                            "antfly_gdn_normalize",
                             (n * 2 * kh, 1),
                             128,
                             pointer(cv),
@@ -191,7 +191,7 @@ def main():
                             kh,
                         )
                         gpu.launch(
-                            "lighton_recurrent",
+                            "antfly_gdn_recurrent",
                             (4, vh),
                             128,
                             *map(pointer, (cv, bb, aa, alog, dt, state, co)),
@@ -201,7 +201,7 @@ def main():
                             int(initialized[page]),
                         )
                         gpu.launch(
-                            "lighton_gated_norm",
+                            "antfly_gdn_gated_norm",
                             (n * vh, 1),
                             128,
                             *map(pointer, (co, zz, norm, go)),
@@ -241,19 +241,19 @@ def main():
                         if any(n > 1 for n in lengths):
                             packet_launch(
                                 gpu,
-                                "lighton_ragged_prefix_conv",
+                                "antfly_gdn_ragged_prefix_conv",
                                 (2 * kh + vh, total),
                                 params,
                             )
                             packet_launch(
                                 gpu,
-                                "lighton_ragged_recurrent_prefix_only",
+                                "antfly_gdn_ragged_recurrent_prefix_only",
                                 (4, count * vh),
                                 params,
                             )
                             packet_launch(
                                 gpu,
-                                "lighton_ragged_prefix_gated_norm",
+                                "antfly_gdn_ragged_prefix_gated_norm",
                                 (total * vh, 1),
                                 params,
                             )
@@ -266,18 +266,18 @@ def main():
                     else:
                         packet_launch(
                             gpu,
-                            "lighton_ragged_conv_normalize_cached_gates",
+                            "antfly_gdn_ragged_conv_normalize_cached_gates",
                             (2 * kh + vh, total),
                             params,
                         )
                         packet_launch(
                             gpu,
-                            "lighton_ragged_recurrent_shared_qk",
+                            "antfly_gdn_ragged_recurrent_shared_qk",
                             (4, count * vh),
                             params,
                         )
                         gpu.launch(
-                            "lighton_gated_norm",
+                            "antfly_gdn_gated_norm",
                             (total * vh, 1),
                             128,
                             *map(pointer, (group_core, z, norm, out)),

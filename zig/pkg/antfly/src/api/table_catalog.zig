@@ -1280,16 +1280,19 @@ pub const RoutingSession = struct {
         for (snapshot.value.tables, 0..) |table, index| {
             try budget.checkpointIndex(index);
             try table.storage.requireServerPrimaryAvailable();
-            if (self.table_indexes.contains(table.name)) return error.InvalidCatalogProjection;
-            if (self.table_id_indexes.contains(table.table_id)) return error.InvalidCatalogProjection;
-            self.table_indexes.putAssumeCapacity(table.name, index);
-            self.table_id_indexes.putAssumeCapacity(table.table_id, index);
+            const named = self.table_indexes.getOrPutAssumeCapacity(table.name);
+            if (named.found_existing) return error.InvalidCatalogProjection;
+            named.value_ptr.* = index;
+            const numbered = self.table_id_indexes.getOrPutAssumeCapacity(table.table_id);
+            if (numbered.found_existing) return error.InvalidCatalogProjection;
+            numbered.value_ptr.* = index;
         }
         for (snapshot.value.ranges, 0..) |range, index| {
             try budget.checkpointIndex(index);
             if (!self.table_id_indexes.contains(range.table_id)) return error.InvalidCatalogProjection;
-            if (self.group_indexes.contains(range.group_id)) return error.InvalidCatalogProjection;
-            self.group_indexes.putAssumeCapacity(range.group_id, index);
+            const group = self.group_indexes.getOrPutAssumeCapacity(range.group_id);
+            if (group.found_existing) return error.InvalidCatalogProjection;
+            group.value_ptr.* = index;
         }
         // Build every table epoch in O(R log R + T). Scanning and sorting the
         // complete range set once avoids O(T*R) request setup on large
@@ -4285,22 +4288,16 @@ pub const RoutedSpanSnapshot = struct {
         };
     }
 
-    fn fromPlanUntil(
+    /// The plan owns the routes until the final budget check passes.
+    /// Transfer the slice once and leave the plan safe to deinitialize.
+    fn takePlanUntil(
         alloc: std.mem.Allocator,
-        plan: CatalogRoutePlan,
+        plan: *CatalogRoutePlan,
         budget: RoutingBudget,
     ) !RoutedSpanSnapshot {
-        try budget.checkpoint();
-        const routes = try alloc.alloc(CatalogGroupRoute, plan.groups.len);
-        errdefer alloc.free(routes);
-        const group_ids = try alloc.alloc(u64, plan.groups.len);
-        errdefer alloc.free(group_ids);
-        for (plan.groups, routes, group_ids, 0..) |route, *owned_route, *group_id, index| {
-            try budget.checkpointIndex(index);
-            owned_route.* = route;
-            group_id.* = route.group_id;
-        }
-        try budget.checkpoint();
+        const group_ids = try plan.groupIdsAllocUntil(alloc, budget);
+        const routes = plan.groups;
+        plan.groups = &.{};
         return .{
             .routes = routes,
             .group_ids = group_ids,
@@ -4494,7 +4491,7 @@ fn takeSpanSnapshot(alloc: std.mem.Allocator, owned: RouteResult, budget: Routin
     var result = owned;
     defer result.deinit(alloc);
     return switch (result) {
-        .found => |plan| try RoutedSpanSnapshot.fromPlanUntil(alloc, plan, budget),
+        .found => |*plan| try RoutedSpanSnapshot.takePlanUntil(alloc, plan, budget),
         .not_found => blk: {
             try budget.checkpoint();
             const routes = try alloc.alloc(CatalogGroupRoute, 0);
@@ -4570,7 +4567,7 @@ pub fn resolveGroupsForSpanEventuallyUntil(
 
 /// Decode into the caller-owned region, not a temporary Parsed arena. Source
 /// identity and established native floor are checked even through adapters.
-pub fn readGraphPreparation(source: @import("http_server.zig").StatusSource, alloc: std.mem.Allocator, request: @import("../system_catalog/graph_preparation.zig").Source, deadline_ns: ?u64) !@import("../system_catalog/graph_preparation.zig").Prepared {
+pub fn readGraphPreparation(source: @import("status_source.zig").StatusSource, alloc: std.mem.Allocator, request: @import("../system_catalog/graph_preparation.zig").Source, deadline_ns: ?u64) !@import("../system_catalog/graph_preparation.zig").Prepared {
     try request.validate();
     const bytes = try source.systemCatalog(alloc, .{ .setting_admin = true, .deadline_ns = deadline_ns, .deadline_io = if (source.routing) |route| route.io else null }, .{ .sql_graph_preparation_read = request });
     defer alloc.free(bytes);
@@ -4582,18 +4579,18 @@ pub fn readGraphPreparation(source: @import("http_server.zig").StatusSource, all
 }
 fn metadataServiceGraphPreparationRead(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("../system_catalog/graph_preparation.zig").Source, deadline_ns: ?u64) !@import("../system_catalog/graph_preparation.zig").Prepared {
     const svc: *metadata_service.MetadataService = @ptrCast(@alignCast(ptr));
-    return readGraphPreparation(@import("http_server.zig").StatusSource.fromMetadataService(svc), alloc, request, deadline_ns);
+    return readGraphPreparation(@import("status_source.zig").StatusSource.fromMetadataService(svc), alloc, request, deadline_ns);
 }
 fn metadataHttpServiceGraphPreparationRead(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("../system_catalog/graph_preparation.zig").Source, deadline_ns: ?u64) !@import("../system_catalog/graph_preparation.zig").Prepared {
     const svc: *metadata_service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    return readGraphPreparation(@import("http_server.zig").StatusSource.fromMetadataHttpService(svc), alloc, request, deadline_ns);
+    return readGraphPreparation(@import("status_source.zig").StatusSource.fromMetadataHttpService(svc), alloc, request, deadline_ns);
 }
 fn metadataServerGraphPreparationRead(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("../system_catalog/graph_preparation.zig").Source, deadline_ns: ?u64) !@import("../system_catalog/graph_preparation.zig").Prepared {
     const server: *metadata_server.MetadataServer = @ptrCast(@alignCast(ptr));
-    return readGraphPreparation(@import("http_server.zig").StatusSource.fromMetadataHttpService(server.svc), alloc, request, deadline_ns);
+    return readGraphPreparation(@import("status_source.zig").StatusSource.fromMetadataHttpService(server.svc), alloc, request, deadline_ns);
 }
 
-pub fn readSqlRelationBoot(source: @import("http_server.zig").StatusSource, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
+pub fn readSqlRelationBoot(source: @import("status_source.zig").StatusSource, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
     const bytes = try source.systemCatalog(alloc, .{ .setting_admin = true, .deadline_ns = deadline_ns }, .{ .sql_relation_boot_read = query });
     defer alloc.free(bytes);
     var parsed = try record_reader.parseFromSlice(@import("../metadata/sql/relation_lifecycle/boots.zig").Observation, alloc, bytes, .{});
@@ -4602,15 +4599,15 @@ pub fn readSqlRelationBoot(source: @import("http_server.zig").StatusSource, allo
 }
 fn metadataServiceSqlRelationBoot(ptr: *anyopaque, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
     const svc: *metadata_service.MetadataService = @ptrCast(@alignCast(ptr));
-    return readSqlRelationBoot(@import("http_server.zig").StatusSource.fromMetadataService(svc), alloc, query, deadline_ns);
+    return readSqlRelationBoot(@import("status_source.zig").StatusSource.fromMetadataService(svc), alloc, query, deadline_ns);
 }
 fn metadataHttpServiceSqlRelationBoot(ptr: *anyopaque, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
     const svc: *metadata_service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    return readSqlRelationBoot(@import("http_server.zig").StatusSource.fromMetadataHttpService(svc), alloc, query, deadline_ns);
+    return readSqlRelationBoot(@import("status_source.zig").StatusSource.fromMetadataHttpService(svc), alloc, query, deadline_ns);
 }
 fn metadataServerSqlRelationBoot(ptr: *anyopaque, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
     const srv: *metadata_server.MetadataServer = @ptrCast(@alignCast(ptr));
-    return readSqlRelationBoot(@import("http_server.zig").StatusSource.fromMetadataHttpService(srv.svc), alloc, query, deadline_ns);
+    return readSqlRelationBoot(@import("status_source.zig").StatusSource.fromMetadataHttpService(srv.svc), alloc, query, deadline_ns);
 }
 
 fn metadataServiceAdminSnapshotWithBudget(ptr: *anyopaque, budget: RoutingBudget) !metadata_api.AdminSnapshot {
@@ -5476,10 +5473,22 @@ fn consumerTests() type {
                 error.CatalogRoutingSnapshotTimeout,
                 plan.groupIdsAllocUntil(std.testing.allocator, RoutingBudget.init(1)),
             );
+            var owned = plan;
+            owned.groups = try std.testing.allocator.dupe(CatalogGroupRoute, plan.groups);
+            defer owned.deinit(std.testing.allocator);
+            const original = owned.groups.ptr;
             try std.testing.expectError(
                 error.CatalogRoutingSnapshotTimeout,
-                RoutedSpanSnapshot.fromPlanUntil(std.testing.allocator, plan, RoutingBudget.init(1)),
+                RoutedSpanSnapshot.takePlanUntil(std.testing.allocator, &owned, RoutingBudget.init(1)),
             );
+            try std.testing.expectEqual(groups.len, owned.groups.len);
+            try std.testing.expectError(error.OutOfMemory, RoutedSpanSnapshot.takePlanUntil(std.testing.failing_allocator, &owned, .{}));
+            try std.testing.expectEqual(groups.len, owned.groups.len);
+            var span = try RoutedSpanSnapshot.takePlanUntil(std.testing.allocator, &owned, .{});
+            defer span.deinit(std.testing.allocator);
+            try std.testing.expectEqual(0, owned.groups.len);
+            try std.testing.expectEqual(original, span.routes.ptr);
+            for (groups, span.group_ids) |group, id| try std.testing.expectEqual(group.group_id, id);
         }
 
         test "pinned fanout rejects mismatched fence identity" {

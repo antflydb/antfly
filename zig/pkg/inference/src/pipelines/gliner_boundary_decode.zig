@@ -254,6 +254,7 @@ pub const Offsets = shared_text.Offsets;
 pub const OffsetMap = shared_text.OffsetMap;
 
 test "gliner boundary overlap flat solves global score and deterministic ties" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const spans = [_]Candidate{
         .{ .start = 0, .end = 4, .probability = 0.9, .source_index = 0 },
@@ -281,6 +282,7 @@ test "gliner boundary overlap flat solves global score and deterministic ties" {
 }
 
 test "gliner boundary overlap nested rejects crossings but permits containment and repeated surfaces" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const spans = [_]Candidate{
         .{ .start = 0, .end = 4, .probability = 0.9, .source_index = 0 },
@@ -295,6 +297,7 @@ test "gliner boundary overlap nested rejects crossings but permits containment a
 }
 
 test "gliner boundary decode applies temperature abstention and additive count guidance" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const spans = [_]ScoredSpan{
         .{ .start = 0, .end = 1, .logit = 4 },
@@ -314,6 +317,7 @@ test "gliner boundary decode applies temperature abstention and additive count g
 }
 
 test "gliner boundary offsets preserve astral combining and exact utf8 boundaries" {
+    try built_architectures.skipUnless(.gliner);
     var map = try OffsetMap.init(std.testing.allocator, "A😀é中", 64);
     defer map.deinit();
     try std.testing.expectEqual(Offsets{ .start = 1, .end = 2 }, try map.convert(.{ .start = 1, .end = 5 }, .unicode_codepoints));
@@ -333,6 +337,7 @@ test "gliner boundary offsets preserve astral combining and exact utf8 boundarie
 }
 
 test "gliner boundary decoder unwinds allocation failures and cancellation" {
+    try built_architectures.skipUnless(.gliner);
     const Check = struct {
         fn run(a: std.mem.Allocator) !void {
             const input = [_]ScoredSpan{
@@ -354,3 +359,5 @@ test "gliner boundary decoder unwinds allocation failures and cancellation" {
     try std.testing.expectError(error.Cancelled, resolveOverlaps(std.testing.allocator, &.{}, .flat, .{ .control = .{ .check_fn = Check.cancel } }));
     try std.testing.expectError(error.ExtractionCandidateLimitExceeded, decodeQuery(std.testing.allocator, &.{.{ .start = 0, .end = 1, .logit = 0 }}, .{ .limits = .{ .max_candidates = 0 } }));
 }
+
+const built_architectures = @import("../architectures/built.zig");

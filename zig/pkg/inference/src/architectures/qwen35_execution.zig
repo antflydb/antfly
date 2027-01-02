@@ -50,11 +50,12 @@ pub fn resolve(cfg: gpt.Config, compute_major: i32, enabled: bool) Decision {
 pub fn apply(cfg: *gpt.Config, compute_major: i32, enabled: bool) Decision {
     const decision = resolve(cfg.*, compute_major, enabled);
     // Admission and state construction must see the same placement as dispatch.
-    cfg.qwen35_device_only_state = decision.placement == .cuda;
+    cfg.recurrent_device_only_state = decision.placement == .cuda;
     return decision;
 }
 
 test "LightOnOCR3 CUDA recurrent placement supports A100 L4 and GB10 without throughput flags" {
+    try built_architectures.skipUnless(.gpt);
     for ([_][]const u8{ @embedFile("../models/testdata/lightonocr3/config.json"), @embedFile("../models/testdata/lightonocr3/config-4b.json") }) |json| {
         const original = try gpt.parseConfig(std.testing.allocator, json);
         for ([_]i32{ 8, 9, 12, 13 }) |major| {
@@ -62,17 +63,18 @@ test "LightOnOCR3 CUDA recurrent placement supports A100 L4 and GB10 without thr
             const decision = apply(&cfg, major, true);
             try std.testing.expectEqual(.cuda, decision.placement);
             try std.testing.expectEqual(.supported_geometry, decision.reason);
-            try std.testing.expect(cfg.qwen35_device_only_state);
+            try std.testing.expect(cfg.recurrent_device_only_state);
         }
         var cfg = original;
         const disabled = apply(&cfg, 8, false);
         try std.testing.expectEqual(.operator_disabled, disabled.reason);
-        try std.testing.expect(!cfg.qwen35_device_only_state);
+        try std.testing.expect(!cfg.recurrent_device_only_state);
         try std.testing.expectEqual(.unsupported_device, resolve(original, 7, true).reason);
     }
 }
 
 test "LightOnOCR3 CUDA recurrent placement rejects unsupported state geometry before admission" {
+    try built_architectures.skipUnless(.gpt);
     const original = try gpt.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config-4b.json"));
     var cfg = original;
     cfg.qwen35_linear_key_head_dim = 64;
@@ -88,3 +90,5 @@ test "LightOnOCR3 CUDA recurrent placement rejects unsupported state geometry be
     try std.testing.expectEqual(.unsupported_geometry, resolve(cfg, 8, true).reason);
     try std.testing.expectEqual(.unsupported_geometry, resolve(.{}, 8, true).reason);
 }
+
+const built_architectures = @import("built.zig");

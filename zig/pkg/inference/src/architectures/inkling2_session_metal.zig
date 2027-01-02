@@ -84,6 +84,7 @@ fn imageAdmission(prompt: chat.Prompt, chunk_rows: usize, hidden_size: usize) !v
 }
 
 test "Inkling chat frontend accounts for overlapping resident image rows" {
+    try built_architectures.skipUnless(.inkling2);
     const input: chat.Prompt.Image = .{ .bytes = &.{}, .width = 80, .height = 80 };
     var marker = [_]i32{0};
     var separator: [32]i32 = @splat(0);
@@ -117,11 +118,12 @@ pub const Runtime = struct {
         if (manifest.usesGgufWeights()) {
             var source = try @import("inkling2_gguf.zig").Model.open(a, manifest.gguf_path orelse return error.NoModelFileFound);
             defer source.deinit();
-            return loadFrom(a, &source, manifest.gguf_projector_path);
+            return loadFrom(a, &source, manifest.gguf_projector_path, false);
         }
         var source = try checkpoint.Checkpoint.openFiles(a, manifest.config_path orelse return error.NoModelFileFound, manifest.inkling2_shard_path orelse return error.NoModelFileFound);
         defer source.deinit();
-        const session = try loadCheckpoint(a, &source);
+        const session = try loadFrom(a, @as(*const checkpoint.Checkpoint, &source), null, manifest.inkling2_adapter_config_path == null and
+            !@import("inkling2_attention_weights.zig").servingKeepsBf16Attention());
         errdefer session.close();
         const self: *Runtime = @ptrCast(@alignCast(session.ptr));
         if (manifest.inkling2_adapter_config_path) |config| {
@@ -132,10 +134,10 @@ pub const Runtime = struct {
     }
 
     pub fn loadCheckpoint(a: std.mem.Allocator, source: *const checkpoint.Checkpoint) !backends.Session {
-        return loadFrom(a, source, null);
+        return loadFrom(a, source, null, !@import("inkling2_attention_weights.zig").servingKeepsBf16Attention());
     }
 
-    fn loadFrom(a: std.mem.Allocator, source: anytype, projector: ?[]const u8) !backends.Session {
+    fn loadFrom(a: std.mem.Allocator, source: anytype, projector: ?[]const u8, q8_attention: bool) !backends.Session {
         const safetensors = @TypeOf(source) == *const checkpoint.Checkpoint;
         const self = try a.create(Runtime);
         errdefer a.destroy(self);
@@ -149,7 +151,7 @@ pub const Runtime = struct {
         };
         errdefer self.provider.deinitOwned();
         const raw = self.provider.raw_decode_runtime orelse return error.MetalUnavailable;
-        self.model = if (safetensors) try decoder.Decoder.load(a, raw, source) else try decoder.Decoder.loadGguf(a, raw, source);
+        self.model = if (safetensors) try decoder.Decoder.loadServing(a, raw, source, q8_attention) else try decoder.Decoder.loadGguf(a, raw, source);
         errdefer self.model.deinit();
         if (safetensors) {
             self.vision = try vision_model.Vision.load(a, raw, source);
@@ -275,6 +277,7 @@ fn requestCacheFormat(config: generation.GenerationConfig) !@import("../runtime/
 }
 
 test "Inkling Metal rejects unsupported streaming configuration during preflight" {
+    try built_architectures.skipUnless(.inkling2);
     try std.testing.expectEqual(.bf16, try requestCacheFormat(.{}));
     try std.testing.expectEqual(.q4_head128, try requestCacheFormat(.{ .cache_dtype = "int4" }));
     try std.testing.expectError(error.UnsupportedInkling2Request, requestCacheFormat(.{ .cache_dtype = "int8" }));
@@ -321,8 +324,7 @@ pub const TextPipeline = struct {
     }
 
     fn selectsInPrefill(config: generation.GenerationConfig) bool {
-        return chat.usesUnpenalizedGreedy(config) and
-            @import("antfly_platform").env.getenvBoolDefault("ANTFLY_METAL_PREFILL_GREEDY_SELECTION", config.max_tokens == 1);
+        return chat.usesUnpenalizedGreedy(config) and config.max_tokens == 1;
     }
 
     fn prefillTokenCount(self: *const TextPipeline, config: generation.GenerationConfig) usize {
@@ -558,6 +560,7 @@ pub const ServingPipeline = struct {
 };
 
 test "Inkling Metal serves a released GGUF decoder and image projector" {
+    try built_architectures.skipUnless(.inkling2);
     const metal = @import("../backends/metal_runtime.zig");
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const platform = @import("antfly_platform");
@@ -638,3 +641,5 @@ test "Inkling Metal serves a released GGUF decoder and image projector" {
         }
     }
 }
+
+const built_architectures = @import("built.zig");

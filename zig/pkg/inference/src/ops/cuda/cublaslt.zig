@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const buffer_mod = @import("buffer.zig");
 const context_mod = @import("context.zig");
 const driver_mod = @import("driver.zig");
@@ -266,7 +267,11 @@ const CandidateSubmission = enum {
 
 // Shape diversity is small for a loaded model, but untrusted request shapes
 // must not be able to grow this process-lifetime cache without bound.
-const default_tensor_core_plans = 256;
+// A planned forward's projections find their plans in its unframed
+// recording; its captured frames then only look them up, and plans a
+// capture used stay pinned. Every distinct row count (a recognizer's
+// windows) is a plan, so the default holds a long request's.
+pub const default_tensor_core_plans = 1024;
 const maximum_tensor_core_plans = 4096;
 
 const maximum_attention_plans = 64;
@@ -308,6 +313,19 @@ const AttentionPlan = struct {
 /// the ordinary exact-shape heuristic through the caller's .off profile.
 pub const LightOnProjectionProfile = enum { off, sm121 };
 
+const MemorillaF32Projection = enum { ordinary, probe256, second_heuristic };
+
+fn memorillaF32Projection(enabled: bool, kind: TensorCorePlanKind, input_type: c_int, output_type: c_int, batch: usize, rows: usize, in_dim: usize, out_dim: usize, tuning: MatmulTuning) MemorillaF32Projection {
+    if (!enabled or kind != .dense or input_type != CUDA_R_32F or output_type != CUDA_R_32F or
+        batch != 1 or rows < 33 or rows > 128 or tuning.enabled) return .ordinary;
+    // GB10's exact-shape first SGEMM heuristic rereads these wide F32
+    // projections unnecessarily. These are descriptor preferences only:
+    // AlgoCheck and every launch still use the real, unpadded matrix layouts.
+    if (out_dim == 4096 and (in_dim == 4096 or in_dim == 12288)) return .probe256;
+    if (in_dim == 4096 and out_dim == 12288) return .second_heuristic;
+    return .ordinary;
+}
+
 pub const CublasLt = struct {
     pub const ClassicBf16Schedule = struct {
         blas: *@import("libraries.zig").Cublas,
@@ -317,6 +335,10 @@ pub const CublasLt = struct {
 
     training_classic_bf16: ?ClassicBf16Schedule = null,
     // Immutable serving policy, scoped by the owning CUDA model profile.
+    memorilla_f32_prefill: bool = false,
+    memorilla_f32_probe_calls: usize = 0,
+    memorilla_f32_probe_plans: usize = 0,
+    memorilla_f32_ffn_plans: usize = 0,
     florence_canonical_f16_decode: bool = false,
     lighton_projection_profile: LightOnProjectionProfile = .off,
     lighton_projection_probe_calls: usize = 0,
@@ -345,6 +367,9 @@ pub const CublasLt = struct {
     plan_cache_capacity: usize = default_tensor_core_plans,
     plan_cache_hits: usize = 0,
     plan_cache_misses: usize = 0,
+    /// Plan lookups that missed during a stream capture, where a plan
+    /// cannot be discovered.
+    capture_plan_misses: usize = 0,
     uncached_plans: usize = 0,
     plan_cache_refreshes: usize = 0,
     plan_cache_evictions: usize = 0,
@@ -492,9 +517,12 @@ pub const CublasLt = struct {
         };
     }
 
-    pub fn deinit(self: *CublasLt) void {
+    /// Requires the owning model's execution lane and completed device work.
+    /// Retain the library/handle but release shape-dependent host descriptors.
+    pub fn clearCachedPlans(self: *CublasLt) void {
         self.clearAttentionPlans();
         if (self.allocator) |allocator| self.attention_plans.deinit(allocator);
+        self.attention_plans = .empty;
 
         // Like other allocator/driver objects in this backend, deinit requires
         // exclusive ownership. CudaCompute destroys it only after model
@@ -507,6 +535,11 @@ pub const CublasLt = struct {
             }
             self.tensor_core_plans.deinit(allocator);
         }
+        self.tensor_core_plans = .empty;
+    }
+
+    pub fn deinit(self: *CublasLt) void {
+        self.clearCachedPlans();
         if (self.handle != null) {
             _ = self.fns.cublasLtDestroy(self.handle);
             self.handle = null;
@@ -622,6 +655,10 @@ pub const CublasLt = struct {
         _ = try self.matmulWeightOut(ctx, dst, input_f16, weight_f16, workspace, rows, in_dim, out_dim, CUDA_R_16F, CUDA_R_32F, .{}, .dense, null);
     }
 
+    pub fn matmulF16WeightInputGradientF32Out(self: *CublasLt, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, gradient: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) Error!void {
+        _ = try self.matmulWeightOut(ctx, dst, gradient, weight, workspace, rows, in_dim, out_dim, CUDA_R_16F, CUDA_R_32F, .{}, .dense_input_gradient, null);
+    }
+
     pub fn matmulF16WeightBiasF32Out(self: *CublasLt, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, bias: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) Error!void {
         _ = try self.matmulWeightOut(ctx, dst, input, weight, workspace, rows, in_dim, out_dim, CUDA_R_16F, CUDA_R_32F, .{}, .dense_bias, bias);
     }
@@ -649,6 +686,10 @@ pub const CublasLt = struct {
     /// existing dense plan with beta=1; the residual is never overwritten.
     pub fn matmulBf16WeightResidualF32Out(self: *CublasLt, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, residual: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) Error!void {
         _ = try self.matmulWeightOutResidual(ctx, dst, input, weight, workspace, rows, in_dim, out_dim, CUDA_R_16BF, CUDA_R_32F, .{}, .dense, null, residual);
+    }
+
+    pub fn matmulF16WeightResidualF32Out(self: *CublasLt, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, residual: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) Error!void {
+        _ = try self.matmulWeightOutResidual(ctx, dst, input, weight, workspace, rows, in_dim, out_dim, CUDA_R_16F, CUDA_R_32F, .{}, .dense, null, residual);
     }
 
     fn matmulWeightOutResidual(
@@ -696,7 +737,7 @@ pub const CublasLt = struct {
         errdefer if (canonical_decode) {
             self.canonical_f16_declines += 1;
         };
-        if (residual != null and (tuning.enabled or bias != null or kind != .dense or input_type != CUDA_R_16BF or output_type != CUDA_R_32F)) return error.CublasLtUnsupported;
+        if (residual != null and (tuning.enabled or bias != null or kind != .dense or (input_type != CUDA_R_16BF and input_type != CUDA_R_16F) or output_type != CUDA_R_32F)) return error.CublasLtUnsupported;
         if (bias != null) {
             if ((input_type != CUDA_R_32F and input_type != CUDA_R_16F and input_type != CUDA_R_16BF) or (output_type != CUDA_R_32F and !(input_type == CUDA_R_16BF and output_type == CUDA_R_16BF)) or (tuning.enabled and input_type != CUDA_R_16BF)) return error.CublasLtUnsupported;
             spinLock(&self.bias_submission_mutex);
@@ -840,6 +881,7 @@ pub const CublasLt = struct {
     }
 
     fn canonicalDecodeRows(self: *const CublasLt, kind: TensorCorePlanKind, input_type: c_int, output_type: c_int, batch_count: usize, rows: usize, in_dim: usize, out_dim: usize, tuning: MatmulTuning) u32 {
+        if (memorillaF32Projection(self.memorilla_f32_prefill, kind, input_type, output_type, batch_count, rows, in_dim, out_dim, tuning) == .probe256) return 256;
         // Only the CPU heuristic descriptor changes. AlgoCheck validates the
         // original layouts, and launches still read/write exactly real rows.
         if (self.lighton_projection_profile == .sm121 and kind == .dense and input_type == CUDA_R_16BF and
@@ -903,7 +945,7 @@ pub const CublasLt = struct {
 
     fn createTensorCoreDescriptorsFacts(self: *CublasLt, key: TensorCorePlanKey, bias: ?buffer_mod.DeviceBuffer, comptime cold: bool) Error!TensorCorePlan {
         var plan = TensorCorePlan{
-            .algo = undefined,
+            .algo = std.mem.zeroes(MatmulAlgo),
             .workspace_size = 0,
             .op_desc = null,
             .a_desc = null,
@@ -1283,6 +1325,36 @@ pub const CublasLt = struct {
         return .{ .owner = self, .lease = lease, .invocation = invocation, .canonical_decode = canonical_decode, .output_type = request.output_precision.native(), .tuning = request.tuning.normalized() };
     }
 
+    /// Borrow one cache lease for a sequence of independent dense projections.
+    /// Weight and output addresses may change, but every binding must retain
+    /// the exact layout, alignment and workspace of the first invocation.
+    pub const DenseSeries = struct {
+        owner: *CublasLt,
+        lease: TensorCorePlanLease,
+        key: TensorCorePlanKey,
+        precision: DensePrecision,
+
+        pub fn deinit(self: *DenseSeries) void {
+            self.lease.deinit(self.owner);
+            self.* = undefined;
+        }
+
+        pub fn submit(self: *DenseSeries, ctx: *context_mod.CudaContext, invocation: TensorCoreInvocation) Error!void {
+            // The lease owns the descriptors. Use the prepared path's exact
+            // binding checks without cloning descriptors or probing again.
+            var binding = PreparedDense{ .owner = self.owner, .plan = self.lease.plan, .key = self.key, .precision = self.precision, .tuning = .{}, .with_bias = false };
+            _ = try binding.submit(ctx, invocation);
+            _ = self.lease.publish(self.owner);
+        }
+    };
+
+    pub fn borrowDenseSeries(self: *CublasLt, ctx: *context_mod.CudaContext, request: DenseRequest, first: TensorCoreInvocation) Error!DenseSeries {
+        if (request.with_bias or request.input_gradient or !std.meta.eql(request.tuning, MatmulTuning{})) return error.CublasLtUnsupported;
+        const dispatch = try self.preflightUntunedDense(ctx, request, first);
+        const key = self.tensorCoreKey(.dense, request.precision.native(), request.output_precision.native(), 1, request.rows, request.in_dim, request.out_dim, first.workspace.len, .{}, first);
+        return .{ .owner = self, .lease = dispatch.lease, .key = key, .precision = request.precision };
+    }
+
     const DeferredTuning = struct {
         allocator: std.mem.Allocator,
         candidates: TensorCoreCandidates,
@@ -1310,7 +1382,9 @@ pub const CublasLt = struct {
         const effective_tuning = tuning.normalized();
         const key = self.tensorCoreKey(kind, input_type, output_type, batch_count, rows, in_dim, out_dim, workspace_bytes, effective_tuning, invocation);
         if (key.canonical_rows != 0) {
-            if (key.input_type == CUDA_R_16BF) {
+            if (key.input_type == CUDA_R_32F) {
+                self.memorilla_f32_probe_calls += 1;
+            } else if (key.input_type == CUDA_R_16BF) {
                 if (originalLightOnGdnProbe(key)) self.canonical_gdn_calls += 1 else self.lighton_projection_probe_calls += 1;
             } else self.canonical_f16_calls += 1;
         }
@@ -1329,7 +1403,13 @@ pub const CublasLt = struct {
         if (cached_plan) |lease| return lease;
 
         // Discovery and descriptor creation remain forbidden during capture.
-        if (capturing) return error.CublasLtUnsupported;
+        // A plan frame that missed fails instead of keeping the caller's
+        // fallback kernel (`plan_frame.zig`): its segment runs uncaptured,
+        // where the plan is found.
+        if (capturing) {
+            _ = @atomicRmw(usize, &self.capture_plan_misses, .Add, 1, .monotonic);
+            return error.CublasLtUnsupported;
+        }
 
         // An enabled tuning request is useful only when its result can be
         // cached. Otherwise every invocation would repeat synchronous timing.
@@ -1424,12 +1504,17 @@ pub const CublasLt = struct {
         try self.checkDiscovery(self.fns.cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &alignment_c, @sizeOf(u32)), cold);
         try self.checkDiscovery(self.fns.cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &alignment_d, @sizeOf(u32)), cold);
 
-        var heuristics: [maximum_matmul_heuristics]MatmulHeuristicResult = undefined;
+        // Zeroed: cuBLASLt need not write every byte of an algorithm, and
+        // a plan launches with the bytes it copies from here.
+        var heuristics: [maximum_matmul_heuristics]MatmulHeuristicResult = @splat(std.mem.zeroes(MatmulHeuristicResult));
         var returned: c_int = 0;
         const lighton_probe = key.canonical_rows != 0 and key.input_type == CUDA_R_16BF;
+        const memorilla_probe = key.canonical_rows != 0 and key.input_type == CUDA_R_32F and self.memorilla_f32_prefill;
+        const projection_probe = lighton_probe or memorilla_probe;
+        const memorilla_projection = memorillaF32Projection(self.memorilla_f32_prefill, key.kind, key.input_type, key.output_type, key.batch_count, key.rows, key.in_dim, key.out_dim, tuning);
         const requested: c_int = if (tuning.enabled)
             @intCast(tuning.candidate_count)
-        else if (lighton_probe and key.rows != key.canonical_rows) 2 else 1;
+        else if ((projection_probe and key.rows != key.canonical_rows) or memorilla_projection == .second_heuristic) 2 else 1;
         if (key.canonical_rows != 0 and key.rows != key.canonical_rows) {
             // Query only descriptors at the canonical row count. No probe
             // GEMM executes and no extra device storage is allocated. The
@@ -1438,7 +1523,7 @@ pub const CublasLt = struct {
             probe_key.rows = key.canonical_rows;
             probe_key.canonical_rows = 0;
             const probe = self.createTensorCorePlanFacts(probe_key, .{}, ctx, binding, cold) catch |err| {
-                if (!lighton_probe or err != error.CublasLtUnsupported) return err;
+                if (!projection_probe or err != error.CublasLtUnsupported) return err;
                 // A library may decline the descriptor probe while supporting
                 // the real shape. Preserve its ordinary cuBLAS route.
                 var ordinary_key = key;
@@ -1450,7 +1535,7 @@ pub const CublasLt = struct {
             defer self.destroyTensorCorePlan(probe);
             heuristics[0] = .{ .algo = probe.algo, .workspace_size = probe.workspace_size, .state = CUBLAS_STATUS_SUCCESS, .waves_count = 0, .reserved = @splat(0) };
             returned = 1;
-            if (lighton_probe) {
+            if (projection_probe) {
                 // Keep the ordinary exact-shape heuristic as a fallback when
                 // the preferred tile cannot execute these actual buffers.
                 var ordinary_count: c_int = 0;
@@ -1461,7 +1546,7 @@ pub const CublasLt = struct {
             try self.checkDiscovery(self.fns.cublasLtMatmulAlgoGetHeuristic(self.handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.d_desc, pref, requested, &heuristics, &returned), cold);
         }
         const result_count = try checkedHeuristicResultCount(returned, requested, heuristics.len);
-        var checked_heuristics: [maximum_matmul_heuristics]MatmulHeuristicResult = undefined;
+        var checked_heuristics: [maximum_matmul_heuristics]MatmulHeuristicResult = @splat(std.mem.zeroes(MatmulHeuristicResult));
         var checked_count: usize = 0;
         for (heuristics[0..result_count]) |heuristic| {
             if (cold and heuristic.state != CUBLAS_STATUS_SUCCESS and heuristic.state != CUBLAS_STATUS_NOT_SUPPORTED) try self.checkDiscovery(heuristic.state, cold);
@@ -1504,7 +1589,9 @@ pub const CublasLt = struct {
             return error.CublasLtUnsupported;
         };
         if (key.canonical_rows != 0) {
-            if (lighton_probe) {
+            if (memorilla_probe) {
+                self.memorilla_f32_probe_plans += 1;
+            } else if (lighton_probe) {
                 if (originalLightOnGdnProbe(key)) self.canonical_gdn_plans += 1 else self.lighton_projection_probe_plans += 1;
             } else self.canonical_f16_plans += 1;
         }
@@ -1518,6 +1605,14 @@ pub const CublasLt = struct {
         const checked_count = discovered.count;
         const fallback = discovered.fallback;
         var selected = fallback;
+        const memorilla_projection = memorillaF32Projection(self.memorilla_f32_prefill, key.kind, key.input_type, key.output_type, key.batch_count, key.rows, key.in_dim, key.out_dim, tuning);
+        if (memorilla_projection == .second_heuristic and checked_count > 1) {
+            // The second zero-workspace FP32 recommendation selects the
+            // measured GB10 FFN tile. A declined/absent recommendation keeps
+            // the ordinary validated candidate; no timing runs in requests.
+            selected = 1;
+            self.memorilla_f32_ffn_plans += 1;
+        }
         var timed_selection = false;
         var timed_candidate_count: usize = 0;
         var selected_elapsed_us: u64 = 0;
@@ -2004,7 +2099,7 @@ pub const CublasLt = struct {
         try self.check(self.fns.cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &alignment_b, @sizeOf(u32)));
         try self.check(self.fns.cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &alignment_d, @sizeOf(u32)));
         try self.check(self.fns.cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &alignment_d, @sizeOf(u32)));
-        var heuristic: MatmulHeuristicResult = undefined;
+        var heuristic = std.mem.zeroes(MatmulHeuristicResult);
         var returned: c_int = 0;
         try self.check(self.fns.cublasLtMatmulAlgoGetHeuristic(self.handle, op, ad, bd, dd, dd, pref, 1, @ptrCast(&heuristic), &returned));
         if (returned != 1) return error.CublasLtUnsupported;
@@ -2591,6 +2686,7 @@ test "LightOnOCR3 CUDA channel GEMM alignment accounts for every strided group" 
 
 test "LightOnOCR3 CUDA projection descriptor policy keeps actual rows and conservative dtype scope" {
     var blas: CublasLt = undefined;
+    blas.memorilla_f32_prefill = false;
     blas.lighton_projection_profile = .sm121;
     blas.florence_canonical_f16_decode = false;
     const Case = struct { rows: usize, inner: usize, out: usize, query: u32 };
@@ -2621,6 +2717,29 @@ test "LightOnOCR3 CUDA projection descriptor policy keeps actual rows and conser
     try std.testing.expectEqual(@as(u32, 0), blas.canonicalDecodeRows(.dense, CUDA_R_16BF, CUDA_R_32F, 1, 85, 2560, 4096, .{ .enabled = true }));
     blas.lighton_projection_profile = .off;
     try std.testing.expectEqual(@as(u32, 0), blas.canonicalDecodeRows(.dense, CUDA_R_16BF, CUDA_R_32F, 1, 85, 2560, 4096, .{}));
+}
+
+test "Memorilla CUDA F32 projection policy preserves dtype geometry and decode boundaries" {
+    var blas = CublasLt{ .lib = undefined, .handle = undefined, .owner_context = undefined, .owner_device = undefined, .fns = undefined };
+    try std.testing.expect(!blas.memorilla_f32_prefill);
+    try std.testing.expectEqual(@as(u32, 0), blas.canonicalDecodeRows(.dense, CUDA_R_32F, CUDA_R_32F, 1, 64, 4096, 4096, .{}));
+    blas.memorilla_f32_prefill = true;
+    for ([_]usize{ 33, 53, 64, 96, 128 }) |rows| {
+        try std.testing.expectEqual(@as(u32, 256), blas.canonicalDecodeRows(.dense, CUDA_R_32F, CUDA_R_32F, 1, rows, 4096, 4096, .{}));
+        try std.testing.expectEqual(@as(u32, 256), blas.canonicalDecodeRows(.dense, CUDA_R_32F, CUDA_R_32F, 1, rows, 12288, 4096, .{}));
+        try std.testing.expectEqual(MemorillaF32Projection.second_heuristic, memorillaF32Projection(true, .dense, CUDA_R_32F, CUDA_R_32F, 1, rows, 4096, 12288, .{}));
+    }
+    for ([_]usize{ 0, 1, 16, 32, 129, 256, 1024 }) |rows|
+        try std.testing.expectEqual(MemorillaF32Projection.ordinary, memorillaF32Projection(true, .dense, CUDA_R_32F, CUDA_R_32F, 1, rows, 4096, 12288, .{}));
+    for ([_]TensorCorePlanKind{ .dense_bias, .dense_input_gradient, .strided_batched }) |kind|
+        try std.testing.expectEqual(MemorillaF32Projection.ordinary, memorillaF32Projection(true, kind, CUDA_R_32F, CUDA_R_32F, 1, 64, 12288, 4096, .{}));
+    try std.testing.expectEqual(MemorillaF32Projection.ordinary, memorillaF32Projection(true, .dense, CUDA_R_32F, CUDA_R_32F, 2, 64, 12288, 4096, .{}));
+    try std.testing.expectEqual(MemorillaF32Projection.ordinary, memorillaF32Projection(true, .dense, CUDA_R_16BF, CUDA_R_32F, 1, 64, 12288, 4096, .{}));
+    try std.testing.expectEqual(MemorillaF32Projection.ordinary, memorillaF32Projection(true, .dense, CUDA_R_16F, CUDA_R_32F, 1, 64, 12288, 4096, .{}));
+    try std.testing.expectEqual(MemorillaF32Projection.ordinary, memorillaF32Projection(true, .dense, CUDA_R_32F, CUDA_R_16BF, 1, 64, 12288, 4096, .{}));
+    try std.testing.expectEqual(MemorillaF32Projection.ordinary, memorillaF32Projection(true, .dense, CUDA_R_32F, CUDA_R_32F, 1, 64, 4096, 1024, .{}));
+    try std.testing.expectEqual(MemorillaF32Projection.ordinary, memorillaF32Projection(true, .dense, CUDA_R_32F, CUDA_R_32F, 1, 64, 2560, 4096, .{}));
+    try std.testing.expectEqual(MemorillaF32Projection.ordinary, memorillaF32Projection(true, .dense, CUDA_R_32F, CUDA_R_32F, 1, 64, 4096, 12288, .{ .enabled = true }));
 }
 
 test "GLiNER BF16 projections bounded plan replacement preserves borrowers and captured replay" {
@@ -2913,7 +3032,7 @@ test "cold vendor layout and recipe reject malformed metadata before any CUDA or
     changed = layout;
     changed.alignments[3] = 512;
     try std.testing.expectError(error.CublasLtUnsupported, blas.prepareDenseLayout(&no_driver, changed));
-    const recipe = CublasLt.DenseRecipe{ .owner = &blas, .key = try layout.key(&blas), .algo = undefined, .workspace_size = 256, .selection = .heuristic, .precision = .bf16, .tuning = .{} };
+    const recipe = CublasLt.DenseRecipe{ .owner = &blas, .key = try layout.key(&blas), .algo = std.mem.zeroes(MatmulAlgo), .workspace_size = 256, .selection = .heuristic, .precision = .bf16, .tuning = .{} };
     var invocation = TensorCoreInvocation{ .input = .{ .ptr = 0x10000, .len = 3 * 32 * 2 }, .weight = .{ .ptr = 0x20000, .len = 16 * 32 * 2 }, .dst = .{ .ptr = 0x30000, .len = 3 * 16 * 4 }, .workspace = .{ .ptr = 0x40000, .len = 4096 } };
     try recipe.validate(invocation);
     invocation.weight.ptr += 2;
@@ -3125,7 +3244,7 @@ test "BF16 deferred vendor metadata grouped all OOM releases every descriptor be
             try std.testing.expectEqual(@as(usize, 0), blas.tensor_core_plans.count());
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "BF16 deferred grouped vendor timing publishes once then warm dispatch allocates no metadata" {
@@ -3158,6 +3277,37 @@ test "BF16 deferred grouped vendor timing publishes once then warm dispatch allo
     try warm.submit(&ctx);
     try std.testing.expect(!failing.has_induced_failure);
     try std.testing.expectEqual(@as(usize, 7), VendorDispatchTestContext.submissions);
+}
+
+test "CUDA gated projection dense series rebinds equally aligned storage under one lease" {
+    const a = std.testing.allocator;
+    VendorTestSdk.reset(0);
+    var ctx = VendorDispatchTestContext.context();
+    var blas = VendorDispatchTestContext.owner(a);
+    defer VendorDispatchTestContext.close(&blas, a);
+    const first = VendorDispatchTestContext.invocation;
+    const request = CublasLt.DenseRequest{ .precision = .f16, .rows = 3, .in_dim = 32, .out_dim = 16 };
+    try std.testing.expectError(error.CublasLtUnsupported, blas.borrowDenseSeries(&ctx, VendorDispatchTestContext.request, first));
+    var series = try blas.borrowDenseSeries(&ctx, request, first);
+    defer series.deinit();
+    try std.testing.expectEqual(@as(usize, 0), blas.tensor_core_plans.count());
+    try series.submit(&ctx, first);
+    var next = first;
+    next.weight.ptr += first.weight.len;
+    next.dst.ptr += 256;
+    try series.submit(&ctx, next);
+    try std.testing.expectEqual(@as(usize, 1), blas.tensor_core_plans.count());
+    try std.testing.expectEqual(@as(usize, 1), blas.tensor_core_plans.get(series.key).?.borrowers);
+    next.weight.ptr += 2;
+    try std.testing.expectError(error.CublasLtUnsupported, series.submit(&ctx, next));
+    next = first;
+    next.dst.ptr = next.input.ptr;
+    try std.testing.expectError(error.CublasLtUnsupported, series.submit(&ctx, next));
+    next = first;
+    next.workspace.len = 0;
+    try std.testing.expectError(error.CublasLtUnsupported, series.submit(&ctx, next));
+    try std.testing.expectEqual(@as(usize, 2), VendorDispatchTestContext.submissions);
+    try std.testing.expectEqual(@as(usize, 0), VendorDispatchTestContext.events);
 }
 
 test "BF16 deferred tuning SDK failure drains retains unpublished ownership and refuses replay" {
@@ -3338,7 +3488,7 @@ test "cold vendor BF16 output recipe validates exact reduced bytes and keeps pre
     blas.florence_canonical_f16_decode = false;
     blas.lighton_projection_profile = .off;
     const layout = CublasLt.DenseLayout{ .request = .{ .precision = .bf16, .output_precision = .bf16, .rows = 3, .in_dim = 32, .out_dim = 16 }, .workspace_bytes = 4096 };
-    const recipe = CublasLt.DenseRecipe{ .owner = &blas, .key = try layout.key(&blas), .algo = undefined, .workspace_size = 256, .selection = .heuristic, .precision = .bf16, .tuning = .{} };
+    const recipe = CublasLt.DenseRecipe{ .owner = &blas, .key = try layout.key(&blas), .algo = std.mem.zeroes(MatmulAlgo), .workspace_size = 256, .selection = .heuristic, .precision = .bf16, .tuning = .{} };
     var invocation = TensorCoreInvocation{ .input = .{ .ptr = 0x10000, .len = 3 * 32 * 2 }, .weight = .{ .ptr = 0x20000, .len = 16 * 32 * 2 }, .dst = .{ .ptr = 0x30000, .len = 3 * 16 * 2 }, .workspace = .{ .ptr = 0x40000, .len = 4096 } };
     try recipe.validate(invocation);
     var ordinary = layout;
@@ -3416,4 +3566,96 @@ test "attention capture readiness refuses disabled cache without driver access" 
     try std.testing.expect(!try blas.hasBf16AttentionPlan(&ctx, buffer, buffer, buffer, .{}, 1, 64, 64, 64, 64, 64, 1, 64, 64, 64, false, false, false));
     ctx.device = 1;
     try std.testing.expectError(error.CublasLtUnsupported, blas.hasBf16AttentionPlan(&ctx, buffer, buffer, buffer, .{}, 1, 64, 64, 64, 64, 64, 1, 64, 64, 64, false, false, false));
+}
+
+/// Test helpers for "cuBLASLt plans launch the same packed parameters
+/// whatever an earlier host path left on the stack".
+const PlanStackTest = struct {
+    /// Fill the stack the next calls' frames will use with `pattern`, as a
+    /// different host path before a request would.
+    noinline fn dirtyStack(pattern: u8) void {
+        var scratch: [256 * 1024]u8 = undefined;
+        const bytes: []volatile u8 = &scratch;
+        @memset(bytes, pattern);
+    }
+
+    /// Make the matmul's plan afresh over a stack filled with `pattern`,
+    /// record the matmul, and return each kernel node's packed parameter
+    /// bytes, concatenated (library launches pass their arguments packed).
+    fn record(allocator: std.mem.Allocator, ctx: *context_mod.CudaContext, blas: *CublasLt, pattern: u8, bufs: [3]buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) ![]u8 {
+        const graph_mod = @import("graph.zig");
+        blas.clearCachedPlans();
+        dirtyStack(pattern);
+        // Eagerly first: the capture finds the plan made here cached.
+        try blas.matmulBf16WeightF32Out(ctx, bufs[2], bufs[0], bufs[1], .{}, rows, in_dim, out_dim);
+        try ctx.synchronize();
+        try graph_mod.beginCapture(ctx);
+        blas.matmulBf16WeightF32Out(ctx, bufs[2], bufs[0], bufs[1], .{}, rows, in_dim, out_dim) catch |err| {
+            graph_mod.discardRecording(ctx);
+            return err;
+        };
+        var graph = try graph_mod.endRecording(ctx);
+        defer ctx.destroyGraphChecked(&graph) catch {};
+        const fns = &ctx.driver.fns;
+        const get_nodes = fns.cuGraphGetNodes orelse return error.SkipZigTest;
+        const get_type = fns.cuGraphNodeGetType orelse return error.SkipZigTest;
+        const kernel_params = fns.cuGraphKernelNodeGetParams orelse return error.SkipZigTest;
+        var count: usize = 0;
+        if (get_nodes(graph, null, &count) != driver_mod.CUDA_SUCCESS) return error.SkipZigTest;
+        const nodes = try allocator.alloc(driver_mod.CUgraphNode, count);
+        defer allocator.free(nodes);
+        if (get_nodes(graph, nodes.ptr, &count) != driver_mod.CUDA_SUCCESS) return error.SkipZigTest;
+        var packed_bytes: std.ArrayList(u8) = .empty;
+        errdefer packed_bytes.deinit(allocator);
+        for (nodes) |node| {
+            var kind: c_uint = 0;
+            if (get_type(node, &kind) != driver_mod.CUDA_SUCCESS or kind != driver_mod.CU_GRAPH_NODE_TYPE_KERNEL) continue;
+            var params: driver_mod.CUDA_KERNEL_NODE_PARAMS = .{};
+            if (kernel_params(node, &params) != driver_mod.CUDA_SUCCESS) return error.SkipZigTest;
+            const extra = params.extra orelse continue;
+            var buffer: ?[*]const u8 = null;
+            var size: usize = 0;
+            var at: usize = 0;
+            while (at < 16 and @intFromPtr(extra[at]) != 0) : (at += 2) switch (@intFromPtr(extra[at])) {
+                1 => buffer = @ptrCast(extra[at + 1].?),
+                2 => size = @as(*const usize, @ptrCast(@alignCast(extra[at + 1].?))).*,
+                else => {},
+            };
+            if (buffer) |bytes| try packed_bytes.appendSlice(allocator, bytes[0..size]);
+        }
+        return packed_bytes.toOwnedSlice(allocator);
+    }
+};
+
+test "cuBLASLt plans launch the same packed parameters whatever an earlier host path left on the stack" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var ctx = context_mod.CudaContext.initDefault() catch |err| {
+        if (platform.env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
+        return error.SkipZigTest;
+    };
+    defer ctx.deinit();
+    var blas = CublasLt.openWithAllocator(allocator, &ctx) catch return error.SkipZigTest;
+    defer blas.deinit();
+    // Gemma 4 E2B audio encoder shapes: a 10-row clip through the conformer
+    // projections. A plan launches with the algorithm bytes copied from the
+    // heuristic results; cuBLASLt leaves some of them unwritten, so an
+    // uninitialized result array put stack bytes into the kernel's packed
+    // parameters (the GB10 BF16 cutlass GEMM's epilogue word).
+    const shapes = [_][3]usize{ .{ 10, 1024, 1024 }, .{ 10, 1024, 4096 }, .{ 10, 4096, 1024 }, .{ 10, 1536, 1536 }, .{ 10, 1024, 1536 } };
+    for (shapes) |shape| {
+        const rows, const in_dim, const out_dim = shape;
+        var input = try buffer_mod.DeviceBuffer.alloc(&ctx, rows * in_dim * 2);
+        defer input.free(&ctx);
+        var weight = try buffer_mod.DeviceBuffer.alloc(&ctx, in_dim * out_dim * 2);
+        defer weight.free(&ctx);
+        var output = try buffer_mod.DeviceBuffer.alloc(&ctx, rows * out_dim * 4);
+        defer output.free(&ctx);
+        const bufs = [3]buffer_mod.DeviceBuffer{ input, weight, output };
+        const first = try PlanStackTest.record(allocator, &ctx, &blas, 0xa5, bufs, rows, in_dim, out_dim);
+        defer allocator.free(first);
+        const second = try PlanStackTest.record(allocator, &ctx, &blas, 0x5a, bufs, rows, in_dim, out_dim);
+        defer allocator.free(second);
+        try std.testing.expectEqualSlices(u8, first, second);
+    }
 }

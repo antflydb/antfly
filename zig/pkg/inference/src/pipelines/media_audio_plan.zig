@@ -16,6 +16,7 @@
 //! Verified pause-aware planning checkpoints. Only locally derived boundaries
 //! enter this directory; caller continuations still contain only plan/ordinal.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const media = @import("antfly_media");
 pub const max_points = 4096;
 pub const max_hot_points = 64;
@@ -599,7 +600,7 @@ fn allocationProbe(a: std.mem.Allocator) !void {
     try std.testing.expectEqualDeep(builder.snapshot().hot_ordinals, decoded.hot_ordinals);
 }
 test "model aware media audio plan allocation failures release builders encodings and decoded checkpoints" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationProbe, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, allocationProbe, .{});
 }
 
 test "model aware media checkpoint spacing bounds every historical gap and preserves exact coordinates" {
@@ -749,7 +750,7 @@ fn journalAllocationProbe(a: std.mem.Allocator) !void {
     try std.testing.expectEqualDeep(next.snapshot().hot_ordinals, saved.hot_ordinals);
 }
 test "model aware media journal releases allocations during append and recovery failures" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, journalAllocationProbe, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, journalAllocationProbe, .{});
 }
 
 test "model aware media journal byte ceiling compacts large deltas before the record ceiling" {

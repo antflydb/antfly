@@ -2111,7 +2111,7 @@ pub fn storageContextLiteAdoptAndVerify(
         return .identity_namespace_mismatch;
     // Validate before publishing the durable alias; failed adoption must not
     // transfer catalog ownership or prevent the embedded client from repair.
-    var definition = @import("antfly_local_sources").storage_lite_restore_staging.embeddedTableDefinition(context.alloc, backend.native_runtime_store.?) catch |err|
+    var definition = @import("antfly_local_sources").storage_lite_portable_metadata.embeddedTableDefinition(context.alloc, backend.native_runtime_store.?) catch |err|
         return storageOwnerStatusFromError(err);
     defer definition.deinit(context.alloc);
     backend.adoptEmbeddedRootAsNamespace(namespace) catch |err| return storageOwnerStatusFromError(err);

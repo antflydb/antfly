@@ -626,6 +626,7 @@ const rich_records = [_]Record{
     } },
 };
 test "boundary training targets preserve mixed schema identities attributes enums and ragged masks" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a, rich_schema, .{});
     defer compiled.deinit();
@@ -665,6 +666,7 @@ test "boundary training targets preserve mixed schema identities attributes enum
 }
 
 test "boundary training targets keep explicit alternative occurrences and reject hidden gold truncation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a, "{\"structures\":{\"event\":{\"mode\":\"latent\",\"fields\":{\"actor\":{\"dtype\":\"str\",\"cardinality\":\"required_one\"}}}}}", .{});
     defer compiled.deinit();
@@ -685,6 +687,7 @@ test "boundary training targets keep explicit alternative occurrences and reject
 }
 
 test "boundary training targets default string fields to one distinct value" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a, "{\"structures\":{\"event\":{\"mode\":\"latent\",\"fields\":{\"actor\":\"str\"}}}}", .{});
     defer compiled.deinit();
@@ -699,6 +702,7 @@ test "boundary training targets default string fields to one distinct value" {
 }
 
 test "boundary training targets require exact original Unicode boundaries and complete attribute labels" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a, "{\"entities\":[\"word\"],\"entity_attributes\":{\"status\":{\"labels\":[\"yes\",\"no\"]}}}", .{});
     defer compiled.deinit();
@@ -720,6 +724,7 @@ test "boundary training targets require exact original Unicode boundaries and co
 }
 
 test "boundary training targets validate typed JointIE gold graph without relabeling identities" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a,
         \\{"joint_ie":{"entities":{"person":{},"company":{}},"relations":{"works_for":{"head":["person"],"tail":["company"],"max_per_head":1}}}}
@@ -753,10 +758,12 @@ fn allocationLifecycle(a: Allocator) !void {
     try std.testing.expectEqual(@as(usize, 2), targets.samples[0].records.len);
 }
 test "boundary training targets release all allocations on every failure" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, allocationLifecycle, .{});
 }
 
 test "boundary training target admission and cancellation fail atomically" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a, "{\"entities\":[\"word\"]}", .{});
     defer compiled.deinit();
@@ -780,6 +787,7 @@ test "boundary training target admission and cancellation fail atomically" {
 }
 
 test "boundary training targets match pinned schema preprocessing and target packing" {
+    try built_architectures.skipUnless(.gliner);
     const ExpectedField = struct { query: usize, values: []const []const Span };
     const ExpectedRecord = struct { id: []const u8, group: usize, anchor_query: ?usize, fields: []const ExpectedField };
     const Expected = struct {
@@ -879,6 +887,7 @@ test "boundary training targets match pinned schema preprocessing and target pac
 }
 
 test "boundary training targets admit unlabeled classification rows only for distillation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a, "{\"classifications\":[{\"name\":\"topic\",\"labels\":[\"sports\",\"science\"]}]}", .{});
     defer compiled.deinit();
@@ -892,3 +901,5 @@ test "boundary training targets admit unlabeled classification rows only for dis
     // The classification labels route, but nothing is supervised.
     for (targets.classification_mask) |supervised| try std.testing.expect(!supervised);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

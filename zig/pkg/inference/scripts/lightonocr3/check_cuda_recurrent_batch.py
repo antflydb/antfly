@@ -168,7 +168,7 @@ def main():
                             int(step > 0),
                         )
                         gpu.launch(
-                            "lighton_normalize",
+                            "antfly_gdn_normalize",
                             (seq * 2 * kh, 1),
                             128,
                             pointer(cc),
@@ -176,7 +176,7 @@ def main():
                             kh,
                         )
                         gpu.launch(
-                            "lighton_recurrent",
+                            "antfly_gdn_recurrent",
                             (4, vh),
                             128,
                             pointer(cc),
@@ -192,7 +192,7 @@ def main():
                             int(step > 0),
                         )
                         gpu.launch(
-                            "lighton_gated_norm",
+                            "antfly_gdn_gated_norm",
                             (seq * vh, 1),
                             128,
                             pointer(yy),
@@ -246,27 +246,27 @@ def main():
                     if args.fused:
                         packet_launch(
                             gpu,
-                            "lighton_batch_conv_normalize_cached_gates"
+                            "antfly_gdn_batch_conv_normalize_cached_gates"
                             if args.cached_gates
-                            else "lighton_batch_conv_normalize",
+                            else "antfly_gdn_batch_conv_normalize",
                             (channels // 128, count),
                             p,
                         )
                         packet_launch(
                             gpu,
-                            "lighton_batch_recurrent_norm_cached_gates"
+                            "antfly_gdn_batch_recurrent_norm_cached_gates"
                             if args.cached_gates
-                            else "lighton_batch_recurrent_norm",
+                            else "antfly_gdn_batch_recurrent_norm",
                             (1, count * vh),
                             p,
                             block=512,
                         )
                     else:
                         packet_launch(
-                            gpu, "lighton_batch_conv", (channels // 128, count), p
+                            gpu, "antfly_gdn_batch_conv", (channels // 128, count), p
                         )
                         gpu.launch(
-                            "lighton_normalize",
+                            "antfly_gdn_normalize",
                             (count * 2 * kh, 1),
                             128,
                             pointer(conv),
@@ -274,10 +274,10 @@ def main():
                             kh,
                         )
                         packet_launch(
-                            gpu, "lighton_batch_recurrent", (4, count * vh), p
+                            gpu, "antfly_gdn_batch_recurrent", (4, count * vh), p
                         )
                         gpu.launch(
-                            "lighton_gated_norm",
+                            "antfly_gdn_gated_norm",
                             (count * vh, 1),
                             128,
                             pointer(core),

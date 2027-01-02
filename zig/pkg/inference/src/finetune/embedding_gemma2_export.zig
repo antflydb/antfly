@@ -25,7 +25,7 @@ const compat = @import("../io/compat.zig");
 const safetensors = @import("../models/safetensors.zig");
 const checkpoint = @import("safetensors_checkpoint.zig");
 const catalog = @import("../registry/embedding_gemma2_catalog.zig");
-const fs_support = @import("embedding_gemma2_fs.zig");
+const fs_support = @import("checkpoint_publication.zig");
 const job = @import("embedding_gemma2_job.zig");
 
 pub const default_rank: usize = 16;
@@ -57,6 +57,7 @@ pub const Options = struct {
     alpha: f32 = default_alpha,
     target_modules: []const []const u8,
     training_provenance_json: []const u8,
+    qat: ?@import("qat_codec.zig").Schedule = null,
 };
 
 pub const ExportReport = struct {
@@ -111,14 +112,12 @@ pub fn exportBundle(allocator: std.mem.Allocator, options: Options, adapters: []
     try writeAdapter(allocator, staging.path, options, adapters);
     const merged_path = try std.fs.path.join(allocator, &.{ staging.path, merged_file_name });
     defer allocator.free(merged_path);
-    const counts = try writeMergedCheckpoint(allocator, base_weight_path, merged_path, options.alpha / @as(f32, @floatFromInt(options.rank)), adapters);
+    const counts = try writeMergedCheckpoint(allocator, base_weight_path, merged_path, options.alpha / @as(f32, @floatFromInt(options.rank)), adapters, options.qat);
     const output_sha = try sha256FileHex(allocator, merged_path);
     defer allocator.free(output_sha);
     try writeIdentityFiles(allocator, staging.path, options, adapters, actual_base_sha, output_sha);
 
-    try syncDirectory(staging.path);
-    try staging.publish(options.output_dir);
-    try syncDirectory(std.fs.path.dirname(options.output_dir) orelse ".");
+    try staging.publishSynced(options.output_dir, null);
 
     var digest: [64]u8 = undefined;
     @memcpy(&digest, output_sha);
@@ -209,7 +208,7 @@ fn writeAdapter(allocator: std.mem.Allocator, staging: []const u8, options: Opti
     try writeFileSynced(allocator, staging, adapter_config_file_name, json.written());
 }
 
-fn writeMergedCheckpoint(allocator: std.mem.Allocator, base_path: []const u8, output_path: []const u8, scale: f32, adapters: []const AdapterTensor) !struct { merged: usize, copied: usize } {
+fn writeMergedCheckpoint(allocator: std.mem.Allocator, base_path: []const u8, output_path: []const u8, scale: f32, adapters: []const AdapterTensor, quantized: ?@import("qat_codec.zig").Schedule) !struct { merged: usize, copied: usize } {
     var reader = try safetensors.MMapReader.openFileAbsolute(allocator, base_path);
     defer reader.deinit();
     const names = try reader.header.tensorNames(allocator);
@@ -263,7 +262,9 @@ fn writeMergedCheckpoint(allocator: std.mem.Allocator, base_path: []const u8, ou
             const raw = tensorRaw(&reader, meta);
             const values = try allocator.alloc(u16, adapter.out_features * adapter.in_features);
             defer allocator.free(values);
-            for (values, 0..) |*slot, idx| {
+            if (quantized) |schedule| {
+                try @import("qat_bf16.zig").merge(schedule.format, values, raw, adapter.in_features, adapter.rank, scale, adapter.A, adapter.B);
+            } else for (values, 0..) |*slot, idx| {
                 const base_bits = std.mem.readInt(u16, raw[idx * 2 ..][0..2], .little);
                 const base_value: f32 = @bitCast(@as(u32, base_bits) << 16);
                 const out = idx / adapter.in_features;
@@ -346,7 +347,7 @@ fn copyRequired(allocator: std.mem.Allocator, base_dir: []const u8, staging: []c
         try output.writeStreamingAll(compat.io(), buffer[0..n]);
     }
     try output.sync(compat.io());
-    if (std.fs.path.dirname(dst)) |dir| try syncDirectory(dir);
+    if (std.fs.path.dirname(dst)) |dir| try fs_support.syncDirectory(compat.io(), dir);
 }
 
 fn verifyPinnedSidecars(allocator: std.mem.Allocator, base_dir: []const u8) !void {
@@ -373,14 +374,7 @@ fn writeFileSynced(allocator: std.mem.Allocator, dir: []const u8, name: []const 
     var file = try compat.cwd().openFile(compat.io(), path, .{});
     defer file.close(compat.io());
     try file.sync(compat.io());
-    try syncDirectory(dir);
-}
-
-fn syncDirectory(path: []const u8) !void {
-    var dir = try compat.cwd().openDir(compat.io(), path, .{ .iterate = true });
-    defer dir.close(compat.io());
-    const file = std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
-    try file.sync(compat.io());
+    try fs_support.syncDirectory(compat.io(), dir);
 }
 
 fn sha256FileHex(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -406,6 +400,7 @@ fn jsonEscape(writer: *std.Io.Writer, text: []const u8) !void {
 }
 
 test "EmbeddingGemma 2 export validates strict PEFT contract" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var a: [default_rank * 2]f32 = @splat(0);
     var b: [3 * default_rank]f32 = @splat(0);
     const adapters = [_]AdapterTensor{.{ .base_weight_name = "language_model.layers.0.self_attn.q_proj.weight", .A = &a, .B = &b, .out_features = 3, .in_features = 2 }};
@@ -415,11 +410,13 @@ test "EmbeddingGemma 2 export validates strict PEFT contract" {
 }
 
 test "BF16 merge rounds ties to even" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(u16, 0x3f80), f32ToBf16Rne(1.0));
     try std.testing.expectEqual(@as(u16, 0xbf80), f32ToBf16Rne(-1.0));
 }
 
 test "EmbeddingGemma 2 export reduces FP32 adapter delta before adding BF16 base" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -467,11 +464,13 @@ test "EmbeddingGemma 2 export reduces FP32 adapter delta before adding BF16 base
 }
 
 test "EG2 exporter sidecar inventory is exactly covered by pinned catalog" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(catalog.bundles[0].artifact_list.len - 1, sidecars.len);
     for (sidecars) |name| try std.testing.expect(artifactForPath(name) != null);
 }
 
 test "EmbeddingGemma 2 export preserves untouched bytes and publishes PEFT text-only bundle" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -548,6 +547,7 @@ test "EmbeddingGemma 2 export preserves untouched bytes and publishes PEFT text-
 }
 
 test "EmbeddingGemma 2 export JSON escaping round-trips control characters" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const raw = "nul\x00bell\x07esc\x1bnewline\nquote\"slash\\";
     var out: std.Io.Writer.Allocating = .init(a);
@@ -559,3 +559,5 @@ test "EmbeddingGemma 2 export JSON escaping round-trips control characters" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings(raw, parsed.value);
 }
+
+const built_architectures = @import("../architectures/built.zig");

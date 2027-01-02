@@ -511,7 +511,7 @@ pub const Loan = struct {
 
 /// Borrowed production hooks; callers initialize this at its final address.
 pub const Native = struct {
-    server: *@import("../../http_server.zig").ApiHttpServer,
+    server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer,
     context: @import("antfly_local_sources").api_operation.RequestContext,
     pub fn enroll(self: *Native, a: A, owner: Controller, database: []const u8) !void {
         const prior_context = self.context;
@@ -536,7 +536,7 @@ pub const Native = struct {
                 @as(u64, (@import("../../../pgwire/protocol.zig").Limits{}).statement_timeout_ms) * std.time.ns_per_ms);
         return context;
     }
-    pub fn controller(self: *Native, connection: [32]u8, identity: ?@import("../../http_server.zig").AuthenticatedIdentity) !Controller {
+    pub fn controller(self: *Native, connection: [32]u8, identity: ?@import("antfly_source_root").antfly_sources.http_server.AuthenticatedIdentity) !Controller {
         const server = self.server;
         const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
         var owned = try source.loadControlled(store, server.alloc, connection, self.context);
@@ -544,13 +544,13 @@ pub const Native = struct {
         return self.controllerForRegistration(connection, identity, if (owned) |value| value.value.registration.standalone else server.cfg.deployment_mode == .standalone);
     }
 
-    pub fn controllerForRegistration(self: *Native, connection: [32]u8, identity: ?@import("../../http_server.zig").AuthenticatedIdentity, standalone: bool) !Controller {
+    pub fn controllerForRegistration(self: *Native, connection: [32]u8, identity: ?@import("antfly_source_root").antfly_sources.http_server.AuthenticatedIdentity, standalone: bool) !Controller {
         const server = self.server;
         const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
         return .{
             .store = store,
             .connection = connection,
-            .principal = @import("../../http_server.zig").transactionPrincipal(identity) orelse "",
+            .principal = @import("antfly_source_root").antfly_sources.http_server.transactionPrincipal(identity) orelse "",
             .actor = try @import("../recovery/authorization_recovery.zig").lockActor(server, identity),
             .instance = try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io),
             .node = server.localSessionNodeId(),
@@ -622,10 +622,10 @@ pub const Request = struct {
     loan: ?Loan = null,
     signal: admission.Signal = .{},
 
-    pub fn start(self: *Request, server: *@import("../../http_server.zig").ApiHttpServer, context: @import("antfly_local_sources").api_operation.RequestContext, identity: ?@import("../../http_server.zig").AuthenticatedIdentity, lease: *admission.Lease, body: anytype) !bool {
+    pub fn start(self: *Request, server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, context: @import("antfly_local_sources").api_operation.RequestContext, identity: ?@import("antfly_source_root").antfly_sources.http_server.AuthenticatedIdentity, lease: *admission.Lease, body: anytype) !bool {
         return self.startBeforeExecution(server, context, identity, lease, body) catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
     }
-    fn startBeforeExecution(self: *Request, server: *@import("../../http_server.zig").ApiHttpServer, context: @import("antfly_local_sources").api_operation.RequestContext, identity: ?@import("../../http_server.zig").AuthenticatedIdentity, lease: *admission.Lease, body: anytype) !bool {
+    fn startBeforeExecution(self: *Request, server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer, context: @import("antfly_local_sources").api_operation.RequestContext, identity: ?@import("antfly_source_root").antfly_sources.http_server.AuthenticatedIdentity, lease: *admission.Lease, body: anytype) !bool {
         if (self.loan != null) return error.InvalidSqlConnection;
         const store = server.txn_sessions.durable orelse return false;
         var enrolled = try source.loadControlled(store, server.alloc, lease.key.connection, context);
@@ -689,7 +689,7 @@ pub const Request = struct {
     }
     /// Parse/bind and result-adaptation errors cross the same failure boundary
     /// as execution errors. Never run a statement to clean up its resources.
-    pub fn failed(self: *Request, identity: ?@import("../../http_server.zig").AuthenticatedIdentity, failure: ?anyerror) !bool {
+    pub fn failed(self: *Request, identity: ?@import("antfly_source_root").antfly_sources.http_server.AuthenticatedIdentity, failure: ?anyerror) !bool {
         if (failure) |err| if (err == error.SqlWriteCapacityUnavailable) return false;
         const loan = if (self.loan) |*value| value else return false;
         errdefer self.signal.retire_required.store(true, .release);

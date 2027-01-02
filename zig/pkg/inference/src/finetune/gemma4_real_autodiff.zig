@@ -633,7 +633,6 @@ fn makeTrainerInputForExamplesWeighted(
             .targets_shape = ctx.targetsShape(rows),
             .batch = batch,
             .seq_len = seq_len,
-            .bind_arch_inputs = null,
             .remap_graph_nodes = &GemmaAutodiffCtx.remapGraphNodes,
         },
     };
@@ -878,7 +877,7 @@ pub fn materializeTeacherTopKTargets(
     return summary;
 }
 
-fn forwardTeacherLogitsForExample(
+pub fn forwardTeacherLogitsForExample(
     allocator: std.mem.Allocator,
     cb: *const ComputeBackend,
     graph: *const Graph,
@@ -1767,6 +1766,7 @@ fn copySupportingArtifactIfPresent(
 }
 
 test "makeTrainerInputForExample builds masked one-hot targets" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var ctx = GemmaAutodiffCtx.init(.{
         .family = .gemma,
@@ -1809,6 +1809,7 @@ test "makeTrainerInputForExample builds masked one-hot targets" {
 }
 
 test "makeTrainerInputForTokenLogprobGrads builds per-token weighted targets" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var ctx = GemmaAutodiffCtx.init(.{
         .family = .gemma,
@@ -1849,6 +1850,7 @@ test "makeTrainerInputForTokenLogprobGrads builds per-token weighted targets" {
 }
 
 test "preference trainer input keeps token targets sparse and causally shifted" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var ctx = GemmaAutodiffCtx.initPreference(.{
         .family = .gemma,
@@ -1896,6 +1898,7 @@ test "preference trainer input keeps token targets sparse and causally shifted" 
 }
 
 test "batched preference trainer input preserves per-token logprob derivatives" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var ctx = GemmaAutodiffCtx.initPreference(.{
         .family = .gemma,
@@ -1970,6 +1973,7 @@ test "batched preference trainer input preserves per-token logprob derivatives" 
 }
 
 test "sparse preference loss has a selected-token VJP" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var ctx = GemmaAutodiffCtx.initPreference(.{
         .family = .gemma,
@@ -2002,6 +2006,7 @@ test "sparse preference loss has a selected-token VJP" {
 }
 
 test "sparse preference loss log-softmax gradient matches finite differences" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var ctx = GemmaAutodiffCtx.initPreference(.{
         .family = .gemma,
@@ -2045,6 +2050,7 @@ test "sparse preference loss log-softmax gradient matches finite differences" {
 }
 
 test "sparse preference loss blocks match the single-gather form and a host reference" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const logits_values = [_]f32{
         0.2,  -0.4, 0.7,  1.1,  -0.1,
@@ -2118,6 +2124,7 @@ test "sparse preference loss blocks match the single-gather form and a host refe
 }
 
 test "makeTrainerInputForExample builds sparse teacher soft targets" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var ctx = GemmaAutodiffCtx.init(.{
         .family = .gemma,
@@ -2180,6 +2187,7 @@ test "makeTrainerInputForExample builds sparse teacher soft targets" {
 }
 
 test "makeTrainerInputForTokenLogprobGrads keeps prompt rows zero and aligns completion weights" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var ctx = GemmaAutodiffCtx.init(.{
         .family = .gemma,
@@ -2225,6 +2233,7 @@ test "makeTrainerInputForTokenLogprobGrads keeps prompt rows zero and aligns com
 }
 
 test "makeTrainerInputForExample scales teacher soft targets by temperature squared" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var ctx = GemmaAutodiffCtx.init(.{
         .family = .gemma,
@@ -2275,3 +2284,5 @@ test "makeTrainerInputForExample scales teacher soft targets by temperature squa
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), owned.targets[0 * 32 + 5], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 6.0), owned.targets[0 * 32 + 6], 1e-6);
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -33,7 +33,7 @@ pub fn requireSealed(capture: population.Capture, group: u64, result: owners.Res
 
 test "restore owner SQL population recovery requires sealed scoped output and expires only incomplete captures" {
     const capture: population.Capture = .{ .capture_id = @splat(1), .definition = @splat(2), .source_definition = @splat(3), .target_schema = @splat(4), .principal_instance = @splat(5), .catalog_revision = 6, .write_version = 7, .expires_at_ms = 100 };
-    for ([_]@import("antfly_local_sources").storage_db_restore_staging.Phase{ .reserved, .importing }) |phase| {
+    for ([_]@import("antfly_local_sources").storage_db_restore_staging_contract.Phase{ .reserved, .importing }) |phase| {
         const response: owners.Response = .{ .phase = phase, .rows = 0, .receipt = @splat(1) };
         try std.testing.expectError(error.RestoreStagingWait, requireSealed(capture, 8, response, 99));
         try std.testing.expectError(error.SourceSnapshotIncomplete, requireSealed(capture, 8, response, 100));

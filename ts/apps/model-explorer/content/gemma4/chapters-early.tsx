@@ -170,7 +170,7 @@ export function Gemma4EarlyChapters({ spec }: ChaptersProps) {
           <p>
             <CodeLink link={L("gpt-qk-head-norm")} /> ·{" "}
             <CodeLink link={L("kernel-head-rms-rope")} />{" "}
-            <EnvFlagChip name="ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION" defaultOn={false} />
+            <EnvFlagChip name="ANTFLY_A4B_SCHEDULE_OFF" defaultOn={false} />
           </p>
         </Scene>
         <Scene id="gqa" graphic={<GqaGroupingFigure isE4b={isE4b} />}>

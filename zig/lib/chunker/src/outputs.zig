@@ -220,6 +220,8 @@ pub const Result = struct {
     labels: ?[]const Label = null,
     speaker_spans: ?[]const diarization.SpeakerSpan = null,
     speakers_saturated: ?bool = null,
+    /// By the end of this window speech without a diarizer slot was heard.
+    speakers_dropped: ?bool = null,
     speaker_model_revision: ?[]const u8 = null,
 
     pub fn reusable(self: Result) bool {

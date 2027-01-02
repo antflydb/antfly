@@ -23,7 +23,7 @@ const scalar = @import("antfly_local_sources").sql_scalar;
 const settings = @import("antfly_local_sources").sql_setting_catalog;
 const policies = @import("antfly_local_sources").system_catalog_policies;
 const domain = @import("antfly_local_sources").system_catalog_domain;
-const server_mod = @import("../../http_server.zig");
+const server_mod = @import("antfly_source_root").antfly_sources.http_server;
 const operation = @import("antfly_local_sources").api_operation;
 
 const SettingLoader = struct {

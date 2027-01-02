@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const graph = @import("graph.zig");
 const node = @import("node.zig");
 const Shape = @import("shape.zig").Shape;
@@ -87,7 +88,7 @@ test "deberta training attention graph preserves all five VJPs and integer repla
 }
 
 test "deberta training attention graph allocation failures preserve caller ownership" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, exercise, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, exercise, .{});
 }
 
 test "deberta training attention graph rejects malformed shapes and unsafe dimensions" {

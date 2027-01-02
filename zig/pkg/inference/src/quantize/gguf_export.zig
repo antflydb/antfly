@@ -28,7 +28,7 @@ pub fn run(allocator: Allocator, io: std.Io, opts: options.Options) !void {
     if (native_parakeet.isModelDir(allocator, opts.model_dir)) {
         const precision = native_parakeet.Precision.parse(opts.format) orelse return error.InvalidArguments;
         if (opts.quantize_include_prefixes != null or opts.quantize_exclude_prefixes != null or
-            opts.projector_output_path != null or opts.projector_format != null)
+            opts.projector_output_path != null)
             return error.UnsupportedParakeetExportOptions;
         if (opts.dry_run) {
             _ = try native_parakeet.loadConfig(allocator, opts.model_dir);
@@ -76,7 +76,6 @@ fn runExportGguf(allocator: Allocator, io: std.Io, opts: options.Options, base_a
     if (opts.quantize_include_prefixes) |value| try argv.appendSlice(allocator, &.{ "--quantize-include", value });
     if (opts.quantize_exclude_prefixes) |value| try argv.appendSlice(allocator, &.{ "--quantize-exclude", value });
     if (opts.projector_output_path) |value| try argv.appendSlice(allocator, &.{ "--projector-output", value });
-    if (opts.projector_format) |value| try argv.appendSlice(allocator, &.{ "--projector-format", value });
     if (opts.dry_run) try argv.append(allocator, "--dry-run");
 
     try native_export_gguf.main(allocator, io, argv.items);

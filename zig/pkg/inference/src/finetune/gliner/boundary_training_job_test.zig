@@ -31,11 +31,13 @@ fn pin(value: std.json.Value) !bundle.Digest {
 }
 
 test "boundary training job published small heads matches uninterrupted durable resume and portable source reload" {
+    try built_architectures.skipUnless(.gliner);
     const source_path = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_TRAINING_JOB_MODEL_DIR") orelse return error.SkipZigTest;
     try publishedSmallHeads(source_path, .native);
 }
 
 test "boundary training job resident Metal published small heads matches uninterrupted durable resume and portable source reload" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     const source_path = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_TRAINING_JOB_METAL_MODEL_DIR") orelse return error.SkipZigTest;
     try publishedSmallHeads(source_path, .resident_metal);
@@ -158,6 +160,7 @@ fn publishedSmall(source_path: []const u8, execution: Execution, mode: @import("
 }
 
 test "boundary training job regional numeric limits preserve semantics and enclosing admission" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const parsed = try std.json.parseFromSlice(job.Config, a,
         \\{"version":1,"source_dir":"/tmp/source","train_file":"/tmp/train.jsonl","output_dir":"/tmp/new-run","run":{"mode":"full"},"attention_profile":"replay_tiled_v1","activation_profile":"layer_recompute_v1","training_limits":{"max_recomputed_batch_scratch_bytes":33554432,"step":{"recomputation":{"max_plan_host_bytes":67108864,"max_compile_bytes":2147483648,"max_host_bytes":2147483648,"max_backend_bytes":4294967296},"replay":{"max_host_bytes":16777216,"max_mask_bytes":8388608,"max_explicit_bytes":134217728}}}}
@@ -193,13 +196,17 @@ test "boundary training job regional numeric limits preserve semantics and enclo
 }
 
 test "boundary training job CUDA published small heads durable resume and portable reload" {
+    try built_architectures.skipUnless(.gliner);
     try @import("../../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
     const source = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_TRAINING_JOB_CUDA_MODEL_DIR") orelse return error.SkipZigTest;
     try publishedSmallHeads(source, .resident_cuda);
 }
 
 test "boundary training job CUDA published full small durable resume and portable reload" {
+    try built_architectures.skipUnless(.gliner);
     try @import("../../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
     const source = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_TRAINING_JOB_CUDA_FULL_MODEL_DIR") orelse return error.SkipZigTest;
     try publishedSmall(source, .resident_cuda, .full);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

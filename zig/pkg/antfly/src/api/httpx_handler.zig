@@ -46,7 +46,7 @@ var restore_owner_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGa
 var online_merge_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 var txn_prepare_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 var checkpoint_operator_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
-const http_server_mod = @import("http_server.zig");
+const http_server_mod = @import("antfly_source_root").antfly_sources.http_server;
 const operation_contract = @import("antfly_local_sources").api_operation;
 const probe_operations = @import("probe_operations.zig");
 const storage_maintenance_operations = @import("storage_maintenance_operations.zig");
@@ -1267,6 +1267,7 @@ test "artifact graph expansion keeps the agent owner through the structural key 
 /// Request-scoped generation for native agents. Every model round is a
 /// cancellation and deadline boundary.
 const AgentGenerationRunner = struct {
+    server: ?*ApiHttpServer = null,
     delivery: AgentGeneration,
     admission: ?ApiHttpServer.ManagedReadFence = null,
     chatgpt: ?*@import("antfly_local_sources").chatgpt_manager.Manager = null,
@@ -1284,7 +1285,7 @@ const AgentGenerationRunner = struct {
     fn iface(runner: *@This()) retrieval_agent.GenerationRunner {
         return .{
             .ptr = runner,
-            .vtable = &.{ .execute_chain = executeChain, .check = check },
+            .vtable = &.{ .execute_chain = executeChain, .check = check, .memory_module = generateWithMemoryModule },
             .submitted_since_checkpoint = &runner.delivery.submitted,
         };
     }
@@ -1293,6 +1294,29 @@ const AgentGenerationRunner = struct {
         const runner: *@This() = @ptrCast(@alignCast(raw));
         try runner.request_context.check();
         if (runner.admission) |admission| try admission.checkAgent();
+    }
+
+    fn generateWithMemoryModule(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8) ![]const u8 {
+        const runner: *@This() = @ptrCast(@alignCast(ptr));
+        const server = runner.server orelse return error.MissingGenerationConfig;
+        const connection = if (server.cfg.local_inference_connection_target != null) common_config.local_inference_connection_id else common_config.default_inference_connection_id;
+        const operation = "generate";
+        const owner = try server.inferenceConnectionAdmissionOwner(connection, operation);
+        if (owner == .caller and !server.tryAcquireInference()) return error.InferenceCapacityUnavailable;
+        defer if (owner == .caller) server.releaseInference();
+        const cancellation = if (runner.request_context.cancellation) |token| httpx.CancellationToken.fromCallback(token.ptr, token.is_cancelled_fn) else null;
+        var client = httpx.Client.initWithConfig(a, runner.io, .{ .keep_alive = false, .retry_policy = .{ .max_retries = 0 }, .equivalent_route = try common_config.provider_transport_route.configured() });
+        defer client.deinit();
+        try check(ptr);
+        var result = try connections_api.invokeInferenceConnectionWithMethod(a, if (owner == .target) null else &client, server.cfg.node_config, server.cfg.local_inference_connection_target, server.cfg.secret_store, connection, operation, body, cancellation, runner.request_context.deadline_ns orelse connections_api.inferenceInvocationDeadlineNs(), .{}, .post);
+        defer result.deinit(a);
+        try check(ptr);
+        return switch (result.status) {
+            200 => try a.dupe(u8, result.body),
+            400, 404, 413 => error.InvalidRetrievalAgentRequest,
+            429, 503 => error.InferenceCapacityUnavailable,
+            else => error.GenerationFailed,
+        };
     }
 
     fn executeChain(
@@ -12357,6 +12381,7 @@ pub const AntflyApiHandler = struct {
         const personal_owner = self.personalOwner(ctx, authenticated_identity) catch null;
         defer if (personal_owner) |owner| ctx.allocator.free(owner);
         var generation_runner = RetrievalGenerationRunner{
+            .server = self.api_server,
             .delivery = .{ .pool = &self.api_server.generation_pool },
             .admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity),
             .chatgpt = if (self.api_server.connectorCapabilities().chatgpt.enabled) self.api_server.cfg.chatgpt else null,
@@ -12504,6 +12529,7 @@ pub const AntflyApiHandler = struct {
                 .request_context = request_context,
             },
             .generation = .{
+                .server = self.api_server,
                 .delivery = .{ .pool = &self.api_server.generation_pool },
                 .admission = ApiHttpServer.ManagedReadFence.agent(identity),
                 .antfly_provider = self.api_server.antfly_provider,
@@ -24632,7 +24658,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
     for ([_][]const u8{ "SELECT id FROM usage_records WHERE _id = 'a'", "SELECT SUM(amount) FROM usage_records", "SELECT u.id FROM usage_records u JOIN usage_records v ON u.id = v.id", "SELECT 1" }) |statement| {
         var compiled_receipt = try @import("antfly_local_sources").sql_compiler.compile(alloc, statement, .{});
         defer compiled_receipt.deinit();
-        var receipt_identity: ?@import("http_server.zig").AuthenticatedIdentity = null;
+        var receipt_identity: ?@import("antfly_source_root").antfly_sources.http_server.AuthenticatedIdentity = null;
         var receipt_adapter: @import("sql/execution/execution.zig").Adapter = .{ .server = &server, .identity = &receipt_identity, .context = .{}, .read_requirements = .{ .visibility = .accepted, .after_write = .{ .table_id = 999, .object_generation = 9, .wal_lsn = 999999 }, .wait_ms = 0 } };
         try std.testing.expectError(error.ReadReceiptGenerationMismatch, receipt_adapter.execute(alloc, &compiled_receipt, &.{}, .{}, null));
         try std.testing.expectError(error.ReadReceiptGenerationMismatch, @import("antfly_local_sources").sql_read_stream.Stream.open(alloc, receipt_adapter.backend(), &compiled_receipt, &.{}, .{}));

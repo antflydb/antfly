@@ -68,12 +68,15 @@ pub const DType = enum(u8) {
     i16 = 4,
     u8 = 5,
     bool_ = 6,
+    /// Half-precision storage some programs read directly (the transducer
+    /// decode's weights); no general operator takes it.
+    f16 = 7,
 
     pub fn byteSize(self: DType) usize {
         return switch (self) {
             .f32, .i32 => 4,
             .i64 => 8,
-            .i16 => 2,
+            .i16, .f16 => 2,
             .i8, .u8, .bool_ => 1,
         };
     }
@@ -452,7 +455,8 @@ fn noteDeviceOwnedCreate(handle: *anyopaque, byte_len: usize, dims: []const i32)
     noteOwnedAllocationRecord(handle, byte_len, dims);
     const previous_peak = memoryLoad(.device_owned_peak_live_bytes);
     memoryPeak(.device_owned_peak_live_bytes, live_bytes);
-    const limit = traceOwnedAllocLimit();
+    // Both traces imply `recording`, which is read once per process.
+    const limit = if (recording) traceOwnedAllocLimit() else 0;
     if (limit > 0 and owned_alloc_trace_count < limit and byte_len >= traceOwnedAllocMinBytes()) {
         owned_alloc_trace_count += 1;
         std.debug.print(
@@ -465,7 +469,7 @@ fn noteDeviceOwnedCreate(handle: *anyopaque, byte_len: usize, dims: []const i32)
         }
         std.debug.print("]\n", .{});
     }
-    if (memoryLoad(.device_owned_peak_live_bytes) > previous_peak) printOwnedPeakSnapshot();
+    if (recording and memoryLoad(.device_owned_peak_live_bytes) > previous_peak) printOwnedPeakSnapshot();
 }
 
 fn noteDeviceOwnedRelease(handle: *anyopaque, byte_len: usize) void {
@@ -583,6 +587,7 @@ extern fn antfly_metal_buffer_upload(
     src: *const anyopaque,
     length: usize,
 ) c_int;
+extern fn antfly_metal_buffer_fill_zero(runtime: *anyopaque, handle: *anyopaque, offset: usize, length: usize) c_int;
 extern fn antfly_metal_buffer_copy(
     runtime: *anyopaque,
     src_handle: *anyopaque,
@@ -1591,6 +1596,17 @@ pub const MetalTensor = struct {
         if (antfly_metal_buffer_upload(dev.ref.runtime, dev.ref.handle, dev.byte_offset, input.ptr, input.len) != 0)
             return error.MetalBufferUploadFailed;
         transfer_audit.upload(input.len);
+    }
+
+    /// Zero the tensor's bytes on the device (one blit fill; no host staging).
+    pub fn fillZero(self: *MetalTensor) !void {
+        if (self.isReadOnlyPhysical()) return error.ReadOnlyPhysicalStorage;
+        const dev = self.device orelse return error.UnsupportedTensorType;
+        if (dev.ref.released or dev.ref.ref_count.load(.acquire) == 0) return error.ReleasedDeviceBuffer;
+        if (dev.byte_len == 0) return;
+        self.invalidateHostMirror();
+        if (antfly_metal_buffer_fill_zero(dev.ref.runtime, dev.ref.handle, dev.byte_offset, dev.byte_len) != 0)
+            return error.MetalBufferUploadFailed;
     }
 
     /// Return a host-backed `[]f32` view. For pure host tensors this is

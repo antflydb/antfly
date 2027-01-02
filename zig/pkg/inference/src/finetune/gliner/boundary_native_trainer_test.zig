@@ -358,6 +358,7 @@ fn exerciseConfig(a: std.mem.Allocator, execution: controller.Execution, attenti
 }
 
 test "boundary native trainer composes ModernBERT full and heads jobs with cancellation and durable partial resume" {
+    try built_architectures.skipUnless(.gliner);
     // Training creates many short-lived tensor bindings. Retain memory-safety
     // and leak checks without unwinding allocation stacks for every operation.
     var allocator_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
@@ -367,12 +368,14 @@ test "boundary native trainer composes ModernBERT full and heads jobs with cance
 }
 
 test "boundary native trainer resident Metal composes ModernBERT full and heads jobs with exact durable resume" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     try exerciseModernBert(std.testing.allocator, .resident_metal, .materialized_v1);
 }
 
 test "boundary native trainer composes ModernBERT fused-attention full and heads jobs with durable partial resume" {
+    try built_architectures.skipUnless(.gliner);
     // Training creates many short-lived tensor bindings. Retain memory-safety
     // and leak checks without unwinding allocation stacks for every operation.
     var allocator_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
@@ -382,12 +385,14 @@ test "boundary native trainer composes ModernBERT fused-attention full and heads
 }
 
 test "boundary native trainer resident Metal composes ModernBERT fused-attention full and heads jobs with exact durable resume" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     try exerciseModernBert(std.testing.allocator, .resident_metal, .replay_tiled_v1);
 }
 
 test "boundary native trainer composes immutable batches full and heads training cancellation and durable partial resume" {
+    try built_architectures.skipUnless(.gliner);
     // Keep leak checks and failure injection; allocation backtraces are opt-in.
     var allocator_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
     defer std.debug.assert(allocator_state.deinit() == 0);
@@ -396,12 +401,14 @@ test "boundary native trainer composes immutable batches full and heads training
 }
 
 test "boundary native trainer resident Metal composes tiny full and heads jobs with exact durable resume" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     try exercise(std.testing.allocator, .resident_metal, .materialized_v1);
 }
 
 test "boundary native trainer replay attention full and heads jobs preserve cancellation and partial resume identity" {
+    try built_architectures.skipUnless(.gliner);
     // Keep leak checks and failure injection; allocation backtraces are opt-in.
     var allocator_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
     defer std.debug.assert(allocator_state.deinit() == 0);
@@ -410,12 +417,14 @@ test "boundary native trainer replay attention full and heads jobs preserve canc
 }
 
 test "boundary native trainer replay attention resident Metal full and heads jobs preserve partial resume identity" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     try exercise(std.testing.allocator, .resident_metal, .replay_tiled_v1);
 }
 
 test "boundary native trainer regional recomputation two layers full and heads preserve cancellation and exact partial resume" {
+    try built_architectures.skipUnless(.gliner);
     // Keep leak checks and failure injection; allocation backtraces are opt-in.
     var allocator_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
     defer std.debug.assert(allocator_state.deinit() == 0);
@@ -424,12 +433,14 @@ test "boundary native trainer regional recomputation two layers full and heads p
 }
 
 test "boundary native trainer regional recomputation resident Metal two layers full and heads preserve exact partial resume" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     try exerciseWithActivation(std.testing.allocator, .resident_metal, .replay_tiled_v1, .layer_recompute_v1);
 }
 
 test "boundary native trainer allocation failures distinguish phase limits resize recovery and backing OOM" {
+    try built_architectures.skipUnless(.gliner);
     const Budget = @import("../../runtime/bounded_allocator.zig").BoundedAllocator;
     const a = std.testing.allocator;
     var failing_host = std.testing.FailingAllocator.init(a, .{});
@@ -591,6 +602,7 @@ fn restoredFlushAdmission(a: std.mem.Allocator) !void {
 }
 
 test "boundary native trainer resident restored partial flush enforces combined admission before mutation" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     const before = metal_tensor.memoryStatsSnapshot();
@@ -599,17 +611,20 @@ test "boundary native trainer resident restored partial flush enforces combined 
 }
 
 test "boundary native trainer CUDA full and heads materialized and replay preserve durable resume" {
+    try built_architectures.skipUnless(.gliner);
     try @import("../../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
     try exercise(std.testing.allocator, .resident_cuda, .materialized_v1);
     try exercise(std.testing.allocator, .resident_cuda, .replay_tiled_v1);
 }
 
 test "boundary native trainer CUDA layer recomputation preserves durable resume" {
+    try built_architectures.skipUnless(.gliner);
     try @import("../../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
     try exerciseWithActivation(std.testing.allocator, .resident_cuda, .replay_tiled_v1, .layer_recompute_v1);
 }
 
 test "boundary native trainer CUDA fused boundary attention preserves durable resume and recomputation" {
+    try built_architectures.skipUnless(.gliner);
     try @import("../../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
     try exerciseWithBoundaryAttention(std.testing.allocator, .resident_cuda, .materialized_v1, .retained_v1, true);
     try exerciseWithBoundaryAttention(std.testing.allocator, .resident_cuda, .replay_tiled_v1, .layer_recompute_v1, true);
@@ -722,6 +737,7 @@ const NeckedFixture = struct {
 };
 
 test "boundary native trainer distills a necked ModernBERT from a teacher and leaves every head weight frozen" {
+    try built_architectures.skipUnless(.gliner);
     // Training creates many short-lived tensor bindings. Retain memory-safety
     // and leak checks without unwinding allocation stacks for every operation.
     var allocator_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
@@ -776,6 +792,7 @@ test "boundary native trainer distills a necked ModernBERT from a teacher and le
 }
 
 test "boundary native trainer prefetches the next microbatch's teacher states without changing the run" {
+    try built_architectures.skipUnless(.gliner);
     // Training creates many short-lived tensor bindings. Retain memory-safety
     // and leak checks without unwinding allocation stacks for every operation.
     var allocator_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
@@ -820,6 +837,7 @@ test "boundary native trainer prefetches the next microbatch's teacher states wi
 }
 
 test "boundary native trainer fits an identity neck to the teacher before the first update" {
+    try built_architectures.skipUnless(.gliner);
     // Training creates many short-lived tensor bindings. Retain memory-safety
     // and leak checks without unwinding allocation stacks for every operation.
     var allocator_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
@@ -897,6 +915,7 @@ fn firstStates(a: std.mem.Allocator, fixture: *NeckedFixture, execution: control
 }
 
 test "boundary native trainer resident Metal first step computes the native objective" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -955,6 +974,7 @@ test "boundary native trainer resident Metal first step computes the native obje
 }
 
 test "resident Metal ModernBERT encoder nodes match the interpreter" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -1077,6 +1097,7 @@ test "resident Metal ModernBERT encoder nodes match the interpreter" {
 }
 
 test "boundary native trainer fits the same neck on Metal as on the CPU" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -1102,3 +1123,5 @@ test "boundary native trainer fits the same neck on Metal as on the CPU" {
     std.debug.print("neck fit CPU vs Metal: max difference {d}\n", .{worst});
     try std.testing.expect(worst < 1e-3);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

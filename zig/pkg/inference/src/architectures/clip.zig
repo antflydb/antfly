@@ -170,6 +170,7 @@ fn clipEotPosition(input_ids: []const i64, batch_index: usize, seq_len: usize) u
 }
 
 test "clip text pooling selects first highest token id as eot" {
+    try built_architectures.skipUnless(.clip);
     const ids = [_]i64{
         49406, 111, 49407, 49407, 0,
         49406, 222, 333,   49407, 0,
@@ -635,6 +636,7 @@ fn fmt(buf: *[128]u8, comptime format: []const u8, args: anytype) ![]const u8 {
 }
 
 test "native clip vision patch weight direct path matches explicit 2d reshape" {
+    try built_architectures.skipUnless(.clip);
     const allocator = std.testing.allocator;
     var weight_store = native_compute.WeightStore{
         .allocator = allocator,
@@ -732,6 +734,7 @@ const clip_test_config = clip_mod.Config{
 };
 
 test "clip resident vision matches host reference without intermediate readbacks" {
+    try built_architectures.skipUnless(.clip);
     const allocator = std.testing.allocator;
     for ([_]bool{ false, true }) |projected| {
         var store = native_compute.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
@@ -745,6 +748,7 @@ test "clip resident vision matches host reference without intermediate readbacks
 }
 
 test "clip resident vision validates input and backend before execution" {
+    try built_architectures.skipUnless(.clip);
     const allocator = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
     defer store.deinitOwned();
@@ -813,6 +817,7 @@ fn checkClipResidentParity(allocator: std.mem.Allocator, cb: ComputeBackend, ref
 }
 
 test "clip resident vision Metal parity on hardware" {
+    try built_architectures.skipUnless(.clip);
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     const metal_runtime = @import("../backends/metal_runtime.zig");
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
@@ -845,6 +850,7 @@ test "clip resident vision Metal parity on hardware" {
 }
 
 test "clip resident vision CUDA parity on hardware" {
+    try built_architectures.skipUnless(.clip);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const allocator = std.testing.allocator;
@@ -877,6 +883,7 @@ fn unavailableClipGather(_: *anyopaque, _: *const ops.TakeRowsRequest) anyerror!
 }
 
 test "clip resident vision propagates execution failures and frees intermediates" {
+    try built_architectures.skipUnless(.clip);
     const allocator = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
     defer store.deinitOwned();
@@ -954,16 +961,20 @@ fn checkClipTextResident(cb: ComputeBackend, reference: ComputeBackend) !void {
     try std.testing.expectError(error.UnsupportedResidentClipText, textEncoderForwardTensor(&decline, a, cfg, &ids, 2, 4));
 }
 test "CLIP text resident head actual Native matches frozen host pooling and projection" {
+    try built_architectures.skipUnless(.clip);
     try @import("../ops/media_residency_test.zig").onNative(populateClipTextResidentWeights, checkClipTextResident);
 }
 test "CLIP text resident head actual Metal matches frozen host pooling without intermediate downloads" {
+    try built_architectures.skipUnless(.clip);
     try @import("../ops/media_residency_test.zig").onMetal(populateClipTextResidentWeights, checkClipTextResident);
 }
 test "CLIP text resident head actual CUDA matches frozen host pooling without intermediate downloads" {
+    try built_architectures.skipUnless(.clip);
     try @import("../ops/media_residency_test.zig").onCuda(populateClipTextResidentWeights, checkClipTextResident);
 }
 
 test "CLIP text resident entry allocation faults retire partial actual Native outputs" {
+    try built_architectures.skipUnless(.clip);
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
@@ -982,6 +993,7 @@ test "CLIP text resident entry allocation faults retire partial actual Native ou
 }
 
 test "CLIP text resident cancellation checkpoints preserve actual Native recovery" {
+    try built_architectures.skipUnless(.clip);
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     var weights = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
@@ -1011,6 +1023,7 @@ test "CLIP text resident cancellation checkpoints preserve actual Native recover
 }
 
 test "CLIP text post-producer row refusal propagates without replay or host fallback" {
+    try built_architectures.skipUnless(.clip);
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     var weights = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
@@ -1040,3 +1053,5 @@ test "CLIP text post-producer row refusal propagates without replay or host fall
     try std.testing.expectError(error.UnsupportedResidentClipText, textEncoderForwardTensor(&cb, a, clip_text_resident_test_config, &.{ 0, 7, 7, 1 }, 1, 4));
     try std.testing.expectEqual(@as(usize, 0), Probe.embedding_calls);
 }
+
+const built_architectures = @import("built.zig");

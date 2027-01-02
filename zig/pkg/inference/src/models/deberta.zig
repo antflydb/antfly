@@ -64,8 +64,7 @@ pub const GlinerCountLayer = enum { count_lstm, count_lstm_v2 };
 /// the fly (classifier logit error 3e-2 vs 8e-4). Every route over one
 /// session uses this same policy so its prepared encoder slots agree.
 pub fn glinerPrefersWeightMirrors(config: Config) bool {
-    if (config.hidden_size < 1024 or !config.gliner_quantized_weights) return true;
-    return @import("antfly_platform").env.getenvBool("ANTFLY_METAL_GLINER_LARGE_WEIGHT_MIRRORS");
+    return config.hidden_size < 1024 or !config.gliner_quantized_weights;
 }
 
 pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !Config {
@@ -119,6 +118,7 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !Config
 }
 
 test "DeBERTa PII specialty F32 mirror policy cannot be declared by model JSON" {
+    try built_architectures.skipUnless(.deberta);
     const config = try parseConfig(std.testing.allocator,
         \\{"model_type":"deberta-v2","hidden_size":768,"metal_require_f32_weight_mirrors":true}
     );
@@ -211,6 +211,7 @@ fn metaF32(view: gguf_metadata.View, buf: *[96]u8, arch: []const u8, suffix: []c
 }
 
 test "relative position bucket" {
+    try built_architectures.skipUnless(.deberta);
     // Position 0 → index 256 (center of 512-row table)
     try std.testing.expectEqual(@as(u32, 256), relativePositionBucket(0, 256, 512));
     // Position 1 → index 257 (identity mapping for small positions)
@@ -235,6 +236,7 @@ test "relative position bucket" {
 }
 
 test "parse config carries num_labels" {
+    try built_architectures.skipUnless(.deberta);
     const allocator = std.testing.allocator;
     const json_str =
         \\{"model_type":"deberta-v3","hidden_size":768,"num_hidden_layers":12,"num_attention_heads":12,"intermediate_size":3072,"num_labels":3}
@@ -245,6 +247,7 @@ test "parse config carries num_labels" {
 }
 
 test "parse config honors exact and tanh DeBERTa GELU contracts" {
+    try built_architectures.skipUnless(.deberta);
     const a = std.testing.allocator;
     const exact = try parseConfig(a, "{\"hidden_act\":\"gelu\"}");
     try std.testing.expect(exact.use_exact_gelu);
@@ -261,6 +264,7 @@ test "parse config honors exact and tanh DeBERTa GELU contracts" {
 }
 
 test "parse config infers num_labels from id2label" {
+    try built_architectures.skipUnless(.deberta);
     const allocator = std.testing.allocator;
     const json_str =
         \\{"model_type":"deberta-v2","hidden_size":384,"id2label":{"0":"O","1":"B-EMAIL","2":"I-EMAIL"}}
@@ -270,6 +274,7 @@ test "parse config infers num_labels from id2label" {
 }
 
 test "parse config fails closed on share_att_key=false" {
+    try built_architectures.skipUnless(.deberta);
     const allocator = std.testing.allocator;
     const shared = try parseConfig(allocator,
         \\{"model_type":"deberta-v3","hidden_size":768,"share_att_key":true}
@@ -281,6 +286,7 @@ test "parse config fails closed on share_att_key=false" {
 }
 
 test "isDebertaModel matches supported model types" {
+    try built_architectures.skipUnless(.deberta);
     try std.testing.expect(isDebertaModel("deberta"));
     try std.testing.expect(isDebertaModel("deberta-v2"));
     try std.testing.expect(isDebertaModel("deberta-v3"));
@@ -288,6 +294,7 @@ test "isDebertaModel matches supported model types" {
 }
 
 test "parse gguf metadata for deberta config" {
+    try built_architectures.skipUnless(.deberta);
     const allocator = std.testing.allocator;
     var data = std.ArrayList(u8).empty;
     defer data.deinit(allocator);
@@ -357,3 +364,5 @@ fn padToAlignment(allocator: std.mem.Allocator, data: *std.ArrayList(u8), alignm
         try data.appendNTimes(allocator, 0, aligned - data.items.len);
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

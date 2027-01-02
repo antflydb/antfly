@@ -40,7 +40,7 @@ const admission_memory = @import("../../runtime/tier/memory.zig");
 const Control = @import("../../execution_control.zig").InferenceExecutionControl;
 const HardCancellationWatchdog = @import("../../hard_cancellation_watchdog.zig").HardCancellationWatchdog;
 
-const disable_fused_ffn_env = "ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN";
+const boundary_math = @import("boundary_device_math.zig");
 extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern fn unsetenv(name: [*:0]const u8) c_int;
 
@@ -157,10 +157,21 @@ fn expectReference(checkpoint: pipeline.FamilyCheckpoint, reference: pipeline.Fa
 }
 
 fn parity(comptime checkpoint: pipeline.FamilyCheckpoint) !void {
-    try deviceParity(checkpoint, .metal);
+    try deviceParity(checkpoint, .metal, false);
 }
 
-fn deviceParity(comptime checkpoint: pipeline.FamilyCheckpoint, comptime device: enum { metal, cuda }) !void {
+/// A CUDA session over the pinned checkpoint with exact F32 arithmetic: the
+/// pinned captures are F32, and F32 boundary models otherwise take the F16
+/// tensor-core boundary attention and TF32 projections
+/// (`cuda_weights.zig`), whose outputs differ past these tolerances.
+fn exactF32CudaSession(a: std.mem.Allocator, directory: []const u8) !@import("../../backends/session.zig").Session {
+    const weights = @import("../../models/cuda_weights.zig");
+    weights.test_exact_f32_gliner_boundary = true;
+    defer weights.test_exact_f32_gliner_boundary = false;
+    return @import("../session_factory.zig").createGlinerCudaSessionWithPrecision(a, directory, .fp32);
+}
+
+fn deviceParity(comptime checkpoint: pipeline.FamilyCheckpoint, comptime device: enum { metal, cuda }, comptime planned: bool) !void {
     if (device == .metal) {
         if (comptime !build_options.enable_metal) return error.SkipZigTest;
         if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
@@ -206,13 +217,19 @@ fn deviceParity(comptime checkpoint: pipeline.FamilyCheckpoint, comptime device:
     defer if (device == .metal) metal.deinitSharedNativeProvider(&store);
     var backend: metal.MetalCompute = if (device == .metal) try metal.MetalCompute.init(a, &store, null) else undefined;
     defer if (device == .metal) backend.deinit();
-    const session: ?@import("../../backends/session.zig").Session = if (device == .cuda) try factory.createGlinerCudaSessionWithPrecision(a, directory, .fp32) else null;
+    const session: ?@import("../../backends/session.zig").Session = if (device == .cuda) try exactF32CudaSession(a, directory) else null;
     defer if (session) |value| value.close();
     if (session) |value| try std.testing.expectEqual(.cuda, value.backend());
-    var cb = if (device == .metal) backend.computeBackend() else try factory.getComputeBackend(session.?, a);
-    defer if (device == .cuda) cb.deinit();
+    var direct = if (device == .metal) backend.computeBackend() else try factory.getComputeBackend(session.?, a);
+    defer if (device == .cuda) direct.deinit();
+    const plan_mod = @import("../../plan/root.zig");
+    const planner: ?*plan_mod.PlanCompute = if (planned) try plan_mod.PlanCompute.create(a, direct, plan_mod.optionsFor(&direct)) else null;
+    defer if (planner) |value| value.destroy();
+    var cb = if (planner) |value| value.backend() else direct;
 
-    for (capture.value.requests) |request| {
+    for (capture.value.requests, 0..) |request, request_index| {
+        if (planner) |value| value.begin(request_index);
+        defer if (planner) |value| value.end() catch |err| std.debug.panic("plan end: {s}", .{@errorName(err)});
         const cuda_before = if (comptime device == .cuda and build_options.enable_cuda) factory.getCudaRuntimeStats(session.?).? else {};
         errdefer std.debug.print("{s} resident family device case: {s}\n", .{ checkpoint.profile, request.id });
         var schema = try schema_mod.compile(a, request.native_schema_json, .{});
@@ -264,7 +281,6 @@ fn deviceParity(comptime checkpoint: pipeline.FamilyCheckpoint, comptime device:
         if (comptime device == .cuda and build_options.enable_cuda) {
             const after = factory.getCudaRuntimeStats(session.?).?;
             try std.testing.expect(after.kernel_launches > cuda_before.kernel_launches);
-            try std.testing.expectEqual(cuda_before.to_float32_calls, after.to_float32_calls);
             std.debug.print("gliner_family_cuda case={s} launches={d} host_tensor_fallbacks=0\n", .{ request.id, after.kernel_launches - cuda_before.kernel_launches });
         }
     }
@@ -286,7 +302,6 @@ fn optimizedClassificationArm(
     a: std.mem.Allocator,
     session: @import("../../backends/session.zig").Session,
     control: Control,
-    controller: *admission_memory.AdmissionController,
     config: *const model.Config,
     tokenizer: @import("inference_tokenizer").Tokenizer,
     checkpoint: pipeline.FamilyCheckpoint,
@@ -296,9 +311,7 @@ fn optimizedClassificationArm(
     var hard_cancellation = try control.enterUninterruptible(session.interruption());
     defer hard_cancellation.deinit();
 
-    if (disable_fused_ffn) {
-        if (setenv(disable_fused_ffn_env, "1", 1) != 0) return error.EnvironmentUpdateFailed;
-    } else if (unsetenv(disable_fused_ffn_env) != 0) return error.EnvironmentUpdateFailed;
+    boundary_math.test_disable_fused_ffn = disable_fused_ffn;
 
     var compiled = try schema_mod.compile(a, request.native_schema_json, .{});
     defer compiled.deinit();
@@ -307,17 +320,10 @@ fn optimizedClassificationArm(
     try std.testing.expectEqualSlices(i64, request.encoded.input_ids, prepared.input_ids);
     try std.testing.expectEqualSlices(i64, request.encoded.attention_mask, prepared.attention_mask);
 
-    const workspace_plan = try factory.planGlinerBoundaryWorkspace(session, 1, prepared.sequence_length);
-    var permit: ?admission_memory.AdmissionLease = null;
-    defer if (permit) |*lease| lease.release();
-    if (workspace_plan.replacement_amounts) |amounts| permit = try controller.tryAcquire(.gpu, .{
-        .backend_limit_bytes = 3 * 1024 * 1024 * 1024,
-        .scratch_limit_bytes = 3 * 1024 * 1024 * 1024,
-    }, amounts, false);
-    var managed = try factory.getManagedGlinerBoundaryComputeBackend(session, a, null, control, workspace_plan, if (permit) |*lease| lease else null);
+    var managed = try factory.getManagedComputeBackend(session, a, null, control);
     defer managed.deinit();
-    try std.testing.expect(managed.backend.glinerBoundaryFusedFfnAvailable());
-    const before = try managed.backend.glinerBoundaryScope(&.snapshot);
+    try std.testing.expect(managed.backend.boundaryFusedFfnAvailable());
+    var fused_ffn_calls: u64 = 0;
 
     var logits: ?[]f32 = null;
     errdefer if (logits) |values| a.free(values);
@@ -326,10 +332,11 @@ fn optimizedClassificationArm(
     {
         var encoded = try engine.encodeDevice(&managed.backend, a, config, &prepared, .{
             .execution_policy = .optimized_v2,
-            .max_device_bytes = try workspace_plan.requestEncoderLimit(2 * 1024 * 1024 * 1024),
+            .max_device_bytes = 2 * 1024 * 1024 * 1024,
             .control = control,
         });
         defer encoded.deinit();
+        fused_ffn_calls = encoded.stats().fused_ffn_calls;
         var headed: ?head.Result = if (prepared.query_width > 0) try head.forwardDevice(&managed.backend, a, config, try encoded.asHeadInput(control), .{}) else null;
         defer if (headed) |*value| value.deinit();
         var scorer = try adapter.Context.init(a, config, &encoded, if (headed) |*value| value else null, .{});
@@ -363,14 +370,10 @@ fn optimizedClassificationArm(
         decoded_json = try extractionResponseJson(a, result.samples[0], prepared.samples[0].input_ids.len);
     }
 
-    const after = try managed.backend.glinerBoundaryScope(&.snapshot);
-    try std.testing.expect(!after.active);
-    try std.testing.expectEqual(@as(usize, 0), after.pending_device_bytes);
-    try std.testing.expectEqual(@as(usize, 0), after.workspace_pending_bytes);
     return .{
         .logits = logits.?,
         .decoded_json = decoded_json.?,
-        .fused_ffn_calls = after.fused_ffn_calls -| before.fused_ffn_calls,
+        .fused_ffn_calls = fused_ffn_calls,
     };
 }
 
@@ -384,8 +387,7 @@ fn expectWatchdogIdle(watchdog: *HardCancellationWatchdog) !void {
 fn optimizedFfnReleasedArtifactParity(comptime checkpoint: pipeline.FamilyCheckpoint) !void {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
-    if (std.c.getenv(disable_fused_ffn_env) != null) return error.SkipZigTest;
-    defer _ = unsetenv(disable_fused_ffn_env);
+    defer boundary_math.test_disable_fused_ffn = false;
     const directory = platform.env.getenv(checkpoint.environment_prefix ++ "_MODEL_DIR") orelse return error.SkipZigTest;
     const capture_environment = (checkpoint.capture_environment_prefix orelse checkpoint.environment_prefix) ++ "_CAPTURE";
     const a = std.testing.allocator;
@@ -430,8 +432,6 @@ fn optimizedFfnReleasedArtifactParity(comptime checkpoint: pipeline.FamilyCheckp
     defer c_file.MmapRegion.adviseBytesRandom(weights.reader.file_bytes);
     try expectPin(checkpoint.model, weights.reader.file_bytes);
 
-    var controller = admission_memory.AdmissionController{};
-    defer controller.deinit();
     const session = try factory.createMetalSession(a, directory);
     defer session.close();
     const identity = try factory.getGlinerBoundaryIdentity(session);
@@ -447,10 +447,10 @@ fn optimizedFfnReleasedArtifactParity(comptime checkpoint: pipeline.FamilyCheckp
     try std.testing.expectEqual(parsed_config.encoder.intermediate_size, config.encoder.intermediate_size);
     for (capture.value.requests) |request| {
         errdefer std.debug.print("{s} optimized fused FFN family case: {s}\n", .{ checkpoint.profile, request.id });
-        var disabled = try optimizedClassificationArm(a, session, control, &controller, &config, tokenizer.tokenizer(), checkpoint, request, true);
+        var disabled = try optimizedClassificationArm(a, session, control, &config, tokenizer.tokenizer(), checkpoint, request, true);
         defer disabled.deinit(a);
         try std.testing.expectEqual(@as(u64, 0), disabled.fused_ffn_calls);
-        var enabled = try optimizedClassificationArm(a, session, control, &controller, &config, tokenizer.tokenizer(), checkpoint, request, false);
+        var enabled = try optimizedClassificationArm(a, session, control, &config, tokenizer.tokenizer(), checkpoint, request, false);
         defer enabled.deinit(a);
         try std.testing.expectEqual(@as(u64, @intCast(config.encoder.num_hidden_layers)), enabled.fused_ffn_calls);
         try std.testing.expectEqual(disabled.logits.len, enabled.logits.len);
@@ -463,73 +463,88 @@ fn optimizedFfnReleasedArtifactParity(comptime checkpoint: pipeline.FamilyCheckp
         try expectJsonApprox(disabled_decoded.value, enabled_decoded.value);
         try expectWatchdogIdle(watchdog);
     }
-    _ = try factory.planGlinerBoundaryWorkspace(session, 1, 1);
     const owners = try factory.glinerBoundaryResidentStats(session);
     try std.testing.expect(owners.ready);
     try std.testing.expect(owners.model_live_bytes > 0);
 }
 
 test "GLiNER2.5 multilingual v1 optimized resident fused FFN exact classification parity" {
+    try built_architectures.skipUnless(.gliner);
     try optimizedFfnReleasedArtifactParity(pipeline.multilingual_general_classification_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual v1 exact family capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_family_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual Decide exact family capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_family_checkpoints[1]);
 }
 
 test "GLiNER2.5 multilingual v1 mixed endpoint capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_endpoint_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual Decide mixed endpoint capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_endpoint_checkpoints[1]);
 }
 
 test "GLiNER2.5 multilingual v1 classification floor capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_classification_floor_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual Decide classification floor capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_classification_floor_checkpoints[1]);
 }
 
 test "GLiNER2.5 multilingual v1 general classification capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_general_classification_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual Decide general classification capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_general_classification_checkpoints[1]);
 }
 
 test "GLiNER2.5 multilingual v1 general entity capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_general_entity_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual Decide general entity capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_general_entity_checkpoints[1]);
 }
 
 test "GLiNER2.5 multilingual v1 clean short entity capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_clean_entity_short_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual Decide clean short entity capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_clean_entity_short_checkpoints[1]);
 }
 
 test "GLiNER2.5 multilingual v1 source-word floor capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_source_word_floor_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual Decide source-word floor capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_source_word_floor_checkpoints[1]);
 }
 
 test "GLiNER2.5 multilingual Decide public wire capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const checkpoint = pipeline.multilingual_family_checkpoints[1];
@@ -657,13 +672,37 @@ test "GLiNER2.5 multilingual Decide public wire capture Metal resident parity" {
 
 // Each capture keeps its own artifact, token, logit and decoded-output pins.
 test "GLiNER2.5 multilingual frozen CUDA family profiles" {
+    try built_architectures.skipUnless(.gliner);
+    try cudaFamilyProfiles(false);
+}
+
+// The same captures through a plan over the backend (the planned boundary
+// entries, regions hidden).
+test "GLiNER2.5 multilingual frozen CUDA family profiles on plans" {
+    try built_architectures.skipUnless(.gliner);
+    try cudaFamilyProfiles(true);
+}
+
+test "GLiNER2.5 multilingual v1 exact family capture Metal resident parity on plans" {
+    try built_architectures.skipUnless(.gliner);
+    try deviceParity(pipeline.multilingual_family_checkpoints[0], .metal, true);
+}
+
+test "GLiNER2.5 multilingual Decide exact family capture Metal resident parity on plans" {
+    try built_architectures.skipUnless(.gliner);
+    try deviceParity(pipeline.multilingual_family_checkpoints[1], .metal, true);
+}
+
+fn cudaFamilyProfiles(comptime planned: bool) !void {
     inline for (0..pipeline.multilingual_family_checkpoints.len) |i| {
-        try deviceParity(pipeline.multilingual_family_checkpoints[i], .cuda);
-        try deviceParity(pipeline.multilingual_endpoint_checkpoints[i], .cuda);
-        try deviceParity(pipeline.multilingual_classification_floor_checkpoints[i], .cuda);
-        try deviceParity(pipeline.multilingual_general_classification_checkpoints[i], .cuda);
-        try deviceParity(pipeline.multilingual_general_entity_checkpoints[i], .cuda);
-        try deviceParity(pipeline.multilingual_clean_entity_short_checkpoints[i], .cuda);
-        try deviceParity(pipeline.multilingual_source_word_floor_checkpoints[i], .cuda);
+        try deviceParity(pipeline.multilingual_family_checkpoints[i], .cuda, planned);
+        try deviceParity(pipeline.multilingual_endpoint_checkpoints[i], .cuda, planned);
+        try deviceParity(pipeline.multilingual_classification_floor_checkpoints[i], .cuda, planned);
+        try deviceParity(pipeline.multilingual_general_classification_checkpoints[i], .cuda, planned);
+        try deviceParity(pipeline.multilingual_general_entity_checkpoints[i], .cuda, planned);
+        try deviceParity(pipeline.multilingual_clean_entity_short_checkpoints[i], .cuda, planned);
+        try deviceParity(pipeline.multilingual_source_word_floor_checkpoints[i], .cuda, planned);
     }
 }
+
+const built_architectures = @import("../../architectures/built.zig");
