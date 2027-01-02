@@ -765,9 +765,44 @@ pub const FileSystem = struct {
     }
 
     pub fn crash(self: *FileSystem) !void {
-        self.handles.clearRetainingCapacity();
+        try self.crashScope(null);
+    }
+
+    /// A voter reboot loses its own device cache. Other voters in this
+    /// simulation share the namespace but retain their volatile state.
+    pub fn crashUnderPrefix(self: *FileSystem, prefix: []const u8) !void {
+        const resolved = try std.fs.path.resolve(self.allocator, &.{ "/", prefix });
+        defer self.allocator.free(resolved);
+        if (std.mem.eql(u8, resolved, "/")) return error.InvalidCrashScope;
+        try self.crashScope(resolved);
+    }
+
+    fn crashScope(self: *FileSystem, scope: ?[]const u8) !void {
+        if (scope) |root| {
+            // A rename across device boundaries cannot be rolled back by
+            // one device. Fail before invalidating any handles.
+            for (self.nodes.items) |node| {
+                if (node.durable_exists and pathWithin(root, node.path) != pathWithin(root, node.durable_path))
+                    return error.CrossDeviceCrash;
+            }
+            var stale: std.ArrayList(std.Io.File.Handle) = .empty;
+            defer stale.deinit(self.allocator);
+            var handles = self.handles.iterator();
+            while (handles.next()) |entry| {
+                if (pathWithin(root, entry.value_ptr.node.path)) try stale.append(self.allocator, entry.key_ptr.*);
+            }
+            for (stale.items) |handle| _ = self.handles.remove(handle);
+        } else {
+            self.handles.clearRetainingCapacity();
+        }
         self.paths.clearRetainingCapacity();
         for (self.nodes.items) |node| {
+            if (scope) |root| {
+                if (!pathWithin(root, node.path)) {
+                    if (node.exists) try self.paths.put(self.allocator, node.path, node);
+                    continue;
+                }
+            }
             node.exists = node.durable_exists;
             node.lock = .none;
             node.shared_lock_count = 0;
@@ -1174,6 +1209,36 @@ test "virtual filesystem enforces descriptor capacity partial writes and crash p
     try std.testing.expect(fs.closeFiles(&.{file}));
     try fs.crash();
     try std.testing.expectError(error.FileNotFound, fs.openFile(.cwd(), "ephemeral", .{}));
+}
+
+test "voter crash rolls back only its own bytes, handles and namespace" {
+    var fs = try FileSystem.init(std.testing.allocator, .{});
+    defer fs.deinit();
+    try fs.createDir(.cwd(), "n1", .default_dir, 1);
+    try fs.createDir(.cwd(), "n10", .default_dir, 1);
+    const target = try fs.createFile(.cwd(), "n1/log", .{ .read = true }, 1);
+    const other = try fs.createFile(.cwd(), "n10/log", .{ .read = true }, 1);
+    _ = try fs.writePositional(target, &.{}, &.{"old"}, 1, 0, 2);
+    try fs.syncFile(target);
+    try fs.syncNamespace();
+    _ = try fs.writePositional(target, &.{}, &.{"new"}, 1, 0, 3);
+    _ = try fs.writePositional(other, &.{}, &.{"hot"}, 1, 0, 4);
+    try fs.rename(.cwd(), "n1/log", .cwd(), "n10/incoming", false);
+    try std.testing.expectError(error.CrossDeviceCrash, fs.crashUnderPrefix("n1"));
+    try std.testing.expectError(error.InvalidCrashScope, fs.crashUnderPrefix("n1/.."));
+    var bytes: [3]u8 = undefined;
+    try std.testing.expectEqual(3, try fs.readPositional(target, &.{&bytes}, 0));
+    try std.testing.expectEqualStrings("new", &bytes);
+    try fs.rename(.cwd(), "n10/incoming", .cwd(), "n1/temp", false);
+    try fs.crashUnderPrefix("./n1");
+    try std.testing.expectError(error.AccessDenied, fs.readPositional(target, &.{&bytes}, 0));
+    try std.testing.expectError(error.FileNotFound, fs.openFile(.cwd(), "n1/temp", .{}));
+    const reopened = try fs.openFile(.cwd(), "n1/log", .{});
+    try std.testing.expectEqual(3, try fs.readPositional(reopened, &.{&bytes}, 0));
+    try std.testing.expectEqualStrings("old", &bytes);
+    try std.testing.expectEqual(3, try fs.readPositional(other, &.{&bytes}, 0));
+    try std.testing.expectEqualStrings("hot", &bytes);
+    try std.testing.expect(fs.closeFiles(&.{ reopened, other }));
 }
 
 test "virtual filesystem applies precise one-shot read range corruption" {

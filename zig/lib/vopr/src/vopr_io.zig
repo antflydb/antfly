@@ -698,6 +698,10 @@ pub const VoprIo = struct {
         try self.files.crash();
     }
 
+    pub fn crashStorageUnderPrefix(self: *VoprIo, prefix: []const u8) !void {
+        try self.files.crashUnderPrefix(prefix);
+    }
+
     /// Injects a connection-reset style close rather than an orderly FIN.
     /// This remains outside std.Io because std.Io exposes transport operations,
     /// not test-only fault selection; consumers observe it through the
