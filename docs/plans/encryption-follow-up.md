@@ -52,9 +52,12 @@ constraint catalog, moves document counters in pages and persists the
 minimum reader version in the same transaction as the first page.
 The [frozen upgrade test](../../py/packages/embedded/tests/test_released_plaintext_upgrade.py)
 exercises updates and recovery. The optional
-[live graph test](../../zig/ENCRYPTION.md#released-embedded-plaintext-upgrades)
-uses the published v0.3.12 binary to check writer exclusion after
-conversion. The separate pre-replacement reader fixture exercises an
+[live directory tests](../../zig/ENCRYPTION.md#released-embedded-plaintext-upgrades)
+use the published v0.3.12 binary to check writer exclusion for a multi-page
+graph upgrade, a named document table and an empty relational table.
+[Recovery after the last page](https://github.com/antflydb/antfly/commit/5bd36e55cc)
+holds the checkpoint through schema publication and raises the root's
+minimum reader version before a child commits. The separate pre-replacement reader fixture exercises an
 older catalog decoder.
 
 The release contract now includes 378 named results. The new

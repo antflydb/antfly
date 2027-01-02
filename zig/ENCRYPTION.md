@@ -15286,18 +15286,20 @@ released fixture, CLI, library, Python source and upgrade tests. The
 Python binding comes from the worktree. Qualify published packages
 separately.
 
-On macOS arm64, also run the live writer test with
+On macOS arm64, also run the live writer tests with
 `ANTFLY_EMBEDDED_V0312_LIBRARY` pointing to the published v0.3.12
-`libantfly.dylib`. Keep its companion library beside it. This optional
-test checks the released binary digest, exercises a graph replacement
-and verifies the new writer's fence before and after publication.
+`libantfly.dylib`. Keep its companion library beside it. These tests check
+the released binary digest and exercise a graph replacement, a named
+document table and an empty SQL table with a primary key. They verify
+that the root rejects the released writer even when only a named table
+needed conversion.
 
 ```sh
 cd py/packages/embedded
 PYTHONPATH=src ANTFLY_LITE_REQUIRE_LIBRARY=1 \
   ANTFLY_EMBEDDED_V0312_LIBRARY="${ANTFLY_EMBEDDED_V0312_LIBRARY:?}" \
   ANTFLY_LIBRARY="${ANTFLY_LIBRARY:?}" .venv/bin/python -m pytest -q \
-  tests/test_graph_edge_readiness.py::test_v0312_directory_graph_encrypted_upgrade
+  tests/test_directory_writer_upgrade.py
 ```
 
 #### Local encrypted replica recovery
@@ -18290,7 +18292,9 @@ The first writable open takes exclusive ownership and converts document
 counters, including tombstones, in batches of at most 256. Each batch
 commits its progress with the new records and removal of the released
 records. The first batch raises the minimum reader version to 35, including
-the rollback state of any pending graph replacement. An interrupted
+the rollback state of any pending graph replacement. For a named table the
+root advances first. The checkpoint remains in place until cache cleanup
+and schema publication finish. An interrupted
 conversion must be reopened by the current writer. Read-only opens refuse
 the partial state. To roll back, restore the untouched copy.
 
