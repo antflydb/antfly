@@ -237,7 +237,7 @@ pub fn Campaign(comptime Scenario: type) type {
             var source = try splice.Source.init(left.choices.items, right.choices.items, selected_point);
             var flight = try flight_recorder.Recorder.init(self.allocator, self.config.flight_recorder_capacity);
             defer flight.deinit();
-            var artifact = runner.run(Scenario, self.allocator, source.source(), .{
+            var artifact = replay.recordChoices(Scenario, self.allocator, source.source(), .{
                 .system = self.config.system,
                 .transition_budget = @intCast(source.combinedLength()),
                 .flight_recorder = &flight,
@@ -268,7 +268,7 @@ pub fn Campaign(comptime Scenario: type) type {
             var seeded = choice.Seeded.init(seed);
             var flight = try flight_recorder.Recorder.init(self.allocator, self.config.flight_recorder_capacity);
             defer flight.deinit();
-            var artifact = runner.run(Scenario, self.allocator, seeded.source(), .{
+            var artifact = replay.recordChoices(Scenario, self.allocator, seeded.source(), .{
                 .system = self.config.system,
                 .seed = seed,
                 .transition_budget = self.config.transition_budget,
@@ -324,7 +324,7 @@ pub fn Campaign(comptime Scenario: type) type {
                     self.prng.random().int(u64),
                     mutation_index,
                 );
-                var artifact = runner.resumeFromCheckpointWithRecorder(Scenario, self.allocator, &parent, checkpoint, mutating.source(), &flight) catch |err| {
+                var artifact = replay.recordSuffix(Scenario, self.allocator, &parent, checkpoint, mutating.source(), &flight) catch |err| {
                     self.report.harness_errors += 1;
                     return err;
                 };
@@ -339,7 +339,7 @@ pub fn Campaign(comptime Scenario: type) type {
             var mutating = choice.Mutating.init(parent.choices.items, mutation_index, replacement, self.prng.random().int(u64));
             var flight = try flight_recorder.Recorder.init(self.allocator, self.config.flight_recorder_capacity);
             defer flight.deinit();
-            var artifact = runner.run(Scenario, self.allocator, mutating.source(), .{
+            var artifact = replay.recordChoices(Scenario, self.allocator, mutating.source(), .{
                 .system = self.config.system,
                 .transition_budget = self.config.transition_budget,
                 .flight_recorder = &flight,

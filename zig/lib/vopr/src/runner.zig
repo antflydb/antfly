@@ -230,6 +230,21 @@ pub fn resumeFromCheckpointWithRecorder(
     suffix_source: choice.Source,
     recorder: ?*flight_recorder.Recorder,
 ) !trace.Trace {
+    return resumeCapturingFailure(Scenario, allocator, artifact, checkpoint, suffix_source, recorder, null);
+}
+
+/// Only transfer a prefix after checkpoint validation, restoration and
+/// prefix copying. A rejected checkpoint is not a failed execution.
+pub fn resumeCapturingFailure(
+    comptime Scenario: type,
+    allocator: std.mem.Allocator,
+    artifact: *const trace.Trace,
+    checkpoint: snapshot.Logical,
+    suffix_source: choice.Source,
+    recorder: ?*flight_recorder.Recorder,
+    interrupted: ?*?trace.Trace,
+) !trace.Trace {
+    if (interrupted) |out| out.* = null;
     comptime scenario_contract.assertContract(Scenario);
     comptime snapshot.assertContract(Scenario);
     try artifact.validate();
@@ -248,8 +263,13 @@ pub fn resumeFromCheckpointWithRecorder(
     defer tracker.deinit();
     try snapshot.restorePropertyTracker(checkpoint, &tracker);
     var result = try initTraceFromArtifact(allocator, artifact);
-    errdefer result.deinit();
-    try copyPrefix(&result, artifact, prefix_len);
+    copyPrefix(&result, artifact, prefix_len) catch |err| {
+        result.deinit();
+        return err;
+    };
+    errdefer if (interrupted) |out| {
+        out.* = result;
+    } else result.deinit();
     var health_recorder = checkpoint.health_recorder orelse health.Recorder{};
     // Scenario-created checkpoints do not carry diagnostic prefix state.
     // Captured execution checkpoints already include this exact sample and
@@ -604,7 +624,9 @@ fn initTraceFromArtifact(allocator: std.mem.Allocator, artifact: *const trace.Tr
     return trace.Trace.init(allocator, artifact.header, artifact.config);
 }
 
-fn configFromTrace(artifact: *const trace.Trace) Config {
+/// Recover exactly the replayable configuration. Diagnostic sinks and
+/// borrowed scenario context always belong to the new run.
+pub fn configFromTrace(artifact: *const trace.Trace) Config {
     return .{
         .system = artifact.header.system,
         .seed = artifact.config.seed,
