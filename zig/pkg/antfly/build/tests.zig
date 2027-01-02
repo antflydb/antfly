@@ -9322,6 +9322,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db snapshot admission",
             "published text query pins no readers after admission timeout or cancellation",
             "published text query pins public source projection across worker transport",
+            "persistent index field withdrawals survive retries and do not erase newer copies",
+            "prepared pattern filters distinguish unsupported operators from malformed predicates",
             "published text query pins the routed primary scope",
             "published text query pins highlight source on Lite",
             "published text query pins highlight source on LSM",

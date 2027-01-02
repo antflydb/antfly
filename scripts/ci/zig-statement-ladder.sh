@@ -157,6 +157,7 @@ if [[ "$stage" == release ]]; then
         "remote metadata native report cache neutrality requires a verified report subtype"
         "retained graph statement cut binds protected membership to graph aliases and the live grant"
         "retained read client search cohort binds qualified list scores and rejects ambiguous weight names"
+        "retained read client search cohort waits for a reserved physical cut without readmission"
         "retained read client search cohort bounds authorized member vector counts and parent facets"
         "retained read client search cohort counts the same bounded sparse and dense member union as ranking"
         "retained read client search cohort keeps the authorized grouped reranker projection private"
@@ -178,6 +179,8 @@ if [[ "$stage" == release ]]; then
         "storage.db snapshot admission cancels ranked and parent analyzer waits before releasing the writer"
         "published text query pins no readers after admission timeout or cancellation"
         "published text query pins public source projection across worker transport"
+        "persistent index field withdrawals survive retries and do not erase newer copies"
+        "prepared pattern filters distinguish unsupported operators from malformed predicates"
         "published text query pins the routed primary scope across deferred batches on Lite"
         "published text query pins the routed primary scope across deferred batches on LSM"
         "published text query pins the routed primary scope across field withdrawals on Lite"
@@ -1454,9 +1457,12 @@ run_case 'test_distributed_minimum_revisions[1]' minimum-single test_aggregation
 run_case 'test_distributed_minimum_revisions[3]' minimum-multi test_aggregations
 run_case 'test_grouped_hourly_statement[1]' grouped-hourly-1 test_aggregations
 run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
+run_case test_scoped_ranked_replay_with_one_busy_range scoped-ranked-raft test_query_membership
 # Run both native consensus engines, including single-range CREATE.
 (
     unset ANTFLY_E2E_STATEFUL_RAFT
+    # Standalone aligns physical fences even without a distributed timeline.
+    run_case test_scoped_ranked_replay_with_one_busy_range scoped-ranked-standalone test_query_membership
     ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sorted_snapshot_rechecks_reader_grant sorted-reader-grant test_distributed_query_finalization 2
     ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sorted_first_page_uses_typed_statement_window sorted-first-page test_distributed_query_finalization 2
     if [[ "$stage" == release ]]; then

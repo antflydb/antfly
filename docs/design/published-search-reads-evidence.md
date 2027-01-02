@@ -288,6 +288,84 @@ The phases overlap. No scoped readers or growing vocabulary were
 necessary to reproduce the slowdown. This does not establish which
 storage operation caused it.
 
+### Omitted fields and cold readers
+
+Run the public direct-field case on an existing Lite index and after
+restart. The original PR could keep a posting after an update omitted
+the selected field. Filtering by the row's new source found the old word
+even when the response said the index was current. Reproduce at scale by
+seeding 6,400 keys in 100 batches. Include `content.text` only on every
+eighth key and rotate that subset twice, replacing every row each time.
+The original optimized server returned stale keys in all 100 top positions
+on the last page and after restart. The revised debug build on `f224b57797`
+had zero stale keys on either page.
+
+A read cannot retroactively generate a missing withdrawal on a database
+written by the original code. Opening the affected Lite database on the
+new server reproduced the stale hit. A normal replacement of the affected
+key removed the stale posting on the original index. For unknown affected
+keys, build a new field index from the primary rows, verify its results
+and switch the alias. Both corrections survived restart. No repair or
+alias switch runs automatically.
+
+Check 1, 65, 1,025 and 8,183 rows on Lite and LSM. Replace a searchable
+field with a missing path, an empty object, an empty string, a null
+parent, a null leaf and a different word. Verify ordinary and filtered
+results at the reported revision and require the new version with
+`at_least`. All 48 cases passed. A published read can be behind the
+write. A lagging response must still describe its own row version.
+An independent sparse corpus check passed 192 score comparisons. Four
+alternating forms of the field under 160 replacements per engine yielded
+811 correct pages, including 314 that overlapped a write, and both engines
+converged after the last batch.
+
+With two direct fields and 2,200 replacements per engine, delay the
+first read until at least 2,000 writes have completed. The first read
+on Lite took 26.14 ms at revision 1,984 with target 2,001. On LSM it
+took 5.60 ms at revision 2,002 with target 2,002. These two runs and
+two further runs starting reads immediately returned 7,070 correct
+pages with no internal admission failures. All four reopened at the
+final revision of 2,201. These are debug observations under load.
+
+The same build passed 14 public Sources tests using the native client,
+including the distributed grepaf, Drive, Microsoft 365 and SharePoint
+cases, on each engine. In the isolated Colony v0.2.140 worker run, all
+1,601 Engineering searches returned the two expected documents through
+the 6,616-message mailbox replacement and uncertain write recovery.
+
+### Physical fence regression
+
+On `f224b57797`, a three-range search through an alias could discard
+a usable physical fence every time another write arrived. With two idle
+ranges and 194 keys replaced on the third, the public regression hit
+HTTP 504 after 919 admission attempts in five seconds. Reproducing with
+a longer stream also hit 504 and a profiled repeat hit 503.
+
+On `a83128ed69`, the same regression passed three times alone and with
+the other eight membership tests. Six runs on the stateful Raft fixture
+also passed. The release ladder exercises both routes. The test checks
+the three shard receipts, exact set of 97 matching keys, a single
+version, the source scope and the snippet for each key during
+concurrent writes. The deterministic cohort case refuses a second
+admission. A separate cancellation case retires one side of a pending
+reservation before alignment and verifies that neither reader
+advanced. The client recognizes an acknowledged
+retirement during alignment and still rejects a lost reply.
+
+Longer standalone debug runs also checked convergence and restart.
+Each overlapping page spanned at least one acknowledged replacement.
+
+| Distribution | Readers | Replacements | Correct pages | Overlapping pages |
+|---|---:|---:|---:|---:|
+| One busy range | 1 | 520 | 153 | 152 |
+| All three ranges | 1 | 160 | 73 | 70 |
+| One busy range, second host | 1 | 1,200 | 259 | 259 |
+| One busy range, second host | 4 | 520 | 280 | 277 |
+
+All four runs finished with zero mixed versions, failed reads or
+timeouts. These checks exercise physical range alignment on a single
+server. They do not measure failover or quorum latency.
+
 ### Reproduction
 
 Reproduce the deterministic admission tests and the local HTTP check
@@ -300,6 +378,10 @@ python3 tools/run_bounded_zig_build.py -- build antfly-query-capture-test \
   -Dtest-filter="published text query pins public source projection" \
   -Dtest-filter="published text query pins multiple text indexes" \
   -Dtest-filter="native text stats fallback" \
+  -Dtest-filter="prepared pattern filters distinguish" \
+  -Dtest-filter="db index repair" \
+  -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build persistent-delete-regression-test \
   -Dlocal-inference=false -Dstrip=true -j1
 python3 tools/run_bounded_zig_build.py -- build search-performance-test \
   -Dlocal-inference=false -Dstrip=true -j1
@@ -313,6 +395,8 @@ python3 tools/run_bounded_zig_build.py -- build antfly \
   -Dlocal-inference=false -Dstrip=true -j1
 ANTFLY_SOURCES_KNOWLEDGE_SCALE=6 GOMAXPROCS=1 \
   python3 ../scripts/ci/check_source_native.py --no-build --binary "$PWD/zig-out/bin/antfly"
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --frozen \
+  python -m pytest -q e2e/antfly/test_query_membership.py::test_scoped_ranked_replay_with_one_busy_range
 ```
 
 ## Follow-up on the encryption qualification branch

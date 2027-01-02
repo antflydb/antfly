@@ -16,8 +16,11 @@
 """Boolean membership and verification work must survive query composition."""
 
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
+import requests
 from conftest import finish_create_table
 from helpers import wait_until
 
@@ -87,6 +90,118 @@ def test_multiword_match_preserves_child_membership(stateful_api, num_shards):
                         request,
                         result,
                     )
+
+
+def test_scoped_ranked_replay_with_one_busy_range(stateful_api):
+    # All keys sort into the last range. The two empty owners still have to
+    # participate in the same physical statement while both indexes replay.
+    name = f"scoped_replay_{time.time_ns()}"
+    stateful_api.create_table(
+        name,
+        num_shards=3,
+        indexes={"rank": {"type": "full_text", "field": "content.text"}},
+    )
+
+    def rows(version):
+        return {
+            f"r{i}": {
+                "source_id": "team" if (i + version) % 2 == 0 else "outside",
+                "doc_type": "source_item",
+                "batch": version,
+                "content": {"text": f"scopeprobe version {version} key {i}"},
+            }
+            for i in range(194)
+        }
+
+    seed = stateful_api.batch_write(name, inserts=rows(0), sync_level="full_index")
+    assert seed["inserted"] == 194, seed
+    stateful_api.put(
+        f"/tables/{name}/index-aliases/live",
+        {"index": "rank", "idempotency_key": "scoped-alias"},
+    )
+    query = {
+        "full_text_index": "live",
+        "full_text_search": {"query": "scopeprobe"},
+        "filter_query": {
+            "bool": {
+                "filter": [
+                    {"term": {"path": "/source_id", "value": "team"}},
+                    {"term": {"path": "/doc_type", "value": "source_item"}},
+                ]
+            }
+        },
+        "consistency": {"mode": "published"},
+        "fields": ["source_id", "batch"],
+        "limit": 98,
+        "hierarchy": {
+            "group_by": {
+                "level": "source",
+                "matches": {"limit": 1, "fields": ["content.text"]},
+            }
+        },
+    }
+    stop = Event()
+    wrote = Event()
+
+    def write():
+        # The fixture serializes its session. Use an independent connection
+        # and only acknowledge primary writes so replay can lag.
+        with requests.Session() as client:
+            client.headers.update(stateful_api.s.headers)
+            client.auth = stateful_api.s.auth
+            client.cookies.update(stateful_api.s.cookies)
+            version = 0
+            while not stop.is_set():
+                version += 1
+                response = client.post(
+                    f"{stateful_api.url}/tables/{name}/batch",
+                    json={"inserts": rows(version), "sync_level": "write"},
+                    headers={"Connection": "close"},
+                    timeout=30,
+                )
+                response.raise_for_status()
+                batch = response.json()
+                assert batch["status"] == "committed", batch
+                assert batch["inserted"] == 194 and not batch.get("errors"), batch
+                wrote.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(write)
+        writer.add_done_callback(lambda _: wrote.set())
+        try:
+            for _ in range(10):
+                wrote.clear()
+                if not writer.done():
+                    assert wrote.wait(30), "writer stopped progressing"
+                # Surface writer failures before checking another page.
+                if writer.done():
+                    writer.result()
+                    pytest.fail("writer stopped before the last read")
+                [page] = stateful_api.query_table(name, query)["responses"]
+                assert page["status"] == 200 and page["revision_token"]
+                proofs = page["shard_reads"]
+                assert len(proofs) == len({p["group_id"] for p in proofs}) == 3
+                for proof in proofs:
+                    assert proof["consistency"]["index"] == "rank"
+                    read = proof["consistency"]["read_revision"]
+                    fresh = proof["freshness"]
+                    assert read <= fresh["target_revision"]
+                    assert fresh["caught_up"] == (read == fresh["target_revision"])
+                hits = page["hits"]["hits"]
+                assert len(hits) == 97
+                [version] = {hit["_source"]["batch"] for hit in hits}
+                expected = {f"r{i}" for i in range(version % 2, 194, 2)}
+                assert {hit["_id"] for hit in hits} == expected
+                for hit in hits:
+                    assert hit["_source"]["source_id"] == "team"
+                    [match] = hit["hierarchy"]["matches"]
+                    assert match["_id"] == hit["_id"]
+                    assert match["_source"]["content"]["text"] == (
+                        f"scopeprobe version {version} key {hit['_id'][1:]}"
+                    )
+        finally:
+            stop.set()
+            writer.result()
 
 
 @pytest.mark.parametrize("num_shards", [1, 2])
