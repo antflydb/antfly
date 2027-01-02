@@ -54,6 +54,10 @@ pub const Limits = struct {
     /// (Laya's interpreted graph); the boundary trainer's resident programs
     /// batch themselves.
     plan_frames: bool = false,
+    /// The plan asks optional entries at every call
+    /// (`PlanCompute.Options.ask_optional`): Laya's interpreter takes
+    /// consume entries whose answers follow tensor state.
+    plan_ask_optional: bool = false,
 };
 pub const Admission = struct {
     execution: Execution,
@@ -234,6 +238,7 @@ pub const Owner = struct {
                 options.earlier_by_order = true;
                 options.frames = limits.plan_frames;
                 options.resident_batch_frames = limits.plan_frames;
+                options.ask_optional = limits.plan_ask_optional;
                 options.device_arena = false;
                 self.plan = try plan_mod.PlanCompute.create(a, self.cb, options);
                 self.cb = self.plan.?.backend();

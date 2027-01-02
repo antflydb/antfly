@@ -703,6 +703,14 @@ pub const Options = struct {
     /// activations go back to the backend's own allocator after it instead
     /// of staying in an arena sized to its peak.
     device_arena: bool = true,
+    /// Ask every optional entry when it is called instead of deferring it on
+    /// a recorded or learned answer. For callers that cannot rerun a forward
+    /// and whose optional entries answer by tensor state, not shape: a
+    /// consume entry (`softmaxConsume`) that answered at a shape in one
+    /// forward may decline in the next, and the wrong guess surfaced as
+    /// `PlanDiverged` inside Laya's interpreter, which took its fallback and
+    /// later read the never-produced result.
+    ask_optional: bool = false,
     /// With `frames`: open each segment's frame as the wrapped backend's
     /// resident training batch (`residentTrainingBeginBatch`, committed with
     /// `residentTrainingEndBatch`) instead of a command frame with a shared
@@ -4943,7 +4951,7 @@ fn Wrapper(comptime op: Op) type {
                 logDivergeIfPending(self, args);
             }
             if (nullable) {
-                const predicted = self.expectNull(sig, shapeKey(args), op);
+                const predicted = if (self.options.ask_optional) null else self.expectNull(sig, shapeKey(args), op);
                 logDivergeIfPending(self, args);
                 const null_result = predicted orelse return ask(self, args, sig);
                 if (null_result) {
@@ -5083,7 +5091,7 @@ fn Wrapper(comptime op: Op) type {
                     // without ending the segment. Its caller takes the same
                     // fallback either way.
                     if (comptime fallible and @typeInfo(Payload(R)) == .optional) {
-                        if (self.expectNull(sig, shapeKey(&args), op) orelse false) {
+                        if (!self.options.ask_optional and (self.expectNull(sig, shapeKey(&args), op) orelse false)) {
                             self.stats.predicted_null += 1;
                             try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true, .slots = self.sig_slots });
                             return null;
