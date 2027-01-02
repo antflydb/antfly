@@ -21223,7 +21223,8 @@ fn sourceLinear(self: *CudaCompute, request: ops.Bf16SourceLinear) !CT {
                 try self.kernels.launchSourcePackBf16(&self.ctx, packed_clip, source, span, request.width, input.dtype == .bf16, true, false, request.input_bounds);
                 offset += span;
             }
-        } else try self.kernels.launchSourcePackBf16(&self.ctx, packed_input, input.buffer, rows.physical, request.width, input.dtype == .bf16, column_major, false, request.input_bounds);
+        } else if (!sourceInputReadInPlace(input, column_major, segments.len, request.input_bounds))
+            try self.kernels.launchSourcePackBf16(&self.ctx, packed_input, input.buffer, rows.physical, request.width, input.dtype == .bf16, column_major, false, request.input_bounds);
         const bias_buffer = if (bias) |tensor| value: {
             if (!bias_epilogue) {
                 try self.kernels.launchSourcePackBf16(&self.ctx, packed_output, tensor.buffer, rows.physical, request.columns, tensor.dtype == .bf16, false, true, .{});
@@ -21249,7 +21250,10 @@ fn sourceLinear(self: *CudaCompute, request: ops.Bf16SourceLinear) !CT {
                 try weight_buffer.borrowRange(segment * geometry.weight_count * 2, geometry.weight_count * 2)
             else
                 weight_buffer;
-            const x = try packed_input.borrowRange(offset * packed_stride, span * packed_stride);
+            // Row-major BF16 rows without bounds are the packed operand
+            // already: the GEMM reads them in place.
+            const operand = if (sourceInputReadInPlace(input, column_major, segments.len, request.input_bounds)) input.buffer else packed_input;
+            const x = try operand.borrowRange(offset * packed_stride, span * packed_stride);
             const y = try packed_output.borrowRange(offset * output_stride, span * output_stride);
             if (bias_epilogue) {
                 // Preserve the BF16 bias epilogue rather than rounding a GEMM
@@ -21269,6 +21273,14 @@ fn sourceLinear(self: *CudaCompute, request: ops.Bf16SourceLinear) !CT {
     }
     try self.kernels.launchSourceProjectionEpilogue(&self.ctx, if (destination) |target| target.buffer else output.?.buffer, packed_output, output_count, request.epilogue);
     return request.output orelse output.?.intoTensor();
+}
+
+/// Whether `sourceLinear` can hand its input to the GEMM as the packed
+/// operand: BF16 rows, row-major, one segment, no bounds to apply (the pack
+/// would copy them unchanged), aligned as the packed span is.
+fn sourceInputReadInPlace(input: *const CudaTensor, column_major: bool, segments: usize, bounds: ops.SourceClampBounds) bool {
+    return input.dtype == .bf16 and input.quant_type == null and !column_major and segments == 1 and
+        bounds.min == null and bounds.max == null and input.buffer.ptr % 256 == 0;
 }
 
 fn SourceF32Operands(comptime count: usize) type {
@@ -22651,8 +22663,20 @@ pub fn prepareBf16SourceOperations(cb: *const ops.ComputeBackend) !void {
 fn wideRowSoftmaxOp(ctx: *anyopaque, request: *const ops.WideRowSoftmaxRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const width = request.width;
-    if (width % 4096 != 0 or self.kernels.row_softmax_f32_vec4_block1024 == null) return null;
     const tensor = tensorFromCt(request.input);
+    if (tensor.dtype == .bf16) {
+        // BF16 rows (the sampler's conditioning): BF16 probabilities, the
+        // F32 entry's rounded as a BF16 projection packs its operand.
+        if (width % 4096 != 0 or self.kernels.row_softmax_bf16_vec4_block1024_bf16 == null) return null;
+        if (tensor.quant_type != null or tensor.elem_count == 0 or tensor.elem_count % width != 0) return error.InvalidShape;
+        const shape = try dupeShape(self.allocator, tensor.shape);
+        errdefer self.allocator.free(shape);
+        var probabilities = try allocDeviceBuffer(self, try checkedMul(tensor.elem_count, @sizeOf(u16)));
+        errdefer discardUnpublishedDeviceBuffer(self, &probabilities);
+        try self.kernels.launchWideRowSoftmaxBf16(&self.ctx, probabilities, tensor.buffer, tensor.elem_count / width, width);
+        return createTensorWithDType(self, probabilities, shape, tensor.elem_count, .bf16);
+    }
+    if (width % 4096 != 0 or self.kernels.row_softmax_f32_vec4_block1024 == null) return null;
     try ensureF32(tensor);
     if (tensor.elem_count == 0 or tensor.elem_count % width != 0) return error.InvalidShape;
     var output = try OwnedF32Output.alloc(self, tensor.shape, tensor.elem_count);
@@ -23167,7 +23191,16 @@ pub fn supportsCategoricalEntropyRows(cb: *const ops.ComputeBackend) bool {
 /// Return independently owned widened BF16 conditioning. The original logits
 /// remain available to their owner. Only three words per row cross to the host.
 pub fn sampleCategoricalEntropyRows(cb: *const ops.ComputeBackend, logits: CT, uniforms: []const f32, positions: []CategoricalPosition, vocab: usize, temperature: f32) !CT {
+    return sampleCategoricalEntropyRowsCapped(cb, logits, uniforms, positions, vocab, temperature, null);
+}
+
+/// `sampleCategoricalEntropyRows` over logits still to be capped: each is
+/// rounded to BF16 and capped at `softcap` as the sampler reads it, with the
+/// BF16-logit softcap's roundings, so the rows and outcomes are those of the
+/// capped logits without a pass that writes them.
+pub fn sampleCategoricalEntropyRowsCapped(cb: *const ops.ComputeBackend, logits: CT, uniforms: []const f32, positions: []CategoricalPosition, vocab: usize, temperature: f32, softcap: ?f32) !CT {
     if (!supportsCategoricalEntropyRows(cb)) return error.UnsupportedBackendOp;
+    if (softcap) |cap| if (!std.math.isFinite(cap) or cap <= 0) return error.InvalidSamplingParameters;
     if (uniforms.len == 0 or uniforms.len != positions.len or vocab == 0) return error.InvalidShape;
     if (!std.math.isFinite(temperature) or temperature <= 0) return error.InvalidSamplingParameters;
     for (uniforms) |u| if (!(u >= 0 and u < 1)) return error.InvalidSamplingParameters;
@@ -23176,8 +23209,12 @@ pub fn sampleCategoricalEntropyRows(cb: *const ops.ComputeBackend, logits: CT, u
     const input = tensorFromCt(logits);
     try ensureF32(input);
     if (input.elem_count != count) return error.InvalidShape;
-    var signal = try OwnedF32Output.alloc2(self, uniforms.len, vocab, count);
-    defer signal.deinit();
+    // The conditioning rows are BF16 values: kept as BF16 storage, half the
+    // bytes to write here and to read in the next pass's softmax.
+    const shape = try allocShape2(self.allocator, uniforms.len, vocab);
+    errdefer self.allocator.free(shape);
+    var signal_buffer = try allocDeviceBuffer(self, try checkedMul(count, @sizeOf(u16)));
+    errdefer discardUnpublishedDeviceBuffer(self, &signal_buffer);
     const uniform_bytes = std.mem.sliceAsBytes(uniforms);
     const result_bytes = std.mem.sliceAsBytes(positions);
     var random = try allocRetainedDeviceBuffer(self, uniform_bytes.len);
@@ -23186,10 +23223,10 @@ pub fn sampleCategoricalEntropyRows(cb: *const ops.ComputeBackend, logits: CT, u
     defer releaseDeviceBuffer(self, &output);
     try copyFromHostTracked(self, random, uniform_bytes);
     errdefer synchronizeAndDrainDeferredDeviceFrees(self) catch {};
-    try self.kernels.launchCategoricalEntropyRows(&self.ctx, input.buffer, signal.buffer, random, output, uniforms.len, vocab, temperature);
+    try self.kernels.launchCategoricalEntropyRows(&self.ctx, input.buffer, signal_buffer, random, output, uniforms.len, vocab, temperature, softcap orelse 0);
     try copyToHostTracked(self, output, result_bytes);
     for (positions) |value| if (value.argmax >= vocab or value.sampled >= vocab or !std.math.isFinite(value.entropy)) return error.InvalidLogits;
-    return signal.intoTensor();
+    return createTensorWithDType(self, signal_buffer, shape, count, .bf16);
 }
 
 /// Retain the source softmax reduction order while publishing the value
@@ -28766,6 +28803,96 @@ fn rmsNormWithDestination(ctx: *anyopaque, input: CT, weight: CT, dim: usize, ep
     return result;
 }
 
+/// `ComputeBackend.rmsNormProjectionInput`: `antfly_rms_norm_f32_bf16`,
+/// the shared-tree row of `antfly_rms_norm_f32` that also writes each
+/// result's BF16 rounding (the `launchF32ToBf16` rounding the projections
+/// would stage) as the result's BF16 mirror. Only rows `launchRmsNormF32`
+/// takes on the same tree: several rows wider than 1,024 values, not 2,560.
+fn rmsNormProjectionInput(ctx: *anyopaque, input: CT, weight: CT, dim: usize, eps: f32) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.kernels.rms_norm_f32_bf16 == null or self.cublaslt == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8) return null;
+    const input_tensor = tensorFromCt(input);
+    const weight_tensor = tensorFromCt(weight);
+    try ensureF32(input_tensor);
+    try ensureF32(weight_tensor);
+    const geometry = kernel_geometry.DenseRows.init(input_tensor.elem_count, dim) catch return error.InvalidShape;
+    try ensureCount(weight_tensor, dim);
+    if (geometry.rows <= 1 or geometry.width <= 1024 or geometry.width == 2560) return null;
+    const shape = try dupeShape(self.allocator, input_tensor.shape);
+    errdefer self.allocator.free(shape);
+    var device = try allocDeviceBuffer(self, try checkedMul(input_tensor.elem_count, @sizeOf(f32)));
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
+    var mirror = try allocDeviceBuffer(self, try checkedMul(input_tensor.elem_count, @sizeOf(u16)));
+    errdefer discardUnpublishedDeviceBuffer(self, &mirror);
+    try self.kernels.launchRmsNormF32Bf16(&self.ctx, device, mirror, input_tensor.buffer, weight_tensor.buffer, geometry.rows, geometry.width, eps);
+    self.stats.launch_norm += 1;
+    self.stats.launch_norm_rms += 1;
+    self.stats.rms_norm_bf16_mirror_hits += 1;
+    return createTensorWithDTypeAndBf16Mirror(self, device, mirror, shape, input_tensor.elem_count, .f32);
+}
+
+/// `ComputeBackend.rmsNormTripleProjection`
+/// (`antfly_rms_norm_triple_projection_f32`): the three `rmsNorm` results
+/// over one denominator, the third's `multiplyScalar`, and the BF16 mirrors
+/// `rmsNormProjectionInput` would keep, in one row pass. Only rows
+/// `launchRmsNormF32` takes on the same shared tree.
+fn rmsNormTripleProjection(ctx: *anyopaque, request: *const ops.RmsNormTripleRequest) anyerror!?ops.RmsNormTripleResult {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const function = self.kernels.rms_norm_triple_projection_f32 orelse return null;
+    const mirrors_wanted = request.projection_input[0] or request.projection_input[2];
+    if (request.projection_input[1]) return null;
+    if (mirrors_wanted and (self.cublaslt == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8)) return null;
+    const input_tensor = tensorFromCt(request.input);
+    try ensureF32(input_tensor);
+    const geometry = kernel_geometry.DenseRows.init(input_tensor.elem_count, request.dim) catch return error.InvalidShape;
+    if (geometry.width <= 1024 or geometry.width == 2560) return null;
+    var weight_buffers: [3]buffer_mod.DeviceBuffer = undefined;
+    for (request.weights, &weight_buffers) |weight, *buffer| {
+        const tensor = tensorFromCt(weight);
+        try ensureF32(tensor);
+        try ensureCount(tensor, request.dim);
+        buffer.* = tensor.buffer;
+    }
+    const f32_bytes = try checkedMul(input_tensor.elem_count, @sizeOf(f32));
+    const bf16_bytes = try checkedMul(input_tensor.elem_count, @sizeOf(u16));
+    var outputs: [3]buffer_mod.DeviceBuffer = .{ .{}, .{}, .{} };
+    var mirrors: [2]buffer_mod.DeviceBuffer = .{ .{}, .{} };
+    var shapes: [3]?[]i64 = .{ null, null, null };
+    errdefer {
+        for (&outputs) |*buffer| if (buffer.ptr != 0) discardUnpublishedDeviceBuffer(self, buffer);
+        for (&mirrors) |*buffer| if (buffer.ptr != 0) discardUnpublishedDeviceBuffer(self, buffer);
+        for (shapes) |shape| if (shape) |value| self.allocator.free(value);
+    }
+    for (&outputs, &shapes) |*buffer, *shape| {
+        buffer.* = try allocDeviceBuffer(self, f32_bytes);
+        shape.* = try dupeShape(self.allocator, input_tensor.shape);
+    }
+    if (request.projection_input[0]) mirrors[0] = try allocDeviceBuffer(self, bf16_bytes);
+    if (request.projection_input[2]) mirrors[1] = try allocDeviceBuffer(self, bf16_bytes);
+    try self.kernels.launchRmsNormTripleProjectionF32(&self.ctx, function, outputs, mirrors, input_tensor.buffer, weight_buffers, geometry.rows, geometry.width, request.eps, request.third_scale);
+    self.stats.launch_norm += 1;
+    var results: [3]CT = undefined;
+    var made: usize = 0;
+    errdefer for (results[0..made]) |t| freeTensor(ctx, t);
+    for (0..3) |i| {
+        const mirror: buffer_mod.DeviceBuffer = switch (i) {
+            0 => mirrors[0],
+            2 => mirrors[1],
+            else => .{},
+        };
+        results[i] = if (mirror.ptr != 0)
+            try createTensorWithDTypeAndBf16Mirror(self, outputs[i], mirror, shapes[i].?, input_tensor.elem_count, .f32)
+        else
+            try createTensor(self, outputs[i], shapes[i].?, input_tensor.elem_count);
+        outputs[i] = .{};
+        shapes[i] = null;
+        if (i == 0) mirrors[0] = .{};
+        if (i == 2) mirrors[1] = .{};
+        made += 1;
+    }
+    return .{ .first = results[0], .second = results[1], .third = results[2] };
+}
+
 fn rmsNormAddOutputScaleTensor(ctx: *anyopaque, input: CT, weight: CT, residual: CT, scalar: CT, dim: usize, eps: f32) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const input_tensor = tensorFromCt(input);
@@ -28892,9 +29019,11 @@ fn rmsNormTripleOp(
     eps: f32,
 ) anyerror!?ops.RmsNormTripleResult {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const runtime = if (self.gemma4.a4b_runtime) |*value| value else return null;
-    if (!self.kernels.hasGemma4A4BNormFusionPrimitives() or
-        dim != runtime.config.geometry.hidden_size) return null;
+    // The three outputs are `rmsNorm`'s bits wherever `launchRmsNormF32`
+    // takes the one-block shared-tree row (the generic rows, or the 2,816
+    // register row for one row): not its 2,560 register rows or the warp rows
+    // of 1,024 values and fewer.
+    if (!self.kernels.hasGemma4A4BNormFusionPrimitives() or dim <= 1024 or dim == 2560) return null;
     const input_tensor = tensorFromCt(input);
     const first_weight_tensor = tensorFromCt(first_weight);
     const second_weight_tensor = tensorFromCt(second_weight);
@@ -28962,7 +29091,7 @@ fn parallelFfnPostResidualOp(
     request: *const ops.ParallelFfnPostResidualRequest,
 ) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (request.output_scale != null) return null;
+    if (request.output_scale != null or request.round_bf16) return branchPairResidualScale(self, request);
     const runtime = if (self.gemma4.a4b_runtime) |*value| value else return null;
     if (!self.kernels.hasGemma4A4BNormFusionPrimitives() or
         request.dim != runtime.config.geometry.hidden_size) return null;
@@ -29002,6 +29131,40 @@ fn parallelFfnPostResidualOp(
         request.dim,
         request.eps,
     );
+    self.stats.launch_norm += 1;
+    return output.intoTensor();
+}
+
+/// `parallelFfnPostResidual` with the layer scale and the BF16 residual
+/// stream (`antfly_rms_norm_branch_pair_residual_scale_f32`): each branch's
+/// norm, their sum, its norm added to the residual, the scale and the
+/// rounding with the roundings of the separate `rmsNorm`, `add`,
+/// `rmsNormAddOutputScaleTensor` and `tryRoundBf16F32` kernels, so the same
+/// bits, in one row pass. Rows the separate norms would take on their 2,560
+/// register rows or warp rows, and requests without the scale, are declined.
+fn branchPairResidualScale(self: *CudaCompute, request: *const ops.ParallelFfnPostResidualRequest) !?CT {
+    const function = self.kernels.rms_norm_branch_pair_residual_scale_f32 orelse return null;
+    if (request.dim <= 1024 or request.dim == 2560) return null;
+    const shared = tensorFromCt(request.shared);
+    const routed = tensorFromCt(request.routed);
+    const residual = tensorFromCt(request.residual);
+    const weights = [3]*CudaTensor{ tensorFromCt(request.shared_weight), tensorFromCt(request.routed_weight), tensorFromCt(request.combined_weight) };
+    for ([_]*CudaTensor{ shared, routed, residual }) |t| try ensureF32(t);
+    for (weights) |t| {
+        try ensureF32(t);
+        try ensureCount(t, request.dim);
+    }
+    if (shared.elem_count % request.dim != 0 or routed.elem_count != shared.elem_count or residual.elem_count != shared.elem_count or
+        !sameShape(shared.shape, routed.shape) or !sameShape(shared.shape, residual.shape)) return null;
+    // A request without the scale keeps the A4B kernel (above) or declines:
+    // a device scalar of one would be a host upload inside a recording.
+    const scalar = tensorFromCt(request.output_scale orelse return null);
+    try ensureF32(scalar);
+    try ensureCount(scalar, 1);
+    const rows = shared.elem_count / request.dim;
+    var output = try OwnedF32Output.alloc(self, shared.shape, shared.elem_count);
+    defer output.deinit();
+    try self.kernels.launchRmsNormBranchPairResidualScaleF32(&self.ctx, function, output.buffer, shared.buffer, weights[0].buffer, routed.buffer, weights[1].buffer, weights[2].buffer, residual.buffer, scalar.buffer, rows, request.dim, request.eps, request.round_bf16);
     self.stats.launch_norm += 1;
     return output.intoTensor();
 }
@@ -31285,6 +31448,40 @@ fn routedExpertsBf16(self: *CudaCompute, request: *const ops.MoeRoutedExpertsReq
         try self.grouped_bf16.routeSum(&self.ctx, fused_output.buffer, route_rows, request.total, k, request.hidden_size);
         self.stats.launch_linear += 2;
         return fused_output.intoTensor();
+    }
+    if (!staged and !self.grouped_bf16_unpaired and request.packed_gate_up and activation_id <= 1) {
+        // A canvas: gate, up and the tanh GELU product in one paired tile,
+        // written as the BF16 rows the down projection rounds its input to;
+        // the down projection reads them and the route sum is unchanged, so
+        // the output keeps the F32 chain's bits with two launches and the
+        // F32 gate, up and product rows gone.
+        const g: grouped_bf16_mod.Module.Grouping = .{ .sorted = grouping.sorted, .tiles = grouping.tiles, .tile_count = grouping.tile_count, .max_tiles = grouping.max_tiles };
+        var activated = try allocDeviceBuffer(self, try checkedMul(try checkedMul(routes, request.inter_size), @sizeOf(u16)));
+        defer releaseDeviceBuffer(self, &activated);
+        try self.grouped_bf16.gatedPaired(&self.ctx, g, activated, input.buffer, gate_w.buffer, request.hidden_size, request.inter_size, k);
+        var projected = try OwnedF32Output.alloc2(self, routes, request.hidden_size, try checkedMul(routes, request.hidden_size));
+        defer projected.deinit();
+        try self.grouped_bf16.run(&self.ctx, .{
+            .output = projected.buffer,
+            .input = activated,
+            .weight = down_w.buffer,
+            .sorted = grouping.sorted,
+            .tiles = grouping.tiles,
+            .tile_count = grouping.tile_count,
+            .max_tiles = grouping.max_tiles,
+            .routes_per_input = 0,
+            .in_dim = request.inter_size,
+            .out_dim = request.hidden_size,
+            .source_out_dim = request.hidden_size,
+            .row_offset = 0,
+            .paired = true,
+            .bf16_input = true,
+        });
+        self.stats.launch_linear += 2;
+        var summed = try OwnedF32Output.alloc2(self, request.total, request.hidden_size, try checkedMul(request.total, request.hidden_size));
+        defer summed.deinit();
+        try self.kernels.launchRouteReduce(&self.ctx, summed.buffer, projected.buffer, weights.buffer, request.total, k, request.hidden_size);
+        return summed.intoTensor();
     }
     var gate = try OwnedF32Output.alloc2(self, routes, request.inter_size, try checkedMul(routes, request.inter_size));
     defer gate.deinit();
@@ -37376,6 +37573,8 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .rmsNormHeadsRope = &rmsNormHeadsRope,
     .rmsNormBare = &rmsNormBare,
     .rmsNormTriple = &rmsNormTripleOp,
+    .rmsNormProjectionInput = &rmsNormProjectionInput,
+    .rmsNormTripleProjection = &rmsNormTripleProjection,
     .parallelFfnPostResidual = &parallelFfnPostResidualOp,
     .multiStreamGatedRead = &multiStreamGatedReadOp,
     .multiStreamGatedWrite = &multiStreamGatedWriteOp,
@@ -64097,7 +64296,7 @@ test "CUDA route selection and the logit softcap read logits as BF16 values" {
     for (want, got) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-4);
 }
 
-test "CUDA BF16 routed experts on paired canvas tiles match the 64-row tiles bit for bit" {
+test "CUDA BF16 routed experts on paired canvas tiles (the gated pair and BF16 down rows) match the 64-row tiles bit for bit" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
@@ -64112,11 +64311,14 @@ test "CUDA BF16 routed experts on paired canvas tiles match the 64-row tiles bit
     // threshold (64 an expert), so the canvas schedule runs. The router
     // favours a few experts so they take two to five 64-row tiles (odd and
     // even counts, so pairs and an unpaired last tile).
+    // The paired arm runs the gated pair (gate, up and the tanh GELU product
+    // as BF16 rows) and the BF16-input down tile; the 64-row arm the three
+    // F32 projections and `launchActivationMultiplyF32`. An odd number of
+    // 64-column blocks (192) covers a partial last pair of column tiles.
     const experts: usize = 32;
     const top_k: usize = 4;
-    const hidden: usize = 192;
-    const inner: usize = 128;
-    for ([_]usize{ 37, 256 }) |rows| {
+    for ([_][3]usize{ .{ 37, 192, 128 }, .{ 256, 192, 128 }, .{ 256, 256, 192 } }) |shape| {
+        const rows, const hidden, const inner = shape;
         var prng = std.Random.DefaultPrng.init(rows * 7 + 1);
         const random = prng.random();
         const x = try a.alloc(f32, rows * hidden);
@@ -64172,6 +64374,137 @@ test "CUDA BF16 routed experts on paired canvas tiles match the 64-row tiles bit
         compute.grouped_bf16_unpaired = false;
         defer for (results) |r| a.free(r);
         try std.testing.expectEqualSlices(u32, @ptrCast(results[0]), @ptrCast(results[1]));
+    }
+}
+
+test "CUDA fused layer entries (shared-denominator norms, projection-input norm, branch-pair residual, activation product) keep the separate kernels' bits" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    const round = @import("antfly_tile").fexpr.roundBf16Value;
+    for ([_][2]usize{ .{ 256, 2816 }, .{ 37, 1536 } }) |shape| {
+        const rows, const dim = shape;
+        var prng = std.Random.DefaultPrng.init(rows * 31 + dim);
+        const random = prng.random();
+        const host = try a.alloc(f32, rows * dim * 3);
+        defer a.free(host);
+        for (host) |*v| v.* = random.floatNorm(f32) * 3.0;
+        const weights_host = try a.alloc(f32, dim * 5);
+        defer a.free(weights_host);
+        for (weights_host) |*v| v.* = 1.0 + random.floatNorm(f32) * 0.25;
+        var inputs: [3]CT = undefined;
+        for (&inputs, 0..) |*t, i| t.* = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(host[i * rows * dim ..][0 .. rows * dim], &.{ @intCast(rows), @intCast(dim) }));
+        defer for (inputs) |t| cb.free(t);
+        var weights: [5]CT = undefined;
+        for (&weights, 0..) |*t, i| t.* = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(weights_host[i * dim ..][0..dim], &.{@intCast(dim)}));
+        defer for (weights) |t| cb.free(t);
+        const scale = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{0.75}, &.{1}));
+        defer cb.free(scale);
+        const eps: f32 = 1e-6;
+        const Expect = struct {
+            fn same(backend: *const ops.ComputeBackend, allocator: std.mem.Allocator, want: CT, got: CT) !void {
+                const w = try backend.toFloat32(want, allocator);
+                defer allocator.free(w);
+                const g = try backend.toFloat32(got, allocator);
+                defer allocator.free(g);
+                try std.testing.expectEqualSlices(u32, @ptrCast(w), @ptrCast(g));
+            }
+        };
+        // Three norms of one row share its denominator.
+        const triple = (try cb.rmsNormTriple(inputs[0], weights[0], weights[1], weights[2], dim, eps)) orelse return error.TestUnexpectedResult;
+        defer cb.free(triple.first);
+        defer cb.free(triple.second);
+        defer cb.free(triple.third);
+        for ([_]CT{ triple.first, triple.second, triple.third }, weights[0..3]) |got, weight| {
+            const want = try cb.rmsNorm(inputs[0], weight, dim, eps);
+            defer cb.free(want);
+            try Expect.same(cb, a, want, got);
+        }
+        // The same with the third result scaled after its weight and BF16
+        // copies of the first and third.
+        const factor: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
+        const projection_triple = (try cb.rmsNormTripleProjection(&.{
+            .input = inputs[0],
+            .weights = .{ weights[0], weights[1], weights[2] },
+            .dim = dim,
+            .eps = eps,
+            .third_scale = factor,
+            .projection_input = .{ true, false, true },
+        })) orelse return error.TestUnexpectedResult;
+        defer cb.free(projection_triple.first);
+        defer cb.free(projection_triple.second);
+        defer cb.free(projection_triple.third);
+        try Expect.same(cb, a, triple.first, projection_triple.first);
+        try Expect.same(cb, a, triple.second, projection_triple.second);
+        const third_scaled = (try cb.multiplyScalar(triple.third, factor)) orelse return error.TestUnexpectedResult;
+        defer cb.free(third_scaled);
+        try Expect.same(cb, a, third_scaled, projection_triple.third);
+        // The projection-input norm: the norm's bits, and a BF16 projection
+        // over its mirror equals one over the staged F32 rows.
+        const mirrored = (try cb.rmsNormProjectionInput(inputs[1], weights[3], dim, eps)) orelse return error.TestUnexpectedResult;
+        defer cb.free(mirrored);
+        const plain = try cb.rmsNorm(inputs[1], weights[3], dim, eps);
+        defer cb.free(plain);
+        try Expect.same(cb, a, plain, mirrored);
+        const out_dim: usize = 192;
+        const bank_host = try a.alloc(u16, out_dim * dim);
+        defer a.free(bank_host);
+        for (bank_host) |*w| w.* = @intCast(@as(u32, @bitCast(round(random.floatNorm(f32) * 0.05))) >> 16);
+        const bank = try compute.uploadBf16Bank(std.mem.sliceAsBytes(bank_host), null, null, .projection);
+        defer cb.free(bank);
+        const weight_bf16 = try compute.bf16BankSlice(bank, 0, &.{ @intCast(out_dim), @intCast(dim) }, .bf16);
+        defer cb.free(weight_bf16);
+        const over_plain = try cb.linearNoBias(plain, weight_bf16, rows, dim, out_dim);
+        defer cb.free(over_plain);
+        const over_mirror = try cb.linearNoBias(mirrored, weight_bf16, rows, dim, out_dim);
+        defer cb.free(over_mirror);
+        try Expect.same(cb, a, over_plain, over_mirror);
+        for ([_][2]CT{ .{ triple.first, projection_triple.first }, .{ third_scaled, projection_triple.third } }) |pair| {
+            const staged = try cb.linearNoBias(pair[0], weight_bf16, rows, dim, out_dim);
+            defer cb.free(staged);
+            const from_copy = try cb.linearNoBias(pair[1], weight_bf16, rows, dim, out_dim);
+            defer cb.free(from_copy);
+            try Expect.same(cb, a, staged, from_copy);
+        }
+        // Two post-normed branches, their sum's norm plus the residual, the
+        // scale and the BF16 residual stream, against the separate kernels.
+        const fused = (try cb.parallelFfnPostResidual(&.{
+            .shared = inputs[0],
+            .shared_weight = weights[0],
+            .routed = inputs[1],
+            .routed_weight = weights[1],
+            .combined_weight = weights[4],
+            .residual = inputs[2],
+            .dim = dim,
+            .eps = eps,
+            .output_scale = scale,
+            .round_bf16 = true,
+        })) orelse return error.TestUnexpectedResult;
+        defer cb.free(fused);
+        const first = try cb.rmsNorm(inputs[0], weights[0], dim, eps);
+        defer cb.free(first);
+        const second = try cb.rmsNorm(inputs[1], weights[1], dim, eps);
+        defer cb.free(second);
+        const sum = try cb.add(first, second);
+        defer cb.free(sum);
+        const scaled = (try cb.rmsNormAddOutputScaleTensor(sum, weights[4], inputs[2], scale, dim, eps)) orelse return error.TestUnexpectedResult;
+        defer cb.free(scaled);
+        const rounded = (try cb.tryRoundBf16F32(scaled)) orelse return error.TestUnexpectedResult;
+        defer cb.free(rounded);
+        try Expect.same(cb, a, rounded, fused);
+        // The tanh GELU product in one pass.
+        const product = (try cb.activationMultiply(inputs[0], inputs[2], .gelu_new)) orelse return error.TestUnexpectedResult;
+        defer cb.free(product);
+        const activated = try cb.geluNew(inputs[0]);
+        defer cb.free(activated);
+        const separate = try cb.multiply(activated, inputs[2]);
+        defer cb.free(separate);
+        try Expect.same(cb, a, separate, product);
     }
 }
 

@@ -476,13 +476,24 @@ pub const Planned = struct {
     }
 
     pub fn refine(self: *Planned, ids: []const i64, cache: *const Cache, soft: ?CT) !CT {
+        return self.refineLogits(ids, cache, soft, true);
+    }
+
+    /// A pass's logits before the final softcap, for a sampler that caps
+    /// each logit as it reads it (`sampleCategoricalEntropyRowsCapped` with
+    /// `cfg.final_logit_softcapping`): the capped logits are never written.
+    pub fn refineUncapped(self: *Planned, ids: []const i64, cache: *const Cache, soft: ?CT) !CT {
+        return self.refineLogits(ids, cache, soft, false);
+    }
+
+    fn refineLogits(self: *Planned, ids: []const i64, cache: *const Cache, soft: ?CT, capped: bool) !CT {
         if (ids.len != block_diffusion.canvas_length or cache.positions == 0 or cache.layers.len != self.text.layers.len) return error.InvalidShape;
         const plan = self.plan;
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
             const guided_before = plan.stats.guided_forwards;
             // The canvas changes every pass: its ids enter by their length.
-            plan.beginDynamic(plan_mod.key("diffusiongemma-refine", &.{ ids.len, cache.positions, @intFromBool(soft != null) }), &.{});
+            plan.beginDynamic(plan_mod.key("diffusiongemma-refine", &.{ ids.len, cache.positions, @intFromBool(soft != null), @intFromBool(capped) }), &.{});
             var forward = plan.backend();
             const failure: anyerror = blk: {
                 // The previous pass's processed logits are a new tensor
@@ -490,7 +501,7 @@ pub const Planned = struct {
                 // the same and the first pass's plan guides the rest.
                 const signal = if (soft) |tensor| plan.adoptAs(tensor, soft_role) catch |err| break :blk err else null;
                 defer if (signal) |wrap| forward.free(wrap);
-                const logits = self.refineForward(&forward, ids, cache, signal) catch |err| break :blk err;
+                const logits = self.refineForward(&forward, ids, cache, signal, capped) catch |err| break :blk err;
                 const raw = plan.detach(logits) catch |err| {
                     forward.free(logits);
                     break :blk err;
@@ -509,7 +520,7 @@ pub const Planned = struct {
         }
     }
 
-    fn refineForward(self: *Planned, f: *const ComputeBackend, ids: []const i64, cache: *const Cache, soft: ?CT) !CT {
+    fn refineForward(self: *Planned, f: *const ComputeBackend, ids: []const i64, cache: *const Cache, soft: ?CT, apply_cap: bool) !CT {
         const text = self.text;
         const rows = ids.len;
         const embeddings = try embed(f, text, ids);
@@ -528,9 +539,10 @@ pub const Planned = struct {
             f.free(hidden);
             hidden = result.hidden;
         }
-        const normed = try f.rmsNorm(hidden, text.final_norm, text.cfg.hidden_size, text.cfg.norm_eps);
+        const normed = (try f.rmsNormProjectionInput(hidden, text.final_norm, text.cfg.hidden_size, text.cfg.norm_eps)) orelse try f.rmsNorm(hidden, text.final_norm, text.cfg.hidden_size, text.cfg.norm_eps);
         defer f.free(normed);
         const logits = try f.linearNoBias(normed, text.embedding, rows, text.cfg.hidden_size, text.cfg.vocab_size);
+        if (!apply_cap) return logits;
         const cap = text.cfg.final_logit_softcapping;
         // The logits as a BF16 runtime publishes them, capped in one pass;
         // a backend without the op rounds, then scales, tanhs and scales.
@@ -567,7 +579,9 @@ pub const Planned = struct {
         const q_width = att.heads * att.dim;
         const kv_width = att.kv_heads * att.dim;
 
-        const normed = try f.rmsNorm(input, layer.input_norm, width, eps);
+        // Q, K and V read the norm's BF16 roundings where the backend keeps
+        // them beside it (one kernel instead of a norm and three casts).
+        const normed = (try f.rmsNormProjectionInput(input, layer.input_norm, width, eps)) orelse try f.rmsNorm(input, layer.input_norm, width, eps);
         defer f.free(normed);
         const q_raw = try f.linearNoBias(normed, att.q, rows, width, q_width);
         defer f.free(q_raw);
@@ -633,7 +647,7 @@ pub const Planned = struct {
 
         // The last encoder layer's output feeds nothing: only its keys and
         // values are kept.
-        const hidden = if (!need_hidden) try f.primReshape(residual, &.{ @intCast(rows), @intCast(width) }) else try roundBf16(f, try self.feedForward(f, layer, index, residual, rows, side));
+        const hidden = if (!need_hidden) try f.primReshape(residual, &.{ @intCast(rows), @intCast(width) }) else try self.feedForward(f, layer, index, residual, rows, side);
         if (side != .encoder) return .{ .hidden = hidden, .key = undefined, .value = undefined, .kept = 0 };
         errdefer f.free(hidden);
         return self.retain(f, att, prefix, rows, real, hidden, key, value, &key_owned, &value_owned);
@@ -644,13 +658,53 @@ pub const Planned = struct {
         const width = ffn.width;
         const eps = ffn.epsilon;
         const encoder = side == .encoder;
-        const routed = try self.routedBranch(f, layer, index, residual, rows);
+        // The shared branch's, the experts' and the router's norms of one
+        // residual row share its denominator: one kernel where the backend
+        // has it, each output the separate norm's bits, with the router's
+        // 1/sqrt(width) and the BF16 copies the shared branch's and the
+        // router's projections read where it can.
+        const same_eps = ffn.epsilon == layer.moe.epsilon;
+        const projected = if (same_eps) try f.rmsNormTripleProjection(&.{
+            .input = residual,
+            .weights = .{ ffn.pre_norm, layer.moe.pre_norm, ffn.router_scale },
+            .dim = width,
+            .eps = eps,
+            .third_scale = routerFactor(width),
+            .projection_input = .{ true, false, true },
+        }) else null;
+        const triple = if (projected == null and same_eps) try f.rmsNormTriple(residual, ffn.pre_norm, layer.moe.pre_norm, ffn.router_scale, width, eps) else null;
+        defer for ([_]?ops.RmsNormTripleResult{ projected, triple }) |maybe| if (maybe) |t| {
+            f.free(t.first);
+            f.free(t.second);
+            f.free(t.third);
+        };
+        const normed: Normed = if (projected) |t| .{ .shared = t.first, .experts = t.second, .router_input = t.third } else if (triple) |t| .{ .shared = t.first, .experts = t.second, .router = t.third } else .{};
+        const mixed = try self.routedBranch(f, layer, index, residual, rows, normed);
+        defer f.free(mixed);
+        const dense = try sharedBranch(f, ffn, residual, rows, normed.shared);
+        defer f.free(dense);
+        const scale = if (encoder) ffn.encoder_scale else ffn.decoder_scale;
+        // The branches' post norms, their sum, its norm added to the
+        // residual, the layer scale and the BF16 residual stream as one row
+        // pass where the backend has it, with the chain's roundings.
+        if (ffn.epsilon == layer.moe.epsilon) if (try f.parallelFfnPostResidual(&.{
+            .shared = dense,
+            .shared_weight = ffn.shared_post_norm,
+            .routed = mixed,
+            .routed_weight = layer.moe.post_norm,
+            .combined_weight = ffn.post_norm,
+            .residual = residual,
+            .dim = width,
+            .eps = eps,
+            .output_scale = scale,
+            .round_bf16 = true,
+        })) |hidden| return hidden;
+        const routed = try f.rmsNorm(mixed, layer.moe.post_norm, width, layer.moe.epsilon);
         defer f.free(routed);
-        const shared = try sharedBranch(f, ffn, residual, rows);
+        const shared = try f.rmsNorm(dense, ffn.shared_post_norm, width, eps);
         defer f.free(shared);
         const branches = try f.add(shared, routed);
         defer f.free(branches);
-        const scale = if (encoder) ffn.encoder_scale else ffn.decoder_scale;
         const hidden = (try f.rmsNormAddOutputScaleTensor(branches, ffn.post_norm, residual, scale, width, eps)) orelse fallback: {
             const n = try f.rmsNorm(branches, ffn.post_norm, width, eps);
             defer f.free(n);
@@ -658,7 +712,7 @@ pub const Planned = struct {
             defer f.free(sum);
             break :fallback try f.residualScale(sum, scale);
         };
-        return hidden;
+        return roundBf16(f, hidden);
     }
 
     fn retain(_: *Planned, f: *const ComputeBackend, att: model.DecoderAttentionWeights, prefix: LayerCache, padded_rows: usize, rows: usize, hidden: CT, padded_key: CT, padded_value: CT, key_owned: *bool, value_owned: *bool) !LayerResult {
@@ -716,7 +770,16 @@ pub const Planned = struct {
         return .{ .hidden = hidden, .key = retained[0], .value = retained[1], .kept = keep };
     }
 
-    fn routedBranch(self: *Planned, f: *const ComputeBackend, layer: model.Layer, index: usize, residual: CT, rows: usize) !CT {
+    /// A residual row's norms computed together (`rmsNormTriple`); null
+    /// members are computed by the branch.
+    const Normed = struct { shared: ?CT = null, experts: ?CT = null, router: ?CT = null, router_input: ?CT = null };
+
+    fn routerFactor(width: usize) f32 {
+        return 1.0 / @sqrt(@as(f32, @floatFromInt(width)));
+    }
+
+    /// The routed experts' sum, before their post norm.
+    fn routedBranch(self: *Planned, f: *const ComputeBackend, layer: model.Layer, index: usize, residual: CT, rows: usize, normed: Normed) !CT {
         const ffn = layer.ffn;
         const moe = layer.moe;
         const width = ffn.width;
@@ -724,10 +787,12 @@ pub const Planned = struct {
         // value is (x * inverse RMS) * scale either way, so the bits are the
         // bare norm's product (a broadcast multiply took 0.94 s of a
         // 31,770-token prefill on CUDA).
-        const product = try f.rmsNorm(residual, ffn.router_scale, width, ffn.epsilon);
-        defer f.free(product);
-        const router_input = try scaled(f, product, 1.0 / @sqrt(@as(f32, @floatFromInt(width))));
-        defer f.free(router_input);
+        const router_input = normed.router_input orelse scaled_input: {
+            const product = normed.router orelse try f.rmsNorm(residual, ffn.router_scale, width, ffn.epsilon);
+            defer if (normed.router == null) f.free(product);
+            break :scaled_input try scaled(f, product, routerFactor(width));
+        };
+        defer if (normed.router_input == null) f.free(router_input);
         const logits = try f.linearNoBias(router_input, ffn.router_weight, rows, width, ffn.experts);
         defer f.free(logits);
         // Scored as BF16 values, as a BF16 runtime's router publishes its
@@ -751,8 +816,8 @@ pub const Planned = struct {
         };
         defer f.free(routes.ids);
         defer f.free(routes.weights);
-        const normalized = try f.rmsNorm(residual, moe.pre_norm, width, moe.epsilon);
-        defer f.free(normalized);
+        const normalized = normed.experts orelse try f.rmsNorm(residual, moe.pre_norm, width, moe.epsilon);
+        defer if (normed.experts == null) f.free(normalized);
         const inner = moe.down.columns;
         // Resident banks (CUDA) read one stacked gate/up bank; streamed
         // banks (Metal) take a view of each half. The expert scale goes to
@@ -776,8 +841,7 @@ pub const Planned = struct {
             .activation = .gelu_new,
             .packed_gate_up = streamed == null,
         }), "moeRoutedExperts");
-        defer f.free(mixed);
-        return f.rmsNorm(mixed, moe.post_norm, width, moe.epsilon);
+        return mixed;
     }
 };
 
@@ -835,9 +899,13 @@ fn gatedGelu(f: *const ComputeBackend, input: CT, gate_w: CT, up_w: CT, down_w: 
     defer f.free(gate);
     const up = pair.second;
     defer f.free(up);
-    const activated = try f.geluNew(gate);
-    defer f.free(activated);
-    const product = try f.multiply(activated, up);
+    // One pass where the backend fuses the activation with the product (the
+    // same tanh GELU, then one multiply: the same bits on CUDA).
+    const product = (try f.activationMultiply(gate, up, .gelu_new)) orelse product: {
+        const activated = try f.geluNew(gate);
+        defer f.free(activated);
+        break :product try f.multiply(activated, up);
+    };
     defer f.free(product);
     return f.linearNoBias(product, down_w, rows, inner, width);
 }
@@ -887,12 +955,11 @@ pub fn projectSoftSignal(f: *const ComputeBackend, text: *const model.TextModel,
     return roundBf16(f, try scaled(f, product, factor));
 }
 
-fn sharedBranch(f: *const ComputeBackend, ffn: model.LayerFeedForward, residual: CT, rows: usize) !CT {
-    const normalized = try f.rmsNorm(residual, ffn.pre_norm, ffn.width, ffn.epsilon);
-    defer f.free(normalized);
-    const dense = try gatedGelu(f, normalized, ffn.gate, ffn.up, ffn.down, rows, ffn.width, ffn.intermediate);
-    defer f.free(dense);
-    return f.rmsNorm(dense, ffn.shared_post_norm, ffn.width, ffn.epsilon);
+/// The shared gated-GELU branch, before its post norm.
+fn sharedBranch(f: *const ComputeBackend, ffn: model.LayerFeedForward, residual: CT, rows: usize, prenormed: ?CT) !CT {
+    const normalized = prenormed orelse try f.rmsNorm(residual, ffn.pre_norm, ffn.width, ffn.epsilon);
+    defer if (prenormed == null) f.free(normalized);
+    return gatedGelu(f, normalized, ffn.gate, ffn.up, ffn.down, rows, ffn.width, ffn.intermediate);
 }
 
 /// The embeddings with each media span's rows replaced by its projected
@@ -996,6 +1063,55 @@ test "DiffusionGemma soft-signal projection records in a CUDA plan and matches i
         const cb = compute.computeBackend();
         try expectSoftSignalPlanMatchesEager(&cb, source_arithmetic);
     }
+}
+
+test "DiffusionGemma soft signal from the sampler's BF16 conditioning rows equals the F32 rows' bit for bit on CUDA" {
+    try @import("built.zig").skipUnless(.diffusion_gemma);
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    const allocator = std.testing.allocator;
+    var compute = cuda.CudaCompute.testing.init(allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    if (!cuda.supportsCategoricalEntropyRows(&cb)) return error.SkipZigTest;
+    try cuda.prepareBf16SourceOperations(&cb);
+    const rows = 4;
+    const vocab = 8192;
+    const width = 64;
+    const table = try allocator.alloc(f32, vocab * width);
+    defer allocator.free(table);
+    for (table, 0..) |*v, i| v.* = roundBf16Value(@as(f32, @floatFromInt(@as(i32, @intCast((i * 7919) % 211)) - 105)) / 64);
+    var prng = std.Random.DefaultPrng.init(7);
+    const logits_host = try allocator.alloc(f32, rows * vocab);
+    defer allocator.free(logits_host);
+    for (logits_host) |*v| v.* = prng.random().floatNorm(f32) * 4;
+    const embedding = try cb.fromFloat32Shape(table, &.{ vocab, width });
+    defer cb.free(embedding);
+    const logits = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(logits_host, &.{ rows, vocab }));
+    defer cb.free(logits);
+    var uniforms: [rows]f32 = .{ 0.1, 0.4, 0.7, 0.95 };
+    var outcomes: [rows]cuda.CategoricalPosition = undefined;
+    const temperature: f32 = 0.8;
+    // The sampler's rows, BF16 storage; their values widened to F32 rows.
+    const conditioning = try cuda.sampleCategoricalEntropyRows(&cb, logits, &uniforms, &outcomes, vocab, temperature);
+    defer cb.free(conditioning);
+    const widened = try cb.toFloat32(conditioning, allocator);
+    defer allocator.free(widened);
+    for (widened, logits_host) |got, logit| try std.testing.expectEqual(@as(u32, @bitCast(roundBf16Value(logit / temperature))), @as(u32, @bitCast(got)));
+    const rows_f32 = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(widened, &.{ rows, vocab }));
+    defer cb.free(rows_f32);
+    var text: model.TextModel = undefined;
+    text.cfg = .{ .hidden_size = width, .vocab_size = vocab };
+    text.embedding = embedding;
+    const from_f32 = try projectSoftSignal(&cb, &text, rows_f32, rows);
+    defer cb.free(from_f32);
+    const from_bf16 = try projectSoftSignal(&cb, &text, conditioning, rows);
+    defer cb.free(from_bf16);
+    const want = try cb.toFloat32(from_f32, allocator);
+    defer allocator.free(want);
+    const got = try cb.toFloat32(from_bf16, allocator);
+    defer allocator.free(got);
+    try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)));
 }
 
 test "DiffusionGemma router norm with its scale equals the bare norm times the scale bit for bit on CUDA" {

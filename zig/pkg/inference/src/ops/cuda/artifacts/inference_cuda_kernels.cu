@@ -1470,6 +1470,68 @@ extern "C" __global__ void antfly_rms_norm_f32_warp_rows(ANTFLY_CUDA_RMS_NORM_PA
     }
 }
 
+// Two post-normed branches summed, the sum normed, added to the residual
+// and scaled, optionally published as BF16 values: the separate chain's
+// roundings (each branch (x * inverse) * weight; their sum; the impl's
+// (x * inverse) fused with weight and residual, then the scale) with the
+// same shared-tree denominators, so the chain's bits in one row pass.
+// The sum is parked in dst for the third denominator.
+extern "C" __global__ void antfly_rms_norm_branch_pair_residual_scale_f32(
+    float* dst, const float* first, const float* first_weight, const float* second, const float* second_weight,
+    const float* combined_weight, const float* residual, const float* scalar, unsigned int rows, unsigned int dim, float eps,
+    unsigned int round_bf16) {
+    const unsigned int row = blockIdx.x;
+    if (row >= rows) return;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int base = row * dim;
+    __shared__ float partial[256];
+    const float first_scale = antfly_row_rms_tree_inverse(dim, eps, partial, [&](unsigned i) { return first[base + i]; });
+    __syncthreads();
+    const float second_scale = antfly_row_rms_tree_inverse(dim, eps, partial, [&](unsigned i) { return second[base + i]; });
+    __syncthreads();
+    for (unsigned int i = tid; i < dim; i += blockDim.x) {
+        const unsigned int idx = base + i;
+        dst[idx] = __fadd_rn(__fmul_rn(__fmul_rn(first[idx], first_scale), first_weight[i]),
+                             __fmul_rn(__fmul_rn(second[idx], second_scale), second_weight[i]));
+    }
+    const float combined_scale = antfly_row_rms_tree_inverse(dim, eps, partial, [&](unsigned i) { return dst[base + i]; });
+    const float output_scale = scalar[0];
+    for (unsigned int i = tid; i < dim; i += blockDim.x) {
+        const unsigned int idx = base + i;
+        float value = __fmul_rn(__fmaf_rn(__fmul_rn(dst[idx], combined_scale), combined_weight[i], residual[idx]), output_scale);
+        if (round_bf16 != 0u) value = __bfloat162float(__float2bfloat16_rn(value));
+        dst[idx] = value;
+    }
+}
+
+// Three weighted norms of one row over its one shared-tree denominator,
+// the third times a scale after its weight (flag 4), with the BF16
+// roundings of the first (flag 1) and third (flag 2) written beside
+// them for the projections that read them: each value the separate
+// norm's (and scale's) rounding, each copy the staging cast's.
+extern "C" __global__ void antfly_rms_norm_triple_projection_f32(
+    float* first, unsigned short* first_bf16, float* second, float* third, unsigned short* third_bf16,
+    const float* input, const float* first_weight, const float* second_weight, const float* third_weight,
+    unsigned int rows, unsigned int dim, float eps, float third_scale, unsigned int flags) {
+    const unsigned int row = blockIdx.x;
+    if (row >= rows) return;
+    const unsigned int base = row * dim;
+    __shared__ float partial[256];
+    const float scale = antfly_row_rms_tree_inverse(dim, eps, partial, [&](unsigned i) { return input[base + i]; });
+    for (unsigned int i = threadIdx.x; i < dim; i += blockDim.x) {
+        const unsigned int idx = base + i;
+        const float normalized = __fmul_rn(input[idx], scale);
+        const float a = __fmul_rn(normalized, first_weight[i]);
+        float c = __fmul_rn(normalized, third_weight[i]);
+        if (flags & 4u) c = __fmul_rn(c, third_scale);
+        first[idx] = a;
+        second[idx] = __fmul_rn(normalized, second_weight[i]);
+        third[idx] = c;
+        if (flags & 1u) first_bf16[idx] = antfly_f32_to_bf16(a);
+        if (flags & 2u) third_bf16[idx] = antfly_f32_to_bf16(c);
+    }
+}
+
 extern "C" __global__ void antfly_gemma4_a4b_rms_norm_triple_f32(ANTFLY_CUDA_GEMMA4_A4B_RMS_NORM_TRIPLE_PARAMS) {
     const unsigned int row = blockIdx.x;
     if (row >= rows) return;
@@ -16437,6 +16499,42 @@ extern "C" __global__ void antfly_row_softmax_f32_vec4_block1024(
     }
 }
 // tile-codegen:end normalization.direct.2 family
+// tile-codegen:begin normalization.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// The same row softmax over BF16 rows held as BF16 (the sampler's
+// conditioning rows), publishing each probability's BF16 rounding: every
+// lane reads the same values in the same order as the F32 entry over those
+// rows, so the results are that entry's probabilities rounded to BF16 as
+// the BF16 projection's operand packing rounds them, with half the bytes
+// read and a quarter of the bytes written.
+extern "C" __global__ void antfly_row_softmax_bf16_vec4_block1024_bf16(
+    unsigned short* output, const unsigned short* input, unsigned width
+) {
+    __shared__ float partials[32];
+    const size_t base = (size_t)blockIdx.x * width;
+    const uint2* row4 = reinterpret_cast<const uint2*>(input + base);
+    const unsigned short* row = input + base;
+    float maximum = -3.40282346638528859812e+38f;
+    for (unsigned offset = threadIdx.x; offset * 4 < width; offset += blockDim.x) {
+        const uint2 packed = row4[offset];
+        const float values[4] = {__uint_as_float(packed.x << 16), __uint_as_float(packed.x & 0xffff0000u), __uint_as_float(packed.y << 16), __uint_as_float(packed.y & 0xffff0000u)};
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) maximum = antfly_training_softmax_accumulate<0>(maximum, values[j], 0.0f);
+    }
+    maximum = antfly_training_softmax_block_reduce<true>(maximum, partials);
+    float sum = 0.0f;
+    for (unsigned offset = threadIdx.x; offset * 4 < width; offset += blockDim.x) {
+        const uint2 packed = row4[offset];
+        const float values[4] = {__uint_as_float(packed.x << 16), __uint_as_float(packed.x & 0xffff0000u), __uint_as_float(packed.y << 16), __uint_as_float(packed.y & 0xffff0000u)};
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) sum = antfly_training_softmax_accumulate<1>(sum, values[j], maximum);
+    }
+    sum = antfly_training_softmax_block_reduce<false>(sum, partials);
+    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
+        const float probability = __fdiv_rn(expf(__uint_as_float((unsigned)row[i] << 16) - maximum), sum);
+        output[base + i] = __bfloat16_as_ushort(__float2bfloat16_rn(probability));
+    }
+}
+// tile-codegen:end normalization.direct.3 family
 #include "../kernels/relative_attention_training.cuh"
 #include "../kernels/gliner25_attention_fp32.cuh"
 #include "../kernels/bf16_mirror_epilogues.cuh"
@@ -23199,9 +23297,32 @@ extern "C" __global__ void antfly_pack_batched_bf16_matrices(
 // tile-codegen:end tensor.layout.direct.45 family
 
 // tile-codegen:begin sampling.categorical family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// The final-logit softcap over a logit rounded to BF16, in the operation
+// order of the BF16-logit softcap entry (`antfly_softcap_bf16_logits_f32`,
+// an `--fmad=false` image: tanhf's expansion with its fused multiply-adds
+// and separate roundings elsewhere), so a capped logit is that entry's bits.
+__device__ __forceinline__ float antfly_softcap_bf16_logit_f32(float raw, float cap) {
+    const float x = __bfloat162float(__float2bfloat16_rn(raw));
+    const float u = __fdiv_rn(x, cap);
+    const float a = fabsf(u);
+    float e, r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(__fmul_rn(a, __int_as_float(0x4038AA3B))));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(__fadd_rn(e, 1.0f)));
+    const float wide = copysignf(a >= __int_as_float(0x41102CB4) ? 1.0f : __fmaf_rn(r, -2.0f, 1.0f), u);
+    const float u2 = __fmul_rn(u, u);
+    float p = __fmaf_rn(__int_as_float(0x3C80F082), u2, __int_as_float(0xBD563CAE));
+    p = __fmaf_rn(p, u2, __int_as_float(0x3E085941));
+    p = __fmaf_rn(p, u2, __int_as_float(0xBEAAA9ED));
+    p = __fmaf_rn(p, u2, 0.0f);
+    const float narrow = __fmaf_rn(p, u, u);
+    return __fmul_rn(a >= __int_as_float(0x3F19999A) ? wide : narrow, cap);
+}
+
+// `cap` > 0: the logits are uncapped and each is capped as it is read
+// (the softcap pass folded in); 0: the logits arrive capped.
 extern "C" __global__ void antfly_categorical_entropy_bf16_rows_256(
-    const float *logits, float *conditioning, const float *uniforms,
-    unsigned *results, unsigned width, float temperature) {
+    const float *logits, unsigned short *conditioning, const float *uniforms,
+    unsigned *results, unsigned width, float temperature, float cap) {
     constexpr unsigned bins = 256, warp_size = 32, warps = 8;
     __shared__ double masses[bins], moments[bins];
     __shared__ float peaks[warps];
@@ -23209,16 +23330,19 @@ extern "C" __global__ void antfly_categorical_entropy_bf16_rows_256(
     __shared__ double target;
     unsigned tid = threadIdx.x, warp = tid / warp_size, lane = tid % warp_size;
     size_t base = (size_t)blockIdx.x * width;
+    auto logit = [&](size_t j) { const float raw = logits[base + j]; return cap > 0.0f ? antfly_softcap_bf16_logit_f32(raw, cap) : raw; };
     unsigned *result = results + (size_t)blockIdx.x * 3;
     if (!tid) invalid = 0;
     __syncthreads();
     float peak = -__int_as_float(0x7f800000);
     unsigned best = ~0u;
     for (size_t j = tid; j < width; j += bins) {
-        float v = __fdiv_rn(logits[base+j], temperature);
+        float v = __fdiv_rn(logit(j), temperature);
         if (!isfinite(v)) atomicOr(&invalid, 1u);
         unsigned bits = __float_as_uint(v);
-        conditioning[base+j] = __uint_as_float((bits + 0x7fff + ((bits>>16)&1)) & 0xffff0000u);
+        // The BF16 rounding of the scaled logit, as BF16 storage (the same
+        // value the F32 rows held with their low half cleared).
+        conditioning[base+j] = (unsigned short)((bits + 0x7fff + ((bits>>16)&1)) >> 16);
         if (v > peak) { peak = v; best = (unsigned)j; }
     }
     for (unsigned d = warp_size/2; d; d /= 2) {
@@ -23243,7 +23367,7 @@ extern "C" __global__ void antfly_categorical_entropy_bf16_rows_256(
         size_t a = (size_t)bin * span, end = min((size_t)width, a + span);
         double sum = 0, moment = 0;
         for (size_t j = a + lane; j < end; j += warp_size) {
-            float delta = __fsub_rn(__fdiv_rn(logits[base+j], temperature), peak);
+            float delta = __fsub_rn(__fdiv_rn(logit(j), temperature), peak);
             float weight = expf(delta);
             sum += weight;
             if (weight > 0) moment += (double)weight * delta;
@@ -23270,7 +23394,7 @@ extern "C" __global__ void antfly_categorical_entropy_bf16_rows_256(
         size_t a = (size_t)selected_bin * span, end = min((size_t)width, a + span);
         double cumulative = masses[selected_bin];
         for (size_t j = a; j < end; ++j) {
-            float delta = __fsub_rn(__fdiv_rn(logits[base+j],temperature),peak);
+            float delta = __fsub_rn(__fdiv_rn(logit(j),temperature),peak);
             cumulative += expf(delta);
             if (cumulative > target) { result[1] = (unsigned)j; break; }
         }

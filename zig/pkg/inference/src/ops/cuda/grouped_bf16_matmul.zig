@@ -61,6 +61,9 @@ pub const Module = struct {
         /// two consecutive 64-row tiles of an expert a 256-thread block,
         /// bit-identical to the unstaged 64-row tiles. Ignored when staged.
         paired: bool = false,
+        /// With `paired`: the input is BF16 route rows (`gatedPaired`'s
+        /// output), read as the F32 entry's roundings of them.
+        bf16_input: bool = false,
     };
 
     /// Tile y of the grouping multiplies its gathered input rows (route /
@@ -70,6 +73,7 @@ pub const Module = struct {
             r.row_offset > r.source_out_dim or r.out_dim > r.source_out_dim - r.row_offset or
             r.in_dim > std.math.maxInt(u32) or r.source_out_dim > std.math.maxInt(u32)) return error.InvalidTensorShape;
         if (r.weight.ptr % 16 != 0 or r.input.ptr % 16 != 0) return error.InvalidTensorShape;
+        if (r.bf16_input and (r.staged or !r.paired)) return error.InvalidTensorShape;
         try self.program.init(ctx);
         var input_ptr = r.input.ptr;
         var weight_ptr = r.weight.ptr;
@@ -83,8 +87,8 @@ pub const Module = struct {
         var offset_u32: u32 = @intCast(r.row_offset);
         var per_input_u32: u32 = @intCast(r.routes_per_input);
         var args = [_]?*anyopaque{ &input_ptr, &weight_ptr, &output_ptr, &sorted_ptr, &tiles_ptr, &count_ptr, &in_u32, &out_u32, &source_u32, &offset_u32, &per_input_u32 };
-        const entry: Program.Entry = if (r.staged) .bf16_staged else if (r.paired) .bf16_paired else .bf16;
-        try self.program.launch(ctx, entry, @intCast((r.out_dim + 127) / 128), @intCast(r.max_tiles), if (entry == .bf16_paired) 256 else 128, &args);
+        const entry: Program.Entry = if (r.staged) .bf16_staged else if (r.bf16_input) .bf16_paired_bf16_input else if (r.paired) .bf16_paired else .bf16;
+        try self.program.launch(ctx, entry, @intCast((r.out_dim + 127) / 128), @intCast(r.max_tiles), if (entry == .bf16_paired or entry == .bf16_paired_bf16_input) 256 else 128, &args);
     }
 
     /// The tile schedule of `run` over a grouping, for the fused pair.
@@ -116,6 +120,31 @@ pub const Module = struct {
         var per_input_u32: u32 = @intCast(routes_per_input);
         var args = [_]?*anyopaque{ &input_ptr, &weight_ptr, &output_ptr, &sorted_ptr, &tiles_ptr, &count_ptr, &in_u32, &inter_u32, &activation_u32, &per_input_u32 };
         try self.program.launch(ctx, .gated, @intCast(inter / 64), @intCast(g.max_tiles), 128, &args);
+    }
+
+    /// `gated` on the paired canvas schedule: act(gate) * up of a stacked
+    /// bank as BF16 route rows `[routes, inter]`, each gate and up sum the
+    /// paired projection's and the activation the decoder activation
+    /// kernel's (tanh GELU only, `activation` 1), so the rows are the F32
+    /// chain's (two paired projections, `launchActivationMultiplyF32`)
+    /// rounded to BF16.
+    pub fn gatedPaired(self: *Module, ctx: *context.CudaContext, g: Grouping, output: buffer.DeviceBuffer, input: buffer.DeviceBuffer, weight: buffer.DeviceBuffer, in_dim: usize, inter: usize, routes_per_input: usize) !void {
+        if (g.max_tiles == 0 or g.max_tiles > 65535 or in_dim == 0 or in_dim % 64 != 0 or inter == 0 or inter % 64 != 0 or
+            in_dim > std.math.maxInt(u32) or inter > std.math.maxInt(u32)) return error.InvalidTensorShape;
+        if (weight.ptr % 16 != 0 or input.ptr % 16 != 0) return error.InvalidTensorShape;
+        try self.program.init(ctx);
+        var input_ptr = input.ptr;
+        var weight_ptr = weight.ptr;
+        var output_ptr = output.ptr;
+        var sorted_ptr = g.sorted.ptr;
+        var tiles_ptr = g.tiles.ptr;
+        var count_ptr = g.tile_count.ptr;
+        var in_u32: u32 = @intCast(in_dim);
+        var inter_u32: u32 = @intCast(inter);
+        var activation_u32: u32 = 1;
+        var per_input_u32: u32 = @intCast(routes_per_input);
+        var args = [_]?*anyopaque{ &input_ptr, &weight_ptr, &output_ptr, &sorted_ptr, &tiles_ptr, &count_ptr, &in_u32, &inter_u32, &activation_u32, &per_input_u32 };
+        try self.program.launch(ctx, .gated_paired, @intCast(inter / 64), @intCast(g.max_tiles), 256, &args);
     }
 
     /// route_weight * (row x down) as BF16 route rows `[routes, out_dim]`
