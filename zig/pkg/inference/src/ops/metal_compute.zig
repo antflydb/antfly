@@ -7713,6 +7713,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return compact;
     }
 
+    /// Drop this process's resident pages of consumed checkpoint bytes that
+    /// lie in the store's single safetensors mapping. The mapping stays valid:
+    /// a later read faults them back from the file.
+    fn releaseMappedSourcePages(self: *MetalCompute, bytes: []const u8) void {
+        const store = self.data.tensor_store orelse return;
+        const reader = store.singleSafetensorsReader() orelse return;
+        const region = if (reader.mmap_region) |*value| value else return;
+        region.releaseCleanPages(bytes);
+    }
+
     fn isBorrowedImmutableF32(buf: *const Buf) bool {
         if (!buf.owns_lazy_pin or buf.owned or buf.metal_tensor != null or
             bufHasAnyQuantizedStorage(buf) or buf.native_dense_bytes != null or
@@ -22444,8 +22454,27 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.retireTemporaryWorkspaceValue(&residual);
         const rows: usize = if (shared.ndim() == 2) @intCast(shared.dim(0)) else 0;
         if (rows == 0 or rows > 32) return null;
+        var scale_tensor: ?MetalTensor = null;
+        defer if (scale_tensor) |*value| self.retireTemporaryWorkspaceValue(value);
+        const output_scale: metal_runtime.ParallelFfnOutputScale = if (request.output_scale) |scalar| blk: {
+            // A model weight: read where it lives (one F32 on the device, or
+            // its host value), as the norm-add-scale entry reads it.
+            const buf = toBuf(scalar);
+            if (buf.mutable_state or buf.lazy_multiply != null or buf.integer_storage or bufHasAnyQuantizedStorage(buf)) return null;
+            if (buf.metal_tensor == null and buf.lazy_entry == null and !hasHostView(buf) and buf.native_dense_bytes == null and buf.data.len == 1) {
+                if (!std.math.isFinite(buf.data[0])) return null;
+                break :blk .{ .host = buf.data[0] };
+            }
+            scale_tensor = self.ownedMetalTensorFromCt(scalar) catch return null;
+            const resolved = &scale_tensor.?;
+            if (resolved.elemCount() != 1 or resolved.dtype != .f32) return null;
+            if (resolved.isDevice()) break :blk .{ .device = resolved.* };
+            const host = resolved.toHostSlice() catch return null;
+            if (host.len != 1 or !std.math.isFinite(host[0])) return null;
+            break :blk .{ .host = host[0] };
+        } else .none;
 
-        const result = (try metal_runtime.decoderRuntimeApplyParallelFfnPostResidualWeightDevice(
+        const result = (try metal_runtime.decoderRuntimeApplyParallelFfnPostResidualScaledDevice(
             self.provider_impl,
             shared,
             shared_weight,
@@ -22455,6 +22484,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             residual,
             request.dim,
             request.eps,
+            output_scale,
         )) orelse return null;
         return self.takeTensor(result);
     }
@@ -33281,6 +33311,22 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(output);
     }
 
+    fn activationMultiplyBoundedOp(ctx: *anyopaque, request: *const ops.ActivationMultiplyBoundedRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const gate_tensor = denseDeviceF32(request.gate) orelse return null;
+        const up_tensor = denseDeviceF32(request.up) orelse return null;
+        const output = (try metal_runtime.decoderRuntimeApplyActivationMultiplyBounded(
+            self.provider_impl,
+            gate_tensor,
+            up_tensor,
+            request.activation,
+            request.gate_bounds,
+            request.up_bounds,
+            request.output_bounds,
+        )) orelse return null;
+        return self.takeTensor(output);
+    }
+
     /// `(activation(x G^T) * rhs) P^T` for one row whose two weights are
     /// Q4_0 (the plan's `gated-rhs-projection` rewrite): two launches
     /// through the weights' linear slots, the gate's activation and
@@ -38971,6 +39017,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             weight_buf.native_dense_bytes
         else
             null;
+        // A matrix its model loads in F16 (`round_f16_slot`) is rounded into
+        // the slot's own buffer straight from the borrowed F32 source.
+        const round_f16_source: ?[]const f32 = if (runtime_quantized_storage == null and dense_f16_bytes == null and
+            dense_bf16_bytes == null and isBorrowedImmutableF32(weight_buf) and
+            weight_buf.lazy_entry.?.round_f16_slot and denseRowsShape(shape, request.out_dim, request.in_dim))
+            weight_buf.data
+        else
+            null;
         const require_shared_bf16 = self.shared_bf16_matrices and dense_bf16_bytes != null;
         const dense_bf16_no_copy_safe = if (dense_bf16_bytes) |bytes|
             !weight_buf.native_dense_snapshot and !weight_buf.native_dense_bytes_owned and (!require_shared_bf16 or
@@ -38991,7 +39045,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 },
             );
         }
-        var dense_weight: ?MetalTensor = if (runtime_quantized_storage == null and dense_bf16_bytes == null and dense_f16_bytes == null)
+        var dense_weight: ?MetalTensor = if (runtime_quantized_storage == null and dense_bf16_bytes == null and dense_f16_bytes == null and round_f16_source == null)
             try self.ownedMetalTensorFromCt(request.weight)
         else
             null;
@@ -39023,7 +39077,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const weight = dense_weight orelse MetalTensor.borrowed((&dummy_weight_value)[0..1].ptr, 0, &dummy_weight_shape);
         var bias = try self.ownedMetalTensorFromCt(request.bias);
         defer self.retireTemporaryWorkspaceValue(&bias);
-        return metal_runtime.decoderRuntimePrepareLinear(self.provider_impl, .{
+        const prepared = try metal_runtime.decoderRuntimePrepareLinear(self.provider_impl, .{
             .weight = weight,
             .bias = bias,
             .quantized_storage = runtime_quantized_storage,
@@ -39044,11 +39098,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .dense_f32_slot_storage = f32_storage,
             .dense_bf16_bytes = dense_bf16_bytes,
             .dense_f16_bytes = dense_f16_bytes,
+            .dense_f16_round_source = round_f16_source,
             .dense_bf16_no_copy_safe = dense_bf16_no_copy_safe,
             .dense_bf16_file_mapped = dense_bf16_bytes != null and weight_buf.native_dense_file_mapped,
             .require_shared_bf16 = require_shared_bf16,
             .shared_bf16_projection = if (dense_bf16_bytes) |bytes| try sharedBf16Projection(weight_buf, bytes) else null,
         }, &self.timing_stats);
+        // The slot holds its own F16 copy: the source's file pages go.
+        if (prepared) if (round_f16_source) |source| self.releaseMappedSourcePages(std.mem.sliceAsBytes(source));
+        return prepared;
     }
 
     fn decoderRuntimePreparedSlotGenerationOp(ctx: *anyopaque, kind: u32, slot: usize) u64 {
@@ -41491,6 +41549,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // Consume packed gate/up rows on device without separate slice buffers.
         vt.packedGeluMultiply = packedGeluMultiplyOp;
         vt.activationMultiply = activationMultiplyOp;
+        vt.activationMultiplyBounded = activationMultiplyBoundedOp;
         vt.debugTimingSnapshot = debugTimingSnapshotOp;
         vt.directFamilyTimingSnapshot = directFamilyTimingSnapshotOp;
         vt.resetDebugTimingStats = resetDebugTimingStatsOp;

@@ -17,9 +17,7 @@
 //! claims, expected-label access in execution, or numerical qualification.
 const std = @import("std");
 const inference = @import("inference_internal");
-const pipeline = inference.pipelines.gliner_boundary_pipeline;
 const processor = inference.pipelines.gliner_boundary_processor;
-const engine = inference.architectures.gliner_boundary_engine;
 const factory = inference.architectures.session_factory;
 const bundle = inference.models.gliner_boundary_bundle;
 const Allocator = std.mem.Allocator;
@@ -108,22 +106,9 @@ pub fn main(init: std.process.Init) !void {
         const control = inference.InferenceExecutionControl{ .hard_cancellation = if (watchdog) |owner| owner.boundary() else null, .deadline_ns = inference.platform.time.monotonicNs() + 120 * std.time.ns_per_s };
         var managed = try factory.getManagedComputeBackend(session, a, null, control);
         defer managed.deinit();
-        var result = switch (backend) {
-            .native => blk: {
-                var encoded = try engine.encodeNative(&managed.backend, a, &config, &prepared, .{ .control = control });
-                defer encoded.deinit();
-                break :blk try pipeline.runNative(&managed.backend, a, &config, &prepared, &.{&schema}, .{
-                    .text_states = encoded.text_states,
-                    .query_states = encoded.query_states,
-                    .classification_states = encoded.classification_states,
-                    .text_lengths = encoded.text_lengths,
-                }, .{ .offset_unit = .unicode_codepoints, .control = control });
-            },
-            .metal => blk: {
-                const device = try inference.architectures.gliner_boundary_request_device.run(&managed.backend, a, &config, &prepared, &.{&schema}, .{ .precision = identity.precision, .pipeline = .{ .offset_unit = .unicode_codepoints, .control = control } });
-                break :blk device.outputs;
-            },
-        };
+        // Native and Metal run the same planned boundary forward.
+        const device = try inference.architectures.gliner_boundary_request_device.run(&managed.backend, a, &config, &prepared, &.{&schema}, .{ .precision = identity.precision, .pipeline = .{ .offset_unit = .unicode_codepoints, .control = control } });
+        var result = device.outputs;
         defer result.deinit();
         if (result.samples.len != 1) return error.InvalidExtractionOutput;
         try emit(a, init.io, .{ .event = "result", .case_id = case.id, .input_ids = prepared.input_ids, .output = result.samples[0] });

@@ -842,12 +842,18 @@ pub const Sequence = struct {
     /// steps the attention and lane rows and the row windows. Not the
     /// temporaries of a step or append.
     pub fn deviceBytes(text: checkpoint.TextConfig, max_tokens: u32, max_rows: u32, max_append_rows: u32) !usize {
+        return deviceBytesFormat(text, max_tokens, max_rows, max_append_rows, .bf16);
+    }
+
+    /// `deviceBytes` with the full-attention group's KV planes stored as
+    /// `full_format`.
+    pub fn deviceBytesFormat(text: checkpoint.TextConfig, max_tokens: u32, max_rows: u32, max_append_rows: u32, full_format: kv.PlaneFormat) !usize {
         const hidden: usize = text.hidden_size;
         const kv_width: usize = @as(usize, text.num_key_value_heads) * text.head_dim;
         const layout: kv.Layout = .{ .page_tokens = page_tokens, .window_tokens = text.sliding_window_size, .max_tokens = max_tokens, .max_append_tokens = max_append_rows };
         var elements: usize = 0;
         for ([_]Group{ .full, .sliding }, [_]usize{ checkpoint.full_slot_count, checkpoint.sliding_slot_count }) |group, slots|
-            elements += 2 * slots * try layout.pageCapacity(group) * page_tokens * kv_width;
+            elements += 2 * slots * try layout.pageCapacity(group) * page_tokens * try planeWidth(text, if (group == .full) full_format else .bf16);
         elements += visit_count * 3 * (2 * kv_width + 2 * hidden);
         const block_rows: usize = max_append_rows;
         elements += (block_slots + 1 + 2 + 1) * block_rows * hidden;
@@ -872,6 +878,21 @@ pub const Sequence = struct {
     /// A sequence whose steps take up to `max_rows` rows (`stepRows`) and
     /// whose prompt appends take up to `max_append_rows` (`append`).
     pub fn initAppend(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, max_tokens: u32, max_rows: u32, max_append_rows: u32) !Sequence {
+        return initAppendFormat(cb, allocator, model, max_tokens, max_rows, max_append_rows, .bf16);
+    }
+
+    /// BF16 elements a KV plane row of `format` takes: the planes are BF16
+    /// tensors, and a `q4_head128` row's codes and scales fill
+    /// `rowBytes / 2` of them.
+    fn planeWidth(text: checkpoint.TextConfig, format: kv.PlaneFormat) !usize {
+        return (try format.rowBytes(text.num_key_value_heads, text.head_dim)) / 2;
+    }
+
+    /// `initAppend` with the full-attention group's KV planes stored as
+    /// `full_format` (`q4_head128`: 4-bit codes with a scale per head row;
+    /// sliding planes stay BF16). Only backends whose paged relative
+    /// attention reads that format run its steps.
+    pub fn initAppendFormat(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, max_tokens: u32, max_rows: u32, max_append_rows: u32, full_format: kv.PlaneFormat) !Sequence {
         if (max_rows == 0 or max_rows > max_step_rows or max_append_rows < max_rows) return error.InvalidInkling2Context;
         const block_rows: usize = max_append_rows;
         const text = model.text;
@@ -883,6 +904,7 @@ pub const Sequence = struct {
             .sliding_slots = checkpoint.sliding_slot_count,
             .kv_heads = text.num_key_value_heads,
             .head_dim = text.head_dim,
+            .full_format = full_format,
         };
         var self: Sequence = undefined;
         self.allocator = allocator;
@@ -917,7 +939,7 @@ pub const Sequence = struct {
         // the backend fills zeros on the device: one allocation a request
         // instead of about six hundred, the larger of which missed the
         // allocation cache (the KV planes: 0.5 to 30 ms a served request).
-        const total_elements = (try deviceBytes(text, max_tokens, max_rows, max_append_rows)) / 2;
+        const total_elements = (try deviceBytesFormat(text, max_tokens, max_rows, max_append_rows, full_format)) / 2;
         var shared: SharedZeros = .{ .cb = cb, .allocator = allocator };
         if (cb.vtable.zerosBf16 != null) {
             shared.parent = (try cb.zerosBf16(std.math.cast(u32, total_elements) orelse return error.InvalidInkling2Context, 1)) orelse null;
@@ -925,9 +947,10 @@ pub const Sequence = struct {
         }
         for (&self.planes, [_]Group{ .full, .sliding }) |*group_planes, group| {
             const rows = try config.layout.pageCapacity(group) * page_tokens;
+            const width = try planeWidth(text, config.format(group));
             group_planes.* = try allocator.alloc([2]CT, config.slots(group));
             for (group_planes.*) |*pair| for (pair) |*plane| {
-                plane.* = try shared.take(rows, kv_width);
+                plane.* = try shared.take(rows, width);
                 try made.append(allocator, plane.*);
             };
         }
@@ -1740,6 +1763,7 @@ const Step = struct {
             .value_pages = pair[1],
             .page_ids = try self.adoptedPageIds(group_index),
             .range = range,
+            .format = self.seq.config.format(visit.group),
             .attention = .{
                 .rows = self.rows,
                 .start = self.position,
@@ -1843,6 +1867,7 @@ const Step = struct {
                 .value_pages = pair[1],
                 .page_ids = try self.adoptedLanePageIds(index, group_index),
                 .range = try lane.append.stagedRange(visit.group),
+                .format = lane.seq.config.format(visit.group),
                 .attention = .{
                     .rows = 1,
                     .start = lane.position,

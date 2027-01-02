@@ -29,6 +29,8 @@ const gguf_mod = @import("../gguf/root.zig");
 const c_file = if (builtin.os.tag == .freestanding) struct {
     pub const MmapRegion = struct {
         data: []u8 = &.{},
+        /// Never read: `init` always fails, so no region exists here.
+        fd: std.posix.fd_t = undefined,
 
         pub fn init(_: std.mem.Allocator, _: []const u8) !MmapRegion {
             return error.UnsupportedOnFreestanding;
@@ -47,6 +49,13 @@ const c_file = if (builtin.os.tag == .freestanding) struct {
         return error.UnsupportedOnFreestanding;
     }
 } else @import("../util/c_file.zig");
+
+/// The mapped file's descriptor, for the native repack's `pread` of raw
+/// blocks (`QuantizedStorage.raw_file_fd`). Null where there are no mappings
+/// or descriptors (the browser), which keeps that path off.
+fn rawFileFd(region: ?c_file.MmapRegion) ?std.posix.fd_t {
+    if (comptime builtin.os.tag == .freestanding) return null else return if (region) |mapped| mapped.fd else null;
+}
 
 pub const StoreKind = enum {
     safetensors,
@@ -881,7 +890,7 @@ fn ggufGetTensor(self: *GgufStore, name: []const u8) !weight_source_mod.LoadedWe
             .raw_owned = false,
             .raw_mmap_backed = self.mmap_region != null,
             .raw_mmap_source_bytes = if (self.mmap_region != null) self.rawData() else null,
-            .raw_file_fd = if (self.mmap_region) |region| region.fd else null,
+            .raw_file_fd = rawFileFd(self.mmap_region),
             .allocator = self.allocator,
         };
     } else null;
@@ -960,7 +969,7 @@ fn ggufGetQuantizedStorageRef(self: *GgufStore, tensor_ref: *const LazyTensorRef
         .raw_owned = false,
         .raw_mmap_backed = self.mmap_region != null,
         .raw_mmap_source_bytes = if (self.mmap_region != null) self.rawData() else null,
-        .raw_file_fd = if (self.mmap_region) |region| region.fd else null,
+        .raw_file_fd = rawFileFd(self.mmap_region),
         .allocator = self.allocator,
     };
 }

@@ -4902,17 +4902,9 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         }
     }
 
-    // The reserved carrier copies every layer result into alternating fixed
-    // buffers. Those copies are useful for per-layer frames, but inside this
-    // cross-layer frame they add one blit and a long dependency chain per
-    // layer. Let the naturally device-resident result flow directly instead.
     // A shared-KV suffix can change the row count. An unnormalized return
     // must also outlive reuse of both runtime-owned banks.
-    // Without an owned stack frame, direct handoff requires the per-layer
-    // frames to retire before the next layer can recycle the hidden buffer.
-    const direct_prefill_hidden = a4b_metal_prefill and getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_DIRECT_HIDDEN") and
-        !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame();
-    var reserved_hidden: ?ReservedHiddenCarrier = if (a4b_frame.owns or direct_prefill_hidden or !final_norm or shared_boundary != null)
+    var reserved_hidden: ?ReservedHiddenCarrier = if (a4b_frame.owns or !final_norm or shared_boundary != null)
         null
     else
         try ReservedHiddenCarrier.init(cb, hidden, total, hidden_size);
@@ -8988,6 +8980,15 @@ fn decoderBlockImpl(
                 defer if (parallel_ffn_norms == null) freeTensorWithCleanup(cb, shared_normed, raw_overrides.cleanup);
                 try maybeDumpGatedLayerStageStats(cb, allocator, layer, "a4b-shared-pre", shared_normed, hidden_size);
                 debug_timing_stats.norm_nanos += @intCast(monotonicNowNs() - norm_started_at);
+                // The router projection reads only its own pre-norm, so on
+                // Metal's concurrent encoder it is issued before the shared
+                // expert FFN: the two run together, and route selection then
+                // runs beside the shared down projection instead of after it.
+                const early_router_logits: ?CT = if (parallel_ffn_norms) |norms|
+                    (if (cb.kind() == .metal) try moeRouterLogits(cb, config, norms.third, total, layer, &name_buf) else null)
+                else
+                    null;
+                defer if (early_router_logits) |logits| freeTensorWithCleanup(cb, logits, raw_overrides.cleanup);
                 const shared_ffn_started_at = monotonicNowNs();
                 const shared_out = try denseFeedForward(cb, allocator, config, shared_normed, total, layer, &name_buf);
                 defer freeTensorWithCleanup(cb, shared_out, raw_overrides.cleanup);
@@ -9009,7 +9010,10 @@ fn decoderBlockImpl(
                 debug_timing_stats.norm_nanos += @intCast(monotonicNowNs() - norm_started_at);
                 const moe_started_at = monotonicNowNs();
                 const precomputed_router_input: ?CT = if (parallel_ffn_norms) |norms| norms.third else null;
-                const moe_out = try moeFeedForwardRoutedOnly(cb, allocator, config, moe_normed, sa_out, precomputed_router_input, total, layer, &name_buf, decode_context);
+                const moe_out = if (early_router_logits) |logits|
+                    try moeFeedForwardRoutedFromLogits(cb, allocator, config, moe_normed, sa_out, precomputed_router_input.?, logits, total, layer, &name_buf, decode_context)
+                else
+                    try moeFeedForwardRoutedOnly(cb, allocator, config, moe_normed, sa_out, precomputed_router_input, total, layer, &name_buf, decode_context);
                 defer freeTensorWithCleanup(cb, moe_out, raw_overrides.cleanup);
                 try maybeDumpGatedLayerStageStats(cb, allocator, layer, "a4b-routed", moe_out, hidden_size);
                 debug_timing_stats.ffn_nanos += @intCast(monotonicNowNs() - moe_started_at);
@@ -13659,7 +13663,7 @@ fn moeFeedForward(
     name_buf: *[256]u8,
     decode_context: ?*const DecodeContext,
 ) !CT {
-    return moeFeedForwardInner(cb, allocator, config, input, null, null, total, layer, name_buf, decode_context, false);
+    return moeFeedForwardInner(cb, allocator, config, input, null, null, null, total, layer, name_buf, decode_context, false);
 }
 
 /// MoE feed-forward that skips the shared expert addition (used when the caller
@@ -13678,7 +13682,35 @@ fn moeFeedForwardRoutedOnly(
     name_buf: *[256]u8,
     decode_context: ?*const DecodeContext,
 ) !CT {
-    return moeFeedForwardInner(cb, allocator, config, input, router_source, precomputed_router_input, total, layer, name_buf, decode_context, true);
+    return moeFeedForwardInner(cb, allocator, config, input, router_source, precomputed_router_input, null, total, layer, name_buf, decode_context, true);
+}
+
+/// The routed experts of a layer whose router logits were projected earlier
+/// (`moeRouterLogits`), so that the projection could be issued beside the
+/// shared expert FFN.
+fn moeFeedForwardRoutedFromLogits(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    input: CT,
+    router_source: CT,
+    router_input: CT,
+    router_logits: CT,
+    total: usize,
+    layer: usize,
+    name_buf: *[256]u8,
+    decode_context: ?*const DecodeContext,
+) !CT {
+    return moeFeedForwardInner(cb, allocator, config, input, router_source, router_input, router_logits, total, layer, name_buf, decode_context, true);
+}
+
+/// A layer's router logits from its prepared router input (Gemma's
+/// 1/sqrt(hidden) factor deferred to route selection, as
+/// `moeFeedForwardInner` projects them).
+fn moeRouterLogits(cb: *const ComputeBackend, config: Config, router_input: CT, total: usize, layer: usize, name_buf: *[256]u8) !CT {
+    const router_w = try getMoeRouterWeight(cb, config, layer, name_buf);
+    defer cb.free(router_w);
+    return cb.linearNoBias(router_input, router_w, total, config.hidden_size, config.num_local_experts);
 }
 
 fn moeFeedForwardInner(
@@ -13688,6 +13720,7 @@ fn moeFeedForwardInner(
     input: CT,
     router_source: ?CT,
     precomputed_router_input: ?CT,
+    precomputed_router_logits: ?CT,
     total: usize,
     layer: usize,
     name_buf: *[256]u8,
@@ -13719,8 +13752,8 @@ fn moeFeedForwardInner(
     defer if (precomputed_router_input == null and router_input != raw_router_input) cb.free(router_input);
 
     const router_proj_started_at = monotonicNowNs();
-    const router_logits_ct = try cb.linearNoBias(router_input, router_w, total, hidden_size, num_experts);
-    defer cb.free(router_logits_ct);
+    const router_logits_ct = precomputed_router_logits orelse try cb.linearNoBias(router_input, router_w, total, hidden_size, num_experts);
+    defer if (precomputed_router_logits == null) cb.free(router_logits_ct);
     try maybeDumpGatedLayerStageStats(cb, allocator, layer, "a4b-router-logits", router_logits_ct, num_experts);
     debug_timing_stats.moe_router_proj_nanos += @intCast(monotonicNowNs() - router_proj_started_at);
 

@@ -45,6 +45,12 @@ pub const Backend = struct {
     /// Called before the host computes the features of an analysis's first
     /// advance, so a device that sleeps between requests wakes meanwhile.
     wake: ?*const fn (context: *anyopaque) void = null,
+    /// Embeddings of the log-mel frames `[first, first + count)` of a
+    /// recording of `total` samples, straight from `pcm` (its samples from
+    /// `pcm_start` on): the features and the embedding in one device forward,
+    /// the features never on the host. Null (or a null result) computes the
+    /// features on the host and calls `embed`. Caller frees.
+    embed_range: ?*const fn (context: *anyopaque, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize) anyerror!?[]f32 = null,
 };
 
 pub const Options = struct {
@@ -269,7 +275,15 @@ pub const Analyzer = struct {
             defer if (frames != 0) self.allocator.free(rows);
             try self.pushWindowed(backend, rows, closing);
             self.pushed_frames += frames;
-        } else if (frames != 0) {
+        } else if (frames != 0) fused: {
+            if (backend.embed_range) |embed_range| {
+                if (try embed_range(backend.context, self.allocator, pcm, pcm_start, total orelse std.math.maxInt(u64), self.pushed_frames, @intCast(frames))) |embeds| {
+                    defer self.allocator.free(embeds);
+                    try self.stream.push(embeds);
+                    self.pushed_frames += frames;
+                    break :fused;
+                }
+            }
             const mels: usize = self.config.num_mel_bins;
             const rows = try self.plan.rangeAlloc(self.allocator, pcm, pcm_start, total orelse std.math.maxInt(u64), self.pushed_frames, @intCast(frames));
             defer self.allocator.free(rows);

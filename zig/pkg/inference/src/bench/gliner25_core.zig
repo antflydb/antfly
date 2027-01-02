@@ -35,18 +35,6 @@ fn now() u64 {
 }
 fn boundaryForward(cb: *const inference.ops.ComputeBackend, cfg: inference.models.gliner_boundary.Config, prepared: *const processor.PreparedBatch, entities: bool) !Forward {
     const b = prepared.samples.len;
-    if (cb.kind() == .native) {
-        if (entities) return error.UnsupportedNativeEntityComparison;
-        var encoded = try inference.architectures.gliner_boundary_engine.encodeNative(cb, A, &cfg, prepared, .{});
-        defer encoded.deinit();
-        var classified = try inference.architectures.gliner_boundary_tasks.classifyNative(cb, A, &cfg, .{
-            .choices = b * prepared.classification_width,
-            .choice_states = encoded.classification_states,
-        }, .{});
-        defer classified.deinit();
-        const values = try A.dupe(f32, classified.logits);
-        return .{ .values = values, .ended = now() };
-    }
     const words = prepared.word_width;
     const queries = prepared.query_width;
     var encoded = try inference.architectures.gliner_boundary_engine_device.encodeDevice(cb, A, &cfg, prepared, .{});

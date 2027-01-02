@@ -270,7 +270,7 @@ class OursArm(Arm):
             **self.g.get("ours_env", {}),
             # SWEEP_OURS_ENV='{"NAME": "value"}' probes a route switch on our server (not main's)
             **(
-                json.loads(os.environ.get("SWEEP_OURS_ENV", "{}"))
+                json.loads(os.environ.get("SWEEP_OURS_ENV") or "{}")
                 if self.name.startswith("ours")
                 else {}
             ),
@@ -698,6 +698,9 @@ def main():
             if a.arms:
                 arms = [x for x in arms if x.name in a.arms.split(",")]
             for arm in arms:
+                # A fresh salt per arm: the diarizer's result cache is keyed by
+                # the audio bytes, and would answer a second server arm.
+                ROWS._SALT = tuple(os.urandom(2))
                 quiet = wait_quiet_gpu()
                 log(f"  {arm.name}: GPU quiet {quiet}")
                 if isinstance(arm, TorchArm):

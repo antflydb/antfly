@@ -1625,18 +1625,6 @@ const metalFinalHiddenFrameOwnsResidentPrefix = decoder_forward.metalFinalHidden
 
 const cudaReplayLastLogitsEnabled = decoder_forward.cudaReplayLastLogitsEnabled;
 
-const shouldUseCudaPendingTokenReadback = decoder_routes.shouldUseCudaPendingTokenReadback;
-
-fn pendingTokenReadbackStreamingArgsValid(
-    on_token_fn: ?TokenCallback,
-    on_token_ctx: ?*anyopaque,
-    emitted_text: ?*StreamingTextState,
-) bool {
-    const any_present = on_token_fn != null or on_token_ctx != null or emitted_text != null;
-    const all_present = on_token_fn != null and on_token_ctx != null and emitted_text != null;
-    return !any_present or all_present;
-}
-
 // Promoted default: coalesce the whole prompt into the first-token prefill
 // chunk for prompts up to 2048 tokens (tuned profile value; previously 8).
 // Explicit env values override both ways; 0 disables coalescing.
@@ -2073,8 +2061,6 @@ fn shouldEnterSpeculativeDecodeLoop(callback_allows_generation: bool, first_is_e
 
 const gemma4MtpMetalPrefillHiddenCaptureEnabled = decoder_routes.metalPreparedPrefillHiddenCaptureEnabled;
 
-const gemma4MetalDirectGreedyDefault = decoder_forward.metalDirectTailDefault;
-
 pub fn gemma4MtpAutoMinGenerationTokens() usize {
     return platform.env.getenvUsize("ANTFLY_GEMMA4_MTP_AUTO_MIN_TOKENS") orelse 128;
 }
@@ -2297,10 +2283,6 @@ fn decoderStorageRequest(config: GenerationConfig) decoder_storage.Request {
     };
 }
 
-/// Whether a model takes planned steps without `ANTFLY_GPT_PLAIN_KV=1`
-/// asking for them: every family but Gemma, and Gemma 4 E2B, E4B (the
-/// dense shared-KV layouts) and 26B-A4B on Metal. Other Gemma models ask
-/// with it.
 /// `ANTFLY_GEN_TRACE_TOP_LOGITS=1`: every decode step reads its logits (a
 /// planned step takes its logits form instead of the device greedy token,
 /// whose head screen picks the same argmax) and prints the 20 largest as
@@ -2328,82 +2310,37 @@ fn traceTopLogits(step: usize, logits: []const f32) void {
     std.debug.print("\n", .{});
 }
 
-/// Models that always take planned steps where a step serves; no process
-/// switch selects an eager decode for them. Every model on native, whose
-/// planned steps replace its eager decoder (plan-execution.md, "Native CPU
-/// kernels, round 7"), and Gemma 4 E2B, E4B and 26B-A4B on CUDA.
-fn plannedStepsFixed(backend: ops.BackendKind, config: *const gpt_mod.Config) bool {
-    if (backend == .native) return true;
-    return backend == .cuda and config.family == .gemma and (!config.usesMoe() or gemma4_runtime.hasQualifiedA4bDecoder(config.*));
-}
-
+/// Whether planned steps are this model's decode on `backend`: every model
+/// a planned step serves (`gpt.plainKvServes`, `gpt.qwen35PlainStepServes`)
+/// on a backend that takes planned steps (`BackendTraits.planned_decode`).
+/// Such a model has no other decode: a step the plan cannot take fails
+/// rather than falling back to an eager forward.
 pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Config) bool {
-    const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "";
-    // Gemma 4 E2B and E4B on CUDA decode at least as fast planned as through
-    // the gated decoder (GB10, 4k and 18k: E2B 7.94 vs 8.07 and 9.10 vs 9.25
-    // ms a token, E4B 14.51 vs 14.55 and 16.55 vs 16.57, same tokens).
-    // Gemma 4 26B-A4B on CUDA decodes planned at least as fast as its
-    // resident decode, with the same text (GB10, served, 400 to 130,902
-    // tokens: 25.0 against 25.4 ms a token at 130,902; plan-execution.md,
-    // "Gemma 4 26B-A4B planned decode on CUDA").
-    // `ANTFLY_GPT_PLAIN_KV=0` no longer turns them off there: the gated
-    // decode is not an arm for these models on CUDA (`plannedStepsFixed`).
-    // On native E2B decodes 34.9 tok/s planned against 30.5 through the
-    // eager decoder at 55 tokens and 24.4 against 22.0 at 1k, same tokens
-    // (M4 Max CPU; plan-execution.md, "Gemma 4 E2B and E4B on native plans").
-    if (plannedStepsFixed(backend, config)) return true;
-    // On Metal every Gemma 4 layout the plain-KV step serves takes it too:
-    // the dense layouts without shared KV (31B) have no other Metal decode
-    // since the live executor was deleted.
-    return config.family != .gemma or
-        std.mem.eql(u8, choice, "1") or
-        (backend == .metal and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null or
-            gemma4_runtime.hasQualifiedA4bDecoder(config.*) or gpt_arch.plainKvServes(config)));
+    return ops.BackendTraits.forKind(backend).planned_decode and
+        (gpt_arch.plainKvServes(config) or gpt_arch.qwen35PlainStepServes(config));
 }
 
 /// Whether a model's prompt chunks (`media`: its prepared media prompts)
-/// run as planned forwards over its paged KV views: where the backend
-/// offers them (`BackendTraits.planned_prefill`). On CUDA Gemma 4 E2B, E4B
-/// and 26B-A4B (text and media) take them, the models whose planned chunks
-/// were measured at least as fast as their gated or resident prefill with
-/// the same tokens (GB10, served), and Qwen 3.5 vision models (LightOnOCR-3),
-/// whose recurrent chunks are admitted by `planned_recurrent_prefill`
-/// (`plannedRecurrentPrefillEnabled`); other models keep their prefill there
-/// until they are measured.
+/// run as planned forwards over its paged KV views: wherever the backend
+/// offers them (`BackendTraits.planned_prefill`).
 pub fn plannedPrefillRequested(traits: ops.BackendTraits, backend: ops.BackendKind, config: *const gpt_mod.Config, media: bool) bool {
-    if (!traits.planned_prefill) return false;
-    if (backend != .cuda) return true;
-    if (config.family == .qwen3_5) return config.vision_hidden_size != 0;
-    if (config.family != .gemma) return false;
-    // 26B-A4B: planned chunks are level with the resident prefill, same text
-    // (GB10, served, 400 to 130,902 tokens: 8,610 against 8,596 ms at
-    // 31,772; an image prompt 280 against 278 ms to the first token, its
-    // visible spans through `cacheAppendAttentionSpans`; plan-execution.md,
-    // "Gemma 4 26B-A4B planned decode on CUDA").
+    _ = backend;
+    _ = config;
     _ = media;
-    if (config.usesMoe()) return gemma4_runtime.hasQualifiedA4bDecoder(config.*);
-    // E2B and E4B media prompts: planned chunks give the gated prefill's text
-    // at its speed or faster (GB10, served, image and 5 s audio: E2B 112.7
-    // against 113.0 ms, E4B 133.2 against 142.3 ms to the first token).
-    return config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null;
+    return traits.planned_prefill;
 }
 
-test "planned prompt chunks follow the backend trait, and on CUDA only Gemma 4 and Qwen 3.5 vision models" {
+test "planned prompt chunks follow the backend trait" {
     const llama: gpt_mod.Config = .{ .family = .llama, .hidden_size = 64, .num_hidden_layers = 1, .num_attention_heads = 1, .intermediate_size = 128, .vocab_size = 2 };
     const metal = ops.BackendTraits.forKind(.metal);
     const cuda = ops.BackendTraits.forKind(.cuda);
     try std.testing.expect(plannedPrefillRequested(metal, .metal, &llama, false));
     try std.testing.expect(plannedPrefillRequested(metal, .metal, &llama, true));
     try std.testing.expect(!plannedPrefillRequested(.{}, .metal, &llama, false));
-    try std.testing.expect(cuda.planned_prefill);
-    try std.testing.expect(!plannedPrefillRequested(cuda, .cuda, &llama, false));
-    // Qwen 3.5: the vision models (LightOnOCR-3) only, text or media rows.
+    try std.testing.expect(plannedPrefillRequested(cuda, .cuda, &llama, false));
     var qwen35 = llama;
     qwen35.family = .qwen3_5;
-    try std.testing.expect(!plannedPrefillRequested(cuda, .cuda, &qwen35, false));
-    qwen35.vision_hidden_size = 1024;
     try std.testing.expect(plannedPrefillRequested(cuda, .cuda, &qwen35, false));
-    try std.testing.expect(plannedPrefillRequested(cuda, .cuda, &qwen35, true));
 }
 
 /// Whether a request's draft belongs to the planned route: a Gemma 4
@@ -2435,8 +2372,6 @@ pub fn plannedSpeculationRequested(backend: ops.BackendKind, target: gpt_mod.Con
 pub fn plannedRoundsRequested(config: GenerationConfig) bool {
     return config.planned_speculation and config.planned_rounds and config.speculation_policy == .force;
 }
-
-const requiresCudaDecodeGraphBeforeEagerFallback = decoder_routes.requiresCudaDecodeGraphBeforeEagerFallback;
 
 fn hasSamplingPenalties(config: GenerationConfig) bool {
     return config.repetition_penalty != 1.0 or
@@ -2854,9 +2789,7 @@ const PlainKvDecode = struct {
     /// segments are recordings it launches without waiting (CUDA graphs)
     /// takes them where `segment_steps` (the step's token comes from a
     /// fused head, so it needs no `argmaxTokenTensor`).
-    /// `ANTFLY_GPT_PLAIN_KV_PIPELINE=0` turns them off.
     fn pipelines(cb: *const ComputeBackend, segment_steps: bool) bool {
-        if (!platform.env.getenvBoolDefault("ANTFLY_GPT_PLAIN_KV_PIPELINE", true)) return false;
         const commands = cb.vtable.regions.commands;
         const decoder = cb.vtable.regions.decoder;
         if (decoder.stageToken == null or decoder.stagedToken == null) return false;
@@ -2873,16 +2806,12 @@ const PlainKvDecode = struct {
         pending.release(cb);
     }
 
-    /// Whether a model such a step serves (`gpt.plainKvServes`) decodes with
-    /// planned steps. Unset, a sequence that has the backend to itself takes
-    /// them where they beat the backend's own decode on release timing
-    /// (`BackendTraits.planned_decode`). `ANTFLY_GPT_PLAIN_KV=0` turns them
-    /// off, and `1` turns them on for a backend whose trait is off.
-    fn enabled(cb: *const ComputeBackend, serves: bool, alone: bool, fixed: bool) bool {
-        if (!serves) return false;
-        const value = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "";
-        if (value.len == 0 or fixed) return alone and cb.traits().planned_decode;
-        return std.mem.eql(u8, value, "1");
+    /// Whether a sequence of a model a planned step serves
+    /// (`plannedStepsRequested`) takes its own planned steps: when it has the
+    /// backend to itself for each step. A sequence that shares the model
+    /// takes the scheduler's planned batch instead (`plannedBatch`).
+    fn enabled(cb: *const ComputeBackend, serves: bool, alone: bool) bool {
+        return serves and alone and cb.traits().planned_decode;
     }
 
     /// Which `PlainRecurrentState` slot a step at `position` reads: each parity
@@ -2916,14 +2845,63 @@ const PlainKvDecode = struct {
     }
 };
 
+/// A request-local paged KV pool for a decode state that arrived without
+/// one: planned steps read only paged views. `detach` returns the state to
+/// contiguous before the pool goes, so its owner's `deinit` stays valid.
+const RequestPagedKv = struct {
+    manager: runtime.kv.manager.KvManager,
+    storage: runtime.kv.storage_runtime.KvStorageRuntime,
+    state: *NativeDecodeState,
+
+    fn attach(pipeline: *NativeGenerationPipeline, state: *NativeDecodeState) !*RequestPagedKv {
+        const allocator = pipeline.allocator;
+        const backend: runtime.kv.pool.BackendKind = switch (pipeline.cb.kind()) {
+            .native => .native,
+            .metal => .metal,
+            .cuda => .cuda,
+            else => return error.PlannedDecodeUnavailable,
+        };
+        const dtype = pipeline.kv_dtype orelse if (backend == .native) runtime.kv.pool.KvDType.f32 else .f16;
+        const pool_config = decoder_storage.generationPoolPlan(backend, dtype, &pipeline.gpt_config);
+        const self = try allocator.create(RequestPagedKv);
+        errdefer allocator.destroy(self);
+        self.manager = runtime.kv.manager.KvManager.init(allocator);
+        errdefer self.manager.deinit();
+        const pool_id = try self.manager.addPool(decoder_storage.requestMetadataPool(pool_config));
+        self.storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, pool_config);
+        errdefer self.storage.deinit();
+        try pipeline.cb.provisionKvDeviceWriteHook(&self.storage);
+        const shared_moe_cache = state.shared_moe_cache;
+        state.deinit();
+        state.* = NativeDecodeState.initPaged(state.allocator, &self.manager, pool_id, shared_moe_cache);
+        state.kv_storage = &self.storage;
+        self.state = state;
+        return self;
+    }
+
+    fn detach(self: *RequestPagedKv, pipeline: *NativeGenerationPipeline) void {
+        const state = self.state;
+        const allocator = state.allocator;
+        const shared_moe_cache = state.shared_moe_cache;
+        pipeline.releasePlainKv();
+        if (pipeline.execution_cleanup_owner) |owner| {
+            state.deinitWithCleanup(.{ .boundary = owner.epoch(), .operation = pipeline.cb.operationToken() }) catch platform.inference_process_supervisor.restartWorker();
+        } else state.deinit();
+        state.* = .{ .allocator = allocator, .moe_runtime = runtime.moe.runtime.MoeRuntime.init(allocator, shared_moe_cache), .shared_moe_cache = shared_moe_cache };
+        self.storage.deinit();
+        self.manager.deinit();
+        pipeline.allocator.destroy(self);
+    }
+};
+
 pub const NativeGenerationPipeline = struct {
     /// Token publication is bounded; GPU steps reuse two frame/logit banks.
     pub const max_gpu_token_burst_width: usize = pending_step.AcceptedTokens.max_count;
     allocator: std.mem.Allocator,
     io: ?std.Io = null,
     cb: ComputeBackend,
-    /// Batch-1 planned decode over views of the sequence's paged KV
-    /// (`ANTFLY_GPT_PLAIN_KV`), made on the first step.
+    /// Batch-1 planned decode over views of the sequence's paged KV, made
+    /// on the first step.
     plain_kv: ?*PlainKvDecode = null,
     /// The sequence length a request's last planned step ends at; a
     /// pipelined step submits no successor past it.
@@ -3440,6 +3418,11 @@ pub const NativeGenerationPipeline = struct {
         defer if (self.execution_cleanup_owner) |owner| {
             fallback_decode_state.deinitWithCleanup(.{ .boundary = owner.epoch(), .operation = self.cb.operationToken() }) catch platform.inference_process_supervisor.restartWorker();
         } else fallback_decode_state.deinit();
+        // Planned steps read only paged KV views: a request handed a
+        // contiguous state (the batch API, callers without a KV manager)
+        // decodes over a request-local pool, returned before the state is.
+        var request_kv: ?*RequestPagedKv = null;
+        defer if (request_kv) |owned| owned.detach(self);
         // A cached whole-model executor can leave its next decode frame
         // submitted. Settle it on EOS, length, cancellation and errors before
         // request KV/provider cleanup consumes that physical frame behind it.
@@ -3451,6 +3434,8 @@ pub const NativeGenerationPipeline = struct {
             self.request_finish = previous_finish;
         }
         const decode_state = self.decode_state orelse &fallback_decode_state;
+        if (decode_state.kv_manager == null and decode_state.total_tokens == 0 and self.plannedStepServes() and self.graph_cache == null and !self.usesPjrtSession())
+            request_kv = try RequestPagedKv.attach(self, decode_state);
         decode_state.configureForGptConfig(self.gpt_config);
         try self.rejectUnsupportedDeepSeekV4GraphMode();
         try decode_state.ensureDeepSeekV4CompressedCache(self.gpt_config);
@@ -4289,24 +4274,8 @@ pub const NativeGenerationPipeline = struct {
         defer penalty_state.deinit(allocator);
         try penalty_state.seedFromHistory(allocator, token_ids[0..seq_len]);
 
-        // Pending token readback consumes the prefill result itself, keeps the
-        // token resident, and resolves EOS before submitting the next graph.
-        // Do not materialize the first
-        // token through the ordinary prefill shortcut first: doing so advances
-        // `tokens_generated` to one and permanently bypasses the pipelined
-        // path for the rest of the request.
-        const use_cuda_pending_token_readback = shouldUseCudaPendingTokenReadback(
-            self.cb.kind(),
-            true,
-            isPureGreedyConfig(config),
-            use_speculative or use_lookup,
-            has_any_grammar,
-            self.graph_cache != null or self.compiled_partition_backend != null,
-            self.execution_lock != null,
-            max_tokens,
-        );
         var prefill_decode_complete = false;
-        if (!use_speculative and !use_cuda_pending_token_readback) {
+        if (!use_speculative) {
             if (try self.tryReturnPrefillFirstToken(
                 token_ids,
                 &seq_len,
@@ -5640,18 +5609,6 @@ pub const NativeGenerationPipeline = struct {
         finish_reason: []const u8,
     };
 
-    const DeviceDecodeOutcome = decoder_forward.DeviceTokenOutcome;
-
-    fn noteDecodeProgressNoMicrobatch(self: *NativeGenerationPipeline, tokens_generated: usize) void {
-        if (self.failure_trace) |trace| trace.decoded_tokens = tokens_generated;
-        if (self.scheduler) |scheduler| {
-            if (self.scheduler_lease) |lease| {
-                scheduler.noteDecodeProgress(lease, tokens_generated);
-                scheduler.finishTurn(lease, .decode);
-            }
-        }
-    }
-
     fn resolveFinalChannelEndTokenId(self: *NativeGenerationPipeline) !?i32 {
         if (!self.gpt_config.usesGemma4Channels()) return null;
         return resolveTokenId(self.tokenizer, self.allocator, "<channel|>");
@@ -5947,9 +5904,9 @@ pub const NativeGenerationPipeline = struct {
     }
 
     /// Whether a prompt-lookup round verifies through planned steps: a
-    /// native sequence whose ordinary steps are planned.
+    /// sequence whose ordinary steps are planned.
     fn lookupVerifiesPlanned(self: *const NativeGenerationPipeline, state: *const NativeDecodeState) bool {
-        return self.cb.kind() == .native and self.plainKvEnabled() and !self.compiledWholeModel() and state.kv_manager != null and
+        return self.plainKvEnabled() and !self.compiledWholeModel() and state.kv_manager != null and
             state.sequence_id != null and state.pool_id != null;
     }
 
@@ -6007,8 +5964,6 @@ pub const NativeGenerationPipeline = struct {
         var decode_runtime = BorrowedDecodeStateRuntime.init(decode_state);
         var tokens_generated = initial_tokens_generated;
         var finish_reason: []const u8 = "length";
-        var device_token = self.deviceTokenOwner();
-        defer device_token.clear();
         debugGenerationStage(
             "standardDecode enter seq_len={d} max_tokens={d} prefill_cached={}",
             .{ seq_len.*, max_tokens, prefill_last_logits.* != null },
@@ -6028,28 +5983,6 @@ pub const NativeGenerationPipeline = struct {
             decode_state.kv_manager != null and decode_state.sequence_id != null and decode_state.pool_id != null, self.execution_lock != null, self.scheduler != null, self.scheduler_lease != null,
             self.io != null,
         });
-        if (lookup_stats == null and !plain_kv and initial_tokens_generated == 0 and self.execution_lock == null) {
-            if (try self.standardDecodeCudaPendingTokenReadback(
-                token_ids,
-                seq_len,
-                decode_state,
-                config,
-                prefill_last_logits,
-                prefill_greedy_token,
-                penalty_state,
-                token_table,
-                json_grammar,
-                gbnf_grammar,
-                max_tokens,
-                prompt_token_count,
-                on_token_fn,
-                on_token_ctx,
-                emitted_text,
-                work_trace,
-            )) |pending_result| {
-                return pending_result;
-            }
-        }
 
         const index = if (lookup_stats != null) try allocator.create(lookup.Index) else null;
         defer if (index) |owned| allocator.destroy(owned);
@@ -6110,31 +6043,7 @@ pub const NativeGenerationPipeline = struct {
             defer if (direct_decode_turn_acquired) {
                 self.scheduler.?.finishTurn(self.scheduler_lease.?, .decode);
             };
-            var next_device_token = self.deviceTokenOwner();
-            defer next_device_token.clear();
-            debugGenerationStage(
-                "standardDecode iter={d} seq_len={d} device_token_handoff={}",
-                .{ tokens_generated, seq_len.*, device_token.tensor != null },
-            );
-            if (!plain_kv and tokens_generated > 0 and self.pipelinedGreedyEligible(config, token_table, json_grammar, gbnf_grammar, decode_state)) {
-                if (try self.runPipelinedGreedyTail(
-                    token_ids,
-                    seq_len,
-                    decode_state,
-                    config,
-                    penalty_state,
-                    max_tokens,
-                    prompt_token_count,
-                    on_token_fn,
-                    on_token_ctx,
-                    emitted_text,
-                    &tokens_generated,
-                    &finish_reason,
-                    work_trace,
-                )) {
-                    break;
-                }
-            }
+            debugGenerationStage("standardDecode iter={d} seq_len={d}", .{ tokens_generated, seq_len.* });
             const outcome: SampleOutcome = blk: {
                 if (publishing) break :blk .{ .token = @intCast(token_ids[seq_len.*]), .grammar_complete = false };
                 if (tokens_generated == 0) {
@@ -6162,62 +6071,13 @@ pub const NativeGenerationPipeline = struct {
                 // greedy steps into the scheduler's planned forward
                 // (`plannedBatch`), as on Metal; alone they take planned
                 // steps in their own turn.
-                if (route_decode_through_scheduler and (self.cb.kind() == .metal or self.cb.kind() == .native) and
+                if (route_decode_through_scheduler and self.cb.traits().planned_decode and
                     isPureGreedyConfig(config) and token_table == null and json_grammar.* == null and gbnf_grammar == null and
                     !has_cached_prefill_logits)
                 {
-                    if (self.cb.kind() == .native) if (self.plain_kv) |plain| plain.drain(&self.cb);
+                    if (self.plain_kv) |plain| plain.drain(&self.cb);
                     const scheduled = try self.runScheduledDecodeBatch(self.scheduler.?, self.scheduler_lease.?, self.io.?, decode_state, token_ids[seq_len.* - 1], seq_len.*, true);
                     break :blk .{ .token = scheduled.token orelse return error.InvalidBatchDecodeState, .grammar_complete = false };
-                }
-                const allow_direct_device_decode = !route_decode_through_scheduler and !plain_kv;
-                if (!has_cached_prefill_logits and allow_direct_device_decode and self.compiled_media_prefix == null) {
-                    const direct_token = direct_token_blk: {
-                        // Above the batching rollout cap the scheduler emits
-                        // singleton work, but direct device decode must still
-                        // claim its fair turn before taking the shared model.
-                        if (self.execution_lock != null) {
-                            if (self.scheduler) |scheduler| {
-                                if (self.scheduler_lease) |lease| {
-                                    if (self.io) |io| {
-                                        try scheduler.awaitTurnControlled(lease, .decode, io, self.execution_control);
-                                        direct_decode_turn_acquired = true;
-                                    }
-                                }
-                            }
-                        }
-                        var execution_scope = if (self.execution_lock) |mutex| try self.lockExecution(mutex) else null;
-                        defer if (execution_scope) |*scope| scope.deinit();
-                        const phase_timer = @import("antfly_readers").pipeline_metrics.start(.decode);
-                        direct_attempted = true;
-                        defer direct_ns +|= platform.time.monotonicNs() -| phase_timer.started_ns;
-                        break :direct_token_blk try self.forwardGreedyDeviceDecodeToken(
-                            token_ids,
-                            seq_len.*,
-                            tokens_generated,
-                            decode_state,
-                            config,
-                            penalty_state,
-                            token_table,
-                            json_grammar,
-                            gbnf_grammar,
-                            device_token.tensor,
-                        );
-                    };
-                    if (direct_token) |token| {
-                        next_device_token.replace(token.token_tensor);
-                        break :blk .{ .token = token.token, .grammar_complete = false };
-                    }
-                    const fallback_query_seq_len = if (decode_runtime.kvView() != null and
-                        (tokens_generated > 0 or prefill_last_logits.* == null)) 1 else seq_len.*;
-                    if (requiresCudaDecodeGraphBeforeEagerFallback(
-                        self.cb.kind(),
-                        gpt_arch.cudaDecodeGraphReplayRequired(),
-                        isPureGreedyConfig(config),
-                        fallback_query_seq_len,
-                        self.graph_cache != null or self.compiled_partition_backend != null,
-                        token_table != null or json_grammar.* != null or gbnf_grammar != null,
-                    )) return error.CudaGraphReplayRequired;
                 }
 
                 var owns_last_logits = false;
@@ -6276,6 +6136,15 @@ pub const NativeGenerationPipeline = struct {
                         }
                     }
 
+                    // A model without planned steps decodes only through an
+                    // attached compiled graph (PJRT or an explicit partition
+                    // backend); there is no eager forward to fall back to.
+                    if (self.graph_cache == null) {
+                        std.log.err("generation: no planned decode step serves this request (family={s} backend={s} planned_steps={} paged={} shared={})", .{
+                            @tagName(self.gpt_config.family), @tagName(self.cb.kind()), self.plannedStepServes(), decode_state.kvView() != null, self.execution_lock != null,
+                        });
+                        return error.PlannedDecodeUnavailable;
+                    }
                     const phase_timer = @import("antfly_readers").pipeline_metrics.start(.decode);
                     direct_attempted = true;
                     defer direct_ns +|= platform.time.monotonicNs() -| phase_timer.started_ns;
@@ -6284,7 +6153,7 @@ pub const NativeGenerationPipeline = struct {
                     const has_grammar = token_table != null or json_grammar.* != null or gbnf_grammar != null;
                     const sampled_compiled = !selected_kv and !pure_greedy;
                     var numerical = self.physicalDecoder();
-                    switch (try numerical.eagerStep(decode_state, .{
+                    switch (try numerical.compiledGraphStep(decode_state, .{
                         .token_history = token_ids[0..seq_len.*],
                         .sequence_length = seq_len.*,
                         .generated_tokens = tokens_generated,
@@ -6347,13 +6216,6 @@ pub const NativeGenerationPipeline = struct {
             }
 
             const matched = seq_len.* < verified.matched_end;
-            if ((!publishing or (!matched and decoder_routes.promptLookupVerification(self.cb.kind(), self.gpt_config) == .decode_rows)) and
-                next_device_token.tensor == null and self.shouldSeedDeviceTokenHandoff(tokens_generated, decode_state, config, token_table, json_grammar, gbnf_grammar))
-            {
-                try next_device_token.seed(next_token);
-                decoder_runtime_debug_stats.device_token_handoff_seeds += 1;
-            }
-            device_token.replace(next_device_token.take());
 
             // Matched KV was already written in the target pass. Corrections
             // and bonuses are pending inputs, exactly like a normal step.
@@ -6407,540 +6269,6 @@ pub const NativeGenerationPipeline = struct {
             .{ tokens_generated, finish_reason },
         );
         return .{ .tokens_generated = tokens_generated, .finish_reason = finish_reason };
-    }
-
-    fn pipelinedGreedyEligible(
-        self: *NativeGenerationPipeline,
-        config: GenerationConfig,
-        token_table: ?*const grammar_mod.TokenByteTable,
-        json_grammar: *const ?grammar_mod.JsonGrammar,
-        gbnf_grammar: ?*const grammar_mod.GbnfGrammar,
-        decode_state: *NativeDecodeState,
-    ) bool {
-        if (config.kv_cache_mode == .select_v1 or self.scheduler != null) return false;
-        if (self.graph_cache != null or self.compiled_partition_backend != null) return false;
-        if (!isPureGreedyConfig(config)) return false;
-        if (token_table != null or json_grammar.* != null or gbnf_grammar != null) return false;
-        return decoder_forward.metalPipelinedGreedyAvailable(&self.cb, &self.gpt_config, decode_state);
-    }
-
-    fn pendingStepContext(self: *NativeGenerationPipeline, state: *NativeDecodeState) pending_step.Context {
-        return .{
-            .observation = @import("../execution/pending_observation.zig").Source.fromSession(self.session, if (self.scheduler_lease) |lease| lease.request_id else null),
-            .allocator = self.allocator,
-            .boundary = if (self.execution_cleanup_owner) |owner| owner.epoch() else null,
-            .backend = &self.cb,
-            .model = &self.gpt_config,
-            .state = state,
-            .control = self.execution_control,
-            .execution = if (self.execution_lock) |mutex| self.executionAccess(mutex) else .{ .io = self.io, .control = self.execution_control },
-            .prefetch_drain_budget = prefetch_drain_budget_per_step,
-        };
-    }
-
-    fn runPipelinedGreedyTail(
-        self: *NativeGenerationPipeline,
-        token_ids: []i64,
-        seq_len: *usize,
-        decode_state: *NativeDecodeState,
-        config: GenerationConfig,
-        penalty_state: *SamplingPenaltyState,
-        max_tokens: usize,
-        prompt_token_count: usize,
-        on_token_fn: ?TokenCallback,
-        on_token_ctx: ?*anyopaque,
-        emitted_text: ?*StreamingTextState,
-        tokens_generated: *usize,
-        finish_reason: *[]const u8,
-        work_trace: bool,
-    ) !bool {
-        if (tokens_generated.* >= max_tokens) return false;
-        if (seq_len.* == 0) return false;
-        var pending = try pending_step.GreedyFrame.init(self.pendingStepContext(decode_state));
-        defer pending.deinit();
-        pending.drainPrefetch();
-        // A driver error may follow a committed submission. Cleanup owns the
-        // lane until cancel/drain complete; only explicit false can decline.
-        if (!try pending.arm(token_ids[seq_len.* - 1], seq_len.*)) return false;
-        while (tokens_generated.* < max_tokens) {
-            if (self.execution_control) |control| try control.update(.executing, @intCast(tokens_generated.*), @intCast(max_tokens));
-            const remaining = max_tokens - tokens_generated.*;
-            var next_token: i64 = -1;
-            var stepped = false;
-            if (remaining > 1) {
-                _ = try pending.reserveLookahead();
-                if (try pending.step(seq_len.* + 1)) |tok| {
-                    next_token = tok;
-                    stepped = true;
-                } else {
-                    next_token = (try pending.awaitToken()) orelse return error.InvalidModelOutput;
-                }
-            } else {
-                next_token = (try pending.awaitToken()) orelse return error.InvalidModelOutput;
-            }
-            if (next_token < 0) return error.InvalidModelOutput;
-            const token: usize = @intCast(next_token);
-            if (self.shouldStopOnEos(config, token, work_trace)) {
-                try pending.retire();
-                finish_reason.* = "stop";
-                return true;
-            }
-            if (stepped) {
-                const submit_ok = try pending.submit();
-                if (!submit_ok) {
-                    try pending.cancelPending();
-                    stepped = false;
-                }
-            }
-            token_ids[seq_len.*] = @intCast(token);
-            seq_len.* += 1;
-            tokens_generated.* += 1;
-            if (!pending.reserved_position) _ = try pending.reserveLookahead();
-            try pending.commitPosition();
-            try penalty_state.noteToken(self.allocator, @intCast(token));
-            if (on_token_fn != null and on_token_ctx != null and emitted_text != null) {
-                const keep_streaming = try self.emitDecodedDelta(
-                    token_ids[prompt_token_count..seq_len.*],
-                    emitted_text.?,
-                    on_token_fn.?,
-                    on_token_ctx.?,
-                );
-                if (!keep_streaming) {
-                    try pending.retire();
-                    finish_reason.* = "stop";
-                    return true;
-                }
-            }
-            if (!stepped) {
-                if (tokens_generated.* >= max_tokens) break;
-                const rearmed = try pending.arm(token_ids[seq_len.* - 1], seq_len.*);
-                if (!rearmed) return true;
-            }
-        }
-        return true;
-    }
-
-    fn standardDecodeCudaPendingTokenReadback(
-        self: *NativeGenerationPipeline,
-        token_ids: []i64,
-        seq_len: *usize,
-        decode_state: *NativeDecodeState,
-        config: GenerationConfig,
-        prefill_last_logits: *?[]f32,
-        prefill_greedy_token: *?usize,
-        penalty_state: *SamplingPenaltyState,
-        token_table: ?*const grammar_mod.TokenByteTable,
-        json_grammar: *?grammar_mod.JsonGrammar,
-        gbnf_grammar: ?*grammar_mod.GbnfGrammar,
-        max_tokens: usize,
-        prompt_token_count: usize,
-        on_token_fn: ?TokenCallback,
-        on_token_ctx: ?*anyopaque,
-        emitted_text: ?*StreamingTextState,
-        work_trace: bool,
-    ) !?DecodeResult {
-        if (self.cb.kind() != .cuda) return null;
-        if (self.graph_cache != null or self.compiled_partition_backend != null) return null;
-        if (!pendingTokenReadbackStreamingArgsValid(on_token_fn, on_token_ctx, emitted_text)) return null;
-        if (!isPureGreedyConfig(config)) return null;
-        if (token_table != null or json_grammar.* != null or gbnf_grammar != null) return null;
-        if (max_tokens < 2) return null;
-
-        const allocator = self.allocator;
-        if (decode_state.kvView() == null) return null;
-        const context = self.pendingStepContext(decode_state);
-        const phase_timer = @import("antfly_readers").pipeline_metrics.start(.decode);
-        defer phase_timer.finish();
-
-        var tokens_generated: usize = 0;
-        var finish_reason: []const u8 = "length";
-        var input_token = self.deviceTokenOwner();
-        var candidate_token = self.deviceTokenOwner();
-        defer input_token.clear();
-        defer candidate_token.clear();
-
-        debugGenerationStage(
-            "standardDecode pending-token-readback enter seq_len={d} max_tokens={d}",
-            .{ seq_len.*, max_tokens },
-        );
-
-        while (tokens_generated < max_tokens) {
-            if (config.grounded_read and grounding_limit.exhausted(self.tokenizer, token_ids[0..seq_len.*], tokens_generated, 1, config.tiny_grounding_input)) break;
-            if (self.execution_control) |control| try control.update(.executing, @intCast(tokens_generated), @intCast(max_tokens));
-            if (candidate_token.tensor == null) {
-                if (tokens_generated == 0) {
-                    if (prefill_greedy_token.*) |token| {
-                        prefill_greedy_token.* = null;
-                        if (self.shouldStopOnEos(config, token, work_trace)) {
-                            finish_reason = "stop";
-                            break;
-                        }
-                        if (self.shouldSeedDeviceTokenHandoff(tokens_generated, decode_state, config, token_table, json_grammar, gbnf_grammar)) {
-                            try input_token.seed(token);
-                            decoder_runtime_debug_stats.device_token_handoff_seeds += 1;
-                        }
-                        try self.commitReadbackToken(context, token, token_ids, seq_len, &tokens_generated, penalty_state);
-                        if (!try self.emitCudaPendingTokenReadbackDelta(
-                            token_ids,
-                            seq_len.*,
-                            prompt_token_count,
-                            on_token_fn,
-                            on_token_ctx,
-                            emitted_text,
-                        )) {
-                            finish_reason = "stop";
-                            break;
-                        }
-                        continue;
-                    }
-                    if (prefill_last_logits.*) |cached| {
-                        const outcome = try self.sampleNextToken(
-                            cached,
-                            config,
-                            penalty_state,
-                            token_table,
-                            json_grammar,
-                            gbnf_grammar,
-                        );
-                        const token = outcome.token;
-                        if (self.shouldStopOnEos(config, token, work_trace)) {
-                            finish_reason = "stop";
-                            break;
-                        }
-                        if (self.shouldSeedDeviceTokenHandoff(tokens_generated, decode_state, config, token_table, json_grammar, gbnf_grammar)) {
-                            try input_token.seed(token);
-                            decoder_runtime_debug_stats.device_token_handoff_seeds += 1;
-                        }
-                        try self.commitReadbackToken(context, token, token_ids, seq_len, &tokens_generated, penalty_state);
-                        if (!try self.emitCudaPendingTokenReadbackDelta(
-                            token_ids,
-                            seq_len.*,
-                            prompt_token_count,
-                            on_token_fn,
-                            on_token_ctx,
-                            emitted_text,
-                        )) {
-                            finish_reason = "stop";
-                            break;
-                        }
-                        if (outcome.grammar_complete) {
-                            finish_reason = "stop";
-                            break;
-                        }
-                        continue;
-                    }
-                }
-
-                if (input_token.tensor) |input_tensor| {
-                    var numerical = self.physicalDecoder();
-                    var candidate_events = decoder_forward.PendingCandidateEvents{};
-                    const candidate = numerical.pendingCandidate(decode_state, .{
-                        .token_ids = token_ids,
-                        .sequence_length = seq_len.*,
-                        .generated_tokens = tokens_generated,
-                        .input_token_tensor = input_tensor,
-                        .pure_greedy = isPureGreedyConfig(config),
-                        .grammar_active = token_table != null or json_grammar.* != null or gbnf_grammar != null,
-                        .prefetch_drain_budget = prefetch_drain_budget_per_step,
-                    }, &candidate_events) catch |err| {
-                        notePendingCandidateEvents(work_trace, @intFromPtr(self), seq_len.*, false, candidate_events);
-                        return err;
-                    };
-                    notePendingCandidateEvents(work_trace, @intFromPtr(self), seq_len.*, false, candidate_events);
-                    if (candidate == .tensor) {
-                        candidate_token.replace(candidate.tensor);
-                        input_token.clear();
-                        continue;
-                    }
-                    if (candidate == .scalar) {
-                        const resolved = candidate.scalar;
-                        var next_token = self.deviceTokenOwner();
-                        next_token.replace(resolved.token_tensor);
-                        defer next_token.clear();
-                        if (self.shouldStopOnEos(config, resolved.token, work_trace)) {
-                            finish_reason = "stop";
-                            break;
-                        }
-                        if (next_token.tensor == null and self.shouldSeedDeviceTokenHandoff(tokens_generated, decode_state, config, token_table, json_grammar, gbnf_grammar)) {
-                            try next_token.seed(resolved.token);
-                            decoder_runtime_debug_stats.device_token_handoff_seeds += 1;
-                        }
-                        input_token.replace(next_token.take());
-                        try self.commitReadbackToken(context, resolved.token, token_ids, seq_len, &tokens_generated, penalty_state);
-                        if (!try self.emitCudaPendingTokenReadbackDelta(
-                            token_ids,
-                            seq_len.*,
-                            prompt_token_count,
-                            on_token_fn,
-                            on_token_ctx,
-                            emitted_text,
-                        )) {
-                            finish_reason = "stop";
-                            break;
-                        }
-                        continue;
-                    }
-                }
-
-                break;
-            }
-
-            const candidate = candidate_token.tensor.?;
-            if (tokens_generated + 1 >= max_tokens) {
-                const token = try candidate_token.resolve(allocator);
-                if (self.shouldStopOnEos(config, token, work_trace)) {
-                    finish_reason = "stop";
-                    break;
-                }
-                try self.commitReadbackToken(context, token, token_ids, seq_len, &tokens_generated, penalty_state);
-                if (!try self.emitCudaPendingTokenReadbackDelta(
-                    token_ids,
-                    seq_len.*,
-                    prompt_token_count,
-                    on_token_fn,
-                    on_token_ctx,
-                    emitted_text,
-                )) {
-                    finish_reason = "stop";
-                    break;
-                }
-                input_token.replace(candidate_token.take());
-                continue;
-            }
-
-            var pending = (try pending_step.Readback.begin(context, candidate)) orelse {
-                const token = try candidate_token.resolve(allocator);
-                if (self.shouldStopOnEos(config, token, work_trace)) {
-                    finish_reason = "stop";
-                    break;
-                }
-                try self.commitReadbackToken(context, token, token_ids, seq_len, &tokens_generated, penalty_state);
-                if (!try self.emitCudaPendingTokenReadbackDelta(
-                    token_ids,
-                    seq_len.*,
-                    prompt_token_count,
-                    on_token_fn,
-                    on_token_ctx,
-                    emitted_text,
-                )) {
-                    finish_reason = "stop";
-                    break;
-                }
-                input_token.replace(candidate_token.take());
-                continue;
-            };
-            defer pending.deinit();
-
-            // The current token remains resident for the following graph, but
-            // its readback must establish continuation before any future KV
-            // write. Otherwise EOS launches one whole unused decode step and
-            // request retirement waits for it inside the first device free.
-            const token = try pending.resolve();
-            if (self.shouldStopOnEos(config, token, work_trace)) {
-                candidate_token.clear();
-                finish_reason = "stop";
-                break;
-            }
-
-            token_ids[seq_len.*] = @intCast(token);
-            seq_len.* += 1;
-            var uncommitted_cursor = true;
-            errdefer if (uncommitted_cursor) {
-                seq_len.* -= 1;
-            };
-            _ = try pending.reservePosition();
-            var lookahead_runtime = self.physicalDecoder();
-            var lookahead_events = decoder_forward.PendingCandidateEvents{};
-            const lookahead = pending.encodeLookahead(&lookahead_runtime, .{
-                .token_ids = token_ids,
-                .sequence_length = seq_len.*,
-                .generated_tokens = tokens_generated + 1,
-                .input_token_tensor = candidate,
-                .pure_greedy = isPureGreedyConfig(config),
-                .grammar_active = token_table != null or json_grammar.* != null or gbnf_grammar != null,
-                .prefetch_drain_budget = prefetch_drain_budget_per_step,
-            }, &candidate_token.tensor, &lookahead_events) catch |err| {
-                notePendingCandidateEvents(work_trace, @intFromPtr(self), seq_len.*, true, lookahead_events);
-                return err;
-            };
-            notePendingCandidateEvents(work_trace, @intFromPtr(self), seq_len.*, true, lookahead_events);
-            if (!lookahead and candidate_token.tensor == null) {
-                // The graph path retired its input after the gathers. The
-                // completed scalar can seed an ordinary continuation.
-                try candidate_token.seed(token);
-            }
-
-            try penalty_state.noteToken(allocator, @intCast(token));
-            try pending.commit();
-            uncommitted_cursor = false;
-            tokens_generated += 1;
-            self.noteDecodeProgressNoMicrobatch(tokens_generated);
-
-            if (!try self.emitCudaPendingTokenReadbackDelta(
-                token_ids,
-                seq_len.*,
-                prompt_token_count,
-                on_token_fn,
-                on_token_ctx,
-                emitted_text,
-            )) {
-                try pending.discardLookahead();
-                candidate_token.clear();
-                finish_reason = "stop";
-                break;
-            }
-
-            if (pending.takeLookahead()) |next| {
-                candidate_token.replace(next);
-            } else {
-                input_token.replace(candidate_token.take());
-            }
-        }
-
-        debugGenerationStage(
-            "standardDecode pending-token-readback exit tokens_generated={d} finish_reason={s}",
-            .{ tokens_generated, finish_reason },
-        );
-        return .{ .tokens_generated = tokens_generated, .finish_reason = finish_reason };
-    }
-
-    fn commitReadbackToken(self: *NativeGenerationPipeline, context: pending_step.Context, token: usize, token_ids: []i64, seq_len: *usize, generated: *usize, penalties: *SamplingPenaltyState) !void {
-        const original = context.state.total_tokens;
-        errdefer if (context.state.total_tokens > original) {
-            context.state.truncateTokensWithCleanup(context.state.total_tokens - original, context.cleanup()) catch platform.inference_process_supervisor.restartWorker();
-        };
-        try context.state.appendGeneratedTokenWithCleanup(context.cleanup());
-        try penalties.noteToken(self.allocator, @intCast(token));
-        token_ids[seq_len.*] = @intCast(token);
-        seq_len.* += 1;
-        generated.* += 1;
-        self.noteDecodeProgressNoMicrobatch(generated.*);
-    }
-
-    fn emitCudaPendingTokenReadbackDelta(
-        self: *NativeGenerationPipeline,
-        token_ids: []const i64,
-        seq_len: usize,
-        prompt_token_count: usize,
-        on_token_fn: ?TokenCallback,
-        on_token_ctx: ?*anyopaque,
-        emitted_text: ?*StreamingTextState,
-    ) !bool {
-        if (on_token_fn) |callback| {
-            return self.emitDecodedDelta(
-                token_ids[prompt_token_count..seq_len],
-                emitted_text.?,
-                callback,
-                on_token_ctx.?,
-            );
-        }
-        return true;
-    }
-
-    fn forwardGreedyDeviceDecodeToken(
-        self: *NativeGenerationPipeline,
-        token_ids: []const i64,
-        seq_len: usize,
-        tokens_generated: usize,
-        decode_state: *NativeDecodeState,
-        config: GenerationConfig,
-        penalty_state: *const SamplingPenaltyState,
-        token_table: ?*const grammar_mod.TokenByteTable,
-        json_grammar: *const ?grammar_mod.JsonGrammar,
-        gbnf_grammar: ?*const grammar_mod.GbnfGrammar,
-        input_token_tensor: ?ops.CT,
-    ) !?DeviceDecodeOutcome {
-        decoder_runtime_debug_stats.forward_attempts += 1;
-        var numerical = self.physicalDecoder();
-        if (!noteDeviceRoute(numerical.deviceRoute(decode_state, .{
-            .mode = .scalar,
-            .generated_tokens = tokens_generated,
-            .pure_greedy = isPureGreedyConfig(config),
-            .grammar_active = token_table != null or json_grammar.* != null or gbnf_grammar != null,
-        }))) return null;
-        const sampled = !isPureGreedyConfig(config);
-        var events = decoder_forward.DeviceStepEvents{};
-        defer noteDeviceStepEvents(events);
-        const outcome = try numerical.forwardDeviceStep(decode_state, .{
-            .token_ids = token_ids,
-            .sequence_length = seq_len,
-            .input_token_tensor = input_token_tensor,
-            .sampling = if (sampled) .{
-                .temperature = config.temperature,
-                .top_p = config.top_p,
-                .top_k = config.top_k,
-                .min_p = config.min_p,
-                .repetition_penalty = config.repetition_penalty,
-                .frequency_penalty = config.frequency_penalty,
-                .presence_penalty = config.presence_penalty,
-            } else null,
-            .prefetch_drain_budget = prefetch_drain_budget_per_step,
-        }, &events);
-        return switch (outcome) {
-            .token => |token| token,
-            .declined => blk: {
-                if (sampled) decoder_runtime_debug_stats.non_greedy += 1;
-                break :blk null;
-            },
-            .logits => |logits| blk: {
-                defer self.allocator.free(logits);
-                // Task penalties/model suppression stay on the canonical
-                // sampler when the numerical frame cannot select a token.
-                var no_json_grammar: ?grammar_mod.JsonGrammar = null;
-                const selected = try self.sampleNextToken(logits, config, penalty_state, null, &no_json_grammar, null);
-                break :blk .{ .token = selected.token };
-            },
-        };
-    }
-
-    fn notePendingCandidateEvents(work_trace: bool, pipeline: usize, sequence_length: usize, lookahead: bool, events: decoder_forward.PendingCandidateEvents) void {
-        if (work_trace) std.debug.print("native_work_pending_candidate: pipeline={d} sequence_length={d} lookahead={} attempts={d} tensor_route={any} scalar_route={any} handoff_attempts={d} handoff_hits={d} handoff_fallbacks={d}\n", .{ pipeline, sequence_length, lookahead, events.attempts, events.tensor_route, events.scalar_route, events.handoff.handoff_attempts, events.handoff.handoff_hits, events.handoff.handoff_fallbacks });
-        decoder_runtime_debug_stats.forward_attempts += events.attempts;
-        if (events.tensor_route) |route| _ = noteDeviceRoute(route);
-        if (events.scalar_route) |route| _ = noteDeviceRoute(route);
-        noteDeviceStepEvents(events.handoff);
-    }
-
-    fn noteDeviceStepEvents(events: decoder_forward.DeviceStepEvents) void {
-        decoder_runtime_debug_stats.device_token_handoff_attempts += events.handoff_attempts;
-        decoder_runtime_debug_stats.device_token_handoff_hits += events.handoff_hits;
-        decoder_runtime_debug_stats.device_token_handoff_fallbacks += events.handoff_fallbacks;
-    }
-
-    fn shouldSeedDeviceTokenHandoff(
-        self: *NativeGenerationPipeline,
-        tokens_generated: usize,
-        decode_state: *NativeDecodeState,
-        config: GenerationConfig,
-        token_table: ?*const grammar_mod.TokenByteTable,
-        json_grammar: *const ?grammar_mod.JsonGrammar,
-        gbnf_grammar: ?*const grammar_mod.GbnfGrammar,
-    ) bool {
-        const numerical = self.physicalDecoder();
-        return numerical.deviceRoute(decode_state, .{
-            .mode = .seed,
-            .generated_tokens = tokens_generated,
-            .pure_greedy = isPureGreedyConfig(config),
-            .grammar_active = token_table != null or json_grammar.* != null or gbnf_grammar != null,
-        }) == .eligible;
-    }
-
-    fn noteDeviceRoute(route: decoder_forward.DeviceRoute) bool {
-        switch (route) {
-            .eligible => return true,
-            .backend_not_device => decoder_runtime_debug_stats.backend_not_device_decode += 1,
-            .graph_blocked => decoder_runtime_debug_stats.graph_blocked += 1,
-            .first_token_blocked => decoder_runtime_debug_stats.first_token_blocked += 1,
-            .kv_missing => decoder_runtime_debug_stats.kv_missing += 1,
-            .non_greedy => decoder_runtime_debug_stats.non_greedy += 1,
-            .grammar_blocked => decoder_runtime_debug_stats.grammar_blocked += 1,
-            .handoff_disabled => {},
-        }
-        return false;
-    }
-
-    fn deviceTokenOwner(self: *NativeGenerationPipeline) decoder_forward.DeviceToken {
-        return .{ .backend = &self.cb, .access = if (self.execution_lock) |mutex| self.executionAccess(mutex) else null };
     }
 
     fn forwardAllLogits(self: *NativeGenerationPipeline, input_ids: []const i64, batch: usize, seq_len: usize, decode_context: *const gpt_arch.DecodeContext) ![]f32 {
@@ -9414,38 +8742,31 @@ pub const NativeGenerationPipeline = struct {
         return self.compiled_partition_backend != null and self.compiled_attachment_target == .whole_model and self.graph_cache != null;
     }
 
-    /// A request that shares the model takes the planned step only where it
-    /// can claim the scheduler's decode turn for each step: on Metal, whose
-    /// server requests otherwise decode eagerly (about 13 against 357 tok/s
-    /// on Qwen3-0.6B), and on native, whose isolated server requests share
-    /// the model's execution lock. CUDA's shared requests keep one numeric
-    /// path while peers come and go (cooperative decode).
+    /// A request that shares the model takes its own planned step only where
+    /// it can claim the scheduler's decode turn for each step; otherwise its
+    /// steps go through the scheduler's planned batch.
     fn plainKvEnabled(self: *const NativeGenerationPipeline) bool {
-        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), self.takesStepTurns(), plannedStepsFixed(self.cb.kind(), &self.gpt_config));
+        return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), self.takesStepTurns());
     }
 
     /// Whether this request has the backend to itself for each planned step:
     /// it owns it outright, or it shares the model and claims the
-    /// scheduler's decode turn before each step (Metal and native).
+    /// scheduler's decode turn before each step.
     fn takesStepTurns(self: *const NativeGenerationPipeline) bool {
         return self.execution_lock == null or
-            ((self.cb.kind() == .metal or self.cb.kind() == .native) and self.scheduler != null and self.scheduler_lease != null and self.io != null);
+            (self.cb.traits().planned_decode and self.scheduler != null and self.scheduler_lease != null and self.io != null);
     }
 
     /// Whether Qwen 3.5's prompt chunks run planned (`plannedPrefillChunk`)
     /// on a backend that offers planned chunks: its recurrent layers read
     /// and write `PlainRecurrentState`'s slot pair. They do so whether or
-    /// not the sequence's steps are planned; eager steps read the state the
-    /// last chunk wrote back. A backend opts in through
-    /// `BackendTraits.planned_recurrent_prefill` (Metal, CUDA and native);
-    /// off native, `ANTFLY_GPT_PLAIN_KV=1` turns them on and `=0` off.
+    /// not the sequence's own steps are planned (the scheduler's planned
+    /// batch reads the state the last chunk wrote back). A backend opts in
+    /// through `BackendTraits.planned_recurrent_prefill` (Metal, CUDA and
+    /// native).
     fn plannedRecurrentPrefillEnabled(self: *const NativeGenerationPipeline) bool {
-        if (!self.cb.traits().planned_prefill or !gpt_arch.qwen35PlainStepServes(&self.gpt_config)) return false;
+        if (!self.cb.traits().planned_prefill or !self.cb.traits().planned_recurrent_prefill or !gpt_arch.qwen35PlainStepServes(&self.gpt_config)) return false;
         if (!gpt_arch.PlainRecurrentState.backendSupported(&self.cb)) return false;
-        if (self.cb.kind() == .native) return self.takesStepTurns();
-        const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "";
-        if (std.mem.eql(u8, choice, "0")) return false;
-        if (!self.cb.traits().planned_recurrent_prefill and !std.mem.eql(u8, choice, "1")) return false;
         return self.takesStepTurns();
     }
 
@@ -9468,31 +8789,12 @@ pub const NativeGenerationPipeline = struct {
         return self.cb.kind() == .cuda and self.gpt_config.family == .qwen3_5;
     }
 
-    /// Whether this model decodes through planned steps by default
-    /// (`plannedStepsRequested`). A Gemma 4 step's first recording costs
-    /// about 9 ms (E2B) once per process.
+    /// Whether this model decodes through planned steps
+    /// (`plannedStepsRequested`): its only decode on a backend with planned
+    /// steps. A Gemma 4 step's first recording costs about 9 ms (E2B) once
+    /// per process.
     fn plannedStepServes(self: *const NativeGenerationPipeline) bool {
-        const gemma_requested = plannedStepsRequested(self.cb.kind(), &self.gpt_config);
-        // Qwen 3.5's step (LightOnOCR-3) is the default on Metal, where it
-        // decodes 155 tok/s against the eager decode's 144 with the same
-        // tokens (M4 Max, 0.8B, text and image prompts), and on CUDA for the
-        // vision models, where it decodes 107 tok/s against 83 at 4,000 to
-        // 7,000 tokens with the same text (GB10, 0.8B, dense page). The
-        // Decider's text Qwen 3.5 on CUDA is opt-in until measured.
-        // ANTFLY_GPT_PLAIN_KV_QWEN35=0/1 overrides.
-        // Qwen3-VL's planned steps are qualified on Metal only.
-        if (self.gpt_config.family == .qwen3_vl and self.cb.kind() != .metal) return false;
-        if (gpt_arch.qwen35PlainStepServes(&self.gpt_config)) {
-            // Native decodes Qwen 3.5 only through planned steps
-            // (`plannedStepsFixed`): the same tokens as its eager decode at
-            // its speed (LightOnOCR-3 0.8B, M4 Max CPU; plan-execution.md,
-            // "Native CPU kernels, round 8").
-            if (self.cb.kind() == .native) return true;
-            const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV_QWEN35") orelse
-                return self.cb.kind() == .metal or (self.cb.kind() == .cuda and self.gpt_config.hasQwen35VisionArchitectureContract());
-            return std.mem.eql(u8, choice, "1");
-        }
-        return gpt_arch.plainKvServes(&self.gpt_config) and gemma_requested;
+        return plannedStepsRequested(self.cb.kind(), &self.gpt_config);
     }
 
     /// Paged views read cache row `r` as position `r` plus the rows a trim
@@ -9820,12 +9122,12 @@ pub const NativeGenerationPipeline = struct {
     }
 
     /// Scheduled steps take planned forwards where a planned step serves the
-    /// model and the backend's trait (or `ANTFLY_GPT_PLAIN_KV=1`) asks for
+    /// model and the backend's trait asks for
     /// them; the scheduler shares the backend, so unlike `plainKvEnabled`
     /// this does not ask for it alone.
     fn plannedBatch(self: *NativeGenerationPipeline) ?*@import("../execution/planned_batch.zig").PlannedBatch {
         if (self.planned_batch) |batch| return batch;
-        if (self.compiledWholeModel() or !PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), true, plannedStepsFixed(self.cb.kind(), &self.gpt_config))) return null;
+        if (self.compiledWholeModel() or !PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), true)) return null;
         self.planned_batch = @import("../execution/planned_batch.zig").PlannedBatch.create(self.allocator, self.cb) catch return null;
         return self.planned_batch;
     }
@@ -12752,19 +12054,11 @@ test "qualified A4B Metal target disables speculative verification upfront" {
     };
     try std.testing.expect(!supportsSpeculativeTargetVerification(.metal, a4b_config));
     try std.testing.expect(supportsSpeculativeTargetVerification(.cuda, a4b_config));
-    // Its text decodes through planned steps on Metal and CUDA without
-    // being asked.
-    if (platform.env.getenv("ANTFLY_GPT_PLAIN_KV") == null) {
-        try std.testing.expect(plannedStepsRequested(.metal, &a4b_config));
-        try std.testing.expect(plannedStepsRequested(.cuda, &a4b_config));
-        // A dense Gemma 4 decodes through planned steps on CUDA.
-        try std.testing.expect(plannedStepsRequested(.cuda, &.{ .family = .gemma, .hidden_size = 1536, .num_hidden_layers = 35 }));
-        // On Metal every Gemma 4 layout the plain-KV step serves does,
-        // dense layouts without shared KV (31B) included.
-        const dense: gpt_mod.Config = .{ .family = .gemma, .gemma4_channel_protocol = true, .position_encoding = .rope, .hidden_size = 5376, .num_hidden_layers = 60 };
-        try std.testing.expect(gpt_arch.plainKvServes(&dense));
-        try std.testing.expect(plannedStepsRequested(.metal, &dense));
-    }
+    // A dense Gemma 4 without shared KV (31B) decodes through planned steps
+    // on every backend with them, as every layout the plain-KV step serves.
+    const dense: gpt_mod.Config = .{ .family = .gemma, .gemma4_channel_protocol = true, .position_encoding = .rope, .hidden_size = 5376, .num_hidden_layers = 60 };
+    try std.testing.expect(gpt_arch.plainKvServes(&dense));
+    for ([_]ops.BackendKind{ .metal, .cuda, .native }) |kind| try std.testing.expect(plannedStepsRequested(kind, &dense));
     try std.testing.expect(supportsSpeculativeTargetVerification(.metal, .{
         .family = .gemma,
         .hidden_size = 2048,
@@ -12879,69 +12173,6 @@ test "cuda prefill first token path supports multi-token pure greedy generation"
     try std.testing.expect(!shouldUsePrefillFirstTokenPath(.cuda, true, false, false));
 }
 
-test "pending readback penalty allocation failure leaves the unpublished KV and token cursor unchanged" {
-    if (comptime !build_options.enable_native) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var model: PreparedEmbeddingsTestModel = undefined;
-    model.init(a);
-    defer model.deinit(a);
-    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    var pipeline = model.pipeline(failing.allocator(), .{});
-    var state = NativeDecodeState.initContiguous(a);
-    defer state.deinit();
-    try state.notePrefill(1);
-    var tokens = [_]i64{ 4, -1 };
-    var length: usize = 1;
-    var generated: usize = 0;
-    var penalties = SamplingPenaltyState.init(true);
-    defer penalties.deinit(failing.allocator());
-    try std.testing.expectError(error.OutOfMemory, pipeline.commitReadbackToken(pipeline.pendingStepContext(&state), 7, &tokens, &length, &generated, &penalties));
-    try std.testing.expectEqual(@as(usize, 1), state.total_tokens);
-    try std.testing.expectEqual(@as(usize, 1), length);
-    try std.testing.expectEqual(@as(usize, 0), generated);
-    try std.testing.expectEqual(@as(i64, -1), tokens[1]);
-}
-
-test "cuda pending token readback owns the eligible prefill result" {
-    try std.testing.expect(shouldUseCudaPendingTokenReadback(
-        .cuda,
-        true,
-        true,
-        false,
-        false,
-        false,
-        false,
-        300,
-    ));
-    try std.testing.expect(!shouldUseCudaPendingTokenReadback(.cuda, false, true, false, false, false, false, 300));
-    try std.testing.expect(!shouldUseCudaPendingTokenReadback(.cuda, true, false, false, false, false, false, 300));
-    try std.testing.expect(!shouldUseCudaPendingTokenReadback(.cuda, true, true, true, false, false, false, 300));
-    try std.testing.expect(!shouldUseCudaPendingTokenReadback(.cuda, true, true, false, true, false, false, 300));
-    try std.testing.expect(!shouldUseCudaPendingTokenReadback(.cuda, true, true, false, false, true, false, 300));
-    try std.testing.expect(!shouldUseCudaPendingTokenReadback(.cuda, true, true, false, false, false, true, 300));
-    try std.testing.expect(!shouldUseCudaPendingTokenReadback(.metal, true, true, false, false, false, false, 300));
-    try std.testing.expect(!shouldUseCudaPendingTokenReadback(.cuda, true, true, false, false, false, false, 1));
-}
-
-test "cuda pending token readback accepts complete streaming callbacks" {
-    const Callback = struct {
-        fn call(_: *anyopaque, _: []const u8) bool {
-            return true;
-        }
-    };
-    var callback_ctx: u8 = 0;
-    var streaming_state = StreamingTextState{ .emitted_text = &.{} };
-
-    try std.testing.expect(pendingTokenReadbackStreamingArgsValid(null, null, null));
-    try std.testing.expect(pendingTokenReadbackStreamingArgsValid(
-        &Callback.call,
-        @ptrCast(&callback_ctx),
-        &streaming_state,
-    ));
-    try std.testing.expect(!pendingTokenReadbackStreamingArgsValid(&Callback.call, null, null));
-    try std.testing.expect(!pendingTokenReadbackStreamingArgsValid(null, @ptrCast(&callback_ctx), &streaming_state));
-}
-
 test "prefill output intent never materializes intermediate logits" {
     try std.testing.expectEqual(PrefillOutputIntent.kv_only, prefillOutputIntent(false, false, false));
     try std.testing.expectEqual(PrefillOutputIntent.kv_only, prefillOutputIntent(false, true, true));
@@ -12949,16 +12180,6 @@ test "prefill output intent never materializes intermediate logits" {
     try std.testing.expectEqual(PrefillOutputIntent.greedy_token, prefillOutputIntent(true, true, false));
     try std.testing.expectEqual(PrefillOutputIntent.last_logits_and_hidden, prefillOutputIntent(true, false, true));
     try std.testing.expectEqual(PrefillOutputIntent.greedy_token_and_hidden, prefillOutputIntent(true, true, true));
-}
-
-test "required cuda decode graph blocks only eligible eager fallbacks" {
-    try std.testing.expect(requiresCudaDecodeGraphBeforeEagerFallback(.cuda, true, true, 1, false, false));
-    try std.testing.expect(!requiresCudaDecodeGraphBeforeEagerFallback(.cuda, false, true, 1, false, false));
-    try std.testing.expect(!requiresCudaDecodeGraphBeforeEagerFallback(.metal, true, true, 1, false, false));
-    try std.testing.expect(!requiresCudaDecodeGraphBeforeEagerFallback(.cuda, true, false, 1, false, false));
-    try std.testing.expect(!requiresCudaDecodeGraphBeforeEagerFallback(.cuda, true, true, 2, false, false));
-    try std.testing.expect(!requiresCudaDecodeGraphBeforeEagerFallback(.cuda, true, true, 1, true, false));
-    try std.testing.expect(!requiresCudaDecodeGraphBeforeEagerFallback(.cuda, true, true, 1, false, true));
 }
 
 test "cuda prefill greedy token path is pure greedy only" {
@@ -13866,10 +13087,6 @@ test "Gemma4 MTP cached first choice covers single draft" {
     try std.testing.expectEqual(false, gemma4MtpCachedFirstChoiceAllowed(1, false));
     try std.testing.expectEqual(true, gemma4MtpCachedFirstChoiceAllowed(1, true));
     try std.testing.expectEqual(true, gemma4MtpCachedFirstChoiceAllowed(2, true));
-}
-
-test "Gemma4 Metal direct greedy is default" {
-    try std.testing.expectEqual(true, gemma4MetalDirectGreedyDefault());
 }
 
 test "Metal pipelined greedy EOS policy honors ignore_eos" {
@@ -15048,6 +14265,27 @@ const PreparedEmbeddingsTestModel = struct {
         };
     }
 };
+
+test "a contiguous decode state decodes over a request-local paged pool and is returned contiguous" {
+    if (comptime !build_options.enable_native) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var model: PreparedEmbeddingsTestModel = undefined;
+    model.init(a);
+    defer model.deinit(a);
+    var pipeline = model.pipeline(a, .{ .family = .llama, .hidden_size = 64, .num_hidden_layers = 1, .num_attention_heads = 1, .num_key_value_heads = 1, .intermediate_size = 128, .vocab_size = 8, .position_encoding = .rope });
+    defer pipeline.deinit();
+    try std.testing.expect(pipeline.plannedStepServes());
+    var state = NativeDecodeState.initContiguous(a);
+    defer state.deinit();
+    const owned = try RequestPagedKv.attach(&pipeline, &state);
+    try std.testing.expect(state.isPaged());
+    try std.testing.expect(state.kv_storage != null);
+    try state.notePrefill(3);
+    try std.testing.expect(state.kvView() != null);
+    owned.detach(&pipeline);
+    try std.testing.expect(state.kv_manager == null and state.kv_storage == null and state.sequence_id == null);
+    try std.testing.expectEqual(@as(usize, 0), state.total_tokens);
+}
 
 test "graph forward executes the decoder once on cache miss and hit" {
     inline for (.{ true, false }) |wrapped| {
@@ -16431,129 +15669,6 @@ test "physical materialization rolls back paged KV reservations on failed forwar
     try std.testing.expectEqual(@as(usize, 3), manager.tokenCount(draft_state.sequence_id.?).?);
 }
 
-test "pipelined arm enters the execution lane and propagates a possible committed submission" {
-    try expectPipelinedCommittedFault(.arm);
-}
-test "pipelined step error cancels and drains before releasing its lane" {
-    try expectPipelinedCommittedFault(.step);
-}
-test "pipelined submit error cannot rearm or replay a possibly committed step" {
-    try expectPipelinedCommittedFault(.submit);
-}
-test "pipelined rearm error cannot report successful task completion" {
-    try expectPipelinedCommittedFault(.rearm);
-}
-const PipelinedCommittedFault = enum { arm, step, submit, rearm };
-fn expectPipelinedCommittedFault(mode: PipelinedCommittedFault) !void {
-    if (comptime !build_options.enable_native) return error.SkipZigTest;
-    const Probe = struct {
-        mode: PipelinedCommittedFault,
-        lane: *execution_control_mod.ExecutionLane,
-        mutex: *std.atomic.Mutex,
-        arms: usize = 0,
-        steps: usize = 0,
-        submits: usize = 0,
-        cancels: usize = 0,
-        awaits_after_failure: usize = 0,
-        replays_after_failure: usize = 0,
-        injected: bool = false,
-        callbacks_owned_lane: bool = true,
-        fn kind(_: *anyopaque) ops.BackendKind {
-            return .metal;
-        }
-        fn weight(_: *anyopaque, _: []const u8) !ops.CT {
-            return @ptrFromInt(8);
-        }
-        fn free(_: *anyopaque, _: ops.CT) void {}
-        fn drain(_: *anyopaque, _: usize) void {}
-        fn checkLane(self: *@This()) void {
-            const acquired = self.mutex.tryLock();
-            if (acquired) self.mutex.unlock();
-            self.callbacks_owned_lane = self.callbacks_owned_lane and self.lane.owned and !acquired;
-        }
-        fn decode(raw: *anyopaque, request: *const ops.DecoderRuntimeDecodeRequest) !bool {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.injected and request.phase != .cancel_pending and request.phase != .await_only) {
-                self.replays_after_failure += 1;
-                return false; // Bound a legacy fallback; never allow an infinite canary.
-            }
-            request.output_token_ids[0] = 7;
-            switch (request.phase) {
-                .submit_only => {
-                    self.checkLane();
-                    self.arms += 1;
-                    if (self.mode == .arm or (self.mode == .rearm and self.arms == 2)) {
-                        self.injected = true; // Simulate a driver returning after possible commit.
-                        return error.InjectedCommittedDecode;
-                    }
-                },
-                .step => {
-                    self.steps += 1;
-                    if (self.mode == .step) {
-                        self.injected = true;
-                        return error.InjectedCommittedDecode;
-                    }
-                    if (self.mode == .rearm) return false; // Explicit pre-submission decline.
-                },
-                .submit_pending => {
-                    self.submits += 1;
-                    if (self.mode == .submit) {
-                        self.injected = true;
-                        return error.InjectedCommittedDecode;
-                    }
-                },
-                .cancel_pending => {
-                    self.cancels += 1;
-                    self.checkLane();
-                },
-                .await_only => if (self.injected) {
-                    self.awaits_after_failure += 1;
-                    self.checkLane();
-                },
-                else => return error.UnexpectedTestDecodePhase,
-            }
-            return true;
-        }
-    };
-    var lane = execution_control_mod.ExecutionLane{};
-    var mutex: std.atomic.Mutex = .unlocked;
-    var probe = Probe{ .mode = mode, .lane = &lane, .mutex = &mutex };
-    var table = @import("../ops/native_compute.zig").vtable_impl;
-    table.backendKind = Probe.kind;
-    table.getWeight = Probe.weight;
-    table.getEmbeddingWeight = Probe.weight;
-    table.freeTensor = Probe.free;
-    table.drainPrefetchBudget = Probe.drain;
-    table.regions.decoder.decode = Probe.decode;
-    var pipeline = NativeGenerationPipeline{
-        .allocator = std.testing.allocator,
-        .cb = .{ .ptr = &probe, .vtable = &table },
-        .gpt_config = .{ .family = .gemma, .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .intermediate_size = 8, .vocab_size = 16, .ple_hidden_size = 1 },
-        .tokenizer = undefined,
-        .execution_lock = &mutex,
-        .execution_gate = &lane,
-    };
-    var state = NativeDecodeState.initContiguous(std.testing.allocator);
-    defer state.deinit();
-    try state.notePrefill(2);
-    state.kv_view = .{ .sequence_id = 0, .pool_id = 0, .logical_block_count = 1, .tail_tokens = 2, .token_count = 2, .position_offset = 0 };
-    var tokens = [_]i64{ 1, 2, 0, 0 };
-    var length: usize = 2;
-    var generated: usize = 0;
-    var reason: []const u8 = "length";
-    var penalty = SamplingPenaltyState.init(false);
-    defer penalty.deinit(std.testing.allocator);
-    try std.testing.expectError(error.InjectedCommittedDecode, pipeline.runPipelinedGreedyTail(&tokens, &length, &state, .{}, &penalty, 2, 2, null, null, null, &generated, &reason, false));
-    try std.testing.expect(probe.injected);
-    try std.testing.expectEqual(@as(usize, 0), probe.replays_after_failure);
-    try std.testing.expectEqual(@as(usize, 1), probe.cancels);
-    try std.testing.expectEqual(@as(usize, 1), probe.awaits_after_failure);
-    try std.testing.expect(probe.callbacks_owned_lane);
-    try std.testing.expect(!lane.owned);
-    try std.testing.expect(mutex.tryLock());
-    mutex.unlock();
-}
-
 test "prepared positioned prefill retains its actual tensor owner when lane acquisition is cancelled" {
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -17675,8 +16790,8 @@ test "prompt lookup matches greedy IDs, stream and finish across KV pages" {
             return !self.stop or !std.mem.endsWith(u8, self.bytes.items, "one one one");
         }
     };
-    const Case = enum { miss, reject, partial, full, automatic, eos, stop, cancel, disabled, sampled, unsupported };
-    for ([_]Case{ .miss, .reject, .partial, .full, .automatic, .eos, .stop, .cancel, .disabled, .sampled, .unsupported }) |case| {
+    const Case = enum { miss, reject, partial, full, automatic, eos, stop, cancel, disabled, sampled };
+    for ([_]Case{ .miss, .reject, .partial, .full, .automatic, .eos, .stop, .cancel, .disabled, .sampled }) |case| {
         var reference: ?GenerationResult = null;
         defer if (reference) |*value| value.deinit();
         var baseline: Stream = .{ .stop = case == .stop };
@@ -17692,7 +16807,6 @@ test "prompt lookup matches greedy IDs, stream and finish across KV pages" {
             var pipeline = model.pipeline(a, .{ .family = .llama, .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .intermediate_size = 8, .vocab_size = 5, .weight_tying = false, .norm_type = .rms_norm, .position_encoding = .rope, .eos_token_id = if (case == .eos) 0 else -1 });
             defer pipeline.deinit();
             pipeline.decode_state = &state;
-            if (case == .unsupported) pipeline.decode_state = null;
             pipeline.tokenizer = tokenizer.tokenizer();
             pipeline.return_raw_token_ids = true;
             pipeline.prompt_override = switch (case) {
@@ -17732,10 +16846,8 @@ test "prompt lookup matches greedy IDs, stream and finish across KV pages" {
             try std.testing.expectEqualStrings(reference.?.text, result.text);
             try std.testing.expectEqualStrings(reference.?.finish_reason, result.finish_reason);
             try std.testing.expectEqualStrings(baseline.bytes.items, actual.bytes.items);
-            if (case != .unsupported) {
-                try std.testing.expectEqual(result.prompt_tokens + result.token_ids.?.len, state.total_tokens);
-                try std.testing.expectEqual(state.total_tokens, manager.tokenCount(state.sequence_id.?).?);
-            }
+            try std.testing.expectEqual(result.prompt_tokens + result.token_ids.?.len, state.total_tokens);
+            try std.testing.expectEqual(state.total_tokens, manager.tokenCount(state.sequence_id.?).?);
             const stats = result.speculative.?;
             try std.testing.expectEqualStrings("prompt_lookup", stats.draft_source);
             switch (case) {
@@ -17755,7 +16867,6 @@ test "prompt lookup matches greedy IDs, stream and finish across KV pages" {
                     try std.testing.expectEqual(@as(usize, 3), result.token_ids.?.len);
                 },
                 .cancel => unreachable,
-                .unsupported => try std.testing.expectEqualStrings("unsupported_cache", stats.fallback_reason.?),
                 .disabled => try std.testing.expectEqualStrings("speculation_policy_off", stats.fallback_reason.?),
                 .sampled => try std.testing.expectEqualStrings("non_greedy", stats.fallback_reason.?),
             }

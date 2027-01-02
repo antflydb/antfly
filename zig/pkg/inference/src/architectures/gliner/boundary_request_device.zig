@@ -60,6 +60,8 @@ pub const Options = struct {
     /// the process-wide one, whose plans free their weights after each
     /// request.
     plan_cache: ?*plan_mod.Cache = null,
+    /// The browser's WebGPU scope, entered around the encoder only.
+    encoder_scope: ?native_engine.EncoderScope = null,
 };
 
 pub const Plan = struct {
@@ -302,12 +304,16 @@ fn executeForward(comptime windows: bool, cb: *const ops.ComputeBackend, allocat
     const admitted = try plan(config, prepared, schemas, options);
     var encoder_options = encoderOptions(options);
     encoder_options.hand_off_segment = admitted.head != null;
-    var encoded = try engine.encodeDevice(cb, allocator, config, prepared, encoder_options);
+    var encoded = blk: {
+        if (options.encoder_scope) |scope| scope.enter(scope.ptr);
+        defer if (options.encoder_scope) |scope| scope.leave(scope.ptr);
+        break :blk try engine.encodeDevice(cb, allocator, config, prepared, encoder_options);
+    };
     defer encoded.deinit();
     var headed: ?head.Result = if (admitted.head != null) blk: {
         var input = try encoded.asHeadInput(options.pipeline.control);
         input.segment_donor = encoded.math;
-        if (options.execution_policy == .optimized_v2 or cb.kind() == .cuda or cb.kind() == .native) input.required_outputs = requiredHeadOutputs(schemas);
+        if (options.execution_policy == .optimized_v2 or cb.kind() == .cuda or cb.kind() == .native or cb.kind() == .wasm) input.required_outputs = requiredHeadOutputs(schemas);
         break :blk try head.forwardDevice(cb, allocator, config, input, options.limits.head);
     } else null;
     defer if (headed) |*value| value.deinit();

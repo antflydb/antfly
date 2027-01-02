@@ -83,6 +83,12 @@ pub const LazyWeightEntry = struct {
     /// Quantize the dense source to Q8_0 when it loads (Laya
     /// `weight_quantization`). Reloads after eviction quantize again.
     quantize_q8_0: bool = false,
+    /// A dense F32 source whose prepared linear slot holds it rounded to F16
+    /// (a model's load-time precision for its matrices, as its F16 export
+    /// would store them). The rounding writes the slot's own buffer, and the
+    /// source's file pages are released once it is read; no F16 host copy is
+    /// kept.
+    round_f16_slot: bool = false,
     /// A Qwen 3.5 GGUF `ssm_a` over this many heads: every load converts it
     /// to `A_log` (`weight_source.ggufSsmAToALog`), as the host loader does.
     /// Zero for every other tensor.
