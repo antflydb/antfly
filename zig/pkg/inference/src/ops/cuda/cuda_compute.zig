@@ -32066,8 +32066,12 @@ fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: u
     const f16_requested = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_F16", true);
     // The explicit native plan supplies the reduced-storage contract. Keep
     // ordinary F32 callers and the historical SM89 selector precedence intact.
-    const planned_f16 = allow_planned_f16 and f16_shape and f16_requested and self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
-        (if (self.gemma4.native_plan) |plan| plan.vision_f16 else false);
+    // EmbeddingGemma 2's planned tower asks for the reduced schedule: F16
+    // operands (three more mantissa bits than the BF16 attention its
+    // resident tower ran) with F32 softmax and accumulation.
+    const embedding_gemma2_f16 = allow_planned_f16 and self.capability_profile == .embedding_gemma2 and self.ctx.info.compute_major >= 8;
+    const planned_f16 = allow_planned_f16 and f16_shape and f16_requested and (embedding_gemma2_f16 or (self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
+        (if (self.gemma4.native_plan) |plan| plan.vision_f16 else false)));
     const sm121 = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
     // Width-72 vision attention, and reduced-precision attention past 8,192
     // keys at any tile width (an image at its largest budget: 9,882 patches),
@@ -32100,11 +32104,10 @@ fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: u
     // other than the generic kernel, which recomputes every score for each
     // output channel (an E2B image at 1,098 tokens, 9,882 patches: 190 s on
     // a GB10).
-    // EmbeddingGemma 2's planned tower keeps F32 operands, as its reference
-    // does: the vendor score and value products over 3,136 patches, not the
-    // one-row-per-CTA kernel below.
+    // EmbeddingGemma 2 shapes the F16 tiles decline take the vendor F32
+    // score and value products, not the one-row-per-CTA kernel below.
     const f32_tiled = cudaF32TiledAttentionEnabled(sm121 and (self.gemma4.native_plan != null or tiled_vision)) or
-        (!allow_planned_f16 and self.capability_profile == .embedding_gemma2);
+        self.capability_profile == .embedding_gemma2;
     if (!planned_f16 and (f32_tiled or seq_len > 8192) and seq_len >= 512) {
         if (try tryUnmaskedTiledF32Attention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim, video_batch_after_first, false)) |result| return result;
     }

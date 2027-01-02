@@ -12783,9 +12783,9 @@ fn sandwichTowerForward(cb: *const ComputeBackend, allocator: std.mem.Allocator,
             .precision = .f32,
             .rope_theta = cfg.rope_theta,
             // The backend's qualified reduced-storage schedule (Metal has
-            // none and takes F32; native its BLAS score tiles); on CUDA
-            // EmbeddingGemma 2 keeps F32 operands, as its reference does.
-            .attention = if (cb.kind() != .cuda) .reduced else if (cfg.embedding_gemma2_f32_attention) .f32 else if (cfg.video_batch_after_first) .video_batch else .reduced,
+            // none and takes F32; native its BLAS score tiles; CUDA its F16
+            // tiles with F32 softmax and accumulation).
+            .attention = if (cb.kind() == .cuda and cfg.video_batch_after_first and !cfg.embedding_gemma2_f32_attention) .video_batch else .reduced,
         },
         .shape = .{ .rows = @intCast(rows), .grid_x = @intCast(geometry.grid_x), .grid_y = @intCast(geometry.grid_y), .images = @intCast(batch) },
     };
