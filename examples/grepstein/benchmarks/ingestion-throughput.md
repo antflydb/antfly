@@ -4,7 +4,9 @@ Separate the time waiting for the next submission from source transfer, OCR
 and publication. A faster mirror download cannot unblock a completed batch
 waiting for its controller. Adding replicas only helps when calls overlap.
 
-## Bounded append controller
+For a scheduled Cloud importer, use the [sealed PDF handoff](../README.md#hand-off-sealed-pdf-batches-to-antfly-cloud). Run only one writer for a destination.
+
+## Bounded append controller for local submission
 
 Use [batch_control.py](../batch_control.py) with the append plan, accepted states
 and receipt audit described in the [load instructions](../README.md#grow-the-qualified-table-without-repeating-sample-ocr).
