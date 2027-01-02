@@ -64798,7 +64798,12 @@ fn derivePublishedGroupReadiness(
     var readiness = antfly.metadata.transition_state.GroupTransitionReadiness{};
     var used_phase_only = false;
 
+    // Completed records can outlive their work slot (for example, a
+    // QuePaxa split keeps the destination's genesis reservation). They
+    // must neither advertise cutover readiness for a later transition
+    // nor re-publish the previous heartbeat's pending replay forever.
     for (split_transitions) |record| {
+        if (!transitionPhaseActive(record.phase)) continue;
         if (record.source_group_id != group_id and record.destination_group_id != group_id) continue;
         const result = antfly.metadata.transition_state.readinessResultForSplitTransition(record, split_observations);
         readiness = combineTransitionReadiness(readiness, result.readiness);
@@ -64806,18 +64811,18 @@ fn derivePublishedGroupReadiness(
     }
 
     for (merge_transitions) |record| {
+        if (!transitionPhaseActive(record.phase)) continue;
         if (record.donor_group_id != group_id and record.receiver_group_id != group_id) continue;
         const result = antfly.metadata.transition_state.readinessResultForMergeTransition(record, merge_observations);
         readiness = combineTransitionReadiness(readiness, result.readiness);
         if (result.source == .phase) used_phase_only = true;
     }
 
-    if (!usedPhaseOnlyTransition(group_id, split_transitions, merge_transitions, readiness, used_phase_only)) {
-        return readiness;
-    }
+    if (!used_phase_only) return readiness;
     if (findMergedSnapshotGroupStatus(merged_group_statuses, group_id)) |status| {
+        if (!status.transition_pending) return readiness;
         return .{
-            .transition_pending = status.transition_pending,
+            .transition_pending = true,
             .replay_required = status.replay_required,
             .replay_caught_up = status.replay_caught_up,
             .cutover_ready = status.cutover_ready,
@@ -64825,8 +64830,9 @@ fn derivePublishedGroupReadiness(
         };
     }
     if (latestSnapshotGroupStatus(snapshot_stores, group_id)) |status| {
+        if (!status.transition_pending) return readiness;
         return .{
-            .transition_pending = status.transition_pending,
+            .transition_pending = true,
             .replay_required = status.replay_required,
             .replay_caught_up = status.replay_caught_up,
             .cutover_ready = status.cutover_ready,
@@ -64847,24 +64853,6 @@ fn combineTransitionReadiness(
         .cutover_ready = current.cutover_ready or next.cutover_ready,
         .reads_ready_after_cutover = current.reads_ready_after_cutover or next.reads_ready_after_cutover,
     };
-}
-
-fn usedPhaseOnlyTransition(
-    group_id: u64,
-    split_transitions: []const antfly.metadata.SplitTransitionRecord,
-    merge_transitions: []const antfly.metadata.MergeTransitionRecord,
-    readiness: antfly.metadata.transition_state.GroupTransitionReadiness,
-    used_phase_only: bool,
-) bool {
-    if (!used_phase_only) return false;
-    if (readiness.transition_pending) return true;
-    for (split_transitions) |record| {
-        if (record.source_group_id == group_id or record.destination_group_id == group_id) return true;
-    }
-    for (merge_transitions) |record| {
-        if (record.donor_group_id == group_id or record.receiver_group_id == group_id) return true;
-    }
-    return false;
 }
 
 fn latestSnapshotGroupStatus(
@@ -94958,7 +94946,7 @@ fn consumerTests() type {
             try std.testing.expect(!runtime.durable_jobs.executesInline());
             const job = try server.alloc.create(DataServer.RetirementJob);
             // An invalid roster would fail validation if shutdown were missed.
-            job.* = .{ .server = &server, .slot = undefined, .decision = .{ .txn_id = @splat(0), .count = 0, .len = 0 }, .deadline_ns = std.math.maxInt(u64) };
+            job.* = .{ .server = &server, .slot = undefined, .decision = .{ .txn_id = @splat(0), .count = 0, .len = 0 }, .clock = server.write_source.catalog.budget(std.math.maxInt(u64)) };
             var gate = Gate{ .io = io, .job = job };
             job.slot = try server.timeline_recovery_slots.retirement(.{ .coordinator = 1, .id = job.decision.txn_id }, 2);
             runtime.durable_jobs.submit(.{
@@ -102941,6 +102929,45 @@ fn implementationTests() type {
             defer antfly.metadata.table_manager.freeGroupStatus(std.testing.allocator, report);
             try std.testing.expect(report.local_voter);
             try std.testing.expectEqual(@as(u16, 3), report.voter_count);
+        }
+
+        test "data runtime local group status retires completed work before heartbeat fallback" {
+            const pending = [_]antfly.metadata.reconciler.MergedGroupStatus{
+                .{ .group_id = 77, .transition_pending = true, .replay_required = true },
+                .{ .group_id = 88, .transition_pending = true, .replay_required = true },
+            };
+            var split: antfly.metadata.SplitTransitionRecord = .{
+                .transition_id = 88002,
+                .attempt_epoch = 1,
+                .source_group_id = 77,
+                .destination_group_id = 88,
+                .phase = .finalized,
+                .split_key = "doc:m",
+            };
+            var merge: antfly.metadata.MergeTransitionRecord = .{
+                .transition_id = 88003,
+                .donor_group_id = 88,
+                .receiver_group_id = 77,
+                .phase = .rolled_back,
+            };
+            const idle: antfly.metadata.transition_state.GroupTransitionReadiness = .{};
+            for ([_]u64{ 77, 88 }) |group| {
+                for ([_]antfly.metadata.transition_state.TransitionPhase{ .finalized, .rolled_back }) |phase| {
+                    split.phase = phase;
+                    merge.phase = phase;
+                    try std.testing.expectEqualDeep(idle, derivePublishedGroupReadiness(group, &.{}, &pending, &.{split}, &.{}, &.{}, &.{}));
+                    try std.testing.expectEqualDeep(idle, derivePublishedGroupReadiness(group, &.{}, &pending, &.{}, &.{merge}, &.{}, &.{}));
+                    try std.testing.expectEqualDeep(idle, derivePublishedGroupReadiness(group, &.{}, &.{}, &.{split}, &.{merge}, &.{}, &.{}));
+                }
+
+                // An older split must not lend its cutover proof to a
+                // newer merge, even before the first merge heartbeat.
+                split.phase = .finalized;
+                merge.phase = .bootstrap_peer;
+                const active = derivePublishedGroupReadiness(group, &.{}, &.{.{ .group_id = group }}, &.{split}, &.{merge}, &.{}, &.{});
+                try std.testing.expect(active.transition_pending and active.replay_required);
+                try std.testing.expect(!active.replay_caught_up and !active.cutover_ready and !active.reads_ready_after_cutover);
+            }
         }
 
         test "data runtime local group status falls back to snapshot heartbeat readiness" {

@@ -721,6 +721,22 @@ search and shard counts across merge and healing. A topology assertion
 during a metadata partition reads the current quorum route. A stale positive
 lookup on the isolated voter cannot prove that the merge is complete.
 
+The paired [process test](e2e/antfly/test_scaling.py) reads the same
+[batches and search request](pkg/antfly/src/vopr/fixtures) on three
+metadata and three data voters per engine. It splits at `doc:m`, restarts
+one data voter, writes across the boundary and requests a merge. It then
+kills all six processes, checks strong document reads and search on cold
+majorities, and rejoins the two remaining voters. Each live gateway must
+return the projected fields, exact hits and expected shard count. The
+process test has a fixed sequence of faults. Deterministic scheduler
+replay applies to the VOPR scenarios above.
+
+To run that pair from `zig/e2e/antfly` with the built server:
+
+```sh
+ANTFLY_BIN="$PWD/../../zig-out/bin/antfly" uv run --with PyYAML python -m pytest -n0 test_scaling.py::test_vopr_topology_survives_cold_quorums
+```
+
 The hosted driver and its linked storage libraries use one simulated
 monotonic clock for absolute deadlines. The driver also supplies realtime,
 thread CPU samples and waits while the scenario runs. Only VOPR links the

@@ -802,6 +802,7 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
             "requested_split_preserves_rows_on_both_ranges",
             "autoscaling_finalizes_shard_split_from_size_threshold",
             "requested_reallocation_merges_undersized_ranges",
+            "vopr_topology_survives_cold_quorums",
             "autoscaling_adds_data_node_and_assigns_placements",
             "autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads",
         ):

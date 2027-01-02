@@ -1,0 +1,1 @@
+{"full_text_search":{"match":{"field":"body","text":"hello"}},"fields":["title","body"],"limit":10}

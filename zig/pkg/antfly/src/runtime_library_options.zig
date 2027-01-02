@@ -27,3 +27,11 @@ pub const options: std.Options = if (builtin.is_test or std.debug.runtime_safety
     .{}
 else
     .{ .signal_stack_size = null };
+
+// StdHttpExecutor routes HTTPS through HTTPX. Only these archives use
+// std.http exclusively for plain HTTP with redirects disabled.
+pub const httpx_options: std.Options = blk: {
+    var result = options;
+    result.http_disable_tls = true;
+    break :blk result;
+};

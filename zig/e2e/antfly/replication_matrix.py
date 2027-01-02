@@ -322,6 +322,9 @@ RECOVERY_ROLES = {
         for case in _RECOVERY_CASES
         if case.startswith("test_sql_boot_enrollment.py::")
     },
+    "test_scaling.py::test_vopr_topology_survives_cold_quorums[{engine}]": {
+        "data": (_BATCH, _READ_DOCUMENT, f"POST {_TABLE}/query"),
+    },
     "test_joins.py::test_replicated_joins_preserve_multiplicity_after_cold_quorum[{engine}]": {
         "data": (_BATCH, f"POST {_TABLE}/query", _READ_DOCUMENT),
     },

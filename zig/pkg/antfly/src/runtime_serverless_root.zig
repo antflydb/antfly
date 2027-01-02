@@ -17,9 +17,6 @@
 
 pub const antfly_tables = @import("antfly_runtime_tables").native;
 pub const antfly_shared_sql_metadata = @import("runtime_functions.zig").share_metadata;
-// StdHttpExecutor routes every HTTPS request through HTTPX. Its std.http
-// client is only used for plain HTTP with redirects disabled.
-pub const std_options: @import("std").Options = .{ .http_disable_tls = true };
 pub const antfly_shared_audio = @import("runtime_functions.zig").share_audio;
 pub const antfly_shared_functions = @import("runtime_functions.zig").enabled;
 pub const antfly_sources = @import("source_owner_common.zig");
@@ -28,7 +25,7 @@ pub const antfly_sources = @import("source_owner_common.zig");
 pub const lake_execution_backend = @import("api/lake_execution_build_impl.zig");
 
 const std = @import("std");
-pub const std_options = @import("runtime_library_options.zig").options;
+pub const std_options = @import("runtime_library_options.zig").httpx_options;
 
 const bridge = @import("runtime_bridge.zig");
 

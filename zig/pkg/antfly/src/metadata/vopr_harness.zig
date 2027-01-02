@@ -1347,9 +1347,7 @@ const merge_seed_batch_body =
 const merge_post_batch_body =
     \\{"inserts":{"doc:y":{"title":"gamma","body":"hello merged gamma","status":"published"}},"sync_level":"full_text"}
 ;
-const shared_hello_query_body =
-    \\{"full_text_search":{"match":{"field":"body","text":"hello"}},"fields":["title","body"],"limit":10}
-;
+const shared_hello_query_body = distributed_data.text_search_body;
 
 const split_query_needles = [_][]const u8{
     "\"_id\":\"doc:a\"",

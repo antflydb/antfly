@@ -263,6 +263,7 @@ test_resolution.py::test_multinode_autograph_deleted_target_does_not_fail_surviv
 test_scaling.py::test_requested_split_preserves_rows_on_both_ranges[{engine}]
 test_scaling.py::test_autoscaling_finalizes_shard_split_from_size_threshold[{engine}]
 test_scaling.py::test_requested_reallocation_merges_undersized_ranges[{engine}]
+test_scaling.py::test_vopr_topology_survives_cold_quorums[{engine}]
 test_scaling.py::test_autoscaling_adds_data_node_and_assigns_placements[{engine}]
 test_scaling.py::test_autoscaling_adds_data_node_and_assigns_placements[{engine}-cold-metadata]
 test_scaling.py::test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads[{engine}]

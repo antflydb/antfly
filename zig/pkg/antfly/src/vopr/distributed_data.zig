@@ -19,15 +19,13 @@
 const std = @import("std");
 const vopr = @import("vopr");
 
-pub const split_seed_batch_body =
-    \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left side","status":"published"},"doc:m":{"title":"mid","body":"hello middle side","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}}}
-;
+// The real three-voter process test reads the same batches and search.
+pub const text_search_body = std.mem.trimEnd(u8, @embedFile("fixtures/text_search.json"), "\r\n");
+pub const split_seed_batch_body = std.mem.trimEnd(u8, @embedFile("fixtures/before_split.json"), "\r\n");
 pub const split_left_cutover_body =
     \\{"deletes":["doc:m","doc:z"],"sync_level":"full_index"}
 ;
-pub const split_post_batch_body =
-    \\{"inserts":{"doc:b":{"title":"beta","body":"hello left beta","status":"published"},"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"}},"sync_level":"full_text"}
-;
+pub const split_post_batch_body = std.mem.trimEnd(u8, @embedFile("fixtures/after_split.json"), "\r\n");
 pub const split_left_post_batch_body =
     \\{"inserts":{"doc:b":{"title":"beta","body":"hello left beta","status":"published"}},"sync_level":"full_index"}
 ;

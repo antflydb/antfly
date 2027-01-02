@@ -136,6 +136,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "placement topology refuses partial transition bootstrap voters",
         "data runtime local group status reflects active transition readiness",
         "data runtime local group status uses metadata transition observation when local pair is absent",
+        "data runtime local group status retires completed work before heartbeat fallback",
+        "data runtime local group status falls back to snapshot heartbeat readiness",
         "data runtime local group status prefers merged snapshot readiness fallback",
         "data runtime status refresh publishes placeholder when live managed writer is busy and cache entry is missing",
         "data runtime status refresh publishes sibling placeholder when only one group has managed writer",
