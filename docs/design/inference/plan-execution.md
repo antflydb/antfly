@@ -28665,6 +28665,294 @@ Saving the memory would take dropping the F32 mapping's pages after rounding
   PyTorch MPS is 2 to 3 times slower with idle gaps too) leave no
   warm-up that would not burn power.
 
+## Tier 1 encoders on plans only, round four, 2027-01-01
+
+Branch `plan-2106-encoders4` from plan-2106 a7c24a2808 (round three
+merged). Follows "Tier 1 encoders on plans only, round three". Every number
+below is the plan path (the only path these models have now).
+
+### Parakeet on Metal: F16 slots rounded at load (user decision)
+
+Round three's load-time F16 copy kept two copies of every encoder matrix:
+the F16 host copy in the hosted store, and the private device copy that
+`prepare_linear_f16` makes from it. That is as much memory as the F32
+mapping it replaced, so nothing was saved. A measurement on this laptop
+(a 512 MB read-only mapping, touched) also showed that touched clean file
+pages are not in `phys_footprint` but stay in RSS through `madvise`
+(`MADV_DONTNEED`, `MADV_FREE`) and `msync(MS_INVALIDATE)`; only mapping the
+range again from the file (`MAP_FIXED`) drops them.
+
+What changed:
+- **The rounding writes the slot's own buffer.** A lazy entry marked
+  `round_f16_slot` keeps borrowing the F32 mapping. When its linear slot is
+  prepared, `antfly_metal_decode_runtime_prepare_linear_f16_filled`
+  allocates the slot's shared buffer and the backend rounds the F32 rows
+  straight into it (`metal_runtime.roundF16`, 16 lanes at a time, to
+  nearest with ties to even, bit-identical to `@floatCast`). There is no
+  host F16 copy and no upload staging buffer.
+- **The F32 pages go once read.** `MmapRegion.releaseCleanPages` maps the
+  whole pages inside the consumed bytes again from the file (`MAP_FIXED`) on
+  macOS and advises `MADV_DONTNEED` on Linux; a later read faults them back.
+- Parakeet marks the tensors `tensorType(.f16, ...)` selects, as round
+  three did. The TDT decoder, convolution kernels, norms and biases stay F32;
+  the download stays the F32 `model.safetensors`.
+
+The test "metal F16 slot rounded from F32 into its own buffer matches the
+slot copied from rounded bytes" checks the filled slot's projection equals
+the copied slot's bit for bit; "vector F16 rounding matches the scalar cast
+bit for bit" covers the rounding.
+
+stinkbug (M4 Max), ReleaseFast install, `parakeet transcribe --repeat 2`
+(second run timed), two rounds, base (a7c24a2808, F32) and F16 interleaved
+per file:
+
+| Parakeet CLI (Metal) | F32 transcription ms | F16 transcription ms | F32 peak footprint / RSS MB | F16 peak footprint / RSS MB |
+|---|---|---|---|---|
+| 10 s | 39.6 / 39.4 | 39.5 / 39.6 | 2,847 / 4,860 | 1,677 to 1,709 / 1,382 |
+| 180 s | 444 / 446 | 430 / 431 | 3,943 / 4,944 | 2,791 / 1,465 |
+| 600 s | 1,508 / 1,513 | 1,475 / 1,482 | 4,071 / 5,031 | 2,919 / 1,551 |
+| 60 min (FLAC) | 9,246 / 9,280 | 9,088 / 9,112 | 4,555 / 5,574 | 3,404 / 2,096 |
+
+Load (model open and warm-up, warm file cache): F32 379 to 386 ms, F16 353
+to 364 ms. Transcripts are identical word for word between the arms at
+every length: 29, 493, 1,637 and 9,858 words. The 60-minute input is
+`meeting_600s.wav` six times at gains 1.0 to 0.9, written as a 58 MB FLAC
+(the CLI reads at most 100 MB, so the WAV does not fit).
+
+Served (`/ai/v1/read`, warm server per arm, medians in ms):
+
+| Parakeet served (Metal) | F32 | F16 |
+|---|---|---|
+| 10 s (3 rounds, F16 first) | 49.1 / 48.4 / 50.0 | 48.7 / 48.5 / 48.6 |
+| 30 s, one (3 rounds) | 110.2 / 108.9 / 111.6 | 106.9 / 106.7 / 106.6 |
+| 60 s | 177.1 / 177.4 | 176.0 / 176.2 |
+| 180 s | 462.9 / 464.8 | 449.8 / 448.8 |
+| 30 s, four at once | 315.9 / 316.6 | 309.1 / 309.3 |
+| 30 s, eight at once | 610.3 / 619.6 | 595.0 / 595.4 |
+
+Server peak footprint 3.18 to 4.01 GB with F32, 1.97 to 2.87 GB with F16;
+RSS 4.9 to 5.1 GB against 1.4 to 1.6 GB. Transcripts of the served
+10/60/180 s requests are identical between the arms. A first pass that ran
+the F32 arm first had F16 0.6 ms behind at 10 s (48.8 against 48.1); with
+the order reversed and three rounds it is level, so that was the order.
+
+### The diarizer: a streamed step embeds straight from PCM
+
+A Metal stage trace of the served 600 s request (base) put about 1.4 ms of
+host time before each of the 59 embeds: the host log-mel transform of the
+step's 1,024 frames (already split over 8 threads), plus stacking. Round
+three moved the transform to the device front end as a separate forward
+that returned host rows, so each step made two device round trips instead
+of one, and it gained nothing.
+
+`Model.embedRange` now runs the range front end
+(`log_mel_graph.Frontend.featuresRange`, round three's range form) and the
+embedding as one planned forward keyed by the sample and frame counts: PCM
+in, embeddings out, one segment. The analyzer takes it through a new
+`Backend.embed_range` hook (the served session's `Runner` takes the model's
+gate as `run` does); a Sortformer (windowed) or a partial last group keeps
+the host transform. Test "streamed diarization steps embed from PCM in one
+planned forward and agree with host features": embeddings within 1.6e-4 of
+the host-feature path (scale 60), 3 forwards in 3 segments, and a streamed
+pass with 0 of 24,824 thresholded disagreements. On Metal the CLI segments
+of 60, 180 and 600 s are identical to base.
+
+Metal (stinkbug), served `/ai/v1/chunk`, a fresh audio salt per arm and
+round (the on-disk result cache otherwise answers the second arm; an
+earlier pass that shared one salt timed cache hits and is discarded),
+medians in ms:
+
+| Diarizer served (Metal) | base | head |
+|---|---|---|
+| 10 s | 8.2 / 8.5 | 8.3 / 8.3 |
+| 60 s | 59.4 / 60.2 | 59.0 / 59.2 |
+| 180 s | 178.0 / 178.4 | 176.3 / 175.8 |
+| 600 s | 618.6 / 621.2 | 615.5 / 610.7 |
+
+Only 1 to 2% on the M4 Max: the 23 planned steps are 510 ms of the 600 s
+request there. The stage trace itself slows the host path (traced base
+720 ms against 620 untraced), so its gaps are proportions, not times.
+
+CUDA: see "CUDA" below.
+
+### NomicBERT on Metal
+
+Served `/ai/v1/embed` failed at a7c24a2808 with
+`NomicBertPoolNormalizeUnavailable` on every request: round three's planned
+route ran the encoder, then called the backend's masked mean outside any
+command frame, and the Metal masked mean appends only to an active frame.
+`ANTFLY_INFERENCE_PLAN=0` no longer exists (plans are always requested), so
+there was no way back to the direct route. Fixes:
+- the pool runs inside a frame of its own (`Submission.beginIfNeeded`);
+- with that alone the planned route answered, but one short text took 62
+  ms (direct route, round two on the same host: 6.8): every `linearNoBias`
+  and `linearNoBiasPair` copied its 768 x 3,072 F32 weight into a request
+  slot (0.85 ms each, 48 of them, per plan stats);
+- the planned encoder now runs with `forConvertedDense` rewrites
+  (`runDetachedWith`), and that set gains `resident-linear-no-bias-pair`
+  (both projections of a gated pair through resident slots, the second
+  result in `extra`, as `resident-linear-triple` does) and drops the
+  16-row minimum of `resident-linear-no-bias` (its only other user,
+  Whisper's encoder, has 1,500 rows).
+
+| NomicBERT served (Metal) | round two direct | a7c24a2808 | frame fix only | frame fix + resident slots |
+|---|---|---|---|---|
+| 1 short text | 6.77 / 7.23 | error | 58.4 / 60.7 | 7.91 / 8.23 |
+| 32 short texts | 25.98 / 26.29 | error | 121.9 / 124.4 | 21.7 / 27.5 |
+| 8 x 512 tokens | 205.5 / 208.5 | error | 795.2 / 798.6 | 312.7 / 312.5 |
+
+stinkbug, served, warm server per arm, two rounds interleaved (the last two
+columns in one session; round two's direct column is from that round's
+session on the same host, the only direct number there is: the direct
+route has been unreachable since round three). Embeddings of the resident
+arm agree with the frame-fix arm at cosine 0.99999985 or better (max
+|diff| 6.3e-5). Peak server footprint 712 MB against 1,170 MB.
+
+The planned route is now faster than round two's direct one at 32 texts
+and still 17% slower for one text and 50% slower at 8 x 512 tokens. That
+misses the "not slower" bar, so `nomic_bert` stays on
+`plan_safe_architectures` only pending a decision: the entry was not removed
+(as asked), and the direct route was not deleted.
+
+### CUDA
+
+**The diarizer.** `sweep.py --groups diarizer`, ReleaseFast installs of
+this branch (ours, 642262d845: the diarizer change) and a7c24a2808 (main),
+PyTorch bf16 in the same priority hold, medians in ms:
+
+| Diarizer (CUDA) | ours | main | PyTorch bf16 | ours / fastest |
+|---|---|---|---|---|
+| 10 s | 15.7 | 16.6 | 24.1 | 0.65 |
+| 60 s | 45.0 | 53.4 | 54.2 | 0.83 |
+| 180 s | 138 | 158 | 122 | 1.13 |
+| 300 s | 232 | 273 | 192 | 1.21 |
+| 600 s | 491 | 554 | 381 | 1.29 |
+
+11 to 16% faster than main from 60 s, where round three's device log-mel
+attempt moved nothing; still 13 to 29% behind PyTorch bf16 from 180 s (1.34
+to 1.47 before). Peaks: ours 688 MiB device and 618 MiB RSS, main 689 /
+631, PyTorch bf16 555 / 2,381.
+
+**But the segments changed on CUDA, for the worse, so the fused step is
+off there.** The CLI's segments of base and head (CUDA, 642262d845) are
+identical at 180 s but differ at 300 and 600 s: besides 10 ms boundary
+shifts, head marks three quiet stretches of about 9 s each (225.6 to 234.7
+s, 285.6 to 294.7 s, 465.6 to 474.7 s) as speaker 1, where base and
+PyTorch bf16 leave them silent (PyTorch: 225.24 to 234.71 s has two blips
+of 0.1 s). The front end's DFT products are `linearNoBias` calls, which on
+the diarizer's CUDA backend run as TF32 projections (`tf32_projections`);
+the rounding of quiet frames' spectra is the likely cause (inferred, not
+isolated). `Model.embedRange` now returns null on CUDA (3d81debe6b), so CUDA steps take the host transform as before and
+the CUDA numbers above are not what this branch ships; CUDA is at base's
+speed. Metal keeps the fused step: its F32 products give identical
+segments. The whole-recording `embedPcm` route uses the same device front
+end on CUDA and may share the problem; it was not checked. Making the front
+end's products exact F32 on CUDA is the way to get the 11 to 16% back.
+
+**Parakeet, sync-after-launch profile.** CUPTI being restricted, a
+temporary profiler (`~/enc4/prof`: a7c24a2808 plus `~/enc4/tmpprof.zig`,
+never committed) interposes `cuLaunchKernel`, `cuModuleGetFunction`, the
+host/device copies and `cublasLtMatmul` in the driver and cuBLASLt tables,
+synchronizes after each and sums the time per kernel name. Workload:
+`parakeet transcribe` of the 180 s file (7 windows in batched encoder
+forwards, the throughput that limits eight concurrent requests), CUDA
+graphs off, 12 repeats. Timed: 346 ms a transcription plain, 346 with
+graphs off, 359 with the profiler (so the sync cost is small). The profile
+below is cumulative over load warm-up and the first 8 repeats (4.19 s of
+kernel time):
+
+| Kernel | ms | calls | share |
+|---|---|---|---|
+| `antfly_conv2d_f32` (subsampling stem) | 746 | 425 | 18% |
+| `cublasLtMatmul` (all projections, F16 tensor cores) | 728 | 5,818 | 17% |
+| `antfly_primitive_transpose_f32` | 629 | 12,265 | 15% |
+| `antfly_elementwise_f32` | 380 | 6,570 | 9% |
+| `antfly_attention_relative_score_softmax_f32_warp32` | 333 | 2,030 | 8% |
+| `antfly_primitive_broadcast_f32` | 307 | 2,818 | 7% |
+| `antfly_f32_to_f16` (GEMM inputs) | 251 | 3,238 | 6% |
+| `antfly_lstm_step_masked_f32` (TDT decoder) | 184 | 4,160 | 4% |
+| host to device copies | 177 | 1,265 | 4% |
+| `antfly_add_layer_norm_sum_f32` | 167 | 1,241 | 4% |
+| everything else | 290 | | 7% |
+
+The projections are a sixth of the batched encoder. The F32 direct
+convolution of the stem (1.75 ms a call), layout transposes (12,265
+calls), materialized broadcasts and the F32-to-F16 casts before
+each GEMM are half of it, and they scale with rows, which is why batching
+eight 30 s pieces costs about as much per piece as one (round two). Those
+are the next targets: the stem as an implicit GEMM on the F16 tensor cores,
+the transposes folded into the consumers' strides, broadcasts fused into
+the elementwise kernels, and the casts folded into the producing kernels.
+None of it was started in this round.
+
+Two harness bugs found on the way, both fixed before the queued runs:
+- `sweep.py` salts the audio bytes once per process, so with `--main` the
+  diarizer's on-disk result cache answered the second server arm (a Metal
+  pass here timed 600 s at 31 ms that way). `sweep.py` now draws a fresh salt
+  per arm (a71234ce5c).
+- `SWEEP_OURS_ENV` set to an empty string made the ours arm fail to start
+  (`json.loads("")`); an empty value now means no switches.
+
+From the failed first attempt (ours did not start), main and PyTorch in one
+hold: diarizer main 16.9 / 54.1 / 159 / 272 / 551 ms at 10 / 60 / 180 / 300
+/ 600 s, PyTorch bf16 22.7 / 53.4 / 120 / 189 / 371.
+
+### Tests
+
+New: "metal F16 slot rounded from F32 into its own buffer matches the slot
+copied from rounded bytes", "vector F16 rounding matches the scalar cast bit
+for bit", "streamed diarization steps embed from PCM in one planned forward
+and agree with host features"; round three's "log-mel graph ranges match
+the host streaming front end" is back with the range front end.
+
+Filtered Debug `-Dstrip=true` full test binaries:
+- Metal (laptop, M4 Max), head 4e03624b5a: `arakeet`, `diariz`,
+  `transducer`, `lstm step`, `log-mel`, `plan compute`, `F16 rounding`,
+  `F16 slot`, `bert`, `Whisper`, `whisper`, `nomic`: 359 selected, 323
+  passed, 36 skipped (the new diarizer test skips there: no Nemotron 3
+  checkpoint on the laptop).
+- CUDA (glowworm, shared lane), 642262d845 (the Parakeet, diarizer and
+  wasm-independent changes; before the NomicBERT rewrites): `arakeet`,
+  `diariz`, `transducer`, `lstm step`, `log-mel`, `plan compute`,
+  `F16 rounding`: 152 selected, 143 passed, 9 skipped (the new diarizer test
+  passed: embeddings within 1.6e-4, 0 of 24,824 thresholded disagreements);
+  `bert`, `Whisper`, `whisper`, `nomic`: 207 selected, 179 passed, 28
+  skipped. The same sets on the final head are queued
+  (`~/enc4/res/gtest-c.log`).
+None failed.
+
+`zig build check -Dstrip=true`: macOS (Metal) at 95f73fc307, Linux
+`-Dcuda=true` at 642262d845. `scripts/check_pruned_builds.sh --jobs 2` at
+95f73fc307: 68 of 68.
+
+The wasm builds failed at a7c24a2808 itself: `models/tensor_store.zig`
+published `region.fd` into `QuantizedStorage.raw_file_fd` (8c6fdae280),
+and the freestanding stand-in `MmapRegion` has no descriptor. Fixed in
+4e03624b5a (`regionFd`). On that head (glowworm builds): `wasm-test
+-Dmetal=false` and `inference-wasm -Dmetal=false` pass, and the extraction
+Node tests (`test-extraction-runtime`, `-laya-`, `-decide-`, `-backends-`)
+against its `antfly-extraction-cpu.wasm` pass under Node 24 on the laptop:
+19 tests, 16 passed, 3 skipped. Glowworm's Node 22 has no `Float16Array`,
+which those tests need. The WebGPU and wasm64 `inference-wasm` builds,
+`test-wasm-compute` and `wasm -Dwasm=true` pass too. `test-wasm-abi.mjs`
+and `test-webgpu-worker-transfers.mjs` were not run.
+
+### Not done
+
+- The diarizer on CUDA: the fused PCM-to-embedding step is off (TF32 front
+  end, above), so CUDA is at base (1.34 to 1.47 times PyTorch bf16 from 180
+  s). With the fused step on (and the changed segments) it measured 1.13
+  to 1.29.
+- The Parakeet concurrency gap on CUDA (x4 263 against 240, x8 479 against
+  342) is not addressed; the profile above names the work.
+- NomicBERT: the planned route misses "not slower" for one text (+17%)
+  and 8 x 512 tokens (+50%) against round two's direct route; the entry
+  stays pending a decision, the direct route is not deleted.
+- Whisper's log-mel on the device (the encoder session taking PCM or a
+  device tensor) was not started. It needs a clip-wide maximum on the
+  device (there is no reduce-max backend op) for the max - 8 floor.
+- The diarizer F16 (skipped, as asked).
+
 ## Gemma 4 on CUDA against the BF16 oracle, 2027-01-01
 
 Branch `plan-2106-a4bcuda-r8` (hand-back head `a4bcuda-r8-head`), on

@@ -260,10 +260,10 @@ pub fn forConvertedDense(backend: *const ops.ComputeBackend) []const Rewrite {
     const slots = decoder.ensureLinearSlot != null and decoder.applyLinear != null;
     const heads = backend.vtable.rmsNormHeadsRope != null;
     const norms = slots and decoder.ensureLayerNormSlot != null and decoder.applyLinearLayerNorm != null and decoder.applyFfnLayerNorm != null;
-    if (norms and heads) return &(head_norm_rope_rules ++ layer_norm_rules ++ resident_layer_norm_rules ++ resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_triple_rules);
-    if (norms) return &(layer_norm_rules ++ resident_layer_norm_rules ++ resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_triple_rules);
-    if (slots and heads) return &(head_norm_rope_rules ++ resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_triple_rules);
-    if (slots) return &(resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_triple_rules);
+    if (norms and heads) return &(head_norm_rope_rules ++ layer_norm_rules ++ resident_layer_norm_rules ++ resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_no_bias_pair_rules ++ resident_linear_triple_rules);
+    if (norms) return &(layer_norm_rules ++ resident_layer_norm_rules ++ resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_no_bias_pair_rules ++ resident_linear_triple_rules);
+    if (slots and heads) return &(head_norm_rope_rules ++ resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_no_bias_pair_rules ++ resident_linear_triple_rules);
+    if (slots) return &(resident_linear_rules ++ resident_linear_no_bias_rules ++ resident_linear_no_bias_pair_rules ++ resident_linear_triple_rules);
     return forBackend(backend);
 }
 
@@ -399,10 +399,40 @@ const resident_linear_no_bias_rules = [_]Rewrite{.{
 fn applyResidentLinearNoBias(match: *const Match) anyerror!?ops.CT {
     const args = try match.args(.linearNoBias, 0);
     const rows: usize, const in_dim: usize, const out_dim: usize = .{ args[3], args[4], args[5] };
-    if (rows < resident_linear_min_rows) return null;
+    // Every row count: without the slot the backend's own `linearNoBias`
+    // copies the weight into a request slot on every forward (about 0.85 ms
+    // a 768 x 3072 matrix on an M4 Max, whatever the rows).
+    _ = rows;
     const backend = match.backend();
     const slot = (try match.linearSlot(&.{ .weight = args[2], .bias = null, .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
     return backend.decoderRuntimeApplyLinear(&.{ .slot = slot, .input = args[1], .in_dim = in_dim, .out_dim = out_dim });
+}
+
+/// `linearNoBiasPair` (a gated FFN's gate and up projections over one
+/// input) through two resident slots, for the same reason as
+/// `resident-linear-no-bias`. Like `resident-linear-triple`, the pattern's
+/// single node is the whole match and the second result goes to its `extra`.
+const resident_linear_no_bias_pair_rules = [_]Rewrite{.{
+    .name = "resident-linear-no-bias-pair",
+    .pattern = &.{.{ .op = .linearNoBiasPair }},
+    .apply = applyResidentLinearNoBiasPair,
+}};
+
+fn applyResidentLinearNoBiasPair(match: *const Match) anyerror!?ops.CT {
+    const args = try match.args(.linearNoBiasPair, 0);
+    const in_dim: usize, const out_dim: usize = .{ args[5], args[6] };
+    const backend = match.backend();
+    const first_slot = (try match.linearSlot(&.{ .weight = args[2], .bias = null, .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    const second_slot = (try match.linearSlot(&.{ .weight = args[3], .bias = null, .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    const first = (try backend.decoderRuntimeApplyLinear(&.{ .slot = first_slot, .input = args[1], .in_dim = in_dim, .out_dim = out_dim })) orelse return null;
+    errdefer backend.free(first);
+    const second = (try backend.decoderRuntimeApplyLinear(&.{ .slot = second_slot, .input = args[1], .in_dim = in_dim, .out_dim = out_dim })) orelse {
+        backend.free(first);
+        return null;
+    };
+    const root = match.nodes[match.nodes.len - 1];
+    root.extra[0].inner = second;
+    return first;
 }
 
 /// `linearTriple` (BERT's fused Q/K/V projection): the one multi-output op

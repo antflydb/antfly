@@ -297,16 +297,31 @@ pub fn forwardEmbeddingPlanned(
     };
     const encoder = Forward{ .allocator = allocator, .config = config, .input_ids = input_ids, .attention_mask = attention_mask, .token_type_ids = token_type_ids, .batch = batch, .seq_len = seq_len };
     const key = plan_mod.key("nomic_bert:encoder", &.{ batch, seq_len, @intFromBool(token_type_ids != null), config.hidden_size, config.num_hidden_layers });
-    const hidden = (try plan_mod.runDetached(allocator, cb.*, cache, key, .hidden, Forward, encoder)) orelse return null;
+    // A converted forward's options, with every projection weight dense:
+    // the bias-free linears and the gated pair take the resident slots too,
+    // where the backend's own `linearNoBias` copies each weight into a
+    // request slot every forward (62 against the resident encoder's 6.8 ms
+    // for one short text on an M4 Max).
+    var options = plan_mod.convertedOptionsFor(cb);
+    options.rewrites = plan_mod.rewrites.forConvertedDense(cb);
+    const hidden = (try plan_mod.runDetachedWith(cb.*, cache, key, options, Forward, encoder)) orelse return null;
     defer cb.free(hidden);
-    return (try cb.nomicBertPoolNormalize(&.{
+    // The Metal masked mean appends to an active command frame and declines
+    // outside one; the plan's frames have all finished by now.
+    const Submission = @import("../execution/submission.zig").Scope;
+    var frame = try Submission.beginIfNeeded(cb, cb.kind() == .metal);
+    errdefer frame.deinit();
+    const pooled = (try cb.nomicBertPoolNormalize(&.{
         .hidden = hidden,
         .attention_mask = attention_mask,
         .batch = batch,
         .seq_len = seq_len,
         .hidden_size = config.hidden_size,
         .normalize = normalize,
-    })) orelse error.NomicBertPoolNormalizeUnavailable;
+    })) orelse return error.NomicBertPoolNormalizeUnavailable;
+    errdefer cb.free(pooled);
+    try frame.finish();
+    return pooled;
 }
 
 fn forwardCTImpl(
