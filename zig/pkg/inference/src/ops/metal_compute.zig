@@ -3589,15 +3589,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return metal_runtime_mod.antfly_metal_configure_high_row_mm(self.provider_impl.raw_decode_runtime, @intFromBool(enabled)) == 0;
     }
 
-    /// Open or close a long-prompt hold on the greedy head's Q4_0 screen
-    /// (`antfly_metal_decode_runtime_hold_q6_head_screen`). True when the
-    /// runtime counted it; a caller that opened one closes it.
-    pub fn holdGreedyHeadScreen(cb: *const ops.ComputeBackend, hold: bool) bool {
-        if (!owns(cb)) return false;
-        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        return metal_runtime_mod.antfly_metal_decode_runtime_hold_q6_head_screen(self.provider_impl.raw_decode_runtime, @intFromBool(hold)) >= 0;
-    }
-
     pub fn setGroupedFlashPrefill(cb: *const ops.ComputeBackend, enabled: bool) bool {
         if (!acceptsEmbeddingStage(cb)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
@@ -23791,6 +23782,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
     fn clippedLinearOp(ctx: *anyopaque, input: CT, weight: CT, p: ops.ClippedLinearParams) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (try self.outputClippedRowsLinear(input, weight, p)) |output| return output;
         if (!self.require_f32_linears or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_UNFUSED_LINEAR")) return null;
         const runtime = self.provider_impl.raw_decode_runtime;
         var choice = metal_runtime.antfly_metal_clipped_linear_choice(runtime, &p);
@@ -23848,6 +23840,33 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         else
             self.encodeAudioLinear(ctx, x, &request, .staged);
     }
+    /// A many-row projection of a BF16 slot whose output alone is clipped
+    /// (a vision tower's Q, K, V, O and down projections once their input
+    /// clip has run): the clip runs in the product's store, the same bits as
+    /// the projection and then the clamp kernel. Declines any other request.
+    fn outputClippedRowsLinear(self: *MetalCompute, input: CT, weight: CT, p: ops.ClippedLinearParams) !?CT {
+        if (p.flags & 3 != 0 or p.flags & 12 == 0 or p.rows <= 64) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (metal_runtime.antfly_metal_decode_runtime_ready(runtime) == 0) return null;
+        const x = denseDeviceF32(input) orelse return null;
+        if (!deviceTensorMatchesLinearRows(&x, p.rows, p.in_dim)) return null;
+        var bias_view: Buf = undefined;
+        var bias_shape: [1]i64 = undefined;
+        const bias = try self.borrowedZeroBiasBuf(&bias_view, &bias_shape, p.out_dim);
+        const slot = (try self.ensureDynamicLinearSlot(weight, bias, p.in_dim, p.out_dim)) orelse return null;
+        if (self.provider_impl.raw_linear_slot_kinds[slot] != .dense or
+            !metal_runtime.decoderRuntimeLinearSlotPrepared(self.provider_impl, slot, p.in_dim, p.out_dim)) return null;
+        const shape = [_]i32{ std.math.cast(i32, p.rows) orelse return null, std.math.cast(i32, p.out_dim) orelse return null };
+        var output = try MetalTensor.deviceAllocate(runtime, @as(usize, p.rows) * p.out_dim * @sizeOf(f32), .private, &shape);
+        const rc = metal_runtime.antfly_metal_decode_runtime_linear_clamp_rows_device(runtime, slot, x.deviceHandle(), x.deviceByteOffset(), p.rows, p.in_dim, p.out_dim, output.deviceHandle(), output.deviceByteOffset(), (p.flags >> 2) & 3, p.output_min, p.output_max);
+        if (rc != 1) {
+            self.retireTemporaryWorkspaceValue(&output);
+            if (rc < 0) return error.MetalEncodeFailed;
+            return null;
+        }
+        return try self.ctFromOwnedMetalTensor(output);
+    }
+
     fn clampSiluOp(ctx: *anyopaque, input: CT, min_value: ?f32, max_value: ?f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         var x = (try self.gemma4AudioDeviceOperand(input)) orelse return null;
@@ -39677,56 +39696,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return result;
     }
 
-    /// A greedy head, `argmax(linear(x, w))` for one row through the Q6_K
-    /// weight's linear slot (the slot `linearNoBias` projects it with), as
-    /// the runtime's head-screen policy scores it: rows a Q4_0 proxy and its
-    /// error bound prove cannot win are never scored exactly. Declines for
-    /// any other weight format or shape; the caller keeps its linear and
-    /// argmax, which choose the same token.
-    fn linearNoBiasArgmaxLastRowSuppressTensorOp(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize, suppress_token_ids: []const i32) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (rows != 1 or in_dim == 0 or out_dim == 0) return null;
-        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
-        // Where every row would be scored anyway, the plain linear's own
-        // kernel choice stays (it is the faster exhaustive projection).
-        if (!metal_runtime.antfly_metal_greedy_q6_screen_applies(runtime, in_dim, out_dim)) return null;
-        const weight_buf = toBuf(weight);
-        if ((weight_buf.quantized_storage orelse weight_buf.runtime_quantized_storage) == null) return null;
-        const x = denseDeviceF32(input) orelse return null;
-        if (!deviceTensorMatchesLinearRows(&x, rows, in_dim)) return null;
-        var zero_bias_view: Buf = undefined;
-        var zero_bias_shape: [1]i64 = undefined;
-        const zero_bias = try self.borrowedZeroBiasBuf(&zero_bias_view, &zero_bias_shape, out_dim);
-        const slot = (try self.ensureDynamicLinearSlot(weight, zero_bias, in_dim, out_dim)) orelse return null;
-        if (self.provider_impl.raw_linear_slot_kinds[slot] != .quantized) return null;
-        if (metal_runtime.ensureQuantizedRuntimeLinearSlotPrepared(self.provider_impl, slot, in_dim, out_dim) != .q6_k) return null;
-        const shape = [_]i32{ 1, std.math.cast(i32, out_dim) orelse return null };
-        var scores = try MetalTensor.deviceAllocate(runtime, out_dim * @sizeOf(f32), .private, &shape);
-        const rc = metal_runtime.antfly_metal_decode_runtime_greedy_quant_linear_scores_device(
-            runtime,
-            x.deviceHandle(),
-            x.deviceByteOffset(),
-            slot,
-            in_dim,
-            out_dim,
-            if (suppress_token_ids.len == 0) null else suppress_token_ids.ptr,
-            suppress_token_ids.len,
-            scores.deviceHandle(),
-            scores.deviceByteOffset(),
-        );
-        if (rc != 0) {
-            self.retireTemporaryWorkspaceValue(&scores);
-            return null;
-        }
-        const scores_ct = try self.ctFromOwnedMetalTensor(scores);
-        defer self.computeBackend().free(scores_ct);
-        return argmaxTokenTensorOp(ctx, scores_ct, out_dim, suppress_token_ids);
-    }
-
-    fn linearNoBiasArgmaxLastRowTensorOp(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
-        return linearNoBiasArgmaxLastRowSuppressTensorOp(ctx, input, weight, rows, in_dim, out_dim, &.{});
-    }
-
     fn argmaxLastRowSuppressTensorOp(ctx: *anyopaque, tensor: CT, rows: usize, dim: usize, suppress_token_ids: []const i32) anyerror!?CT {
         if (rows == 0 or dim == 0) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
@@ -41257,8 +41226,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.argmaxRowsSuppress = argmaxRowsSuppressOp;
         vt.argmaxLastRowSuppressTensor = argmaxLastRowSuppressTensorOp;
         vt.argmaxTokenTensor = argmaxTokenTensorOp;
-        vt.linearNoBiasArgmaxLastRowTensor = linearNoBiasArgmaxLastRowTensorOp;
-        vt.linearNoBiasArgmaxLastRowSuppressTensor = linearNoBiasArgmaxLastRowSuppressTensorOp;
         vt.clusterScreenedArgmaxTensor = clusterScreenedArgmaxTensorOp;
         vt.sampleLastRow = sampleLastRowOp;
         vt.zeroTensor = zeroTensorOp;

@@ -451,6 +451,15 @@ pub const Encoder = struct {
         if (try self.fusedClippedLinear(input, p, rows, in_width, out_width)) |result| return result;
         const clamped = if (p.clipsInput()) (try cb.clampScalar(input, p.input_min, p.input_max)) orelse return error.UnsupportedOperation else input;
         defer if (clamped != input) cb.free(clamped);
+        // A backend whose clipped linear takes only an output clip (Metal's
+        // BF16 tiles clip in their store) serves the rest once the input
+        // clip has run.
+        if (p.clipsInput() and p.clipsOutput()) {
+            var output_only = p;
+            output_only.input_min = null;
+            output_only.input_max = null;
+            if (try self.fusedClippedLinear(clamped, output_only, rows, in_width, out_width)) |result| return result;
+        }
         const output = try cb.linearNoBias(clamped, p.weight, rows, in_width, out_width);
         if (!p.clipsOutput()) return output;
         defer cb.free(output);

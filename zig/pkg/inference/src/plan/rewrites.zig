@@ -32,15 +32,12 @@ pub fn forBackend(backend: *const ops.ComputeBackend) []const Rewrite {
     // yet checked against their unfused ones.
     const norm_add = backend.vtable.rmsNormAddTensor != null and backend.kind() == .metal;
     const norm_add_scale = norm_add and backend.vtable.rmsNormAddOutputScaleTensor != null;
-    const greedy = backend.vtable.linearNoBiasArgmaxLastRowSuppressTensor != null and backend.kind() == .metal;
     const gated = backend.vtable.linearNoBiasActivationRhsProjection != null and backend.kind() == .metal;
     const norm_add_norm = norm_add and backend.vtable.rmsNormAddRmsNormTensor != null;
     const post_scale = backend.vtable.parallelFfnPostResidual != null and backend.kind() == .metal;
-    if (post_scale and gated and greedy and heads and norm_add_scale and norm_add_norm) return &(parallel_ffn_post_scale_rules ++ gated_rhs_projection_rules ++ greedy_head_rules ++ norm_add_norm_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
-    if (gated and greedy and heads and norm_add_scale and norm_add_norm) return &(gated_rhs_projection_rules ++ greedy_head_rules ++ norm_add_norm_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
-    if (gated and greedy and heads and norm_add_scale) return &(gated_rhs_projection_rules ++ greedy_head_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
-    if (greedy and heads and norm_add_scale) return &(greedy_head_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
-    if (greedy and heads and norm_add) return &(greedy_head_rules ++ norm_add_rules ++ head_norm_rope_rules);
+    if (post_scale and gated and heads and norm_add_scale and norm_add_norm) return &(parallel_ffn_post_scale_rules ++ gated_rhs_projection_rules ++ norm_add_norm_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
+    if (gated and heads and norm_add_scale and norm_add_norm) return &(gated_rhs_projection_rules ++ norm_add_norm_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
+    if (gated and heads and norm_add_scale) return &(gated_rhs_projection_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
     if (heads and norm_add_scale) return &(norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
     if (heads and norm_add) return &(norm_add_rules ++ head_norm_rope_rules);
     if (norm_add_scale) return &(norm_add_scale_rules ++ norm_add_rules);
@@ -67,27 +64,6 @@ const parallel_ffn_post_scale_rules = [_]Rewrite{.{
             var request = post[1].*;
             request.output_scale = scale[2];
             return match.backend().parallelFfnPostResidual(&request);
-        }
-    }.apply,
-}};
-
-/// A greedy step's head: the vocabulary projection read only by an argmax.
-/// A backend that can choose the token without scoring every row exactly
-/// (Metal's Q6_K head screen) runs both as its fused greedy entry; it
-/// declines wherever it would score every row anyway.
-const greedy_head_rules = [_]Rewrite{.{
-    .name = "greedy-head",
-    .pattern = &.{
-        .{ .op = .linearNoBias },
-        .{ .op = .argmaxTokenTensor, .inputs = &.{.{ .from = 0 }} },
-    },
-    .apply = struct {
-        fn apply(match: *const Match) anyerror!?ops.CT {
-            const linear = try match.args(.linearNoBias, 0);
-            const argmax = try match.args(.argmaxTokenTensor, 1);
-            const rows: usize, const in_dim: usize, const out_dim: usize = .{ linear[3], linear[4], linear[5] };
-            if (rows != 1 or argmax[2] != out_dim) return null;
-            return match.backend().linearNoBiasArgmaxLastRowSuppressTensor(linear[1], linear[2], rows, in_dim, out_dim, argmax[3]);
         }
     }.apply,
 }};

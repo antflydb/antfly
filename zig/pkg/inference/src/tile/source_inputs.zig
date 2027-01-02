@@ -211,7 +211,6 @@ pub const paths = [_][]const u8{
     "src/tile/families/native/metal/attention_match_decode.metal",
     "src/tile/families/native/metal/audio.m",
     "src/tile/families/native/metal/audio_abi.m",
-    "src/tile/families/native/metal/bounded_q6_argmax.metal",
     "src/tile/families/native/metal/convolution.metal",
     "src/tile/families/native/metal/elementwise_direct.metal",
     "src/tile/families/native/metal/elementwise_direct_abi.m",
