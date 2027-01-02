@@ -51,6 +51,7 @@ pub const images = struct {
     pub const @"block_scaled_weight_decode_bf16.ptx" = @embedFile("../block_scaled_weight_decode_bf16.ptx") ++ "\x00";
     pub const @"causal_relative_gqa_training.ptx" = @embedFile("../causal_relative_gqa_training.ptx") ++ "\x00";
     pub const @"relative_score_softmax_f32.ptx" = @embedFile("../relative_score_softmax_f32.ptx") ++ "\x00";
+    pub const @"convolution_fused_f32.ptx" = @embedFile("../convolution_fused_f32.ptx") ++ "\x00";
     pub const @"quant_plane_f16.ptx" = @embedFile("../quant_plane_f16.ptx") ++ "\x00";
     pub const @"grouped_bf16_matmul.ptx" = @embedFile("../grouped_bf16_matmul.ptx") ++ "\x00";
     pub const @"bf16_logit_heads.ptx" = @embedFile("../bf16_logit_heads.ptx") ++ "\x00";

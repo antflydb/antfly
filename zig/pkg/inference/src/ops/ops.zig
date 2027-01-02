@@ -2459,7 +2459,7 @@ pub const RelativeScoreRows = struct {
     relative_width: u32,
     rows: u32,
 
-    fn init(queries: usize, keys: usize, heads: usize) ?RelativeScoreRows {
+    pub fn init(queries: usize, keys: usize, heads: usize) ?RelativeScoreRows {
         const q = std.math.cast(u32, queries) orelse return null;
         const k = std.math.cast(u32, keys) orelse return null;
         const h = std.math.cast(u32, heads) orelse return null;
