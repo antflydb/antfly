@@ -760,6 +760,8 @@ pub const PlanCompute = struct {
     next_id: u64 = 1,
     epoch_base: u64 = 1,
     nodes: std.ArrayList(*Node) = .empty,
+    /// Freed handles kept for reuse (`destroyHandle`).
+    spare_handles: std.ArrayList(*Handle) = .empty,
     /// Owns pending nodes and their argument copies; reset per segment.
     arena: std.heap.ArenaAllocator,
     scratch: std.heap.ArenaAllocator,
@@ -980,6 +982,8 @@ pub const PlanCompute = struct {
         while (foreign_it.next()) |handle| self.destroyHandle(handle.*);
         self.foreign.deinit(allocator);
         self.foreign_roles.deinit(allocator);
+        for (self.spare_handles.items) |handle| allocator.destroy(handle);
+        self.spare_handles.deinit(allocator);
         self.trace.deinit(allocator);
         self.guide_copy.deinit(allocator);
         self.nodes.deinit(allocator);
@@ -1183,6 +1187,16 @@ pub const PlanCompute = struct {
         self.band = .of(dynamic.len);
     }
 
+    /// `begin` for a forward whose calls stay the same while its host data
+    /// (uploaded rows, a cotangent the host computed) changes every time,
+    /// as a training step's does: slices enter call signatures by length
+    /// only, so one recording guides every step instead of each step
+    /// parting from it at its first small upload.
+    pub fn beginHostInputs(self: *PlanCompute, key: u64) void {
+        self.begin(key);
+        self.host_inputs = true;
+    }
+
     /// The row band of the forward just begun, where its extent is not
     /// the one the `begin` form derives.
     pub fn setBand(self: *PlanCompute, band: RowBand) void {
@@ -1327,6 +1341,8 @@ pub const PlanCompute = struct {
     /// call: its hash goes into the key of a frame that may be relaunched
     /// (`staticKey`), and data too long to hash keeps the call out of one.
     fn noteHostData(self: *PlanCompute, bytes: []const u8) void {
+        // Only a relaunched frame reads these (`staticKey`).
+        if (!self.options.frames) return;
         if (!self.host_inputs and bytes.len <= 256) return;
         if (bytes.len > max_host_hash_bytes) {
             self.sig_opaque = true;
@@ -3321,7 +3337,7 @@ pub const PlanCompute = struct {
     }
 
     fn newHandle(self: *PlanCompute) !*Handle {
-        const handle = try self.allocator.create(Handle);
+        const handle = self.spare_handles.pop() orelse try self.allocator.create(Handle);
         handle.* = .{ .id = self.next_id };
         self.next_id += 1;
         return handle;
@@ -3348,8 +3364,16 @@ pub const PlanCompute = struct {
 
     fn destroyHandle(self: *PlanCompute, handle: *Handle) void {
         handle.magic = 0;
+        // Kept for the next call's result: a step makes and frees the same
+        // few dozen handles every time.
+        if (self.spare_handles.items.len < max_spare_handles) {
+            self.spare_handles.append(self.allocator, handle) catch return self.allocator.destroy(handle);
+            return;
+        }
         self.allocator.destroy(handle);
     }
+
+    const max_spare_handles = 1024;
 
     /// The handle of an operand: the plan's own, or, with `adopt_foreign`,
     /// one standing for a tensor of the wrapped backend.
@@ -4351,7 +4375,10 @@ fn hashPlain(hasher: *std.hash.Wyhash, value: anytype) void {
             const tag = @backingInt(value);
             hasher.update(std.mem.asBytes(&tag));
         },
-        .array => for (value) |item| hashPlain(hasher, item),
+        // The bytes the per-element updates below would feed, in one
+        // update: a resident instruction's five shapes cost about 60 small
+        // updates element by element.
+        .array => |info| if (comptime wholeBytes(info.child)) hasher.update(std.mem.sliceAsBytes(&value)) else for (value) |item| hashPlain(hasher, item),
         .optional => if (value) |item| {
             hasher.update(&.{1});
             hashPlain(hasher, item);
@@ -4366,6 +4393,17 @@ fn hashPlain(hasher: *std.hash.Wyhash, value: anytype) void {
         } else hasher.update(std.mem.asBytes(&value)),
         else => @compileError("unhashable plain type " ++ @typeName(T)),
     }
+}
+
+/// Whether `hashPlain` of a `T` feeds exactly its bytes: an integer, enum
+/// or float without padding bits.
+fn wholeBytes(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int => |info| @sizeOf(T) * 8 == info.bits,
+        .float => |info| @sizeOf(T) * 8 == info.bits,
+        .@"enum" => |info| @sizeOf(T) * 8 == @typeInfo(info.tag_type).int.bits,
+        else => false,
+    };
 }
 
 /// Slice operands are data, not structure: short ones (shapes, axes) are

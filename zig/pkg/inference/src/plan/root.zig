@@ -654,7 +654,7 @@ test "plan compute overhead of a small training-shaped step" {
         const start = platform.time.monotonicNs();
         for (0..steps) |index| {
             for (&x, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i + index)));
-            if (arm == 1) plan.begin(0x6f76657268656164);
+            if (arm == 1) plan.beginHostInputs(0x6f76657268656164);
             const value = try overheadStep(if (arm == 1) &planned else &native.cb, a, weight, &x, rows, width, options);
             if (arm == 1) try plan.end();
             if (rep == 0) sums[arm] += value;
