@@ -96,6 +96,51 @@ pub const AddRuntimeResult = struct {
     runtime_library_artifacts: RuntimeArtifacts,
 };
 
+fn sqlCompileModule(b: *std.Build, options: AddRuntimeOptions, path: []const u8) *std.Build.Module {
+    const imports = options.production_antfly_imports;
+    const mod = b.createModule(.{
+        .root_source_file = b.path(path),
+        .target = options.target,
+        .optimize = options.optimize,
+        .strip = options.strip,
+        .pic = true,
+        .sanitize_thread = options.sanitize_thread,
+    });
+    imports.configureRuntimeContracts(mod);
+    mod.addImport("sql_parser", imports.sql_parser);
+    mod.addImport("antfly_platform", imports.platform);
+    mod.addImport("antfly-json", imports.json);
+    mod.addImport("antfly_hash", imports.hash);
+    mod.addImport("antfly_schema_openapi", imports.schema_openapi);
+    mod.addImport("antfly_regex", imports.regex);
+    mod.addImport("antfly_sql_regex", imports.sql_regex);
+    mod.addImport("antfly_vector", imports.vector);
+    mod.addImport("bloom", imports.bloom);
+    return mod;
+}
+
+fn addSqlCompiler(b: *std.Build, options: AddRuntimeOptions) *std.Build.Step.Compile {
+    const mod = sqlCompileModule(b, options, "pkg/antfly-embedded/src/sql_compile_root.zig");
+    const grammar = b.modules.get("antfly_sql_grammar").?;
+    mod.addImport("antfly_sql_grammar", grammar);
+    const owner = b.addLibrary(.{
+        .name = "antfly-sql-compiler",
+        .root_module = mod,
+        .linkage = .static,
+        .use_llvm = shared_library.llvmBackend(options.target.result),
+        .max_rss = 2 * 1024 * 1024 * 1024,
+    });
+    b.step("runtime-unit-sql-compiler", "Compile the schema-independent SQL frontend").dependOn(&owner.step);
+    const client = sqlCompileModule(b, options, "pkg/antfly-embedded/src/sql_compile_test_root.zig");
+    client.addImport("antfly_sql_grammar", b.modules.get("antfly_sql_linked").?);
+    client.linkLibrary(owner);
+    const tests = b.addTest(.{ .root_module = client, .filters = &.{"native SQL client"} });
+    const check = b.step("sql-compiler-owner-test", "Check the linked native SQL frontend");
+    check.dependOn(&b.addRunArtifact(tests).step);
+    check.dependOn(&@import("../../../build_support/embedded/embedded_boundary.zig").add(b, grammar).step);
+    return owner;
+}
+
 pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     const target = options.target;
     const optimize = options.optimize;
@@ -107,6 +152,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     const platform_mod = options.platform_mod;
     const hash_mod = options.hash_mod;
     const production_antfly_imports = options.production_antfly_imports;
+    const sql_compiler = addSqlCompiler(b, options);
     const antfly_client_pkg_mod = options.antfly_client_pkg_mod;
     const capi_mod = options.capi_mod;
     const local_inference = production_antfly_imports.local_inference;
@@ -179,6 +225,11 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         // The storage kernel provides audio kernels for the other server archives.
         if (unit == .storage_kernel) role_mod.addImport("inference_audio", production_antfly_imports.inference_audio);
         var role_imports = production_antfly_imports;
+        role_imports.linked_sql = switch (unit) {
+            .distributed, .api_kernel, .storage_kernel => target.result.os.tag == .macos or target.result.os.tag == .linux,
+            else => false,
+        };
+        if (role_imports.linked_sql) role_mod.linkLibrary(sql_compiler);
         if (unit == .api_kernel or unit == .storage_kernel) {
             role_imports.raft_engine = raft_contracts;
             role_imports.read_state_observer = read_observer;

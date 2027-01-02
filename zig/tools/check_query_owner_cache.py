@@ -60,6 +60,7 @@ OPERATION_UNITS = {
     "distributed": ("lib", "antfly-runtime-distributed"),
     "restore": ("lib", "antfly-restore-coordinator"),
     "backup": ("lib", "antfly-backup-coordinator"),
+    "sql": ("lib", "antfly-sql-compiler"),
     "query_page": ("lib", "antfly-query-coordinator"),
     "serverless": ("lib", "antfly-runtime-serverless"),
     "embedded": ("lib", "antfly-storage-engine"),
@@ -85,6 +86,8 @@ OPERATION_EDITS = {
         {"restore"},
     ),
     "restore_plan": ("pkg/antfly/src/api/restore_staging_driver.zig", {"api"}),
+    "sql_compiler": ("pkg/antfly-embedded/src/sql_compile_root.zig", {"sql"}),
+    "grammar": ("pkg/antfly-embedded/src/sql/grammar.zig", {"sql", "embedded"}),
     "staging": (
         "pkg/antfly-embedded/src/storage/lite/restore_staging.zig",
         {"storage", "embedded"},

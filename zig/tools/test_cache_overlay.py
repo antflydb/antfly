@@ -90,9 +90,12 @@ Build Summary: 36/36 steps succeeded
     def phases(self, step, existing, mode="debug"):
         from unittest.mock import patch
 
-        from measure_restore_units import OWNERS, phases
+        from measure_restore_units import OWNERS, SQL, phases
 
-        files = {Path(OWNERS[f"antfly-{name}-coordinator"]) for name in existing}
+        files = {
+            Path(OWNERS[SQL if name == "sql" else f"antfly-{name}-coordinator"])
+            for name in existing
+        }
         with patch.object(Path, "exists", lambda path: path in files):
             return list(phases(Path("."), mode, "runtime-unit-" + step))
 
@@ -108,11 +111,11 @@ Build Summary: 36/36 steps succeeded
         self.assertEqual(self.phases("api_kernel", ["restore"], "fast"), [cold, owner])
 
     def test_private_edits_follow_consumers(self):
-        owners = ["restore", "backup", "query"]
+        owners = ["restore", "backup", "query", "sql"]
         for step, expected in [
-            ("api_kernel", ["cold", "edit-restore", "edit-backup", "edit-query"]),
-            ("storage-adapter", ["cold", "edit-query"]),
-            ("distributed", ["cold", "edit-query"]),
+            ("api_kernel", ["cold", "edit-restore", "edit-backup", "edit-query", "edit-sql"]),
+            ("storage-adapter", ["cold", "edit-query", "edit-sql"]),
+            ("distributed", ["cold", "edit-query", "edit-sql"]),
             ("serverless", ["cold"]),
         ]:
             with self.subTest(step=step):

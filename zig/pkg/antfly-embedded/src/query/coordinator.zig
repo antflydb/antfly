@@ -66,18 +66,19 @@ fn reduce(req: *const contract.Reduction, plan: *contract.Plan) callconv(.c) con
         if (!req.read(req.ptr, index, &budget)) return .failed;
         if (budget.remaining > previous.remaining or
             (budget.lane != .rows and budget.lane != .numeric) or
-            (budget.lane == .numeric and !req.aggregate) or
+            (budget.lane == .numeric and (!req.aggregate or req.routed or req.units)) or
             (previous.lane != .initial and previous.lane != budget.lane)) return .invalid;
     }
     const total = req.budget -% budget.remaining;
     const numeric = budget.lane == .numeric;
     // Full row aggregation precedes pagination. The generic merger treats
     // a zero limit as unbounded, even on an empty domain.
+    const fold: contract.Fold = if (!req.aggregate) .none else if (req.fuse) .fused else if (req.routed or req.relation) .captured else if (numeric) .numeric else if (req.units) .local_units else .local_rows;
     const full = req.aggregate and !numeric;
     plan.* = .{
-        .offset = if (full) 0 else req.offset,
-        .limit = if (full) @max(1, total) else req.limit,
-        .numeric = numeric,
+        .merge = if (full) .{ .offset = 0, .limit = @max(1, total) } else .{ .offset = req.offset, .limit = req.limit },
+        .page = .{ .offset = req.offset, .limit = if (req.count_only) 0 else req.limit },
+        .fold = fold,
         .total = total,
     };
     if (req.fuse) return .fusion;

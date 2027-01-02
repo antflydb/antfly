@@ -358,6 +358,16 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     });
+    _ = b.addModule("antfly_sql_linked", .{
+        .root_source_file = b.path("pkg/antfly-embedded/src/sql/linked.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const sql_grammar = b.addModule("antfly_sql_grammar", .{
+        .root_source_file = b.path("pkg/antfly-embedded/src/sql/grammar.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const sql_test_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/sql_test_root.zig"),
         .target = target,
@@ -532,6 +542,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     @import("../embedded/source_owner.zig").attach(pgwire_test_mod);
     pgwire_test_mod.addImport("sql_parser", sql_parser_mod);
+    pgwire_test_mod.addImport("antfly_sql_grammar", sql_grammar);
     pgwire_test_mod.addImport("cypher", cypher_mod);
     pgwire_test_mod.addImport("antfly_platform", platform_mod);
     // The default filter keeps protocol qualification separate from shared
@@ -1826,6 +1837,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     antfly_imports.storage_boundary.configureSources(refinement_bench_mod, false, false);
     refinement_bench_mod.addImport("sql_parser", sql_parser_mod);
+    refinement_bench_mod.addImport("antfly_sql_grammar", sql_grammar);
     // Share the SQL request and memory contracts with the runtime. Spill
     // decoding also uses the packed vector codec.
     antfly_imports.configureRuntimeContracts(refinement_bench_mod);

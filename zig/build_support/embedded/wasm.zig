@@ -206,6 +206,11 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
     const wasm_storage_boundary = @import("storage_boundary.zig").createWithOptions(b, wasm_target, optimize, .{ .runtime_abi = wasm_runtime_abi_mod });
     @call(.auto, configureBrowserModule, .{ b, wasm_storage_boundary, embedded_support_wasm_mod } ++ embedded_wasm_deps ++ .{addSnowballModule});
     embedded_support_wasm_mod.addImport("sql_parser", wasm_sql_parser_mod);
+    embedded_support_wasm_mod.addImport("antfly_sql_grammar", b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/sql/grammar.zig"),
+        .target = wasm_sql_parser_mod.resolved_target,
+        .optimize = wasm_sql_parser_mod.optimize,
+    }));
     embedded_support_wasm_mod.addImport("antfly_compress", b.createModule(.{
         .root_source_file = b.path("lib/compress/src/mod.zig"),
         .target = wasm_target,

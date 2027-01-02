@@ -37,7 +37,8 @@ OWNERS = {
     f"antfly-{name}-coordinator": f"pkg/antfly-embedded/src/{name}/coordinator.zig"
     for name in ("restore", "backup", "query")
 }
-
+SQL = "antfly-sql-compiler"
+OWNERS[SQL] = "pkg/antfly-embedded/src/sql/grammar.zig"
 
 STORAGE = "antfly-storage-kernel"
 SERVERLESS = "antfly-runtime-serverless"
@@ -46,12 +47,12 @@ PROFILES = {
     "runtime-unit-storage-adapter": (
         STORAGE,
         "pkg/antfly/src/api/table_reads.zig",
-        ("antfly-query-coordinator",),
+        ("antfly-query-coordinator", SQL),
     ),
     "runtime-unit-distributed": (
         "antfly-runtime-distributed",
         "pkg/antfly/src/api/table_reads.zig",
-        ("antfly-query-coordinator",),
+        ("antfly-query-coordinator", SQL),
     ),
     "runtime-unit-serverless": (
         SERVERLESS,
