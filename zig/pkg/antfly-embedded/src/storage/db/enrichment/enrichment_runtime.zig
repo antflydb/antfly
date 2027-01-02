@@ -16902,9 +16902,84 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
     }
 }
 
+/// Real rendering and a rendezvous between the primary and recovery lanes.
+/// Test builds replace the PDF decoder with a stub, so exercise this in the
+/// native PDF integration binary alongside the cross-document refill check.
+pub fn runNativePageOverlapIntegration(alloc: Allocator, io: Io, pdf: []const u8, producer: asset_producer_mod.Producer) !void {
+    const backing = platform.allocator.concurrentFallback();
+    var backend = mem_backend.Backend.init(alloc, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(alloc, .{ .name = "document-prefetch-probe" });
+    defer store.deinit();
+    var erased = try backend_erased.storeFrom(alloc, store);
+    defer erased.deinit();
+    var manager = try index_manager_mod.IndexManager.init(alloc, "document-prefetch-probe-unused");
+    defer manager.deinit();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    var runtime: EnrichmentRuntime = .{ .alloc = alloc, .io_impl = .{ .borrowed = io }, .store = erased, .owns_store = false, .change_journal = undefined, .replay_source = undefined, .index_manager = &manager, .write_ctx = undefined, .write_fn = undefined, .notify_ctx = undefined, .notify_fn = undefined, .ownership = undefined, .config = .{ .io = io, .asset_producer = producer, .resource_manager = &resources } };
+
+    var pipeline = DocumentPreparationPipeline{ .runtime = &runtime, .guard = .{} };
+    runtime.document_prefetch = &pipeline;
+    defer runtime.detector_cache.deinit(alloc);
+    var cache = PreparedDocumentSourceCache.initWithConfig(backing, runtime.config, &resources);
+    defer cache.deinit();
+    const url = "https://example.test/two.pdf";
+    var source = try cache.adoptOwned(url, null, .{ .content_type = try backing.dupe(u8, "application/pdf"), .data = try backing.dupe(u8, pdf) });
+    defer source.deinit();
+    const cfg = document_extraction_mod.Config{ .ocr_enabled = true, .ocr_mode = .always, .antfly_ocr_reader = true, .ocr_config_json = "{\"provider\":\"antfly\",\"model\":\"test/primary\"}", .ocr_model = "test/primary", .ocr_recovery_model = "test/recovery", .max_ocr_recovery_regions = 1, .ocr_render_dpi = 216 };
+    var parsed = try cache.preparePdf(&source, cfg.pdf_decode_limits, 10000, .{});
+    defer parsed.deinit();
+    defer pipeline.deinit();
+    var c = OcrContinuation{ .key = @splat(0) };
+    defer c.deinit(alloc);
+    var policy = GeneratedTextBatchPolicy{ .max_items = 1, .max_bytes = 16 * 1024 * 1024, .continuation = &c };
+    const Collector = RuntimeDocumentExtractionCollectContext;
+    try std.testing.expect(Collector.allowPageOverlap(&runtime, cfg, policy));
+    c.prior_attempt = true;
+    try std.testing.expect(!Collector.allowPageOverlap(&runtime, cfg, policy));
+    c.prior_attempt = false;
+    policy.max_items = 2;
+    try std.testing.expect(!Collector.allowPageOverlap(&runtime, cfg, policy));
+    policy.max_items = 1;
+    var first = [_]document_extraction_mod.Unit{try cloneDocumentExtractionUnit(alloc, .{ .unit_id = @constCast("page:000001"), .unit_type = @constCast("page"), .text = @constCast("EFTA00000001"), .method = @constCast("pdf_ocr_pending"), .page_number = 1, .page_bbox = .{ 0, 0, 200, 100 }, .extraction_status = @constCast("pending_ocr") })};
+    defer first[0].deinit(alloc);
+    var second = [_]document_extraction_mod.Unit{try cloneDocumentExtractionUnit(alloc, .{ .unit_id = @constCast("page:000002"), .unit_type = @constCast("page"), .text = @constCast(""), .method = @constCast("pdf_ocr_pending"), .page_number = 2, .page_bbox = .{ 0, 0, 200, 100 }, .extraction_status = @constCast("pending_ocr") })};
+    defer second[0].deinit(alloc);
+    var collector: Collector = undefined;
+    collector.page_pdf = &parsed;
+    collector.doc_key = "current";
+    collector.source_url = url;
+    collector.pending_generated_units = .empty;
+    collector.pending_generated_units.items = &first;
+    collector.pending_generated_kind = .ocr;
+    collector.pending_total_bytes = policy.max_bytes;
+    collector.batch_policy = policy;
+    try std.testing.expect(collector.nextPage(&second[0], .ocr, 1) == null);
+    collector.pending_total_bytes = 0;
+    try std.testing.expect(collector.nextPage(&first[0], .ocr, 1) == null);
+    c.next_page = collector.nextPage(&second[0], .ocr, 1);
+    try std.testing.expect(c.next_page != null);
+    const entry = source.entry();
+    var coordinator: ?*RuntimePdfOcrCoordinator = null;
+    defer if (coordinator) |owned| owned.destroy();
+    try completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(.primary, &runtime, alloc, backing, producer, cfg, policy, url, entry.content.data, &entry.content_fingerprint, "pdf", "application/pdf", &first, .ocr, &coordinator, parsed.session());
+    c.next_page = null;
+    pipeline.joinFor("current");
+    const page_job = for (pipeline.jobs) |slot| {
+        if (slot) |entry_job| if (entry_job.page_job) break entry_job;
+    } else return error.PagePreparationNotScheduled;
+    if (!page_job.computed) return page_job.failure orelse error.PagePreparationNotComputed;
+    try completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(.primary, &runtime, alloc, backing, producer, cfg, policy, url, entry.content.data, &entry.content_fingerprint, "pdf", "application/pdf", &second, .ocr, &coordinator, parsed.session());
+    if (!page_job.consumed or !std.mem.startsWith(u8, second[0].text, "Invoice")) return error.PreparedPageNotConsumed;
+    try std.testing.expectEqual(@as(usize, 1), cache.pdf_preparation_computations);
+    pipeline.releaseFor("current");
+    try std.testing.expectEqual(@as(usize, 2), cache.active_borrows);
+}
+
 /// Speculation owns no replay cursor, retry ticket, producer identity, or
-/// publication window. At most one future document is running; the second
-/// slot holds the joined current document until its ordered publication ends.
+/// publication window. One slot can prepare a future document. The joined
+/// current slot can roll forward one page at a time during ordered recovery.
 /// Production-mode PDF probe: fetch and render a future document, consume its
 /// admitted window through the ordinary OCR coordinator, and verify ownership
 /// drains without publishing artifacts or advancing the replay cursor.
@@ -17026,8 +17101,11 @@ const DocumentPreparationPipeline = struct {
     const Job = struct {
         context: RenderContext,
         cache: *PreparedDocumentSourceCache,
-        doc_key: []u8,
-        source_url: []u8,
+        doc_key: []const u8,
+        source_url: []const u8,
+        // Same-document work borrows the immutable recipe until the collector
+        // drains its slot. PDF and source leases are always independently owned.
+        page_job: bool = false,
         config: document_extraction_mod.Config,
         policy: GeneratedTextBatchPolicy,
         requested_policy: GeneratedTextBatchPolicy,
@@ -17109,9 +17187,11 @@ const DocumentPreparationPipeline = struct {
         }
 
         fn freeDescription(self: *Job, backing: Allocator) void {
-            self.config.deinit(backing);
-            backing.free(self.source_url);
-            backing.free(self.doc_key);
+            if (!self.page_job) {
+                self.config.deinit(backing);
+                backing.free(self.source_url);
+                backing.free(self.doc_key);
+            }
             backing.destroy(self);
         }
 
@@ -17177,12 +17257,14 @@ const DocumentPreparationPipeline = struct {
             if (!bounded) return error.UnboundedEnrichmentProvider;
             try checkCancellation(self);
         }
+        fn hasBoundedDiscovery(producer: asset_producer_mod.Producer) bool {
+            return producer.vtable.capabilities_for_requests_with_context != null and
+                producer.vtable.borrowed_raster_batch_available_with_context != null and
+                producer.vtable.invocation_memory_for_requests_with_context != null;
+        }
         fn checkDiscovery(self: *@This(), producer: asset_producer_mod.Producer, requests: []const asset_producer_mod.Request) !void {
             try self.checkInvocation(producer, requests);
-            if (producer.vtable.capabilities_for_requests_with_context == null or
-                producer.vtable.borrowed_raster_batch_available_with_context == null or
-                producer.vtable.invocation_memory_for_requests_with_context == null)
-                return error.UnboundedEnrichmentProvider;
+            if (!hasBoundedDiscovery(producer)) return error.UnboundedEnrichmentProvider;
         }
         fn prepare(self: *@This()) !void {
             try checkCancellation(self);
@@ -17190,31 +17272,40 @@ const DocumentPreparationPipeline = struct {
             var context = self.producer.invocation_context;
             context.cancellation = .{ .ptr = self, .is_cancelled_fn = isCancelled, .check_fn = checkCancellation };
             context.progress = null;
+            context.retry_after_ms = null;
             context.document_checkpoints = null;
             const producer = scopedAssetProducer(&self.context, self.producer.withInvocationContext(context), &cancellation);
             const a = self.allocator();
             try checkCancellation(self);
-            var fetch_config = remoteRenderConfig(self.context.config.secret_store, &self.remote_config, self.context.config.io, .{ .ptr = self, .is_cancelled_fn = isCancelled }, null, null);
-            fetch_config.deadline_ns = producer.invocation_context.deadline_ns;
-            const fetched = try self.cache.fetchControlled(self.source_url, if (self.config.credentials.len > 0) self.config.credentials else null, fetch_config, producer.invocation_context.cancellation);
-            self.source = switch (fetched) {
-                .ok => |lease| lease,
-                .http_error => return,
-            };
+            if (!self.page_job) {
+                var fetch_config = remoteRenderConfig(self.context.config.secret_store, &self.remote_config, self.context.config.io, .{ .ptr = self, .is_cancelled_fn = isCancelled }, null, null);
+                fetch_config.deadline_ns = producer.invocation_context.deadline_ns;
+                const fetched = try self.cache.fetchControlled(self.source_url, if (self.config.credentials.len > 0) self.config.credentials else null, fetch_config, producer.invocation_context.cancellation);
+                self.source = switch (fetched) {
+                    .ok => |lease| lease,
+                    .http_error => return,
+                };
+                try producer.invocation_context.check();
+                const entry = self.source.?.entry();
+                try document_extraction_mod.verifyChecksumDigest(self.config, &entry.content_sha256);
+                if (!document_extraction_mod.resolvesToPdf(self.config, self.source_url, entry.content.content_type, entry.content.data)) return;
+                self.pdf = try self.cache.preparePdf(&self.source.?, self.config.pdf_decode_limits, self.context.timeout_ms, producer.invocation_context);
+            }
             try producer.invocation_context.check();
             const entry = self.source.?.entry();
-            try document_extraction_mod.verifyChecksumDigest(self.config, &entry.content_sha256);
-            if (!document_extraction_mod.resolvesToPdf(self.config, self.source_url, entry.content.content_type, entry.content.data)) return;
-            self.pdf = try self.cache.preparePdf(&self.source.?, self.config.pdf_decode_limits, self.context.timeout_ms, producer.invocation_context);
             self.fingerprint = try a.dupe(u8, &entry.content_fingerprint);
             const coordinator = try RuntimePdfOcrCoordinator.createFromPrepared(a, platform.allocator.concurrentFallback(), self.context.config.resource_manager orelse self.context.index_manager.resource_manager, self.context.timeout_ms, self.config, self.pdf.?.session());
             defer coordinator.destroy();
             coordinator.session.setCancellationProbe(.{ .context = self, .is_cancelled_fn = probeCancelled });
             var complete = true;
-            document_extraction_mod.extractPreparedPdfStreaming(a, &coordinator.session, "application/pdf", self.config.native_text, self.config.ocr_mode, .{ .ptr = self, .on_begin = begin, .on_unit = collect, .on_end = end }) catch |err| switch (err) {
-                error.PrefetchWindowFull => complete = false,
-                else => return err,
-            };
+            // A page job already has the exact native unit from the ordered
+            // stream. Never restart inspection from the beginning of a PDF.
+            if (!self.page_job) {
+                document_extraction_mod.extractPreparedPdfStreaming(a, &coordinator.session, "application/pdf", self.config.native_text, self.config.ocr_mode, .{ .ptr = self, .on_begin = begin, .on_unit = collect, .on_end = end }) catch |err| switch (err) {
+                    error.PrefetchWindowFull => complete = false,
+                    else => return err,
+                };
+            }
             // Avoid model discovery/activation entirely for born-digital pages.
             if (self.units.items.len == 0) return;
             const prototype = asset_producer_mod.Request{ .producer_type = document_extraction_mod.ocrProducerType(self.config), .require_complete_generation = self.config.ocr_mode == .visual_descriptions and self.config.ocr_executor == .generator, .config_json = document_extraction_mod.effectiveOcrConfigJson(self.config), .source_text = "", .content_type = "image/png", .inline_media_trusted = true, .media = &.{.{ .bytes = "", .mime_type = "image/png" }} };
@@ -17569,10 +17660,15 @@ const DocumentPreparationPipeline = struct {
     // A content-aware result replaces the entire pending page. Compare the
     // native inputs by value, including the spans used to authorize a crop.
     // A clone owns different slice addresses even for identical evidence.
-    fn sameNativeInput(original: document_extraction_mod.Unit, pending: document_extraction_mod.Unit) bool {
+    fn eligibleNativeInput(pending: document_extraction_mod.Unit) bool {
         if (!std.mem.eql(u8, pending.extraction_status orelse "", "pending_ocr") or
             pending.source_sha256 != null or (@hasField(document_extraction_mod.Unit, "page_review") and pending.page_review != null) or
             pending.ocr_attempted or pending.ocr_recovery != null or pending.grounded_page_json != null) return false;
+        return true;
+    }
+
+    fn sameNativeInput(original: document_extraction_mod.Unit, pending: document_extraction_mod.Unit) bool {
+        if (!eligibleNativeInput(pending)) return false;
         inline for (.{ "method", "unit_type" }) |name|
             if (!std.mem.eql(u8, @field(original, name), @field(pending, name))) return false;
         inline for (.{ "ocr_trigger_reasons", "ocr_embedded_quality", "tables_json", "extraction_warning", "page_label", "source_path" }) |name| {
@@ -17706,6 +17802,78 @@ const DocumentPreparationPipeline = struct {
         }
         return free;
     }
+    fn renderContext(self: *@This()) RenderContext {
+        return .{
+            .config = self.runtime.config,
+            .index_manager = self.runtime.index_manager,
+            .backend_runtime = self.runtime.backend_runtime,
+            .active_provider_guard = self.guard,
+            .timeout_ms = self.runtime.syncWaitTimeoutMs(),
+            .provider_admission = self.runtime,
+            .detector_cache = &self.runtime.detector_cache,
+            .shared_pdf_codec_hints = self.runtime.shared_pdf_codec_hints orelse &self.runtime.pdf_codec_hints,
+        };
+    }
+
+    fn admitJob(self: *@This(), job: *Job, backing: Allocator) !void {
+        if (self.runtime.config.resource_manager orelse self.runtime.index_manager.resource_manager) |manager|
+            job.budgeted = resource_manager_mod.BudgetedAllocator.init(manager, .document_extraction_working_set, backing, 1);
+        if (job.budgeted) |*budgeted|
+            job.reclaimer_id = try budgeted.reservation.manager.registerReclaimer(.document_extraction_working_set, job, Job.reclaim);
+    }
+
+    const NextPage = struct {
+        doc_key: []const u8,
+        url: []const u8,
+        pdf: *const PreparedDocumentSourceCache.PreparedPdfLease,
+        unit: *const document_extraction_mod.Unit,
+    };
+
+    // Recycle the joined current-document slot, never evict the independent
+    // next document. The owner has released all primary render windows and
+    // checkpointed the current result before offering a recovery interval.
+    fn startPage(self: *@This(), next: NextPage, config: document_extraction_mod.Config, policy: GeneratedTextBatchPolicy) !void {
+        const io = self.runtime.config.io orelse return;
+        const producer = self.runtime.config.asset_producer orelse return;
+        const variant = next.pdf.variant orelse return;
+        const cache = next.pdf.cache;
+        self.releaseFor(next.doc_key);
+        const slot = for (&self.jobs) |*value| {
+            if (value.* == null) break value;
+        } else return;
+        const backing = platform.allocator.concurrentFallback();
+        const job = try backing.create(Job);
+        var standalone = policy;
+        standalone.continuation = null;
+        job.* = .{
+            .context = self.renderContext(),
+            .producer = producer,
+            .cache = cache,
+            .config = config,
+            .policy = standalone,
+            .requested_policy = standalone,
+            .doc_key = next.doc_key,
+            .source_url = next.url,
+            .page_job = true,
+        };
+        errdefer job.destroy();
+        try self.admitJob(job, backing);
+        {
+            cache.mutex.lockUncancelable(cache.io);
+            defer cache.mutex.unlock(cache.io);
+            job.source = try cache.borrowSourceAssumeLocked(variant.entry);
+            job.pdf = try cache.borrowPdfAssumeLocked(variant);
+        }
+        var owned = try cloneDocumentExtractionUnit(job.allocator(), next.unit.*);
+        job.units.append(job.allocator(), owned) catch |err| {
+            owned.deinit(job.allocator());
+            return err;
+        };
+        job.future = try io.concurrent(Job.run, .{job});
+        slot.* = job;
+        pipeline_metrics.prefetch(.started);
+    }
+
     fn startNext(self: *@This(), current: enrichment_worker.PendingDocumentGroup, next: enrichment_worker.PendingDocumentGroup, plans: *std.ArrayListUnmanaged(RequestPlanCacheEntry), cache: *PreparedDocumentSourceCache) !void {
         const io = self.runtime.config.io orelse return;
         if (!platform.env.getenvBoolDefault("ANTFLY_ENRICHMENT_DOCUMENT_PREFETCH", true)) return;
@@ -17791,16 +17959,7 @@ const DocumentPreparationPipeline = struct {
             scheduled.sequence = next.sequence;
             scheduled.reprocess_generation = 0;
             const job = try Job.create(backing, .{
-                .context = .{
-                    .config = self.runtime.config,
-                    .index_manager = self.runtime.index_manager,
-                    .backend_runtime = self.runtime.backend_runtime,
-                    .active_provider_guard = self.guard,
-                    .timeout_ms = self.runtime.syncWaitTimeoutMs(),
-                    .provider_admission = self.runtime,
-                    .detector_cache = &self.runtime.detector_cache,
-                    .shared_pdf_codec_hints = self.runtime.shared_pdf_codec_hints orelse &self.runtime.pdf_codec_hints,
-                },
+                .context = self.renderContext(),
                 .cache = cache,
                 .producer = producer,
                 .request = scheduled,
@@ -17809,10 +17968,7 @@ const DocumentPreparationPipeline = struct {
                 .url = url,
             }) orelse continue;
             errdefer job.destroy();
-            if (self.runtime.config.resource_manager orelse self.runtime.index_manager.resource_manager) |manager|
-                job.budgeted = resource_manager_mod.BudgetedAllocator.init(manager, .document_extraction_working_set, backing, 1);
-            if (job.budgeted) |*budgeted|
-                job.reclaimer_id = try budgeted.reservation.manager.registerReclaimer(.document_extraction_working_set, job, Job.reclaim);
+            try self.admitJob(job, backing);
             if (self.runtime.config.remote_content) |remote| job.remote_snapshot = try remote.acquire();
             if (job.remote_snapshot) |snapshot| job.remote_config = snapshot.config.*;
             job.remote_config.runtime = null;
@@ -24172,6 +24328,12 @@ fn processDocumentExtractionAsset(
         batch_policy.continuation = &continuation.?;
     }
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
+        .page_pdf = if (prepared_pdf_source_lease != null and !has_parent and !force_reprocess and !repair_bound and
+            page_text_spool == null and DocumentPreparationPipeline.eligible(request) and
+            RuntimeDocumentExtractionCollectContext.allowPageOverlap(runtime, config, batch_policy))
+            &prepared_pdf_source_lease.?
+        else
+            null,
         .correction = change,
         .literal_reference = if (reference) |*ref| ref else null,
         .literal_witnesses = witnesses[0..pinned],
@@ -24208,6 +24370,9 @@ fn processDocumentExtractionAsset(
         .prepared_pdf_session = prepared_pdf_source,
     };
     defer collect_ctx.deinit();
+    // Page jobs borrow this stack's effective config. Join on every exit,
+    // including sink errors, cancellation and abandoned extraction.
+    defer if (collect_ctx.page_pdf != null) runtime.document_prefetch.?.releaseFor(request.doc_key);
     defer collect_ctx.reviewed_pages.deinit(collection_alloc);
     if (compare_pdf) if (edit) |parsed| {
         const guard = try records.extractionRepair(parsed.value) orelse return error.OcrEvidenceRegression;
@@ -26709,6 +26874,13 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
             const denials = if (budgeted_allocator) |*budgeted| budgeted.denialGeneration() else 0;
             var progress: RecoveryProgress = .{ .prepared_crops = prepared_crops };
             const outcome: RegionRecoveryOutcome = if (!config.usesAntflyReader()) .unpinned_reader else if (!document_extraction_mod.validRecoveryGeometry(unit.*)) .unsupported_geometry else if (needsRecoveryReference(route, unit.*)) .missing_reference else outcome: {
+                if (reuse == .primary and units.len == 1) {
+                    if (batch_policy.continuation) |c| if (c.next_page) |next| {
+                        if (runtime.document_prefetch) |pipeline| {
+                            pipeline.startPage(next, config, batch_policy) catch pipeline_metrics.prefetch(.failed);
+                        }
+                    };
+                }
                 break :outcome recoverTruncatedPdfPage(runtime, alloc, working_alloc, producer, coordinator, config, batch_policy, source_bytes, source_fingerprint, source_content_type, unit, limit, offset, &progress, &route) catch |err| {
                     try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
                     const cause = if (err == error.OutOfMemory) cause: {
@@ -28335,11 +28507,30 @@ const PdfWindowCompositeLease = struct {
     fn admitScratchRetry(self: *@This(), max_scratch_per_window: usize) !bool {
         std.debug.assert(!self.rendering_finished and self.consumer_count == 0);
         if (self.scratch_retry_reservation != null) return false;
+        return self.extendScratchTo(max_scratch_per_window);
+    }
+
+    // Synchronous renderer callbacks are serialized by RenderBatchBudget.
+    // Amortize small misses without monopolizing the budget of a sibling
+    // recovery render. Large allocations still request their full demand.
+    fn growForAllocation(self: *@This(), required: usize, ceiling: usize) usize {
+        const current = self.scratchBytesPerWindow();
+        if (required <= current or required > ceiling) return current;
+        const target = @min(ceiling, @max(required, current +| current / 2));
+        _ = self.extendScratchTo(target) catch |err| {
+            if (err == error.ResourceTemporarilyUnavailable) self.scratch_admission_contended = true;
+            return current;
+        };
+        return self.scratchBytesPerWindow();
+    }
+
+    fn extendScratchTo(self: *@This(), max_scratch_per_window: usize) !bool {
+        std.debug.assert(!self.rendering_finished and self.consumer_count == 0);
         const requested = std.math.mul(usize, max_scratch_per_window, self.window_slots) catch return false;
         if (requested <= self.scratch_bytes) return false;
         var growth = requested - self.scratch_bytes;
         if (self.manager) |manager| {
-            self.scratch_retry_reservation = manager.reserveAtMostWithoutReclaim(
+            var credit = manager.reserveAtMostWithoutReclaim(
                 .document_extraction_working_set,
                 std.math.cast(u64, growth) orelse return false,
             ) catch |err| switch (err) {
@@ -28357,7 +28548,11 @@ const PdfWindowCompositeLease = struct {
                 },
                 else => return err,
             };
-            growth = @intCast(self.scratch_retry_reservation.?.bytes);
+            growth = @intCast(credit.bytes);
+            if (self.scratch_retry_reservation) |*reservation| {
+                defer credit.release();
+                try credit.transferCreditTo(reservation, credit.bytes);
+            } else self.scratch_retry_reservation = credit;
         }
         self.scratch_bytes += growth;
         self.noteScratchGrant(requested);
@@ -29102,6 +29297,29 @@ test "PDF prefetch admission falls back after the preceding window releases" {
     try std.testing.expectError(error.RemoteDocumentFetchFailed, checkPdfPrefetchRetry(error.RemoteDocumentFetchFailed));
 }
 
+test "PDF scratch growth preserves concurrent window credit and releases every increment" {
+    const a = std.testing.allocator;
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.document_extraction_working_set)] = .{ .hard_limit_bytes = 500, .soft_limit_bytes = 0 };
+    var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(a);
+    {
+        const first = try PdfWindowCompositeLease.create(a, a, &manager, 100, 10, 1);
+        defer first.destroy();
+        const second = try PdfWindowCompositeLease.create(a, a, &manager, 100, 10, 1);
+        defer second.destroy();
+        try std.testing.expectEqual(@as(usize, 150), first.growForAllocation(120, 500));
+        try std.testing.expectEqual(@as(usize, 150), second.growForAllocation(140, 500));
+        try std.testing.expectEqual(@as(usize, 225), first.growForAllocation(200, 500));
+        try std.testing.expectEqual(@as(usize, 255), second.growForAllocation(300, 500));
+        try std.testing.expect(second.scratch_admission_contended);
+        first.finishRendering();
+        second.finishRendering();
+    }
+    var all = try manager.reserveWithoutReclaim(.document_extraction_working_set, 500);
+    defer all.release();
+}
+
 test "PDF scratch growth distinguishes a ceiling from mandatory demand" {
     const alloc = std.testing.allocator;
     var budgets = resource_manager_mod.Options.defaultBudgets();
@@ -29232,6 +29450,10 @@ fn renderAdmittedPdfWindowBatchAlloc(
     const Growth = struct {
         lease: *PdfWindowCompositeLease,
         maximum: usize,
+        fn growTo(context: *anyopaque, required: usize) usize {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return self.lease.growForAllocation(required, self.maximum);
+        }
         fn grow(context: *anyopaque) usize {
             const self: *@This() = @ptrCast(@alignCast(context));
             _ = self.lease.admitScratchRetry(self.maximum) catch return self.lease.scratchBytesPerWindow();
@@ -29240,7 +29462,7 @@ fn renderAdmittedPdfWindowBatchAlloc(
     };
     var growth = Growth{ .lease = lease, .maximum = max_scratch_bytes };
     var admitted_options = options;
-    admitted_options.scratch_growth = .{ .context = &growth, .max_bytes = max_scratch_bytes, .grow_fn = Growth.grow };
+    admitted_options.scratch_growth = .{ .context = &growth, .max_bytes = max_scratch_bytes, .grow_fn = Growth.grow, .grow_to_fn = Growth.growTo };
     const Render = struct {
         runtime: @TypeOf(runtime),
         session: *document_extraction_mod.PdfRenderSession,
@@ -33657,6 +33879,7 @@ test "content aware OCR model rotation requires exact evidence for the selected 
 }
 
 const RuntimeDocumentExtractionCollectContext = struct {
+    page_pdf: ?*const PreparedDocumentSourceCache.PreparedPdfLease = null,
     literal_reference: ?*LiteralReference = null,
     literal_witnesses: []LiteralReference = &.{},
     fresh_pdf_sha256: ?[64]u8 = null,
@@ -34173,6 +34396,37 @@ const RuntimeDocumentExtractionCollectContext = struct {
         return false;
     }
 
+    fn allowPageOverlap(runtime: *EnrichmentRuntime, config: document_extraction_mod.Config, policy: GeneratedTextBatchPolicy) bool {
+        if (comptime builtin.os.tag == .freestanding) return false;
+        const continuation = policy.continuation orelse return false;
+        const producer = runtime.config.asset_producer orelse return false;
+        if (producer.vtable.produce_with_context == null or !DocumentPreparationPipeline.Job.hasBoundedDiscovery(producer)) return false;
+        if (continuation.prior_attempt or continuation.saved != null or
+            policy.max_items != 1 or policy.collectionItems() != 1 or
+            runtime.document_prefetch == null or runtime.config.io == null or
+            !config.usesAntflyReader() or config.ocr_executor != .reader or
+            config.ocr_mode == .visual_descriptions or config.preserve_from.len != 0 or config.compare_with.len != 0 or
+            !DocumentPreparationPipeline.Job.independentPrimary(config)) return false;
+        if (runtime.shared_pdf_windows) |shared| {
+            if (shared.precommit != null) return false;
+            for (shared.requests, 0..) |peer, i| {
+                if (i != shared.current and peer.kind == .asset and peer.upstream_artifact_name.len == 0) return false;
+            }
+        }
+        return platform.env.getenvBoolDefault("ANTFLY_ENRICHMENT_DOCUMENT_PREFETCH", true);
+    }
+
+    fn nextPage(self: *@This(), unit: *const document_extraction_mod.Unit, kind: ?RuntimeGeneratedUnitTextKind, bytes: usize) ?DocumentPreparationPipeline.NextPage {
+        const pdf = self.page_pdf orelse return null;
+        if (kind != .ocr or self.pending_generated_kind != .ocr or self.pending_generated_units.items.len != 1 or
+            bytes > self.batch_policy.max_bytes -| self.pending_total_bytes or
+            self.batch_policy.continuation.?.cause != null or scan_proof.requested(unit.*) or
+            !DocumentPreparationPipeline.eligibleNativeInput(unit.*)) return null;
+        const previous = self.pending_generated_units.items[0].page_number orelse return null;
+        if (previous == std.math.maxInt(u32) or unit.page_number != previous + 1) return null;
+        return .{ .doc_key = self.doc_key, .url = self.source_url, .pdf = pdf, .unit = unit };
+    }
+
     fn acceptUnit(self: *@This(), unit: *document_extraction_mod.Unit, generated_kind: ?RuntimeGeneratedUnitTextKind) !void {
         if (generated_kind == .ocr) if (self.batch_policy.continuation) |c| {
             if (try c.primary(self.runtime, self.alloc, unit.*)) |value| {
@@ -34195,7 +34449,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
                 addUsizeSaturating(self.pending_total_bytes, unit_bytes) > self.batch_policy.max_bytes or
                 addUsizeSaturating(self.pending_generated_bytes, generated_bytes) > self.batch_policy.max_bytes))
         {
-            try self.flushPendingGeneratedText();
+            try self.flushWithLookahead(self.nextPage(unit, generated_kind, unit_bytes));
             if (generated_kind) |kind| self.pending_generated_kind = kind;
         }
         // Finalize ordinary units immediately until a generated candidate opens
@@ -34219,8 +34473,10 @@ const RuntimeDocumentExtractionCollectContext = struct {
         };
         self.pending_total_bytes = addUsizeSaturating(self.pending_total_bytes, unit_bytes);
         self.pending_generated_bytes = addUsizeSaturating(self.pending_generated_bytes, generated_bytes);
-        if (self.pending_generated_units.items.len >= self.batch_policy.collectionItems() or
-            self.pending_total_bytes >= self.batch_policy.max_bytes)
+        // Delay only the final singleton until the next callback. The next
+        // unit is borrowed, not appended to or submitted with this batch.
+        if ((self.pending_generated_units.items.len >= self.batch_policy.collectionItems() and
+            (self.page_pdf == null or generated_kind != .ocr)) or self.pending_total_bytes >= self.batch_policy.max_bytes)
         {
             try self.flushPendingGeneratedText();
         }
@@ -34390,6 +34646,10 @@ const RuntimeDocumentExtractionCollectContext = struct {
     }
 
     fn flushPendingGeneratedText(self: *@This()) !void {
+        return self.flushWithLookahead(null);
+    }
+
+    fn flushWithLookahead(self: *@This(), next: ?DocumentPreparationPipeline.NextPage) !void {
         if (self.page_text_spool) |spool| try spool.finish();
         if (self.pending_generated_units.items.len == 0) return;
         var generated_count: usize = 0;
@@ -34412,6 +34672,13 @@ const RuntimeDocumentExtractionCollectContext = struct {
                 unit.* = .{ .unit_id = &.{}, .unit_type = &.{}, .text = &.{}, .method = &.{} };
                 initialized += 1;
             }
+            if (self.page_pdf != null) {
+                self.runtime.document_prefetch.?.joinFor(self.doc_key);
+                self.batch_policy.continuation.?.next_page = next;
+            }
+            defer if (self.page_pdf != null) {
+                self.batch_policy.continuation.?.next_page = null;
+            };
             try completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
                 .primary,
                 self.runtime,
@@ -34592,6 +34859,8 @@ const OcrContinuation = struct {
     };
 
     key: Key,
+    // Only borrowed during a synchronous owner flush, never serialized.
+    next_page: ?DocumentPreparationPipeline.NextPage = null,
     prior_attempt: bool = false,
     saved: ?std.json.Parsed(Seal) = null,
     pending: std.ArrayListUnmanaged(u32) = .empty,

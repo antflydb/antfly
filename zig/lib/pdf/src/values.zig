@@ -799,7 +799,10 @@ pub const default_render_bytes_per_pixel_reserve: usize = 12;
 pub const RenderScratchGrowth = struct {
     context: *anyopaque,
     max_bytes: usize,
+    /// Legacy one-shot reservation. When grow_to_fn is available the renderer
+    /// requests the current high-water demand instead of the entire ceiling.
     grow_fn: *const fn (*anyopaque) usize,
+    grow_to_fn: ?*const fn (*anyopaque, usize) usize = null,
 };
 
 pub const RenderDenial = struct {
