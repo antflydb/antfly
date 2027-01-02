@@ -16,6 +16,8 @@
 import hashlib
 import json
 import subprocess
+from http.client import IncompleteRead
+from urllib.error import URLError
 
 import pytest
 from blake3 import blake3
@@ -1331,6 +1333,10 @@ def test_kind_data_rejects_conflicting_enrollment(
     [
         dict(status="committed_visibility_pending"),
         dict(status="committed_repair_required", table_id="41"),
+        TimeoutError(),
+        ConnectionResetError(),
+        URLError("no response"),
+        IncompleteRead(b"{"),
     ],
 )
 def test_kind_data_observes_committed_create_once(monkeypatch, accepted):
@@ -1357,6 +1363,8 @@ def test_kind_data_observes_committed_create_once(monkeypatch, accepted):
         assert body == (None if methods else {"num_shards": 3})
         methods.append(method)
         status, raw = next(replies)
+        if isinstance(raw, Exception):
+            raise raw
         return status, json.dumps(raw)
 
     monkeypatch.setattr(data, "request", request)
@@ -1371,6 +1379,7 @@ def test_kind_data_observes_committed_create_once(monkeypatch, accepted):
         (201, dict(table_id=41, name="fixture", statement_ready=False)),
         (202, dict(status="committed_visibility_pending", table_id=41)),
         (202, dict(status="committed_repair_required")),
+        TimeoutError(),
     ],
 )
 def test_kind_data_rejects_changed_table(monkeypatch, accepted):
@@ -1387,7 +1396,10 @@ def test_kind_data_rejects_changed_table(monkeypatch, accepted):
     )
 
     def respond(*args, **kwargs):
-        status, raw = next(replies)
+        reply = next(replies)
+        if isinstance(reply, TimeoutError):
+            raise reply
+        status, raw = reply
         return status, json.dumps(raw)
 
     monkeypatch.setattr(drill, "call", respond)
@@ -1396,7 +1408,27 @@ def test_kind_data_rejects_changed_table(monkeypatch, accepted):
         drill.create_table()
 
 
-@pytest.mark.parametrize("phase,limit", [("enrollment", 30), ("create", 90)])
+@pytest.mark.parametrize("status", [202, 401, 403, 409, 503])
+def test_kind_data_does_not_poll_after_explicit_create_failure(monkeypatch, status):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.table = "fixture"
+    calls = []
+
+    def reply(node, path, body, **kwargs):
+        calls.append(body)
+        return status, b'{"status":"failed"}'
+
+    monkeypatch.setattr(drill, "public", reply)
+    with pytest.raises(RuntimeError, match="table create"):
+        drill.create_table()
+    assert calls == [{"num_shards": drill.shards}]
+
+
+@pytest.mark.parametrize(
+    "phase,limit", [("enrollment", 30), ("create", 90), ("lost_reply", 90)]
+)
 def test_kind_data_pending_has_one_deadline(
     monkeypatch, kind_data_proofs, phase, limit
 ):
@@ -1417,6 +1449,10 @@ def test_kind_data_pending_has_one_deadline(
             raise TimeoutError
         if path == "tables/fixture" and body is not None:
             attempts.append(path)
+            if phase == "lost_reply":
+                assert 0 < request_deadline < limit
+                now[0] = request_deadline
+                raise TimeoutError
             return 202, b'{"status":"committed_visibility_pending"}'
         assert now[0] < request_deadline <= limit
         return 503, b""
@@ -4096,7 +4132,7 @@ def test_kind_waits_for_complete_placements_before_first_write(monkeypatch):
     monkeypatch.setattr(
         drill,
         "call",
-        lambda *args: (
+        lambda *args, request_deadline: (
             201,
             json.dumps(dict(table_id=41, name=drill.table, statement_ready=True)),
         ),

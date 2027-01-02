@@ -24,6 +24,7 @@ import re
 import secrets
 import sys
 import time
+from http.client import IncompleteRead
 from itertools import cycle
 from urllib.error import URLError
 from urllib.parse import quote
@@ -436,19 +437,29 @@ class DataDrill(Drill):
         self.data_roots = roots
 
     def create_table(self):
-        status, raw = self.call(DATA[0], "", {"num_shards": self.shards})
-        if status not in (200, 201, 202):
-            raise RuntimeError(f"table create failed with HTTP {status}")
-        table = json.loads(raw, object_pairs_hook=unique_fields)
-        if status == 202 and table.get("status") not in (
-            "committed_visibility_pending",
-            "committed_repair_required",
-        ):
-            raise RuntimeError("unexpected table create outcome")
-        # A committed 202 may omit the ID. Pin the first visible identity
-        # and never repeat CREATE while publication or repair is pending.
+        start = time.monotonic()
+        deadline = start + 90
+        transport_errors = (TimeoutError, URLError, ConnectionError, IncompleteRead)
+        try:
+            status, raw = self.call(
+                DATA[0], "", {"num_shards": self.shards}, request_deadline=start + 8
+            )
+        except transport_errors:
+            # The table may already be committed. Observe the unique name
+            # allocated for this drill without issuing another CREATE.
+            status, table = None, {}
+        else:
+            if status not in (200, 201, 202):
+                raise RuntimeError(f"table create failed with HTTP {status}")
+            table = json.loads(raw, object_pairs_hook=unique_fields)
+            if status == 202 and table.get("status") not in (
+                "committed_visibility_pending",
+                "committed_repair_required",
+            ):
+                raise RuntimeError("unexpected table create outcome")
+        # A missing reply or a committed 202 may leave us without an ID.
+        # Pin the first visible identity through statement readiness.
         table_id = None
-        deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             visible = status in (200, 201)
             if (visible or "name" in table) and table.get("name") != self.table:
@@ -466,7 +477,7 @@ class DataDrill(Drill):
                 break
             try:
                 status, raw = self.call(DATA[0], "", request_deadline=deadline)
-            except (TimeoutError, URLError, ConnectionError):
+            except transport_errors:
                 status = 503
             if status not in (200, 404, 503):
                 raise RuntimeError(f"table observation failed with HTTP {status}")
