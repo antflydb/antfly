@@ -2449,6 +2449,9 @@ pub const PlanCompute = struct {
                 continue;
             }
             if (!fused) self.runNode(node) catch |err| {
+                // The caller sees only the error of the call that flushed,
+                // and may take a fallback that hides it.
+                if (err != error.PlanDiverged) std.log.warn("plan: {s} failed in segment {d}: {s}", .{ @tagName(node.op), ordinal, @errorName(err) });
                 failure = err;
                 self.discard(node);
                 continue;

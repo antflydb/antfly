@@ -882,7 +882,8 @@ pub fn execute(gpa: std.mem.Allocator, io: std.Io, c: Config, admission: *memory
     for (selected, originals) |p, *o| o.* = .{ .name = p.name, .canonical_name = p.name, .dimensions = p.dimensions, .values = p.values, .kind = .original };
     var store = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     const execution: training.controller.Execution = if (c.backend != .metal) .native else if (c.planned) .planned_metal else .resident_metal;
-    const owner = try backend.Owner.init(a, &store, originals, selected, execution, .{ .plan_frames = true }, null);
+    // ANTFLY_LAYA_TRAIN_UNFRAMED: per-call submission on a plan too.
+    const owner = try backend.Owner.init(a, &store, originals, selected, execution, .{ .plan_frames = !@import("antfly_platform").env.getenvBool("ANTFLY_LAYA_TRAIN_UNFRAMED") }, null);
     defer owner.deinit();
     var cpu_vtable: @import("../../ops/ops.zig").ComputeBackend.VTable = undefined;
     @import("cpu.zig").install(&owner.cb, &cpu_vtable);
