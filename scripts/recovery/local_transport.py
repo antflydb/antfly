@@ -3638,7 +3638,7 @@ def embedded_storage_inputs(focus):
         driver.update(
             {
                 f"sdk/{name}": fingerprint(EMBEDDED / name)
-                for name in ("test_cypher_performance.py", "test_file_encryption.py")
+                for name in ("embedded_graph_fixture.py", "test_file_encryption.py")
             }
         )
         return None, _embedded_sources(), driver

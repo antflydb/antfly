@@ -21,6 +21,7 @@ from contextlib import closing
 from math import comb
 
 import pytest
+from embedded_graph_fixture import seed_graph
 
 import antfly_embedded as af
 from antfly_embedded._sql import SQLStateError
@@ -51,26 +52,8 @@ def graph_db(require_native, tmp_path, request):
     # real file format and reopen behavior without fsync on every fixture write;
     # crash durability has separate SDK and recovery coverage.
     with closing(opener(path, af.OpenOptions(storage=storage, no_sync=True))) as db:
-        _seed_graph(db)
+        seed_graph(db)
         yield db
-
-
-def _seed_graph(db):
-    db.sql("CREATE TABLE docs (id TEXT,score BIGINT)")
-    with db.open_table("docs") as table:
-        table.add_index({"name": "links", "kind": "graph", "config_json": "{}"})
-    db.graph_catalog_json(
-        {
-            "action": "put",
-            "name": "g",
-            "definition": {
-                "labels": [{"name": name, "table": "docs"} for name in ("D", "Other")],
-                "relationships": [
-                    {"name": "R", "index": "links", "source_label": "D", "target_label": "D", "stored_type": "link"}
-                ],
-            },
-        }
-    )
 
 
 @pytest.fixture(scope="module", params=[af.Storage.LITE, af.Storage.DIRECTORY])
@@ -81,7 +64,7 @@ def scalar_graph_db(require_native, tmp_path_factory, request):
     path = root / ("graph.aflite" if storage == af.Storage.LITE else "graph")
     opener = af.create_with_options if storage == af.Storage.LITE else af.open_with_options
     with closing(opener(path, af.OpenOptions(storage=storage, no_sync=True))) as db:
-        _seed_graph(db)
+        seed_graph(db)
     # Enforce isolation at the engine boundary. Each query still gets its own
     # planner, limits and execution state; fixture mutation is rejected.
     with closing(af.open_with_options(path, af.OpenOptions(storage=storage, mode=af.OpenMode.READONLY))) as db:
@@ -136,7 +119,7 @@ def _ranked_graph_fixture(tmp_path_factory, storage, *, index_id=False):
     path = root / ("graph.aflite" if storage == af.Storage.LITE else "graph")
     opener = af.create_with_options if storage == af.Storage.LITE else af.open_with_options
     with closing(opener(path, af.OpenOptions(storage=storage, no_sync=True))) as db:
-        _seed_graph(db)
+        seed_graph(db)
         # Keep the population above the unordered-source limit, including
         # native paging and large-offset coverage. Mutation cases build their
         # own writable databases; query limits and state remain per request.
@@ -8810,7 +8793,7 @@ def observer_graph_db(require_native, tmp_path_factory, request):
     path = root / ("graph.aflite" if storage == af.Storage.LITE else "graph")
     opener = af.create_with_options if storage == af.Storage.LITE else af.open_with_options
     with closing(opener(path, af.OpenOptions(storage=storage, no_sync=True))) as owner:
-        _seed_graph(owner)
+        seed_graph(owner)
         # Preserve the largest source in these consumers, including the 32k
         # case whose 24 distinct tuples must beat the 256-anchor work ceiling.
         # Only construction is shared; each query has independent limits/state.

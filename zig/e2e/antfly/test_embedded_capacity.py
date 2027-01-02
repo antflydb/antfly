@@ -64,7 +64,7 @@ def test_embedded_capacity_recovers_without_resubmission(request, monkeypatch):
     monkeypatch.syspath_prepend(str(SDK / "src"))
     monkeypatch.syspath_prepend(str(SDK / "tests"))
     import antfly_embedded as af
-    from test_cypher_performance import _seed_graph
+    from embedded_graph_fixture import seed_graph
     from test_file_encryption import write_ring
 
     assert Path(af.__file__).resolve().parent == SDK / "src/antfly_embedded"
@@ -97,7 +97,7 @@ def test_embedded_capacity_recovers_without_resubmission(request, monkeypatch):
             for path, options, open_db in stores:
                 db = stack.enter_context(closing(open_db(path, options)))
                 databases.append(db)
-                _seed_graph(db)
+                seed_graph(db)
                 db.sql("CREATE INDEX ranked ON docs(score DESC)")
                 db.run_until_idle()
                 with db.open_table("docs") as table:

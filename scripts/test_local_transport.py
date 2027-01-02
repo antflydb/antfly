@@ -2805,6 +2805,14 @@ def test_embedded_capacity_inventory_matches_pytest_collection(monkeypatch):
     monkeypatch.syspath_prepend(str(local.E2E))
     from encrypted_volumes import record_volume_evidence
 
+    # When pytest collects the whole E2E directory, modules with these
+    # basenames can already be in sys.modules before the SDK path is added.
+    _, _, drivers = local.embedded_storage_inputs(local.EMBEDDED_CAPACITY_FOCUS)
+    assert not {
+        name
+        for name in drivers
+        if name.startswith("sdk/") and (local.E2E / Path(name).name).exists()
+    }
     cases = collected_ids("--rootdir=.", "test_embedded_capacity.py")
     assert cases == [
         "test_embedded_capacity.py::test_embedded_capacity_recovers_without_resubmission"
@@ -3842,7 +3850,7 @@ CAPACITY_DRIVERS = (
     "e2e/port_reservations.py",
     "e2e/pyproject.toml",
     "e2e/test_embedded_capacity.py",
-    "sdk/test_cypher_performance.py",
+    "sdk/embedded_graph_fixture.py",
     "sdk/test_file_encryption.py",
 )
 CAPACITY_INPUTS = ("libantfly", "src/antfly_embedded/__init__.py", *CAPACITY_DRIVERS)
