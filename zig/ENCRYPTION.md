@@ -21618,7 +21618,10 @@ observed checkpoint. It rechecks all sources and the stopped journal
 positions after the last capture and before detaching the first disk.
 Each image has a fresh temporary archive key. The reader verifies the
 complete authenticated stream in an encrypted spool before installing
-files, then compares the restored bytes and physical identities.
+files. Both passes open the same pinned archive. The fixture compares
+the restored bytes, then rechecks every mount and file generation
+together before handing any disk to a voter. On macOS, an uncertain
+detach leaves the sparse image in place for inspection.
 The 128 MiB limit per fixture archive keeps this a small recovery test.
 Use the separate restore benchmarks for large backups.
 

@@ -90,23 +90,32 @@ The release audit checks a separate fleet on fresh disks. Only the
 physical replacement scenario needs mounts. Operator reconciliation,
 pod scheduling and PVC rebinding belong in Colony.
 
-The revised runner at [`9238872a6a`](https://github.com/antflydb/antfly/commit/9238872a6af2895584174b1fa1a58b69c4f9d92a)
-pins 671 files (`eebe4f9ba252`), including eight public proof fixtures
+[The updated runner](https://github.com/antflydb/antfly/commit/c1cf40207ab4bbfa428b87a6f248aaaff3d58781)
+pins 671 inputs (`91e3e795e50a`), including eight public proof fixtures
 from v0.3.12. Both Macs reproduced this inventory. The packaged release
-now requires 151 cases in 14 ordered drills. A 12-drill report from an
-earlier runner cannot satisfy this contract.
+requires 151 cases in 14 ordered drills. A 12-drill report cannot
+satisfy the current contract.
 
-The two new scopes passed on macOS CLI `f30633e83de7`. The release
-validators replayed the saved JSON and reconciled 294 distinct
-identities, including voter roots, enrollments and rotation checkpoints.
+The two new scopes passed on macOS CLI `f30633e83de7` with the earlier
+runner at [`9238872a6a`](https://github.com/antflydb/antfly/commit/9238872a6af2895584174b1fa1a58b69c4f9d92a) (`eebe4f9ba252`).
+The updated validators replayed the saved JSON and reconciled 294
+distinct identities, including voter roots, enrollments and rotation
+checkpoints. The replay checks that the Lite rekey and restore fit
+within the recorded run.
 
 | Scope | Result | Report SHA-256 prefix |
 | --- | --- | --- |
 | `local-storage-recovery` | Three cases in 185.30 s on an ordinary filesystem. The catalog accepted an eighth write and the cold data fleet reached 24 rows across three shards. | `36648ea3e07f` |
 | `local-volume-replacement` | One case in 344.47 s on encrypted APFS. Replaced all six voter volumes, authenticated six catalog and 42 data envelopes, checked six local accounts and reached 27 rows after three new writes. | `d3f1fa8e4d92` |
 
-These runs used the revised stopped-journal and envelope inventory
-checks. The executable predates the [read-only snapshot handoff](https://github.com/antflydb/antfly/commit/ed1cef5cf467b87e4b192afdf94f41194cd1a5eb).
+After the first run, the volume fixture began rechecking the six
+restored inventories together before handing them to the voters.
+All 71 disk fixture tests passed on macOS, including a real encrypted
+remount (`5bca9b3716c9`). The new local collection and replay checks
+passed 104 tests (`0d34150c73ac`), and the rolling read barrier and
+replay diagnostics passed 24 (`3e07ac53dd42`).
+
+The executable predates the [read-only snapshot handoff](https://github.com/antflydb/antfly/commit/ed1cef5cf467b87e4b192afdf94f41194cd1a5eb).
 A separate rolling enrollment failed on a fresh QuePaxa successor
 during snapshot installation. On APFS, unmapping a shared read-only
 region through a writable descriptor changed ctime and invalidated
@@ -117,9 +126,12 @@ replay. The Raft publication path uses the same check.
 The v0.3.12 rolling Raft run with the earlier driver passed 28 of 32
 cases. Four post-roll batches returned unknown outcomes. One managed
 checkpoint test also observed a missing row with an unknown write
-outcome. The revised fixtures check read readiness before admission,
-track visibility through transfer and recovery, and never resubmit an
-uncertain batch. These cases and the snapshot change require a fresh
+outcome. In a released native relational transfer one voter returned
+HTTP 503 after cold restart. The revised fixtures check readiness
+before the last restart's write and the subsequent batches. They keep
+the configured gateway, track visibility through recovery, record
+only the current voter's replay events and never resubmit an uncertain
+batch. These cases and the snapshot change require a fresh
 package run before release.
 
 The last direct-pod run on Linux arm64 restored the six voter volumes
@@ -2641,8 +2653,9 @@ identify the builds tested. Earlier results stay attached to those builds.
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
 every named result in the [qualification contract](../../scripts/recovery/encryption_qualification.py)
-and all twelve packaged drills. A previously completed run with ten drills
-does not cover the voter and managed SQL checks. The query builder must
+and all fourteen packaged drills. The last two verify local storage recovery
+and six mounted volume replacements. Earlier twelve-drill runs omit both.
+The ten-drill runs also omit voter and managed SQL checks. The query builder must
 recheck the original grant before returning a buffered reply, including
 an overload response. Distance bounds must survive worker transport.
 Five other agent checks cover revocation, queue cancellation, prior
