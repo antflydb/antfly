@@ -547,9 +547,20 @@ the parent and nested match independently from the statement's pinned rows.
 A shard returning a deferred match must use the reader that selected the
 winner, even after a replacement changes the source and text.
 
+Projection also determines which rows leave the index. When a replacement
+removes a selected field, the mapper can emit no posting. In a versioned
+index, retire the previous posting at the incoming row's original journal
+position. Both inline writes and replay must carry that withdrawal through
+the same version resolver used for replacements. Keep the key in the
+prepared chunk so that a retry or an older chunk cannot remove a later
+copy. A reader admitted before the replacement keeps its previous view.
+
 Each field scorer can hold one compatible pair of references to native
 statement cuts. Another field can advance with the same primary while
 this scorer is behind. The two fields need no shared replay barrier.
+On the first affected write of a catalog plan with one eligible document
+index, seed replay for the direct fields before their first query. Skip
+generated inputs and let the request choose when the primary is ambiguous.
 Replay can publish the requested pair when either side finishes. Keep
 previously used pairs current even when there are no reads. At every 64th
 journal revision the two workers can reserve that same revision in their
@@ -558,7 +569,17 @@ publication would let workers that advanced separately stay out of phase.
 The interval is a scheduling hint. Admission checks each binding,
 revision, identity and freshness bound again.
 Expiration, storage pressure and retirement release catalog references.
-A statement that already acquired its readers keeps them until release.
+Retire by the actual reader identity even if another request has since
+changed the hint. A statement keeps its readers until release.
+
+A physical multi-range read can require the exact primary revision
+selected under overlapping fences. Moving a predicate out of the
+scoring list must keep its reservation. Before execution, check that
+both reserved snapshots cover the same fenced revision and document
+generation and that the predicate has ordinal coverage. Advance them
+together or leave the original pair intact. Beginning statistics or
+ranking releases unused reservations and fixes the statement view.
+
 A shadow index takes a fresh instance ID from the serving catalog at
 adoption. Detach drops private replay state. The catalog unlinks dependent
 readers before retiring the predecessor so the later close need not walk

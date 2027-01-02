@@ -826,8 +826,23 @@ pub const PreparedTextMapperPublication = struct {
     segment_alloc: Allocator,
     segments: [][]u8 = &.{},
     observed_field_analyzers: []mapper.ObservedFieldAnalyzer = &.{},
+    // Versioned indexes normally retire an old copy by publishing its
+    // replacement. A consumed input that yields no posting still needs
+    // to supersede the old version, even in an otherwise empty chunk.
+    withdrawals: std.ArrayListUnmanaged(persistent_mod.VersionedChange) = .empty,
+
+    fn withdraw(self: *PreparedTextMapperPublication, doc: mapper.TextProjectionSourceDoc) !void {
+        const version = doc.doc_version orelse return error.InvalidDocVersion;
+        try self.withdrawals.ensureUnusedCapacity(self.alloc, 1);
+        self.withdrawals.appendAssumeCapacity(.{
+            .key = try self.alloc.dupe(u8, doc.key),
+            .version = persistent_mod.DocVersion.deletion(version),
+        });
+    }
 
     pub fn deinit(self: *PreparedTextMapperPublication) void {
+        for (self.withdrawals.items) |change| self.alloc.free(change.key);
+        self.withdrawals.deinit(self.alloc);
         for (self.segments) |segment| {
             if (segment.len > 0) self.segment_alloc.free(segment);
         }
@@ -1680,6 +1695,8 @@ pub const IndexManager = struct {
     /// Prepared batches compare this scalar instead of rereading and hashing
     /// the serialized catalog under the DB apply lock.
     write_plan_generation: @import("antfly_platform").atomic.Value(u64) = .init(1),
+    // Last extraction plan inspected for cold field/primary pairs.
+    scoped_text_plan: platform.atomic.Value(u64) = .init(0),
     // Volatile evidence, serialized by apply. Never infer an append window
     // from live counts at open, after restore, or across a sequence gap.
     dense_append_window: DenseAppendWindow = .{},
@@ -7414,9 +7431,9 @@ pub const IndexManager = struct {
     fn unlinkTextDependents(self: *IndexManager, entry: *const TextIndex) void {
         for (self.dense_indexes.items) |*owner| owner.retireHybrid(null, entry.instance_id);
         if (!entry.coversPrimaryDocuments()) return;
-        for (self.text_indexes.items) |*owner| {
-            if (owner.scope_primary.load(.acquire) != 0) owner.retireScopeFor(entry.instance_id);
-        }
+        // A request for a different primary can change or clear the hint
+        // before replay replaces its predecessor. Inspect the retained pair.
+        for (self.text_indexes.items) |*owner| owner.retireScopeFor(entry.instance_id);
     }
 
     fn retireTextIndexEntry(self: *IndexManager, entry: *TextIndex) void {
@@ -7447,6 +7464,31 @@ pub const IndexManager = struct {
         };
     }
 
+    // Initialize the replay hints once per write plan, before either
+    // worker can pass this revision. A first query during sustained writes
+    // must not have to wait for both workers to reach a new boundary.
+    // This is a publication hint only. Routing and admission still validate
+    // the actual primary, its incarnation and the two retained cuts.
+    fn primeScopedTextPlan(self: *IndexManager, revision: u64) void {
+        if (self.text_indexes.items.len < 2 or self.cached_default_text_members.load(.acquire)) return;
+        const plan = self.writePlanGeneration();
+        if (self.scoped_text_plan.load(.acquire) == plan) return;
+        defer self.scoped_text_plan.store(plan, .release);
+
+        var primary: ?*TextIndex = null;
+        for (self.text_indexes.items) |*entry| {
+            if (textEntryHasExplicitArtifactSources(entry) or !entry.coversPrimaryDocuments()) continue;
+            if (primary != null) return; // Ambiguous. Leave selection to the routed request.
+            primary = entry;
+        }
+        const parent = primary orelse return;
+        for (self.text_indexes.items) |*entry| {
+            if (entry == parent or textEntryHasExplicitArtifactSources(entry)) continue;
+            if (entry.scope_primary.load(.acquire) == 0 or entry.scope_requested.load(.acquire) == 0)
+                entry.requestScope(parent, revision);
+        }
+    }
+
     // A bounded drain may stop at N after primary N+1 is already durable.
     // Until the first publication, reserve the earliest eligible primary
     // in the same coalescing slot used by ranked reads. Once published,
@@ -7459,6 +7501,7 @@ pub const IndexManager = struct {
         }
         if (revision == 0 or self.textCutPressure() or !self.catalog_mutex.tryLockShared()) return;
         defer self.catalog_mutex.unlockShared();
+        self.primeScopedTextPlan(revision);
         for (self.text_indexes.items) |*entry| {
             if (targets) |affected| {
                 for (affected) |target| {
@@ -25593,6 +25636,7 @@ pub const IndexManager = struct {
                 source_batch.docs,
                 null,
                 &projected_source_indices,
+                null,
             );
             if (projected_source_indices.items.len != projection_batch.docs.len)
                 return error.InvalidTextProjection;
@@ -25665,6 +25709,8 @@ pub const IndexManager = struct {
         }
 
         const segment_alloc = entry.persistent.alloc;
+        var prepared: PreparedTextMapperPublication = .{ .alloc = alloc, .segment_alloc = segment_alloc };
+        errdefer prepared.deinit();
         var segments = std.ArrayListUnmanaged([]u8).empty;
         errdefer {
             for (segments.items) |segment| segment_alloc.free(segment);
@@ -25712,6 +25758,7 @@ pub const IndexManager = struct {
                     source_docs_with_ordinals,
                     &chunk_observed,
                     null,
+                    if (entry.persistent.versioned) &prepared else null,
                 );
                 project_span.end();
                 try appendOwnedObservedFieldAnalyzers(alloc, &observed, projection_batch.observed_field_analyzers);
@@ -25756,12 +25803,9 @@ pub const IndexManager = struct {
             start = end;
         }
 
-        return .{
-            .alloc = alloc,
-            .segment_alloc = segment_alloc,
-            .segments = try segments.toOwnedSlice(alloc),
-            .observed_field_analyzers = try observed.toOwnedSlice(alloc),
-        };
+        prepared.segments = try segments.toOwnedSlice(alloc);
+        prepared.observed_field_analyzers = try observed.toOwnedSlice(alloc);
+        return prepared;
     }
 
     fn noteTextBuildProfile(profile: introducer_mod.BuildTextProfile) void {
@@ -25779,6 +25823,7 @@ pub const IndexManager = struct {
         source_docs: []const mapper.TextProjectionSourceDoc,
         observed: ?*std.ArrayListUnmanaged(mapper.ObservedFieldAnalyzer),
         projected_source_indices: ?*std.ArrayListUnmanaged(usize),
+        publication: ?*PreparedTextMapperPublication,
     ) !mapper.TextProjectionBatch {
         var builder = mapper.TextProjectionBatchBuilder.initWithSelectedField(
             arena,
@@ -25791,10 +25836,11 @@ pub const IndexManager = struct {
         for (source_docs, 0..) |doc, source_idx| {
             const before = builder.text_docs.items.len;
             try builder.appendSourceDocForIndex(doc, textIndexSelectedFieldForKey(entry, doc.key), entry.retainsEmptyPrimaryDocument(doc.key));
-            if (projected_source_indices) |indices| {
-                const appended = builder.text_docs.items.len - before;
-                if (appended > 1) return error.InvalidTextProjection;
-                if (appended == 1) try indices.append(arena, source_idx);
+            if (builder.text_docs.items.len == before) {
+                if (publication) |prepared| try prepared.withdraw(doc);
+            } else {
+                if (builder.text_docs.items.len != before + 1) return error.InvalidTextProjection;
+                if (projected_source_indices) |indices| try indices.append(arena, source_idx);
             }
         }
         return .{
@@ -25864,6 +25910,7 @@ pub const IndexManager = struct {
             projection_arena,
             entry,
             source_batch.docs,
+            null,
             null,
             null,
         );
@@ -26612,13 +26659,14 @@ pub const IndexManager = struct {
         opts: IndexBatchOptions,
     ) !void {
         if (builtin.is_test) if (test_before_text_mapper_publication) |hook| try hook();
-        if (delete_keys.len == 0 and prepared.segments.len == 0 and prepared.observed_field_analyzers.len == 0) return;
+        const withdrawals = prepared.withdrawals.items;
+        if (delete_keys.len == 0 and withdrawals.len == 0 and prepared.segments.len == 0 and prepared.observed_field_analyzers.len == 0) return;
         for (self.text_indexes.items) |*entry| {
             if (!std.mem.eql(u8, entry.config.name, index_name)) continue;
 
             var stats = TextBatchMutationStats{};
-            if (delete_keys.len > 0) {
-                stats.noteDelete((try self.deleteTextBatchEntryVersioned(entry, delete_keys, delete_versions)).deleted_any);
+            if (delete_keys.len > 0 or withdrawals.len > 0) {
+                stats.noteDelete((try self.deleteTextBatchEntryVersioned(entry, delete_keys, delete_versions, withdrawals)).deleted_any);
             }
             if (prepared.observed_field_analyzers.len > 0) {
                 try mergeObservedTextFieldAnalyzers(self, store, entry, prepared.observed_field_analyzers);
@@ -35076,12 +35124,12 @@ pub const IndexManager = struct {
     }
 
     fn deleteTextBatchEntry(self: *IndexManager, entry: *TextIndex, keys: []const []const u8) !TextBatchMutationStats {
-        return try self.deleteTextBatchEntryVersioned(entry, keys, &.{});
+        return try self.deleteTextBatchEntryVersioned(entry, keys, &.{}, &.{});
     }
 
     /// `versions` (parallel to `keys`, or empty for deletes of whatever is
     /// current) apply to a versioned index; see `PersistentIndex.deleteVersioned`.
-    fn deleteTextBatchEntryVersioned(self: *IndexManager, entry: *TextIndex, keys: []const []const u8, versions: []const u64) !TextBatchMutationStats {
+    fn deleteTextBatchEntryVersioned(self: *IndexManager, entry: *TextIndex, keys: []const []const u8, versions: []const u64, withdrawals: []const persistent_mod.VersionedChange) !TextBatchMutationStats {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -35093,8 +35141,10 @@ pub const IndexManager = struct {
             break :blk mapped;
         } else keys;
         if (entry.persistent.versioned) {
-            try entry.persistent.deleteVersioned(effective, versions);
-            return .{ .deleted_any = effective.len != 0 };
+            // The mapper has already translated withdrawal keys to index
+            // identities. Resolve both sets at the same tip in one commit.
+            try entry.persistent.deleteVersionedWithWithdrawals(effective, versions, withdrawals);
+            return .{ .deleted_any = effective.len != 0 or withdrawals.len != 0 };
         }
         const delete_infos = try entry.persistent.deleteByIdsTracked(effective);
         defer entry.persistent.freeDeleteInfos(delete_infos);

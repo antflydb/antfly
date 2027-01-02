@@ -3520,6 +3520,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var resolution = persistent_mod.PersistentIndex.VersionResolution.init(&entry.persistent);
             errdefer resolution.deinit();
             for (prepared_segments[0..prepared_segment_count]) |*seg| try resolution.addCopies(seg.copies);
+            try resolution.addWithdrawals(prepared_publication.withdrawals.items);
             for (delete_keys) |key| {
                 if (!versions.indexed.contains(key)) try resolution.addDelete(key, try persistent_mod.DocVersion.of(batch.sequence, 0));
             }

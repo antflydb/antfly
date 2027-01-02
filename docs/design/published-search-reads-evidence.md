@@ -51,6 +51,26 @@ Review of `4a3d35adfe` and the follow-up exposed these cases.
   the document worker paused failed with `IndexRebuilding`. Keep a common
   sampling boundary for both workers. The test exercises single-attempt
   capture and ordinary search while the document worker remains paused.
+- A field that had never been searched did not get a pair until first
+  use, even when only one document index was eligible. Start the same
+  sampling on the first affected write. Exercise the cold and previously
+  requested field together. Verify that a second possible document index
+  prevents implicit selection and that removing either candidate retires
+  only its own retained readers.
+- Moving the predicate out of the scoring list dropped its reservation.
+  With a single active range out of three, admission chased writes until
+  the writer stopped. On a longer run the public endpoint returned HTTP
+  503 at the five-second limit. Retain both reservations for admission.
+  Test both replay orders and advance past the fence before consuming
+  them. Revision 2 excludes a document that matches at revisions 1 and 3.
+- On Lite, replacing a row that contained the selected field with a row
+  lacking that field left its old text searchable. The original PR
+  reproduced it with one row and a full-index acknowledgement. The
+  current row and an old posting were visible even with caught-up
+  freshness. Test both a withdrawal-only write and a replay chunk with a
+  surviving sibling. Keep a statement open across the change, then put
+  the field back. The public Sources test moves the row into an otherwise
+  empty source and requires zero hits.
 - A predicate on an absent field failed when the paired document reader
   lost its complete coverage flag. Test both inclusion and exclusion on
   the retained revision.
@@ -171,6 +191,104 @@ statistics over the selected rows. The larger local cases cost about
 run with 6,596 permitted rows and ten hits used 11.64 and 11.48 ms of
 CPU respectively over 500 requests. Do not treat these standalone numbers
 as distributed release qualification.
+
+### Integrated public checks
+
+The integrated server at `a9eaf9e530` includes main `ad78b1a304`.
+The following loopback probes ran on both Lite and local LSM with debug
+assertions enabled. Each engine passed all of these checks.
+
+- Compare a scoped query with a fresh table containing only eligible
+  documents. Use 28 term, phrase, expansion and Boolean expressions with
+  a source predicate and a category exclusion. Run once on 512 rows and
+  again after each of three batches changing membership and deleting a
+  row. All 112 result sets matched by key and score. Repeat on 961 rows
+  with offsets 0, 2, 13 and 39 and limits 1, 3, 7 and 12. All 112 pages
+  matched by score at each position, allowing ties. Also check four long
+  field queries with no foreign row, one in the same segment and one in
+  a separate segment. The scores were identical across layouts.
+- For the physical field and a public alias, cross both consistency
+  settings and both parent-only and grouped projections with eight valid
+  predicates, four unsupported shapes and three malformed expressions.
+  All 120 responses had the expected status and scope. Reorder the valid
+  requests into 16 NDJSON batches of eight, changing filters on successive
+  lines. All 128 responses retained their own receipt and projection.
+- Swap an alias 16 times between two fields with different winners.
+  Repeat each swap using the same idempotency key. The initial read and
+  all 64 subsequent alias and physical reads returned the expected
+  index, eligible rows and snippets.
+
+The direct and Streams client contracts passed independently on both
+engines. All 14 top-level native Sources cases passed, including the
+two restart checks. In the four alternating-source runs described above,
+all 1,211 reads across 720 replacements were correct. Of those reads,
+700 spanned a commit and 1,199 observed a revision behind the target.
+Every run caught up to revision 181 and returned the same final batch
+after restart.
+
+A disposable PostgreSQL instance and the v0.2.140 JobsAF worker repeated
+the mailbox scenario above. The worker selected all 6,616 messages and
+verified 13,233 writes. All 1,336 Engineering queries returned two correct
+hits, including 426 during initial import and 464 during replacement.
+Twenty-two overlapped a merge dispatch. Including preflight, 187 reads
+lagged the target by one revision and 1,150 were current.
+
+### Concurrent two-field comparison
+
+On Stinkbug (Darwin arm64), each write replaced all 16 rows with
+`sync_level=write`. Flip source membership on every replacement. Rank on
+`content.text` and `content.title` alternately, with one writer and one
+reader issuing successive loopback requests. Require all eight hits and
+their snippets to come from the batch corresponding to the returned
+revision. Lite used the default read mode and LSM requested published
+mode. Repeat after restart on both fields. The table compares the
+original PR on `e0ee416b67` with `a9eaf9e530` on `ad78b1a304` in
+stripped Debug builds. Count one internal failure per public query
+warning, excluding the matching debug line.
+
+| Engine | Build | Writes | Reads | Read p99 ms | Write p99 ms | Internal IndexRebuilding |
+|---|---|---:|---:|---:|---:|---:|
+| Lite | Original | 2,200 | 364 | 953.89 | 76.49 | 252 |
+| Lite | Revised | 2,200 | 3,953 | 65.15 | 75.04 | 0 |
+| LSM | Original | 1,200 | 94 | 360.96 | 17.23 | 58 |
+| LSM | Revised | 1,200 | 1,332 | 30.65 | 22.85 | 0 |
+
+All four runs converged and reopened with no public failures or mixed
+batches. Faster reads increased the number of requests competing with
+writes. The revised LSM run handled more than 14 times as many reads while write
+p99 rose 5.62 ms. The workload holds the number of replacements fixed.
+It does not hold read traffic fixed.
+
+Lite writes slowed on both builds as revisions accumulated. In a
+separate run, stop writes every 400 replacements, wait for both fields
+to catch up and measure 60 reads. First and last groups of 400 writes
+had median latencies of 11.38 and 32.97 ms for the original and 10.94
+and 29.79 ms for the revision. With the revised server at rest, median
+reads took 2.30 ms at the start, 2.43 ms after 2,400 writes and 2.27 ms
+after reopening.
+
+To check whether retained search readers caused that growth, repeat
+6,400 writes on the original PR, with no queries until after ingestion.
+The control with fixed terms alternates the same two versions of every
+document. The third case keeps only the default document index. The
+times below are median HTTP latencies in the first and last 400 writes.
+Each run used a fresh Lite file on Stinkbug with write profiling enabled.
+
+| Indexes | Terms | First ms | Last ms | Median read ms after reopen |
+|---|---|---:|---:|---:|
+| Document and two fields | New revision number | 10.89 | 65.31 | 2.29 |
+| Document and two fields | Fixed | 10.79 | 69.87 | 2.35 |
+| Document only | New revision number | 6.86 | 30.21 | 1.51 |
+
+In the first case, mean primary staging rose from 3.30 to 9.05 ms
+between the first and third blocks of 2,000 writes. Mean ticket wait
+rose from 3.61 to 7.59 ms and total concurrent merge time per write
+from 20.13 to 59.35 ms. Segment construction remained near 3.5 ms.
+The phases overlap. No scoped readers or growing vocabulary were
+necessary to reproduce the slowdown. This does not establish which
+storage operation caused it.
+
+### Reproduction
 
 Reproduce the deterministic admission tests and the local HTTP check
 from `zig/` with the pinned toolchain. The release ladder also runs these

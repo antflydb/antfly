@@ -4516,13 +4516,18 @@ pub const PersistentIndex = struct {
     /// `versions` is empty, decided at the commit's tip, last writer wins,
     /// and applied in memory once durable.
     pub fn deleteVersioned(self: *PersistentIndex, keys: []const []const u8, versions: []const u64) !void {
+        return self.deleteVersionedWithWithdrawals(keys, versions, &.{});
+    }
+
+    pub fn deleteVersionedWithWithdrawals(self: *PersistentIndex, keys: []const []const u8, versions: []const u64, withdrawals: []const VersionedChange) !void {
         if (versions.len != 0 and keys.len != versions.len) return error.InvalidDocVersion;
-        if (keys.len == 0) return;
+        if (keys.len == 0 and withdrawals.len == 0) return;
         if (!self.resolvesAtTip()) return error.NotVersioned;
         self.lockStorage();
         defer self.unlockStorage();
         var resolution = VersionResolution.init(self);
         defer resolution.deinit();
+        try resolution.addWithdrawals(withdrawals);
         for (keys, 0..) |key, i| {
             if (versions.len == 0) {
                 const a = resolution.arena.allocator();
@@ -5620,6 +5625,16 @@ pub const PersistentIndex = struct {
                     continue;
                 };
                 try self.changes.append(a, copy);
+            }
+        }
+
+        // Prepared projections can be released before an inline commit.
+        // Own every key until the version resolver has staged the decision.
+        pub fn addWithdrawals(self: *VersionResolution, withdrawals: []const VersionedChange) !void {
+            for (withdrawals) |change| {
+                if (!DocVersion.isDeletion(change.version) or change.version == DocVersion.current_deletion)
+                    return error.InvalidDocVersion;
+                try self.addDelete(change.key, DocVersion.order(change.version));
             }
         }
 

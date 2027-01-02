@@ -180,8 +180,11 @@ if [[ "$stage" == release ]]; then
         "published text query pins public source projection across worker transport"
         "published text query pins the routed primary scope across deferred batches on Lite"
         "published text query pins the routed primary scope across deferred batches on LSM"
+        "published text query pins the routed primary scope across field withdrawals on Lite"
+        "published text query pins the routed primary scope across field withdrawals on LSM"
         "published text query pins the routed primary scope across idle replay and later lag on Lite"
         "published text query pins the routed primary scope across idle replay and later lag on LSM"
+        "published text query pins the routed primary scope only for an unambiguous catalog"
         "published text query pins the routed primary scope across live replacement"
         "published text query pins the routed primary scope for scoring statistics"
         "published text query pins the routed primary scope for deferred key filters"
@@ -1328,7 +1331,8 @@ if [[ "$stage" == release ]]; then
         TestLocalAntflyCheckpointRead \
         TestNativeSourceKnowledgeCardinality TestNativeSourceKnowledgeContributionACL \
         TestNativeSourceKnowledgeAfterRestart TestNativeSourceKnowledgeSharedAfterRestart \
-        TestNativeSourceSearchDirectField \
+        TestNativeSourceSearchDirectField/single \
+        TestNativeSourceSearchDirectField/distributed \
         TestNativeSourceSearchStreams/published_text_preserves_scope_and_reports_freshness \
         TestNativeSourceSearchStreams/published_vector_uses_the_same_source_scope \
         TestNativeSourceSearchStreams/published_vector_rejects_a_removed_recipe_receipt \

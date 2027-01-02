@@ -69886,8 +69886,23 @@ pub const DB = struct {
                     inline else => |ptr| try ptr.primary.forkStatementRead(),
                 };
             }
+
+            fn atTarget(pin: Reservation, target: u64, generation: u64) !?*index_mod.IndexSnapshot {
+                if (pin.revision() != target or pin.identity() != generation) return error.CatalogGenerationChanged;
+                return pin.snapshot();
+            }
+
+            // Admission has validated every reservation before the first swap.
+            fn install(pin: Reservation, source: *db_query_search.PinnedTextSource) void {
+                std.debug.assert(source.ownership == .snapshot);
+                const old = source.snapshot;
+                source.snapshot = pin.snapshot().?.retain();
+                old.release();
+                pin.release();
+            }
         };
         reservation: ?Reservation = null,
+        parent_reservation: ?Reservation = null,
         publication: ?[16]u8 = null,
         needs_visibility: bool = false,
         db: *DB,
@@ -69923,16 +69938,20 @@ pub const DB = struct {
 
         // Admission is the only phase that can advance to a reserved
         // primary. Once execution starts, hold only the selected readers.
+        fn releaseReservations(self: *@This()) void {
+            if (self.reservation) |pin| pin.release();
+            self.reservation = null;
+            if (self.parent_reservation) |pin| pin.release();
+            self.parent_reservation = null;
+        }
+
         fn discardReservations(self: *@This()) void {
-            if (self.reservation) |pin| {
-                self.reservation = null;
-                pin.release();
-            }
+            self.releaseReservations();
             for (self.peers) |*peer| peer.discardReservations();
         }
 
         fn release(self: *@This()) void {
-            if (self.reservation) |pin| pin.release();
+            self.releaseReservations();
             for (self.peers) |*peer| peer.release();
             if (self.parent_source) |*scope| scope.deinit();
             if (self.source) |*source| source.deinit();
@@ -71142,7 +71161,10 @@ pub const DB = struct {
             // A reservation can only exchange the text and dense readers.
             if (statement.sparse_pin != null) return false;
             if (statement.graph_authority != null or statement.scope_bound or statement.scope_used or reader.publication == null or reader.reservation == null or reader.asset != null or
-                reader.parent_source != null or statement.vectors.len != statement.reserved_vectors.len or statement.scope != null) return false;
+                statement.vectors.len != statement.reserved_vectors.len or statement.scope != null) return false;
+            if (reader.parent_source) |*predicate| {
+                if (reader.parent_reservation == null or predicate.ownership != .snapshot) return false;
+            }
             for (reader.peers) |peer| if (peer.reservation == null or peer.target != reader.target) return false;
             return true;
         }
@@ -71159,9 +71181,14 @@ pub const DB = struct {
             for (0..count) |i| {
                 const reader = if (i == 0) root else &root.peers[i - 1];
                 const pin = reader.reservation.?;
-                if (pin.revision() != root.target or pin.identity() != target_identity or reader.source.?.ownership != .snapshot)
-                    return error.CatalogGenerationChanged;
-                if (pin.snapshot() == null) return false;
+                if (reader.source.?.ownership != .snapshot) return error.CatalogGenerationChanged;
+                if (try pin.atTarget(root.target, target_identity) == null) return false;
+            }
+            // A direct field and its document predicate must reach the
+            // original fence together. Neither can advance independently.
+            if (root.parent_reservation) |pin| {
+                const predicate = try pin.atTarget(root.target, target_identity) orelse return false;
+                if (!try predicate.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
             }
             const a = statement.arena.allocator();
             const forks = try a.alloc(docstore_mod.DocStore.Txn, count);
@@ -71180,18 +71207,18 @@ pub const DB = struct {
             try statement.validateCurrent();
             for (forks, 0..) |txn, i| {
                 const reader = if (i == 0) root else &root.peers[i - 1];
-                const pin = reader.reservation.?;
-                const old = reader.source.?.snapshot;
-                reader.source.?.snapshot = pin.snapshot().?.retain();
-                old.release();
+                reader.reservation.?.install(&reader.source.?);
+                reader.reservation = null;
                 reader.txn.abort();
                 reader.txn = txn;
                 reader.revision = root.target;
                 reader.generation = target_identity;
                 reader.request.identity_read_generation = target_identity;
                 reader.needs_visibility = true;
-                reader.reservation = null;
-                pin.release();
+            }
+            if (root.parent_reservation) |pin| {
+                pin.install(&root.parent_source.?);
+                root.parent_reservation = null;
             }
             staged = 0;
             // No fallible steps between exchanging text and dense readers.
@@ -74227,6 +74254,12 @@ pub const DB = struct {
             statement.peers = &.{};
             defer scope.release();
             try adoptStatementParent(&statement, &scope);
+            // The auxiliary reader leaves the scoring list. Keep its
+            // reservation for physical alignment alongside the scorer.
+            if (statement.reservation != null and statement.target == scope.target) {
+                statement.parent_reservation = scope.reservation;
+                scope.reservation = null;
+            }
             return statement;
         }
         const named_member = fenced and req.return_mode == .member and !req.hierarchy_grouped_matches and
@@ -74349,7 +74382,8 @@ pub const DB = struct {
         if (scope.revision != statement.revision or scope.generation != statement.generation) return error.IndexRebuilding;
         if (!try scope.source.?.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
         statement.needs_visibility = statement.needs_visibility or scope.needs_visibility;
-        statement.parent_source = try scope.source.?.clone();
+        statement.parent_source = scope.source;
+        scope.source = null;
     }
 
     const TextReaderFrontier = union(enum) {
@@ -167111,6 +167145,81 @@ fn checkDeferredScopeBatches(comptime lite: bool) !void {
     try t.expect(db.core.textIndexEntry("rank").?.acquireScopedCuts(primary_id) == null);
 }
 
+test "published text query pins the routed primary scope across field withdrawals on Lite" {
+    try checkScopedFieldWithdrawal(true);
+}
+
+test "published text query pins the routed primary scope across field withdrawals on LSM" {
+    try checkScopedFieldWithdrawal(false);
+}
+
+fn checkScopedFieldWithdrawal(comptime lite: bool) !void {
+    const t = std.testing;
+    const a = t.allocator;
+    const contract = @import("../../api/query_contract.zig");
+    var tmp = try TestDirectory.init(if (lite) "scoped-withdrawal.aflite" else "scoped-withdrawal");
+    defer tmp.cleanup();
+    const path = tmp.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = t.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false } };
+    if (lite) try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(a, path, opts);
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"rank","full_text_search":{"query":"needle"},"filter_query":{"term":{"path":"/source_id","value":"team"}},"consistency":{"mode":"published"}}
+    );
+    defer parsed.deinit(a);
+    var req = parsed.req;
+    req.index_name = "primary";
+    req.primary_text_index_name = "primary";
+    const old = types.BatchWrite{ .key = "moving", .value = "{\"source_id\":\"other\",\"body\":\"needle\"}" };
+    const back = types.BatchWrite{ .key = "moving", .value = "{\"source_id\":\"team\",\"body\":\"needle\"}" };
+    const omitted = types.BatchWrite{ .key = "moving", .value = "{\"source_id\":\"team\"}" };
+    const empty = types.BatchWrite{ .key = "moving", .value = "{\"source_id\":\"team\",\"body\":null}" };
+    const sibling = types.BatchWrite{ .key = "sibling", .value = "{\"source_id\":\"team\",\"body\":\"needle\"}" };
+    // Empty mapper output on an indexed write, then mixed output on an
+    // asynchronous write. A newer row may not inherit the old match.
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{old} });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{omitted} });
+    {
+        var miss = try db.search(a, req);
+        defer miss.deinit();
+        try t.expectEqual(@as(?u64, 2), miss.read_revision);
+        try t.expectEqual(0, miss.hits.len);
+    }
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{back} });
+    var retained = try db.captureRankedStatement(a, req, null);
+    defer retained.deinit();
+    try t.expectEqual(3, retained.reader.revision);
+    try db.batch(.{ .sync_level = .write, .writes = &.{ empty, sibling } });
+    try db.executor.waitForIndexes(4, &.{ "rank", "primary" });
+    {
+        var newest = try db.search(a, req);
+        defer newest.deinit();
+        try t.expectEqual(@as(?u64, 4), newest.read_revision);
+        try t.expectEqual(1, newest.hits.len);
+        try t.expectEqualStrings("sibling", newest.hits[0].id);
+    }
+    const stats = try retained.componentStats(a, 0);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+    var prior = try retained.searchShard(a, &.{stats});
+    defer prior.result.deinit();
+    try t.expectEqual(1, prior.result.hits.len);
+    try t.expectEqualStrings("moving", prior.result.hits[0].id);
+    // A later replacement supersedes both tombstones.
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{back} });
+    var restored = try db.search(a, req);
+    defer restored.deinit();
+    try t.expectEqual(@as(?u64, 5), restored.read_revision);
+    try t.expectEqual(2, restored.hits.len);
+}
+
 test "published text query pins the routed primary scope across idle replay and later lag on LSM" {
     try checkIdleScopedReplay(false);
 }
@@ -167137,9 +167246,10 @@ fn checkIdleScopedReplay(comptime lite: bool) !void {
     );
     try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
     try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try db.addIndex(.{ .name = "cold", .kind = .full_text, .config_json = "{\"field\":\"title\"}" });
     try db.batch(.{ .sync_level = .full_index, .writes = &.{
-        .{ .key = "visible", .value = "{\"source_id\":\"team\",\"body\":\"needle\"}" },
-        .{ .key = "other", .value = "{\"source_id\":\"other\",\"body\":\"needle\"}" },
+        .{ .key = "visible", .value = "{\"source_id\":\"team\",\"body\":\"needle\",\"title\":\"needle\"}" },
+        .{ .key = "other", .value = "{\"source_id\":\"other\",\"body\":\"needle\",\"title\":\"needle\"}" },
     } });
     var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
         \\{"full_text_index":"rank","full_text_search":{"query":"needle"},"filter_query":{"term":{"path":"/source_id","value":"team"}},"consistency":{"mode":"published"}}
@@ -167158,24 +167268,85 @@ fn checkIdleScopedReplay(comptime lite: bool) !void {
     const idle_end = types.max_statement_lag + 2;
     for (2..idle_end + 1) |revision| {
         var buf: [128]u8 = undefined;
-        const value = try std.fmt.bufPrint(&buf, "{{\"source_id\":\"other\",\"body\":\"needle {d}\"}}", .{revision});
+        const value = try std.fmt.bufPrint(&buf, "{{\"source_id\":\"other\",\"body\":\"needle {d}\",\"title\":\"needle {d}\"}}", .{ revision, revision });
         try db.batch(.{ .sync_level = .full_index, .writes = &.{.{ .key = "other", .value = value }} });
     }
     try t.expect(try db.executor.pauseWorker("primary"));
     defer db.executor.resumeWorker("primary");
     try db.batch(.{ .sync_level = .write, .writes = &.{
-        .{ .key = "visible", .value = "{\"source_id\":\"other\",\"body\":\"changed\"}" },
+        .{ .key = "visible", .value = "{\"source_id\":\"other\",\"body\":\"changed\",\"title\":\"changed\"}" },
     } });
-    try db.executor.waitForIndexes(idle_end + 1, &.{"rank"});
-    var pinned = try db.captureRankedStatement(a, req, null);
-    defer pinned.deinit();
-    try t.expect(pinned.reader.revision <= idle_end);
-    try t.expect(idle_end + 1 - pinned.reader.revision <= types.max_statement_lag);
-    var result = try db.search(a, req);
-    defer result.deinit();
-    try t.expectEqual(@as(?u64, idle_end + 1), result.target_revision);
-    try t.expectEqual(1, result.hits.len);
-    try t.expectEqualStrings("visible", result.hits[0].id);
+    try db.executor.waitForIndexes(idle_end + 1, &.{ "rank", "cold" });
+    // Only "rank" had a query during setup. Both fields must have a cut
+    // before admission, even on the very first "cold" request.
+    const primary_id = db.core.textIndexEntry("primary").?.instance_id;
+    for ([_][]const u8{ "cold", "rank" }) |field| {
+        const owner = db.core.textIndexEntry(field).?;
+        const pair = owner.acquireScopedCuts(primary_id) orelse return error.MissingScopedCut;
+        for (pair) |cut| cut.release();
+        var lists = [_]types.NamedFullTextQuery{req.full_text_queries[0]};
+        lists[0].index_name = field;
+        var query = req;
+        query.full_text_queries = &lists;
+        var pinned = try db.captureRankedStatement(a, query, null);
+        defer pinned.deinit();
+        try t.expect(pinned.reader.revision <= idle_end);
+        try t.expect(idle_end + 1 - pinned.reader.revision <= types.max_statement_lag);
+        var result = try db.search(a, query);
+        defer result.deinit();
+        try t.expectEqual(@as(?u64, idle_end + 1), result.target_revision);
+        try t.expectEqual(1, result.hits.len);
+        try t.expectEqualStrings("visible", result.hits[0].id);
+    }
+}
+
+test "published text query pins the routed primary scope only for an unambiguous catalog" {
+    const t = std.testing;
+    var tmp = try TestDirectory.init("scoped-policy");
+    defer tmp.cleanup();
+    var db = try DB.open(t.allocator, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addIndex(.{ .name = "primary-a", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "primary-b", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "doc", .value = "{\"body\":\"first\"}" },
+    } });
+    try t.expectEqual(@as(u64, 0), db.core.textIndexEntry("rank").?.scope_primary.load(.acquire));
+
+    // The catalog generation changes. A previously ambiguous plan must
+    // seed the surviving pair, without a query to register it.
+    try t.expect(try db.deleteIndex("primary-b"));
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "doc", .value = "{\"body\":\"second\"}" },
+    } });
+    const primary = db.core.textIndexEntry("primary-a").?;
+    const rank = db.core.textIndexEntry("rank").?;
+    try t.expectEqual(primary.instance_id, rank.scope_primary.load(.acquire));
+    try t.expectEqual(@as(u64, 2), rank.scope_requested.load(.acquire));
+
+    // Request a different primary, without publishing it. Removing that
+    // primary clears the hint but does not own the still-readable pair.
+    const original_id = primary.instance_id;
+    try db.addIndex(.{ .name = "candidate", .kind = .full_text, .config_json = "{}" });
+    const deadline = platform_time.monotonicNs() +| 3 * std.time.ns_per_s;
+    const owner = db.core.textIndexEntry("rank").?;
+    while (true) {
+        if (owner.acquireScopedCuts(original_id)) |pair| {
+            for (pair) |cut| cut.release();
+            break;
+        }
+        if (platform_time.monotonicNs() >= deadline) return error.MissingScopedPublication;
+        sleepNs(std.time.ns_per_ms);
+    }
+    owner.requestScope(db.core.textIndexEntry("candidate").?, 3);
+    try t.expect(try db.deleteIndex("candidate"));
+    try t.expectEqual(@as(u64, 0), db.core.textIndexEntry("rank").?.scope_primary.load(.acquire));
+    try t.expect(try db.deleteIndex("primary-a"));
+    if (db.core.textIndexEntry("rank").?.acquireScopedCuts(original_id)) |pair| {
+        defer for (pair) |cut| cut.release();
+        return error.StaleScopedPublication;
+    }
 }
 
 test "published text query pins the routed primary scope across live replacement" {
@@ -167456,15 +167627,27 @@ test "published text query pins the routed primary scope before ranking direct f
     try t.expectError(error.CatalogGenerationChanged, retained.expandShardWinner(a, &wrong, &.{stats}));
     wrong.doc_ordinal = try doc_identity.lookupLiveOrdinalTxn(a, &retained.reader.txn, wrong.id);
     try t.expectError(error.CatalogGenerationChanged, retained.expandShardWinner(a, &wrong, &.{stats}));
+    var aligning: ?DB.RankedStatement = null;
+    defer if (aligning) |*pin| pin.deinit();
     {
         // The ranker sees the replacement first. The predicate must still
         // describe the version used for scoring and for snippet expansion.
         try t.expect(try db.executor.pauseWorker("primary"));
         defer db.executor.resumeWorker("primary");
         try db.batch(.{ .sync_level = .write, .writes = &.{
-            .{ .key = "visible", .value = "{\"source_id\":\"elsewhere\",\"doc_type\":\"source_item\",\"content\":{\"text\":\"newer private text\"}}" },
+            .{ .key = "visible", .value = "{\"source_id\":\"elsewhere\",\"doc_type\":\"source_item\",\"content\":{\"text\":\"needle in newer private text\"}}" },
         } });
         try db.executor.waitForIndexes(2, &.{"rank"});
+        // An overlapping physical fence needs exactly revision 2. It
+        // cannot admit revision 1 or follow the next writer to revision 3.
+        {
+            var fence = try acquireFixtureStatementFence(&db);
+            defer fence.release();
+            aligning = try db.captureRankedStatementAtFence(a, routed, &fence);
+        }
+        try t.expect(aligning.?.canAlign());
+        try t.expect(!try aligning.?.alignReserved());
+        try t.expectEqual(1, aligning.?.revision());
         var lagged = try db.search(a, routed);
         defer lagged.deinit();
         try t.expectEqual(@as(?u64, 1), lagged.read_revision);
@@ -167510,6 +167693,8 @@ test "published text query pins the routed primary scope before ranking direct f
     defer current.deinit();
     try t.expectEqual(@as(?u64, 2), current.read_revision);
     try t.expectEqual(0, current.hits.len);
+    var reversed: ?DB.RankedStatement = null;
+    defer if (reversed) |*pin| pin.deinit();
     {
         // Reverse the order. The new membership cannot make a revision-2
         // scorer return a hit with the revision-3 text.
@@ -167530,7 +167715,15 @@ test "published text query pins the routed primary scope before ranking direct f
         try t.expectEqual(@as(?u64, 3), other_field.read_revision);
         try t.expectEqual(1, other_field.hits.len);
         var still_pinned = try db.captureRankedStatement(a, routed, null);
+        try t.expect(still_pinned.reader.parent_reservation == null);
         still_pinned.deinit();
+        {
+            var fence = try acquireFixtureStatementFence(&db);
+            defer fence.release();
+            reversed = try db.captureRankedStatementAtFence(a, routed, &fence);
+        }
+        try t.expect(reversed.?.canAlign());
+        try t.expect(!try reversed.?.alignReserved());
         var lagged = try db.search(a, routed);
         defer lagged.deinit();
         try t.expectEqual(@as(?u64, 2), lagged.read_revision);
@@ -167542,6 +167735,22 @@ test "published text query pins the routed primary scope before ranking direct f
     defer latest.deinit();
     try t.expectEqual(@as(?u64, 3), latest.read_revision);
     try t.expectEqual(1, latest.hits.len);
+
+    // Both revisions contain the same search term. Only the document
+    // predicate at revision 2 excludes the row. The original revision-1
+    // winner below must also remain independently expandable.
+    for ([_]*DB.RankedStatement{ &aligning.?, &reversed.? }, 2..) |pin, revision| {
+        try t.expect(try pin.alignReserved());
+        try t.expectEqual(@as(u64, revision), pin.revision());
+        try t.expect(pin.reader.reservation == null and pin.reader.parent_reservation == null);
+        try t.expect(!try pin.alignReserved());
+        const counts = try pin.componentStats(a, 0);
+        defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, counts);
+        var result = try pin.searchShard(a, &.{counts});
+        defer result.result.deinit();
+        try t.expectEqual(revision - 2, result.result.hits.len);
+        try pin.validateDelivery(a);
+    }
     try t.expectEqualStrings("{\"content\":{\"text\":\"needle returned\"}}", latest.hits[0].chunk_hits[0].stored_data.?);
     try retained.expandShardWinner(a, winner, &.{stats});
     try t.expectEqual(1, winner.chunk_hits.len);
