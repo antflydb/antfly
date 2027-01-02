@@ -32478,7 +32478,12 @@ RSS of the hold 4.2 GB.
 ### Not done
 
 - The Qwen4-35B-A3B NVFP4 head end to end (64 conversations, batch 64, 100
-  steps, base 0f747c1fb5 against this head) has no result yet. Qwen4 needs a
+  steps, base 0f747c1fb5 against head 63dacff491) ran in round 5: the base
+  (direct) arm trained (step 1 NLL 3.6524, step 100 0.0703, 9.3 s wall; one
+  step 5.1 s), and the planned head failed both the 100-step and the 1-step
+  run after 3.6 s with `PlanDiverged`, right after reusing the captured
+  features, so there is no parity or timing for Qwen4 (see "S2 round 5").
+  The Gemma 4 arms of the same report are the table above. Qwen4 needs a
   model root with `tokenizer.json` at the top: the release keeps it in
   `tokenizer-compat/`, and the trainer rejects symlinks outside the root
   (hard links work). The first capture then failed in 5 s with
@@ -32809,6 +32814,7 @@ is an inference-plan failure, present on base, and was not investigated.
 | `plan-tests` (CUDA) | 145 passed, 28 skipped, 0 failed |
 | `frozen-head-training-tests` (CUDA) | 30 passed, 1 skipped (opt-in timing) |
 | `inkling2-backward-readout-tests` on the Inkling 2 Mini checkpoint (CUDA) | 20 passed, peak RSS 19.5 GB |
+| Metal (stinkbug, `-Dtest-architectures=gpt,gliner,modern_bert`), filters `plan compute runs a`, `plan compute represents the training`, `plan compute calls between`, `plan compute signatures`, `resident training`, `training AdamW`, `seeded`, `laya`, `boundary native trainer`, `Decider readout` | 207 passed, 41 skipped (CUDA-only or opt-in), 0 failed; before the `abandon` fix the five `boundary native trainer resident Metal` tests failed |
 | Full CUDA test binary, filters `QAT`, `CUDA LoRA checkpoint`, `lora state`, `seeded`, `resident training`, `training AdamW`, `plan compute`, `gliner2`, `boundary training`, `Decider` | 411 passed, 33 skipped, 1 failed: "Decider CUDA shared projection staging matches independent projections" (the inference projection kernel, `ops/cuda/families/qwen35/decider/compute.zig`; no plan, not touched here, not checked on base) |
 | "plan compute calls between forwards follow no guide", "plan compute represents the training optimizer entries" (now also the resident, download and loss-gradient entries) | pass |
 | Metal filters `plan compute runs a`, `plan compute represents the training`, `plan compute calls between`, `resident training`, `training AdamW`, `seeded`, `laya` (stinkbug, `-Dtest-architectures=gliner`) | 188 passed, 36 skipped (CUDA-only) |
@@ -33287,3 +33293,234 @@ one command buffer at the same time (inferred from the assertion).
   was corrected; the corrected test passed in the Metal run above.
 - After merging `plan-followups`: `zig build check -Dstrip=true`, plain and
   `-Dcuda=true`, on macOS, and the Metal artifacts regenerated.
+## Training on plans, S2 round 5: the plan's per-call cost, 2027-01-02
+
+Round 4 left the Decider readout update about 70 us slower planned than
+direct (0.18 to 0.25 ms, ReleaseFast), GLiNER 2.5 untimed and Laya off the
+plan, so no seeded trainer defaulted to its plan. This round measured where
+a planned step's host time goes, cut it in the plan itself, and made the
+plan the default for the Decider and GLiNER 2.5 trainers.
+
+### Measurements added
+
+All alternate their arms and print medians.
+
+- `plan compute overhead of a small training-shaped step`
+  (`ANTFLY_PLAN_OVERHEAD_BENCH=1`, in plan-tests): 11 tiny native calls
+  and 4 host reads a step, the native backend against a plan over it.
+- `Decider readout update timing planned vs direct`
+  (`ANTFLY_PLAN_TRAIN_TIMING=1`): the readout update at the real run's shape
+  (hidden 2560, 4 options, batch 8), 200 updates an arm, CUDA or Metal.
+- `boundary training job small timing planned vs direct`
+  (`ANTFLY_GLINER25_TRAINING_TIMING_MODEL_DIR`): the published small heads
+  and full jobs at two lengths; the difference over the extra microbatches
+  is the step time without loading and export.
+- `laya training planned Metal job matches the direct Metal job`
+  (`ANTFLY_LAYA_REFERENCE`): the same for Laya on Metal.
+- `ANTFLY_INFERENCE_PLAN_STATS=1` also times eager calls and effects;
+  `plan/root.zig` `printProfile` prints the profile per forward (test
+  runners drop `std.log.info`), and a planned boundary training owner prints
+  it at teardown. `install-train-gliner25` builds that trainer alone.
+
+### Where the time went
+
+The planned readout update's profile before this round (CUDA, Debug test
+binary, per update): record 60.7 us for 21 calls, flush bookkeeping about
+9 us (schedule check, rewrite match, releases after each node), eager calls
+1.8 us; 0 of 200 forwards guided. The causes were all in the plan:
+
+- Every forward parted from its recording. A small upload's bytes (the
+  128-byte cotangent) enter its call signature, and the transaction's
+  replacement weights, moments and accumulators were named by handle id,
+  which grows every step. An unguided forward stores its trace again.
+- `hashPlain` fed a compound value leaf by leaf: a resident instruction's
+  five shapes of eight dims cost about 60 small Wyhash updates a call.
+- A deferred call copied its request for translation even when nothing in
+  it is a tensor or control (a resident instruction never has one).
+- Every result handle was a heap allocation, freed with its tensor.
+- Host data over 256 bytes was hashed for relaunch keys also in plans
+  without frames, and every deferred upload copied its host data into the
+  segment arena: 80 KB a Decider update, and all 295 MB of a GLiNER job's
+  frozen weights, which overran the job's 128 MiB host-metadata budget on
+  the published small model (`declared_limit requested_bytes=294945960`).
+- A GLiNER step has about 500 segments; the plan kept 64 compiled schedules
+  by ordinal, so it compiled about 60 a step (1,444 in 24 steps).
+
+### Change
+
+- `hashPlain` gathers a compound value's bytes (`writePlain`, bounded by
+  `plainBound`) into one update; arrays of integers, enums and floats go in
+  as one slice. The byte stream, and so every signature, is unchanged (test
+  "plan compute signatures hash a compound plain value in one update to the
+  same value as leaf by leaf"), so recorded plans stay valid. A plain
+  struct operand is walked field by field only in a forward with step
+  values.
+- A request with nothing to translate (`requestTranslates`) runs with its
+  stored copy.
+- Freed handles are reused (up to 1024 kept).
+- `PlanCompute.beginHostInputs`: a forward whose calls repeat while its
+  host data changes; slices enter signatures by length only.
+- `Options.earlier_by_order`: a tensor an earlier forward made is named by
+  the order this forward first reads it. A plan with it never relaunches a
+  segment (two forwards may read different tensors under one name).
+- Host data is hashed for relaunch keys only with `frames`, and a plan
+  without frames runs an upload of more than 64 KiB at once
+  (`max_deferred_host_bytes`) instead of copying it.
+- `max_schedules` 64 to 1024.
+- A call that fails inside a segment is named in a warning (callers such as
+  the interpreter's shape queries take a fallback that hid it), and an
+  unavailable operand is named with its handle state.
+- Decider: the readout trainer and the adapter trainer run every batch
+  through `decider_adapters.Planned` (`beginHostInputs`,
+  `earlier_by_order`). A `Step` without a plan remains only as the parity
+  tests' reference.
+- GLiNER 2.5: `Execution.onPlan` maps `resident_*` to `planned_*`, and the
+  boundary trainer applies it to every device job, so `resident_cuda` and
+  `resident_metal` jobs run each step on a plan and the direct resident
+  route is gone. The owner's plan takes both options.
+- Laya: `Options.resident_batch_frames` opens each segment's frame as the
+  backend's resident training batch (`residentTrainingBeginBatch`), where
+  resident entries run; the boundary training owner takes it with
+  `Limits.plan_frames`. Laya's step and prediction are each one plan
+  forward, open no frames of their own on a plan, and the job takes
+  `planned: true` (Metal); `ANTFLY_LAYA_TRAIN_UNFRAMED` unframes the plan
+  too. The direct route stays the default (below).
+
+### Verification and timing
+
+Every planned arm below is the same backend entries recorded by a
+`PlanCompute` (plan); the direct arm issues them on the backend (non-plan).
+
+Decider readout end to end, glowworm GB10, ReleaseFast `train-decider`,
+pplx-decider-flash-v1.2, 48 synthetic records (96 decisions), batch 8,
+learning rate 1e-3, one exclusive GPU hold, quiet GPU before each arm. Base
+is 6883c78c24 (direct, the round 4 default); head is this branch (plan).
+Update time is `decider_training_timing`'s bracket of the update loop.
+
+| Updates | Path | update loop, rep 1 / rep 2 | `readout.safetensors` | step NLLs, final train NLL |
+|---|---|---|---|---|
+| 36 | base, direct | 6.00 / 5.97 ms | b0f863e7c3eefe4a | 0.44304 |
+| 36 | head, plan | 7.40 / 6.37 ms | identical | identical |
+| 180 | base, direct | 29.82 / 30.22 ms | 5b3e38e151252c47 | 0.16992 |
+| 180 | head, plan | 31.33 / 31.28 ms | identical | identical |
+
+The marginal update (the 144 updates between the two lengths) is
+0.1669 ms direct and 0.1731 ms planned: +6 us (+3.7%), down from +70 us
+in round 4. An intermediate head (before gathered hashing, the 64 KiB
+eager upload and `earlier_by_order`) measured 31.63 / 31.45 ms for 180
+updates. Process wall (8.0-8.8 s, 2.7 s of it feature extraction) is the
+same in both arms.
+
+| Readout update, 200 updates (test binary, Debug) | direct | plan | plan profile per update |
+|---|---|---|---|
+| CUDA (glowworm), round 4 code | 511 / 513 us | 601 / 603 us | record 60.7 us, guided 0/200 |
+| CUDA, first cuts (array hashing, handle reuse, host inputs) | 520 / 521 us | 596 / 597 us | record 48.8 us, guided 0/200 |
+| CUDA, this branch at 1aff4168a7 | 517 / 515 us | 583 / 582 us | record 43.9 us for 20 calls, guided 198/200 |
+| Metal (stinkbug M4 Max), round 4 code | 1,798.5 us | 1,855.8 us | |
+| Metal, this branch at 1aff4168a7 | 1,869.7 us | 1,886.2 us | record 24.5 us for 15 calls, guided 198/200 |
+
+CPU benchmark (native, Debug, glowworm): plan overhead 13.4 to 9.2 us a
+step (record 9.7 to 5.9 us; guided 0 to 8,999 of 9,000 forwards).
+
+GLiNER 2.5, published small model (the job fixture's 2 examples), batch 1,
+accumulation 2, glowworm, ReleaseFast `train-gliner25` at 73f03fe36d, the
+same binary run as `resident_cuda` (direct, before this round removed it)
+and `planned_cuda`, one exclusive hold, quiet GPU before each arm:
+
+| Job | Epochs | direct wall, rep 1 / 2 | plan wall, rep 1 / 2 | final state |
+|---|---|---|---|---|
+| heads | 2 | 3.506 / 3.233 s | 3.304 / 3.246 s | identical (581c7ff109cc550e) |
+| heads | 12 | 3.759 / 3.738 s | 3.780 / 3.746 s | identical (656ce3dd713f4655) |
+| full | 2 | 7.655 / 7.777 s | 7.824 / 7.811 s | identical (5a916c92c4000017) |
+| full | 12 | 9.449 / 9.558 s | 9.550 / 9.656 s | identical (639dc7a8d57f809b) |
+
+A full-model microbatch (20 extra) costs 89.4 ms direct and 89.3 ms planned
+(89.7 / 89.1 against 86.3 / 92.2); heads microbatches are too short to
+separate from load noise (12.7 / 25.3 ms direct, 23.8 / 25.0 ms planned).
+The planned full step's profile (profiling on, per step of 95 ms): 8,522
+nodes, 502 segments, 1,662 eager calls, record 2.7 ms, flush bookkeeping
+2.4 ms, 60 schedule compilations; the cache change removes the last.
+
+The same jobs in the Debug test binary at 1aff4168a7 (`boundary training
+job small timing planned vs direct`, 4 to 24 microbatches on CUDA, 4 to 16
+on Metal) end in the same states as the ReleaseFast runs, and show what the
+plan's bookkeeping costs when host code is slow:
+
+| Job, Debug | Backend | direct, ms a microbatch | plan, ms a microbatch |
+|---|---|---|---|
+| heads | CUDA (glowworm) | 140.6 | 155.6 |
+| full | CUDA | 301.4 | 340.0 |
+| heads | Metal (stinkbug) | 111.6 | 135.7 |
+| full | Metal | 242.7 | 281.1 |
+
+In ReleaseFast the CUDA arms are within noise of each other (above); Metal
+was not measured in ReleaseFast (below).
+
+Fixes found on the way, all generic:
+
+- `PlanCompute.abandon` discarded every pending node, including calls made
+  before the forward began. A planned GLiNER trainer whose first step was
+  cancelled lost its startup uploads (recorded between forwards, not yet
+  flushed) and failed the next step with `PlanValueUnavailable` (five
+  `boundary native trainer resident Metal` tests, once device jobs always
+  ran on a plan). `abandon` now runs those calls and discards only the
+  forward's own; test "plan compute abandon runs the calls made before the
+  forward began".
+- Laya on a plan failed its first training step with
+  `PlanValueUnavailable`, framed and unframed alike. The interpreter's
+  `softmaxConsume` answered at a shape in the prediction forwards, so the
+  plan deferred it in the step as if it would answer; it declined there
+  (a consume entry answers by tensor state), the forward diverged inside a
+  shape query whose caller took its fallback, and the never-produced
+  softmax result was read next. `Options.ask_optional` asks optional
+  entries at every call; Laya's owner sets it (`Limits.plan_ask_optional`).
+
+Validation on f2503f5e36 (glowworm unless noted):
+
+| Check | Result |
+|---|---|
+| `zig build check -Dstrip=true`, with and without `-Dcuda=true` | pass |
+| `scripts/check_pruned_builds.sh --jobs 2` | 68 builds, 0 failed |
+| `plan-tests` (CUDA) | 147 passed, 29 skipped, 0 failed |
+| `frozen-head-training-tests` (CUDA) | 30 passed, 1 skipped (opt-in timing) |
+| `inkling2-backward-readout-tests` on Inkling 2 Mini (CUDA) | 20 passed (a first run lost one test to `CUDA_ERROR_OUT_OF_MEMORY` at context creation with other jobs on the GPU), peak RSS 18.3 GB |
+| Metal (stinkbug, `-Dtest-architectures=gpt,gliner,modern_bert`), filters `plan compute runs a`, `plan compute represents the training`, `plan compute calls between`, `plan compute signatures`, `resident training`, `training AdamW`, `seeded`, `laya`, `boundary native trainer`, `Decider readout` | 207 passed, 41 skipped (CUDA-only or opt-in), 0 failed; before the `abandon` fix the five `boundary native trainer resident Metal` tests failed |
+| Full CUDA test binary, filters `QAT`, `CUDA LoRA checkpoint`, `lora state`, `seeded`, `resident training`, `training AdamW`, `plan compute`, `gliner2`, `boundary training`, `Decider` | 413 passed, 36 skipped, 1 failed: "Decider CUDA shared projection staging matches independent projections", the same inference-kernel failure as round 4 |
+
+### Qwen4 NVFP4 end to end (round 4's queued run)
+
+Collected this round (glowworm, base 0f747c1fb5 direct against head
+63dacff491 planned, 64 conversations, batch 64): the base arm trained 100
+steps (NLL 3.6524 to 0.0703, 9.3 s; one step 5.1 s); the planned head failed
+both runs after 3.6 s with `PlanDiverged`, just after reusing the captured
+features. The frozen-head trainer never reruns a forward, and a plan
+reports a declined frame, or a deferred `trainingGemmF32` write the backend
+declined, as `PlanDiverged`; which one happened was not determined (Qwen4
+GPU runs are deferred on glowworm). The Gemma 4 E2B arms of the same report
+(table in "S1 follow-ups") are bit-identical.
+
+### Not done
+
+- The planned Decider update is still about 6 us (3.7%) slower than the
+  direct one in ReleaseFast: the plan's recording (signature, operand copy,
+  node) and per-segment bookkeeping for 20 calls and 4 host reads. Whole
+  runs take the same wall time. Relaunching the step as frames would hide
+  it, but the step still reads logits and the transaction's checks on the
+  host mid-step (the S1 device-stepped AdamW would remove the latter).
+- GLiNER 2.5 ReleaseFast on Metal was not measured, only the Debug Metal
+  arms above: `install-train-gliner25` is registered with the CUDA training
+  commands, so a macOS build has no such step (the queued stinkbug build
+  stopped there). The Metal default follows the CUDA ReleaseFast result.
+- Laya stays on the direct Metal route by default (`planned: false`). With
+  `ask_optional` its planned step gets through the forward and backward and
+  then fails at the gradients' hand-over (segment 397, framed and unframed):
+  `residentTrainingPrimitive(.adopt_f32)` refuses a gradient the
+  interpreter left host-backed (`ResidentTrainingRequiresDeviceTensor`).
+  Called directly, the step catches that error and uploads the values
+  instead; on a plan the adoption is deferred, so the error surfaces at the
+  next flush where no fallback exists. The fix is an adoption entry that
+  takes a host-backed tensor itself (the backend uploads it), so nothing
+  has to be decided at call time; no Laya parity or timing yet.
+- The Decider LoRA end to end (`PlanDiverged` in the frozen backbone's
+  feature forward) belongs to the inference plan work, not this round.
+- M1 (Qwen4/Gemma 4 heads from planned features) was not started.

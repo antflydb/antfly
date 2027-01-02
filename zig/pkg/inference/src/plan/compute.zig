@@ -255,7 +255,10 @@ const max_host_hash_bytes = 1 << 16;
 /// A relaunchable frame whose host data changed this often under one place
 /// in its forward is recorded each time instead.
 const max_static_key_changes = 3;
-const max_schedules = 64;
+/// Compiled segment schedules a plan keeps, one per segment ordinal modulo
+/// this. A GLiNER 2.5 step has about 500 segments; at 64 its ordinals shared
+/// slots and it compiled about 60 schedules a step.
+const max_schedules = 1024;
 
 const StaticKey = struct { last: u64, changes: u8 = 0 };
 
@@ -499,6 +502,9 @@ pub const Stats = struct {
     /// running nodes (backend calls included), and freeing their tensors
     /// on the wrapped backend.
     record_ns: u64 = 0,
+    /// Host time of calls run at once (`eager`): translating operands and
+    /// wrapping the result, without the flush before it and the backend call.
+    eager_ns: u64 = 0,
     exec_ns: u64 = 0,
     free_ns: u64 = 0,
     /// Relaunching recorded frames, and opening frames to record.
@@ -647,6 +653,13 @@ pub const Options = struct {
     /// a request loads) then reads the same calls each time, so one recorded
     /// plan guides them all and its frames can relaunch.
     foreign_by_order: bool = false,
+    /// Name a plan tensor made by an earlier forward by the order this
+    /// forward first reads it, not by its id. A training step replaces its
+    /// weights, moments and accumulators every step; by id each step's calls
+    /// differ from the last and no recording guides them. Segments of such
+    /// a plan never relaunch (two forwards may read different tensors under
+    /// one name).
+    earlier_by_order: bool = false,
     /// Defer an optional entry nothing has answered yet as if it will answer
     /// (instead of ending the segment to ask it), and plan the device memory
     /// of a key's first forward. The first forward then makes the calls and
@@ -690,6 +703,21 @@ pub const Options = struct {
     /// activations go back to the backend's own allocator after it instead
     /// of staying in an arena sized to its peak.
     device_arena: bool = true,
+    /// Ask every optional entry when it is called instead of deferring it on
+    /// a recorded or learned answer. For callers that cannot rerun a forward
+    /// and whose optional entries answer by tensor state, not shape: a
+    /// consume entry (`softmaxConsume`) that answered at a shape in one
+    /// forward may decline in the next, and the wrong guess surfaced as
+    /// `PlanDiverged` inside Laya's interpreter, which took its fallback and
+    /// later read the never-produced result.
+    ask_optional: bool = false,
+    /// With `frames`: open each segment's frame as the wrapped backend's
+    /// resident training batch (`residentTrainingBeginBatch`, committed with
+    /// `residentTrainingEndBatch`) instead of a command frame with a shared
+    /// compute scope. A training step's resident entries refuse any frame
+    /// they do not own; inside their own batch they run, so a step recorded
+    /// on Metal encodes its forward and backward into one frame each.
+    resident_batch_frames: bool = false,
 };
 
 const plan_magic = "ANTPLAN\x00";
@@ -750,6 +778,14 @@ pub const PlanCompute = struct {
     next_id: u64 = 1,
     epoch_base: u64 = 1,
     nodes: std.ArrayList(*Node) = .empty,
+    /// Freed handles kept for reuse (`destroyHandle`).
+    spare_handles: std.ArrayList(*Handle) = .empty,
+    /// Pending nodes recorded before the current forward began
+    /// (`abandon` runs them rather than discarding them).
+    forward_nodes_start: usize = 0,
+    /// This forward's read order of tensors earlier forwards made
+    /// (`Options.earlier_by_order`), by handle id.
+    earlier_order: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// Owns pending nodes and their argument copies; reset per segment.
     arena: std.heap.ArenaAllocator,
     scratch: std.heap.ArenaAllocator,
@@ -850,6 +886,9 @@ pub const PlanCompute = struct {
     temporaries_open: bool = false,
     /// The open frame is the backend's `regions.plan_segment`.
     segment_submission: bool = false,
+    /// The open frame is the backend's resident training batch
+    /// (`Options.resident_batch_frames`).
+    resident_frame: bool = false,
     /// The open command frame holds a compute scope for its whole length.
     frame_scope: bool = false,
     /// The forward's own calls take the parallel row kernels its frames
@@ -967,6 +1006,9 @@ pub const PlanCompute = struct {
         while (foreign_it.next()) |handle| self.destroyHandle(handle.*);
         self.foreign.deinit(allocator);
         self.foreign_roles.deinit(allocator);
+        for (self.spare_handles.items) |handle| allocator.destroy(handle);
+        self.spare_handles.deinit(allocator);
+        self.earlier_order.deinit(allocator);
         self.trace.deinit(allocator);
         self.guide_copy.deinit(allocator);
         self.nodes.deinit(allocator);
@@ -1170,6 +1212,16 @@ pub const PlanCompute = struct {
         self.band = .of(dynamic.len);
     }
 
+    /// `begin` for a forward whose calls stay the same while its host data
+    /// (uploaded rows, a cotangent the host computed) changes every time,
+    /// as a training step's does: slices enter call signatures by length
+    /// only, so one recording guides every step instead of each step
+    /// parting from it at its first small upload.
+    pub fn beginHostInputs(self: *PlanCompute, key: u64) void {
+        self.begin(key);
+        self.host_inputs = true;
+    }
+
     /// The row band of the forward just begun, where its extent is not
     /// the one the `begin` form derives.
     pub fn setBand(self: *PlanCompute, band: RowBand) void {
@@ -1314,6 +1366,8 @@ pub const PlanCompute = struct {
     /// call: its hash goes into the key of a frame that may be relaunched
     /// (`staticKey`), and data too long to hash keeps the call out of one.
     fn noteHostData(self: *PlanCompute, bytes: []const u8) void {
+        // Only a relaunched frame reads these (`staticKey`).
+        if (!self.options.frames) return;
         if (!self.host_inputs and bytes.len <= 256) return;
         if (bytes.len > max_host_hash_bytes) {
             self.sig_opaque = true;
@@ -1339,6 +1393,8 @@ pub const PlanCompute = struct {
             if (self.guide != null and self.replayRegions() and !self.replay_programs.contains(request.key)) self.startReplayRecorder();
         }
         self.epoch_base = self.next_id;
+        self.earlier_order.clearRetainingCapacity();
+        self.forward_nodes_start = self.nodes.items.len;
         self.segment_ordinal = 0;
         self.frame_declined = false;
         // A backend that plans device allocations frames only forwards that
@@ -1420,13 +1476,23 @@ pub const PlanCompute = struct {
         defer self.dropGuide();
         self.replayBreak("the forward failed");
         if (self.carried_frame) self.cancelFrame();
-        for (self.nodes.items) |node| self.discard(node);
-        self.nodes.clearRetainingCapacity();
-        _ = self.arena.reset(.retain_capacity);
+        // Calls made before the forward began (a trainer's uploads between
+        // steps, its frozen weights at startup) belong to the caller, not to
+        // the failed forward: they still run. Discarding them left their
+        // results without tensors, and the next step failed on the first.
+        const before = if (self.key != null) @min(self.forward_nodes_start, self.nodes.items.len) else 0;
+        for (self.nodes.items[before..]) |node| self.discard(node);
+        self.nodes.shrinkRetainingCapacity(before);
         self.deferred_error = null;
         if (self.key != null) self.endArenas(false);
         self.endTemporaries();
         self.key = null;
+        if (before == 0) {
+            _ = self.arena.reset(.retain_capacity);
+            return;
+        }
+        self.flush_cause = "abandon";
+        self.flush() catch {};
     }
 
     fn endTemporaries(self: *PlanCompute) void {
@@ -2408,6 +2474,9 @@ pub const PlanCompute = struct {
                 continue;
             }
             if (!fused) self.runNode(node) catch |err| {
+                // The caller sees only the error of the call that flushed,
+                // and may take a fallback that hides it.
+                if (err != error.PlanDiverged) std.log.warn("plan: {s} failed in segment {d}: {s}", .{ @tagName(node.op), ordinal, @errorName(err) });
                 failure = err;
                 self.discard(node);
                 continue;
@@ -2500,6 +2569,7 @@ pub const PlanCompute = struct {
     /// a decode step; uploads, which run before the frame, may take
     /// anything. A rewrite runs the same way each time its calls do.
     fn segmentStatic(self: *PlanCompute, nodes: []*Node) bool {
+        if (self.options.earlier_by_order) return false;
         if (self.guide == null or !self.guide_ok) {
             if (relaunchDiagEnabled() and self.relaunch_diag_logged < 8) {
                 self.relaunch_diag_logged += 1;
@@ -2715,6 +2785,10 @@ pub const PlanCompute = struct {
             return self.segment_submission;
         }
         if (self.inner.decoderRuntimeHasActiveFrame()) return false;
+        if (self.options.resident_batch_frames) {
+            self.resident_frame = self.inner.residentTrainingBeginBatch() catch false;
+            return self.resident_frame;
+        }
         if (!(self.inner.decoderRuntimeBeginFrame() catch false)) return false;
         // One compute scope for the frame: calls that would each open and
         // close their own pass share it.
@@ -2741,6 +2815,10 @@ pub const PlanCompute = struct {
     }
 
     fn submitFrame(self: *PlanCompute, outputs: ?[]const CT) !void {
+        if (self.resident_frame) {
+            self.resident_frame = false;
+            return self.inner.residentTrainingEndBatch(true);
+        }
         if (self.segment_submission) {
             self.segment_submission = false;
             if (self.inner.vtable.regions.plan_segment.submit) |submit| try submit(self.inner.ptr, outputs);
@@ -2816,6 +2894,11 @@ pub const PlanCompute = struct {
 
     fn cancelFrame(self: *PlanCompute) void {
         self.carried_frame = false;
+        if (self.resident_frame) {
+            self.resident_frame = false;
+            self.inner.residentTrainingEndBatch(false) catch {};
+            return;
+        }
         if (self.segment_submission) {
             self.segment_submission = false;
             if (self.inner.vtable.regions.plan_segment.cancel) |cancel| cancel(self.inner.ptr) catch {};
@@ -3295,7 +3378,7 @@ pub const PlanCompute = struct {
     }
 
     fn newHandle(self: *PlanCompute) !*Handle {
-        const handle = try self.allocator.create(Handle);
+        const handle = self.spare_handles.pop() orelse try self.allocator.create(Handle);
         handle.* = .{ .id = self.next_id };
         self.next_id += 1;
         return handle;
@@ -3322,8 +3405,16 @@ pub const PlanCompute = struct {
 
     fn destroyHandle(self: *PlanCompute, handle: *Handle) void {
         handle.magic = 0;
+        // Kept for the next call's result: a step makes and frees the same
+        // few dozen handles every time.
+        if (self.spare_handles.items.len < max_spare_handles) {
+            self.spare_handles.append(self.allocator, handle) catch return self.allocator.destroy(handle);
+            return;
+        }
         self.allocator.destroy(handle);
     }
+
+    const max_spare_handles = 1024;
 
     /// The handle of an operand: the plan's own, or, with `adopt_foreign`,
     /// one standing for a tensor of the wrapped backend.
@@ -3352,6 +3443,17 @@ pub const PlanCompute = struct {
         const handle: *Handle = @ptrCast(@alignCast(tensor));
         if (handle.magic != handle_magic) return error.PlanForeignTensor;
         return handle;
+    }
+
+    /// `localId`, or with `earlier_by_order` the read order of a tensor an
+    /// earlier forward made.
+    fn signatureId(self: *PlanCompute, handle: *const Handle) u64 {
+        if (self.options.earlier_by_order and self.key != null and handle.id < self.epoch_base and !handle.persistent and !handle.fixed_identity) {
+            const entry = self.earlier_order.getOrPut(self.allocator, handle.id) catch return handle.id;
+            if (!entry.found_existing) entry.value_ptr.* = self.earlier_order.count() - 1;
+            return @as(u64, entry.value_ptr.*) | (@as(u64, 1) << 61);
+        }
+        return self.localId(handle);
     }
 
     /// A stable name for a tensor inside one forward's call signature.
@@ -3688,6 +3790,20 @@ fn mapFields(comptime S: type, value: S, context: anytype, comptime map: anytype
 /// A request struct passed by const pointer whose fields are themselves
 /// tensors, plain values or slices of plain values. It is copied when the
 /// call is deferred, so the caller's struct need not outlive the call.
+/// Whether `translateOperand` changes anything in a request: a field that
+/// holds a tensor or a control, or needs translating itself.
+fn requestTranslates(comptime T: type) bool {
+    const S = @typeInfo(T).pointer.child;
+    for (@typeInfo(S).@"struct".field_types) |field_type| {
+        if (field_type == ComputeBackend.ResidualOperation or field_type == ops.AttentionContext or field_type == *const ops.SegmentAttentionGrouped) return true;
+        switch (paramKind(field_type)) {
+            .plain, .slice, .opt_slice, .host_out, .passthrough => {},
+            else => return true,
+        }
+    }
+    return false;
+}
+
 fn requestHoldsTensor(comptime T: type) bool {
     const S = @typeInfo(T).pointer.child;
     if (@typeInfo(S) == .@"union") {
@@ -3779,11 +3895,17 @@ fn hashShapeOperand(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
 /// the entry's nth parameter after the backend pointer.
 fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime op: Op, comptime path: []const u8, comptime T: type, value: T) Error!void {
     switch (comptime paramKind(T)) {
-        .tensor => hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(value)))),
-        .opt_tensor => if (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
-        .tensors => for (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))),
-        .opt_tensors => for (value) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
+        .tensor => hasher.update(std.mem.asBytes(&self.signatureId(try self.operandHandle(value)))),
+        .opt_tensor => if (value) |tensor| hasher.update(std.mem.asBytes(&self.signatureId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
+        .tensors => for (value) |tensor| hasher.update(std.mem.asBytes(&self.signatureId(try self.operandHandle(tensor)))),
+        .opt_tensors => for (value) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.signatureId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
         .plain => if (comptime isPlainStruct(T)) {
+            // Field by field only where a field can stand for a step value;
+            // otherwise the same bytes in one update (`hashPlain`).
+            if (self.dynamic_len == 0 and comptime plainBound(T) != 0) {
+                self.sig_scalars +|= comptime plainScalars(T);
+                return hashPlain(hasher, value);
+            }
             inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, op, path ++ "." ++ field_name, field_type, @field(value, field_name));
         } else self.hashScalar(hasher, op, path, value),
         // In a forward with dynamic inputs, host data (a step's token and
@@ -3844,7 +3966,7 @@ fn translateOperand(self: *PlanCompute, comptime T: type, value: T) !T {
     switch (comptime paramKind(T)) {
         .tensor => {
             const handle = try self.operandHandle(value);
-            return handle.inner orelse if (self.inChain(handle)) chain_value else error.PlanValueUnavailable;
+            return handle.inner orelse if (self.inChain(handle)) chain_value else unavailable(self, handle);
         },
         .opt_tensor => return if (value) |tensor| (try self.operandHandle(tensor)).inner orelse return error.PlanValueUnavailable else null,
         .tensors => {
@@ -3858,6 +3980,9 @@ fn translateOperand(self: *PlanCompute, comptime T: type, value: T) !T {
             return list;
         },
         .request => {
+            // Nothing to translate (a resident instruction is shapes and an
+            // opcode): the stored request serves as it is.
+            if (comptime !requestTranslates(T)) return value;
             const S = @typeInfo(T).pointer.child;
             const copy = try scratch.create(S);
             copy.* = value.*;
@@ -3881,6 +4006,13 @@ fn translateOperand(self: *PlanCompute, comptime T: type, value: T) !T {
         .control => return value orelse self.inner.execution_control,
         else => return value,
     }
+}
+
+/// An operand whose tensor does not exist: named, with its state, since
+/// the caller only sees the error.
+fn unavailable(self: *const PlanCompute, handle: *const Handle) error{PlanValueUnavailable} {
+    std.log.warn("plan: value unavailable in {s}: id={d} local={d} pending={} freed={} uses={d} external={} forward={d}", .{ runningOpName(), handle.id, self.localId(handle), handle.pending, handle.freed, handle.pending_uses, handle.external, self.stats.forwards });
+    return error.PlanValueUnavailable;
 }
 
 fn countOperand(comptime T: type, value: T) usize {
@@ -3916,6 +4048,31 @@ fn countOperand(comptime T: type, value: T) usize {
         else => return 0,
     }
 }
+
+/// Host bytes an operand's slices hold (`storeOperand` copies them).
+fn operandHostBytes(comptime T: type, value: T) usize {
+    switch (comptime paramKind(T)) {
+        .slice => return std.mem.sliceAsBytes(value).len,
+        .opt_slice => return if (value) |slice| std.mem.sliceAsBytes(slice).len else 0,
+        .request => {
+            const S = @typeInfo(T).pointer.child;
+            var total: usize = 0;
+            inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| total +|= operandHostBytes(field_type, @field(value.*, field_name));
+            return total;
+        },
+        .variant => switch (value.*) {
+            inline else => |payload| {
+                var total: usize = 0;
+                inline for (@typeInfo(@TypeOf(payload)).@"struct".field_names, @typeInfo(@TypeOf(payload)).@"struct".field_types) |field_name, field_type| total +|= operandHostBytes(field_type, @field(payload, field_name));
+                return total;
+            },
+        },
+        else => return 0,
+    }
+}
+
+/// A larger upload runs at once in a plan without frames (`call`).
+const max_deferred_host_bytes = 64 * 1024;
 
 /// Copy an operand into the segment arena and append its tensors to `inputs`.
 fn storeOperand(self: *PlanCompute, arena: std.mem.Allocator, comptime T: type, value: T, inputs: []*Handle, at: *usize) !T {
@@ -4313,6 +4470,16 @@ fn bindEntries(inner: ?*const VTable, comptime callback: anytype) VTable {
 
 fn hashPlain(hasher: *std.hash.Wyhash, value: anytype) void {
     const T = @TypeOf(value);
+    // A compound value's bytes, gathered and fed in one update: the same
+    // stream as updating field by field (so the same hash), without a
+    // resident instruction's ~40 small updates.
+    if (comptime plainBound(T) > 16 and plainBound(T) <= 1024) {
+        var buffer: [plainBound(T)]u8 = undefined;
+        var at: usize = 0;
+        writePlain(&buffer, &at, value);
+        hasher.update(buffer[0..at]);
+        return;
+    }
     switch (@typeInfo(T)) {
         .void => {},
         .bool => hasher.update(&.{@intFromBool(value)}),
@@ -4325,7 +4492,10 @@ fn hashPlain(hasher: *std.hash.Wyhash, value: anytype) void {
             const tag = @backingInt(value);
             hasher.update(std.mem.asBytes(&tag));
         },
-        .array => for (value) |item| hashPlain(hasher, item),
+        // The bytes the per-element updates below would feed, in one
+        // update: a resident instruction's five shapes cost about 60 small
+        // updates element by element.
+        .array => |info| if (comptime wholeBytes(info.child)) hasher.update(std.mem.sliceAsBytes(&value)) else for (value) |item| hashPlain(hasher, item),
         .optional => if (value) |item| {
             hasher.update(&.{1});
             hashPlain(hasher, item);
@@ -4340,6 +4510,88 @@ fn hashPlain(hasher: *std.hash.Wyhash, value: anytype) void {
         } else hasher.update(std.mem.asBytes(&value)),
         else => @compileError("unhashable plain type " ++ @typeName(T)),
     }
+}
+
+/// How many scalars `hashOperand` counts for a plain struct it walks field
+/// by field (`sig_scalars`).
+fn plainScalars(comptime T: type) u8 {
+    var n: u8 = 0;
+    for (@typeInfo(T).@"struct".field_types) |F| n +|= if (isPlainStruct(F)) plainScalars(F) else 1;
+    return n;
+}
+
+/// The most bytes `hashPlain` feeds for a `T`; 0 for a type it cannot hash.
+fn plainBound(comptime T: type) usize {
+    @setEvalBranchQuota(100_000);
+    return switch (@typeInfo(T)) {
+        .void => 0,
+        .bool => 1,
+        .int => @sizeOf(T),
+        .float => |info| @sizeOf(@Int(.unsigned, info.bits)),
+        .@"enum" => |info| @sizeOf(info.tag_type),
+        .array => |info| info.len * plainBound(info.child),
+        .optional => |info| 1 + plainBound(info.child),
+        .@"struct" => |info| blk: {
+            var n: usize = 0;
+            for (info.field_types) |F| n += plainBound(F);
+            break :blk n;
+        },
+        .@"union" => |info| if (info.tag_type) |tag| blk: {
+            var widest: usize = 0;
+            for (info.field_types) |F| widest = @max(widest, plainBound(F));
+            break :blk @sizeOf(@typeInfo(tag).@"enum".tag_type) + widest;
+        } else @sizeOf(T),
+        else => 0,
+    };
+}
+
+/// Append the bytes `hashPlain` would feed for `value`, in its order.
+fn writePlain(buffer: []u8, at: *usize, value: anytype) void {
+    const T = @TypeOf(value);
+    const put = struct {
+        fn bytes(out: []u8, cursor: *usize, data: []const u8) void {
+            @memcpy(out[cursor.*..][0..data.len], data);
+            cursor.* += data.len;
+        }
+    }.bytes;
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool => put(buffer, at, &.{@intFromBool(value)}),
+        .int => put(buffer, at, std.mem.asBytes(&value)),
+        .float => |info| {
+            const bits: @Int(.unsigned, info.bits) = @bitCast(value);
+            put(buffer, at, std.mem.asBytes(&bits));
+        },
+        .@"enum" => {
+            const tag = @backingInt(value);
+            put(buffer, at, std.mem.asBytes(&tag));
+        },
+        .array => |info| if (comptime wholeBytes(info.child)) put(buffer, at, std.mem.sliceAsBytes(&value)) else for (value) |item| writePlain(buffer, at, item),
+        .optional => if (value) |item| {
+            put(buffer, at, &.{1});
+            writePlain(buffer, at, item);
+        } else put(buffer, at, &.{0}),
+        .@"struct" => |info| inline for (info.field_names) |field_name| writePlain(buffer, at, @field(value, field_name)),
+        .@"union" => |info| if (info.tag_type != null) {
+            const tag = @backingInt(std.meta.activeTag(value));
+            put(buffer, at, std.mem.asBytes(&tag));
+            switch (value) {
+                inline else => |payload| writePlain(buffer, at, payload),
+            }
+        } else put(buffer, at, std.mem.asBytes(&value)),
+        else => @compileError("unhashable plain type " ++ @typeName(T)),
+    }
+}
+
+/// Whether `hashPlain` of a `T` feeds exactly its bytes: an integer, enum
+/// or float without padding bits.
+fn wholeBytes(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int => |info| @sizeOf(T) * 8 == info.bits,
+        .float => |info| @sizeOf(T) * 8 == info.bits,
+        .@"enum" => |info| @sizeOf(T) * 8 == @typeInfo(info.tag_type).int.bits,
+        else => false,
+    };
 }
 
 /// Slice operands are data, not structure: short ones (shapes, axes) are
@@ -4499,6 +4751,12 @@ fn Wrapper(comptime op: Op) type {
                 return zero();
             };
             defer _ = self.scratch.reset(.retain_capacity);
+            running_op = op;
+            defer running_op = null;
+            var host_start = if (self.options.profile) monotonicNs() else 0;
+            defer if (self.options.profile) {
+                self.stats.eager_ns += monotonicNs() -| host_start;
+            };
             const call_args = translate(self, args) catch |err| {
                 if (fallible) return err;
                 self.deferred_error = err;
@@ -4507,7 +4765,9 @@ fn Wrapper(comptime op: Op) type {
             self.stats.eager_calls += 1;
             if (!settled) self.eager_by_op[@backingInt(op)] += 1;
             if (!settled) self.replayBreak("a call that ran eagerly");
+            if (self.options.profile) self.stats.eager_ns += monotonicNs() -| host_start;
             const raw = @call(.auto, innerFn(self), call_args);
+            if (self.options.profile) host_start = monotonicNs();
             const value = if (fallible) try raw else raw;
             if (comptime Payload(R) == CT or Payload(R) == ?CT) {
                 const tensor: ?CT = value;
@@ -4652,6 +4912,10 @@ fn Wrapper(comptime op: Op) type {
         /// A write into an operand: a node with no result, kept in order and
         /// never dead. Its placeholder result is released once it runs.
         fn effect(self: *PlanCompute, args: *const Args) R {
+            const record_start = if (self.options.profile) monotonicNs() else 0;
+            defer if (self.options.profile) {
+                self.stats.record_ns += monotonicNs() -| record_start;
+            };
             if (self.deferred_error) |err| {
                 self.deferred_error = null;
                 return err;
@@ -4701,7 +4965,7 @@ fn Wrapper(comptime op: Op) type {
                 logDivergeIfPending(self, args);
             }
             if (nullable) {
-                const predicted = self.expectNull(sig, shapeKey(args), op);
+                const predicted = if (self.options.ask_optional) null else self.expectNull(sig, shapeKey(args), op);
                 logDivergeIfPending(self, args);
                 const null_result = predicted orelse return ask(self, args, sig);
                 if (null_result) {
@@ -4753,6 +5017,13 @@ fn Wrapper(comptime op: Op) type {
             return value;
         }
 
+        /// Bytes of host data the call's slices hold.
+        fn hostBytes(args: *const Args) usize {
+            var total: usize = 0;
+            inline for (1..info.param_types.len) |i| total +|= operandHostBytes(P(i), args[i]);
+            return total;
+        }
+
         fn borrowsHost() bool {
             for (info.param_types[1..]) |T| switch (paramKind(T.?)) {
                 .slice, .opt_slice, .request, .variant, .records, .host_out => return true,
@@ -4777,7 +5048,12 @@ fn Wrapper(comptime op: Op) type {
                 }
             }
             if (comptime (class == .lazy or class == .effect) and borrowsHost()) {
-                if (self.options.preserve_host_identity) {
+                // Deferring copies the call's host data into the segment
+                // arena. Without frames nothing is gained by deferring a
+                // large upload: it runs now, reading the caller's memory (a
+                // GLiNER job's 295 MB of frozen weights, or a Decider
+                // update's 80 KB of rows, were copied first).
+                if (self.options.preserve_host_identity or (!self.options.frames and hostBytes(&args) > max_deferred_host_bytes)) {
                     const sig = try signature(self, &args);
                     _ = self.guard(sig);
                     return eager(self, &args, sig);
@@ -4829,7 +5105,7 @@ fn Wrapper(comptime op: Op) type {
                     // without ending the segment. Its caller takes the same
                     // fallback either way.
                     if (comptime fallible and @typeInfo(Payload(R)) == .optional) {
-                        if (self.expectNull(sig, shapeKey(&args), op) orelse false) {
+                        if (!self.options.ask_optional and (self.expectNull(sig, shapeKey(&args), op) orelse false)) {
                             self.stats.predicted_null += 1;
                             try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true, .slots = self.sig_slots });
                             return null;
@@ -4901,6 +5177,56 @@ fn Wrapper(comptime op: Op) type {
             return call(.{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17 });
         }
     };
+}
+
+/// `hashPlain` before it gathered bytes: one update per leaf.
+fn hashPlainLeaves(hasher: *std.hash.Wyhash, value: anytype) void {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .int => hasher.update(std.mem.asBytes(&value)),
+        .bool => hasher.update(&.{@intFromBool(value)}),
+        .@"enum" => {
+            const tag = @backingInt(value);
+            hasher.update(std.mem.asBytes(&tag));
+        },
+        .float => |info| {
+            const bits: @Int(.unsigned, info.bits) = @bitCast(value);
+            hasher.update(std.mem.asBytes(&bits));
+        },
+        .array => for (value) |item| hashPlainLeaves(hasher, item),
+        .optional => if (value) |item| {
+            hasher.update(&.{1});
+            hashPlainLeaves(hasher, item);
+        } else hasher.update(&.{0}),
+        .@"struct" => |info| inline for (info.field_names) |field_name| hashPlainLeaves(hasher, @field(value, field_name)),
+        .@"union" => {
+            const tag = @backingInt(std.meta.activeTag(value));
+            hasher.update(std.mem.asBytes(&tag));
+            switch (value) {
+                inline else => |payload| hashPlainLeaves(hasher, payload),
+            }
+        },
+        else => unreachable,
+    }
+}
+
+test "plan compute signatures hash a compound plain value in one update to the same value as leaf by leaf" {
+    const Shape = @import("ml").graph.Shape;
+    const instruction = ops.resident_program.Instruction{
+        .op = .{ .reshape = .{ .new_shape = Shape.init(.f32, &.{ 3, 5 }) } },
+        .output = Shape.init(.f32, &.{ 3, 5 }),
+        .inputs = .{ Shape.init(.f32, &.{15}), Shape.init(.i32, &.{ 1, 2, 3 }), .{}, .{} },
+        .num_inputs = 2,
+    };
+    const Mixed = struct { scale: f32, flag: bool, pick: ?u16, dims: [6]i64, tail: [3]bool };
+    const mixed = Mixed{ .scale = -0.5, .flag = true, .pick = null, .dims = .{ 1, -2, 3, 4, 5, 6 }, .tail = .{ true, false, true } };
+    inline for (.{ instruction, mixed, instruction.inputs }) |value| {
+        var gathered = std.hash.Wyhash.init(7);
+        hashPlain(&gathered, value);
+        var leaves = std.hash.Wyhash.init(7);
+        hashPlainLeaves(&leaves, value);
+        try std.testing.expectEqual(leaves.final(), gathered.final());
+    }
 }
 
 test "row-batched cache-attention classifies the same as its single-row counterpart" {

@@ -270,7 +270,12 @@ pub const Trainer = struct {
         return initInternal(a, store, tokenizer, source, config, dataset, original, options, control, fixture);
     }
 
-    fn initInternal(a: Allocator, store: *native.WeightStore, tokenizer: @import("inference_tokenizer").Tokenizer, source: bundle.Identity, config: model.Config, dataset: *const data.Dataset, original: []const run.Parameter, options: Options, control: ?Control, fixture: SyntheticFixture) !*Trainer {
+    fn initInternal(a: Allocator, store: *native.WeightStore, tokenizer: @import("inference_tokenizer").Tokenizer, source: bundle.Identity, config: model.Config, dataset: *const data.Dataset, original: []const run.Parameter, requested: Options, control: ?Control, fixture: SyntheticFixture) !*Trainer {
+        // A device job's every step is one forward of a plan over the
+        // backend; `resident_*` names the device (plan-execution.md,
+        // "Training on plans, S2 round 5").
+        var options = requested;
+        options.execution = requested.execution.onPlan();
         try check(control);
         _ = try admissionBytes(source, dataset, options.source_reserved_bytes, options.limits);
         if (options.activation_profile == .layer_recompute_v1 and options.limits.max_recomputed_batch_scratch_bytes == 0) return error.InvalidBoundaryTrainingRun;
@@ -605,7 +610,7 @@ pub const Trainer = struct {
         self.memory_failures.begin(.batch_preparation);
         // A planned execution runs the step as one forward of its plan.
         const plan = self.backend.plan orelse return self.nextOwned(control) catch |err| return self.memory_failures.report(err);
-        plan.begin(0x676c696e65727374);
+        plan.beginHostInputs(0x676c696e65727374);
         const report = self.nextOwned(control) catch |err| {
             plan.abandon();
             return self.memory_failures.report(err);

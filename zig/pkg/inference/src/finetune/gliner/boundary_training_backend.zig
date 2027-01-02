@@ -47,6 +47,17 @@ pub const Limits = struct {
     /// The enclosing trainer subtracts its reserved backend host metadata.
     max_device_allocation_bytes: usize = 4 * 1024 * mib,
     primitive: ops.resident_training.Limits = .{},
+    /// A planned execution's segments run as the backend's resident
+    /// training batches (`PlanCompute.Options.resident_batch_frames`): one
+    /// Metal frame per segment instead of a command buffer per call. For a
+    /// step whose calls are ordinary operators between its host reads
+    /// (Laya's interpreted graph); the boundary trainer's resident programs
+    /// batch themselves.
+    plan_frames: bool = false,
+    /// The plan asks optional entries at every call
+    /// (`PlanCompute.Options.ask_optional`): Laya's interpreter takes
+    /// consume entries whose answers follow tensor state.
+    plan_ask_optional: bool = false,
 };
 pub const Admission = struct {
     execution: Execution,
@@ -220,10 +231,14 @@ pub const Owner = struct {
             if (execution.isPlanned()) {
                 // Every resident entry of a step is recorded by the plan;
                 // the host reads losses and norms mid-step, so its segments
-                // run unframed, allocating from the backend.
+                // allocate from the backend and run unframed, or each as one
+                // resident batch (`plan_frames`).
                 var options = plan_mod.optionsFor(&self.cb);
                 options.adopt_foreign = true;
-                options.frames = false;
+                options.earlier_by_order = true;
+                options.frames = limits.plan_frames;
+                options.resident_batch_frames = limits.plan_frames;
+                options.ask_optional = limits.plan_ask_optional;
                 options.device_arena = false;
                 self.plan = try plan_mod.PlanCompute.create(a, self.cb, options);
                 self.cb = self.plan.?.backend();
@@ -274,7 +289,10 @@ pub const Owner = struct {
             if (metal_runtime.hasSubmittedFrame(runtime)) metal_runtime.waitFrame(runtime) catch {};
         };
         for (self.frozen[0..self.initialized_frozen]) |entry| if (entry.tensor) |tensor| self.cb.free(tensor);
-        if (self.plan) |plan| plan.destroy();
+        if (self.plan) |plan| {
+            if (plan_mod.stats_requested()) plan_mod.printProfile(plan, @intCast(@max(plan.stats.forwards, 1)));
+            plan.destroy();
+        }
         const scratch = self.metadata.allocator();
         self.names.deinit(scratch);
         for (self.selected[0..self.initialized_selected]) |entry| {

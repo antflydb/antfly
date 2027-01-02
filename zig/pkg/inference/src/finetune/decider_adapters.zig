@@ -172,6 +172,7 @@ pub const Planned = struct {
     pub fn init(a: A, raw: *const ops.ComputeBackend) !Planned {
         var options = plan_mod.optionsFor(raw);
         options.adopt_foreign = true;
+        options.earlier_by_order = true;
         // The host reads the logits and the transaction's norms mid-step,
         // so the segments run unframed, allocating from the backend as the
         // direct step does.
@@ -190,7 +191,7 @@ pub const Planned = struct {
         var key = std.hash.Wyhash.init(0x6465636964657231);
         key.update(std.mem.asBytes(&rows));
         key.update(&.{@intFromBool(update)});
-        self.plan.begin(key.final());
+        self.plan.beginHostInputs(key.final());
     }
 };
 const plan_mod = @import("../plan/root.zig");
@@ -278,12 +279,16 @@ fn batch(a: A, step: Step, tail: Tail, plan: *BatchPlan, trainer: *controller.Tr
     return metrics;
 }
 
-/// Where a step runs: the CUDA backend directly or through `planned`.
+/// Where a step runs. The trainers always pass `planned`; a step without
+/// one issues its calls on the backend directly and exists only as the
+/// parity tests' reference.
 pub const Step = struct {
     cb: *const ops.ComputeBackend,
     planned: ?*Planned = null,
     pub fn execution(self: Step) seeded.Execution {
-        return if (self.planned != null) .planned_cuda else .resident_cuda;
+        const metal = self.cb.kind() == .metal;
+        if (self.planned != null) return if (metal) .planned_metal else .planned_cuda;
+        return if (metal) .resident_metal else .resident_cuda;
     }
 };
 
@@ -371,11 +376,11 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import(
         while (it.next()) |plan| plan.deinit();
         plans.deinit();
     }
-    // The step runs on the CUDA backend directly until the planned step
-    // (`Step` with a plan, bit-identical) costs no more host time: a planned
-    // readout update is about 70 us slower (plan-execution.md, "Training on
-    // plans, S2").
-    const step = Step{ .cb = cb };
+    // Every batch is one forward of a plan over the CUDA backend; the
+    // frozen tail made on the backend is adopted as foreign operands.
+    var planned = try Planned.init(a, cb);
+    defer planned.deinit();
+    const step = Step{ .cb = &planned.cb, .planned = &planned };
     var trainer = try startTrainer(a, step.cb, tail, cfg, step.execution());
     defer trainer.deinit();
     trainer.collective = collective;

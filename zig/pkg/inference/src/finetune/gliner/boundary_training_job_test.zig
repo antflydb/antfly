@@ -209,4 +209,83 @@ test "boundary training job CUDA published full small durable resume and portabl
     try publishedSmall(source, .resident_cuda, .full);
 }
 
+// Opt-in (`ANTFLY_GLINER25_TRAINING_TIMING_MODEL_DIR`, the published small
+// model): the heads and full jobs on the device backend directly and through a
+// plan. Each arm runs the job at two lengths; the difference over the extra
+// microbatches is the step time without source loading and export. Arms
+// alternate and the planned run must end in the direct run's exact state.
+// Device jobs now always run on a plan (`Execution.onPlan`), so the
+// `resident_*` arm is a second planned arm; the direct numbers are recorded
+// in plan-execution.md ("Training on plans, S2 round 5").
+test "boundary training job small timing planned vs direct" {
+    try built_architectures.skipUnless(.gliner);
+    const source_path = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_TRAINING_TIMING_MODEL_DIR") orelse return error.SkipZigTest;
+    const build_options = @import("build_options");
+    const direct: Execution = if (build_options.enable_cuda) .resident_cuda else if (build_options.enable_metal) .resident_metal else return error.SkipZigTest;
+    const planned: Execution = if (direct == .resident_cuda) .planned_cuda else .planned_metal;
+    const long_epochs: u32 = @intCast(@import("antfly_platform").env.getenvUsize("ANTFLY_GLINER25_TRAINING_TIMING_EPOCHS") orelse 12);
+    for ([_]@import("boundary_run.zig").Mode{ .heads, .full }) |mode| {
+        var times: [2][2][3]u64 = undefined;
+        var states: [2][2][32]u8 = undefined;
+        for (0..3) |rep| for ([_]u32{ 2, long_epochs }, 0..) |epochs, length| for ([_]Execution{ direct, planned }, 0..) |execution, arm| {
+            const start = @import("antfly_platform").time.monotonicNs();
+            const result = try timedJob(source_path, execution, mode, epochs);
+            times[length][arm][rep] = @import("antfly_platform").time.monotonicNs() - start;
+            if (rep == 0) states[length][arm] = result;
+        };
+        for (0..2) |length| try std.testing.expectEqual(states[length][0], states[length][1]);
+        var per: [2]f64 = undefined;
+        for (0..2) |arm| {
+            var deltas: [3]u64 = undefined;
+            for (&deltas, 0..) |*d, rep| d.* = times[1][arm][rep] -| times[0][arm][rep];
+            std.mem.sort(u64, &deltas, {}, std.sort.asc(u64));
+            per[arm] = @as(f64, @floatFromInt(deltas[1])) / @as(f64, @floatFromInt(2 * (long_epochs - 2))) / 1e6;
+        }
+        std.debug.print("gliner25_training_timing mode={s} backend={s} microbatches={d}..{d} direct_ms_per_microbatch={d:.3} planned_ms_per_microbatch={d:.3} state={s}\n", .{ @tagName(mode), @tagName(direct.backendKind()), 4, 2 * long_epochs, per[0], per[1], std.fmt.bytesToHex(states[1][0], .lower) });
+    }
+}
+
+fn timedJob(source_path: []const u8, execution: Execution, mode: @import("boundary_run.zig").Mode, epochs: u32) ![32]u8 {
+    const a = std.testing.allocator;
+    const io = compat.io();
+    const manifest_bytes = try files.read(a, io, compat.cwd(), "testdata/gliner25/training_job_small_v1/manifest.json", 64 * 1024, null);
+    defer a.free(manifest_bytes);
+    var manifest = try std.json.parseFromSlice(std.json.Value, a, manifest_bytes, .{});
+    defer manifest.deinit();
+    const model_files = manifest.value.object.get("model_reference").?.object.get("files").?.object;
+    const expected = bundle.Identity{ .backbone = .small, .precision = .fp32, .weight = try pin(model_files.get("model.safetensors").?), .sidecars = .{
+        try pin(model_files.get("config.json").?), try pin(model_files.get("encoder_config/config.json").?), try pin(model_files.get("tokenizer.json").?), try pin(model_files.get("tokenizer_config.json").?),
+    } };
+    const train_path = try compat.cwd().realPathFileAlloc(io, "testdata/gliner25/training_job_small_v1/train.jsonl", a);
+    defer a.free(train_path);
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const relative = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{temporary.sub_path});
+    defer a.free(relative);
+    const parent = try compat.cwd().realPathFileAlloc(io, relative, a);
+    defer a.free(parent);
+    const output = try std.fs.path.join(a, &.{ parent, "run" });
+    defer a.free(output);
+    var config = job.Config{
+        .version = 1,
+        .source_dir = source_path,
+        .train_file = train_path,
+        .output_dir = output,
+        .expected_source = expected,
+        .execution = execution,
+        .run = .{ .mode = mode, .epochs = epochs, .batch_size = 1, .accumulation = 2, .scheduler = .constant, .seed = 42, .shuffle = false, .warmup_steps = 0 },
+        .dataset_limits = .{ .max_file_bytes = mib, .max_host_bytes = 32 * mib },
+        .timeout_seconds = 1800,
+    };
+    if (mode == .full) {
+        config.training_limits.differentiation.max_tape_bytes = 2 * 1024 * mib;
+        config.training_limits.resident.program.max_working_bytes = 2 * 1024 * mib;
+    }
+    var admission = memory.AdmissionController{};
+    defer admission.deinit();
+    const result = try job.execute(a, io, config, &admission, .{}, null);
+    try std.testing.expectEqual(.complete, result.status);
+    return result.state_sha256;
+}
+
 const built_architectures = @import("../../architectures/built.zig");

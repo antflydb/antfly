@@ -218,7 +218,8 @@ fn exerciseConfig(a: std.mem.Allocator, execution: controller.Execution, attenti
         try std.testing.expectEqual(@as(u64, 4), expected.optimizer.identity().optimizer_step);
         try std.testing.expectEqual(@as(u64, 6), expected.optimizer.identity().microbatch_step);
         if (execution == .resident_cuda or execution == .resident_metal) {
-            // The same job recorded by a plan over the backend: every loss
+            // Device jobs always run on a plan (`Execution.onPlan`); the
+            // same job named planned explicitly, on a fresh plan: every loss
             // and the final weights, accumulators and moments bit for bit.
             var planned_options = options;
             planned_options.execution = if (execution == .resident_cuda) .planned_cuda else .planned_metal;

@@ -502,7 +502,7 @@ pub fn logStats(plan: *const PlanCompute) void {
     if (stats.replay_programs != 0 or stats.replays != 0 or stats.replay_misses != 0 or stats.replay_refused != 0)
         std.log.info("plan replay: {d} programs, {d} replays, {d} misses, {d} refused (last: {s})", .{ stats.replay_programs, stats.replays, stats.replay_misses, stats.replay_refused, plan.replay_refusal });
     std.log.info("plan ML IR compiled={d} reused={d} tensor={d} groups={d} opaque={d}", .{ stats.ir_compilations, stats.ir_reuses, stats.ir_tensor_calls, stats.ir_group_calls, stats.ir_backend_calls });
-    if (plan.options.profile) std.log.info("plan host us: forward={d} flush={d} prepare={d} match={d} rewrite={d} (slots {d}) submit={d} record={d} exec={d} free={d} relaunch={d} frame_begin={d} pre={d} post={d}", .{ stats.forward_ns / 1000, stats.flush_ns / 1000, stats.prepare_ns / 1000, stats.match_ns / 1000, stats.rewrite_ns / 1000, stats.slot_ns / 1000, stats.submit_ns / 1000, stats.record_ns / 1000, stats.exec_ns / 1000, stats.free_ns / 1000, stats.relaunch_ns / 1000, stats.frame_begin_ns / 1000, stats.pre_ns / 1000, stats.post_ns / 1000 });
+    if (plan.options.profile) std.log.info("plan host us: forward={d} flush={d} prepare={d} match={d} rewrite={d} (slots {d}) submit={d} record={d} eager={d} exec={d} free={d} relaunch={d} frame_begin={d} pre={d} post={d}", .{ stats.forward_ns / 1000, stats.flush_ns / 1000, stats.prepare_ns / 1000, stats.match_ns / 1000, stats.rewrite_ns / 1000, stats.slot_ns / 1000, stats.submit_ns / 1000, stats.record_ns / 1000, stats.eager_ns / 1000, stats.exec_ns / 1000, stats.free_ns / 1000, stats.relaunch_ns / 1000, stats.frame_begin_ns / 1000, stats.pre_ns / 1000, stats.post_ns / 1000 });
     if (plan.declined_error) |err| {
         std.log.info("plan: last declined frame: {s} at {s}", .{ @errorName(err), if (plan.declined_op) |op| @tagName(op) else "submit" });
     }
@@ -592,6 +592,119 @@ fn stepForward(cb: *const ops.ComputeBackend, a: std.mem.Allocator, input: []con
     const again = try cb.relu(active);
     defer cb.free(again);
     return cb.toFloat32(again, a);
+}
+
+/// A readout-update-shaped step of tiny calls: an upload, a product, a host
+/// read of it, a second upload, a contraction, an update of a foreign weight
+/// and two small host reads. The work is negligible, so the time is the
+/// host's per call.
+fn overheadStep(cb: *const ops.ComputeBackend, a: std.mem.Allocator, weight: ops.CT, x: []const f32, rows: usize, width: usize, options: usize) !f32 {
+    const r: i64 = @intCast(rows);
+    const w: i64 = @intCast(width);
+    const o: i64 = @intCast(options);
+    const input = try cb.fromFloat32Shape(x, &.{ @intCast(rows), @intCast(width) });
+    defer cb.free(input);
+    const logits = try cb.primDotGeneral(input, weight, &.{ r, w }, &.{ o, w }, &.{1}, &.{1}, &.{}, &.{});
+    defer cb.free(logits);
+    const values = try cb.toFloat32(logits, a);
+    defer a.free(values);
+    for (values) |*v| v.* = 0.01 * v.*;
+    const dy = try cb.fromFloat32Shape(values, &.{ @intCast(rows), @intCast(options) });
+    defer cb.free(dy);
+    const dw = try cb.primDotGeneral(dy, input, &.{ r, o }, &.{ r, w }, &.{0}, &.{0}, &.{}, &.{});
+    defer cb.free(dw);
+    const squared = try cb.multiply(dw, dw);
+    defer cb.free(squared);
+    const moved = try cb.add(weight, dw);
+    defer cb.free(moved);
+    const updated = try cb.relu(moved);
+    defer cb.free(updated);
+    const norm = try cb.toFloat32(squared, a);
+    defer a.free(norm);
+    const check = try cb.toFloat32(updated, a);
+    defer a.free(check);
+    return norm[0] + check[0];
+}
+
+test "plan compute overhead of a small training-shaped step" {
+    if (!platform.env.getenvBoolDefault("ANTFLY_PLAN_OVERHEAD_BENCH", false)) return error.SkipZigTest;
+    const a = std.heap.c_allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const rows = 8;
+    const width = 16;
+    const options = 4;
+    var weight_values: [options * width]f32 = undefined;
+    for (&weight_values, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)));
+    const weight = try native.cb.fromFloat32Shape(&weight_values, &.{ options, width });
+    defer native.cb.free(weight);
+    var x: [rows * width]f32 = undefined;
+    const steps: usize = platform.env.getenvUsize("ANTFLY_PLAN_OVERHEAD_STEPS") orelse 2000;
+    var options_plan = optionsFor(&native.cb);
+    options_plan.adopt_foreign = true;
+    options_plan.earlier_by_order = true;
+    options_plan.frames = false;
+    options_plan.device_arena = false;
+    options_plan.profile = stats_requested();
+    const plan = try PlanCompute.create(a, native.cb, options_plan);
+    defer plan.destroy();
+    const planned = plan.backend();
+    var times: [2][3]u64 = undefined;
+    var sums: [2]f32 = .{ 0, 0 };
+    for (0..3) |rep| for (0..2) |arm| {
+        const start = platform.time.monotonicNs();
+        for (0..steps) |index| {
+            for (&x, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i + index)));
+            if (arm == 1) plan.beginHostInputs(0x6f76657268656164);
+            const value = try overheadStep(if (arm == 1) &planned else &native.cb, a, weight, &x, rows, width, options);
+            if (arm == 1) try plan.end();
+            if (rep == 0) sums[arm] += value;
+        }
+        times[arm][rep] = platform.time.monotonicNs() - start;
+    };
+    try std.testing.expectEqual(@as(u32, @bitCast(sums[0])), @as(u32, @bitCast(sums[1])));
+    for (&times) |*arm| std.mem.sort(u64, arm, {}, std.sort.asc(u64));
+    const per = [2]f64{ @as(f64, @floatFromInt(times[0][1])) / @as(f64, @floatFromInt(steps)) / 1000, @as(f64, @floatFromInt(times[1][1])) / @as(f64, @floatFromInt(steps)) / 1000 };
+    std.debug.print("plan_overhead_bench steps={d} direct_us={d:.2} planned_us={d:.2} overhead_us={d:.2} (11 calls, 4 host reads a step)\n", .{ steps, per[0], per[1], per[1] - per[0] });
+    if (stats_requested()) printProfile(plan, 3 * steps);
+}
+
+/// The plan's host profile per forward, printed (test runners drop
+/// `std.log.info`).
+pub fn printProfile(plan: *const PlanCompute, forwards: usize) void {
+    const st = plan.stats;
+    const n: f64 = @floatFromInt(@max(forwards, 1));
+    const us = struct {
+        fn of(ns: u64, count: f64) f64 {
+            return @as(f64, @floatFromInt(ns)) / count / 1000;
+        }
+    }.of;
+    std.debug.print("plan_profile per forward (us): forward={d:.2} record={d:.2} eager={d:.2} flush={d:.2} (prepare={d:.2} match={d:.2} pre={d:.2} exec={d:.2} post={d:.2} free={d:.2}) segments={d:.2} nodes={d:.2} eager_calls={d:.2} guided={d}/{d} divergences={d} ir_compilations={d}\n", .{
+        us(st.forward_ns, n),                     us(st.record_ns, n),                   us(st.eager_ns, n),                          us(st.flush_ns, n), us(st.prepare_ns, n), us(st.match_ns, n), us(st.pre_ns, n),   us(st.exec_ns, n), us(st.post_ns, n), us(st.free_ns, n),
+        @as(f64, @floatFromInt(st.segments)) / n, @as(f64, @floatFromInt(st.nodes)) / n, @as(f64, @floatFromInt(st.eager_calls)) / n, st.guided_forwards, st.forwards,          st.divergences,     st.ir_compilations,
+    });
+}
+
+test "plan compute abandon runs the calls made before the forward began" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const plan = try PlanCompute.create(a, native.cb, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    // Recorded between forwards (a trainer's startup upload), then a forward
+    // that reads it fails.
+    const weight = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 2, 2 });
+    defer cb.free(weight);
+    const doubled = try cb.add(weight, weight);
+    defer cb.free(doubled);
+    plan.begin(key("abandoned", &.{2}));
+    const lost = try cb.relu(doubled);
+    cb.free(lost);
+    plan.abandon();
+    const values = try cb.toFloat32(doubled, a);
+    defer a.free(values);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, values);
 }
 
 test "plan compute matches eager execution and drops unread work" {
