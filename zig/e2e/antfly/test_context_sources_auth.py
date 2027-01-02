@@ -8531,8 +8531,36 @@ def test_passage_generation_rechecks_source_grant(
     assert current["isError"] is False
     check_content(current["structuredContent"])
     assert calls == [False, True, True, False, False, True, False]
+
+    # A job without a passage module uses the ordinary generation chain.
+    # It must use the configured node connection too, without a URL in the
+    # task or a request-scoped client credential.
+    ordinary = []
+
+    def plain_reply(payload):
+        assert payload.get("memory_module") is None
+        assert title not in json.dumps(payload)
+        ordinary.append(True)
+        return json.dumps(
+            {"choices": [{"message": {"role": "assistant", "content": answer}}]}
+        ).encode()
+
+    echo_generator.reply = plain_reply
+    generation = arguments["steps"]["generation"]
+    plain_id, plain = _retrieval_task(
+        ingress,
+        reader,
+        {
+            **arguments,
+            "steps": {"generation": {"generator": generation["generator"]}},
+        },
+    )
+    assert plain_id not in (task_id, changed_id, new_id)
+    assert plain["isError"] is False
+    assert plain["structuredContent"]["generation"] == answer
+    assert ordinary == [True]
     assert not echo_generator.errors
-    # All three task outcomes arrive over HTTP 200. Keep the actual
+    # All three passage task outcomes arrive over HTTP 200. Keep the actual
     # JSON-RPC denial and tool error bits, without any model or task data.
     errors = ":".join(str(int(job["isError"])) for job in (permitted, changed, current))
     request.node.user_properties.extend(
