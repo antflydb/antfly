@@ -793,7 +793,19 @@ pub const Planned = struct {
             break :scaled_input try scaled(f, product, routerFactor(width));
         };
         defer if (normed.router_input == null) f.free(router_input);
-        const logits = try f.linearNoBias(router_input, ffn.router_weight, rows, width, ffn.experts);
+        // The router as a BF16 runtime computes it: BF16 operands, the
+        // logits published as BF16 values (selection reads them rounded
+        // anyway), through the vendor GEMM with its workspace. The
+        // 128-column product took 150 us a layer on the workspace-free
+        // cuBLASLt plan (13 us in vLLM).
+        const logits = (try f.tryBf16SourceLinear(&.{
+            .input = router_input,
+            .weight = ffn.router_weight,
+            .rows = rows,
+            .width = width,
+            .columns = ffn.experts,
+            .cache_workspace = model.arithmetic.cacheCudaLinearWorkspace(),
+        })) orelse try f.linearNoBias(router_input, ffn.router_weight, rows, width, ffn.experts);
         defer f.free(logits);
         // Scored as BF16 values, as a BF16 runtime's router publishes its
         // logits; a backend that cannot read them rounded selects over
