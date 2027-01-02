@@ -22645,8 +22645,18 @@ test "BERT on Metal and CUDA runs only through plans and matches the direct forw
     };
     defer for (&inputs) |*tensor| tensor.deinit();
     // Hidden states (`archRunImpl`) and the resident encoder both plan.
+    // Right after load, Metal may still hold its slot index for weight
+    // preparation; callers retry a busy index (`error.QueueFull`).
     const control = InferenceExecutionControl{ .native_call_policy = .in_process };
-    const planned = try archRunImpl(self, &inputs, a, control);
+    const planned = for (0..200) |_| {
+        break archRunImpl(self, &inputs, a, control) catch |err| switch (err) {
+            error.QueueFull => {
+                platform.time.sleepNs(50 * std.time.ns_per_ms);
+                continue;
+            },
+            else => return err,
+        };
+    } else return error.QueueFull;
     defer {
         for (planned) |*tensor| tensor.deinit();
         a.free(planned);
