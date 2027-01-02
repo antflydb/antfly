@@ -29792,6 +29792,8 @@ fn PairInterleaved(comptime format: PairFormat) type {
         /// Projections of one shape whose matrices are all repacked; false
         /// leaves them to `Q4_0Raw`.
         fn routeStorages(allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, storages: []const *const QuantizedStorage, biases: []const ?[]const f32, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize) !bool {
+            // A runtime shape check still instantiates SMMLA in Debug builds.
+            if (comptime !native_aarch64_i8mm) return false;
             if (!servesShape(rows, in_dim, out_dim)) return false;
             var reps: [3][]const u8 = undefined;
             const known: gguf_tensor_types.KnownTensorType = switch (format) {

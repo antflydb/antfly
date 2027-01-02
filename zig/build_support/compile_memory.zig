@@ -62,7 +62,7 @@ pub const StrippedRemote = enum {
         .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 25_219_956_736, .linux_fast = 11_310_477_312 },
         // Short-lived operation owners use the next MB above Zig's MaxRSS.
         .{ .name = "antfly-restore-coordinator", .darwin_debug = 100 * MB, .linux_debug = 125 * MB, .darwin_fast = 111 * MB, .linux_fast = 134 * MB },
-        .{ .name = "antfly-backup-coordinator", .darwin_debug = 102 * MB, .linux_debug = 124 * MB, .darwin_fast = 109 * MB, .linux_fast = 132 * MB },
+        .{ .name = "antfly-backup-coordinator", .darwin_debug = 102 * MB, .linux_debug = 125 * MB, .darwin_fast = 109 * MB, .linux_fast = 132 * MB },
         .{ .name = "antfly-query-coordinator", .darwin_debug = 100 * MB, .linux_debug = 125 * MB, .darwin_fast = 109 * MB, .linux_fast = 133 * MB },
         // Cold, isolated frontend compiles. Rebuilding the grammar with
         // cached dependencies takes considerably less memory.

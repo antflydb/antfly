@@ -2171,6 +2171,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const write_implementation_tests = b.addTest(.{
         .name = "api-table-write-implementation-tests",
+        // The ELF source-owner partition uses LLVM for Lite's 128-bit atomics.
+        .use_llvm = @import("../../../build_support/embedded/source_owner.zig").llvmBackend(target.result),
         .root_module = write_implementation_module,
         .filters = &.{"api.table_reads.implementationTests."},
         .max_rss = @import("runtime_memory.zig").testCompileMaxRss("api-table-write-implementation-tests", b.graph.host.result, target.result, optimize, @as(usize, if (target.result.os.tag == .macos) 12 else 8) * 1024 * 1024 * 1024),

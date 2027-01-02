@@ -182,7 +182,7 @@ test "native SQL compiler keeps twenty percent over cold peaks in each stripped 
 test "operation coordinators have independent reservations in all stripped profiles" {
     for ([_]struct { profile: Remote, mode: std.lang.Optimize, restore: u64, backup: u64, query: u64 }{
         .{ .profile = .darwin_debug, .mode = .debug, .restore = 100, .backup = 102, .query = 100 },
-        .{ .profile = .linux_debug, .mode = .debug, .restore = 125, .backup = 124, .query = 125 },
+        .{ .profile = .linux_debug, .mode = .debug, .restore = 125, .backup = 125, .query = 125 },
         .{ .profile = .darwin_fast, .mode = .fast, .restore = 111, .backup = 109, .query = 109 },
         .{ .profile = .linux_fast, .mode = .fast, .restore = 134, .backup = 132, .query = 133 },
     }) |case| {
