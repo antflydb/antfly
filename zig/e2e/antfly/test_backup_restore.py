@@ -6247,11 +6247,12 @@ def _admit_metadata_transition(
                 ).lower()
                 == "true"
             )
-            # A gateway can expire after delivering the request. An
-            # unmarked deadline gives no proof about admission. As on
-            # disconnect, only the exact transition can resolve it.
+            # The metadata handler marks the outcome unknown before
+            # dispatch. Its deadline preserves that header. An upstream
+            # gateway can time out without any header at all. Both require
+            # observing the nominated transition without resubmitting.
             if not not_admitted and (
-                (response.status_code == 503 and outcome == "unknown-v1")
+                (response.status_code in (503, 504) and outcome == "unknown-v1")
                 or (response.status_code == 504 and outcome is None)
             ):
                 observation_only = True

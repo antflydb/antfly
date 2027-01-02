@@ -5636,7 +5636,7 @@ def test_online_fk_merge_preserves_shadow_claims_and_retained_references(
         timings.mark("verify.post_cutover_cascade")
 
 
-@pytest.mark.parametrize("reply", ["unknown", "lost", "deadline"])
+@pytest.mark.parametrize("reply", ["unknown", "lost", "deadline", "marked_deadline"])
 @pytest.mark.parametrize("first_outcome", ["not-proposed-v1", "not-applied-v1"])
 def test_merge_admission_observes_uncertain_submission_without_replaying(
     reply, first_outcome
@@ -5650,9 +5650,11 @@ def test_merge_admission_observes_uncertain_submission_without_replaying(
         if len(attempts) == 2 and reply == "lost":
             raise requests.Timeout("reply lost")
         result = requests.Response()
-        if len(attempts) == 2 and reply == "deadline":
+        if len(attempts) == 2 and reply in ("deadline", "marked_deadline"):
             result.status_code = 504
             result._content = b"request deadline exceeded"
+            if reply == "marked_deadline":
+                result.headers["X-Antfly-Raft-Mutation-Outcome"] = "unknown-v1"
             return result
         result.status_code = 503
         result._content = b"metadata authority unavailable"
