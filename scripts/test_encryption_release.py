@@ -34,7 +34,7 @@ import pytest
 
 from recovery import encryption_qualification as migration
 from recovery import encryption_release as gate
-from recovery import evidence, operation_control
+from recovery import evidence, operation_control, storage_qualification
 from recovery.zig_evidence import require_passes
 from test_local_transport import (
     _ACTIVATION_SCALE,
@@ -1978,6 +1978,81 @@ def test_release_requires_native_candidate_before_dispatch_and_audit(
         gate.audit(binary, log, path, _save_report(path, report), 3600)
 
 
+def _storage_suite(path, report):
+    # Feed the reports in the opposite order from the full release run.
+    receipts = []
+    for name in ("volume_replacement", "local_storage"):
+        saved = path.with_name(name + ".json")
+        receipts.append((saved, _save_report(saved, report[name])))
+    return dict(
+        receipts=receipts,
+        binary_sha256=report["sha256"]["antfly"],
+        max_age_seconds=3600,
+    )
+
+
+def test_local_storage_suite_replays_without_executables(release, capsys, monkeypatch):
+    binary, log, path, report = release
+    inputs = _storage_suite(path, report)
+    binary.unlink()
+    log.unlink()
+    monkeypatch.setenv("PATH", "")
+    args = ["--binary-sha256", inputs["binary_sha256"], "--max-age-seconds", "3600"]
+    for source, digest in inputs["receipts"]:
+        args.extend(["--receipt", str(source), digest])
+    storage_qualification.main(args)
+    result = json.loads(capsys.readouterr().out)
+    assert result["scope"] == "local-loopback/storage-recovery-suite"
+    assert result["status"] == "consistent"
+    assert result["sha256"] == {"antfly": inputs["binary_sha256"]}
+    assert result["drills"] == {
+        gate.local.LOCAL_VOLUME_FOCUS: {
+            "cases": 1,
+            "report_sha256": inputs["receipts"][0][1],
+        },
+        gate.local.LOCAL_STORAGE_FOCUS: {
+            "cases": 3,
+            "report_sha256": inputs["receipts"][1][1],
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "fault", ["duplicate", "pin", "stale", "candidate", "partial", "future", "swapped"]
+)
+def test_local_storage_suite_rejects_incomplete_or_replaced_evidence(
+    release, monkeypatch, fault
+):
+    _, _, path, report = release
+    ordinary = report["local_storage"]
+    if fault == "partial":
+        ordinary["selection"] = ordinary["passed"]
+    elif fault == "stale":
+        ordinary["started_at"] = "2000-01-01T00:00:00+00:00"
+    elif fault == "future":
+        ordinary["finished_at"] = "2100-01-01T00:00:00+00:00"
+    inputs = _storage_suite(path, report)
+    receipts = inputs["receipts"]
+    if fault == "duplicate":
+        receipts[1] = receipts[0]
+    elif fault == "pin":
+        receipts[0] = (receipts[0][0], receipts[1][1])
+    elif fault == "candidate":
+        inputs["binary_sha256"] = "ac" * 32
+    elif fault == "swapped":
+        check = gate.drill_report.current_generations
+
+        def replace(*args, **kwargs):
+            previous = receipts[0][0]
+            path.write_bytes(previous.read_bytes())
+            path.replace(previous)
+            return check(*args, **kwargs)
+
+        monkeypatch.setattr(gate.drill_report, "current_generations", replace)
+    with pytest.raises(ValueError):
+        storage_qualification.qualify_suite(**inputs)
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -2023,6 +2098,10 @@ def test_archived_release_rechecks_local_recovery_and_mounts(release, fault):
         ValueError, match="reused local recovery" if fault == "replayed-fleet" else None
     ):
         gate.audit(binary, log, path, _save_report(path, report), 3600)
+    with pytest.raises(
+        ValueError, match="reused local recovery" if fault == "replayed-fleet" else None
+    ):
+        storage_qualification.qualify_suite(**_storage_suite(path, report))
 
 
 @pytest.mark.parametrize(

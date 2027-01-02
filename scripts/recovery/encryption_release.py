@@ -408,21 +408,28 @@ def _derived_drill(focus, consensus):
     return f"{backend}_derived_grants", focus, verify
 
 
-def _storage_drill(name, focus, *, mounted=False):
-    """Keep ordinary process recovery independent of physical disk replacement."""
+def verify_storage_report(focus, report, digests):
+    """Validate one complete native storage drill in either audit."""
+    from . import local_cluster
 
+    if focus not in (local.LOCAL_STORAGE_FOCUS, local.LOCAL_VOLUME_FOCUS):
+        raise ValueError("unexpected local storage scope")
+    cases = local.expected_cases(local.FOCUSED[focus])
+    field = "local_storage_recovery"
+    drill_report.require_matrix(
+        report, f"local-loopback/{focus}", digests, cases, field
+    )
+    if focus == local.LOCAL_VOLUME_FOCUS:
+        _require_volumes(report, cases, remounts=0)
+        drill_report.require_fields(report, field, "volume_recovery")
+    else:
+        drill_report.require_fields(report, field)
+    local_cluster.verify_run(report, local.LOCAL_STORAGE_CASES, digests["antfly"])
+
+
+def _storage_drill(name, focus):
     def check(report, pins):
-        from . import local_cluster
-
-        cases = local.expected_cases(local.FOCUSED[focus])
-        field = "local_storage_recovery"
-        require_matrix(report, f"local-loopback/{focus}", pins, cases, field)
-        if mounted:
-            _require_volumes(report, cases, remounts=0)
-            drill_report.require_fields(report, field, "volume_recovery")
-        else:
-            drill_report.require_fields(report, field)
-        local_cluster.verify_run(report, local.LOCAL_STORAGE_CASES, pins["antfly"][1])
+        verify_storage_report(focus, report, {"antfly": pins["antfly"][1]})
 
     return name, focus, check
 
@@ -443,7 +450,7 @@ _DRILLS = (
     _derived_drill(local.RAFT_DERIVED_FOCUS, "Raft"),
     _derived_drill(local.QUEPAXA_DERIVED_FOCUS, "QuePaxa"),
     _storage_drill("local_storage", local.LOCAL_STORAGE_FOCUS),
-    _storage_drill("volume_replacement", local.LOCAL_VOLUME_FOCUS, mounted=True),
+    _storage_drill("volume_replacement", local.LOCAL_VOLUME_FOCUS),
 )
 _SCOPE = "local-loopback/encryption-release"
 

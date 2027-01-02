@@ -21644,6 +21644,26 @@ focus to inspect the case names. Use `--case` for diagnosis. The
 [release audit](#recheck-an-existing-local-release-report) requires
 both complete scopes against one pinned candidate.
 
+To [recheck just these four results](../scripts/recovery/storage_qualification.py),
+record the SHA-256 digests of the CLI and both JSON files in the trusted
+run log when collecting them. Use `shasum -a 256` on macOS or `sha256sum`
+on Linux. On a host with the same volume profile, kernel release and
+architecture, set the three digest variables below from that log.
+This example accepts evidence up to one day old.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.storage_qualification \
+  --binary-sha256 "$CLI_SHA256" --max-age-seconds 86400 \
+  --receipt local-storage.json "$STORAGE_SHA256" \
+  --receipt local-volumes.json "$VOLUMES_SHA256"
+```
+
+The offline check reads both files, verifies every case and rejects
+reuse of voter, checkpoint or storage identities across fleets. It
+needs no Antfly executable, mount privileges or cluster. A `consistent`
+result covers the two named reports only. Full release and deployment
+checks remain separate.
+
 | Scenario | Required observations |
 | --- | --- |
 | Lite backup and recovery | Rekey the archive, reject stale digests, torn bytes and incorrect keys, restore to a separately keyed file, then reopen it independently and compare the document and full scan. |

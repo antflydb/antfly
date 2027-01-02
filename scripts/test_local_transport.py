@@ -5831,7 +5831,9 @@ def test_tenant_suite_requires_distinct_unchanged_files(
     elif fault == "changed":
         path.write_bytes(path.read_bytes() + b"\n")
     else:
-        check = tenant_qualification.current_generations
+        from recovery import drill_report
+
+        check = drill_report.current_generations
 
         def replace_first(*args, **kwargs):
             # Same bytes and approved digest, different physical generation.
@@ -5840,7 +5842,7 @@ def test_tenant_suite_requires_distinct_unchanged_files(
             successor.replace(path)
             return check(*args, **kwargs)
 
-        monkeypatch.setattr(tenant_qualification, "current_generations", replace_first)
+        monkeypatch.setattr(drill_report, "current_generations", replace_first)
     with pytest.raises(ValueError, match=error):
         tenant_qualification.qualify_suite(**inputs)
 

@@ -15,17 +15,11 @@
 
 """Reconcile five independent tenant drills without executing either package."""
 
-import argparse
 import json
-from datetime import UTC, datetime
-from pathlib import Path
 
-from . import drill_report, operation_control
+from . import drill_report
 from . import local_transport as local
-from .authority import PinnedInventory
-from .evidence import canonical_json_sha256, fresh_observation
-from .generations import current_generations
-from .key_dependency import valid_nonempty_pin
+from .evidence import canonical_json_sha256
 
 
 def _large_restore(rows):
@@ -63,70 +57,27 @@ def _observations(focus, cases, report):
         raise ValueError(f"inconsistent tenant receipts for {focus}")
 
 
+def _verify(focus, report, digests):
+    cases = local.expected_cases(local.FOCUSED[focus])
+    drill_report.require_matrix(report, f"local-loopback/{focus}", digests, cases)
+    _observations(focus, cases, report)
+
+
 def qualify_suite(receipts, *, binary_sha256, probe_sha256, max_age_seconds):
     """Require complete full-focus reports for the same CLI and Go probe."""
-    digests = {"antfly": binary_sha256, "tenant_sdk": probe_sha256}
-    if (
-        len(receipts) != len(local.TENANT_FOCUSES)
-        or not all(map(valid_nonempty_pin, digests.values()))
-        or binary_sha256 == probe_sha256
-        or type(max_age_seconds) is not int
-        or max_age_seconds <= 0
-    ):
-        raise ValueError(
-            "expected all tenant reports, CLI and probe pins and maximum age"
-        )
-
-    scopes = {f"local-loopback/{focus}": focus for focus in local.TENANT_FOCUSES}
-    pins = []
-    drills = {}
-    starts, ends = [], []
-    for path, digest in receipts:
-        operation_control.check()
-        if not valid_nonempty_pin(digest):
-            raise ValueError("missing tenant report digest")
-        source = PinnedInventory.load(Path(path), limit=1 << 20)
-        if source.sha256 != digest:
-            raise ValueError("tenant report differs from approved digest")
-        report = source.document
-        scope = report.get("scope") if isinstance(report, dict) else None
-        if not isinstance(scope, str) or scope not in scopes:
-            raise ValueError("unexpected or repeated tenant scope")
-        focus = scopes.pop(scope)
-        cases = local.expected_cases(local.FOCUSED[focus])
-        drill_report.require_matrix(report, scope, digests, cases)
-        _observations(focus, cases, report)
-        start = drill_report.run_time(report.get("started_at"))
-        end = drill_report.run_time(report.get("finished_at"))
-        if not start <= end <= datetime.now(UTC):
-            raise ValueError("inconsistent tenant drill interval")
-        starts.append(start)
-        ends.append(end)
-        pins.extend(source.pins)
-        drills[focus] = {"report_sha256": digest, "cases": len(cases)}
-
-    if not current_generations(pins, check=operation_control.check):
-        raise ValueError("tenant reports changed during verification")
-    if not fresh_observation(min(starts), datetime.now(UTC), max_age_seconds):
-        raise ValueError("tenant evidence outside the accepted time window")
-    return {
-        "scope": "local-loopback/tenant-recovery-suite",
-        "status": "consistent",
-        "sha256": digests,
-        "started_at": min(starts).isoformat(),
-        "finished_at": max(ends).isoformat(),
-        "drills": drills,
-    }
+    return drill_report.audit_suite(
+        "tenant",
+        receipts,
+        focuses=local.TENANT_FOCUSES,
+        digests={"antfly": binary_sha256, "tenant_sdk": probe_sha256},
+        verify=_verify,
+        max_age_seconds=max_age_seconds,
+    )
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--receipt", action="append", required=True, nargs=2, metavar=("FILE", "SHA256")
-    )
-    parser.add_argument("--binary-sha256", required=True)
+    parser = drill_report.suite_parser(__doc__)
     parser.add_argument("--probe-sha256", required=True)
-    parser.add_argument("--max-age-seconds", required=True, type=int)
     args = parser.parse_args(argv)
     result = qualify_suite(
         args.receipt,
