@@ -7,6 +7,468 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Scoped direct-field reads
+
+The selected index ranks the direct field. A separate table-wide index
+can decide membership in the allowed source. The pair participates in
+one statement. Only the selected index contributes scores. Capture a new
+pair when both indexes describe the same revision and document identities.
+During uneven replay, use the previous compatible pair while it remains
+within the existing retention limits.
+Report its actual read revision and the current target. A minimum revision
+still excludes older pairs.
+
+Resolve source membership and exclusions before selecting the top hits.
+Nested matches use the winning keys and the same document transaction.
+A deferred winner has to match the ordinal and the allowed set from the
+original statement. The nested field list is independent of the parent
+field list and observes the same projection grants.
+
+On the [main CI build](https://github.com/antflydb/antfly/actions/runs/53182109830)
+at `596ea96be6`, the direct Sources query returned HTTP 422 with an
+explicit published read and a source predicate. The first local change
+admitted both readers independently. Pausing primary replay and advancing
+the field index from revision 1 to 2 produced `IndexRebuilding`. The
+regression reads the earlier document during the pause and confirms that
+a request for at least revision 2 cannot use that pair. The moved document
+leaves the results when primary replay reaches revision 2. The test then
+reverses the replay order for revision 3. Deferred expansion of the
+original winner must still return the text from revision 1.
+
+Review of `4a3d35adfe` and the follow-up exposed these cases.
+
+- A live replacement inherited the shadow catalog's local instance ID.
+  The regression failed with `ReplacementReusedPeerIdentity`. Keep one
+  statement open through replacement of the scorer and then its primary.
+  Require fresh owner IDs, retirement of old pairings and the same permitted
+  result from both the new query and the retained one.
+- A second field could advance with the primary and displace the first
+  field's last common revision. Pause each worker in turn. Require the
+  current pair from the second field and the prior pair from the first.
+  Verify that replay publishes the requested pair before another query.
+- A field pair could expire while other sources wrote to the same table.
+  After 1,025 unrelated replacements with no reads, the first query with
+  the document worker paused failed with `IndexRebuilding`. Keep a common
+  sampling boundary for both workers. The test exercises single-attempt
+  capture and ordinary search while the document worker remains paused.
+- A field that had never been searched did not get a pair until first
+  use, even when only one document index was eligible. Start the same
+  sampling on the first affected write. Exercise the cold and previously
+  requested field together. Verify that a second possible document index
+  prevents implicit selection and that removing either candidate retires
+  only its own retained readers.
+- Moving the predicate out of the scoring list dropped its reservation.
+  With a single active range out of three, admission chased writes until
+  the writer stopped. On a longer run the public endpoint returned HTTP
+  503 at the five-second limit. Retain both reservations for admission.
+  Test both replay orders and advance past the fence before consuming
+  them. Revision 2 excludes a document that matches at revisions 1 and 3.
+- On Lite, replacing a row that contained the selected field with a row
+  lacking that field left its old text searchable. The original PR
+  reproduced it with one row and a full-index acknowledgement. The
+  current row and an old posting were visible even with caught-up
+  freshness. Test both a withdrawal-only write and a replay chunk with a
+  surviving sibling. Keep a statement open across the change, then put
+  the field back. The public Sources test moves the row into an otherwise
+  empty source and requires zero hits.
+- A predicate on an absent field failed when the paired document reader
+  lost its complete coverage flag. Test both inclusion and exclusion on
+  the retained revision.
+- The local scorer used the whole collection to compute term statistics.
+  Within the selected source, one row contains `alpha` and two contain
+  `beta`. Four unrelated rows contain `alpha`. Local and retained
+  execution must rank the eligible `alpha` row first with the same score.
+- With a repeated word in each row, the same setup exposed an independent
+  phrase scoring error. A disjunction of `alpha alpha` and `beta beta`
+  ranked B ahead of A. The positional and Boolean scorers now use the
+  eligible document count, frequencies and mean length. Sorted lists and
+  bitmap filters must also agree when several postings share one ordinal.
+- A shortcut for segments containing only permitted rows used raw token
+  counts. The same two visible rows contributed 253 tokens in a complete
+  segment and 250 after adding an unrelated row. Use per-document scoring
+  norms in both layouts. The whole-segment term frequencies remain usable
+  when every row qualifies.
+- A public alias selected the right field but omitted the document
+  incarnation and produced HTTP 422. Exercise the alias on the wire and
+  verify the receipt against the physical target. A worker still rejects
+  an incomplete pair or either stale incarnation.
+- The stored-row evaluator classified an unknown predicate as a malformed
+  argument. The retained-writer test caught the change in error semantics.
+  Unsupported operators must fail with HTTP 422 even under a negation or
+  Boolean expression. Invalid arguments to recognized operators and
+  ambiguous expressions must fail with HTTP 400. Neither error may return
+  hits. The public matrix checks physical and alias routes with default
+  and explicit published reads.
+
+The delayed projection fixture uses 65 winners in reverse order on both
+Lite and LSM. Change the row on the second page and retire the original
+catalog reference before expanding. Require the original text for every
+key, 64 matches on a fresh statement and no stale pair after dropping
+the document index.
+
+### Initial PR and release control
+
+The original PR at `4a3d35adfe` was built on `e0ee416b67`, with debug
+assertions enabled on Darwin arm64. The public direct-field and existing
+stream suites passed on local storage and Lite. Each direct-field call
+made one query. The two scopes returned the single permitted document
+with its exact snippet and an empty result, respectively.
+
+A separate loopback probe rewrote 80 keys per batch with `sync_level=write`.
+Even batches admitted even keys and odd batches admitted odd keys.
+Other documents included the search term three times. Every search had
+to return the 40 permitted keys, the same batch on every parent and the
+corresponding text under the nested match. A successful page also had to
+name the selected index and field, with coherent read and target revisions.
+
+| Storage | Mode | Batches | Reads | Behind target | Reads spanning a commit | Incorrect or failed |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Local | Explicit published | 180 | 250 | 242 | 164 | 0 |
+| Lite | Explicit published | 180 | 597 | 590 | 164 | 0 |
+| Local | Default | 180 | 248 | 241 | 165 | 0 |
+| Lite | Default | 180 | 352 | 350 | 170 | 0 |
+
+All four trials converged to revision 181 and reopened on the final batch. These
+are correctness checks under host load. The workload and build differ
+from the optimized distributed performance gate.
+
+A local integration run used the Colony v0.2.140 worker with a
+disposable PostgreSQL database and a synthetic mailbox. A shared
+`knowledge` table held two constant documents under a different source.
+The worker imported 6,616 messages, applied a one-message change and
+recovered a replacement after uncertain delivery. It verified 6,616
+selected messages and 13,233 total writes.
+
+The published client made one query per sample while the worker ran.
+All 2,130 samples returned the two expected keys and exact nested snippets,
+including 648 samples during the initial import and 717 during replacement.
+Thirty-four overlapped a merge dispatch. Including preflight, 214 responses
+were behind the target by at most two revisions. On the release control
+the same single-match workload recorded 442 successful samples and eight
+incomplete-index errors after the compatibility retry. These local results
+do not establish the cause of any production error.
+
+For the release control, both storage profiles of
+[`v0.3.13-rc.11`](https://github.com/antflydb/antfly/releases/tag/v0.3.13-rc.11)
+returned all 40 scoped rows and snippets on ordinary search. The same
+request with only `consistency.mode=published` added returned HTTP 400 on
+each profile. The analyzer lock ordering fix in that release addresses a
+separate issue. The text segments omit the document source, and the
+release does not pair a retained text reader with a historical document
+transaction. The older Lake visibility setting cannot serve as a ranked
+search receipt.
+
+### Scoped scoring comparison
+
+The comparison held the base at `e0ee416b67`. It used the original PR
+`4a3d35adfe` and the reviewed scoring changes at `a2694e7a52`, before
+merging the later OCR work and adding idle replay sampling. Both servers
+used the same stripped Darwin arm64 Debug configuration with local
+inference disabled. Run one loopback server at a time. For each case run
+the original and revised servers in order and then in reverse order.
+Warm up each one with eight requests and time 200 more. The table reports
+the mean of the two process CPU costs per query and the midpoint of the
+two per-run p99 wall times in milliseconds. The host was also compiling
+unrelated projects. These are diagnostic measurements.
+
+| Storage | Rows | Hits | Original CPU | Revised CPU | Original p99 | Revised p99 |
+|---|---:|---:|---:|---:|---:|---:|
+| LSM | 128 | 10 | 3.63 | 3.63 | 6.29 | 6.85 |
+| LSM | 6,616 | 10 | 5.20 | 5.50 | 6.93 | 8.05 |
+| LSM, common term | 6,616 | 65 | 9.98 | 10.55 | 11.61 | 14.27 |
+| Lite | 6,616 | 10 | 5.85 | 5.70 | 8.31 | 8.51 |
+
+Insert rows in batches of 256 with full indexing. Select a named index
+over `content.text`, search for `scopeprobe`, filter by both `source_id`
+and `doc_type`, and request one direct snippet per parent. Put matching
+rows at alternating keys within the first twice the hit count. For the
+common-term case, put the same term three times in every other source's
+row. Check every identity, snippet, revision and freshness response.
+
+The original used out-of-scope corpus counts. The revised scorer computes
+statistics over the selected rows. The larger local cases cost about
+0.30 and 0.58 ms more CPU per page in this sample. A separate profiled
+run with 6,596 permitted rows and ten hits used 11.64 and 11.48 ms of
+CPU respectively over 500 requests. Do not treat these standalone numbers
+as distributed release qualification.
+
+### Integrated public checks
+
+The integrated server at `a9eaf9e530` includes main `ad78b1a304`.
+The following loopback probes ran on both Lite and local LSM with debug
+assertions enabled. Each engine passed all of these checks.
+
+- Compare a scoped query with a fresh table containing only eligible
+  documents. Use 28 term, phrase, expansion and Boolean expressions with
+  a source predicate and a category exclusion. Run once on 512 rows and
+  again after each of three batches changing membership and deleting a
+  row. All 112 result sets matched by key and score. Repeat on 961 rows
+  with offsets 0, 2, 13 and 39 and limits 1, 3, 7 and 12. All 112 pages
+  matched by score at each position, allowing ties. Also check four long
+  field queries with no foreign row, one in the same segment and one in
+  a separate segment. The scores were identical across layouts.
+- For the physical field and a public alias, cross both consistency
+  settings and both parent-only and grouped projections with eight valid
+  predicates, four unsupported shapes and three malformed expressions.
+  All 120 responses had the expected status and scope. Reorder the valid
+  requests into 16 NDJSON batches of eight, changing filters on successive
+  lines. All 128 responses retained their own receipt and projection.
+- Swap an alias 16 times between two fields with different winners.
+  Repeat each swap using the same idempotency key. The initial read and
+  all 64 subsequent alias and physical reads returned the expected
+  index, eligible rows and snippets.
+
+The direct and Streams client contracts passed independently on both
+engines. All 14 top-level native Sources cases passed, including the
+two restart checks. In the four alternating-source runs described above,
+all 1,211 reads across 720 replacements were correct. Of those reads,
+700 spanned a commit and 1,199 observed a revision behind the target.
+Every run caught up to revision 181 and returned the same final batch
+after restart.
+
+A disposable PostgreSQL instance and the v0.2.140 JobsAF worker repeated
+the mailbox scenario above. The worker selected all 6,616 messages and
+verified 13,233 writes. All 1,336 Engineering queries returned two correct
+hits, including 426 during initial import and 464 during replacement.
+Twenty-two overlapped a merge dispatch. Including preflight, 187 reads
+lagged the target by one revision and 1,150 were current.
+
+### Concurrent two-field comparison
+
+On Stinkbug (Darwin arm64), each write replaced all 16 rows with
+`sync_level=write`. Flip source membership on every replacement. Rank on
+`content.text` and `content.title` alternately, with one writer and one
+reader issuing successive loopback requests. Require all eight hits and
+their snippets to come from the batch corresponding to the returned
+revision. Lite used the default read mode and LSM requested published
+mode. Repeat after restart on both fields. The table compares the
+original PR on `e0ee416b67` with `a9eaf9e530` on `ad78b1a304` in
+stripped Debug builds. Count one internal failure per public query
+warning, excluding the matching debug line.
+
+| Engine | Build | Writes | Reads | Read p99 ms | Write p99 ms | Internal IndexRebuilding |
+|---|---|---:|---:|---:|---:|---:|
+| Lite | Original | 2,200 | 364 | 953.89 | 76.49 | 252 |
+| Lite | Revised | 2,200 | 3,953 | 65.15 | 75.04 | 0 |
+| LSM | Original | 1,200 | 94 | 360.96 | 17.23 | 58 |
+| LSM | Revised | 1,200 | 1,332 | 30.65 | 22.85 | 0 |
+
+All four runs converged and reopened with no public failures or mixed
+batches. Faster reads increased the number of requests competing with
+writes. The revised LSM run handled more than 14 times as many reads while write
+p99 rose 5.62 ms. The workload holds the number of replacements fixed.
+It does not hold read traffic fixed.
+
+Lite writes slowed on both builds as revisions accumulated. In a
+separate run, stop writes every 400 replacements, wait for both fields
+to catch up and measure 60 reads. First and last groups of 400 writes
+had median latencies of 11.38 and 32.97 ms for the original and 10.94
+and 29.79 ms for the revision. With the revised server at rest, median
+reads took 2.30 ms at the start, 2.43 ms after 2,400 writes and 2.27 ms
+after reopening.
+
+To check whether retained search readers caused that growth, repeat
+6,400 writes on the original PR, with no queries until after ingestion.
+The control with fixed terms alternates the same two versions of every
+document. The third case keeps only the default document index. The
+times below are median HTTP latencies in the first and last 400 writes.
+Each run used a fresh Lite file on Stinkbug with write profiling enabled.
+
+| Indexes | Terms | First ms | Last ms | Median read ms after reopen |
+|---|---|---:|---:|---:|
+| Document and two fields | New revision number | 10.89 | 65.31 | 2.29 |
+| Document and two fields | Fixed | 10.79 | 69.87 | 2.35 |
+| Document only | New revision number | 6.86 | 30.21 | 1.51 |
+
+In the first case, mean primary staging rose from 3.30 to 9.05 ms
+between the first and third blocks of 2,000 writes. Mean ticket wait
+rose from 3.61 to 7.59 ms and total concurrent merge time per write
+from 20.13 to 59.35 ms. Segment construction remained near 3.5 ms.
+The phases overlap. No scoped readers or growing vocabulary were
+necessary to reproduce the slowdown. This does not establish which
+storage operation caused it.
+
+### Omitted fields and cold readers
+
+Run the public direct-field case on an existing Lite index and after
+restart. The original PR could keep a posting after an update omitted
+the selected field. Filtering by the row's new source found the old word
+even when the response said the index was current. Reproduce at scale by
+seeding 6,400 keys in 100 batches. Include `content.text` only on every
+eighth key and rotate that subset twice, replacing every row each time.
+The original optimized server returned stale keys in all 100 top positions
+on the last page and after restart. The revised debug build on `f224b57797`
+had zero stale keys on either page.
+
+A read cannot retroactively generate a missing withdrawal on a database
+written by the original code. Opening the affected Lite database on the
+new server reproduced the stale hit. A normal replacement of the affected
+key removed the stale posting on the original index. For unknown affected
+keys, build a new field index from the primary rows, verify its results
+and switch the alias. Both corrections survived restart. No repair or
+alias switch runs automatically.
+
+Check 1, 65, 1,025 and 8,183 rows on Lite and LSM. Replace a searchable
+field with a missing path, an empty object, an empty string, a null
+parent, a null leaf and a different word. Verify ordinary and filtered
+results at the reported revision and require the new version with
+`at_least`. All 48 cases passed. A published read can be behind the
+write. A lagging response must still describe its own row version.
+An independent sparse corpus check passed 192 score comparisons. Four
+alternating forms of the field under 160 replacements per engine yielded
+811 correct pages, including 314 that overlapped a write, and both engines
+converged after the last batch.
+
+With two direct fields and 2,200 replacements per engine, delay the
+first read until at least 2,000 writes have completed. The first read
+on Lite took 26.14 ms at revision 1,984 with target 2,001. On LSM it
+took 5.60 ms at revision 2,002 with target 2,002. These two runs and
+two further runs starting reads immediately returned 7,070 correct
+pages with no internal admission failures. All four reopened at the
+final revision of 2,201. These are debug observations under load.
+
+The same build passed 14 public Sources tests using the native client,
+including the distributed grepaf, Drive, Microsoft 365 and SharePoint
+cases, on each engine. In the isolated Colony v0.2.140 worker run, all
+1,601 Engineering searches returned the two expected documents through
+the 6,616-message mailbox replacement and uncertain write recovery.
+
+### Physical fence regression
+
+On `f224b57797`, a three-range search through an alias could discard
+a usable physical fence every time another write arrived. With two idle
+ranges and 194 keys replaced on the third, the public regression hit
+HTTP 504 after 919 admission attempts in five seconds. Reproducing with
+a longer stream also hit 504 and a profiled repeat hit 503.
+
+On `a83128ed69`, the same regression passed three times alone and with
+the other eight membership tests. Six runs on the stateful Raft fixture
+also passed. The release ladder exercises both routes. The test checks
+the three shard receipts, exact set of 97 matching keys, a single
+version, the source scope and the snippet for each key during
+concurrent writes. The deterministic cohort case refuses a second
+admission. A separate cancellation case retires one side of a pending
+reservation before alignment and verifies that neither reader
+advanced. The client recognizes an acknowledged retirement during
+alignment and still rejects a lost reply.
+
+Longer standalone debug runs also checked convergence and restart.
+Each overlapping page spanned at least one acknowledged replacement.
+
+| Distribution | Readers | Replacements | Correct pages | Overlapping pages |
+|---|---:|---:|---:|---:|
+| One busy range | 1 | 520 | 153 | 152 |
+| All three ranges | 1 | 160 | 73 | 70 |
+| One busy range, second host | 1 | 1,200 | 259 | 259 |
+| One busy range, second host | 4 | 520 | 280 | 277 |
+
+All four runs finished with zero mixed versions, failed reads or
+timeouts. These checks exercise physical range alignment on a single
+server. They do not measure failover or quorum latency.
+
+The regression also reuses each published token on the next request
+with `at_least`. The earlier build timed out again after 1,111 attempts.
+In five standalone and five Raft runs, every participating shard
+respected its previous floor while the same writer continued.
+
+An independent differential check used 497 keys, seed 284 and five
+rounds of deterministic replacements and deletes. Some replacements
+omitted the field or set it to null. For every round including initial
+load and reopen, build an eligible-only index from the current rows.
+Compare the scoped alias against it using the 28 search forms above and
+a limit of 100. Check the matching keys and scores, then compare source
+fields and nested snippets to the input rows. All 588 comparisons passed
+on single-range Lite, single-range LSM and three-range LSM.
+
+On the same debug build, 1,903 scoped pages passed during 720
+replacements on Lite and LSM with implicit and explicit published
+requests. The JobsAF replay returned exactly two hits on all 1,391
+Engineering searches during 13,233 writes. Its largest observed lag
+was one revision. A separate ordinary Lite search on the unmodified
+RC.11 repeated the 6,400-key field-removal control and found no stale
+top hits, including after restart. That result concerns field removal
+only. The RC still lacks the paired published read.
+
+### Replay publication during active writes
+
+On `db52689e24`, the continuous-write test returned `IndexRebuilding`
+in 28 of 30 runs. In one failure the query had a published reader at
+revision 16, the worker reported 15, and the primary was at 18.
+Pausing a real worker between reader publication and progress notification
+made the rejection deterministic at revision 1 with both cursors at 0.
+
+After using the text coverage proof carried by the retained reader,
+the forced handoff passed 500 times. In the companion continuous-write
+test 497 runs passed and three crashed. All three crash reports placed
+the background merge worker in `buildSegmentInfosAlloc` while checking
+whether to schedule another merge. Replay can replace the index tip
+during that check. The merge worker now holds a reference to the tip
+through policy evaluation and releases it on every return.
+
+With the merge tip pinned, all 1,000 paired repetitions passed. Each
+pair ran the forced handoff and the concurrent replay check. Across
+2,000 executions the runner reported no failures, skips or leaks.
+A separate allocation-failure regression checks the tip reference
+during policy evaluation and after cleanup.
+
+A different test held the index busy until the last replay callback
+returned. Before the fix, the original primary could stay pending with
+no writer left to trigger publication. The regression now checks that
+the original claim is settled, that a late reservation cannot miss
+completion, and that an intervening write cannot pair an older primary
+with newer postings. A caller-replay test separately holds the catalog
+exclusive through the last checkpoint notification.
+
+The workerless Lite control saves a primary reservation, commits a
+replacement, then delivers the earlier checkpoint notification. In one
+case only the primary advanced and the old pair must remain usable.
+In the other, the replacement's postings also landed and the earlier
+reservation must be released without a result.
+Run the same ordering through the worker callback to model an empty
+text interval that a foreground writer fast-forwarded. The overtake
+case failed first for the caller and again for the worker when the
+guard covered only caller notifications.
+
+### Reproduction
+
+Reproduce the deterministic admission tests and the local HTTP check
+from `zig/` with the pinned toolchain. The release ladder also runs these
+cases. The loopback workloads above are separate from that ladder.
+
+```sh
+python3 tools/run_bounded_zig_build.py -- build antfly-query-capture-test \
+  -Dtest-filter="text merge policy pins the writer tip" \
+  -Dtest-filter="published text query pins a completed reader" \
+  -Dtest-filter="published text query pins one document generation under continuous replay" \
+  -Dtest-filter="published text query pins settle a reservation" \
+  -Dtest-filter="published text query pins a caller replay boundary" \
+  -Dtest-filter="published text query pins reject replay overtaken" \
+  -Dtest-filter="io threaded applied callback observes" \
+  -Dtest-filter="published text query pins the routed primary scope" \
+  -Dtest-filter="published text query pins public source projection" \
+  -Dtest-filter="published text query pins multiple text indexes" \
+  -Dtest-filter="native text stats fallback" \
+  -Dtest-filter="prepared pattern filters distinguish" \
+  -Dtest-filter="db index repair" \
+  -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build persistent-delete-regression-test \
+  -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build search-performance-test \
+  -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build antfly-storage-db-text-query-test \
+  -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build graph-admission-test \
+  -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build antfly-api-ranked-cohort-test \
+  -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build antfly \
+  -Dlocal-inference=false -Dstrip=true -j1
+ANTFLY_SOURCES_KNOWLEDGE_SCALE=6 GOMAXPROCS=1 \
+  python3 ../scripts/ci/check_source_native.py --no-build --binary "$PWD/zig-out/bin/antfly"
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --frozen \
+  python -m pytest -q e2e/antfly/test_query_membership.py::test_scoped_ranked_replay_with_one_busy_range
+```
+
 ## Follow-up on the encryption qualification branch
 
 ### SQL session ownership

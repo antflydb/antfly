@@ -157,6 +157,7 @@ if [[ "$stage" == release ]]; then
         "remote metadata native report cache neutrality requires a verified report subtype"
         "retained graph statement cut binds protected membership to graph aliases and the live grant"
         "retained read client search cohort binds qualified list scores and rejects ambiguous weight names"
+        "retained read client search cohort waits for a reserved physical cut without readmission"
         "retained read client search cohort bounds authorized member vector counts and parent facets"
         "retained read client search cohort counts the same bounded sparse and dense member union as ranking"
         "retained read client search cohort keeps the authorized grouped reranker projection private"
@@ -177,11 +178,36 @@ if [[ "$stage" == release ]]; then
         "storage.db snapshot admission filters a named context ranking on the same primary cut"
         "storage.db snapshot admission cancels ranked and parent analyzer waits before releasing the writer"
         "published text query pins no readers after admission timeout or cancellation"
+        "text merge policy pins the writer tip through allocation failure"
+        "published text query pins a caller replay boundary across catalog contention"
+        "published text query pins reject replay overtaken by a Lite inline install"
+        "published text query pins settle a reservation when replay goes idle under contention"
+        "published text query pins a completed reader before worker progress becomes visible"
+        "published text query pins one document generation under continuous replay"
+        "published text query pins public source projection across worker transport"
+        "persistent index field withdrawals survive retries and do not erase newer copies"
+        "prepared pattern filters distinguish unsupported operators from malformed predicates"
+        "published text query pins the routed primary scope across deferred batches on Lite"
+        "published text query pins the routed primary scope across deferred batches on LSM"
+        "published text query pins the routed primary scope across field withdrawals on Lite"
+        "published text query pins the routed primary scope across field withdrawals on LSM"
+        "published text query pins the routed primary scope across idle replay and later lag on Lite"
+        "published text query pins the routed primary scope across idle replay and later lag on LSM"
+        "io threaded applied callback observes published watermark outside runtime lock"
+        "published text query pins the routed primary scope only for an unambiguous catalog on LSM"
+        "published text query pins the routed primary scope only for an unambiguous catalog on Lite"
+        "published text query pins the routed primary scope across live replacement"
+        "published text query pins the routed primary scope for scoring statistics"
+        "published text query pins the routed primary scope for deferred key filters"
+        "published text query pins the routed primary scope before ranking direct field matches"
         "published text query pins highlight source on Lite"
         "published text query pins highlight source on LSM"
         "logical query primary lexical planning takes one analysis lease"
         "text search pins ranking and filter analysis before replay closes admission"
         "text search pins no secondary analyzer for empty or stored parent predicates"
+        "native text stats fallback agrees with sparse ordinal seeks for shared and deleted members"
+        "native text stats fallback maps pinned predicate ordinals across segments"
+        "native text stats fallback ignores unrelated rows when a field length is quantized"
         "text stats use postings when segment source is omitted"
         "match_all native doc values sort streams candidates without exact candidate cap"
         "storage.db snapshot admission pins context hydration on a live timeline without widening public reads"
@@ -1316,6 +1342,8 @@ if [[ "$stage" == release ]]; then
         TestLocalAntflyCheckpointRead \
         TestNativeSourceKnowledgeCardinality TestNativeSourceKnowledgeContributionACL \
         TestNativeSourceKnowledgeAfterRestart TestNativeSourceKnowledgeSharedAfterRestart \
+        TestNativeSourceSearchDirectField/single \
+        TestNativeSourceSearchDirectField/distributed \
         TestNativeSourceSearchStreams/published_text_preserves_scope_and_reports_freshness \
         TestNativeSourceSearchStreams/published_vector_uses_the_same_source_scope \
         TestNativeSourceSearchStreams/published_vector_rejects_a_removed_recipe_receipt \
@@ -1437,9 +1465,12 @@ run_case 'test_distributed_minimum_revisions[1]' minimum-single test_aggregation
 run_case 'test_distributed_minimum_revisions[3]' minimum-multi test_aggregations
 run_case 'test_grouped_hourly_statement[1]' grouped-hourly-1 test_aggregations
 run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
+run_case test_scoped_ranked_replay_with_one_busy_range scoped-ranked-raft test_query_membership
 # Run both native consensus engines, including single-range CREATE.
 (
     unset ANTFLY_E2E_STATEFUL_RAFT
+    # Standalone aligns physical fences even without a distributed timeline.
+    run_case test_scoped_ranked_replay_with_one_busy_range scoped-ranked-standalone test_query_membership
     ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sorted_snapshot_rechecks_reader_grant sorted-reader-grant test_distributed_query_finalization 2
     ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sorted_first_page_uses_typed_statement_window sorted-first-page test_distributed_query_finalization 2
     if [[ "$stage" == release ]]; then

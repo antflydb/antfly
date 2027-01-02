@@ -2332,6 +2332,14 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
                 pending -= 1;
                 continue;
             }
+            // An exact reservation already owns the original primary.
+            // Reopening the busy owner here would race the next write and
+            // throw away all the other fenced shards. The producer signals
+            // a retired reservation through alignReserved. Waiting shares
+            // the statement deadline, cancellation and replay budget.
+            if (comptime @hasDecl(Pin, "hasReservation")) {
+                if (entry.value.hasReservation()) continue;
+            }
             if (opts.capture_turn) |turn| turn.enter(.replay, part.group_id);
             try part.admit(part.ctx);
             var replacement = try repin(Pin, alloc, part, opts, false);
@@ -4139,6 +4147,59 @@ test "retained read client search cohort applies freshness floors before choosin
     opts.minimums = &.{1231};
     try std.testing.expectError(error.InvalidQueryRequest, acquire(Fixture.Pin, a, &parts, opts));
     try std.testing.expectEqual(2, state.admitted);
+}
+
+test "retained read client search cohort waits for a reserved physical cut without readmission" {
+    const Pin = struct {
+        polls: usize = 0,
+
+        pub fn hasReservation(_: *const @This()) bool {
+            return true;
+        }
+
+        pub fn alignReserved(self: *@This()) !bool {
+            self.polls += 1;
+            return self.polls == 3;
+        }
+
+        pub fn revision(_: *@This()) u64 {
+            return 13;
+        }
+
+        pub fn identity(_: *@This()) u64 {
+            return 25;
+        }
+
+        pub fn deinit(_: *@This()) void {}
+
+        fn reject(_: *anyopaque) anyerror!void {
+            return error.Backpressured;
+        }
+    };
+    var entries = [_]Reader(Pin){.{
+        .proof = .{
+            .table_id = 7,
+            .group_id = 10,
+            .topology_epoch = 8,
+            .schema_version = 9,
+            .read_revision = 12,
+            .target_revision = 13,
+            .identity_generation = 21,
+            .target_identity_generation = 25,
+            .publication = @splat(5),
+            .range_digest = @splat(8),
+        },
+        .fenced = .{ .revision = 13, .identity = 25 },
+        .value = .{},
+    }};
+    const reader = &entries[0];
+    const part = Participant(Pin){ .ctx = reader, .group_id = 10, .admit = Pin.reject, .capture = undefined, .pin = undefined };
+    var opts = Fixture.options;
+    opts.replay_budget = .init(null);
+    try alignAtFence(Pin, std.testing.allocator, &.{part}, &entries, opts);
+    try std.testing.expectEqual(3, reader.value.polls);
+    try std.testing.expectEqual(13, reader.proof.read_revision);
+    try std.testing.expectEqual(25, reader.proof.identity_generation);
 }
 
 test "retained read client search cohort aligns exact targets after releasing fences without history" {

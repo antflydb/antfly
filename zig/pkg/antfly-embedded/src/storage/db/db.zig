@@ -28,7 +28,7 @@ const read_projection = @import("read_projection.zig");
 // entry points, and pointers to live cache and fault-injection state.
 const DBModule = @This();
 const MutationDependencies = struct {
-    pub const publishCallerTextCut = DBModule.publishCallerTextCut;
+    pub const publishInlineTextCutLocked = DBModule.DB.publishInlineTextCutLocked;
     pub const OpenOptions = DBModule.OpenOptions;
     pub const appendDocumentChildRangeOutboxWrites = DBModule.appendDocumentChildRangeOutboxWrites;
     pub const appendJsonString = DBModule.appendJsonString;
@@ -6601,7 +6601,7 @@ pub const DB = struct {
             beginDerivedCatchUpSessionAsync,
             finishDerivedCatchUpSessionAsync,
             canAdvanceDerivedToTargetAfterReplayAsync,
-            notifyDerivedAppliedSequenceAdvanced,
+            .{ .publish_text = publishReplayedTextCut, .advanced = notifyDerivedAppliedSequenceAdvanced },
             resource_manager,
             self.backend_runtime,
             persistAppliedSequencesBatchAsync,
@@ -6699,27 +6699,83 @@ pub const DB = struct {
         return entry.pendingRevision();
     }
 
-    // A worker may be satisfying a synchronous writer. Do not reacquire
-    // database apply admission here. The requested primary is already pinned.
-    fn refreshTextCut(ctx: *AsyncContext, name: []const u8, revision: u64) enum { done, busy } {
-        const manager = ctx.index_manager;
-        if (!manager.catalog_mutex.tryLockShared()) return .busy;
-        defer manager.catalog_mutex.unlockShared();
-        const entry = manager.textIndexEntry(name) orelse return .done;
-        defer if (entry.text_requested.load(.acquire) == revision) manager.refreshTextCohort(revision, entry.text_group.load(.acquire));
-        if ((entry.pendingRevision() orelse std.math.maxInt(u64)) > revision) {
-            seedPrimaryCut(ctx, entry, revision) catch {};
-            return .done;
+    const TextPublication = derived_executor_mod.AppliedSequenceObserver.Preparation;
+
+    const ReplayHandoffTest = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        released: std.atomic.Value(bool) = .init(false),
+
+        fn pause(self: *@This()) void {
+            self.entered.store(true, .release);
+            while (!self.released.load(.acquire)) sleepNs(100 * std.time.ns_per_us);
         }
-        // A missed try-lock is not a consumed replay boundary. Leave the
-        // primary in the single coalescing slot until both locks are held.
+    };
+    var test_replay_handoff: ?*ReplayHandoffTest = null;
+
+    // Replay has dropped its scheduler, persistence and index writer locks.
+    // Pin the catalog just as when opening the replay input. Cleanup of an
+    // unrelated index can briefly hold it exclusively. Losing this edge can
+    // strand a pending primary forever if the writer now goes idle.
+    fn publishReplayedTextCut(ptr: *anyopaque, name: []const u8, revision: u64) TextPublication {
+        const ctx: *AsyncContext = @ptrCast(@alignCast(ptr));
+        defer {
+            if (builtin.is_test and revision == 1) if (test_replay_handoff) |gate| gate.pause();
+        }
+        ctx.index_manager.catalog_mutex.lockShared();
+        defer ctx.index_manager.catalog_mutex.unlockShared();
+        return prepareTextCutLocked(ctx, name, revision, .worker);
+    }
+
+    // Each path proves the writer tip in a different ordering window.
+    const TextCutSource = enum { worker, checkpoint, retry };
+
+    fn prepareTextCutLocked(ctx: *AsyncContext, name: []const u8, revision: u64, source: TextCutSource) TextPublication {
+        const manager = ctx.index_manager;
+        const entry = manager.textIndexEntry(name) orelse return .done;
+        const schema = if (manager.schema_registry) |registry| registry.namespace_generation.load(.acquire) else null;
+        const pin = entry.claimReplayCompletion(ctx.publication_root_generation, schema, revision);
+        // Carry only the original claim through the watermark. A retry
+        // without a claim may seed a current reader, never take a later pin.
+        if (refreshTextCutLocked(ctx, entry, revision, pin, source) == .busy)
+            return if (pin) |pending| .{ .reserved = pending } else .busy;
+        if (pin) |pending| pending.finish();
+        return .done;
+    }
+
+    // Inline installs and manual replay have no post-watermark observer.
+    fn publishInlineTextCutLocked(ctx: *AsyncContext, name: []const u8, revision: u64) void {
+        const prepared = prepareTextCutLocked(ctx, name, revision, .checkpoint);
+        defer prepared.finish();
+        if (prepared != .done) {
+            const entry = ctx.index_manager.textIndexEntry(name) orelse return;
+            _ = refreshTextCutLocked(ctx, entry, revision, prepared.reservation(), .checkpoint);
+        }
+    }
+
+    // A caller draining its own replay may already hold other locks.
+    // Never wait for catalog admission here, or for database apply.
+    fn refreshTextCut(ctx: *AsyncContext, name: []const u8, revision: u64, preparation: TextPublication) TextPublication {
+        if (!ctx.index_manager.catalog_mutex.tryLockShared()) return .busy;
+        defer ctx.index_manager.catalog_mutex.unlockShared();
+        const entry = ctx.index_manager.textIndexEntry(name) orelse return .done;
+        return refreshTextCutLocked(ctx, entry, revision, preparation.reservation(), .retry);
+    }
+
+    fn refreshTextCutLocked(ctx: *AsyncContext, entry: *index_manager_mod.IndexManager.TextIndex, revision: u64, claim: ?*index_manager_mod.IndexManager.TextIndex.PendingCut, source: TextCutSource) TextPublication {
+        const manager = ctx.index_manager;
+        // An inline Lite install can be the only replay edge, and precedes
+        // the writer's target notification. Select the same cached plan
+        // before either participant decides whether to seed a reader.
+        if (ctx.publication_root_generation != null and !ctx.projection_only and !ctx.relational_base_rows)
+            manager.primeScopedTextPlan(revision);
+        defer manager.refreshScopedCuts(entry, revision);
+        defer if (entry.text_requested.load(.acquire) == revision) manager.refreshTextCohort(revision, entry.text_group.load(.acquire));
+        const pin = claim orelse return seedPrimaryCut(ctx, entry, revision) catch .done;
         // Never wait here for a writer that may be waiting on this worker.
         if (!entry.apply_mutex.tryLock()) return .busy;
         defer entry.apply_mutex.unlock();
         if (!entry.analysis_mutex.tryLockShared()) return .busy;
         defer entry.analysis_mutex.unlockShared();
-        const pin = entry.takePendingThrough(revision) orelse return .done;
-        defer pin.release();
         // Never combine a skipped primary boundary with later postings.
         const registry = manager.schema_registry orelse return .done;
         if (pin.revision != revision or entry.backfill_active.load(.acquire) != 0 or
@@ -6728,6 +6784,29 @@ pub const DB = struct {
             manager.activeSchemaVersion() != pin.binding.version or
             entry.projection_revision != pin.binding.projection or entry.instance_id != pin.binding.instance or
             manager.textCutPressure()) return .done;
+        if (entry.persistent.inlinePublicationsPending()) return .busy;
+        switch (source) {
+            // Only native-catalog indexes allow concurrent inline installs.
+            // A fast-forward across an empty replay window can let a later
+            // install overtake even a worker's pre-watermark callback.
+            .worker, .checkpoint => if (source == .checkpoint or entry.persistent.main_backend == .native_catalog) {
+                var probe = ctx.store.beginProbeTxn() catch return .done;
+                defer probe.abort();
+                const checkpoint = apply_state.loadProjectionCheckpointTxn(&probe, entry.config.name) catch return .done;
+                if (checkpoint.status != .clean or checkpoint.applied_sequence > revision) return .done;
+                // Caller and inline notifications follow durable progress.
+                // Workers can precede it. The primary can lead either path.
+                if (source == .checkpoint and checkpoint.applied_sequence != revision) return .done;
+            },
+            .retry => {
+                // A worker retry runs after its live watermark, which can
+                // precede durable progress. Require the original primary.
+                var probe = ctx.store.beginProbeTxn() catch return .done;
+                defer probe.abort();
+                const actual = ctx.store.lastReplaySequenceFromTxn(&probe, 0) catch return .done;
+                if (actual != revision) return .done;
+            },
+        }
         const view = entry.persistent.writer.acquireStatementSnapshot() catch return .done;
         defer view.release();
         // The consuming statement checks schema, root and current visibility.
@@ -6736,19 +6815,20 @@ pub const DB = struct {
         return .done;
     }
 
-    // Replay has released its watermark mutex. Never wait for apply here:
+    // Replay is outside its watermark mutex. Never wait for apply here:
     // the writer may be waiting for this worker. The text writer fence and
     // journal sequence prove that an independently opened txn is compatible.
-    fn seedPrimaryCut(ctx: *AsyncContext, entry: *index_manager_mod.IndexManager.TextIndex, revision: u64) !void {
-        const root = ctx.publication_root_generation orelse return;
+    fn seedPrimaryCut(ctx: *AsyncContext, entry: *index_manager_mod.IndexManager.TextIndex, revision: u64) !TextPublication {
+        const root = ctx.publication_root_generation orelse return .done;
         const manager = ctx.index_manager;
-        const registry = manager.schema_registry orelse return;
+        const registry = manager.schema_registry orelse return .done;
         if (revision == 0 or ctx.projection_only or ctx.relational_base_rows or entry.backfill_active.load(.acquire) != 0 or
-            !entry.coversPrimaryDocuments() or entry.isPrivacyProjection()) return;
-        if (!entry.apply_mutex.tryLock()) return;
+            !entry.canSeedCut(revision)) return .done;
+        if (!entry.apply_mutex.tryLock()) return .busy;
         defer entry.apply_mutex.unlock();
-        if (!entry.analysis_mutex.tryLockShared()) return;
+        if (!entry.analysis_mutex.tryLockShared()) return .busy;
         defer entry.analysis_mutex.unlockShared();
+        if (entry.persistent.inlinePublicationsPending()) return .busy;
         const binding: index_manager_mod.IndexManager.TextCut.Binding = .{
             .root = root,
             .schema = registry.namespace_generation.load(.acquire),
@@ -6760,18 +6840,20 @@ pub const DB = struct {
         // A requested intermediate boundary takes precedence over sampling.
         if (entry.acquireCut()) |cut| {
             defer cut.release();
-            if (std.meta.eql(binding, cut.binding) and revision -| cut.revision < 64 and entry.text_requested.load(.acquire) != revision) return;
+            if (std.meta.eql(binding, cut.binding) and revision -| cut.revision < index_manager_mod.IndexManager.text_cut_interval and
+                entry.text_requested.load(.acquire) != revision and !entry.wantsScopeCut(revision)) return .done;
         }
-        if (manager.textCutPressure()) return;
+        if (manager.textCutPressure()) return .done;
         var primary = try ctx.store.beginReadTxn();
         defer primary.abort();
-        if (try ctx.store.lastReplaySequenceFromTxn(&primary, 0) != revision) return;
-        const summary = try doc_identity.readVisibilitySummaryTxn(&primary) orelse return;
+        if (try ctx.store.lastReplaySequenceFromTxn(&primary, 0) != revision) return .done;
+        const summary = try doc_identity.readVisibilitySummaryTxn(&primary) orelse return .done;
         const identity = @max(revision, doc_identity.latestGenerationFromSummary(summary));
         // Primary statements resolve tombstones through this pinned txn.
         const view = try entry.persistent.writer.acquireStatementSnapshot();
         defer view.release();
         entry.publishCut(manager.alloc, &primary, view, revision, identity, binding);
+        return .done;
     }
 
     // A shared payload rebuild can finish after every posting worker
@@ -6884,16 +6966,16 @@ pub const DB = struct {
         return .done;
     }
 
-    fn notifyDerivedAppliedSequenceAdvanced(ptr: *anyopaque, index_name: []const u8, applied_sequence: u64) void {
+    fn notifyDerivedAppliedSequenceAdvanced(ptr: *anyopaque, index_name: []const u8, applied_sequence: u64, preparation: TextPublication) void {
         const ctx: *AsyncContext = @ptrCast(@alignCast(ptr));
-        const text_attempt = refreshTextCut(ctx, index_name, applied_sequence);
+        const retry_text = preparation != .done and refreshTextCut(ctx, index_name, applied_sequence, preparation) == .busy;
         // A try-lock miss must not silently consume the only completion
         // edge. Retry after status publication with all leases released.
         // Never park a worker behind a writer waiting for this watermark.
         const attempt = refreshHybridCut(ctx, index_name, applied_sequence);
         defer {
-            if (text_attempt == .busy) _ = refreshTextCut(ctx, index_name, applied_sequence);
-            if (attempt == .busy or text_attempt == .busy) _ = refreshHybridCut(ctx, index_name, applied_sequence);
+            if (retry_text) _ = refreshTextCut(ctx, index_name, applied_sequence, preparation);
+            if (attempt == .busy or retry_text) _ = refreshHybridCut(ctx, index_name, applied_sequence);
         }
         // The executor invokes this only after persistence, publishing its live
         // applied watermark, and releasing its mutex. Dense lifecycle status
@@ -63779,6 +63861,13 @@ pub const DB = struct {
     /// publishing an ambiguous aggregate.
     pub fn searchWithDenseProfile(self: *DB, alloc: Allocator, req: types.SearchRequest) !SearchWithDenseProfileResult {
         if (comptime storage_engine.enabled) return storage_engine.call("searchWithDenseProfile", .{ self, alloc, req });
+        // The public API uses this entry point for any profiled query. With
+        // no dense lane there is no separate profile to collect. Keep the
+        // ordinary statement owner, including its receipt and minimum wait.
+        if (req.dense == null and req.query != .dense_knn and req.dense_queries.len == 0) {
+            const page = try self.searchWithCapturedRequest(alloc, req);
+            return .{ .request = page.request, .result = page.result };
+        }
         const started = platform_time.monotonicNs();
         var accounting = QueryRecoveryAccounting{};
         defer accounting.elapsed.deinit(self.alloc);
@@ -69892,8 +69981,24 @@ pub const DB = struct {
                     inline else => |ptr| try ptr.primary.forkStatementRead(),
                 };
             }
+
+            fn atTarget(pin: Reservation, target: u64, generation: u64) !?*index_mod.IndexSnapshot {
+                if (pin.revision() != target or pin.identity() != generation) return error.CatalogGenerationChanged;
+                if (pin == .pending and pin.pending.abandoned.load(.acquire)) return error.IndexRebuilding;
+                return pin.snapshot();
+            }
+
+            // Admission has validated every reservation before the first swap.
+            fn install(pin: Reservation, source: *db_query_search.PinnedTextSource) void {
+                std.debug.assert(source.ownership == .snapshot);
+                const old = source.snapshot;
+                source.snapshot = pin.snapshot().?.retain();
+                old.release();
+                pin.release();
+            }
         };
         reservation: ?Reservation = null,
+        parent_reservation: ?Reservation = null,
         publication: ?[16]u8 = null,
         needs_visibility: bool = false,
         db: *DB,
@@ -69929,16 +70034,20 @@ pub const DB = struct {
 
         // Admission is the only phase that can advance to a reserved
         // primary. Once execution starts, hold only the selected readers.
+        fn releaseReservations(self: *@This()) void {
+            if (self.reservation) |pin| pin.release();
+            self.reservation = null;
+            if (self.parent_reservation) |pin| pin.release();
+            self.parent_reservation = null;
+        }
+
         fn discardReservations(self: *@This()) void {
-            if (self.reservation) |pin| {
-                self.reservation = null;
-                pin.release();
-            }
+            self.releaseReservations();
             for (self.peers) |*peer| peer.discardReservations();
         }
 
         fn release(self: *@This()) void {
-            if (self.reservation) |pin| pin.release();
+            self.releaseReservations();
             for (self.peers) |*peer| peer.release();
             if (self.parent_source) |*scope| scope.deinit();
             if (self.source) |*source| source.deinit();
@@ -70030,6 +70139,17 @@ pub const DB = struct {
             };
         }
 
+        // Deferred projections consume a winner supplied by the reduction
+        // pass. Recheck its key and ordinal against the original transaction.
+        fn requireWinner(actual: ?doc_identity.DocOrdinal, ordinal: doc_identity.DocOrdinal, scoped: types.SearchRequest) !void {
+            if ((actual orelse return error.IndexRebuilding) != ordinal) return error.CatalogGenerationChanged;
+            if (scoped.resolved_doc_filter) |raw| {
+                const scope: *const doc_set.ResolvedDocFilter = @ptrCast(@alignCast(raw));
+                if (!scope.include.containsOrdinal(ordinal) or scope.exclude.containsOrdinal(ordinal))
+                    return error.CatalogGenerationChanged;
+            }
+        }
+
         fn expandPassages(self: *@This(), a: Allocator, hit: *types.SearchHit, scoped: types.SearchRequest, term: types.TextQuery, execution: db_query_search.SearchTextQueryExecutor) !void {
             // An ID-only source winner can still carry matching descendants.
             // Validate it against the ordinal retained by the ranking pass.
@@ -70039,13 +70159,7 @@ pub const DB = struct {
             if (self.mixed_members or (self.needs_visibility and scoped.hierarchy_group_level == .source)) {
                 // Descendants replace the original predicate with one ordinal.
                 // Bind that ordinal to the admitted source before doing so.
-                const actual = try doc_identity.lookupLiveOrdinalTxn(a, &self.txn, hit.id) orelse return error.IndexRebuilding;
-                if (actual != ordinal) return error.CatalogGenerationChanged;
-                if (scoped.resolved_doc_filter) |raw| {
-                    const scope: *const doc_set.ResolvedDocFilter = @ptrCast(@alignCast(raw));
-                    if (!scope.include.containsOrdinal(ordinal) or scope.exclude.containsOrdinal(ordinal))
-                        return error.CatalogGenerationChanged;
-                }
+                try requireWinner(try doc_identity.lookupLiveOrdinalTxn(a, &self.txn, hit.id), ordinal, scoped);
             }
             var expansion = types.canonicalGroupedMatchDescendantRequest(scoped, &.{hit.id});
             // The ordinal below binds the parent using the original index
@@ -70204,6 +70318,56 @@ pub const DB = struct {
             // private entries and let the parse arena reclaim its own data.
             for (hierarchy_navigation.public_internal_fields) |field| _ = parsed.value.object.fetchOrderedRemove(field);
             return try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+        }
+
+        // A direct document is its group's only match. Use the winning
+        // keys and scores instead of rerunning the query or projecting the
+        // already restricted parent fields. The nested selector is independent.
+        // Local pages own contiguous hits. A distributed reduction passes
+        // pointers to the winning subset, in their original result slots.
+        fn attachDirectMatches(self: *@This(), a: Allocator, hits: anytype, scoped: ?types.SearchRequest) !void {
+            const req = self.request;
+            if (req.hierarchy_group_level != .source or req.max_chunks_per_parent == 0) return error.UnsupportedQueryRequest;
+            var keys: [32][]const u8 = undefined;
+            var remaining = hits;
+            while (remaining.len != 0) {
+                try db_query_search.checkSearchRequestDeadline(req);
+                const winners = remaining[0..@min(keys.len, remaining.len)];
+                for (winners, 0..) |hit, i| {
+                    if (hit.artifact_ref != null or hit.chunk_hits.len != 0) return error.InvalidChunkArtifact;
+                    keys[i] = hit.id;
+                }
+                const ids = keys[0..winners.len];
+                if (scoped) |scope| {
+                    // Copy and validate a whole page before projecting it.
+                    // The short fork bounds Lite's borrowed directory values
+                    // independently of the retained statement lifetime.
+                    const ordinals = try doc_identity.lookupLiveOrdinalPage(a, &self.txn, ids);
+                    defer a.free(ordinals);
+                    for (winners, ordinals) |hit, ordinal|
+                        try requireWinner(ordinal, hit.doc_ordinal orelse return error.UnsupportedQueryRequest, scope);
+                }
+                var nested = types.canonicalGroupedMatchDescendantRequest(req, ids);
+                nested.defer_stored_projection = false;
+                const rows = if (nested.include_stored) try many(self, a, nested, ids) else null;
+                defer if (rows) |values| freeOptionalOwnedBytes(a, values);
+                for (0..winners.len) |i| {
+                    const hit = if (@TypeOf(winners[i]) == types.SearchHit) &winners[i] else winners[i];
+                    const bytes = if (rows) |values| values[i] orelse return error.IndexRebuilding else null;
+                    const match = try a.alloc(types.ChunkHit, 1);
+                    errdefer a.free(match);
+                    match[0] = .{
+                        .id = try a.dupe(u8, hit.id),
+                        .score = hit.score,
+                        .distance = hit.distance,
+                        .stored_data = bytes,
+                        .projected_match = bytes != null,
+                    };
+                    if (rows) |values| values[i] = null;
+                    hit.chunk_hits = match;
+                }
+                remaining = remaining[winners.len..];
+            }
         }
 
         fn attachAsset(self: *@This(), a: Allocator, hit: *types.SearchHit, name: []const u8) !void {
@@ -71093,7 +71257,10 @@ pub const DB = struct {
             // A reservation can only exchange the text and dense readers.
             if (statement.sparse_pin != null) return false;
             if (statement.graph_authority != null or statement.scope_bound or statement.scope_used or reader.publication == null or reader.reservation == null or reader.asset != null or
-                reader.parent_source != null or statement.vectors.len != statement.reserved_vectors.len or statement.scope != null) return false;
+                statement.vectors.len != statement.reserved_vectors.len or statement.scope != null) return false;
+            if (reader.parent_source) |*predicate| {
+                if (reader.parent_reservation == null or predicate.ownership != .snapshot) return false;
+            }
             for (reader.peers) |peer| if (peer.reservation == null or peer.target != reader.target) return false;
             return true;
         }
@@ -71110,9 +71277,14 @@ pub const DB = struct {
             for (0..count) |i| {
                 const reader = if (i == 0) root else &root.peers[i - 1];
                 const pin = reader.reservation.?;
-                if (pin.revision() != root.target or pin.identity() != target_identity or reader.source.?.ownership != .snapshot)
-                    return error.CatalogGenerationChanged;
-                if (pin.snapshot() == null) return false;
+                if (reader.source.?.ownership != .snapshot) return error.CatalogGenerationChanged;
+                if (try pin.atTarget(root.target, target_identity) == null) return false;
+            }
+            // A direct field and its document predicate must reach the
+            // original fence together. Neither can advance independently.
+            if (root.parent_reservation) |pin| {
+                const predicate = try pin.atTarget(root.target, target_identity) orelse return false;
+                if (!try predicate.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
             }
             const a = statement.arena.allocator();
             const forks = try a.alloc(docstore_mod.DocStore.Txn, count);
@@ -71131,18 +71303,18 @@ pub const DB = struct {
             try statement.validateCurrent();
             for (forks, 0..) |txn, i| {
                 const reader = if (i == 0) root else &root.peers[i - 1];
-                const pin = reader.reservation.?;
-                const old = reader.source.?.snapshot;
-                reader.source.?.snapshot = pin.snapshot().?.retain();
-                old.release();
+                reader.reservation.?.install(&reader.source.?);
+                reader.reservation = null;
                 reader.txn.abort();
                 reader.txn = txn;
                 reader.revision = root.target;
                 reader.generation = target_identity;
                 reader.request.identity_read_generation = target_identity;
                 reader.needs_visibility = true;
-                reader.reservation = null;
-                pin.release();
+            }
+            if (root.parent_reservation) |pin| {
+                pin.install(&root.parent_source.?);
+                root.parent_reservation = null;
             }
             staged = 0;
             // No fallible steps between exchanging text and dense readers.
@@ -72491,12 +72663,29 @@ pub const DB = struct {
         }
 
         pub fn expandShardWinner(statement: *@This(), a: Allocator, winner: *types.SearchHit, per_list: ListStats) !void {
+            return statement.expandShardWinners(a, &.{winner}, per_list);
+        }
+
+        pub fn expandShardWinners(statement: *@This(), a: Allocator, winners: []const *types.SearchHit, per_list: ListStats) !void {
+            const reader = &statement.reader;
+            if (statement.vector_only or reader.asset != null or reader.mixed_members) {
+                for (winners) |winner| try statement.expandMemberWinner(a, winner, per_list);
+                return;
+            }
+            if (!reader.request.hierarchy_grouped_matches or reader.source == null or winners.len == 0) return;
+            if (per_list.len != 1) return error.CatalogGenerationChanged;
+            try db_query_search.checkSearchRequestDeadline(reader.request);
+            try statement.validateCurrent();
+            const scoped = try statement.textScope(try statement.scopedRequest(false), 0);
+            try reader.attachDirectMatches(a, winners, scoped);
+        }
+
+        fn expandMemberWinner(statement: *@This(), a: Allocator, winner: *types.SearchHit, per_list: ListStats) !void {
             if (statement.vector_only) {
                 if (per_list.len != 0 or !statement.reader.request.hierarchy_grouped_matches) return error.InvalidQueryRequest;
                 return statement.expandVectorUnit(a, winner);
             }
             const reader = &statement.reader;
-            if (reader.asset == null and !reader.mixed_members) return;
             if (per_list.len != 1) return error.CatalogGenerationChanged;
             try db_query_search.checkSearchRequestDeadline(reader.request);
             var scoped = try statement.textScope(try statement.scopedRequest(false), 0);
@@ -73105,13 +73294,9 @@ pub const DB = struct {
     }
 
     fn captureTextLists(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, retained_only: bool) !TextStatement {
-        const manager = self.core.index_manager;
         const scratch = arena.allocator();
         const lists = req.full_text_queries;
         const entries = try scratch.alloc(*index_manager_mod.IndexManager.TextIndex, lists.len);
-        const peers = try scratch.alloc(TextStatement, lists.len - 1);
-        const cuts = try scratch.alloc(*index_manager_mod.IndexManager.TextCut, lists.len);
-        const target = self.core.nextDerivedSequence();
         for (lists, entries) |list, *entry| {
             if (list.index_name.len == 0 or !statementTextSupported(list.query, false, 32)) return error.UnsupportedQueryRequest;
             entry.* = self.core.textIndexEntry(list.index_name) orelse return error.IndexNotFound;
@@ -73128,7 +73313,31 @@ pub const DB = struct {
         for (req.dense_queries, dense) |list, *entry| {
             entry.* = (try denseIndexCallback(self, list.index_name)) orelse return error.IndexNotFound;
         }
-        {
+        return self.captureTextGroupLocked(a, arena, req, lists, entries, dense, retained_only, .scorers);
+    }
+
+    // Auxiliary predicate readers and additional scoring lists use the same
+    // last complete publication. Only the caller decides which readers score.
+    fn captureTextGroupLocked(
+        self: *DB,
+        a: Allocator,
+        arena: *std.heap.ArenaAllocator,
+        req: types.SearchRequest,
+        lists: []const types.NamedFullTextQuery,
+        entries: []const *index_manager_mod.IndexManager.TextIndex,
+        dense: []const *VectorEntry,
+        retained_only: bool,
+        role: enum { scorers, scoped },
+    ) !TextStatement {
+        const scratch = arena.allocator();
+        const manager = self.core.index_manager;
+        std.debug.assert(role != .scoped or (entries.len == 2 and dense.len == 0));
+        const peers = try scratch.alloc(TextStatement, lists.len - 1);
+        const cuts = try scratch.alloc(*index_manager_mod.IndexManager.TextCut, lists.len);
+        const target = self.core.nextDerivedSequence();
+        if (role == .scoped) {
+            entries[0].requestScope(entries[1], target);
+        } else {
             try lockStatementCohort(&manager.cohort_mutex, req);
             defer manager.cohort_mutex.unlock();
             manager.registerTextGroupLocked(target, entries, dense);
@@ -73138,11 +73347,16 @@ pub const DB = struct {
             var held: usize = 0;
             defer for (cuts[0..held]) |cut| cut.release();
             if (common) {
-                try lockStatementCohort(&manager.cohort_mutex, req);
-                defer manager.cohort_mutex.unlock();
-                for (entries) |entry| {
-                    cuts[held] = entry.acquireTextCut(true) orelse return error.IndexRebuilding;
-                    held += 1;
+                if (role == .scoped) {
+                    cuts[0..2].* = entries[0].acquireScopedCuts(entries[1].instance_id) orelse return error.IndexRebuilding;
+                    held = 2;
+                } else {
+                    try lockStatementCohort(&manager.cohort_mutex, req);
+                    defer manager.cohort_mutex.unlock();
+                    for (entries) |entry| {
+                        cuts[held] = entry.acquireTextCut(true) orelse return error.IndexRebuilding;
+                        held += 1;
+                    }
                 }
             }
             var first: ?TextStatement = null;
@@ -73164,7 +73378,11 @@ pub const DB = struct {
             } else {
                 const reader = first.?;
                 first = null;
-                if (!common) manager.refreshTextCohort(reader.revision, entries[0].text_group.load(.acquire));
+                if (!common) {
+                    if (role == .scoped) {
+                        if (!manager.textCutPressure()) entries[0].rememberScope(entries[1], reader.revision);
+                    } else manager.refreshTextCohort(reader.revision, entries[0].text_group.load(.acquire));
+                }
                 return reader;
             }
         }
@@ -73437,12 +73655,10 @@ pub const DB = struct {
         // checks both current and captured publication audiences below.
         const fenced_members = fence != null and !multi_text and req.return_mode == .member and !req.hierarchy_grouped_matches;
         const fenced_groups = fence != null and !multi_text and !hybrid and sparse == null and grouped_source;
+        if (grouped_source) try requireRankedProjection(req, req.hierarchy_match_fields);
         if (fenced_members or fenced_groups) {
             if (req.highlight) |options| try requireRankedProjection(req, options.fields);
-            if (fenced_groups) {
-                try requireRankedProjection(req, req.fields);
-                try requireRankedProjection(req, req.hierarchy_match_fields);
-            }
+            if (fenced_groups) try requireRankedProjection(req, req.fields);
             shape.recorded_context_audience = null;
         }
         const vector_only = fence != null and hybrid and !@import("query/control_contract.zig").hasStatementText(req);
@@ -73468,6 +73684,13 @@ pub const DB = struct {
                 req.exclusion_query_json.len != 0 or req.filter_doc_ids_positive or
                 req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0)
                 return error.UnsupportedQueryRequest;
+            shape.value_search_execution = .{};
+        } else if (!std.meta.eql(req.value_search_execution, (types.SearchRequest{}).value_search_execution) and
+            @import("query/control_contract.zig").hasStatementText(req) and !requestHasLogicalValues(req))
+        {
+            // Indexed callers can budget an unused fallback. Only normalize
+            // the probe. Keep the actual limits and never admit a borrowed
+            // work counter, a scan plan or a logical value predicate here.
             shape.value_search_execution = .{};
         }
         // Native members can also project source ancestors and exclusions
@@ -73847,6 +74070,17 @@ pub const DB = struct {
         }
         var scoped = try statement.scopedRequest(background);
         scoped.distributed_text_stats = term_stats;
+        // A scoped field has a different corpus from its document index.
+        // Use the same pinned term frequencies as the distributed reducer.
+        // Never replace the coordinator's global statistics with local ones.
+        const local_stats = if (usage != .defer_matches and term_stats.len == 0 and list_stats.len == 0 and
+            reader.parent_source != null and reader.asset == null and !reader.mixed_members and
+            !multi_text and !hybrid and !request.count_only and request.limit != 0)
+            try db_query_search.collectPinnedSearchRequestTextStats(a, scoped, &reader.source.?)
+        else
+            &.{};
+        defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, local_stats);
+        if (local_stats.len != 0) scoped.distributed_text_stats = local_stats;
         if (request.highlight != null and reader.asset != null) return error.UnsupportedQueryRequest;
         scoped.highlight = null;
         scoped.aggregations_json = "";
@@ -74037,13 +74271,17 @@ pub const DB = struct {
                 .sources = .{.{ .artifact = name, .field = "text" }},
                 .enrichments = .{.{ .name = name, .kind = "asset", .content_type = "text/plain" }},
             }, .{});
-        } else if (reader.source.?.selected_field) |field| {
-            // A single field proof describes a union only when every
-            // participating reader actually selects the same field.
-            for (reader.peers) |*peer| {
-                const other = peer.source.?.selected_field orelse break;
-                if (!std.mem.eql(u8, field, other)) break;
-            } else result.read_projection = try @import("../../common/full_text_projection.zig").encode(result.alloc, field);
+        } else {
+            if (!defer_matches and request.hierarchy_grouped_matches)
+                try reader.attachDirectMatches(a, result.hits, null);
+            if (reader.source.?.selected_field) |field| {
+                // A single field proof describes a union only when every
+                // participating reader actually selects the same field.
+                for (reader.peers) |*peer| {
+                    const other = peer.source.?.selected_field orelse break;
+                    if (!std.mem.eql(u8, field, other)) break;
+                } else result.read_projection = try @import("../../common/full_text_projection.zig").encode(result.alloc, field);
+            }
         }
         try externalizeSearchResultArtifactIds(a, &result);
         try statement.validateDelivery(a);
@@ -74087,23 +74325,44 @@ pub const DB = struct {
             // A named field index can rank a title, but cannot decide an
             // organization predicate. Resolve that predicate on the bound
             // primary at the same cut before collecting any top-k hits.
-            if (!fenced or req.full_text_queries.len != 1 or req.dense_queries.len != 0 or
+            if (req.full_text_queries.len != 1 or req.dense_queries.len != 0 or
                 req.list_filters.len != 0 or req.doc_filter_bindings.len != 0 or
                 (req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0) or
                 ranked.isPrivacyProjection() or ranked.chunk_name != null or ranked.source_artifact_names.len != 0)
                 return error.UnsupportedQueryRequest;
-            // The admitting catalog must bind both names. Capture validates
-            // each incarnation under this same apply lease.
-            var ranked_bound = false;
-            var primary_bound = false;
-            for (req.index_alias_fences) |binding| {
-                if (std.mem.eql(u8, binding.name, name)) ranked_bound = true;
-                if (std.mem.eql(u8, binding.name, primary)) primary_bound = true;
+            // Public routing names the physical primary in both slots. The
+            // local capture and the fenced shard capture both hold apply-shared
+            // while pinning the pair. A catalog-bound request must still prove
+            // both incarnations, even if its primary name is also explicit.
+            if (req.index_alias_fences.len != 0 or req.recorded_context_audience != null or
+                !std.mem.eql(u8, req.index_name orelse "", primary))
+            {
+                var ranked_bound = false;
+                var primary_bound = false;
+                for (req.index_alias_fences) |binding| {
+                    if (std.mem.eql(u8, binding.name, name)) ranked_bound = true;
+                    if (std.mem.eql(u8, binding.name, primary)) primary_bound = true;
+                }
+                if (!ranked_bound or !primary_bound) return error.UnsupportedQueryRequest;
             }
-            if (!ranked_bound or !primary_bound) return error.UnsupportedQueryRequest;
-            var statement = try self.captureTextReaderLocked(a, arena, req, name, term, .primary);
+            const parent = try self.statementParentEntry(primary);
+            const pair = [_]types.NamedFullTextQuery{
+                .{ .name = req.full_text_queries[0].name, .index_name = name, .query = term },
+                .{ .name = "", .index_name = parent.config.name, .query = .match_all },
+            };
+            var statement = try self.captureTextGroupLocked(a, arena, req, &pair, &.{ ranked, parent }, &.{}, false, .scoped);
             errdefer statement.release();
-            try self.bindStatementParentLocked(a, arena, req, &statement, primary);
+            // The primary supplies the mask, never a second scoring list.
+            var scope = statement.peers[0];
+            statement.peers = &.{};
+            defer scope.release();
+            try adoptStatementParent(&statement, &scope);
+            // The auxiliary reader leaves the scoring list. Keep its
+            // reservation for physical alignment alongside the scorer.
+            if (statement.reservation != null and statement.target == scope.target) {
+                statement.parent_reservation = scope.reservation;
+                scope.reservation = null;
+            }
             return statement;
         }
         const named_member = fenced and req.return_mode == .member and !req.hierarchy_grouped_matches and
@@ -74205,19 +74464,29 @@ pub const DB = struct {
         return statement;
     }
 
-    fn bindStatementParentLocked(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, statement: *TextStatement, primary: []const u8) !void {
+    fn statementParentEntry(self: *DB, primary: []const u8) !*index_manager_mod.IndexManager.TextIndex {
         if (primary.len == 0) return error.UnsupportedQueryRequest;
         const entry = self.core.textIndexEntry(primary) orelse return error.UnsupportedQueryRequest;
         if (entry.isPrivacyProjection() or !entry.coversPrimaryDocuments() or self.core.index_manager.textEntryIsChunkBacked(entry)) return error.UnsupportedQueryRequest;
+        return entry;
+    }
+
+    fn bindStatementParentLocked(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, statement: *TextStatement, primary: []const u8) !void {
+        const entry = try self.statementParentEntry(primary);
         // Ordinary document readers can apply the identity visibility mask.
         // Generated postings additionally require the exact enriched prefix.
         const frontier: TextReaderFrontier = if (statement.asset == null) .primary else .{ .parent = statement.revision };
         var scope = try self.captureTextReaderLocked(a, arena, req, entry.config.name, .match_all, frontier);
         defer scope.release();
+        try adoptStatementParent(statement, &scope);
+    }
+
+    fn adoptStatementParent(statement: *TextStatement, scope: *TextStatement) !void {
         if (scope.revision != statement.revision or scope.generation != statement.generation) return error.IndexRebuilding;
         if (!try scope.source.?.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
         statement.needs_visibility = statement.needs_visibility or scope.needs_visibility;
-        statement.parent_source = try scope.source.?.clone();
+        statement.parent_source = scope.source;
+        scope.source = null;
     }
 
     const TextReaderFrontier = union(enum) {
@@ -74264,8 +74533,9 @@ pub const DB = struct {
         try self.failIfIndexQuarantined(name);
 
         var seq = self.core.nextDerivedSequence();
-        // Pin first. The worker advances its watermark before publishing
-        // the pair. Reading these in reverse can reject a newer valid pair.
+        // A published pair carries its own coverage proof. Replay can
+        // install it before advertising progress to synchronous writers.
+        // The live cursor is needed only to certify a fresh primary read.
         const cached = if (frontier == .hybrid) frontier.hybrid else entry.acquireCut();
         defer if (frontier != .hybrid) {
             if (cached) |cut| cut.release();
@@ -74357,7 +74627,8 @@ pub const DB = struct {
         fresh = null;
         errdefer txn.abort();
         if (previous) |cut| {
-            if (!try textCutCovered(entry, &txn, applied, cut.revision)) return error.IndexRebuilding;
+            // Publication proved the text snapshot against this exact
+            // primary. Generated payloads have a separate checkpoint.
             if ((frontier == .asset or frontier == .mixed) and !try assetCutCovered(a, &txn, cut.revision)) return error.IndexRebuilding;
         }
         const source: db_query_search.PinnedTextSource = blk: {
@@ -74422,7 +74693,7 @@ pub const DB = struct {
             // Fresh and cached cuts have both proved textCutCovered in
             // their paired primary transaction. A partial, private or
             // generated projection still needs actual field postings.
-            if ((frontier == .primary or frontier == .parent) and entry.coversPrimaryDocuments() and
+            if ((frontier == .primary or frontier == .parent or frontier == .hybrid) and entry.coversPrimaryDocuments() and
                 !entry.isPrivacyProjection() and !self.core.index_manager.textEntryIsChunkBacked(entry))
                 pin.predicate_coverage = .complete_projection;
             if (entry.runtime_schema) |runtime| {
@@ -88642,7 +88913,12 @@ fn callerPublicationBoundary(ctx: ?*AsyncContext, ref: index_manager_mod.Managed
 // Caller replay owns the lane. Only publish the native cut here, never
 // invoke the threaded post-watermark observer under caller ownership.
 fn publishCallerTextCut(ctx: *AsyncContext, name: []const u8, sequence: u64) void {
-    if (DB.refreshTextCut(ctx, name, sequence) == .busy) _ = DB.refreshTextCut(ctx, name, sequence);
+    // Checkpointing this same index has released the catalog and
+    // sequence locks. As in that step, wait for catalog admission.
+    // No later worker is guaranteed to deliver a missed notification.
+    ctx.index_manager.catalog_mutex.lockShared();
+    defer ctx.index_manager.catalog_mutex.unlockShared();
+    DB.publishInlineTextCutLocked(ctx, name, sequence);
 }
 
 fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through: u64, names: []const []const u8, policy: ReplayPublicationPolicy) !void {
@@ -88657,6 +88933,7 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through
     if (managed_indexes.len == 0) return;
 
     var saw_entries = false;
+    var has_text_update = false;
     var updates = std.ArrayListUnmanaged(apply_state.AppliedSequenceUpdate).empty;
     defer updates.deinit(ctx.alloc);
     var replay_ctx = ReplayApplyContextBatch{
@@ -88711,15 +88988,22 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through
                     try saveAppliedSequencesBatchContext(ctx, &.{update}, false);
                     publishCallerTextCut(ctx.async_context.?, index_ref.name, sequence);
                     applied = sequence;
-                } else try updates.append(ctx.alloc, update);
+                } else {
+                    try updates.append(ctx.alloc, update);
+                    has_text_update = has_text_update or index_ref.kind == .full_text;
+                }
             } else try abortReplayCaptureContext(&replay_ctx, index_ref);
         }
     }
     // There is no worker to flush deferred progress after this wait.
     try saveAppliedSequencesBatchContext(ctx, updates.items, false);
-    if (ctx.async_context) |owner| {
-        for (updates.items) |update| publishCallerTextCut(owner, update.index_name, update.sequence);
-    }
+    if (has_text_update) if (ctx.async_context) |owner| {
+        // Share one lease across this checkpoint. Batches without text
+        // need no publication lease at all.
+        owner.index_manager.catalog_mutex.lockShared();
+        defer owner.index_manager.catalog_mutex.unlockShared();
+        for (updates.items) |update| DB.publishInlineTextCutLocked(owner, update.index_name, update.sequence);
+    };
     lease.release();
     try truncateReplayJournalIfSafeContext(ctx);
     // Replay persisted LEANN graphs at each window; stub what they cover.
@@ -165798,7 +166082,9 @@ test "published text query pins isolate reservations across a schema namespace r
         .projection = entry.projection_revision,
         .instance = entry.instance_id,
     };
-    // Start with an empty slot even if the initial write auto-published.
+    // With the worker paused, replay the final notification from an
+    // empty publication slot, including the pre-watermark enqueue window.
+    entry.replay_closed = null;
     entry.retireCutBefore(null);
     const Foreground = struct {
         db: *DB,
@@ -165838,7 +166124,11 @@ test "published text query pins isolate reservations across a schema namespace r
     try std.testing.expect(current.schema != previous.schema);
 
     // Completion for the old primary must not wake the old reservation.
-    try std.testing.expect(DB.refreshTextCut(database.async_context, "text", revision) == .done);
+    {
+        const claim = entry.claimReplayCompletion(null, null, revision) orelse return error.MissingReservation;
+        defer claim.finish();
+        try std.testing.expect(DB.refreshTextCut(database.async_context, "text", revision, .{ .reserved = claim }) == .done);
+    }
     try std.testing.expect(stale.ready.load(.acquire) == null);
 
     // Race two requests at exactly the same replay sequence. The first
@@ -165852,7 +166142,11 @@ test "published text query pins isolate reservations across a schema namespace r
     defer snapshot.release();
     entry.publishCut(a, &stale.primary, snapshot, revision, revision, previous);
     try std.testing.expectEqual(@as(?u64, revision), entry.pendingRevision());
-    try std.testing.expect(DB.refreshTextCut(database.async_context, "text", revision) == .done);
+    {
+        const claim = entry.claimReplayCompletion(null, null, revision) orelse return error.MissingReservation;
+        defer claim.finish();
+        try std.testing.expect(DB.refreshTextCut(database.async_context, "text", revision, .{ .reserved = claim }) == .done);
+    }
     try std.testing.expect(valid.ready.load(.acquire) != null);
     entry.publishCut(a, &stale.primary, snapshot, revision, revision, previous);
     const published = entry.acquireCut() orelse return error.MissingReplayCut;
@@ -165891,7 +166185,7 @@ test "published text query pins reject a primary overtaken by replay before enqu
     const revision = database.core.nextDerivedSequence();
     // Exercise a racing *query* reservation without borrowing the write's
     // cold pin. The second write must retain its own newer primary.
-    const cold = entry.takePendingThrough(revision) orelse return error.MissingColdPrimary;
+    const cold = entry.claimReplayCompletion(null, null, revision) orelse return error.MissingColdPrimary;
     cold.release();
     const Advance = struct {
         db: *DB,
@@ -165918,6 +166212,254 @@ test "published text query pins reject a primary overtaken by replay before enqu
     }, revision, revision, 0);
     try std.testing.expectEqual(revision + 1, advance.observed);
     try std.testing.expectEqual(@as(?u64, revision + 1), entry.pendingRevision());
+}
+
+test "published text query pins a caller replay boundary across catalog contention" {
+    const t = std.testing;
+    var tmp = try TestDirectory.init("caller-replay-publish");
+    defer tmp.cleanup();
+    var db = try DB.open(t.allocator, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"state\":\"active\"}" }}, .sync_level = .full_index });
+    try t.expect(try db.executor.pauseWorker("text"));
+    defer db.executor.resumeWorker("text");
+
+    const entry = db.core.textIndexEntry("text").?;
+    const revision = db.core.nextDerivedSequence();
+    entry.retireCutBefore(null);
+    const Caller = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This(), ctx: *AsyncContext, sequence: u64) void {
+            publishCallerTextCut(ctx, "text", sequence);
+            self.done.store(true, .release);
+        }
+    };
+    var caller: Caller = .{};
+    const catalog = &db.core.index_manager.catalog_mutex;
+    {
+        catalog.lockExclusive();
+        const thread = std.Thread.spawn(.{}, Caller.run, .{ &caller, db.async_context, revision }) catch |err| {
+            catalog.unlockExclusive();
+            return err;
+        };
+        defer thread.join();
+        defer catalog.unlockExclusive();
+        const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+        while (catalog.shared_waiters.load(.acquire) == 0 and !caller.done.load(.acquire)) {
+            if (platform_time.monotonicNs() >= deadline) return error.CallerReplayTimeout;
+            sleepNs(100 * std.time.ns_per_us);
+        }
+        try t.expect(!caller.done.load(.acquire));
+    }
+    const cut = entry.acquireCut() orelse return error.MissingCallerCut;
+    defer cut.release();
+    try t.expectEqual(revision, cut.revision);
+}
+
+test "published text query pins reject replay overtaken by a Lite inline install" {
+    for ([_]bool{ false, true }) |via_worker| {
+        try expectLateLiteTextCut(via_worker, true);
+        try expectLateLiteTextCut(via_worker, false);
+    }
+}
+
+fn expectLateLiteTextCut(via_worker: bool, install_next: bool) !void {
+    const t = std.testing;
+    const a = t.allocator;
+    var dir = try TestDirectory.init("caller-replay-inline.aflite");
+    defer dir.cleanup();
+    var handle = try @import("../lite/backend.zig").Handle.createWithOptions(a, dir.path(), .{ .no_sync = true, .io = t.io, .reclamation = .{ .enabled = false } });
+    defer handle.deinit();
+    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false }, .start_index_workers = false, .start_optional_runtimes = false, .start_independent_maintenance = false };
+    try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(a, dir.path(), opts);
+    defer db.close();
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "same", .value = "{\"content\":\"bamboo\"}" }}, .sync_level = .full_index });
+    const entry = db.core.textIndexEntry("ft").?;
+    const first = db.core.nextDerivedSequence();
+    const binding: index_manager_mod.IndexManager.TextCut.Binding = .{
+        .root = db.core.root_generation,
+        .schema = db.core.schemaNamespaceGeneration(),
+        .version = db.core.index_manager.activeSchemaVersion(),
+        .projection = entry.projection_revision,
+        .instance = entry.instance_id,
+    };
+    // Save the actual first primary. With workers off we can restore
+    // only the notification state after the second commit, simulating
+    // a ticket waiter delayed between installing and publishing its tip.
+    entry.retireCutBefore(null);
+    entry.replay_closed = null;
+    entry.requestCut(a, db.core.store, binding, first, first, 0);
+    const waiter = entry.reservePending(first, binding) orelse return error.MissingReservation;
+    defer waiter.release();
+    const pending = entry.claimReplayCompletion(null, null, first) orelse return error.MissingPrimary;
+    var detached = true;
+    defer if (detached) pending.finish();
+    var completion: execution_resources.BatchVisibilityCompletion = .{};
+    defer completion.deinit(a);
+    try db.batchInternal(.{
+        .writes = &.{.{ .key = "same", .value = "{\"content\":\"cedar\"}" }},
+        .sync_level = if (install_next) .full_index else .write,
+    }, null, .{ .visibility_completion = &completion });
+    try t.expect(!db.executor.hasWorkers());
+    try t.expectEqual(install_next, completion.targets.served_inline);
+    try t.expect(db.core.nextDerivedSequence() > first);
+    const progress = try db.core.loadAppliedSequence(a, "ft");
+    try t.expectEqual(install_next, progress > first);
+    entry.retireCutBefore(null);
+    try t.expectEqual(@as(?u64, null), entry.pendingRevision());
+    entry.replay_closed = null;
+    entry.pending_cut = pending;
+    detached = false;
+    if (via_worker) {
+        // A worker may still be preparing its earlier completion
+        // after an inline writer fast-forwarded a no-text window.
+        const result = DB.publishReplayedTextCut(db.async_context, "ft", first);
+        defer result.finish();
+        try t.expect(result == .done);
+    } else publishCallerTextCut(db.async_context, "ft", first);
+    try t.expectEqual(@as(?u64, null), entry.pendingRevision());
+    try t.expectEqual(install_next, waiter.abandoned.load(.acquire));
+    try t.expectEqual(!install_next, waiter.ready.load(.acquire) != null);
+    const cut = entry.acquireCut();
+    defer if (cut) |reader| reader.release();
+    try t.expectEqual(!install_next, cut != null);
+    if (cut) |reader| try t.expectEqual(first, reader.revision);
+}
+
+test "published text query pins settle a reservation when replay goes idle under contention" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = try TestDirectory.init("idle-replay-reservation");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"state\":\"active\"}" }}, .sync_level = .full_index });
+    try t.expect(try db.executor.pauseWorker("text"));
+    defer db.executor.resumeWorker("text");
+    const entry = db.core.textIndexEntry("text").?;
+    const revision = db.core.nextDerivedSequence();
+    const binding: index_manager_mod.IndexManager.TextCut.Binding = .{
+        .root = db.core.root_generation,
+        .schema = db.core.schemaNamespaceGeneration(),
+        .version = db.core.index_manager.activeSchemaVersion(),
+        .projection = entry.projection_revision,
+        .instance = entry.instance_id,
+    };
+    // A short conflict can be recovered after the watermark. With a
+    // persistent conflict, release the waiter's reservation even when
+    // there will be no second notification or subsequent write.
+    for ([_]bool{ true, false }) |hold_through_notification| {
+        entry.retireCutBefore(null);
+        entry.replay_closed = null; // Simulate the instant before this worker's notification.
+        entry.requestCut(a, db.core.store, binding, revision, revision, 0);
+        const pin = entry.reservePending(revision, binding) orelse return error.MissingReservation;
+        defer pin.release();
+        {
+            try t.expect(entry.apply_mutex.tryLock());
+            const prepared = DB.publishReplayedTextCut(db.async_context, "text", revision);
+            if (!hold_through_notification) entry.apply_mutex.unlock();
+            defer if (hold_through_notification) entry.apply_mutex.unlock();
+            defer prepared.finish();
+            try t.expect(prepared == .reserved);
+            // A second foreground capture sampled the pre-notification
+            // cursor. It must not wait for another replay of this revision.
+            entry.requestCut(a, db.core.store, binding, revision, revision, 0);
+            try t.expectEqual(@as(?u64, null), entry.pendingRevision());
+            try t.expect(!pin.abandoned.load(.acquire));
+            try t.expect(pin.ready.load(.acquire) == null);
+            DB.notifyDerivedAppliedSequenceAdvanced(db.async_context, "text", revision, prepared);
+        }
+        try t.expectEqual(hold_through_notification, pin.abandoned.load(.acquire));
+        try t.expectEqual(!hold_through_notification, pin.ready.load(.acquire) != null);
+        try t.expectEqual(@as(?u64, null), entry.pendingRevision());
+    }
+    // Without a pin, the retry may only seed from the current primary.
+    entry.retireCutBefore(null);
+    entry.replay_closed = null;
+    {
+        try t.expect(entry.apply_mutex.tryLock());
+        const seed = DB.publishReplayedTextCut(db.async_context, "text", revision);
+        entry.apply_mutex.unlock();
+        defer seed.finish();
+        try t.expect(seed == .busy);
+        entry.requestCut(a, db.core.store, binding, revision, revision, 0);
+        try t.expectEqual(@as(?u64, null), entry.pendingRevision());
+        DB.notifyDerivedAppliedSequenceAdvanced(db.async_context, "text", revision, seed);
+        const cut = entry.acquireCut() orelse return error.MissingIdleReader;
+        defer cut.release();
+        try t.expectEqual(revision, cut.revision);
+    }
+    // Once the primary advances, a late callback cannot use the newer
+    // writer tip to complete the previous reservation or retire its successor.
+    entry.retireCutBefore(null);
+    entry.replay_closed = null;
+    entry.requestCut(a, db.core.store, binding, revision, revision, 0);
+    const old = entry.reservePending(revision, binding) orelse return error.MissingReservation;
+    defer old.release();
+    {
+        try t.expect(entry.apply_mutex.tryLock());
+        const prepared = DB.publishReplayedTextCut(db.async_context, "text", revision);
+        entry.apply_mutex.unlock();
+        defer prepared.finish();
+        try t.expect(prepared == .reserved);
+        try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"state\":\"updated\"}" }}, .sync_level = .write });
+        const next = db.core.nextDerivedSequence();
+        try t.expect(next > revision);
+        entry.requestCut(a, db.core.store, binding, next, next, revision);
+        DB.notifyDerivedAppliedSequenceAdvanced(db.async_context, "text", revision, prepared);
+        try t.expectEqual(@as(?u64, next), entry.pendingRevision());
+    }
+    try t.expect(old.abandoned.load(.acquire));
+    try t.expect(old.ready.load(.acquire) == null);
+}
+
+test "published text query pins a completed reader before worker progress becomes visible" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = try TestDirectory.init("text-watermark-handoff");
+    defer tmp.cleanup();
+    var gate: DB.ReplayHandoffTest = .{};
+    DB.test_replay_handoff = &gate;
+    defer DB.test_replay_handoff = null;
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    defer gate.released.store(true, .release);
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try t.expect(try db.executor.pauseWorker("text"));
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"state\":\"selected\"}" }}, .sync_level = .write });
+    // Hold the optional flush lane so a durable cursor cannot mask the
+    // interval between publishing the reader and notifying progress.
+    const ctx = db.async_context;
+    const io = ctx.io orelse std.Options.debug_io;
+    ctx.applied_sequence_flush_mutex.lockUncancelable(io);
+    defer ctx.applied_sequence_flush_mutex.unlock(io);
+    db.executor.resumeWorker("text");
+    const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (!gate.entered.load(.acquire)) {
+        if (platform_time.monotonicNs() >= deadline) return error.TextHandoffTimeout;
+        sleepNs(100 * std.time.ns_per_us);
+    }
+    try t.expectEqual(0, db.executor.appliedSequence("text").?);
+    try t.expectEqual(0, try db.core.loadAppliedSequence(a, "text"));
+    const cut = db.core.textIndexEntry("text").?.acquireCut() orelse return error.MissingTextCut;
+    defer cut.release();
+    try t.expectEqual(1, cut.revision);
+    var result = try db.search(a, .{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "state", .text = "selected" } },
+        .limit = 2,
+    });
+    defer result.deinit();
+    try t.expectEqual(@as(?u64, 1), result.read_revision);
+    try t.expectEqual(1, result.hits.len);
+    try t.expectEqualStrings("a", result.hits[0].id);
 }
 
 test "published text query pins one document generation under continuous replay" {
@@ -166892,6 +167434,799 @@ test "published text query pins public source projection across worker transport
             }
         }
     }
+}
+
+test "published text query pins the routed primary scope across deferred batches on Lite" {
+    try checkDeferredScopeBatches(true);
+}
+
+test "published text query pins the routed primary scope across deferred batches on LSM" {
+    try checkDeferredScopeBatches(false);
+}
+
+fn checkDeferredScopeBatches(comptime lite: bool) !void {
+    const t = std.testing;
+    const a = t.allocator;
+    const contract = @import("../../api/query_contract.zig");
+    var tmp = try TestDirectory.init(if (lite) "deferred-scope.aflite" else "deferred-scope");
+    defer tmp.cleanup();
+    const path = tmp.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = t.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false } };
+    if (lite) try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(a, path, opts);
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    var keys: [65][12]u8 = undefined;
+    var values: [65][80]u8 = undefined;
+    var writes: [65]types.BatchWrite = undefined;
+    for (&writes, &keys, &values, 0..) |*write, *key, *value, i| {
+        const id = try std.fmt.bufPrint(key, "row{d}", .{i});
+        write.* = .{ .key = id, .value = try std.fmt.bufPrint(value, "{{\"source_id\":\"team\",\"body\":\"needle {s}\"}}", .{id}) };
+    }
+    try db.batch(.{ .sync_level = .full_index, .writes = &writes });
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"rank","full_text_search":{"query":"needle"},"filter_query":{"term":{"path":"/source_id","value":"team"}},"fields":["source_id"],"hierarchy":{"group_by":{"level":"source","matches":{"limit":1,"fields":["body"]}}},"consistency":{"mode":"published"},"limit":65}
+    );
+    defer parsed.deinit(a);
+    var req = parsed.req;
+    req.index_name = "primary";
+    req.primary_text_index_name = "primary";
+    const primary_id = db.core.textIndexEntry("primary").?.instance_id;
+    {
+        var retained = blk: {
+            var fence = try acquireFixtureStatementFence(&db);
+            defer fence.release();
+            break :blk try db.captureRankedStatementAtFence(a, req, &fence);
+        };
+        defer retained.deinit();
+        const stats = try retained.componentStats(a, 0);
+        defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+        var shard = try retained.searchShard(a, &.{stats});
+        defer shard.result.deinit();
+        var winners: [65]*types.SearchHit = undefined;
+        try t.expectEqual(winners.len, shard.result.hits.len);
+        for (&winners, shard.result.hits) |*slot, *hit| slot.* = hit;
+        // Expansion order need not match rank or key order. Release the
+        // catalog's reference while the statement still owns both readers.
+        std.mem.reverse(*types.SearchHit, &winners);
+        try db.batch(.{ .sync_level = .full_index, .writes = &.{.{
+            .key = winners[32].id,
+            .value = "{\"source_id\":\"elsewhere\",\"body\":\"replacement\"}",
+        }} });
+        const owner = db.core.textIndexEntry("rank").?;
+        const pair = owner.acquireScopedCuts(primary_id) orelse return error.MissingScopedCut;
+        for (pair) |cut| cut.release();
+        owner.retireCutBefore(2);
+        try t.expect(owner.acquireScopedCuts(primary_id) == null);
+        try retained.expandShardWinners(a, &winners, &.{stats});
+        for (winners) |hit| {
+            try t.expectEqual(1, hit.chunk_hits.len);
+            const match = hit.chunk_hits[0];
+            try t.expectEqualStrings(hit.id, match.id);
+            var bytes: [80]u8 = undefined;
+            try t.expectEqualStrings(try std.fmt.bufPrint(&bytes, "{{\"body\":\"needle {s}\"}}", .{hit.id}), match.stored_data.?);
+        }
+        try retained.validateDelivery(a);
+    }
+    var next = try db.search(a, req);
+    defer next.deinit();
+    try t.expectEqual(64, next.hits.len);
+    try t.expect(try db.deleteIndex("primary"));
+    try t.expect(db.core.textIndexEntry("rank").?.acquireScopedCuts(primary_id) == null);
+}
+
+test "published text query pins the routed primary scope across field withdrawals on Lite" {
+    try checkScopedFieldWithdrawal(true);
+}
+
+test "published text query pins the routed primary scope across field withdrawals on LSM" {
+    try checkScopedFieldWithdrawal(false);
+}
+
+fn checkScopedFieldWithdrawal(comptime lite: bool) !void {
+    const t = std.testing;
+    const a = t.allocator;
+    const contract = @import("../../api/query_contract.zig");
+    var tmp = try TestDirectory.init(if (lite) "scoped-withdrawal.aflite" else "scoped-withdrawal");
+    defer tmp.cleanup();
+    const path = tmp.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = t.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false } };
+    if (lite) try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(a, path, opts);
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"rank","full_text_search":{"query":"needle"},"filter_query":{"term":{"path":"/source_id","value":"team"}},"consistency":{"mode":"published"}}
+    );
+    defer parsed.deinit(a);
+    var req = parsed.req;
+    req.index_name = "primary";
+    req.primary_text_index_name = "primary";
+    const old = types.BatchWrite{ .key = "moving", .value = "{\"source_id\":\"other\",\"body\":\"needle\"}" };
+    const back = types.BatchWrite{ .key = "moving", .value = "{\"source_id\":\"team\",\"body\":\"needle\"}" };
+    const omitted = types.BatchWrite{ .key = "moving", .value = "{\"source_id\":\"team\"}" };
+    const empty = types.BatchWrite{ .key = "moving", .value = "{\"source_id\":\"team\",\"body\":null}" };
+    const sibling = types.BatchWrite{ .key = "sibling", .value = "{\"source_id\":\"team\",\"body\":\"needle\"}" };
+    // Empty mapper output on an indexed write, then mixed output on an
+    // asynchronous write. A newer row may not inherit the old match.
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{old} });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{omitted} });
+    {
+        var miss = try db.search(a, req);
+        defer miss.deinit();
+        try t.expectEqual(@as(?u64, 2), miss.read_revision);
+        try t.expectEqual(0, miss.hits.len);
+    }
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{back} });
+    var retained = try db.captureRankedStatement(a, req, null);
+    defer retained.deinit();
+    try t.expectEqual(3, retained.reader.revision);
+    try db.batch(.{ .sync_level = .write, .writes = &.{ empty, sibling } });
+    try db.executor.waitForIndexes(4, &.{ "rank", "primary" });
+    {
+        var newest = try db.search(a, req);
+        defer newest.deinit();
+        try t.expectEqual(@as(?u64, 4), newest.read_revision);
+        try t.expectEqual(1, newest.hits.len);
+        try t.expectEqualStrings("sibling", newest.hits[0].id);
+    }
+    const stats = try retained.componentStats(a, 0);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+    var prior = try retained.searchShard(a, &.{stats});
+    defer prior.result.deinit();
+    try t.expectEqual(1, prior.result.hits.len);
+    try t.expectEqualStrings("moving", prior.result.hits[0].id);
+    // A later replacement supersedes both tombstones.
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{back} });
+    var restored = try db.search(a, req);
+    defer restored.deinit();
+    try t.expectEqual(@as(?u64, 5), restored.read_revision);
+    try t.expectEqual(2, restored.hits.len);
+}
+
+test "published text query pins the routed primary scope across idle replay and later lag on LSM" {
+    try checkIdleScopedReplay(false);
+}
+
+test "published text query pins the routed primary scope across idle replay and later lag on Lite" {
+    try checkIdleScopedReplay(true);
+}
+
+fn checkIdleScopedReplay(comptime lite: bool) !void {
+    const t = std.testing;
+    const a = t.allocator;
+    const contract = @import("../../api/query_contract.zig");
+    var tmp = try TestDirectory.init(if (lite) "scoped-idle.aflite" else "scoped-idle");
+    defer tmp.cleanup();
+    const path = tmp.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = t.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false } };
+    if (lite) try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(a, path, opts);
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try db.addIndex(.{ .name = "cold", .kind = .full_text, .config_json = "{\"field\":\"title\"}" });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "visible", .value = "{\"source_id\":\"team\",\"body\":\"needle\",\"title\":\"needle\"}" },
+        .{ .key = "other", .value = "{\"source_id\":\"other\",\"body\":\"needle\",\"title\":\"needle\"}" },
+    } });
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"rank","full_text_search":{"query":"needle"},"filter_query":{"term":{"path":"/source_id","value":"team"}},"consistency":{"mode":"published"}}
+    );
+    defer parsed.deinit(a);
+    var req = parsed.req;
+    req.index_name = "primary";
+    req.primary_text_index_name = "primary";
+    {
+        var first = try db.search(a, req);
+        defer first.deinit();
+        try t.expectEqual(@as(?u64, 1), first.read_revision);
+    }
+    // No queries while this source is quiet. Updates to other sources
+    // still age out the original cut. They must also advance the pair.
+    const idle_end = types.max_statement_lag + 2;
+    for (2..idle_end + 1) |revision| {
+        var buf: [128]u8 = undefined;
+        const value = try std.fmt.bufPrint(&buf, "{{\"source_id\":\"other\",\"body\":\"needle {d}\",\"title\":\"needle {d}\"}}", .{ revision, revision });
+        try db.batch(.{ .sync_level = .full_index, .writes = &.{.{ .key = "other", .value = value }} });
+    }
+    try t.expect(try db.executor.pauseWorker("primary"));
+    defer db.executor.resumeWorker("primary");
+    try db.batch(.{ .sync_level = .write, .writes = &.{
+        .{ .key = "visible", .value = "{\"source_id\":\"other\",\"body\":\"changed\",\"title\":\"changed\"}" },
+    } });
+    try db.executor.waitForIndexes(idle_end + 1, &.{ "rank", "cold" });
+    // Only "rank" had a query during setup. Both fields must have a cut
+    // before admission, even on the very first "cold" request.
+    const primary_id = db.core.textIndexEntry("primary").?.instance_id;
+    for ([_][]const u8{ "cold", "rank" }) |field| {
+        const owner = db.core.textIndexEntry(field).?;
+        const pair = owner.acquireScopedCuts(primary_id) orelse return error.MissingScopedCut;
+        for (pair) |cut| cut.release();
+        var lists = [_]types.NamedFullTextQuery{req.full_text_queries[0]};
+        lists[0].index_name = field;
+        var query = req;
+        query.full_text_queries = &lists;
+        var pinned = try db.captureRankedStatement(a, query, null);
+        defer pinned.deinit();
+        try t.expect(pinned.reader.revision <= idle_end);
+        try t.expect(idle_end + 1 - pinned.reader.revision <= types.max_statement_lag);
+        var result = try db.search(a, query);
+        defer result.deinit();
+        try t.expectEqual(@as(?u64, idle_end + 1), result.target_revision);
+        try t.expectEqual(1, result.hits.len);
+        try t.expectEqualStrings("visible", result.hits[0].id);
+    }
+    // Retiring the owner slots must release both hot and cold generations
+    // without invalidating a reader already using the earlier pair. Check
+    // the store's native count before closing the database.
+    if (lite) {
+        try t.expect(try db.executor.pauseWorker("rank"));
+        defer db.executor.resumeWorker("rank");
+        try t.expect(try db.executor.pauseWorker("cold"));
+        defer db.executor.resumeWorker("cold");
+        const store = handle.native_docstore.?;
+        {
+            var held = try db.captureRankedStatement(a, req, null);
+            defer held.deinit();
+            {
+                db.core.lockApply();
+                defer db.core.unlockApply();
+                db.retireTimelineCutsLocked(.acquire);
+            }
+            try t.expect((try store.reclamationStatus()).retained_readers > 0);
+            const stats = try held.componentStats(a, 0);
+            defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+            var page = try held.searchShard(a, &.{stats});
+            defer page.result.deinit();
+            try t.expectEqual(1, page.result.hits.len);
+            try t.expectEqualStrings("visible", page.result.hits[0].id);
+        }
+        try t.expectEqual(@as(u64, 0), (try store.reclamationStatus()).retained_readers);
+    }
+}
+
+test "published text query pins the routed primary scope only for an unambiguous catalog on LSM" {
+    try checkScopedCatalog(false);
+}
+
+test "published text query pins the routed primary scope only for an unambiguous catalog on Lite" {
+    try checkScopedCatalog(true);
+}
+
+fn checkScopedCatalog(comptime lite: bool) !void {
+    const t = std.testing;
+    var tmp = try TestDirectory.init(if (lite) "scoped-policy.aflite" else "scoped-policy");
+    defer tmp.cleanup();
+    const path = tmp.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(t.allocator, path, .{ .no_sync = true, .io = t.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false } };
+    if (lite) try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(t.allocator, path, opts);
+    defer db.close();
+    try db.addIndex(.{ .name = "primary-a", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "primary-b", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "doc", .value = "{\"body\":\"first\"}" },
+    } });
+    try t.expectEqual(@as(u64, 0), db.core.textIndexEntry("rank").?.scope_primary.load(.acquire));
+
+    // The catalog generation changes. A previously ambiguous plan must
+    // seed the surviving pair, without a query to register it.
+    try t.expect(try db.deleteIndex("primary-b"));
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "doc", .value = "{\"body\":\"second\"}" },
+    } });
+    const primary = db.core.textIndexEntry("primary-a").?;
+    const rank = db.core.textIndexEntry("rank").?;
+    try t.expectEqual(primary.instance_id, rank.scope_primary.load(.acquire));
+    try t.expectEqual(@as(u64, 2), rank.scope_requested.load(.acquire));
+
+    // Request a different primary, without publishing it. Removing that
+    // primary clears the hint but does not own the still-readable pair.
+    const original_id = primary.instance_id;
+    // A full-index waiter may take the catalog exclusively on its next
+    // instruction. The paired reader cannot depend on an idle callback.
+    {
+        const pair = rank.acquireScopedCuts(original_id) orelse return error.MissingScopedPublication;
+        defer for (pair) |cut| cut.release();
+        for (pair) |cut| try t.expectEqual(@as(u64, 2), cut.revision);
+    }
+    if (lite) {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        for ([_][]const u8{ "primary-a", "rank" }) |name| {
+            const progress = (try apply_state.loadProgressTxn(&read, name)) orelse return error.MissingTextProgress;
+            try t.expectEqual(@as(u64, 2), progress.applied_sequence);
+        }
+    }
+    try db.addIndex(.{ .name = "candidate", .kind = .full_text, .config_json = "{}" });
+    const owner = db.core.textIndexEntry("rank").?;
+    {
+        const pair = owner.acquireScopedCuts(original_id) orelse return error.MissingScopedPublication;
+        defer for (pair) |cut| cut.release();
+        for (pair) |cut| try t.expectEqual(@as(u64, 2), cut.revision);
+    }
+    owner.requestScope(db.core.textIndexEntry("candidate").?, 3);
+    try t.expect(try db.deleteIndex("candidate"));
+    try t.expectEqual(@as(u64, 0), db.core.textIndexEntry("rank").?.scope_primary.load(.acquire));
+    try t.expect(try db.deleteIndex("primary-a"));
+    if (db.core.textIndexEntry("rank").?.acquireScopedCuts(original_id)) |pair| {
+        defer for (pair) |cut| cut.release();
+        return error.StaleScopedPublication;
+    }
+}
+
+test "published text query pins the routed primary scope across live replacement" {
+    const t = std.testing;
+    const a = t.allocator;
+    const contract = @import("../../api/query_contract.zig");
+    var tmp = try TestDirectory.init("scoped-replacement");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "visible", .value = "{\"source_id\":\"team\",\"body\":\"needle\"}" },
+        .{ .key = "other", .value = "{\"source_id\":\"other\",\"body\":\"needle\"}" },
+    } });
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"rank","full_text_search":{"query":"needle"},"filter_query":{"term":{"path":"/source_id","value":"team"}},"consistency":{"mode":"published"}}
+    );
+    defer parsed.deinit(a);
+    var req = parsed.req;
+    req.index_name = "primary";
+    req.primary_text_index_name = "primary";
+    var retained = blk: {
+        var fence = try acquireFixtureStatementFence(&db);
+        defer fence.release();
+        break :blk try db.captureRankedStatementAtFence(a, req, &fence);
+    };
+    defer retained.deinit();
+    // Each shadow catalog allocates IDs independently. In the serving
+    // catalog neither side may inherit another reader's identity.
+    for ([_][]const u8{ "rank", "primary" }) |name| {
+        const previous = db.core.textIndexEntry(name).?;
+        const old_id = previous.instance_id;
+        const primary_id = db.core.textIndexEntry("primary").?.instance_id;
+        var cfg = try types.IndexConfig.clone(a, previous.config);
+        defer cfg.deinit(a);
+        const rebuilt = try db.rebuildIndexWithShadowReplacement(a, cfg, .{ .max_activation_pause_ms = 5_000 }, null);
+        if (rebuilt.yielded) return error.ScopedReaderBlockedReplacement;
+        const rank = db.core.textIndexEntry("rank").?;
+        const primary = db.core.textIndexEntry("primary").?;
+        if (rank.instance_id == primary.instance_id) return error.ReplacementReusedPeerIdentity;
+        if (db.core.textIndexEntry(name).?.instance_id == old_id) return error.ReplacementReusedPredecessorIdentity;
+        if (rank.acquireScopedCuts(primary_id)) |stale| {
+            defer for (stale) |cut| cut.release();
+            return error.StaleScopedPublication;
+        }
+        var fresh = try db.search(a, req);
+        defer fresh.deinit();
+        try t.expectEqual(1, fresh.hits.len);
+        try t.expectEqualStrings("visible", fresh.hits[0].id);
+        const cuts = rank.acquireScopedCuts(primary.instance_id) orelse return error.MissingScopedPublication;
+        defer for (cuts) |cut| cut.release();
+        try t.expectEqual(rank.instance_id, cuts[0].binding.instance);
+    }
+    const stats = try retained.componentStats(a, 0);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+    var shard = try retained.searchShard(a, &.{stats});
+    defer shard.result.deinit();
+    try t.expectEqual(1, shard.result.hits.len);
+    try t.expectEqualStrings("visible", shard.result.hits[0].id);
+}
+
+test "published text query pins the routed primary scope for scoring statistics" {
+    const t = std.testing;
+    const a = t.allocator;
+    const contract = @import("../../api/query_contract.zig");
+    var tmp = try TestDirectory.init("published-scope-stats");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    // Within the requested scope, alpha is rarer. The ordering reverses
+    // if a single-owner read computes corpus statistics before filtering.
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "A", .value = "{\"source_id\":\"team\",\"body\":\"alpha alpha\"}" },
+        .{ .key = "B", .value = "{\"source_id\":\"team\",\"body\":\"beta beta\"}" },
+        .{ .key = "C", .value = "{\"source_id\":\"team\",\"body\":\"beta beta\"}" },
+        .{ .key = "D", .value = "{\"source_id\":\"elsewhere\",\"body\":\"alpha alpha\"}" },
+        .{ .key = "E", .value = "{\"source_id\":\"elsewhere\",\"body\":\"alpha alpha\"}" },
+        .{ .key = "F", .value = "{\"source_id\":\"elsewhere\",\"body\":\"alpha alpha\"}" },
+        .{ .key = "G", .value = "{\"source_id\":\"elsewhere\",\"body\":\"alpha alpha\"}" },
+    } });
+    // The repeated terms contribute twice to the phrase IDF but have
+    // one document frequency each. Both query forms must rank A first.
+    const prefix =
+        \\{"full_text_index":"rank","full_text_search":{"disjuncts":[
+    ;
+    const suffix =
+        \\],"min":1},"filter_query":{"term":{"path":"/source_id","value":"team"}},"consistency":{"mode":"published"},"limit":1}
+    ;
+    for ([_][]const u8{
+        prefix ++ "{\"match\":\"alpha\"},{\"match\":\"beta\"}" ++ suffix,
+        prefix ++ "{\"match_phrase\":\"alpha alpha\"},{\"terms\":[\"beta\",\"beta\"]}" ++ suffix,
+    }) |body| {
+        var parsed = try contract.parsePublicQueryRequest(a, null, "docs", body);
+        defer parsed.deinit(a);
+        var req = parsed.req;
+        req.index_name = "primary";
+        req.primary_text_index_name = "primary";
+        var local = try db.search(a, req);
+        defer local.deinit();
+        var retained = blk: {
+            var fence = try acquireFixtureStatementFence(&db);
+            defer fence.release();
+            break :blk try db.captureRankedStatementAtFence(a, req, &fence);
+        };
+        defer retained.deinit();
+        const stats = try retained.componentStats(a, 0);
+        defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+        var shard = try retained.searchShard(a, &.{stats});
+        defer shard.result.deinit();
+        try t.expectEqual(1, shard.result.hits.len);
+        try t.expectEqual(1, local.hits.len);
+        try t.expectEqualStrings("A", shard.result.hits[0].id);
+        try t.expectEqualStrings(shard.result.hits[0].id, local.hits[0].id);
+        try t.expectApproxEqRel(shard.result.hits[0].score.?, local.hits[0].score.?, 0.0001);
+        try t.expectEqual(1, stats.len);
+        try t.expectEqual(3, stats[0].global_doc_count);
+        try t.expectEqual(1, stats[0].termDocFreq("alpha").?);
+        try t.expectEqual(2, stats[0].termDocFreq("beta").?);
+    }
+}
+
+test "published text query pins the routed primary scope for deferred key filters" {
+    const t = std.testing;
+    const a = t.allocator;
+    const contract = @import("../../api/query_contract.zig");
+    var tmp = try TestDirectory.init("published-deferred-key-scope");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "one", .value = "{\"text\":\"needle one\"}" },
+        .{ .key = "two", .value = "{\"text\":\"needle two\"}" },
+    } });
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"primary","full_text_search":{"query":"needle"},"fields":["text"],"hierarchy":{"group_by":{"level":"source","matches":{"limit":1,"fields":["text"]}}},"consistency":{"mode":"published"}}
+    );
+    defer parsed.deinit(a);
+    for ([_]bool{ true, false }) |positive| {
+        var req = parsed.req;
+        req.index_name = "primary";
+        req.primary_text_index_name = "primary";
+        if (positive) {
+            req.filter_doc_ids_positive = true;
+            req.filter_doc_ids = &.{"one"};
+        } else req.exclude_doc_ids = &.{"two"};
+        var retained = blk: {
+            var fence = try acquireFixtureStatementFence(&db);
+            defer fence.release();
+            break :blk try db.captureRankedStatementAtFence(a, req, &fence);
+        };
+        defer retained.deinit();
+        const stats = try retained.componentStats(a, 0);
+        defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+        var shard = try retained.searchShard(a, &.{stats});
+        defer shard.result.deinit();
+        try t.expectEqual(1, shard.result.hits.len);
+        const winner = &shard.result.hits[0];
+        try t.expectEqualStrings("one", winner.id);
+        var other = winner.*;
+        other.id = @constCast("two");
+        other.doc_ordinal = try doc_identity.lookupLiveOrdinalTxn(a, &retained.reader.txn, other.id);
+        try t.expectError(error.CatalogGenerationChanged, retained.expandShardWinner(a, &other, &.{stats}));
+        try retained.expandShardWinner(a, winner, &.{stats});
+        try t.expectEqual(1, winner.chunk_hits.len);
+    }
+}
+
+test "published text query pins the routed primary scope before ranking direct field matches" {
+    const t = std.testing;
+    const a = t.allocator;
+    const contract = @import("../../api/query_contract.zig");
+    var tmp = try TestDirectory.init("published-routed-scope");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}", .coverage_generation = 41 });
+    try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"content.text\"}", .coverage_generation = 42 });
+    try db.addIndex(.{ .name = "rankB", .kind = .full_text, .config_json = "{\"field\":\"content.text\"}", .coverage_generation = 43 });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "other", .value = "{\"source_id\":\"elsewhere\",\"doc_type\":\"source_item\",\"content\":{\"text\":\"needle needle needle\"}}" },
+        .{ .key = "catalog", .value = "{\"source_id\":\"team\",\"doc_type\":\"other\",\"content\":{\"text\":\"needle needle\"}}" },
+        .{ .key = "visible", .value = "{\"source_id\":\"team\",\"doc_type\":\"source_item\",\"content\":{\"text\":\"needle in a haystack\"}}" },
+    } });
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"rank","full_text_search":{"query":"needle"},"filter_query":{"bool":{"filter":[{"term":{"path":"/source_id","value":"team"}},{"term":{"path":"/doc_type","value":"source_item"}}]}},"fields":["source_id"],"hierarchy":{"group_by":{"level":"source","matches":{"limit":1,"fields":["content.text"]}}},"consistency":{"mode":"published"},"limit":1}
+    );
+    defer parsed.deinit(a);
+    // routeQueryRequestToActiveReadIndex binds the document index separately
+    // from the selected full-text list, before forwarding to a worker.
+    var routed = parsed.req;
+    routed.primary_text_index_name = "primary";
+    routed.index_name = "primary";
+    const wire = try @import("../../api/query_execution_contract.zig").encodeQueryRequest(a, routed);
+    defer a.free(wire);
+    var worker = try contract.parseQueryRequest(a, null, "docs", wire);
+    defer worker.deinit(a);
+    for ([_]types.SearchRequest{ routed, worker.req }) |request| {
+        for ([_]?types.ReadMode{ null, .published, .at_least }) |mode| {
+            var req = request;
+            req.read_mode = mode;
+            if (mode == .at_least) req.minimum_revision = 1;
+            var page = try db.search(a, req);
+            defer page.deinit();
+            try t.expectEqual(@as(usize, 1), page.hits.len);
+            try t.expectEqualStrings("visible", page.hits[0].id);
+            try t.expect(page.read_revision != null);
+            var measured = req;
+            measured.profile = true;
+            var profiled = try db.searchWithDenseProfile(a, measured);
+            defer profiled.result.deinit();
+            try t.expect(profiled.dense_profile == null);
+            try t.expectEqual(page.read_revision, profiled.result.read_revision);
+            try t.expectEqual(page.target_revision, profiled.result.target_revision);
+            try t.expectEqual(1, profiled.result.hits.len);
+            try t.expectEqualStrings("visible", profiled.result.hits[0].id);
+            try t.expectEqual(page.hits[0].score, profiled.result.hits[0].score);
+            var response = try contract.encodeQueryResponses(a, "docs", req, .{}, page);
+            defer response.deinit(a);
+            var decoded = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
+            defer decoded.deinit();
+            const proof = decoded.value.object.get("responses").?.array.items[0].object.get("consistency").?.object;
+            try t.expectEqualStrings("rank", proof.get("index").?.string);
+            try t.expectEqualStrings("content.text", proof.get("config").?.object.get("field").?.string);
+            const hit = decoded.value.object.get("responses").?.array.items[0].object.get("hits").?.object.get("hits").?.array.items[0].object;
+            try t.expect(!hit.get("_source").?.object.contains("content"));
+            const matches = hit.get("hierarchy").?.object.get("matches").?.array.items;
+            try t.expectEqual(1, matches.len);
+            const snippet = matches[0].object.get("_source").?.object;
+            try t.expect(!snippet.contains("source_id"));
+            try t.expectEqualStrings("needle in a haystack", snippet.get("content").?.object.get("text").?.string);
+        }
+    }
+    // A scan budget is not a request to inspect stored values. Keep the
+    // limits on the statement, and reject caller-selected scan plans.
+    for ([_]bool{ false, true }) |allow| {
+        var budgeted = worker.req;
+        budgeted.value_search_execution = .{ .allow_scan = allow, .max_documents = 1, .max_bytes = 1 };
+        var retained = try db.captureRankedStatement(a, budgeted, null);
+        defer retained.deinit();
+        try t.expectEqualDeep(budgeted.value_search_execution, retained.reader.request.value_search_execution);
+        budgeted.primary_value_scan = true;
+        try t.expectError(error.UnsupportedQueryRequest, db.captureRankedStatement(a, budgeted, null));
+        budgeted.primary_value_scan = false;
+        var work: @import("../../search/value_query.zig").Work = .{};
+        defer work.deinit(a);
+        budgeted.value_search_work = &work;
+        try t.expectError(error.UnsupportedQueryRequest, db.captureRankedStatement(a, budgeted, null));
+    }
+    const aliases = [_]types.IndexAliasFence{ .{ .name = "rank", .incarnation = 42 }, .{ .name = "primary", .incarnation = 41 } };
+    var unrouted = routed;
+    unrouted.index_name = null;
+    try t.expectError(error.UnsupportedQueryRequest, db.search(a, unrouted));
+    for (aliases, 0..) |binding, i| {
+        var partial = routed;
+        partial.index_alias_fences = &.{binding};
+        try t.expectError(error.UnsupportedQueryRequest, db.search(a, partial));
+        var stale = aliases;
+        stale[i].incarnation += 1;
+        partial.index_alias_fences = &stale;
+        try t.expectError(error.CatalogGenerationChanged, db.search(a, partial));
+    }
+    var explicit = routed;
+    explicit.index_alias_fences = &aliases;
+    var page = try db.search(a, explicit);
+    defer page.deinit();
+    try t.expectEqualStrings("visible", page.hits[0].id);
+
+    var special = routed;
+    special.hierarchy_match_fields = &.{"_embeddings.hidden"};
+    try t.expectError(error.Forbidden, db.search(a, special));
+
+    // A distributed winner can be expanded after a new primary version
+    // changes both source membership and text. Use the original statement.
+    var retained = blk: {
+        var fence = try acquireFixtureStatementFence(&db);
+        defer fence.release();
+        break :blk try db.captureRankedStatementAtFence(a, routed, &fence);
+    };
+    defer retained.deinit();
+    const stats = try retained.componentStats(a, 0);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+    var shard = try retained.searchShard(a, &.{stats});
+    defer shard.result.deinit();
+    try t.expectEqual(1, shard.result.hits.len);
+    const winner = &shard.result.hits[0];
+    try t.expectEqualStrings("visible", winner.id);
+    try t.expectEqual(0, winner.chunk_hits.len);
+    var wrong = winner.*;
+    wrong.id = @constCast("other");
+    try t.expectError(error.CatalogGenerationChanged, retained.expandShardWinner(a, &wrong, &.{stats}));
+    wrong.doc_ordinal = try doc_identity.lookupLiveOrdinalTxn(a, &retained.reader.txn, wrong.id);
+    try t.expectError(error.CatalogGenerationChanged, retained.expandShardWinner(a, &wrong, &.{stats}));
+    var aligning: ?DB.RankedStatement = null;
+    defer if (aligning) |*pin| pin.deinit();
+    {
+        // The ranker sees the replacement first. The predicate must still
+        // describe the version used for scoring and for snippet expansion.
+        try t.expect(try db.executor.pauseWorker("primary"));
+        defer db.executor.resumeWorker("primary");
+        try db.batch(.{ .sync_level = .write, .writes = &.{
+            .{ .key = "visible", .value = "{\"source_id\":\"elsewhere\",\"doc_type\":\"source_item\",\"content\":{\"text\":\"needle in newer private text\"}}" },
+        } });
+        try db.executor.waitForIndexes(2, &.{"rank"});
+        // An overlapping physical fence needs exactly revision 2. It
+        // cannot admit revision 1 or follow the next writer to revision 3.
+        {
+            var fence = try acquireFixtureStatementFence(&db);
+            defer fence.release();
+            aligning = try db.captureRankedStatementAtFence(a, routed, &fence);
+        }
+        try t.expect(aligning.?.canAlign());
+        try t.expect(!try aligning.?.alignReserved());
+        // Cancel the publisher's handoff before the predicate replays.
+        // A discarded slot must not sleep until the request deadline or
+        // consume the scorer alone. A fresh admission can reserve it again.
+        const primary = db.core.textIndexEntry("primary").?;
+        const retired = primary.claimReplayCompletion(null, null, 2) orelse return error.MissingScopedReservation;
+        retired.finish();
+        try t.expectError(error.IndexRebuilding, aligning.?.alignReserved());
+        try t.expectEqual(1, aligning.?.revision());
+        aligning.?.deinit();
+        aligning = null;
+        {
+            var fence = try acquireFixtureStatementFence(&db);
+            defer fence.release();
+            aligning = try db.captureRankedStatementAtFence(a, routed, &fence);
+        }
+        try t.expect(aligning.?.canAlign());
+        try t.expect(!try aligning.?.alignReserved());
+        try t.expectEqual(1, aligning.?.revision());
+        var lagged = try db.search(a, routed);
+        defer lagged.deinit();
+        try t.expectEqual(@as(?u64, 1), lagged.read_revision);
+        try t.expectEqual(@as(?u64, 2), lagged.target_revision);
+        try t.expectEqual(1, lagged.hits.len);
+        var fresh = routed;
+        fresh.read_mode = .at_least;
+        fresh.minimum_revision = 2;
+        // Probe one admission attempt. Waiting here would deadlock the
+        // test because this thread controls the paused worker.
+        try t.expectError(error.IndexRebuilding, db.captureRankedStatement(a, fresh, null));
+        try t.expectEqualStrings("visible", lagged.hits[0].id);
+        try t.expectEqualStrings("{\"content\":{\"text\":\"needle in a haystack\"}}", lagged.hits[0].chunk_hits[0].stored_data.?);
+        for ([_]bool{ false, true }) |exclude| {
+            var absent = routed;
+            absent.parsed_filter = null;
+            absent.parsed_filters = null;
+            absent.filter_text = null;
+            const missing = "{\"match\":{\"field\":\"elsewhere\",\"text\":\"topaz\"}}";
+            absent.filter_query_json = if (exclude) "" else missing;
+            absent.exclusion_query_json = if (exclude) missing else "";
+            var result = try db.search(a, absent);
+            defer result.deinit();
+            try t.expectEqual(lagged.read_revision, result.read_revision);
+            try t.expectEqual(@as(usize, @intFromBool(exclude)), result.hits.len);
+        }
+    }
+    try db.executor.waitForIndexes(2, &.{"primary"});
+    // Publication follows replay without a new query. The watermark can
+    // become visible just before the worker hands off its immutable reader.
+    const deadline = platform_time.monotonicNs() +| std.time.ns_per_s * 3;
+    const primary_id = db.core.textIndexEntry("primary").?.instance_id;
+    while (true) {
+        if (db.core.textIndexEntry("rank").?.acquireScopedCuts(primary_id)) |pair| {
+            defer for (pair) |cut| cut.release();
+            try t.expectEqual(pair[0].revision, pair[1].revision);
+            if (pair[0].revision == 2) break;
+        }
+        if (platform_time.monotonicNs() >= deadline) return error.MissingScopedPublication;
+        sleepNs(std.time.ns_per_ms);
+    }
+    var current = try db.search(a, routed);
+    defer current.deinit();
+    try t.expectEqual(@as(?u64, 2), current.read_revision);
+    try t.expectEqual(0, current.hits.len);
+    var reversed: ?DB.RankedStatement = null;
+    defer if (reversed) |*pin| pin.deinit();
+    {
+        // Reverse the order. The new membership cannot make a revision-2
+        // scorer return a hit with the revision-3 text.
+        try t.expect(try db.executor.pauseWorker("rank"));
+        defer db.executor.resumeWorker("rank");
+        try db.batch(.{ .sync_level = .write, .writes = &.{
+            .{ .key = "visible", .value = "{\"source_id\":\"team\",\"doc_type\":\"source_item\",\"content\":{\"text\":\"needle returned\"}}" },
+        } });
+        try db.executor.waitForIndexes(3, &.{ "primary", "rankB" });
+        // Reading the same primary with a second, caught-up field must
+        // not evict the first field's last compatible publication.
+        var sibling = routed;
+        var sibling_list = routed.full_text_queries[0];
+        sibling_list.index_name = "rankB";
+        sibling.full_text_queries = &.{sibling_list};
+        var other_field = try db.search(a, sibling);
+        defer other_field.deinit();
+        try t.expectEqual(@as(?u64, 3), other_field.read_revision);
+        try t.expectEqual(1, other_field.hits.len);
+        var still_pinned = try db.captureRankedStatement(a, routed, null);
+        try t.expect(still_pinned.reader.parent_reservation == null);
+        still_pinned.deinit();
+        {
+            var fence = try acquireFixtureStatementFence(&db);
+            defer fence.release();
+            reversed = try db.captureRankedStatementAtFence(a, routed, &fence);
+        }
+        try t.expect(reversed.?.canAlign());
+        try t.expect(!try reversed.?.alignReserved());
+        var lagged = try db.search(a, routed);
+        defer lagged.deinit();
+        try t.expectEqual(@as(?u64, 2), lagged.read_revision);
+        try t.expectEqual(@as(?u64, 3), lagged.target_revision);
+        try t.expectEqual(0, lagged.hits.len);
+    }
+    try db.executor.waitForIndexes(3, &.{"rank"});
+    var latest = try db.search(a, routed);
+    defer latest.deinit();
+    try t.expectEqual(@as(?u64, 3), latest.read_revision);
+    try t.expectEqual(1, latest.hits.len);
+
+    // Both revisions contain the same search term. Only the document
+    // predicate at revision 2 excludes the row. The original revision-1
+    // winner below must also remain independently expandable.
+    for ([_]*DB.RankedStatement{ &aligning.?, &reversed.? }, 2..) |pin, revision| {
+        try t.expect(try pin.alignReserved());
+        try t.expectEqual(@as(u64, revision), pin.revision());
+        try t.expect(pin.reader.reservation == null and pin.reader.parent_reservation == null);
+        try t.expect(!try pin.alignReserved());
+        const counts = try pin.componentStats(a, 0);
+        defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, counts);
+        var result = try pin.searchShard(a, &.{counts});
+        defer result.result.deinit();
+        try t.expectEqual(revision - 2, result.result.hits.len);
+        try pin.validateDelivery(a);
+    }
+    try t.expectEqualStrings("{\"content\":{\"text\":\"needle returned\"}}", latest.hits[0].chunk_hits[0].stored_data.?);
+    try retained.expandShardWinner(a, winner, &.{stats});
+    try t.expectEqual(1, winner.chunk_hits.len);
+    try t.expectEqualStrings("visible", winner.chunk_hits[0].id);
+    try t.expectEqualStrings("{\"content\":{\"text\":\"needle in a haystack\"}}", winner.chunk_hits[0].stored_data.?);
+    try retained.validateDelivery(a);
 }
 
 test "published text query pins respect cancellation and deadline waiting for publication" {
@@ -168915,7 +170250,7 @@ test "published text query pins primary while a writer replaces it" {
             const entry = db.core.textIndexEntry("text").?;
             try std.testing.expect(entry.apply_mutex.tryLock());
             defer entry.apply_mutex.unlock();
-            try std.testing.expect(DB.refreshTextCut(db.async_context, "text", requested) == .busy);
+            try std.testing.expect(DB.refreshTextCut(db.async_context, "text", requested, .busy) == .busy);
             try std.testing.expectEqual(@as(?u64, requested), entry.pendingRevision());
         }
         // Move the primary past the requested boundary before the worker

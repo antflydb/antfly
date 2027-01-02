@@ -49,6 +49,155 @@ func (p *publishedQueryProbe) RoundTrip(req *http.Request) (*http.Response, erro
 	return http.DefaultTransport.RoundTrip(req)
 }
 
+// Direct parent text uses a named field for ranking and the table's document
+// index for the source predicate. Both must describe the same statement.
+func TestNativeSourceSearchDirectField(t *testing.T) {
+	endpoint := localSourceEndpoint(t)
+	t.Run("single", func(t *testing.T) { testSourceSearchDirectField(t, endpoint, 1) })
+	if !nativeSourceLite() {
+		t.Run("distributed", func(t *testing.T) { testSourceSearchDirectField(t, endpoint, 3) })
+	}
+}
+
+func testSourceSearchDirectField(t *testing.T, endpoint *url.URL, shards int) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	table := fmt.Sprintf("source_direct_contract_%d", time.Now().UnixNano())
+	p := &Publisher{Endpoint: endpoint.String()}
+	config, err := SourceTableConfigForSources(table, []Source{{Table: table}})
+	require.NoError(t, err)
+	config["num_shards"] = shards
+	_, err = p.call(ctx, http.MethodPost, tablePath(table), config)
+	require.NoError(t, err)
+	const index = "source_direct_text"
+	require.NoError(t, p.CreateSearchIndex(ctx, table, index, map[string]any{"type": "full_text", "field": "content.text"}))
+	const other = "22222222-2222-4222-8222-222222222222"
+	row := func(id, source, kind, text string) map[string]any {
+		return map[string]any{"source_id": source, "doc_type": kind,
+			"source":  map[string]any{"path": id, "uri": "local:///" + id, "revision": "r1"},
+			"content": map[string]any{"text": text}, "metadata": map[string]any{}, "permissions": map[string]any{"public": true}}
+	}
+	const want = "scopeprobe in the selected source"
+	rows := map[string]any{
+		"foreign":  row("foreign", other, "source_item", "scopeprobe scopeprobe scopeprobe"),
+		"moved":    row("moved", other, "source_item", "scopeprobe"),
+		"metadata": row("metadata", testSourceID, "source_catalog", "scopeprobe scopeprobe"),
+		"allowed":  row("allowed", testSourceID, "source_item", want),
+	}
+	expected := map[string]string{"allowed": want}
+	if shards > 1 {
+		// Force at least one owner across the 32-winner projection boundary.
+		// Every snippet identifies its own row, independent of merge order.
+		// The three initial ranges split at 5555 and aaaa. Write to each.
+		for i := range 32 * shards {
+			id := fmt.Sprintf("%c-member-%03d", "08f"[i%shards], i)
+			expected[id] = want + " " + id
+			rows[id] = row(id, testSourceID, "source_item", expected[id])
+		}
+	}
+	require.NoError(t, p.Batch(ctx, table, rows, nil))
+	// Moving the row to an otherwise empty source while withdrawing the
+	// selected field must also remove its old posting from this revision.
+	const empty = "33333333-3333-4333-8333-333333333333"
+	moved := row("moved", empty, "source_item", "")
+	moved["content"] = map[string]any{}
+	require.NoError(t, p.Batch(ctx, table, map[string]any{"moved": moved}, nil))
+	probe := &publishedQueryProbe{path: strings.TrimRight(endpoint.EscapedPath(), "/") + tablePath(table) + "/query"}
+	client := PublishedTextClient{IndexedSearchClient: &Publisher{Endpoint: p.Endpoint, Client: &http.Client{Transport: probe}}}
+	streams := DefaultSearchStreams(SearchVersion)
+	streams[0].Retrieval.FullText = &management.FullTextRetrieval{Index: index, Default: true}
+	until := time.Now().Add(2 * time.Minute).Unix()
+	req := SearchRequest{Mode: "full_text", Text: "scopeprobe", Limit: len(expected), Matches: 1}
+	for _, id := range []string{testSourceID, empty} {
+		scope := Binding{ID: id, Table: table, SearchVersion: SearchVersion, Streams: streams, Filter: SourceFilter(id), Status: "searchable", ValidUntil: &until}
+		before := probe.calls.Load()
+		raw, err := SearchIndexed(ctx, client, scope, req)
+		require.NoError(t, err)
+		require.False(t, probe.unexpected.Load())
+		require.EqualValues(t, 1, probe.calls.Load()-before)
+		page, err := indexedPage(raw, req, nil, streams[0].Field)
+		require.NoError(t, err)
+		require.Equal(t, "published", page.Consistency)
+		if shards > 1 {
+			require.Nil(t, page.Freshness)
+			require.Len(t, page.ShardFreshness, shards)
+			for _, shard := range page.ShardFreshness {
+				require.Positive(t, shard.ReadRevision)
+				require.True(t, shard.CaughtUp)
+			}
+		} else {
+			require.NotNil(t, page.Freshness)
+		}
+		if id != testSourceID {
+			require.Empty(t, page.Hits)
+			continue
+		}
+		require.Len(t, page.Hits, len(expected))
+		actual := make(map[string]string)
+		for _, hit := range page.Hits {
+			actual[hit.ItemId] = hit.Snippet
+		}
+		require.Equal(t, expected, actual)
+	}
+
+	// The server resolves a public alias before it knows which physical
+	// document index supplies the source predicate. Both bindings must
+	// reach the same owner. The receipt still names the physical scorer.
+	_, err = p.call(ctx, http.MethodPut, tablePath(table)+"/index-aliases/live", map[string]string{"index": index, "idempotency_key": "direct-field"})
+	require.NoError(t, err)
+	streams[0].Retrieval.FullText.Index = "live"
+	req.RequirePublished = true
+	// A verification budget permits a fallback. An indexed source filter
+	// needs no scan and must still work when the budget is below one row.
+	req.Verification = &SearchVerification{AllowScan: true, MaxDocuments: 1, MaxBytes: 1}
+	body, err := BuildSearchQuery(Binding{SearchVersion: SearchVersion, Streams: streams, Filter: SourceFilter(testSourceID)}, req)
+	require.NoError(t, err)
+	// Profiling the same text request must preserve the published receipt.
+	var measured map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(body, &measured))
+	measured["profile"] = json.RawMessage("true")
+	profiled, err := json.Marshal(measured)
+	require.NoError(t, err)
+	var unprofiled map[string]float64
+	for i, query := range [][]byte{body, profiled} {
+		raw, err := p.Query(ctx, table, query)
+		require.NoError(t, err)
+		var result struct {
+			Responses []map[string]json.RawMessage
+		}
+		require.NoError(t, json.Unmarshal(raw, &result))
+		require.Len(t, result.Responses, 1)
+		meta := map[string]any{}
+		require.NoError(t, publishedMetadata(result.Responses[0], streams[0], index, false, meta))
+		if shards > 1 {
+			require.Len(t, meta["shard_freshness"], shards)
+		} else {
+			require.Contains(t, meta, "freshness")
+		}
+		var winners struct {
+			Hits []struct {
+				ID    string  `json:"_id"`
+				Score float64 `json:"_score"`
+			}
+		}
+		require.NoError(t, json.Unmarshal(result.Responses[0]["hits"], &winners))
+		require.Len(t, winners.Hits, len(expected))
+		scores := make(map[string]float64, len(expected))
+		for _, hit := range winners.Hits {
+			require.Contains(t, expected, hit.ID)
+			require.NotContains(t, scores, hit.ID)
+			require.Positive(t, hit.Score)
+			scores[hit.ID] = hit.Score
+		}
+		if i == 0 {
+			unprofiled = scores
+		} else {
+			require.NotEmpty(t, result.Responses[0]["profile"])
+			require.Equal(t, unprofiled, scores)
+		}
+	}
+}
+
 // Deterministic native integration; supplied vectors do not qualify model relevance.
 func TestNativeSourceSearchStreams(t *testing.T) {
 	endpoint := os.Getenv("ANTFLY_SOURCES_E2E_URL")

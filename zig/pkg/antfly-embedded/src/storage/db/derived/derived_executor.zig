@@ -41,7 +41,7 @@ pub const TruncateFn = runtime_types.TruncateFn;
 pub const BeginCatchUpFn = runtime_types.BeginCatchUpFn;
 pub const FinishCatchUpFn = runtime_types.FinishCatchUpFn;
 pub const CanAdvanceToTargetFn = runtime_types.CanAdvanceToTargetFn;
-pub const AppliedSequenceAdvancedFn = runtime_types.AppliedSequenceAdvancedFn;
+pub const AppliedSequenceObserver = runtime_types.AppliedSequenceObserver;
 pub const RuntimeError = runtime_types.RuntimeError;
 pub const CatchUpSessionToken = runtime_types.CatchUpSessionToken;
 pub const CatchUpFinishResult = runtime_types.CatchUpFinishResult;
@@ -305,15 +305,15 @@ pub fn init(
     begin_catch_up_fn: ?BeginCatchUpFn,
     finish_catch_up_fn: ?FinishCatchUpFn,
     can_advance_to_target_fn: ?CanAdvanceToTargetFn,
-    applied_sequence_advanced_fn: ?AppliedSequenceAdvancedFn,
+    applied_observer: ?AppliedSequenceObserver,
     resource_manager: ?*resource_manager_mod.ResourceManager,
     backend_runtime: ?*background_runtime_mod.BackendRuntime,
     persist_batch_fn: ?runtime_types.PersistBatchFn,
 ) !Executor {
     try runtime_backend.ensureExecutorBackendAvailable(config.backend);
     return switch (config.backend) {
-        .manual => try initManual(alloc, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_sequence_advanced_fn, resource_manager, persist_batch_fn),
-        .io_threaded => try initIoThreaded(alloc, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_sequence_advanced_fn, resource_manager, backend_runtime, persist_batch_fn),
+        .manual => try initManual(alloc, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_observer, resource_manager, persist_batch_fn),
+        .io_threaded => try initIoThreaded(alloc, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_observer, resource_manager, backend_runtime, persist_batch_fn),
     };
 }
 
@@ -336,7 +336,7 @@ const ManualRuntime = struct {
     begin_catch_up_fn: ?BeginCatchUpFn,
     finish_catch_up_fn: ?FinishCatchUpFn,
     can_advance_to_target_fn: ?CanAdvanceToTargetFn,
-    applied_sequence_advanced_fn: ?AppliedSequenceAdvancedFn,
+    applied_observer: ?AppliedSequenceObserver,
     backlog: backlog_tracker_mod.Tracker,
     backlog_mutex: std.atomic.Mutex = .unlocked,
     workers: std.ArrayListUnmanaged(ManualWorker) = .empty,
@@ -608,12 +608,14 @@ const ManualRuntime = struct {
                 worker.persisted_sequence = caught_up_sequence
             else
                 try self.persistThrough(worker, caught_up_sequence, wait);
+            const preparation = AppliedSequenceObserver.prepare(self.applied_observer, self.ctx, worker.kind, caught_up_sequence);
             worker.applied_sequence = caught_up_sequence;
             if (worker.kind.kind == .dense_vector) {
                 if (self.backlog.resource_manager) |manager|
                     manager.noteDenseReplayAdvance(caught_up_sequence, worker.target_sequence);
             }
-            if (self.applied_sequence_advanced_fn) |callback| callback(self.ctx, worker.name, caught_up_sequence);
+            if (self.applied_observer) |observer| observer.advanced(self.ctx, worker.name, caught_up_sequence, preparation);
+            preparation.finish();
         }
     }
 
@@ -774,7 +776,7 @@ fn initManual(
     begin_catch_up_fn: ?BeginCatchUpFn,
     finish_catch_up_fn: ?FinishCatchUpFn,
     can_advance_to_target_fn: ?CanAdvanceToTargetFn,
-    applied_sequence_advanced_fn: ?AppliedSequenceAdvancedFn,
+    applied_observer: ?AppliedSequenceObserver,
     resource_manager: ?*resource_manager_mod.ResourceManager,
     persist_batch_fn: ?runtime_types.PersistBatchFn,
 ) !Executor {
@@ -796,7 +798,7 @@ fn initManual(
         .begin_catch_up_fn = begin_catch_up_fn,
         .finish_catch_up_fn = finish_catch_up_fn,
         .can_advance_to_target_fn = can_advance_to_target_fn,
-        .applied_sequence_advanced_fn = applied_sequence_advanced_fn,
+        .applied_observer = applied_observer,
         .backlog = backlog_tracker_mod.Tracker.init(resource_manager),
     };
     return .{
@@ -973,7 +975,7 @@ fn initIoThreaded(
     begin_catch_up_fn: ?BeginCatchUpFn,
     finish_catch_up_fn: ?FinishCatchUpFn,
     can_advance_to_target_fn: ?CanAdvanceToTargetFn,
-    applied_sequence_advanced_fn: ?AppliedSequenceAdvancedFn,
+    applied_observer: ?AppliedSequenceObserver,
     resource_manager: ?*resource_manager_mod.ResourceManager,
     backend_runtime: ?*background_runtime_mod.BackendRuntime,
     persist_batch_fn: ?runtime_types.PersistBatchFn,
@@ -984,10 +986,10 @@ fn initIoThreaded(
     errdefer alloc.destroy(runtime);
     if (backend_runtime) |bg| {
         const io_impl = bg.io_impl orelse return error.MissingBackendRuntimeIo;
-        runtime.* = io_threaded_runtime_mod.DerivedRuntime.initBorrowed(alloc, io_impl, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_sequence_advanced_fn, resource_manager, persist_batch_fn);
+        runtime.* = io_threaded_runtime_mod.DerivedRuntime.initBorrowed(alloc, io_impl, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_observer, resource_manager, persist_batch_fn);
         runtime.scheduler = try bg.maintenanceScheduler();
     } else {
-        runtime.* = try io_threaded_runtime_mod.DerivedRuntime.init(alloc, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_sequence_advanced_fn, resource_manager, persist_batch_fn);
+        runtime.* = try io_threaded_runtime_mod.DerivedRuntime.init(alloc, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_observer, resource_manager, persist_batch_fn);
     }
     return .{
         .ptr = runtime,

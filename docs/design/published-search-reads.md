@@ -539,6 +539,157 @@ freshness or a nonempty list of independent shard observations. Reject
 missing or contradictory evidence before producing human or JSON output.
 Live and legacy responses can omit the database observation.
 
+Qualify direct document fields and generated passages separately. A
+direct-field index can rank `content.text` while a different index evaluates
+`source_id` and `doc_type`. Resolve membership before selecting the top hits.
+A document without passages supplies its own single nested match. Project
+the parent and nested match independently from the statement's pinned rows.
+A shard returning a deferred match must use the reader that selected the
+winner, even after a replacement changes the source and text.
+
+Projection also determines which rows leave the index. When a replacement
+removes a selected field, the mapper can emit no posting. In a versioned
+index, retire the previous posting at the incoming row's original journal
+position. Both inline writes and replay must carry that withdrawal through
+the same version resolver used for replacements. Keep the key in the
+prepared chunk so that a retry or an older chunk cannot remove a later
+copy. A reader admitted before the replacement keeps its previous view.
+
+Each field scorer can hold one compatible pair of references to native
+statement cuts. Another field can advance with the same primary while
+this scorer is behind. The two fields need no shared replay barrier.
+On the first affected write of a catalog plan with one eligible document
+index, seed replay for the direct fields before their first query. Skip
+generated inputs and let the request choose when the primary is ambiguous.
+Replay can publish the requested pair when either side finishes. Keep
+previously used pairs current even when there are no reads. At every 64th
+journal revision the two workers can reserve that same revision in their
+existing pending slots. A relative interval since each worker’s last
+publication would let workers that advanced separately stay out of phase.
+The interval is a scheduling hint. Admission checks each binding,
+revision, identity and freshness bound again.
+Expiration, storage pressure and retirement release catalog references.
+Retire by the actual reader identity even if another request has since
+changed the hint. A statement keeps its readers until release.
+
+The text worker offers its immutable reader after replay and checkpoint
+processing, before making the applied sequence visible to a synchronous
+writer. It takes the same shared catalog lease as replay input. It has
+already released the scheduler and index writer locks and never waits
+for database apply admission. Caller-driven replay takes a shared
+catalog lease after checkpointing, even for its last batch. Inline commits
+reuse the lease they already hold.
+
+Under the index's publication mutex, completion closes the revision in
+the current root and schema namespace and takes the pending primary, if
+any. Reservation checks that boundary both before opening the primary
+and when installing it. Closing a revision prevents a late reservation
+from waiting for a callback that already ran. It proves no index coverage.
+
+If the index is busy, the replay worker owns the claimed primary through
+its bounded retries. A retry checks the actual primary sequence under
+the index guard before pairing it with postings. A worker without a claim
+can seed a current pair but cannot take another worker's reservation.
+Finish or release the original claim even if another publisher advances
+the watermark first. A waiter whose reservation was released can then
+reacquire a compatible statement without waiting for another write.
+Dense lifecycle notification runs after the watermark, outside the
+scheduler lock.
+
+Background merge planning also needs a live reader. After it releases
+apply ownership, it pins the writer tip while inspecting segment sizes
+and deletion masks, including when allocation fails. Replay can replace
+the tip during this work.
+
+The replay cursor reports progress to waiters. A newly opened primary
+read must prove text coverage against that cursor or the replay journal.
+A published pair already proved coverage at its own revision. During
+handoff its revision can lead both the reported and persisted cursors.
+Keep enforcing the binding, identity, lag, pressure, quarantine and
+minimum revision checks on that pair. Generated payloads still require
+an independent coverage check.
+
+Lite can install a text update inside the primary commit. The staged
+checkpoint borrows the consumer name from the pinned catalog entry
+because the commit removes inline targets from the ordinary wait list
+before staging. After successful installation the writer releases the
+index lock and offers the reader under that same catalog lease. This
+path can precede the target notification, so it also consults the
+cached scope plan. Neither abort nor failed installation publishes a
+reader. Retention remains bounded after the write completes.
+
+Caller-driven replay and Lite can make a checkpoint durable before
+the completion callback runs. A later writer may have installed a
+different tip by then. Under the index guard, verify that no inline
+install is pending and the durable checkpoint still names the claimed
+revision. The document store may already be ahead.
+
+Even a replay worker can be overtaken if a writer advances its cursor
+across a journal interval with no text changes. Only native-catalog
+indexes support this inline path. For these workers reject a durable
+checkpoint newer than the claim, but allow deferred checkpointing
+behind it. A seed without a reserved primary always requires the
+current primary at the exact publication revision.
+
+A physical multi-range read can require the exact primary revision
+selected under overlapping fences. Moving a predicate out of the
+scoring list must keep its reservation. Before execution, check that
+both reserved snapshots cover the same fenced revision and document
+generation and that the predicate has ordinal coverage. Advance them
+together or leave the original pair intact. Beginning statistics or
+ranking releases unused reservations and fixes the statement view.
+
+Once an owner has reserved the exact target, poll that reservation under
+the statement deadline and replay budget. Acquiring the owner again can
+race the next write and discard every other shard's usable reader. If a
+publisher drops a pending slot without fulfilling it, wake the reader at
+its next poll so it can abandon the whole cut. A remote owner can report
+that retirement only as an acknowledged admission failure. A lost reply
+cannot authorize retrying the operation on the same handle.
+
+A shadow index takes a fresh instance ID from the serving catalog at
+adoption. Detach drops private replay state. The catalog unlinks dependent
+readers before retiring the predecessor so the later close need not walk
+a catalog that may have changed.
+
+The public router binds the document index from the same request catalog
+as the scoring alias. A worker requires both incarnations. The receipt
+names the physical scorer. Local and routed scoring use the same filtered
+population for term frequencies and field lengths. For an exact phrase,
+count each word once per eligible document, then include its inverse
+document frequency once per position when scoring. Apply the same weights
+inside Boolean queries. A shard honors the coordinator's combined statistics.
+
+Map matching primary documents to ordinals one segment at a time. A sparse
+filter can seek into a scoring segment's inverse ordinal column. Dense
+filters and older segments use the forward column. Use whole-segment term
+frequencies only when all physical rows survive ownership, deletion and
+scope checks. For filtered queries, sum the permitted rows’ stored length
+norms even if every row qualifies. A segment’s exact field length can
+differ from the sum of its rounded norms. A merge that introduces an
+unrelated row must leave the score unchanged.
+
+Deferred expansion checks each winning key, ordinal and scope in bounded
+pages before reading the requested fields from the original transaction.
+
+Enabling a query profile or setting a verification budget must preserve
+the indexed statement and its receipt. With no dense component, a
+profiled request uses ordinary statement capture. An indexed query that
+requires no logical value verification can carry an unused scan allowance.
+The owner keeps the original limits. Admission still checks real value
+predicates, scan plans and work counters separately.
+
+`TestNativeSourceSearchDirectField` exercises the ordinary public endpoint
+with a higher-ranked foreign row, a matching row of the wrong type and a
+single permitted result. Require one HTTP query per search, a valid
+published receipt for the selected field, the correct snippet and zero
+hits for an empty scope. Repeat the alias check with a one-byte scan
+allowance, both with and without profiling. Exercise one and three LSM
+ranges and single-range Lite. Keep compatibility reads on releases that
+cannot return this evidence.
+See the [scoped direct-field checks](published-search-reads-evidence.md#scoped-direct-field-reads)
+for the paired-reader regression and its negative control.
+
 The release stage of `scripts/ci/zig-statement-ladder.sh` builds both
 executables. It runs `scripts/ci/check_source_native.py --no-build --binary`
 with the installed server, then the public federation tests with the

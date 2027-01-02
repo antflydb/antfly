@@ -174,7 +174,7 @@ def main():
                         "-v",
                         "-run",
                         "^Test(LocalAntflyCheckpointRead|Native("
-                        "SourceSearchStreams|TranscriptSearchEvidence|PDFInputAdmission|"
+                        "SourceSearchStreams|SourceSearchDirectField|TranscriptSearchEvidence|PDFInputAdmission|"
                         "SourceKnowledge|SourceKnowledgePrivateDomains|SourceKnowledgeSharedDomains|"
                         "SourceKnowledgeContributionACL|SourceKnowledgeCardinality|"
                         "SourceKnowledgePrefixResolution|SourceKnowledgeRecipeMigration))$",

@@ -826,8 +826,23 @@ pub const PreparedTextMapperPublication = struct {
     segment_alloc: Allocator,
     segments: [][]u8 = &.{},
     observed_field_analyzers: []mapper.ObservedFieldAnalyzer = &.{},
+    // Versioned indexes normally retire an old copy by publishing its
+    // replacement. A consumed input that yields no posting still needs
+    // to supersede the old version, even in an otherwise empty chunk.
+    withdrawals: std.ArrayListUnmanaged(persistent_mod.VersionedChange) = .empty,
+
+    fn withdraw(self: *PreparedTextMapperPublication, doc: mapper.TextProjectionSourceDoc) !void {
+        const version = doc.doc_version orelse return error.InvalidDocVersion;
+        try self.withdrawals.ensureUnusedCapacity(self.alloc, 1);
+        self.withdrawals.appendAssumeCapacity(.{
+            .key = try self.alloc.dupe(u8, doc.key),
+            .version = persistent_mod.DocVersion.deletion(version),
+        });
+    }
 
     pub fn deinit(self: *PreparedTextMapperPublication) void {
+        for (self.withdrawals.items) |change| self.alloc.free(change.key);
+        self.withdrawals.deinit(self.alloc);
         for (self.segments) |segment| {
             if (segment.len > 0) self.segment_alloc.free(segment);
         }
@@ -1680,6 +1695,8 @@ pub const IndexManager = struct {
     /// Prepared batches compare this scalar instead of rereading and hashing
     /// the serialized catalog under the DB apply lock.
     write_plan_generation: @import("antfly_platform").atomic.Value(u64) = .init(1),
+    // Last extraction plan inspected for cold field/primary pairs.
+    scoped_text_plan: platform.atomic.Value(u64) = .init(0),
     // Volatile evidence, serialized by apply. Never infer an append window
     // from live counts at open, after restore, or across a sequence gap.
     dense_append_window: DenseAppendWindow = .{},
@@ -2055,6 +2072,11 @@ pub const IndexManager = struct {
             instance: u64,
         };
 
+        pub fn retain(self: *TextCut) *TextCut {
+            _ = self.refs.fetchAdd(1, .monotonic);
+            return self;
+        }
+
         pub fn release(self: *TextCut) void {
             if (self.refs.fetchSub(1, .acq_rel) != 1) return;
             if (self.snapshot) |view| view.release();
@@ -2070,9 +2092,22 @@ pub const IndexManager = struct {
         text_requested: platform.atomic.Value(u64) = .init(0),
         text_group: platform.atomic.Value(u64) = .init(0),
         cohort_cut: ?*TextCut = null,
+        // A shared primary may advance with a different field. Keep at most
+        // one compatible pair per scorer, independent of the last group to
+        // use either index. These are references to the same native cuts.
+        scoped: ?ScopedCuts = null,
+        scope_primary: platform.atomic.Value(u64) = .init(0),
+        scope_requested: platform.atomic.Value(u64) = .init(0),
+
         // Protected by cut_mutex. A replay reader can select a newer
         // primary while a candidate transaction is being opened.
         replay_read_epoch: u64 = 0,
+
+        // The worker claims its final publication opportunity before
+        // updating the applied watermark. A reader with the old cursor
+        // must not enqueue a second primary behind that claim. This only
+        // closes reservations. It never certifies index coverage.
+        replay_closed: ?struct { root: u64, schema: u64, revision: u64 } = null,
 
         /// Monotonic catalog identity. Admission planning may release the
         /// catalog lock while it waits, then reject a delete/recreate ABA
@@ -2183,6 +2218,7 @@ pub const IndexManager = struct {
             // One producer, immutable after publication, lifetime shared
             // with the pending primary transaction.
             ready: std.atomic.Value(?*index_mod.IndexSnapshot) = .init(null),
+            abandoned: std.atomic.Value(bool) = .init(false),
 
             refs: std.atomic.Value(usize) = .init(1),
             alloc: Allocator,
@@ -2196,6 +2232,15 @@ pub const IndexManager = struct {
                 self.ready.store(view.retain(), .release);
             }
 
+            /// Drop the publication slot's reference. Readers can stop
+            /// waiting immediately if replay skipped this exact boundary,
+            /// the binding changed or retention pressure retired the slot.
+            /// Borrowers only release their own references.
+            pub fn finish(self: *PendingCut) void {
+                if (self.ready.load(.acquire) == null) self.abandoned.store(true, .release);
+                self.release();
+            }
+
             pub fn release(self: *PendingCut) void {
                 if (self.refs.fetchSub(1, .acq_rel) != 1) return;
                 if (self.ready.load(.acquire)) |view| view.release();
@@ -2203,6 +2248,11 @@ pub const IndexManager = struct {
                 self.alloc.destroy(self);
             }
         };
+
+        fn reservationClosed(self: *const TextIndex, binding: TextCut.Binding, revision: u64) bool {
+            const closed = self.replay_closed orelse return false;
+            return binding.root == closed.root and binding.schema == closed.schema and revision <= closed.revision;
+        }
 
         fn coalesces(pin: *const PendingCut, binding: TextCut.Binding, revision: u64, applied: u64) bool {
             // Registry replacement advances the namespace even when a
@@ -2219,8 +2269,10 @@ pub const IndexManager = struct {
             const epoch = blk: {
                 while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
                 defer self.cut_mutex.unlock();
+                if (self.reservationClosed(binding, revision)) return;
                 if (identity == null) if (self.cut) |cut| {
-                    if (std.meta.eql(cut.binding, binding) and revision -| cut.revision <= max_text_cut_lag) return;
+                    if (std.meta.eql(cut.binding, binding) and
+                        (cut.revision >= revision or (revision - cut.revision <= max_text_cut_lag and !self.wantsScopeCut(revision)))) return;
                 };
                 if (self.pending_cut) |existing| if (coalesces(existing, binding, revision, applied)) return;
                 break :blk self.replay_read_epoch;
@@ -2261,11 +2313,11 @@ pub const IndexManager = struct {
             // A foreground reader can publish while beginReadTxn runs.
             // No replay callback will complete a reservation for that cut.
             const covered = if (self.cut) |cut| cut.revision >= revision and std.meta.eql(cut.binding, binding) else false;
-            const install = !covered and self.replay_read_epoch == epoch and
+            const install = !covered and !self.reservationClosed(binding, revision) and self.replay_read_epoch == epoch and
                 (old == null or !coalesces(old.?, binding, revision, applied));
             if (install) self.pending_cut = pin;
             self.cut_mutex.unlock();
-            if (!install) pin.release() else if (old) |prev| prev.release();
+            if (!install) pin.release() else if (old) |prev| prev.finish();
         }
 
         fn retainPendingForReplay(self: *TextIndex, sequence: u64, binding: ?TextCut.Binding, retired: *?*PendingCut) ?*PendingCut {
@@ -2298,14 +2350,30 @@ pub const IndexManager = struct {
             return if (self.pending_cut) |pin| pin.revision else null;
         }
 
-        pub fn takePendingThrough(self: *TextIndex, revision: u64) ?*PendingCut {
+        pub fn claimReplayCompletion(self: *TextIndex, root: ?u64, schema: ?u64, revision: u64) ?*PendingCut {
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             defer self.cut_mutex.unlock();
+            if (root) |r| if (schema) |ns| {
+                if (self.replay_closed) |closed| {
+                    if (closed.root == r and (closed.schema > ns or (closed.schema == ns and closed.revision >= revision))) return null;
+                }
+                self.replay_closed = .{ .root = r, .schema = ns, .revision = revision };
+            };
             const pin = self.pending_cut orelse return null;
             if (pin.revision > revision) return null;
             self.pending_cut = null;
             return pin;
         }
+
+        const ScopedCuts = struct {
+            rank: *TextCut,
+            primary: *TextCut,
+
+            fn release(pair: ScopedCuts) void {
+                pair.rank.release();
+                pair.primary.release();
+            }
+        };
 
         pub fn acquireCut(self: *TextIndex) ?*TextCut {
             return self.acquireTextCut(false);
@@ -2315,8 +2383,76 @@ pub const IndexManager = struct {
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             defer self.cut_mutex.unlock();
             const cut = (if (common) self.cohort_cut else self.cut) orelse return null;
-            _ = cut.refs.fetchAdd(1, .monotonic);
-            return cut;
+            return cut.retain();
+        }
+
+        // Demand is only a replay hint. A pair is admitted solely by the
+        // two native cuts and the normal identity and binding checks.
+        pub fn requestScope(self: *TextIndex, primary: *TextIndex, revision: u64) void {
+            if (self.scope_requested.load(.acquire) == revision and
+                self.scope_primary.load(.acquire) == primary.instance_id and
+                primary.scope_requested.load(.acquire) == revision) return;
+            self.scope_primary.store(primary.instance_id, .release);
+            self.scope_requested.store(revision, .release);
+            primary.scope_requested.store(revision, .release);
+        }
+
+        // Sample a common journal boundary even when neither field has
+        // been queried recently. Counting from each index's last cut would
+        // keep readers that last advanced separately permanently out of phase.
+        pub fn wantsScopeCut(self: *const TextIndex, revision: u64) bool {
+            const requested = self.scope_requested.load(.acquire);
+            return requested != 0 and (revision == requested or revision % text_cut_interval == 0);
+        }
+
+        pub fn canSeedCut(self: *const TextIndex, revision: u64) bool {
+            if (self.isPrivacyProjection()) return false;
+            if (self.coversPrimaryDocuments()) return true;
+            return self.scope_primary.load(.acquire) != 0 and self.wantsScopeCut(revision) and
+                self.chunk_name == null and self.source_artifact_names.len == 0;
+        }
+
+        pub fn acquireScopedCuts(self: *TextIndex, primary_id: u64) ?[2]*TextCut {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            const pair = self.scoped orelse return null;
+            if (pair.primary.binding.instance != primary_id) return null;
+            return .{ pair.rank.retain(), pair.primary.retain() };
+        }
+
+        // Only the two actual participants matter. A third, lagging
+        // scorer in the same demand group must not prevent publication.
+        // Never hold two cut locks or destroy old readers under a lock.
+        pub fn rememberScope(self: *TextIndex, primary: *TextIndex, revision: u64) void {
+            const parent = primary.acquireCut() orelse return;
+            defer parent.release();
+            if (parent.revision != revision or parent.binding.instance != primary.instance_id) return;
+            var retired: ?ScopedCuts = null;
+            defer if (retired) |old| old.release();
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            const rank = self.cut orelse return;
+            if (self.scoped) |old| {
+                if (old.rank == rank and old.primary == parent) return;
+                if (old.rank.revision > revision) return;
+            }
+            if (rank.revision != revision or rank.identity != parent.identity or rank.binding.instance != self.instance_id or
+                rank.binding.root != parent.binding.root or rank.binding.schema != parent.binding.schema or
+                rank.binding.version != parent.binding.version) return;
+            retired = self.scoped;
+            self.scoped = .{ .rank = rank.retain(), .primary = parent.retain() };
+        }
+
+        fn retireScopeFor(self: *TextIndex, primary_id: u64) void {
+            // Called under exclusive catalog ownership. Stop sampling a
+            // detached partner even if its last pair has already expired.
+            if (self.scope_primary.load(.acquire) == primary_id) self.scope_primary.store(0, .release);
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            const pair = self.scoped;
+            const drop = pair != null and pair.?.primary.binding.instance == primary_id;
+            if (drop) self.scoped = null;
+            self.cut_mutex.unlock();
+            if (drop) pair.?.release();
         }
 
         // Only the pointer exchange is serialized. Backend cleanup can wait
@@ -2324,6 +2460,10 @@ pub const IndexManager = struct {
         pub fn retireCutBefore(self: *TextIndex, revision: ?u64) void {
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             const old = self.cut;
+            const pair = self.scoped;
+            const drop_scope = pair != null and (revision == null or pair.?.rank.revision < revision.?);
+            if (drop_scope) self.scoped = null;
+            defer if (drop_scope) pair.?.release();
             const common = self.cohort_cut;
             const drop_common = common != null and (revision == null or common.?.revision < revision.?);
             if (drop_common) self.cohort_cut = null;
@@ -2331,7 +2471,7 @@ pub const IndexManager = struct {
             const pending = self.pending_cut;
             const discard = pending != null and (revision == null or pending.?.revision < revision.?);
             if (discard) self.pending_cut = null;
-            defer if (discard) pending.?.release();
+            defer if (discard) pending.?.finish();
             if (old == null or (revision != null and old.?.revision >= revision.?)) {
                 self.cut_mutex.unlock();
                 return;
@@ -2371,7 +2511,7 @@ pub const IndexManager = struct {
                 // A foreground capture may publish before the replay
                 // callback. It owns the same handoff obligation, but a
                 // newer or rebuilt projection cannot fulfill this pin.
-                defer pending.release();
+                defer pending.finish();
                 if (pending.revision == revision and pending.identity == identity) pending.complete(snapshot);
             }
             if (!install) candidate.release() else if (old) |cut| cut.release();
@@ -7313,7 +7453,19 @@ pub const IndexManager = struct {
         self.archiveLsmOwnerStats(.dense_vector, entry.config.name, stats);
     }
 
+    // Only visit live owners while the catalog is exclusively held. A
+    // detached predecessor can be destroyed concurrently with a later
+    // catalog edit. Failed opens and shutdown need no per-entry sweep.
+    fn unlinkTextDependents(self: *IndexManager, entry: *const TextIndex) void {
+        for (self.dense_indexes.items) |*owner| owner.retireHybrid(null, entry.instance_id);
+        if (!entry.coversPrimaryDocuments()) return;
+        // A request for a different primary can change or clear the hint
+        // before replay replaces its predecessor. Inspect the retained pair.
+        for (self.text_indexes.items) |*owner| owner.retireScopeFor(entry.instance_id);
+    }
+
     fn retireTextIndexEntry(self: *IndexManager, entry: *TextIndex) void {
+        self.unlinkTextDependents(entry);
         self.archiveTextIndexOwner(entry);
         self.freeTextIndexEntry(entry);
     }
@@ -7325,6 +7477,7 @@ pub const IndexManager = struct {
     // Bound inactive cuts as the journal advances, including indexes whose
     // replay has stopped. Existing readers own independent pins.
     pub const max_text_cut_lag = types.max_statement_lag;
+    pub const text_cut_interval = 64;
     // The caller holds catalog and analysis admission. Both selecting
     // replay input and reserving a primary must bind the identical recipe.
     fn primaryTextBinding(self: *IndexManager, store: *docstore_mod.DocStore, entry: *TextIndex) ?TextCut.Binding {
@@ -7339,6 +7492,32 @@ pub const IndexManager = struct {
         };
     }
 
+    // Initialize the replay hints once per write plan, before either
+    // worker can pass this revision. A first query during sustained writes
+    // must not have to wait for both workers to reach a new boundary.
+    // This is a publication hint only. Routing and admission still validate
+    // the actual primary, its incarnation and the two retained cuts.
+    // The caller holds the catalog shared, including on inline publication.
+    pub fn primeScopedTextPlan(self: *IndexManager, revision: u64) void {
+        if (revision == 0 or self.text_indexes.items.len < 2 or self.cached_default_text_members.load(.acquire)) return;
+        const plan = self.writePlanGeneration();
+        if (self.scoped_text_plan.load(.acquire) == plan) return;
+        defer self.scoped_text_plan.store(plan, .release);
+
+        var primary: ?*TextIndex = null;
+        for (self.text_indexes.items) |*entry| {
+            if (textEntryHasExplicitArtifactSources(entry) or !entry.coversPrimaryDocuments()) continue;
+            if (primary != null) return; // Ambiguous. Leave selection to the routed request.
+            primary = entry;
+        }
+        const parent = primary orelse return;
+        for (self.text_indexes.items) |*entry| {
+            if (entry == parent or textEntryHasExplicitArtifactSources(entry)) continue;
+            if (entry.scope_primary.load(.acquire) == 0 or entry.scope_requested.load(.acquire) == 0)
+                entry.requestScope(parent, revision);
+        }
+    }
+
     // A bounded drain may stop at N after primary N+1 is already durable.
     // Until the first publication, reserve the earliest eligible primary
     // in the same coalescing slot used by ranked reads. Once published,
@@ -7351,6 +7530,7 @@ pub const IndexManager = struct {
         }
         if (revision == 0 or self.textCutPressure() or !self.catalog_mutex.tryLockShared()) return;
         defer self.catalog_mutex.unlockShared();
+        self.primeScopedTextPlan(revision);
         for (self.text_indexes.items) |*entry| {
             if (targets) |affected| {
                 for (affected) |target| {
@@ -7359,7 +7539,7 @@ pub const IndexManager = struct {
             }
             if (entry.backfill_active.load(.acquire) != 0 or !entry.analysis_mutex.tryLockShared()) continue;
             defer entry.unlockAnalysisShared();
-            if (!entry.coversPrimaryDocuments() or entry.isPrivacyProjection()) continue;
+            if (!entry.canSeedCut(revision)) continue;
             const binding = self.primaryTextBinding(store, entry) orelse continue;
             entry.requestCut(self.alloc, store, binding, revision, null, 0);
         }
@@ -7372,7 +7552,7 @@ pub const IndexManager = struct {
         // opened earlier but still waiting to enter the pending slot.
         var current = try store.beginReadTxn();
         var retired: ?*TextIndex.PendingCut = null;
-        defer if (retired) |old| old.release();
+        defer if (retired) |old| old.finish();
         const pin = blk: {
             self.catalog_mutex.lockShared();
             defer self.catalog_mutex.unlockShared();
@@ -7428,6 +7608,19 @@ pub const IndexManager = struct {
         for (self.dense_indexes.items) |*entry| {
             if (entry.text_cohort_revision.load(.acquire) == revision and entry.text_group.load(.acquire) == previous)
                 entry.text_group.store(group, .release);
+        }
+    }
+
+    // Called after either side advances. A single field and its predicate
+    // form an edge, not a connected component of every field using that
+    // primary. The catalog lease protects the entries during this walk.
+    pub fn refreshScopedCuts(self: *IndexManager, entry: *TextIndex, revision: u64) void {
+        if (revision == 0 or !entry.wantsScopeCut(revision) or self.textCutPressure()) return;
+        const parent_id = entry.scope_primary.load(.acquire);
+        for (self.text_indexes.items) |*other| {
+            if (other == entry or !other.wantsScopeCut(revision)) continue;
+            if (other.instance_id == parent_id) entry.rememberScope(other, revision);
+            if (other.scope_primary.load(.acquire) == entry.instance_id) other.rememberScope(entry, revision);
         }
     }
 
@@ -7610,7 +7803,7 @@ pub const IndexManager = struct {
         // only, so in-flight statements can finish on their pinned cuts.
         const pressured = self.textCutPressure();
         const swept = self.text_cut_sweep.load(.acquire);
-        if ((!pressured and sequence -| swept < 64) or !self.catalog_mutex.tryLockShared()) return;
+        if ((!pressured and sequence -| swept < text_cut_interval) or !self.catalog_mutex.tryLockShared()) return;
         defer self.catalog_mutex.unlockShared();
         self.text_cut_sweep.store(sequence, .release);
         const threshold: ?u64 = if (pressured) null else sequence -| max_text_cut_lag;
@@ -7626,7 +7819,6 @@ pub const IndexManager = struct {
     }
 
     fn deinitTextIndexEntry(self: *IndexManager, entry: *TextIndex, abandon_after_crash: bool) void {
-        for (self.dense_indexes.items) |*owner| owner.retireHybrid(null, entry.instance_id);
         entry.retireCutBefore(null);
         entry.detachAllMergeDeletionStates();
         entry.merge_deletion_states.deinit(self.alloc);
@@ -14904,6 +15096,7 @@ pub const IndexManager = struct {
 
     fn resetRestoreLoadAttempt(self: *IndexManager) void {
         defer self.invalidateWritePlanSnapshot();
+        self.releaseTextCuts();
         self.releaseFullTextPendingBytes();
         self.text_merge_scheduler.deinit(self.alloc);
         self.text_merge_scheduler = .{};
@@ -18274,6 +18467,9 @@ pub const IndexManager = struct {
         };
 
         try self.writeActiveIndexRootPointer(target_path, replacement_relative_path);
+        // A shadow manager's sequence starts at one. Allocate in the
+        // receiving catalog before exposing the new owner to readers.
+        if (replacement.* == .full_text) replacement.full_text.instance_id = self.allocateTextIndexInstanceId();
         const retired = self.installReplacementAssumeCapacity(slot, replacement);
         if (status) |removal| removal.commit(self);
         self.storeGeneratedEnrichmentTargetCache(generated_targets);
@@ -25469,6 +25665,7 @@ pub const IndexManager = struct {
                 source_batch.docs,
                 null,
                 &projected_source_indices,
+                null,
             );
             if (projected_source_indices.items.len != projection_batch.docs.len)
                 return error.InvalidTextProjection;
@@ -25541,6 +25738,8 @@ pub const IndexManager = struct {
         }
 
         const segment_alloc = entry.persistent.alloc;
+        var prepared: PreparedTextMapperPublication = .{ .alloc = alloc, .segment_alloc = segment_alloc };
+        errdefer prepared.deinit();
         var segments = std.ArrayListUnmanaged([]u8).empty;
         errdefer {
             for (segments.items) |segment| segment_alloc.free(segment);
@@ -25588,6 +25787,7 @@ pub const IndexManager = struct {
                     source_docs_with_ordinals,
                     &chunk_observed,
                     null,
+                    if (entry.persistent.versioned) &prepared else null,
                 );
                 project_span.end();
                 try appendOwnedObservedFieldAnalyzers(alloc, &observed, projection_batch.observed_field_analyzers);
@@ -25632,12 +25832,9 @@ pub const IndexManager = struct {
             start = end;
         }
 
-        return .{
-            .alloc = alloc,
-            .segment_alloc = segment_alloc,
-            .segments = try segments.toOwnedSlice(alloc),
-            .observed_field_analyzers = try observed.toOwnedSlice(alloc),
-        };
+        prepared.segments = try segments.toOwnedSlice(alloc);
+        prepared.observed_field_analyzers = try observed.toOwnedSlice(alloc);
+        return prepared;
     }
 
     fn noteTextBuildProfile(profile: introducer_mod.BuildTextProfile) void {
@@ -25655,6 +25852,7 @@ pub const IndexManager = struct {
         source_docs: []const mapper.TextProjectionSourceDoc,
         observed: ?*std.ArrayListUnmanaged(mapper.ObservedFieldAnalyzer),
         projected_source_indices: ?*std.ArrayListUnmanaged(usize),
+        publication: ?*PreparedTextMapperPublication,
     ) !mapper.TextProjectionBatch {
         var builder = mapper.TextProjectionBatchBuilder.initWithSelectedField(
             arena,
@@ -25667,10 +25865,11 @@ pub const IndexManager = struct {
         for (source_docs, 0..) |doc, source_idx| {
             const before = builder.text_docs.items.len;
             try builder.appendSourceDocForIndex(doc, textIndexSelectedFieldForKey(entry, doc.key), entry.retainsEmptyPrimaryDocument(doc.key));
-            if (projected_source_indices) |indices| {
-                const appended = builder.text_docs.items.len - before;
-                if (appended > 1) return error.InvalidTextProjection;
-                if (appended == 1) try indices.append(arena, source_idx);
+            if (builder.text_docs.items.len == before) {
+                if (publication) |prepared| try prepared.withdraw(doc);
+            } else {
+                if (builder.text_docs.items.len != before + 1) return error.InvalidTextProjection;
+                if (projected_source_indices) |indices| try indices.append(arena, source_idx);
             }
         }
         return .{
@@ -25740,6 +25939,7 @@ pub const IndexManager = struct {
             projection_arena,
             entry,
             source_batch.docs,
+            null,
             null,
             null,
         );
@@ -26488,13 +26688,14 @@ pub const IndexManager = struct {
         opts: IndexBatchOptions,
     ) !void {
         if (builtin.is_test) if (test_before_text_mapper_publication) |hook| try hook();
-        if (delete_keys.len == 0 and prepared.segments.len == 0 and prepared.observed_field_analyzers.len == 0) return;
+        const withdrawals = prepared.withdrawals.items;
+        if (delete_keys.len == 0 and withdrawals.len == 0 and prepared.segments.len == 0 and prepared.observed_field_analyzers.len == 0) return;
         for (self.text_indexes.items) |*entry| {
             if (!std.mem.eql(u8, entry.config.name, index_name)) continue;
 
             var stats = TextBatchMutationStats{};
-            if (delete_keys.len > 0) {
-                stats.noteDelete((try self.deleteTextBatchEntryVersioned(entry, delete_keys, delete_versions)).deleted_any);
+            if (delete_keys.len > 0 or withdrawals.len > 0) {
+                stats.noteDelete((try self.deleteTextBatchEntryVersioned(entry, delete_keys, delete_versions, withdrawals)).deleted_any);
             }
             if (prepared.observed_field_analyzers.len > 0) {
                 try mergeObservedTextFieldAnalyzers(self, store, entry, prepared.observed_field_analyzers);
@@ -33038,6 +33239,7 @@ pub const IndexManager = struct {
             inline else => |*index, kind| {
                 const list = self.indexList(kind);
                 if (slot.occupied) {
+                    if (kind == .full_text) self.unlinkTextDependents(&list.items[slot.position]);
                     self.dropIndexLoadStateNoLock(index.config.name);
                     std.mem.swap(@TypeOf(index.*), &list.items[slot.position], index);
                 } else {
@@ -33060,6 +33262,15 @@ pub const IndexManager = struct {
     fn detachInMemoryNoLock(self: *IndexManager, name: []const u8) ?DetachedIndex {
         for (self.text_indexes.items, 0..) |entry, i| {
             if (!std.mem.eql(u8, entry.config.name, name)) continue;
+            // The new manager cannot use the old catalog's pairings,
+            // replay demand or primary transactions.
+            const owner = &self.text_indexes.items[i];
+            self.unlinkTextDependents(owner);
+            owner.retireCutBefore(null);
+            owner.scope_primary.store(0, .release);
+            owner.scope_requested.store(0, .release);
+            owner.text_group.store(0, .release);
+            owner.text_requested.store(0, .release);
             const detached = self.text_indexes.orderedRemove(i);
             self.dropIndexLoadStateNoLock(name);
             return .{ .full_text = detached };
@@ -34942,12 +35153,12 @@ pub const IndexManager = struct {
     }
 
     fn deleteTextBatchEntry(self: *IndexManager, entry: *TextIndex, keys: []const []const u8) !TextBatchMutationStats {
-        return try self.deleteTextBatchEntryVersioned(entry, keys, &.{});
+        return try self.deleteTextBatchEntryVersioned(entry, keys, &.{}, &.{});
     }
 
     /// `versions` (parallel to `keys`, or empty for deletes of whatever is
     /// current) apply to a versioned index; see `PersistentIndex.deleteVersioned`.
-    fn deleteTextBatchEntryVersioned(self: *IndexManager, entry: *TextIndex, keys: []const []const u8, versions: []const u64) !TextBatchMutationStats {
+    fn deleteTextBatchEntryVersioned(self: *IndexManager, entry: *TextIndex, keys: []const []const u8, versions: []const u64, withdrawals: []const persistent_mod.VersionedChange) !TextBatchMutationStats {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -34959,8 +35170,10 @@ pub const IndexManager = struct {
             break :blk mapped;
         } else keys;
         if (entry.persistent.versioned) {
-            try entry.persistent.deleteVersioned(effective, versions);
-            return .{ .deleted_any = effective.len != 0 };
+            // The mapper has already translated withdrawal keys to index
+            // identities. Resolve both sets at the same tip in one commit.
+            try entry.persistent.deleteVersionedWithWithdrawals(effective, versions, withdrawals);
+            return .{ .deleted_any = effective.len != 0 or withdrawals.len != 0 };
         }
         const delete_infos = try entry.persistent.deleteByIdsTracked(effective);
         defer entry.persistent.freeDeleteInfos(delete_infos);
@@ -59236,6 +59449,44 @@ const StaleTextMergeFixture = struct {
         for (ours.segments, theirs.segments) |a, b| try std.testing.expectEqual(b.id, a.id);
     }
 };
+
+test "text merge policy pins the writer tip through allocation failure" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.init(t.allocator, &tmp);
+    defer fixture.deinit();
+    const index = &fixture.textEntry().persistent;
+    const tip = index.acquireSnapshot();
+    defer tip.release();
+    const refs = @atomicLoad(u32, &tip.ref_count, .acquire);
+    // The allocation immediately before traversing the segments is a
+    // point at which replay could drop the writer's reference. Observe
+    // the scheduler's own pin here without relying on thread timing.
+    const Probe = struct {
+        snapshot: *index_mod.IndexSnapshot,
+        observed: u32 = 0,
+
+        fn fail(ctx: *anyopaque, _: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.observed = @atomicLoad(u32, &self.snapshot.ref_count, .acquire);
+            return null;
+        }
+    };
+    var probe = Probe{ .snapshot = tip };
+    const failing = Allocator{ .ptr = &probe, .vtable = &.{
+        .alloc = Probe.fail,
+        .resize = Allocator.noResize,
+        .remap = Allocator.noRemap,
+        .free = Allocator.noFree,
+    } };
+    try t.expectError(error.OutOfMemory, text_index_maintenance.needsMerge(failing, index, .{}));
+    try t.expect(probe.observed > refs);
+    try t.expectEqual(refs, @atomicLoad(u32, &tip.ref_count, .acquire));
+    _ = try text_index_maintenance.needsMerge(t.allocator, index, .{});
+    try t.expectEqual(refs, @atomicLoad(u32, &tip.ref_count, .acquire));
+}
 
 // A merge whose inputs a peer retired is refused at the tip. Its completion,
 // which may hold the database-wide apply lock, only records that the index

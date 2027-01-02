@@ -60,7 +60,35 @@ pub const CatchUpFinishResult = struct {
 pub const BeginCatchUpFn = *const fn (ctx: *anyopaque, index_ref: index_manager_mod.ManagedIndexRef) anyerror!CatchUpSessionToken;
 pub const FinishCatchUpFn = *const fn (ctx: *anyopaque, index_ref: index_manager_mod.ManagedIndexRef, token: CatchUpSessionToken, applied_sequence: u64, success: bool) anyerror!CatchUpFinishResult;
 pub const CanAdvanceToTargetFn = *const fn (ctx: *anyopaque, index_ref: index_manager_mod.ManagedIndexRef, from_sequence: u64, target_sequence: u64, replayed_through_sequence: u64) anyerror!bool;
-pub const AppliedSequenceAdvancedFn = *const fn (ctx: *anyopaque, index_name: []const u8, applied_sequence: u64) void;
+/// A synchronous writer can change the catalog as soon as it observes the
+/// applied watermark. Offer the immutable text reader before that handoff.
+/// Lifecycle callbacks still require the new live watermark. Neither hook
+/// may run under the scheduler lock or wait for DB apply admission.
+pub const AppliedSequenceObserver = struct {
+    pub const Preparation = union(enum) {
+        done,
+        busy,
+        // Only the owner of the completion edge may retry this exact
+        // primary. The catalog may change or disappear after the watermark.
+        reserved: *index_manager_mod.IndexManager.TextIndex.PendingCut,
+
+        pub fn reservation(self: Preparation) ?*index_manager_mod.IndexManager.TextIndex.PendingCut {
+            return if (self == .reserved) self.reserved else null;
+        }
+
+        pub fn finish(self: Preparation) void {
+            if (self.reservation()) |pin| pin.finish();
+        }
+    };
+    publish_text: *const fn (*anyopaque, []const u8, u64) Preparation,
+    advanced: *const fn (*anyopaque, []const u8, u64, Preparation) void,
+
+    pub fn prepare(observer: ?AppliedSequenceObserver, ctx: *anyopaque, index: index_manager_mod.ManagedIndexRef, sequence: u64) Preparation {
+        const self = observer orelse return .done;
+        if (index.kind != .full_text) return .done;
+        return self.publish_text(ctx, index.name, sequence);
+    }
+};
 
 const std = @import("std");
 const types = @import("../types.zig");

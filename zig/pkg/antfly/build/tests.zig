@@ -398,7 +398,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const query_contract_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = functions_test_mod, .filters = selectTestFilters(b, &.{ "api query contract", "local query contract", "decision functions worker transport", "query string:" }) });
     b.step("query-contract-test", "Run query parsing, worker transport and projection contracts").dependOn(&b.addRunArtifact(query_contract_tests).step);
 
-    const logical_field_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = functions_test_mod, .filters = selectTestFilters(b, &.{ "logical value", "logical query", "projection checkpoint external storage" }) });
+    const logical_field_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = functions_test_mod, .filters = selectTestFilters(b, &.{ "logical value", "logical query", "projection checkpoint persists status and identity", "max replay updates preserve newer projection identity" }) });
     b.step("logical-field-query-test", "Verify logical query parsing, planning and original-value membership").dependOn(&addFilteredTestRunArtifact(b, logical_field_tests).step);
 
     const source_identity_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = functions_test_mod, .filters = &.{ "logical value conditional", "document mutation revision", "public graph metric borrowed wire cached content authority", "public graph metric borrowed wire backfill", "projected authority backfill" } });
@@ -9193,6 +9193,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "deleteById removes every live duplicate across historical segments",
             "tracked multi-segment deletion can roll back before persistence",
             "persistent index preserves deletion of repeated document versions across reopen",
+            "persistent index field withdrawals survive retries and do not erase newer copies",
         },
     });
     const run_persistent_delete_regression_tests = addFilteredTestRunArtifact(b, persistent_delete_regression_tests);
@@ -9320,11 +9321,22 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "storage.db snapshot admission",
             "published text query pins no readers after admission timeout or cancellation",
+            "text merge policy pins the writer tip through allocation failure",
+            "published text query pins a caller replay boundary across catalog contention",
+            "published text query pins reject replay overtaken by a Lite inline install",
+            "published text query pins settle a reservation when replay goes idle under contention",
+            "published text query pins a completed reader before worker progress becomes visible",
+            "published text query pins one document generation under continuous replay",
+            "published text query pins public source projection across worker transport",
+            "persistent index field withdrawals survive retries and do not erase newer copies",
+            "prepared pattern filters distinguish unsupported operators from malformed predicates",
+            "published text query pins the routed primary scope",
             "published text query pins highlight source on Lite",
             "published text query pins highlight source on LSM",
             "logical query primary lexical planning takes one analysis lease",
             "text search pins ranking and filter analysis before replay closes admission",
             "text search pins no secondary analyzer for empty or stored parent predicates",
+            "native text stats fallback",
             "text stats use postings when segment source is omitted",
             "match_all native doc values sort streams candidates without exact candidate cap",
             "statement replay resumes after prolonged storage capacity pressure",
@@ -9338,6 +9350,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "lsm monotone ",
             "lsm merge cursor ",
             "lsm length-only forward cursor uses spilled lengths",
+            "io threaded applied callback observes published watermark outside runtime lock",
             "io threaded replay keeps the target sampled",
             "io threaded replay advances without delay under foreground demand",
             "source vector payloads published readers and WAL suffix progress obey extent limits",

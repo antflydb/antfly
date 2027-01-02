@@ -2780,6 +2780,32 @@ fn bindOrdinalFields(
     }
 }
 
+// A valid single-root operator can belong to a different evaluator.
+// A malformed argument to a supported operator must still be rejected.
+test "prepared pattern filters distinguish unsupported operators from malformed predicates" {
+    const t = std.testing;
+    for ([_][]const u8{
+        \\{"unknown":true}
+        ,
+        \\{"bool":{"must_not":[{"unknown":true}]}}
+        ,
+    }) |json| {
+        try t.expectError(error.UnsupportedQueryRequest, PreparedPatternFilter.init(t.allocator, json));
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const tree = try parsePatternJsonLeaky(arena.allocator(), json);
+        try t.expect(try tryCompilePatternFilter(arena.allocator(), tree) == null);
+    }
+    for ([_][]const u8{
+        \\{"term":true}
+        ,
+        \\{"numeric_range":false}
+        ,
+        \\{"match_none":{},"unknown":true}
+        ,
+    }) |json| try t.expectError(error.InvalidArgument, PreparedPatternFilter.init(t.allocator, json));
+}
+
 test "prepared pattern filters own source JSON" {
     const alloc = std.testing.allocator;
     const stored = "{\"tenant\":\"acme\"}";
@@ -4154,7 +4180,7 @@ fn extractPatternField(filter_query: std.json.Value) !PatternFieldSpec {
             if (geo_query != .object) return error.InvalidArgument;
             break :blk try patternFieldOrPathSpec(geo_query.object);
         }
-        return error.InvalidArgument;
+        return error.UnsupportedQueryRequest;
     };
 }
 
@@ -4405,7 +4431,7 @@ fn compilePatternFieldPredicate(alloc: Allocator, filter_query: std.json.Value) 
         return .{ .geo_shape = geo_query };
     }
     if (filter_query.object.get("exists") != null) return .exists;
-    return error.InvalidArgument;
+    return error.UnsupportedQueryRequest;
 }
 
 fn validatePatternRangeBound(value: std.json.Value) !void {

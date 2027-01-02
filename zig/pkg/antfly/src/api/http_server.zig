@@ -11809,6 +11809,32 @@ pub const ApiHttpServer = struct {
         return self.routeQueryToReadSchemaWithResolver(table_name, query_req, null);
     }
 
+    // Alias resolution runs before the table selects the physical index
+    // for document predicates. Complete that pair in the same request-owned
+    // catalog, before forwarding it to an owner. A previously bound route
+    // must keep its original fences through replay and transport.
+    fn bindAliasPredicateIndex(a: std.mem.Allocator, scratch: std.mem.Allocator, indexes_json: []const u8, req: *db_mod.types.SearchRequest) !void {
+        if (req.index_alias_fences.len == 0 or req.full_text_queries.len != 1) return;
+        const primary = req.primary_text_index_name orelse return;
+        const rank = req.full_text_queries[0].index_name;
+        if (std.mem.eql(u8, primary, rank) or !std.mem.eql(u8, primary, req.index_name orelse return)) return;
+        var bound = false;
+        for (req.index_alias_fences) |fence| {
+            if (std.mem.eql(u8, fence.name, primary)) return;
+            if (std.mem.eql(u8, fence.name, rank)) bound = true;
+        }
+        if (!bound) return;
+        if (req.index_alias_fences.len >= @import("antfly_local_sources").api_index_metadata.aliases.max_aliases_per_table) return error.InvalidQueryRequest;
+        // The parsed catalog is only needed for this lookup. Keep the
+        // primary name and incarnation for the request, even on multi-query.
+        const catalog = try ant_json.parseFromSliceLeaky(ant_json.Value, scratch, indexes_json, .{});
+        if (catalog != .object) return error.InvalidTableIndexMetadata;
+        const config = catalog.object.get(primary) orelse return error.CatalogGenerationChanged;
+        const identity = (try indexes_api.indexRuntimeIdentity(scratch, primary, config)) orelse return error.InvalidTableIndexMetadata;
+        const extra = db_mod.types.IndexAliasFence{ .name = try a.dupe(u8, primary), .incarnation = identity.incarnation };
+        req.index_alias_fences = try std.mem.concat(a, db_mod.types.IndexAliasFence, &.{ req.index_alias_fences, &.{extra} });
+    }
+
     fn routeQueryToReadSchemaWithResolver(self: *ApiHttpServer, table_name: []const u8, query_req: *db_mod.types.SearchRequest, resolver: ?*CatalogQueryResolver) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -11820,9 +11846,13 @@ pub const ApiHttpServer = struct {
             if (binding.binding.write_policy != .iceberg_writer) return error.UnsupportedQueryRequest;
         }
         const joined_page = if (resolver) |cache| cache.joined_statement and @import("antfly_local_sources").api_local_query_contract.primaryMembershipPage(query_req.*) else false;
+        const selecting_primary = query_req.primary_text_index_name == null;
         if (!joined_page) tables_api.routeQueryRequestToActiveReadIndex(self.alloc, &table, query_req) catch |err| switch (err) {
             error.IndexNotFound => return error.QueryIndexNotFound,
             else => return err,
+        };
+        if (selecting_primary) if (resolver) |cache| {
+            try bindAliasPredicateIndex(cache.arena, arena.allocator(), table.indexes_json, query_req);
         };
         query_req.prepared_read_table_id = table.table_id;
         // Internal owners already select the retained DB before schema routing.

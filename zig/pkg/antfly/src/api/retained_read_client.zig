@@ -47,6 +47,10 @@ fn unpublishedAdmissionError(operation: @FieldType(rpc.Request, "operation"), st
             if (std.mem.eql(u8, body, @errorName(failure))) return failure;
         }
     }
+    // An exact reservation can retire before replay reaches its target.
+    // Only that acknowledged admission failure permits a new cohort. The
+    // previous handle stays poisoned, including on a lost alignment reply.
+    if (operation == .ranked_align and std.mem.eql(u8, body, "IndexRebuilding")) return error.IndexRebuilding;
     // During admission the owner can explicitly decline a pin while
     // replay catches up. Preserve that signal under the statement deadline.
     // Never use it to replay evaluation, an advanced page or lost traffic.
@@ -1453,7 +1457,8 @@ fn consumerTests() type {
                 };
                 try std.testing.expectEqual(@as(?anyerror, if (expected) error.ReadUnavailable else null), unpublishedAdmissionError(operation, 503, true, "ReadUnavailable"));
                 inline for (.{ error.IndexRebuilding, error.Backpressured }) |failure| {
-                    try std.testing.expectEqual(@as(?anyerror, if (pressure) failure else null), unpublishedAdmissionError(operation, 503, true, @errorName(failure)));
+                    const declined = pressure or (operation == .ranked_align and failure == error.IndexRebuilding);
+                    try std.testing.expectEqual(@as(?anyerror, if (declined) failure else null), unpublishedAdmissionError(operation, 503, true, @errorName(failure)));
                 }
                 for ([_]anyerror{ error.UnknownGroup, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable }) |failure| {
                     try std.testing.expectEqual(@as(?anyerror, if (operation == .admit or operation == .ranked_prepare or operation == .ranked_fence) failure else null), unpublishedAdmissionError(operation, 503, true, @errorName(failure)));

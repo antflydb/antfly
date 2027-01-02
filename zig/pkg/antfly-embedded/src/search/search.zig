@@ -1255,6 +1255,29 @@ fn executeFilterQuery(
     return buildResult(alloc, snap, hits, collector.total_count, .exact, bounded);
 }
 
+const PhraseWeights = struct { idf: f32, average: f32 };
+
+// The Boolean binder represents exact positions as singleton groups.
+// Use one corpus for all positions. Alternative groups are filter-only.
+fn exactPhraseWeights(
+    overrides: []const distributed_stats_mod.TextFieldStats,
+    field: []const u8,
+    positions: anytype,
+) ?PhraseWeights {
+    fields: for (overrides) |stats| {
+        if (!std.mem.eql(u8, field, stats.field)) continue;
+        var idf: f32 = 0;
+        for (positions) |pos| {
+            const term = if (@TypeOf(pos) == []const u8) pos else if (pos.len == 1) pos[0] else return null;
+            const df = stats.termDocFreq(term) orelse continue :fields;
+            if (df == 0 or stats.global_doc_count == 0) return .{ .idf = 0, .average = 0 };
+            idf += inverted.bm25Idf(stats.global_doc_count, df);
+        }
+        return .{ .idf = idf, .average = stats.avgDocLen() };
+    }
+    return null;
+}
+
 /// Exact positional verification plus bounded Tantivy-compatible phrase BM25
 /// top-k. Phrase frequency is the number of positional matches and phrase IDF
 /// is the sum of every constituent term's IDF (including repeated terms).
@@ -1265,24 +1288,30 @@ fn executeScoredPhraseFilter(
     request: SearchRequest,
     boost: f32,
 ) !SearchResult {
+    const weights = exactPhraseWeights(request.distributed_text_stats, phrase_filter.field, phrase_filter.terms);
     if (phrase_filter.auto_fuzzy or
         phrase_filter.max_edits > 0 or
         phrase_filter.slop != 0 or
         request.aggregations.len != 0 or
-        request.distributed_text_stats.len != 0)
+        (request.distributed_text_stats.len != 0 and weights == null))
     {
         return executeFilterQuery(alloc, snap, .{ .phrase = phrase_filter }, request, boost);
     }
 
-    const scoring_doc_count = snap.scoringDocCount();
     var phrase_idf_sum: f32 = 0;
-    var frequency_stack: [16]u32 = undefined;
-    const frequencies = if (phrase_filter.terms.len <= frequency_stack.len) frequency_stack[0..phrase_filter.terms.len] else try alloc.alloc(u32, phrase_filter.terms.len);
-    defer if (phrase_filter.terms.len > frequency_stack.len) alloc.free(frequencies);
-    try snap.termDocFreqs(alloc, phrase_filter.field, phrase_filter.terms, frequencies);
-    for (frequencies) |df| {
-        if (df == 0) return .{ .alloc = alloc, .hits = try alloc.alloc(ScoredHit, 0), .total_hits = 0 };
-        phrase_idf_sum += inverted.bm25Idf(scoring_doc_count, df);
+    if (weights) |w| {
+        if (w.idf == 0) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
+        phrase_idf_sum = w.idf;
+    } else {
+        const scoring_doc_count = snap.scoringDocCount();
+        var frequency_stack: [16]u32 = undefined;
+        const frequencies = if (phrase_filter.terms.len <= frequency_stack.len) frequency_stack[0..phrase_filter.terms.len] else try alloc.alloc(u32, phrase_filter.terms.len);
+        defer if (phrase_filter.terms.len > frequency_stack.len) alloc.free(frequencies);
+        try snap.termDocFreqs(alloc, phrase_filter.field, phrase_filter.terms, frequencies);
+        for (frequencies) |df| {
+            if (df == 0) return .{ .alloc = alloc, .hits = try alloc.alloc(ScoredHit, 0), .total_hits = 0 };
+            phrase_idf_sum += inverted.bm25Idf(scoring_doc_count, df);
+        }
     }
 
     var collector = FastTopK{
@@ -1298,7 +1327,7 @@ fn executeScoredPhraseFilter(
     };
     defer collector.deinit();
 
-    const avg_dl = snap.textAvgDocLen(phrase_filter.field);
+    const avg_dl = if (weights) |w| w.average else snap.textAvgDocLen(phrase_filter.field);
     if (request.diagnostics) |diag| diag.segments_considered +|= @intCast(snap.segments.len);
     var doc_offset: u32 = 0;
     for (snap.segments, 0..) |_, segment_idx| {
@@ -4438,10 +4467,15 @@ const StreamingBoolBuilder = struct {
         if (terms.len == 0) return value;
         for (terms) |alternatives| if (alternatives.len == 0) return value;
         value.boost = boost;
-        value.phrase_scored = scored and self.stats.overrides.len == 0;
+        const weights = if (scored) exactPhraseWeights(self.stats.overrides, field, terms) else null;
+        if (weights) |w| {
+            if (w.idf == 0) return value;
+            value.phrase_idf = w.idf;
+        }
+        value.phrase_scored = scored and (self.stats.overrides.len == 0 or weights != null);
         value.phrase_slop = slop;
         value.config = self.config;
-        value.average = try self.stats.average(field);
+        value.average = if (weights) |w| w.average else try self.stats.average(field);
         value.diagnostics = self.diagnostics;
         const groups = try self.a.alloc([]const *StreamingBoolNode, terms.len);
         const heads = try self.a.alloc(*StreamingBoolNode, terms.len);
@@ -4463,7 +4497,7 @@ const StreamingBoolBuilder = struct {
                 const node = try self.build(.{ .term = .{ .field = field, .term = term } });
                 if (node.kind == .none) continue;
                 try nodes.append(self.a, node);
-                if (value.phrase_scored) value.phrase_idf += inverted.bm25Idf(self.stats.count, (try self.stats.get(field, term)).frequency);
+                if (value.phrase_scored and weights == null) value.phrase_idf += inverted.bm25Idf(self.stats.count, (try self.stats.get(field, term)).frequency);
             }
             if (nodes.items.len == 0) return value;
             groups[i] = try nodes.toOwnedSlice(self.a);
@@ -8277,6 +8311,31 @@ test "search term phrase uses exact positional BM25 top-k" {
     const phrase_idf = inverted.bm25Idf(3, 3) * 2.0;
     const expected_score = inverted.bm25ScoreWithIdf(2, 5, snap.textAvgDocLen("title"), phrase_idf, .{});
     try std.testing.expectApproxEqAbs(expected_score, result.hits[0].score, 0.00001);
+
+    // This view contains only doc2. The positional scorer and the
+    // Boolean binder both need its corpus size, frequencies and mean
+    // length, even though the segment also contains two hidden rows.
+    const phrase: SearchQuery = .{ .term_phrase = .{ .field = "title", .terms = &.{ "hello", "world" } } };
+    const scoped_score = inverted.bm25ScoreWithIdf(2, 5, 5, inverted.bm25Idf(1, 1) * 2.0, .{});
+    for ([_]SearchQuery{ phrase, .{ .bool_query = .{ .must = &.{phrase} } } }) |query| {
+        var scoped = try execute(alloc, snap, .{
+            .query = query,
+            .k = 1,
+            .include_stored = false,
+            .filter_doc_nums = &.{1},
+            .filter_doc_nums_positive = true,
+            .distributed_text_stats = &.{.{
+                .field = "title",
+                .global_doc_count = 1,
+                .global_total_field_len = 5,
+                .term_doc_freqs = &.{ .{ .term = "hello", .doc_freq = 1 }, .{ .term = "world", .doc_freq = 1 } },
+            }},
+        });
+        defer scoped.deinit();
+        try std.testing.expectEqual(1, scoped.hits.len);
+        try std.testing.expectEqual(1, scoped.hits[0].doc_id);
+        try std.testing.expectApproxEqAbs(scoped_score, scoped.hits[0].score, 0.00001);
+    }
 
     var custom_bm25 = try execute(alloc, writer.snapshot(), .{
         .query = .{ .term_phrase = .{ .field = "title", .terms = &.{ "hello", "world" } } },
