@@ -349,8 +349,8 @@ version, the source scope and the snippet for each key during
 concurrent writes. The deterministic cohort case refuses a second
 admission. A separate cancellation case retires one side of a pending
 reservation before alignment and verifies that neither reader
-advanced. The client recognizes an acknowledged
-retirement during alignment and still rejects a lost reply.
+advanced. The client recognizes an acknowledged retirement during
+alignment and still rejects a lost reply.
 
 Longer standalone debug runs also checked convergence and restart.
 Each overlapping page spanned at least one acknowledged replacement.
@@ -365,6 +365,29 @@ Each overlapping page spanned at least one acknowledged replacement.
 All four runs finished with zero mixed versions, failed reads or
 timeouts. These checks exercise physical range alignment on a single
 server. They do not measure failover or quorum latency.
+
+The regression also reuses each published token on the next request
+with `at_least`. The earlier build timed out again after 1,111 attempts.
+In five standalone and five Raft runs, every participating shard
+respected its previous floor while the same writer continued.
+
+An independent differential check used 497 keys, seed 284 and five
+rounds of deterministic replacements and deletes. Some replacements
+omitted the field or set it to null. For every round including initial
+load and reopen, build an eligible-only index from the current rows.
+Compare the scoped alias against it using the 28 search forms above and
+a limit of 100. Check the matching keys and scores, then compare source
+fields and nested snippets to the input rows. All 588 comparisons passed
+on single-range Lite, single-range LSM and three-range LSM.
+
+On the same debug build, 1,903 scoped pages passed during 720
+replacements on Lite and LSM with implicit and explicit published
+requests. The JobsAF replay returned exactly two hits on all 1,391
+Engineering searches during 13,233 writes. Its largest observed lag
+was one revision. A separate ordinary Lite search on the unmodified
+RC.11 repeated the 6,400-key field-removal control and found no stale
+top hits, including after restart. That result concerns field removal
+only. The RC still lacks the paired published read.
 
 ### Reproduction
 

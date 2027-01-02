@@ -169,6 +169,7 @@ def test_scoped_ranked_replay_with_one_busy_range(stateful_api):
         writer = pool.submit(write)
         writer.add_done_callback(lambda _: wrote.set())
         try:
+            floor = {}
             for _ in range(10):
                 wrote.clear()
                 if not writer.done():
@@ -179,14 +180,29 @@ def test_scoped_ranked_replay_with_one_busy_range(stateful_api):
                     pytest.fail("writer stopped before the last read")
                 [page] = stateful_api.query_table(name, query)["responses"]
                 assert page["status"] == 200 and page["revision_token"]
+                mode = query["consistency"]["mode"]
                 proofs = page["shard_reads"]
                 assert len(proofs) == len({p["group_id"] for p in proofs}) == 3
                 for proof in proofs:
                     assert proof["consistency"]["index"] == "rank"
+                    assert proof["consistency"]["mode"] == mode
                     read = proof["consistency"]["read_revision"]
+                    if mode == "at_least":
+                        assert read >= floor[proof["group_id"]]
                     fresh = proof["freshness"]
                     assert read <= fresh["target_revision"]
                     assert fresh["caught_up"] == (read == fresh["target_revision"])
+                # Reuse each published token once while the same range stays busy.
+                if mode == "published":
+                    floor = {
+                        p["group_id"]: p["consistency"]["read_revision"] for p in proofs
+                    }
+                    query["consistency"] = {
+                        "mode": "at_least",
+                        "minimum_revision_token": page["revision_token"],
+                    }
+                else:
+                    query["consistency"] = {"mode": "published"}
                 hits = page["hits"]["hits"]
                 assert len(hits) == 97
                 [version] = {hit["_source"]["batch"] for hit in hits}
