@@ -96,6 +96,33 @@ def fixture():
 
 
 class RetainedPressureTest(unittest.TestCase):
+    def test_warm_repeats_pool_requests_excluding_first_pass(self):
+        self.assertEqual(pressure.warm_repeats([]), {})
+        for bad in (0, True, -1, 1.25):
+            with self.assertRaisesRegex(ValueError, "repeat duration"):
+                pressure.warm_repeats([bad])
+        # One slow request in 20 brings the pooled p95 below both the
+        # slower pass p95 and the mean of the two p95s.
+        result = pressure.warm_repeats([13_000_000] * 19 + [50_000_000])
+        stats = result["repeat_latency"]
+        self.assertEqual(stats["under_50_ms"], 19)
+        self.assertEqual(stats["latency_ms"]["95"], 13.0)
+        self.assertEqual(stats["latency_ms"]["99"], 50.0)
+        original = fixture()
+        self.assertNotIn("repeat_latency", comparison([original])[0])
+        trial = original | pressure.warm_repeats([1_500_000] * 2)
+        self.assertEqual(comparison([trial])[0]["repeat_latency"]["requests"], 2)
+        for key, bad in (("requests", 4), ("under_50_ms", 1), ("id", "private")):
+            record = copy.deepcopy(trial)
+            record["repeat_latency"][key] = bad
+            with self.assertRaisesRegex(ValueError, "repeat"):
+                comparison([record])
+        for bad in (None, True, float("nan"), 1.7):
+            record = copy.deepcopy(trial)
+            record["repeat_latency"]["latency_ms"]["95"] = bad
+            with self.assertRaisesRegex(ValueError, "repeat"):
+                comparison([record])
+
     def test_backing_validates_provenance_and_teardown(self):
         memory = [{"completed": i, "live": 50, "directory": 3} for i in (0, 20, 40)]
         rows = [

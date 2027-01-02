@@ -4359,3 +4359,25 @@ All six slow requests across the two first passes used three-copy filters.
 Three-copy p95 fell from 438 to 402 ms while two-copy p95 increased from
 364 to 408 ms. One pass per setting cannot establish a sustained change.
 Keep this setting experimental and report both cohorts independently.
+
+### Measuring a warm tail separately from opening
+
+Use at least three passes of the same scoped request schedule on a
+disposable copy. Use a matching branch to build and open the database.
+Keep the device, cgroup limit, worker binary, index inventory, flags
+unrelated to the experiment, and observation stride identical across
+arms. Require a cold inventory, no primary scans and matching ordered
+results. Do not mix runs across intervening writable opens or compaction.
+
+The retained probe reports `repeat_latency` when it completes two or
+more passes. It pools the individual request durations after the first
+pass and applies the nearest-rank definition once. The 50 ms counter
+uses a strict inequality. Report each pass separately as well, since
+pooling can hide churn on a later pass. Historical receipts have only
+per-pass quantiles. Averaging these cannot recover a pooled p95.
+
+Compare vector pages resident at `open`, device reads, bytes and elapsed
+time through first use, then the same counters on each repeat. A lower
+repeat latency can come at the cost of additional open I/O. Keep idle
+time, observer work and HTTP scheduling separate from the sequential
+worker's request timings.
