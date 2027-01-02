@@ -16,6 +16,15 @@
 //! Context-owned ragged attention dispatch. The serving owner must serialize
 //! mutation, dispatch and retirement; creating this runner does not install KV.
 const std = @import("std");
+
+/// Kept rows one split partial covers (`AM_TILE` in
+/// attention_match_decode_kernels.cuh). 64-row splits give a decode step
+/// enough blocks: a 512-row sliding window is eight per query head.
+pub const split_rows: usize = 64;
+
+pub fn splitCount(rows: usize) usize {
+    return (rows + split_rows - 1) / split_rows;
+}
 const checkpoint = @import("../../runtime/kv/attention_match_checkpoint.zig");
 const Context = @import("context.zig").CudaContext;
 const Buffer = @import("buffer.zig").DeviceBuffer;
@@ -88,12 +97,12 @@ pub const Slot = struct {
     first: u64 = 0,
     rows: usize = 0,
     settled: bool = false,
-    /// Partial launches per query row: one per 256 kept rows after the
-    /// append. A launch argument, so a change records the frame again.
+    /// Partial launches per query row: one per `split_rows` kept rows
+    /// after the append. A launch argument, so a change records the frame again.
     splits: usize = 0,
     /// The most splits the slot's attention can take, which sizes its
     /// scratch: a planned forward's arena layout then holds at every split
-    /// count, so a step past 256 more rows records its frame again without
+    /// count, so a step past `split_rows` more rows records its frame again without
     /// missing an arena place.
     max_splits: usize = 0,
     compressed: bool = false,
@@ -273,7 +282,7 @@ pub const Runner = struct {
             max_rows = @max(max_rows, head.rows);
             descriptors[i] = .{ .keys = head.keys.ptr, .values = head.values.ptr, .bias = head.bias.ptr, .positions = head.positions.ptr, .coverage_ends = head.coverage_ends.ptr, .rows = head.rows, .capacity = head.capacity, .start = head.start, .encoded_keys = head.encoded_keys.ptr, .encoded_values = head.encoded_values.ptr, .spans = head.spans.ptr, .compressed_rows = head.compressed_rows, .span_count = head.span_count };
         }
-        const splits = (max_rows + 255) / 256;
+        const splits = splitCount(max_rows);
         const per_row = request.query_heads * splits * (dim + 2) * 4;
         const rotation_per_row = if (compressed) request.query_heads * dim * 4 else 0;
         const chunk_rows = @min(@as(usize, 16), self.max_scratch_bytes / (per_row + rotation_per_row));
@@ -334,7 +343,7 @@ pub const Runner = struct {
             // full-history layer at most the admitted context.
             var kept: usize = if (head.window != 0) @as(usize, head.window) + 512 else checkpoint.max_context_tokens;
             for (state.heads[index..end]) |member| kept = @max(kept, member.capacity);
-            slot.* = .{ .layer = head.layer, .offset = at * stride, .heads = end - index, .dim = head.dim, .window = head.window, .max_splits = (kept + 255) / 256 };
+            slot.* = .{ .layer = head.layer, .offset = at * stride, .heads = end - index, .dim = head.dim, .window = head.window, .max_splits = splitCount(kept) };
             index = end;
         }
         try self.reserve(&self.table, layers * stride);
@@ -445,7 +454,7 @@ pub const Runner = struct {
         if (all) state.logical_length = end;
         slot.first = first_position;
         slot.rows = rows;
-        slot.splits = (max_rows + 255) / 256;
+        slot.splits = splitCount(max_rows);
         slot.compressed = compressed;
         slot.settled = true;
         return slot;
@@ -480,7 +489,7 @@ pub const Runner = struct {
         // Not an append: a later settle of this layer writes both tables.
         slot.settled = false;
         slot.first = position;
-        slot.splits = (max_rows + 255) / 256;
+        slot.splits = splitCount(max_rows);
         slot.compressed = compressed;
         return slot;
     }
