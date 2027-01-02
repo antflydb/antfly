@@ -305,7 +305,6 @@ fn deciderFeatureRowsAcrossExamples(backend: @import("backends/backends.zig").Ba
     const env = @import("antfly_platform").env;
     const dir = env.getenv("ANTFLY_DECIDER_CHECKPOINT") orelse return error.MissingDeciderCheckpoint;
     const fixture = env.getenv("ANTFLY_DECIDER_REFERENCE") orelse return error.MissingDeciderFixture;
-    const decider = @import("models/decider.zig");
     const files = @import("util/c_file.zig");
     const backends = @import("backends/backends.zig");
     const factory = @import("architectures/session_factory.zig");
@@ -320,17 +319,30 @@ fn deciderFeatureRowsAcrossExamples(backend: @import("backends/backends.zig").Ba
     const preferred = [_]@TypeOf(backend){backend};
     manager.preferred_backends = &preferred;
     manager.required_backend = backend;
-    const session = try manager.loadModel(dir);
-    defer session.close();
-    var cb = try factory.getComputeBackend(session, gpa);
+    // The served session, then on CUDA the trainer's own session
+    // (`createDeciderTrainingSession`, no run admission), which is where
+    // Decider LoRA extracts its frozen features.
+    const served = try manager.loadModel(dir);
+    defer served.close();
+    try featureRowsAcrossExamples(a, served, cases[0].ids, cases[cases.len - 1].ids);
+    if (backend == .cuda) {
+        const training = try factory.createDeciderTrainingSession(gpa, dir, false);
+        defer training.close();
+        try featureRowsAcrossExamples(a, training, cases[0].ids, cases[cases.len - 1].ids);
+    }
+}
+
+fn featureRowsAcrossExamples(a: @import("std").mem.Allocator, session: @import("backends/backends.zig").Session, first: []const i32, last: []const i32) !void {
+    const std = @import("std");
+    const decider = @import("models/decider.zig");
+    const factory = @import("architectures/session_factory.zig");
+    var cb = try factory.getComputeBackend(session, std.heap.c_allocator);
     defer cb.deinit();
-    const first = cases[0].ids;
     // The same length and markers, other content: the same plan key.
     const other = try a.dupe(i32, first);
     for (other, 0..) |*id, i| {
         if (id.* != decider.marker_id and i > 8 and i % 3 == 0) id.* = 1000 + @as(i32, @intCast(i % 500));
     }
-    const last = cases[cases.len - 1].ids;
     for ([_]bool{ true, false }) |last_ffn_input| {
         const rows = [_][]const i32{ first, other, last, first };
         var outputs: [rows.len][]f32 = undefined;

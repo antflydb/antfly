@@ -511,6 +511,7 @@ pub fn requireSupported(cache: *const Cache, comptime what: []const u8, result: 
 fn rerunAfterDivergence(plan: *const PlanCompute, taught: *usize, attempt: usize) bool {
     const learned = plan.mispredictions != taught.*;
     taught.* = plan.mispredictions;
+    if (stats_requested()) std.log.info("plan: diverged on attempt {d} ({d} mispredictions, declined {s})", .{ attempt, plan.mispredictions, if (plan.declined_op) |op| @tagName(op) else "-" });
     return attempt == 0 or (learned and attempt < max_divergence_retries);
 }
 
