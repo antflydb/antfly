@@ -5520,7 +5520,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     reader_admission_step.dependOn(&reader_contract_run.step);
     unit_test_step.dependOn(&reader_contract_run.step);
     for ([_]struct { module: *std.Build.Module, filters: []const []const u8 }{
-        .{ .module = metadata_unit_baseline_mods[1], .filters = &.{ "system catalog schema reader readiness", "system catalog schema reader publication", "catalog projection schema reader facts" } },
+        .{ .module = metadata_unit_baseline_mods[1], .filters = &.{ "system catalog schema reader readiness", "system catalog schema reader publication", "catalog projection schema reader facts", "graph definitions with rules need the rules decoder", "relational index publication admission requires its own coordinated decoder floor", "QuePaxa proof decoder advertisement matches catalog admission" } },
         .{ .module = metadata_unit_baseline_mods[8], .filters = &.{"system catalog schema reader table"} },
         .{ .module = data_consumer_module, .filters = &.{"data runtime schema reader"} },
     }) |fixture| {
