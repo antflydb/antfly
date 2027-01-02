@@ -102,9 +102,11 @@ pub const TxnResolveRequest = struct {
     /// Optional in-process output, never supplied by request JSON. Only a
     /// confirmed coordinator commit can populate the response.
     decision_receipt: ?*?DecisionReceipt = null,
-    /// Process-local monotonic admission limit. Never encode on the wire
-    /// or include in the replicated decision.
+    /// Borrowed through synchronous delivery only. A null clock denotes
+    /// platform monotonic time. Neither field belongs on the wire or in the
+    /// replicated decision.
     admission_deadline_ns: ?u64 = null,
+    admission_deadline_io: ?@import("antfly_runtime_abi").io_abi.Borrow = null,
     /// Routing hint only. A missing follower re-reads the sealed roster
     /// and terminal abort from this group's authenticated leader.
     statement_abort_group: u64 = 0,

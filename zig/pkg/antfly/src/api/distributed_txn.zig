@@ -520,7 +520,7 @@ pub const StatementParticipantReader = struct {
     // Advisory clock sample only. Never authorizes a participant decision.
     assignment: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, StatementFence, u64, db_mod.types.CancellationToken) anyerror!u128 = null,
     ptr: *anyopaque,
-    read: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, [16]u8, StatementFence, u64) anyerror!StatementResult,
+    read: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, [16]u8, StatementFence, table_catalog.RoutingBudget) anyerror!StatementResult,
     boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
 
     const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(struct {
@@ -786,7 +786,9 @@ pub const StatementParticipantResponse = struct {
     }
 };
 
-pub fn readStatementParticipant(reader: StatementParticipantReader, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, deadline_ns: u64) !StatementParticipantResponse {
+pub fn readStatementParticipant(reader: StatementParticipantReader, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, budget: table_catalog.RoutingBudget) !StatementParticipantResponse {
+    const deadline_ns = budget.deadline_ns orelse return error.Timeout;
+    try budget.cancellation.check();
     const parsed = record_reader.parseFromSlice(StatementParticipantRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
     defer parsed.deinit();
     const id = try parsed.value.validate(group_id, table_name);
@@ -795,15 +797,16 @@ pub fn readStatementParticipant(reader: StatementParticipantReader, alloc: std.m
         reply.request_digest = participantRequestDigest(body);
         // Only a genuine serving/leader miss can authorize another candidate.
         // Do not collapse an owner or vote mismatch into the generic HTTP 503.
-        reply.external_vote = localExternalVote(reader, alloc, parsed.value, deadline_ns, .none) catch |err| switch (err) {
+        reply.external_vote = localExternalVote(reader, alloc, parsed.value, table_catalog.RoutingBudget.init(null).deadlineFrom(budget).?, budget.cancellation) catch |err| switch (err) {
             error.InvalidTimelineOwner, error.InvalidTimelineVote, error.InvalidExternalDecisionOwner, error.ExternalTransactionDecisionChanged, error.InvalidParticipantResponse => return error.InvalidParticipantRequest,
             else => return err,
         };
         return reply;
     }
-    _ = try remainingDeadlineTimeoutMs(deadline_ns);
-    const result = try StatementParticipantReader.Boundary.call("read", reader.boundary_dispatch, reader.read, .{ reader.ptr, alloc, group_id, table_name, id, parsed.value.fence, deadline_ns });
-    _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    _ = try remainingOnClock(deadline_ns, budget);
+    const result = try StatementParticipantReader.Boundary.call("read", reader.boundary_dispatch, reader.read, .{ reader.ptr, alloc, group_id, table_name, id, parsed.value.fence, budget });
+    try budget.cancellation.check();
+    _ = try remainingOnClock(deadline_ns, budget);
     const response: StatementParticipantResponse = .{
         .request_digest = participantRequestDigest(body),
         .phase = @backingInt(result.phase),
@@ -836,20 +839,22 @@ pub fn forwardDecisionHandoff(client: *http_client_mod.ApiHttpClient, uri: []con
     return parsed.value.decode(body);
 }
 
-pub fn fetchStatementParticipant(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: StatementFence, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !StatementResult {
+pub fn fetchStatementParticipant(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: StatementFence, budget: table_catalog.RoutingBudget) !StatementResult {
+    const deadline_ns = budget.deadline_ns orelse return error.Timeout;
+    const cancellation = budget.cancellation;
     try cancellation.check();
     const request: StatementParticipantRequest = .{ .table = table_name, .participant_id_hex = std.fmt.bytesToHex(txn_id, .lower), .fence = fence };
     _ = try request.validate(group_id, table_name);
     const body = try std.json.Stringify.valueAlloc(client.alloc, request, .{});
     defer client.alloc.free(body);
-    var response = try client.fetchGroupStatementParticipant(base_uri, group_id, table_name, body, try remainingDeadlineTimeoutMs(deadline_ns), cancellation);
+    var response = try client.fetchGroupStatementParticipant(base_uri, group_id, table_name, body, try remainingOnClock(deadline_ns, budget), cancellation);
     defer response.deinit(client.alloc);
     try cancellation.check();
     const parsed = try record_reader.parseFromSlice(StatementParticipantResponse, client.alloc, response.body, .{});
     defer parsed.deinit();
     const result = try parsed.value.decode(group_id, fence.statement_timeline.?.lineage, body);
     try cancellation.check();
-    _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    _ = try remainingOnClock(deadline_ns, budget);
     return result;
 }
 
@@ -946,7 +951,7 @@ test "retained read client search cohort samples committed row clocks only on th
         cancel_during: bool = false,
         cancel_inside: bool = false,
 
-        fn read(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: u64) anyerror!StatementResult {
+        fn read(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: table_catalog.RoutingBudget) anyerror!StatementResult {
             return error.UnexpectedParticipantRead;
         }
 
@@ -990,7 +995,7 @@ test "retained read client search cohort samples committed row clocks only on th
     try std.testing.expectError(error.Unauthorized, fetchStatementClock(&client, uri, "docs", req.fence, until, .none));
     try std.testing.expectError(error.InvalidParticipantRequest, readStatementClock(clock.reader(), a, 6, "wrong", body, until, .none));
     try std.testing.expectError(error.InvalidParticipantRequest, readStatementClock(clock.reader(), a, 5, "docs", body, until, .none));
-    try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(clock.reader(), a, 6, "docs", body, until));
+    try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(clock.reader(), a, 6, "docs", body, .init(until)));
     try std.testing.expectError(error.Timeout, readStatementClock(clock.reader(), a, 6, "docs", body, 0, .none));
     try std.testing.expectEqual(0, clock.calls);
     _ = client.withInternalServiceAuth("0123456789abcdef0123456789abcdef", "test");
@@ -1015,7 +1020,7 @@ test "retained read client search cohort samples committed row clocks only on th
 test "distributed txn external statement reservation cannot substitute for a participant read or handoff" {
     const a = std.testing.allocator;
     const Probe = struct {
-        fn read(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: u64) !StatementResult {
+        fn read(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: table_catalog.RoutingBudget) !StatementResult {
             return error.TestUnexpectedStatusProbe;
         }
         fn vote(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: StatementFence, id: [16]u8, owner: transactions_mod.ExternalDecisionOwner, _: u64, _: db_mod.types.CancellationToken) ![16]u8 {
@@ -1031,7 +1036,7 @@ test "distributed txn external statement reservation cannot substitute for a par
     const request = try std.json.Stringify.valueAlloc(a, req, .{});
     defer a.free(request);
     const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
-    const receipt = try readStatementParticipant(reader, a, 6, "docs", request, deadline);
+    const receipt = try readStatementParticipant(reader, a, 6, "docs", request, .init(deadline));
     try std.testing.expectError(error.InvalidParticipantResponse, receipt.decode(6, req.fence.statement_timeline.?.lineage, request));
     const bytes = try std.json.Stringify.valueAlloc(a, receipt, .{});
     defer a.free(bytes);
@@ -1053,13 +1058,13 @@ test "retained read client search cohort binds participant readback to transacti
     const Probe = struct {
         calls: usize = 0,
 
-        fn read(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, table: []const u8, id: [16]u8, fence: StatementFence, deadline: u64) anyerror!StatementResult {
+        fn read(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, table: []const u8, id: [16]u8, fence: StatementFence, budget: table_catalog.RoutingBudget) anyerror!StatementResult {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
             try std.testing.expectEqualStrings("docs", table);
             try std.testing.expectEqual(group_id, fence.route.group_id);
             try std.testing.expectEqual(@as([16]u8, @splat(0xff)), id);
-            try std.testing.expect(deadline > platform_time.monotonicNs());
+            try std.testing.expect(budget.deadline_ns.? > budget.nowNs());
             var result: StatementResult = .{ .phase = .prepared, .ordinal = 1, .count = 2, .timestamp = 11, .created_at = 13 };
             result.groups[0] = 5;
             result.groups[1] = group_id;
@@ -1103,7 +1108,7 @@ test "retained read client search cohort binds participant readback to transacti
     const envelope = try std.json.Stringify.valueAlloc(a, handoff, .{});
     defer a.free(envelope);
     try std.testing.expectError(error.InvalidParticipantRequest, acceptDecisionHandoff(port, a, 6, "docs", bytes, deadline));
-    try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 6, "docs", envelope, deadline));
+    try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 6, "docs", envelope, .init(deadline)));
     try std.testing.expectError(error.InvalidParticipantRequest, acceptDecisionHandoff(port, a, 7, "docs", envelope, deadline));
     try std.testing.expectError(error.InvalidParticipantRequest, acceptDecisionHandoff(port, a, 6, "other", envelope, deadline));
     try std.testing.expectError(error.Timeout, acceptDecisionHandoff(port, a, 6, "docs", envelope, 0));
@@ -1182,10 +1187,10 @@ test "retained read client search cohort binds participant readback to transacti
     try std.testing.expectEqual(6, proof_calls);
     try std.testing.expectEqual(@as(u128, 125), floor.?.instant);
     try std.testing.expectError(error.InvalidParticipantResponse, accepted.decode(bytes));
-    try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 5, "docs", bytes, deadline));
-    try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 6, "other", bytes, deadline));
-    try std.testing.expectError(error.Timeout, readStatementParticipant(reader, a, 6, "docs", bytes, 0));
-    const response = try readStatementParticipant(reader, a, 6, "docs", bytes, deadline);
+    try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 5, "docs", bytes, .init(deadline)));
+    try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 6, "other", bytes, .init(deadline)));
+    try std.testing.expectError(error.Timeout, readStatementParticipant(reader, a, 6, "docs", bytes, .init(0)));
+    const response = try readStatementParticipant(reader, a, 6, "docs", bytes, .init(deadline));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     const wire = try std.json.Stringify.valueAlloc(a, response, .{});
     defer a.free(wire);
@@ -1251,7 +1256,7 @@ test "retained read client search cohort authenticates cross-table participant l
     const body = try std.json.Stringify.valueAlloc(a, req, .{});
     defer a.free(body);
     const Probe = struct {
-        fn read(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: u64) anyerror!StatementResult {
+        fn read(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: table_catalog.RoutingBudget) anyerror!StatementResult {
             const result: *StatementResult = @ptrCast(@alignCast(raw));
             return result.*;
         }
@@ -1263,7 +1268,7 @@ test "retained read client search cohort authenticates cross-table participant l
     }
     const reader: StatementParticipantReader = .{ .ptr = &state, .read = Probe.read, .boundary_dispatch = testOwnerDispatch(StatementParticipantReader) };
     const until = platform_time.monotonicNs() + std.time.ns_per_s;
-    const reply = try readStatementParticipant(reader, a, 6, "docs", body, until);
+    const reply = try readStatementParticipant(reader, a, 6, "docs", body, .init(until));
     const bytes = try std.json.Stringify.valueAlloc(a, reply, .{});
     defer a.free(bytes);
     const parsed = try std.json.parseFromSlice(StatementParticipantResponse, a, bytes, .{});
@@ -1272,7 +1277,7 @@ test "retained read client search cohort authenticates cross-table participant l
     try std.testing.expect(decoded.sameRoster(&state));
     try std.testing.expectError(error.InvalidParticipantResponse, parsed.value.decode(6, state.lineages[1], body));
     state.lineages[1] = @splat(0);
-    try std.testing.expectError(error.InvalidParticipantResponse, readStatementParticipant(reader, a, 6, "docs", body, until));
+    try std.testing.expectError(error.InvalidParticipantResponse, readStatementParticipant(reader, a, 6, "docs", body, .init(until)));
 }
 
 test "distributed txn acknowledgement windows bind cross-table identities and reject foreign rosters" {
@@ -1403,8 +1408,9 @@ pub const TxnStatusResponse = struct {
 pub const TxnStatusRequest = contract.TxnStatusRequest;
 
 pub const TxnAcknowledgeRequest = struct {
-    /// Receiver-local platform monotonic budget. Never serialized or replicated.
+    /// Receiver-local admission budget. Never serialized or replicated.
     admission_deadline_ns: ?u64 = null,
+    admission_deadline_io: @FieldType(TxnResolveRequest, "admission_deadline_io") = null,
     route_fence: ?metadata_api.CatalogRouteFence = null,
     external_decision_owner: ?transactions_mod.ExternalDecisionOwner = null,
     txn_id: db_mod.types.TxnId,
@@ -1414,8 +1420,9 @@ pub const TxnAcknowledgeRequest = struct {
 };
 
 pub const TxnAcknowledgeManyRequest = struct {
-    /// Receiver-local platform monotonic budget. Never serialized or replicated.
+    /// Receiver-local admission budget. Never serialized or replicated.
     admission_deadline_ns: ?u64 = null,
+    admission_deadline_io: @FieldType(TxnResolveRequest, "admission_deadline_io") = null,
     route_fence: ?metadata_api.CatalogRouteFence = null,
     external_decision_owner: ?transactions_mod.ExternalDecisionOwner = null,
     txn_id: db_mod.types.TxnId,
@@ -1553,6 +1560,7 @@ pub fn resolveGroupLocalWithRequest(writes: table_writes.TableWriteSource, alloc
     }
     var bounded = req;
     bounded.admission_deadline_ns = admission.deadline_ns;
+    bounded.admission_deadline_io = admission.deadline_io;
     if (req.route_fence) |route| bounded.route_fence = admission.localFence(route);
     return writes.txnResolveGroupLocalWithRequest(alloc, group_id, table_name, bounded, cancellation);
 }
@@ -1720,7 +1728,8 @@ pub const ParticipantWorker = struct {
 
     fn resolveBarrierUntil(self: ParticipantWorker, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
         try cancellation.check();
-        const effective = @min(req.admission_deadline_ns orelse deadline_ns, deadline_ns);
+        const local = table_catalog.RoutingBudget.init(null).deadlineFrom(admissionClock(req));
+        const effective = @min(local orelse deadline_ns, deadline_ns);
         if (platform_time.monotonicNs() >= effective) return error.DeadlineExceeded;
         // A legacy implementation cannot prove that its routing or transport
         // honors this deadline. Fail closed instead of turning a bounded
@@ -1728,6 +1737,7 @@ pub const ParticipantWorker = struct {
         const resolve = self.vtable.resolve_group_until orelse return error.CommitDecisionUnknown;
         var bounded = req;
         bounded.admission_deadline_ns = effective;
+        bounded.admission_deadline_io = null;
         try resolve(self.ptr, alloc, group_id, table_name, bounded, bounded.admission_deadline_ns.?, cancellation);
     }
 
@@ -1745,7 +1755,7 @@ pub const ParticipantWorker = struct {
         if (committed) |context| {
             try context.ensureActive();
             if (self.vtable.acknowledge_committed) |deliver|
-                return deliver(self.ptr, alloc, group_id, table_name, req, try context.platformDeadline());
+                return deliver(self.ptr, alloc, group_id, table_name, req, context);
         }
         return self.acknowledgeManyGroup(alloc, group_id, table_name, req);
     }
@@ -1756,7 +1766,7 @@ pub const ParticipantWorker = struct {
         // always leaves recovery debt and never starts a second protocol.
         if (self.vtable.acknowledge_many_group) |callback| return callback(self.ptr, alloc, group_id, table_name, req);
         if (try explicitStatementRoster(req.participants, true)) return error.TimelineDecisionRequired;
-        for (req.participants) |participant| try self.acknowledgeGroup(alloc, group_id, table_name, .{ .admission_deadline_ns = req.admission_deadline_ns, .txn_id = req.txn_id, .participant = participant, .restore_staging_scope = req.restore_staging_scope, .restore_staging_plan_id = req.restore_staging_plan_id, .route_fence = req.route_fence, .external_decision_owner = req.external_decision_owner });
+        for (req.participants) |participant| try self.acknowledgeGroup(alloc, group_id, table_name, .{ .admission_deadline_ns = req.admission_deadline_ns, .admission_deadline_io = req.admission_deadline_io, .txn_id = req.txn_id, .participant = participant, .restore_staging_scope = req.restore_staging_scope, .restore_staging_plan_id = req.restore_staging_plan_id, .route_fence = req.route_fence, .external_decision_owner = req.external_decision_owner });
     }
 };
 
@@ -1768,15 +1778,20 @@ fn CommittedAcknowledgement(comptime Worker: type) type {
         fn deliver(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, req: TxnAcknowledgeManyRequest, context: RequestContext) !void {
             const original: *const Worker = @ptrCast(@alignCast(ptr));
             var scoped = original.*;
-            if (context.deadline_ns) |end| scoped.recovery_deadline_ns = @min(end, scoped.recovery_deadline_ns orelse end);
-            // Delivery remains cancellable by both the recovery owner and the caller.
-            const control = DecisionRecoveryCancellation{
-                .deadline_ns = scoped.recovery_deadline_ns,
+            // Charge the caller's clock for foreground work only. The worker
+            // still applies the independent recovery deadline and stop token.
+            var control = DecisionRecoveryCancellation{
+                .deadline_ns = context.deadline_ns,
+                .deadline_io = context.deadline_io,
                 .recovery = original.recovery_cancellation,
                 .parent = context.cancellation,
             };
+            control.intersect(admissionClock(req));
             scoped.recovery_cancellation = control.token();
-            try scoped.worker().acknowledgeManyGroup(alloc, group, table, req);
+            var bounded = req;
+            bounded.admission_deadline_ns = control.deadline_ns;
+            bounded.admission_deadline_io = control.deadline_io;
+            try scoped.worker().acknowledgeManyGroup(alloc, group, table, bounded);
         }
     };
 }
@@ -2434,13 +2449,13 @@ pub const HostedParticipantWorker = struct {
     fn terminalWorker(self: *const HostedParticipantWorker, control: *DecisionRecoveryCancellation) !HostedParticipantWorker {
         var local_worker = self.*;
         var budget = self.router.budget;
-        control.deadline_ns = earlierAdmissionDeadline(control.deadline_ns, self.recovery_deadline_ns);
-        control.deadline_ns = earlierAdmissionDeadline(control.deadline_ns, table_catalog.RoutingBudget.init(null).deadlineFrom(budget.clock));
+        control.intersect(.{ .deadline_ns = self.recovery_deadline_ns });
+        control.intersect(budget.clock);
         control.routing = budget.cancellation orelse .none;
         control.catalog_clock = budget.clock.cancellation;
         control.recovery = self.recovery_cancellation;
         try control.token().check();
-        budget.clock.deadline_ns = budget.clock.deadlineFrom(.{ .deadline_ns = control.deadline_ns });
+        budget.clock.deadline_ns = earlierAdmissionDeadline(budget.clock.deadline_ns, budget.clock.deadlineFrom(control.clock()));
         budget.cancellation = control.token();
         local_worker.router = self.router.withBudget(budget);
         return local_worker;
@@ -2449,13 +2464,14 @@ pub const HostedParticipantWorker = struct {
     fn resolveGroupWithin(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, input: TxnResolveRequest, cancellation: db_mod.types.CancellationToken, limit_ns: ?u64, through_service: bool) !void {
         const source: *HostedParticipantWorker = @ptrCast(@alignCast(ptr));
         var control = DecisionRecoveryCancellation.init(input, cancellation);
-        control.deadline_ns = earlierAdmissionDeadline(control.deadline_ns, limit_ns);
+        control.intersect(.{ .deadline_ns = limit_ns });
         var scoped = try source.terminalWorker(&control);
         const self = &scoped;
         const deadline_ns = control.deadline_ns;
         const operation_cancellation = control.token();
         var req = input;
         req.admission_deadline_ns = deadline_ns;
+        req.admission_deadline_io = control.deadline_io;
         if (req.route_fence) |*fence| fence.admission_cancellation = .none; // included in control
         var route: table_router.GroupRoute = selected: {
             const timer = CommitTelemetry.IoTimer.begin();
@@ -2507,7 +2523,7 @@ pub const HostedParticipantWorker = struct {
                     group_id,
                     table_name,
                     body,
-                    if (deadline_ns) |deadline| try remainingDeadlineTimeoutMs(deadline) else null,
+                    if (deadline_ns) |deadline| try remainingOnClock(deadline, control.clock()) else null,
                     if (deadline_ns != null or operation_cancellation.ptr != null) &request_cancellation else null,
                     req.decision_receipt,
                 ) catch |err| if (deadline_ns) |deadline|
@@ -2589,14 +2605,15 @@ pub const HostedParticipantWorker = struct {
         failure: anyerror,
     ) !(if (status) http_client_mod.QueryResponse else http_client_mod.EmptyResponse) {
         if (!decisionRouteUnavailable(failure) or self.internal_service_secret == null or self.router.localNodeId() != 0) return failure;
-        try ensureDecisionRecoveryDeadline(deadline);
+        const clock = if (status) table_catalog.RoutingBudget.init(deadline) else admissionClock(req);
+        if (clock.nowNs() >= deadline) return error.CommitDecisionUnknown;
         if (req.route_fence) |fence| {
             if (fence.route.execution != .replicated or fence.route.group_id != group_id) return failure;
             try fence.validate();
         } else {
             // Ordinary decision recovery can be unpinned. Confirm this
             // group still belongs to the same replicated table before discovery.
-            const budget = self.catalog.requestBudget(.{ .deadline_ns = deadline, .cancellation = self.router.budget.cancellation orelse .none });
+            const budget = self.catalog.requestBudget(.{ .deadline_ns = deadline, .deadline_io = clock.io, .cancellation = self.router.budget.cancellation orelse .none });
             var snapshot = (try table_catalog.captureTableRouting(alloc, self.catalog, table_name, budget, true)) orelse return failure;
             defer snapshot.deinit(alloc);
             if (snapshot.execution != .replicated) return failure;
@@ -2609,11 +2626,11 @@ pub const HostedParticipantWorker = struct {
         var client = self.httpClient(alloc);
         for (ids) |id| {
             if (id == attempted or id == 0) continue;
-            try ensureDecisionRecoveryDeadline(deadline);
+            if (clock.nowNs() >= deadline) return error.CommitDecisionUnknown;
             if (try self.router.nodeStatusChecked(id, group_id)) |state| if (state != .active) continue;
             const uri = (try self.router.nodeBaseUriForGroup(alloc, group_id, id)) orelse continue;
             defer alloc.free(uri);
-            const remaining = try remainingDeadlineTimeoutMs(deadline);
+            const remaining = try remainingOnClock(deadline, clock);
             return (if (status)
                 client.fetchGroupTxnStatusWithTimeout(uri, group_id, table_name, body, remaining)
             else
@@ -2648,6 +2665,7 @@ pub const HostedParticipantWorker = struct {
         const cancellation = control.token();
         var req = input;
         req.admission_deadline_ns = control.deadline_ns;
+        req.admission_deadline_io = control.deadline_io;
         if (req.route_fence) |*fence| fence.admission_cancellation = .none; // included in control
         try validateAcknowledgementMany(req);
         var route = (try (if (req.route_fence) |fence| table_router.resolveCapturedGroupRoute(alloc, self.catalog, self.router, fence, .prefer_leader) else table_router.resolveGroupRoute(alloc, self.catalog, self.router, group_id, .prefer_leader))) orelse return error.UnknownGroup;
@@ -2665,7 +2683,7 @@ pub const HostedParticipantWorker = struct {
                     group_id,
                     table_name,
                     body,
-                    if (control.deadline_ns) |deadline| try remainingDeadlineTimeoutMs(deadline) else null,
+                    if (control.deadline_ns) |deadline| try remainingOnClock(deadline, control.clock()) else null,
                     &request_cancellation,
                 );
                 response.deinit(alloc);
@@ -2681,6 +2699,7 @@ pub const HostedParticipantWorker = struct {
         const cancellation = control.token();
         var req = input;
         req.admission_deadline_ns = control.deadline_ns;
+        req.admission_deadline_io = control.deadline_io;
         if (req.route_fence) |*fence| fence.admission_cancellation = .none; // included in control
         var route = (try (if (req.route_fence) |fence| table_router.resolveCapturedGroupRoute(alloc, self.catalog, self.router, fence, .prefer_leader) else table_router.resolveGroupRoute(alloc, self.catalog, self.router, group_id, .prefer_leader))) orelse return error.UnknownGroup;
         defer route.deinit(alloc);
@@ -2697,7 +2716,7 @@ pub const HostedParticipantWorker = struct {
                     group_id,
                     table_name,
                     body,
-                    if (control.deadline_ns) |deadline| try remainingDeadlineTimeoutMs(deadline) else null,
+                    if (control.deadline_ns) |deadline| try remainingOnClock(deadline, control.clock()) else null,
                     &request_cancellation,
                 );
                 response.deinit(alloc);
@@ -2852,6 +2871,14 @@ pub fn terminalCancellation(context: *const @import("antfly_local_sources").api_
     return token;
 }
 
+fn terminalClock(options: ExecuteOptions) table_catalog.RoutingBudget {
+    const request = options.completion_context;
+    var clock = table_catalog.RoutingBudget{ .deadline_ns = request.deadline_ns, .io = request.deadline_io };
+    const external = clock.deadlineFrom(.{ .deadline_ns = options.external_deadline_ns });
+    clock.deadline_ns = earlierAdmissionDeadline(clock.deadline_ns, external);
+    return clock;
+}
+
 fn terminalDeadline(options: ExecuteOptions) ?u64 {
     const request = options.completion_context;
     const deadline = table_catalog.RoutingBudget.init(null).deadlineFrom(.{ .deadline_ns = request.deadline_ns, .io = request.deadline_io });
@@ -2863,8 +2890,16 @@ fn earlierAdmissionDeadline(a: ?u64, b: ?u64) ?u64 {
     return @min(limit, b orelse limit);
 }
 
-/// Borrowed only through a synchronous dispatch. Deadlines on transaction
-/// requests are platform monotonic. A captured route may use an Io clock.
+fn admissionClock(req: anytype) table_catalog.RoutingBudget {
+    return .{ .deadline_ns = req.admission_deadline_ns, .io = req.admission_deadline_io };
+}
+
+fn boundedAdmission(req: anytype, platform_limit: ?u64) ?u64 {
+    return earlierAdmissionDeadline(req.admission_deadline_ns, admissionClock(req).deadlineFrom(.{ .deadline_ns = platform_limit }));
+}
+
+/// Borrowed only through synchronous dispatch. Keep the receiving clock
+/// until an actual platform-only operation needs the remaining time.
 const DecisionRecoveryCancellation = struct {
     const Token = db_mod.types.CancellationToken;
 
@@ -2874,13 +2909,23 @@ const DecisionRecoveryCancellation = struct {
     routing: Token = .none,
     catalog_clock: Token = .none,
     deadline_ns: ?u64,
+    deadline_io: @FieldType(TxnResolveRequest, "admission_deadline_io") = null,
+
+    fn clock(self: *const @This()) table_catalog.RoutingBudget {
+        return .{ .deadline_ns = self.deadline_ns, .io = self.deadline_io };
+    }
+
+    fn intersect(self: *@This(), other: table_catalog.RoutingBudget) void {
+        self.deadline_ns = earlierAdmissionDeadline(self.deadline_ns, self.clock().deadlineFrom(other));
+    }
 
     fn init(req: anytype, parent: Token) @This() {
-        var control = @This(){ .parent = parent, .deadline_ns = req.admission_deadline_ns };
+        var control = @This(){ .parent = parent, .deadline_ns = req.admission_deadline_ns, .deadline_io = req.admission_deadline_io };
         if (req.route_fence) |route| {
             control.fence = route.admission_cancellation;
-            const deadline = table_catalog.RoutingBudget.init(null).deadlineFrom(.{ .deadline_ns = route.admission_deadline_ns, .io = route.admission_deadline_io });
-            control.deadline_ns = earlierAdmissionDeadline(control.deadline_ns, deadline);
+            if (control.deadline_ns == null and control.deadline_io == null)
+                control.deadline_io = route.admission_deadline_io;
+            control.intersect(admissionClock(route));
         }
         return control;
     }
@@ -2888,7 +2933,7 @@ const DecisionRecoveryCancellation = struct {
     fn localFence(self: *const @This(), original: StatementFence) StatementFence {
         var result = original;
         result.admission_deadline_ns = self.deadline_ns;
-        result.admission_deadline_io = null;
+        result.admission_deadline_io = self.deadline_io;
         result.admission_cancellation = self.token();
         return result;
     }
@@ -2904,7 +2949,7 @@ const DecisionRecoveryCancellation = struct {
         // safe here. In particular, never renew a lease from a transport poll.
         for ([_]Token{ self.parent, self.fence, self.recovery, self.routing, self.catalog_clock }) |signal|
             if (signal.is_cancelled_fn != null and signal.isCancelled()) return true;
-        return if (self.deadline_ns) |limit| platform_time.monotonicNs() >= limit else false;
+        return if (self.deadline_ns) |limit| self.clock().nowNs() >= limit else false;
     }
 
     fn check(ptr: *const anyopaque) !void {
@@ -2914,12 +2959,16 @@ const DecisionRecoveryCancellation = struct {
         try self.recovery.check();
         try self.routing.check();
         try self.catalog_clock.check();
-        if (self.deadline_ns) |limit| if (platform_time.monotonicNs() >= limit) return error.DeadlineExceeded;
+        if (self.deadline_ns) |limit| if (self.clock().nowNs() >= limit) return error.DeadlineExceeded;
     }
 };
 
 fn remainingDeadlineTimeoutMs(deadline_ns: u64) !u32 {
-    const now_ns = platform_time.monotonicNs();
+    return remainingOnClock(deadline_ns, .{});
+}
+
+fn remainingOnClock(deadline_ns: u64, clock: table_catalog.RoutingBudget) !u32 {
+    const now_ns = clock.nowNs();
     if (now_ns >= deadline_ns) return error.Timeout;
     const remaining_ns = deadline_ns - now_ns;
     const rounded_ms = @max(@as(u64, 1), std.math.divCeil(u64, remaining_ns, std.time.ns_per_ms) catch 1);
@@ -2996,7 +3045,7 @@ pub const LocalTableWriteParticipantWorker = struct {
     fn resolveGroupWithCancellation(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, cancellation: db_mod.types.CancellationToken) !void {
         const self: *LocalTableWriteParticipantWorker = @ptrCast(@alignCast(ptr));
         var bounded = req;
-        bounded.admission_deadline_ns = earlierAdmissionDeadline(req.admission_deadline_ns, self.recovery_deadline_ns);
+        bounded.admission_deadline_ns = boundedAdmission(req, self.recovery_deadline_ns);
         const control = DecisionRecoveryCancellation{ .parent = cancellation, .recovery = self.recovery_cancellation, .deadline_ns = null };
         _ = (try resolveGroupLocalWithRequest(self.writes, alloc, group_id, table_name, bounded, control.token())) orelse return error.UnknownGroup;
     }
@@ -3004,7 +3053,7 @@ pub const LocalTableWriteParticipantWorker = struct {
     fn resolveGroupUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
         try ensureDecisionRecoveryDeadline(deadline_ns);
         var bounded = req;
-        bounded.admission_deadline_ns = earlierAdmissionDeadline(req.admission_deadline_ns, deadline_ns);
+        bounded.admission_deadline_ns = boundedAdmission(req, deadline_ns);
         try resolveGroupWithCancellation(ptr, alloc, group_id, table_name, bounded, cancellation);
     }
 
@@ -3033,17 +3082,56 @@ pub const LocalTableWriteParticipantWorker = struct {
     fn acknowledgeGroup(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnAcknowledgeRequest) !void {
         const self: *LocalTableWriteParticipantWorker = @ptrCast(@alignCast(ptr));
         var bounded = req;
-        bounded.admission_deadline_ns = earlierAdmissionDeadline(req.admission_deadline_ns, self.recovery_deadline_ns);
+        bounded.admission_deadline_ns = boundedAdmission(req, self.recovery_deadline_ns);
         _ = (try acknowledgeGroupLocalWithRequest(self.writes, alloc, group_id, table_name, bounded, self.recovery_cancellation)) orelse return error.UnknownGroup;
     }
 
     fn acknowledgeManyGroup(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnAcknowledgeManyRequest) !void {
         const self: *LocalTableWriteParticipantWorker = @ptrCast(@alignCast(ptr));
         var bounded = req;
-        bounded.admission_deadline_ns = earlierAdmissionDeadline(req.admission_deadline_ns, self.recovery_deadline_ns);
+        bounded.admission_deadline_ns = boundedAdmission(req, self.recovery_deadline_ns);
         _ = (try acknowledgeManyGroupLocalWithRequest(self.writes, alloc, group_id, table_name, bounded, self.recovery_cancellation)) orelse return error.UnknownGroup;
     }
 };
+
+test "distributed txn acknowledgement windows charge queued work on its original clock without serializing it" {
+    const ms = std.time.ns_per_ms;
+    var caller = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 7 * std.time.ns_per_s });
+    defer caller.deinit();
+    var router = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 300 * std.time.ns_per_s });
+    defer router.deinit();
+    const end: u64 = @intCast(caller.monotonic_ns + 5000 * ms);
+    const clock = terminalClock(.{ .completion_context = .{
+        .deadline_ns = end,
+        .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&caller.io()),
+    } });
+    const req = TxnResolveRequest{
+        .txn_id = @splat(42),
+        .status = .committed,
+        .commit_version = 1,
+        .admission_deadline_ns = clock.deadline_ns,
+        .admission_deadline_io = clock.io,
+    };
+    const a = std.testing.allocator;
+    const body = try encodeTxnResolveRequest(a, req);
+    defer a.free(body);
+    const decoded = try parseTxnResolveRequest(a, body);
+    try std.testing.expect(decoded.admission_deadline_ns == null and decoded.admission_deadline_io == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "admission_deadline") == null);
+
+    caller.monotonic_ns += 111 * ms;
+    var control = DecisionRecoveryCancellation.init(req, .none);
+    try std.testing.expectEqual(@as(u32, 4889), try remainingOnClock(end, control.clock()));
+    control.intersect(table_catalog.RoutingBudget.initIo(@intCast(router.monotonic_ns + 4500 * ms), router.io()));
+    try std.testing.expectEqual(@as(u64, @intCast(caller.monotonic_ns)) + 4500 * ms, control.deadline_ns.?);
+    caller.monotonic_ns += 4400 * ms;
+    try std.testing.expectEqual(@as(u32, 100), try remainingOnClock(control.deadline_ns.?, control.clock()));
+    try control.token().check();
+    caller.monotonic_ns += 100 * ms;
+    try std.testing.expect(control.token().isCancelled());
+    try std.testing.expectError(error.DeadlineExceeded, control.token().check());
+    try std.testing.expectError(error.Timeout, remainingOnClock(control.deadline_ns.?, control.clock()));
+}
 
 test "retained read client search cohort native ACK and resolve intersect both admission budgets before dispatch" {
     const Probe = struct {
@@ -3339,7 +3427,15 @@ pub const StatementRetirement = struct {
     };
 
     pub fn run(self: *const StatementRetirement, alloc: std.mem.Allocator, worker: ParticipantWorker, lane: ?FollowerLane, deadline_ns: u64, stop: db_mod.types.CancellationToken) !void {
-        const budget = ExecuteOptions{ .fanout_io = if (lane) |l| l.io else null, .external_deadline_ns = deadline_ns, .post_commit_cancellation = stop };
+        return self.runWithBudget(alloc, worker, lane, .{ .deadline_ns = deadline_ns }, stop);
+    }
+
+    pub fn runWithBudget(self: *const StatementRetirement, alloc: std.mem.Allocator, worker: ParticipantWorker, lane: ?FollowerLane, clock: table_catalog.RoutingBudget, stop: db_mod.types.CancellationToken) !void {
+        const budget = ExecuteOptions{
+            .fanout_io = if (lane) |l| l.io else null,
+            .completion_context = .{ .deadline_ns = clock.deadline_ns orelse return error.InvalidTxnRequest, .deadline_io = clock.io, .cancellation = clock.cancellation },
+            .post_commit_cancellation = stop,
+        };
         try allowStatementRediscovery(budget);
         if (self.len == 0 or self.len > self.table.len or self.count < 2 or self.count > self.groups.len or
             worker.vtable.acknowledge_many_group == null) return error.InvalidTxnRequest;
@@ -3354,7 +3450,7 @@ pub const StatementRetirement = struct {
             ids[i] = try participantIdForGroupScoped(a, table, group, null, null);
         }
         var pending: usize = 0;
-        try sealAndRetireStatementParticipants(.{ .worker = worker, .txn_id = self.txn_id, .background_budget = &budget, .deadline_ns = deadline_ns, .follower_lane = lane }, targets[0..self.count], ids[0..self.count], budget, &pending);
+        try sealAndRetireStatementParticipants(.{ .worker = worker, .txn_id = self.txn_id, .background_budget = &budget, .clock = clock, .follower_lane = lane }, targets[0..self.count], ids[0..self.count], budget, &pending);
     }
 };
 
@@ -5809,10 +5905,12 @@ fn executeMultiTableCommitOnce(
             decision.decision_receipt = &confirmed;
         }
         var submission = decision;
-        submission.admission_deadline_ns = terminalDeadline(options);
+        const admission_clock = terminalClock(options);
+        submission.admission_deadline_ns = admission_clock.deadline_ns;
+        submission.admission_deadline_io = admission_clock.io;
         // Expiry proves non-submission only before calling the worker. A
         // timeout or cancellation returned by that call can follow delivery.
-        const proposed = if (submission.admission_deadline_ns != null and platform_time.monotonicNs() >= submission.admission_deadline_ns.?)
+        const proposed = if (submission.admission_deadline_ns != null and admission_clock.nowNs() >= submission.admission_deadline_ns.?)
             error.DecisionNotProposed
         else
             worker.resolveGroupWithCancellation(alloc, participant.group_id, participant.table_name, submission, options.post_commit_cancellation);
@@ -6623,7 +6721,7 @@ const ResolveFollowerFanoutTask = struct {
         commit_version: u64,
         sync_level: db_mod.types.SyncLevel,
         resume_committed: bool,
-        deadline_ns: ?u64,
+        clock: table_catalog.RoutingBudget,
         cancellation: db_mod.types.CancellationToken,
         slot: *ParticipantFanoutSlot,
     ) void {
@@ -6635,7 +6733,8 @@ const ResolveFollowerFanoutTask = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         var request = participant.commitRequest(txn_id, commit_version, sync_level, resume_committed);
-        request.admission_deadline_ns = deadline_ns;
+        request.admission_deadline_ns = clock.deadline_ns;
+        request.admission_deadline_io = clock.io;
         deliverFollowerDecision(worker, arena.allocator(), participant, request, cancellation) catch |err| {
             slot.err = err;
             // These errors are emitted only after the participant mutation is
@@ -6717,7 +6816,7 @@ fn awaitParticipantProjection(
 }
 
 const TerminalPass = union(enum) {
-    deliver: struct { deadline_ns: ?u64, resume_committed: bool },
+    deliver: struct { clock: table_catalog.RoutingBudget, resume_committed: bool },
     project,
 
     fn canProject(slot: *const ParticipantFanoutSlot, index: usize) bool {
@@ -6749,7 +6848,7 @@ const TerminalPass = union(enum) {
     // CancellationToken.isCancelled() falls back to check() without one.
     fn lanes(options: ExecuteOptions) !ExecuteOptions {
         var child = options;
-        child.completion_context = try options.completion_context.platformDeadline();
+        try child.completion_context.ensureActive();
         try options.post_commit_cancellation.check();
         if (options.external_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
         if (requiresCaller(options.completion_context.cancellation) or requiresCaller(options.post_commit_cancellation)) {
@@ -6809,7 +6908,7 @@ fn runTerminalFanout(
                         self.version,
                         self.level,
                         delivery.resume_committed,
-                        delivery.deadline_ns,
+                        delivery.clock,
                         self.options.post_commit_cancellation,
                         slot,
                     ),
@@ -6884,7 +6983,7 @@ fn runResolveFollowerFanout(
 ) void {
     // The coordinator alone updates the counter, after joining each
     // follower window. No stack pointers travel with background retirement.
-    const deadline_ns = terminalDeadline(options);
+    const clock = terminalClock(options);
     var ack_ns: u64 = 0;
     defer if (telemetry) |stats| {
         stats.delivery_ack_ns = ack_ns;
@@ -6906,7 +7005,7 @@ fn runResolveFollowerFanout(
     while (start < participants.len) : (start += window) {
         const end = @min(start + window, participants.len);
         runTerminalFanout(
-            .{ .deliver = .{ .deadline_ns = deadline_ns, .resume_committed = resume_committed } },
+            .{ .deliver = .{ .clock = clock, .resume_committed = resume_committed } },
             worker,
             participants[start..end],
             txn_id,
@@ -6926,7 +7025,7 @@ fn runResolveFollowerFanout(
                     stats.delivery_rediscovery_ns +|= platform_time.monotonicNs() -| retry_start;
                 };
                 slots[i].reset();
-                ResolveFollowerFanoutTask.run(worker, &participants[i], txn_id, commit_version, sync_level, resume_committed, deadline_ns, options.post_commit_cancellation, &slots[i]);
+                ResolveFollowerFanoutTask.run(worker, &participants[i], txn_id, commit_version, sync_level, resume_committed, clock, options.post_commit_cancellation, &slots[i]);
             }
         }
         if (end == participants.len) {
@@ -6943,7 +7042,7 @@ fn runResolveFollowerFanout(
         const start_ack = platform_time.monotonicNs();
         defer ack_ns +|= platform_time.monotonicNs() -| start_ack;
         if (!acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, end, true, options))
-            acknowledgeFollowerWindow(worker, txn_id, participants, participant_ids, slots, start, end, true, .{ .deadline_ns = deadline_ns, .cancellation = options.post_commit_cancellation });
+            acknowledgeFollowerWindow(worker, txn_id, participants, participant_ids, slots, start, end, true, .{ .deadline_ns = clock.deadline_ns, .deadline_io = clock.io, .cancellation = options.post_commit_cancellation });
     }
 }
 
@@ -9511,7 +9610,7 @@ fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.T
         return error.IncompleteDelivery;
     };
     if (worker.vtable.acknowledge_many_group == null) return error.TimelineDecisionRequired;
-    const delivery = StatementDelivery{ .worker = worker, .txn_id = txn_id, .deadline_ns = terminalDeadline(options) };
+    const delivery = StatementDelivery{ .worker = worker, .txn_id = txn_id, .clock = terminalClock(options) };
     var timing = StatementWriteTimer.start();
     const trace_id = options.completion_context.write_trace_id;
     var sample: StatementRetirement.Observation = .{};
@@ -9606,7 +9705,7 @@ fn sealAndRetireStatementParticipants(delivery: StatementDelivery, participants:
 }
 
 const StatementDelivery = struct {
-    deadline_ns: ?u64 = null,
+    clock: table_catalog.RoutingBudget = .{},
     follower_lane: ?StatementRetirement.FollowerLane = null,
     background_budget: ?*const ExecuteOptions = null,
     worker: ParticipantWorker,
@@ -9616,7 +9715,7 @@ const StatementDelivery = struct {
         if (self.background_budget) |budget| try allowStatementRediscovery(budget.*);
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        try self.worker.vtable.acknowledge_many_group.?(self.worker.ptr, arena.allocator(), member.group_id, member.table_name, .{ .admission_deadline_ns = self.deadline_ns, .txn_id = self.txn_id, .participants = ids });
+        try self.worker.vtable.acknowledge_many_group.?(self.worker.ptr, arena.allocator(), member.group_id, member.table_name, .{ .admission_deadline_ns = self.clock.deadline_ns, .admission_deadline_io = self.clock.io, .txn_id = self.txn_id, .participants = ids });
     }
 
     fn task(self: @This(), member: *const StatementTarget, ids: []const []const u8, failure: *?anyerror) void {
@@ -9676,6 +9775,7 @@ fn acknowledgeFollowerWindow(worker: ParticipantWorker, txn_id: db_mod.types.Txn
         if (count == 0) continue;
         worker.acknowledgeWindow(arena.allocator(), participants[0].group_id, participants[0].table_name, .{
             .admission_deadline_ns = context.deadline_ns,
+            .admission_deadline_io = context.deadline_io,
             .txn_id = txn_id,
             .participants = ids[0..count],
             .restore_staging_scope = participants[0].restore_staging_scope,
@@ -10857,7 +10957,7 @@ fn implementationTests() type {
                     .resolve_group_until = Fixture.until,
                 } };
                 var slots: [3]ParticipantFanoutSlot = @splat(.{});
-                runTerminalFanout(.{ .deliver = .{ .deadline_ns = fixture.deadline, .resume_committed = false } }, worker, members[1..], @splat(1), 100, .write, slots[1..], options, null);
+                runTerminalFanout(.{ .deliver = .{ .clock = .init(fixture.deadline), .resume_committed = false } }, worker, members[1..], @splat(1), 100, .write, slots[1..], options, null);
                 try std.testing.expectEqual(2, fixture.writes.load(.acquire));
                 runTerminalFanout(.project, worker, &members, @splat(1), 100, .full_index, &slots, options, null);
                 try std.testing.expectEqual(3, fixture.projections.load(.acquire));
@@ -10874,7 +10974,7 @@ fn implementationTests() type {
             }
             // The combined legacy path may lose its lease after delivery.
             // Keep the receipt without granting asynchronous retirement.
-            const delivery: TerminalPass = .{ .deliver = .{ .deadline_ns = null, .resume_committed = false } };
+            const delivery: TerminalPass = .{ .deliver = .{ .clock = .{}, .resume_committed = false } };
             var combined = [_]ParticipantFanoutSlot{ .{ .acknowledgement_ready = true }, .{} };
             delivery.interrupted(&combined, .full_index, error.DeadlineExceeded);
             try std.testing.expect(combined[0].acknowledgement_ready and !combined[0].propagation_pending);
@@ -16278,7 +16378,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
             error.GroupLeaderUnavailable,
         };
 
-        fn wrongReader(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: u64) anyerror!StatementResult {
+        fn wrongReader(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: table_catalog.RoutingBudget) anyerror!StatementResult {
             return error.TestUnexpectedStatusProbe;
         }
 

@@ -13486,8 +13486,13 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     /// Admission may join a cold open. Keep one descriptor-matched lease
     /// for both probes, never across peer I/O or proposal serialization.
-    pub fn observeStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, evidence: StatementEvidence, deadline: u64, cancellation: db_types.CancellationToken, point: ?StatementPoint) !StatementObservation {
-        const controls = ReadControls{ .execution_deadline_ns = deadline, .recovery = .join, .cancellation = cancellation };
+    pub fn observeStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, evidence: StatementEvidence, budget: table_catalog.RoutingBudget, point: ?StatementPoint) !StatementObservation {
+        const controls = ReadControls{
+            .execution_deadline_ns = budget.deadline_ns orelse return error.Timeout,
+            .execution_io = budget.io,
+            .recovery = .join,
+            .cancellation = budget.cancellation,
+        };
         var lease = try self.acquireStatementOwner(group, table, descriptor, controls, point);
         defer lease.deinit();
         return observeLeasedStatement(&lease, group, table, lineage, id, evidence, controls);
@@ -18451,7 +18456,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .restore_staging_plan_id = request.restore_staging_plan_id,
             .sync_level = request.sync_level,
             .transaction = .{ .resolve = .{ .txn_id = request.txn_id, .status = request.status, .commit_version = request.commit_version, .external_decision_owner = request.external_decision_owner, .statement_time = request.statement_time } },
-        }, .{ .cancellation = cancellation, .deadline_ns = request.admission_deadline_ns }, request.route_fence, decision_epoch);
+        }, .{ .cancellation = cancellation, .deadline_ns = request.admission_deadline_ns, .deadline_io = request.admission_deadline_io }, request.route_fence, decision_epoch);
         return {};
     }
 

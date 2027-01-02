@@ -14274,7 +14274,7 @@ pub const DataServer = struct {
         server: *DataServer,
         slot: u64,
         decision: txn.StatementRetirement,
-        deadline_ns: u64,
+        clock: antfly.public_api.table_catalog.RoutingBudget,
 
         fn submit(ptr: *anyopaque, decision: *const txn.StatementRetirement) !void {
             return submitObserved(ptr, decision, null);
@@ -14339,7 +14339,11 @@ pub const DataServer = struct {
             errdefer server.timeline_recovery_slots.release(slot);
             const job = try server.alloc.create(RetirementJob);
             errdefer server.alloc.destroy(job);
-            job.* = .{ .server = server, .slot = slot, .decision = decision.*, .deadline_ns = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs()) };
+            // Charge queue time on the same clock as the subsequent routing
+            // and acknowledgement calls. The server owns it through the join.
+            var clock = server.write_source.catalog.budget(null);
+            clock.deadline_ns = @import("statement_recovery.zig").operationDeadline(clock.nowNs());
+            job.* = .{ .server = server, .slot = slot, .decision = decision.*, .clock = clock };
             try runtime.durable_jobs.submit(.{ .owner_id = try server.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .operation = "RetirementJob.run", .run = RetirementJob.run, .deinit = RetirementJob.release });
         }
 
@@ -14358,16 +14362,14 @@ pub const DataServer = struct {
             // Include queueing, route discovery, every fanout window and
             // rediscovery in one recovery budget. Never borrow the request.
             const stop = antfly.db.types.CancellationToken.fromAtomic(&server.background_jobs_shutdown);
-            local.recovery_deadline_ns = job.deadline_ns;
             local.recovery_cancellation = stop;
             const worker = if (hosted) |*remote| blk: {
-                remote.recovery_deadline_ns = job.deadline_ns;
                 remote.recovery_cancellation = stop;
-                remote.router = remote.router.withBudget(.{ .clock = .{ .deadline_ns = job.deadline_ns }, .cancellation = stop });
+                remote.router = remote.router.withBudget(.{ .clock = job.clock, .cancellation = stop });
                 break :blk remote.worker();
             } else local.worker();
             try server.requireTestDelivery("ANTFLY_TEST_HOLD_COORDINATOR_SEAL");
-            try job.decision.run(server.alloc, worker, server.retirementFollowers(), job.deadline_ns, stop);
+            try job.decision.runWithBudget(server.alloc, worker, server.retirementFollowers(), job.clock, stop);
         }
     };
 
@@ -14403,7 +14405,7 @@ pub const DataServer = struct {
         incarnation: [16]u8,
         decision: @import("kernel_owner_abi").StatementParticipantResult,
         retry_cut: u64,
-        deadline_ns: u64,
+        clock: StatementBudget,
 
         stage: Stage = .hint,
         submitted_ns: u64 = 0,
@@ -14442,8 +14444,8 @@ pub const DataServer = struct {
         fn recover(job: *@This()) !void {
             const server = job.server;
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
-            const deadline = job.deadline_ns;
-            if (platform_time.monotonicNs() >= deadline) return error.Timeout;
+            const deadline = job.clock.deadline_ns orelse return error.Timeout;
+            if (job.clock.nowNs() >= deadline) return error.Timeout;
             const group = job.decision.groups[0];
             if (!try server.acceptsTimelineHint(group)) return error.NotLeader;
             // Probe the mounted prefix before contending for the catalog and
@@ -14453,7 +14455,7 @@ pub const DataServer = struct {
             var budget = ObservationBudget{ .deadline = deadline };
             const proof = while (true) {
                 break server.captureRecoveryPrefix(group) catch |err| {
-                    try server.waitForStatementObservation(&budget, if (err == error.PublishedPrefixBusy) error.ReadUnavailable else err);
+                    try server.waitForStatementObservationOnClock(&budget, if (err == error.PublishedPrefixBusy) error.ReadUnavailable else err, job.clock);
                     continue;
                 };
             };
@@ -14461,7 +14463,7 @@ pub const DataServer = struct {
             var driver = TimelineRecoveryDriver{
                 .job = job,
                 .proof = proof,
-                .peers = try StatementPeers.forRecovery(server, job.table, group, deadline, .fromAtomic(&server.background_jobs_shutdown)),
+                .peers = try StatementPeers.forRecovery(server, job.table, group, job.clock),
             };
             defer driver.peers.deinit();
             try driver.peers.bindRoster(&job.decision, false);
@@ -14471,7 +14473,7 @@ pub const DataServer = struct {
             // Both expiry and terminal recovery start with coordinator().
             // It checks the queued domain on the same cut as the participant.
             if (server.kernel_owner_source == null) return error.StorageKernelOwnerUnavailable;
-            if (platform_time.monotonicNs() >= deadline) return error.Timeout;
+            if (job.clock.nowNs() >= deadline) return error.Timeout;
             const recovery = @import("statement_recovery.zig");
             if (job.decision.phase == .begun or job.decision.phase == .prepared) {
                 const limits = @import("../storage/server_transaction_recovery_contract.zig").Config{};
@@ -14484,7 +14486,7 @@ pub const DataServer = struct {
                     return server.submitMountedStatementBatch(mounted, server.alloc, fence, job.table, .{
                         .sync_level = .write,
                         .transaction = .{ .resolve = .{ .txn_id = job.id, .status = .aborted, .commit_version = now } },
-                    }, driver.peers.cancellation, null, .{ .recovery = .{ .driver = &driver, .deadline = driver.peers.deadline, .expired = &job.decision } });
+                    }, driver.peers.cancellation, null, .{ .recovery = .{ .driver = &driver, .deadline = StatementBudget.init(null).deadlineFrom(driver.peers.clock()).?, .expired = &job.decision } });
                 }
                 // Only Raft apply makes this a decision. A later scan reads
                 // the outcome and resumes delivery, including lost replies.
@@ -14502,7 +14504,7 @@ pub const DataServer = struct {
                     .campaign_allowed = false,
                     .expired_coordinator = &job.decision,
                     .write_route_fence = fence,
-                }, driver.peers.deadline -| platform_time.monotonicNs());
+                }, driver.peers.deadline -| driver.peers.clock().nowNs());
                 return;
             }
             try @import("statement_recovery.zig").resumeDecision(&driver, job.decision, job.retry_cut);
@@ -14706,7 +14708,7 @@ pub const DataServer = struct {
         errdefer self.timeline_recovery_slots.release(slot);
         const job = try self.alloc.create(TimelineRecoveryJob);
         errdefer self.alloc.destroy(job);
-        job.* = .{ .server = self, .slot = slot, .table = try self.alloc.dupe(u8, table), .id = id, .lineage = lineage, .incarnation = incarnation, .decision = decision, .retry_cut = retry_cut, .deadline_ns = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs()) };
+        job.* = .{ .server = self, .slot = slot, .table = try self.alloc.dupe(u8, table), .id = id, .lineage = lineage, .incarnation = incarnation, .decision = decision, .retry_cut = retry_cut, .clock = self.statementReadBudget(@import("statement_recovery.zig").operationDeadline(self.dataRaftMonotonicNs()), .fromAtomic(&self.background_jobs_shutdown)) };
         errdefer self.alloc.free(job.table);
         if (trace_statement_rounds) job.submitted_ns = platform_time.monotonicNs();
         try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .transaction_recovery, .ptr = job, .operation = "TimelineRecoveryJob.run", .run = TimelineRecoveryJob.run, .deinit = TimelineRecoveryJob.release });
@@ -14720,7 +14722,7 @@ pub const DataServer = struct {
         // Refresh only at an operation boundary. Every operation must
         // still pass the original leader, mount and shutdown checks.
         pub fn beginOperation(self: *@This()) !void {
-            self.peers.deadline = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs());
+            self.peers.deadline = @import("statement_recovery.zig").operationDeadline(self.peers.clock().nowNs());
             try self.check();
         }
 
@@ -14729,7 +14731,7 @@ pub const DataServer = struct {
             var budget = ObservationBudget{ .deadline = self.peers.deadline };
             while (true) {
                 self.checkOnce() catch |err| {
-                    try self.job.server.waitForStatementObservation(&budget, err);
+                    try self.job.server.waitForStatementObservationOnClock(&budget, err, self.peers.clock());
                     continue;
                 };
                 self.job.mark(original);
@@ -14750,7 +14752,7 @@ pub const DataServer = struct {
             self.job.mark(.continuation);
             const server = self.job.server;
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
-            if (platform_time.monotonicNs() >= self.peers.deadline) return error.Timeout;
+            if (self.peers.clock().nowNs() >= self.peers.deadline) return error.Timeout;
             if (server.hotStandbyWriteGate()) |gate| try gate.check();
             if (self.proof.quepaxa != null) {
                 // The cursor can advance past its own seal and retire entries.
@@ -14758,7 +14760,7 @@ pub const DataServer = struct {
                 // A compacted proof or remount ends this job. A later scan
                 // reconstructs it from the durable coordinator record.
                 const mounted = try self.coordinatorMount();
-                try mounted.readSafetyBarrier().validateRetainedProof(self.job.decision.groups[0], self.proof, self.peers.deadline, .fromAtomic(&server.background_jobs_shutdown));
+                try mounted.readSafetyBarrier().validateRetainedProof(self.job.decision.groups[0], self.proof, StatementBudget.init(null).deadlineFrom(self.peers.clock()).?, .fromAtomic(&server.background_jobs_shutdown));
                 if (mounted != try self.coordinatorMount()) return error.SqlRelationOwnerChanged;
                 self.job.mark(original);
                 return;
@@ -14843,7 +14845,7 @@ pub const DataServer = struct {
             };
             try self.check();
             const placement = if (job.server.quepaxa_shards) |shards| switch (shards.route(group)) {
-                .mounted => |host| return job.server.submitMountedStatementBatch(host, alloc, dest, destination_name, request, self.peers.cancellation, null, .{ .recovery = .{ .driver = self, .deadline = self.peers.deadline } }),
+                .mounted => |host| return job.server.submitMountedStatementBatch(host, alloc, dest, destination_name, request, self.peers.cancellation, null, .{ .recovery = .{ .driver = self, .deadline = StatementBudget.init(null).deadlineFrom(self.peers.clock()).? } }),
                 .unavailable => true,
                 .raft => job.server.data_raft == null,
             } else false;
@@ -14856,7 +14858,7 @@ pub const DataServer = struct {
                 // entirely on other voters. A missing reply leaves
                 // the decision for the next durable recovery scan.
                 if (group == result.groups[0]) return error.ReadUnavailable;
-                const remaining = self.peers.deadline -| platform_time.monotonicNs();
+                const remaining = self.peers.deadline -| self.peers.clock().nowNs();
                 if (remaining == 0) return error.Timeout;
                 const forwarded = try job.server.forwardQuePaxaPlacementRequest(
                     alloc,
@@ -14883,7 +14885,7 @@ pub const DataServer = struct {
                 .cancellation = &signal,
                 .interruptible_apply_wait = true,
                 .visibility_cancellation = self.peers.cancellation,
-            }, self.peers.deadline -| platform_time.monotonicNs());
+            }, self.peers.deadline -| self.peers.clock().nowNs());
         }
     };
 
@@ -14893,6 +14895,7 @@ pub const DataServer = struct {
         table: []const u8,
         fence: antfly.metadata_api.CatalogRouteFence,
         deadline: u64,
+        deadline_io: @FieldType(StatementBudget, "io") = null,
         cancellation: antfly.db.types.CancellationToken = .none,
 
         // One immutable routing projection per decision or recovery job.
@@ -14916,6 +14919,10 @@ pub const DataServer = struct {
         const RoutingSession = antfly.public_api.table_catalog.RoutingSession;
         const Fence = antfly.metadata_api.CatalogRouteFence;
         const Probe = @import("statement_entry.zig").ParticipantProbe;
+
+        fn clock(self: *const @This()) StatementBudget {
+            return .{ .deadline_ns = self.deadline, .io = self.deadline_io, .cancellation = self.cancellation };
+        }
 
         fn bindRoster(self: *@This(), held: *const Probe, missing: bool) !void {
             if (!held.crossTable() and !missing) return;
@@ -14953,10 +14960,8 @@ pub const DataServer = struct {
 
         fn selectedMember(self: *@This(), group: u64) !Fence {
             const catalog = self.server.write_source.catalog;
-            const remaining = self.deadline -| platform_time.monotonicNs();
-            if (remaining == 0) return error.Timeout;
-            var budget = catalog.budget(catalog.budget(null).nowNs() +| remaining);
-            budget.cancellation = self.cancellation;
+            const budget = catalog.translateBudget(self.clock());
+            if (budget.nowNs() >= budget.deadline_ns.?) return error.Timeout;
             if (self.cut == null) {
                 const session = try self.alloc.create(RoutingSession);
                 errdefer self.alloc.destroy(session);
@@ -14978,7 +14983,7 @@ pub const DataServer = struct {
         fn readOwner(self: *const @This(), group: u64, id: [16]u8, evidence: StatementEvidence) !ParticipantOwner {
             var budget = ObservationBudget{ .deadline = self.deadline };
             return self.readWithBudget(&budget, ParticipantOwner, readStatementParticipantOwner, .{
-                self.server, self.alloc, group, self.table, id, self.fence, self.deadline, self.cancellation, evidence,
+                self.server, self.alloc, group, self.table, id, self.fence, self.clock(), evidence,
             });
         }
 
@@ -15015,18 +15020,19 @@ pub const DataServer = struct {
             }
         }
 
-        fn forRecovery(server: *DataServer, table: []const u8, group: u64, deadline: u64, cancellation: antfly.db.types.CancellationToken) !@This() {
-            try cancellation.check();
-            var routing = try server.statementRouting(server.alloc, table, .{ .deadline_ns = deadline, .cancellation = cancellation });
+        fn forRecovery(server: *DataServer, table: []const u8, group: u64, budget: StatementBudget) !@This() {
+            try budget.cancellation.check();
+            var routing = try server.statementRouting(server.alloc, table, budget);
             errdefer routing.deinit(server.alloc);
-            const fence = try statementGroupFenceFromSnapshot(&routing, table, group, .init(deadline), null);
+            const fence = try statementGroupFenceFromSnapshot(&routing, table, group, budget, null);
             return .{
                 .server = server,
                 .alloc = server.alloc,
                 .table = table,
                 .fence = fence,
-                .deadline = deadline,
-                .cancellation = cancellation,
+                .deadline = budget.deadline_ns.?,
+                .deadline_io = budget.io,
+                .cancellation = budget.cancellation,
                 .routing = routing,
             };
         }
@@ -15042,25 +15048,23 @@ pub const DataServer = struct {
             var reused = false;
             if (self.routing) |*prior| {
                 const catalog = self.server.write_source.catalog;
-                const remaining = self.deadline -| platform_time.monotonicNs();
-                if (remaining == 0) return error.Timeout;
-                var budget = catalog.budget(catalog.budget(null).nowNs() +| remaining);
-                budget.cancellation = self.cancellation;
+                const budget = catalog.translateBudget(self.clock());
+                if (budget.nowNs() >= budget.deadline_ns.?) return error.Timeout;
                 reused = (try self.server.confirmStatementProjection(prior, self.table, budget, .recovery)) == .confirmed;
                 if (!reused) self.deinit();
             }
             try self.cancellation.check();
             const dest = try self.routeFor(group);
             try self.cancellation.check();
-            if (platform_time.monotonicNs() >= self.deadline) return error.Timeout;
+            if (self.clock().nowNs() >= self.deadline) return error.Timeout;
             if (reused) self.server.statement_stats.add(.recovery_projection_reuses, 1);
             return dest;
         }
 
         fn routeFor(self: *@This(), group: u64) !antfly.metadata_api.CatalogRouteFence {
             if (self.roster != null) return self.selectedMember(group);
-            if (self.routing == null) self.routing = try self.server.statementRouting(self.alloc, self.table, .{ .deadline_ns = self.deadline, .cancellation = self.cancellation });
-            const peer = try statementGroupFenceFromSnapshot(&self.routing.?, self.table, group, .init(self.deadline), null);
+            if (self.routing == null) self.routing = try self.server.statementRouting(self.alloc, self.table, self.clock());
+            const peer = try statementGroupFenceFromSnapshot(&self.routing.?, self.table, group, self.clock(), null);
             self.selected_route = true;
             if (peer.table_id != self.fence.table_id or peer.topology_epoch != self.fence.topology_epoch or
                 peer.metadata_group_id != self.fence.metadata_group_id or !std.meta.eql(peer.metadata_incarnation, self.fence.metadata_incarnation) or
@@ -15073,7 +15077,7 @@ pub const DataServer = struct {
                 try self.cancellation.check();
                 return self.routeFor(group) catch |err| {
                     try self.cancellation.check();
-                    try self.server.waitForStatementObservation(budget, err);
+                    try self.server.waitForStatementObservationOnClock(budget, err, self.clock());
                     continue;
                 };
             }
@@ -15102,16 +15106,16 @@ pub const DataServer = struct {
         fn readWithBudget(self: *const @This(), budget: *ObservationBudget, comptime Result: type, comptime read_once: anytype, args: anytype) !Result {
             while (true) {
                 try self.cancellation.check();
-                if (platform_time.monotonicNs() >= budget.deadline) return error.ReadUnavailable;
+                if (self.clock().nowNs() >= budget.deadline) return error.ReadUnavailable;
                 const observed = @call(.auto, read_once, args) catch |err| {
                     try self.cancellation.check();
-                    try self.server.waitForStatementObservation(budget, err);
+                    try self.server.waitForStatementObservationOnClock(budget, err, self.clock());
                     continue;
                 };
                 // Owner observation can finish after the caller stopped
                 // waiting. Do not cache a late proof for replay.
                 try self.cancellation.check();
-                if (platform_time.monotonicNs() >= budget.deadline) return error.ReadUnavailable;
+                if (self.clock().nowNs() >= budget.deadline) return error.ReadUnavailable;
                 return observed;
             }
         }
@@ -15122,7 +15126,7 @@ pub const DataServer = struct {
             // stale owner. Use only current serving placement hints for
             // remote QuePaxa participants, preserving the original fence.
             const placement = if (server.quepaxa_shards) |shards| switch (shards.route(group)) {
-                .mounted => return readStatementParticipantControlled(server, self.alloc, group, try self.nameFor(peer), id, peer, self.deadline, self.cancellation),
+                .mounted => return readStatementParticipantControlled(server, self.alloc, group, try self.nameFor(peer), id, peer, self.clock()),
                 .unavailable => true,
                 .raft => server.data_raft == null,
             } else false;
@@ -15134,16 +15138,16 @@ pub const DataServer = struct {
                 const raft = server.data_raft orelse return error.UnsupportedOperation;
                 const host = raft.host.http_host.host;
                 {
-                    if (!try statementLock(&server.data_raft_mutex, .{ .deadline_ns = self.deadline, .cancellation = self.cancellation })) return error.ReadUnavailable;
+                    if (!try statementLock(&server.data_raft_mutex, self.clock())) return error.ReadUnavailable;
                     defer server.data_raft_mutex.unlock();
                     if (host.raftStatus(group)) |status| leader = status.soft.leader_id;
                     if (!host.isLocalLeader(group)) break :blk host.cfg.local_node_id;
                 }
-                return readStatementParticipantControlled(server, self.alloc, group, try self.nameFor(peer), id, peer, self.deadline, self.cancellation);
+                return readStatementParticipantControlled(server, self.alloc, group, try self.nameFor(peer), id, peer, self.clock());
             };
             const endpoint_source = server.remote_metadata orelse return error.LeaderUnavailable;
             const budget = antfly.public_api.table_router.RouteBudget{
-                .clock = .{ .deadline_ns = self.deadline },
+                .clock = .{ .deadline_ns = self.deadline, .io = self.deadline_io },
                 .cancellation = self.cancellation,
             };
             var peers = try endpoint_source.acquireControlReadGeneration(budget);
@@ -15151,7 +15155,7 @@ pub const DataServer = struct {
             const executor = if (placement) try server.distributedReadExecutor() else server.data_raft.?.host.http_host.request_executor;
             var client = antfly.public_api.ApiHttpClient.init(self.alloc, executor);
             _ = client.withInternalServiceAuth(server.api_server_cfg.internal_service_secret, server.api_server_cfg.internal_service_issuer);
-            const rpc = ParticipantRpc{ .client = &client };
+            const rpc = ParticipantRpc{ .client = &client, .deadline_io = self.deadline_io };
             return self.readVoters(peers, local_node, if (placement) .quepaxa else .{ .raft = leader }, peer, id, rpc) catch |err| {
                 if (err != error.LeaderUnavailable) return err;
                 // Endpoint hints are not authority. After a placement miss,
@@ -15167,9 +15171,10 @@ pub const DataServer = struct {
 
         const ParticipantRpc = struct {
             client: *antfly.public_api.ApiHttpClient,
+            deadline_io: @FieldType(StatementBudget, "io"),
 
             fn fetch(self: @This(), url: []const u8, table: []const u8, peer: antfly.metadata_api.CatalogRouteFence, id: [16]u8, deadline: u64, cancellation: antfly.db.types.CancellationToken) !@import("statement_entry.zig").ParticipantProbe {
-                return antfly.public_api.distributed_txn.fetchStatementParticipant(self.client, url, peer.route.group_id, table, id, peer, deadline, cancellation);
+                return antfly.public_api.distributed_txn.fetchStatementParticipant(self.client, url, peer.route.group_id, table, id, peer, .{ .deadline_ns = deadline, .io = self.deadline_io, .cancellation = cancellation });
             }
         };
 
@@ -15198,7 +15203,7 @@ pub const DataServer = struct {
             var busy = false;
             for (0..candidates.len + 1) |i| {
                 try self.cancellation.check();
-                const now = platform_time.monotonicNs();
+                const now = self.clock().nowNs();
                 if (now >= self.deadline) return error.Timeout;
                 const node = if (i == 0) blk: {
                     const hint = preferred orelse continue;
@@ -15224,7 +15229,7 @@ pub const DataServer = struct {
                     return err;
                 };
                 try self.cancellation.check();
-                if (platform_time.monotonicNs() >= self.deadline) return error.Timeout;
+                if (self.clock().nowNs() >= self.deadline) return error.Timeout;
                 return value;
             }
             return if (busy) error.ReadUnavailable else error.LeaderUnavailable;
@@ -15254,7 +15259,7 @@ pub const DataServer = struct {
                 result.* = err;
                 return;
             };
-            const local = StatementPeers{ .server = peers.server, .table = name, .alloc = scratch.allocator(), .deadline = peers.deadline, .fence = peers.fence, .cancellation = .{ .ptr = stop.ptr, .is_cancelled_fn = stop.is_cancelled_fn } };
+            const local = StatementPeers{ .server = peers.server, .table = name, .alloc = scratch.allocator(), .deadline = peers.deadline, .deadline_io = peers.deadline_io, .fence = peers.fence, .cancellation = .{ .ptr = stop.ptr, .is_cancelled_fn = stop.is_cancelled_fn } };
             var budget = ObservationBudget{ .deadline = peers.deadline };
             result.* = local.readSelected(id, fence, &budget);
         }
@@ -15356,11 +15361,15 @@ pub const DataServer = struct {
     const ObservationBudget = @import("statement_recovery.zig").ObservationBudget;
 
     fn waitForStatementObservation(self: *DataServer, budget: *ObservationBudget, err: anyerror) !void {
-        const pause = try budget.delay(err, platform_time.monotonicNs());
+        return self.waitForStatementObservationOnClock(budget, err, .{});
+    }
+
+    fn waitForStatementObservationOnClock(self: *DataServer, budget: *ObservationBudget, err: anyerror, clock: StatementBudget) !void {
+        const pause = try budget.delay(err, clock.nowNs());
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         try self.sleepDataRaftRetry(pause);
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
-        if (platform_time.monotonicNs() >= budget.deadline) return ObservationBudget.exhausted(err);
+        if (clock.nowNs() >= budget.deadline) return ObservationBudget.exhausted(err);
     }
 
     // Release acquisition leases before waiting. A verified replay can
@@ -15438,6 +15447,12 @@ pub const DataServer = struct {
     }
 
     // No mutation has been submitted while sampling the owner and its peers.
+    fn statementReadBudget(self: *DataServer, deadline: u64, cancellation: antfly.db.types.CancellationToken) StatementBudget {
+        var budget = StatementBudget.initIo(deadline, self.dataRaftIo());
+        budget.cancellation = cancellation;
+        return budget;
+    }
+
     fn sampleStatementAdmission(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, fence: antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute, deadline_ns: u64, first_point: ?StatementPoint, peer_routes: *?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot) !StatementAdmission {
         // Charge each attempt, including a stale prefix or a terminal
         // observation. End before proposal locking or projection waits.
@@ -15452,12 +15467,15 @@ pub const DataServer = struct {
         const delivered = transaction_id != null and replay_evidence == .projection and route.delivered_projection and
             route.expired_coordinator == null and !route.received_forwarded_request and !route.forwarded_participant_only and
             req.transaction != null and req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed;
-        const probe_deadline = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
+        // Peer lookups, catalog admission and owner rechecks all spend the
+        // original routing budget. Only the frozen-proof ABI is platform local.
+        const admission = self.statementReadBudget(deadline_ns, route.visibility_cancellation);
+        const probe_deadline = StatementBudget.init(null).deadlineFrom(admission).?;
         var sample = probe: {
             const timer = WorkerTimer.begin();
             defer timer.end(.admission_probe_ns);
             const evidence: StatementEvidence = if (route.write_identity) |client| .{ .client = client.receipt.key } else if (delivered) .projection else .decision;
-            break :probe try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, evidence, probe_deadline, route.visibility_cancellation, first_point);
+            break :probe try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, evidence, admission, first_point);
         };
         // Sample the exact data prefix *before* checking metadata. A split
         // may leave the route and epoch unchanged. Its barrier invalidates
@@ -15505,7 +15523,7 @@ pub const DataServer = struct {
                     return .{ .replayed = current.target };
                 }
             }
-            var peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline, .cancellation = route.visibility_cancellation, .replay_evidence = replay_evidence };
+            var peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = deadline_ns, .deadline_io = admission.io, .cancellation = route.visibility_cancellation, .replay_evidence = replay_evidence };
             // Move the map, keeping its backing snapshot alive through
             // fanout. Each participant still checks its own applied prefix
             // and validates the selected fence against the current owner.
@@ -15556,13 +15574,13 @@ pub const DataServer = struct {
             // durable participant, owner and leadership. The final append
             // still requires this exact new prefix under the Raft mutex.
             if (sample.decision != null) {
-                var budget = ObservationBudget{ .deadline = probe_deadline };
+                var budget = ObservationBudget{ .deadline = deadline_ns };
                 const refreshed = while (true) {
                     // Include retry backoff in the refresh, outside of decision fanout.
                     const timer = WorkerTimer.begin();
                     defer timer.end(.admission_refresh_ns);
-                    break self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, .decision, probe_deadline, route.visibility_cancellation, null) catch |err| {
-                        try self.waitForStatementObservation(&budget, err);
+                    break self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, .decision, admission, null) catch |err| {
+                        try self.waitForStatementObservationOnClock(&budget, err, admission);
                         continue;
                     };
                 };
@@ -15593,8 +15611,11 @@ pub const DataServer = struct {
         return .{ .proposal = sample };
     }
 
-    fn prepareStatementWrite(self: *DataServer, alloc: std.mem.Allocator, group: u64, table: []const u8, fence: *const antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, id: ?[16]u8, evidence: StatementEvidence, deadline: u64, cancellation: antfly.db.types.CancellationToken, point: ?StatementPoint) !StatementWrite {
+    fn prepareStatementWrite(self: *DataServer, alloc: std.mem.Allocator, group: u64, table: []const u8, fence: *const antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, id: ?[16]u8, evidence: StatementEvidence, budget: StatementBudget, point: ?StatementPoint) !StatementWrite {
+        const deadline = budget.deadline_ns orelse return error.Timeout;
+        const cancellation = budget.cancellation;
         try cancellation.check();
+        if (budget.nowNs() >= deadline) return error.Timeout;
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         if (group != fence.route.group_id) return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
@@ -15612,21 +15633,21 @@ pub const DataServer = struct {
                     .participant = id,
                     .evidence = evidence,
                     .delivery_target = if (evidence == .projection) route_digest else null,
-                    .deadline_ns = deadline,
+                    .deadline_ns = StatementBudget.init(null).deadlineFrom(budget).?,
                     .cancellation = cancellation,
                 });
                 switch (shards.route(group)) {
                     .mounted => |current| if (current != mounted) return error.ReadUnavailable,
                     else => return error.ReadUnavailable,
                 }
-                if (platform_time.monotonicNs() >= deadline) return error.Timeout;
+                if (budget.nowNs() >= deadline) return error.Timeout;
                 return .{ .before = cut.proof, .delivery = cut.delivery, .probe = cut.observed.progress, .participant = cut.observed.participant, .replay_sequence = cut.observed.replay_sequence, .digest = digest, .route_digest = route_digest };
             },
             .raft => {},
         };
         const before = try captureFrozenReadProof(self, group);
         if (before.quepaxa != null) return error.ReadUnavailable;
-        const observed = try owner.observeStatement(group, table, desc, timeline.lineage, id, evidence, deadline, cancellation, point);
+        const observed = try owner.observeStatement(group, table, desc, timeline.lineage, id, evidence, budget, point);
         return .{ .before = before, .probe = observed.progress, .participant = observed.participant, .replay_sequence = observed.replay_sequence, .digest = digest, .route_digest = route_digest };
     }
 
@@ -15840,10 +15861,9 @@ pub const DataServer = struct {
         const commands = @import("statement_entry.zig");
         const target = commands.Target.fromMount(table, &fence, desc.view());
         try target.validate();
-        const remaining = deadline -| self.dataRaftMonotonicNs();
         visit.enter(.observe, self.dataRaftMonotonicNs());
         const owner_point = if (point != null) StatementPoint.bind(owner, table, fence, &desc) else null;
-        const probe = (try owner.observeStatement(group, table, desc, timeline.lineage, null, .decision, platform_time.monotonicNs() +| remaining, .fromAtomic(&self.background_jobs_shutdown), owner_point)).progress;
+        const probe = (try owner.observeStatement(group, table, desc, timeline.lineage, null, .decision, self.statementReadBudget(deadline, .fromAtomic(&self.background_jobs_shutdown)), owner_point)).progress;
         // Encode and revalidate the catalog outside the Raft critical section.
         scheduled.observe(&self.statement_closes, table, probe.progress);
         const through = try scheduled.target.through(probe.progress) orelse {
@@ -36933,18 +36953,18 @@ pub const DataServer = struct {
 
     /// An internal participant reply is authoritative only for the
     /// current leader, mounted owner and captured catalog generation.
-    fn readStatementParticipant(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64) anyerror!@import("kernel_owner_abi").StatementParticipantResult {
-        return readStatementParticipantControlled(ptr, alloc, group_id, table_name, txn_id, fence, deadline_ns, .none);
+    fn readStatementParticipant(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, budget: StatementBudget) anyerror!@import("kernel_owner_abi").StatementParticipantResult {
+        return readStatementParticipantControlled(ptr, alloc, group_id, table_name, txn_id, fence, budget);
     }
 
     fn readExternalStatementVote(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, id: [16]u8, authority: @import("antfly_local_sources").storage_transactions.ExternalDecisionOwner, deadline: u64, cancellation: antfly.db.types.CancellationToken) anyerror![16]u8 {
         if (!std.meta.eql(fence.metadata_incarnation orelse return error.InvalidTimelineOwner, authority.metadata_incarnation)) return error.InvalidTimelineOwner;
-        const result = try readStatementParticipantOwner(ptr, alloc, fence.route.group_id, table, id, fence, deadline, cancellation, .{ .external = try authority.encode() });
+        const result = try readStatementParticipantOwner(ptr, alloc, fence.route.group_id, table, id, fence, .{ .deadline_ns = deadline, .cancellation = cancellation }, .{ .external = try authority.encode() });
         return result.external_vote orelse error.InvalidTimelineVote;
     }
 
-    fn readStatementParticipantControlled(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, cancellation: antfly.db.types.CancellationToken) anyerror!@import("kernel_owner_abi").StatementParticipantResult {
-        return (try readStatementParticipantOwner(ptr, alloc, group_id, table_name, txn_id, fence, deadline_ns, cancellation, .decision)).participant;
+    fn readStatementParticipantControlled(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, budget: StatementBudget) anyerror!@import("kernel_owner_abi").StatementParticipantResult {
+        return (try readStatementParticipantOwner(ptr, alloc, group_id, table_name, txn_id, fence, budget, .decision)).participant;
     }
 
     const ParticipantOwner = struct {
@@ -36978,17 +36998,17 @@ pub const DataServer = struct {
         }
     };
 
-    fn readStatementParticipantOwner(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, request_cancellation: antfly.db.types.CancellationToken, evidence: StatementEvidence) anyerror!ParticipantOwner {
+    fn readStatementParticipantOwner(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, budget: StatementBudget, evidence: StatementEvidence) anyerror!ParticipantOwner {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        return receiveParticipant(self, self.write_source.catalog, alloc, group_id, table_name, txn_id, fence, deadline_ns, request_cancellation, evidence);
+        return receiveParticipant(self, self.write_source.catalog, alloc, group_id, table_name, txn_id, fence, budget, evidence);
     }
 
     // Both backends must recheck the same assignment after storage returns,
     // then certify the same mount and applied prefix. Neither consensus
     // driver is locked while the catalog is consulted.
-    fn receiveParticipant(source: anytype, catalog: antfly.public_api.table_catalog.CatalogSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, request_cancellation: antfly.db.types.CancellationToken, evidence: StatementEvidence) anyerror!ParticipantOwner {
+    fn receiveParticipant(source: anytype, catalog: antfly.public_api.table_catalog.CatalogSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, budget: StatementBudget, evidence: StatementEvidence) anyerror!ParticipantOwner {
         const pair = antfly.public_api.table_catalog.AdmissionCancellation{
-            .request = request_cancellation,
+            .request = budget.cancellation,
             .admission = fence.admission_cancellation,
         };
         const cancellation = pair.token();
@@ -37000,13 +37020,17 @@ pub const DataServer = struct {
         // Only the synchronous local validator borrows the combined token.
         var validation = fence;
         validation.admission_cancellation = cancellation;
-        const until = catalog.deadlineFrom(.{ .deadline_ns = deadline_ns });
+        var accepted = budget;
+        accepted.cancellation = cancellation;
+        const until = catalog.deadlineFrom(accepted) orelse return error.Timeout;
+        if (accepted.nowNs() >= accepted.deadline_ns.?) return error.Timeout;
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, validation, until);
         try cancellation.check();
-        const cut = try source.captureParticipant(alloc, group_id, table_name, txn_id, fence, deadline_ns, cancellation, evidence);
+        const cut = try source.captureParticipant(alloc, group_id, table_name, txn_id, fence, accepted, evidence);
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, validation, until);
         try cancellation.check();
-        return source.confirmParticipant(group_id, cut, deadline_ns, cancellation);
+        if (accepted.nowNs() >= accepted.deadline_ns.?) return error.Timeout;
+        return source.confirmParticipant(group_id, cut, accepted);
     }
 
     const ParticipantCut = struct {
@@ -37015,11 +37039,13 @@ pub const DataServer = struct {
         mounted: ?*@import("quepaxa_table.zig").TableHost = null,
     };
 
-    fn captureParticipant(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, cancellation: antfly.db.types.CancellationToken, evidence: StatementEvidence) anyerror!ParticipantCut {
+    fn captureParticipant(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, budget: StatementBudget, evidence: StatementEvidence) anyerror!ParticipantCut {
+        const cancellation = budget.cancellation;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         const controls: antfly.public_api.operation.RequestContext = .{
-            .deadline_ns = deadline_ns,
+            .deadline_ns = budget.deadline_ns,
+            .deadline_io = budget.io,
             .cancellation = cancellation,
         };
         if (self.quepaxa_shards) |shards| switch (shards.route(group_id)) {
@@ -37039,7 +37065,7 @@ pub const DataServer = struct {
                     .participant = txn_id,
                     .evidence = evidence,
                     .cancellation = cancellation,
-                    .deadline_ns = deadline_ns,
+                    .deadline_ns = StatementBudget.init(null).deadlineFrom(budget).?,
                 });
                 return .{ .proof = cut.proof, .observed = cut.observed, .mounted = mounted };
             },
@@ -37048,7 +37074,7 @@ pub const DataServer = struct {
         // No frozen apply lock is held here. Wait within the read budget
         // rather than throwing away a quorum read on a transient driver miss.
         var before: antfly.raft.ReadSafetyBarrier.FrozenProof = undefined;
-        const apply = try self.readTransactionBarrierControlled(group_id, .{ .deadline_ns = deadline_ns, .cancellation = cancellation }, &before);
+        const apply = try self.readTransactionBarrierControlled(group_id, budget, &before);
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
         var desc = try owner.loadDescriptorWithContext(alloc, group_id, table_name, controls);
         defer desc.deinit(alloc);
@@ -37057,17 +37083,19 @@ pub const DataServer = struct {
         // ReadIndex and descriptor loading can overlap an idle close. Start
         // the exact observation interval only after both have completed.
         try cancellation.check();
-        const sample = try self.captureStatementProof(group_id, .{ .deadline_ns = deadline_ns, .cancellation = cancellation });
+        const sample = try self.captureStatementProof(group_id, budget);
         try @import("statement_recovery.zig").checkParticipantReadStart(before, sample);
         // Reuse the descriptor just validated against this participant's
         // fence. A changed authority, root or registry watermark cannot
         // turn a stale descriptor into a vote. Keep both proof checks.
         const point = StatementPoint.bind(owner, table_name, fence, &desc);
-        const observed = try owner.observeStatement(group_id, table_name, desc, timeline.lineage, txn_id, evidence, deadline_ns, cancellation, point);
+        const observed = try owner.observeStatement(group_id, table_name, desc, timeline.lineage, txn_id, evidence, budget, point);
         return .{ .proof = sample, .observed = observed };
     }
 
-    fn confirmParticipant(self: *DataServer, group_id: u64, cut: ParticipantCut, deadline_ns: u64, cancellation: antfly.db.types.CancellationToken) !ParticipantOwner {
+    fn confirmParticipant(self: *DataServer, group_id: u64, cut: ParticipantCut, budget: StatementBudget) !ParticipantOwner {
+        const deadline_ns = budget.deadline_ns orelse return error.Timeout;
+        const cancellation = budget.cancellation;
         if (cut.mounted) |mounted| {
             const shards = self.quepaxa_shards orelse return error.ReadUnavailable;
             switch (shards.route(group_id)) {
@@ -37075,17 +37103,17 @@ pub const DataServer = struct {
                 else => return error.ReadUnavailable,
             }
             const barrier = mounted.readSafetyBarrier();
-            try barrier.vtable.validate_frozen.?(barrier.ptr, group_id, cut.proof, deadline_ns, cancellation);
+            try barrier.vtable.validate_frozen.?(barrier.ptr, group_id, cut.proof, StatementBudget.init(null).deadlineFrom(budget).?, cancellation);
             try cancellation.check();
-            if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+            if (budget.nowNs() >= deadline_ns) return error.Timeout;
         } else {
             if (self.quepaxa_shards) |shards| switch (shards.route(group_id)) {
                 .raft => {},
                 else => return error.ReadUnavailable,
             };
-            if (!try statementLock(&self.data_raft_mutex, .{ .deadline_ns = deadline_ns, .cancellation = cancellation })) return error.ReadUnavailable;
+            if (!try statementLock(&self.data_raft_mutex, budget)) return error.ReadUnavailable;
             defer self.data_raft_mutex.unlock();
-            if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+            if (budget.nowNs() >= deadline_ns) return error.Timeout;
             const completed = try self.statementBarrierLocked(group_id, cut.proof);
             // Exact Raft position alone cannot detect a local catalog swap
             // while the owner observed the participant.
@@ -40345,7 +40373,7 @@ pub const DataServer = struct {
                 retry = null;
             }
             const evidence: StatementEvidence = if (ordered == .history and ordered.history.permitsMergeDrain()) .history else .decision;
-            const sample = if (stamped) self.prepareStatementWrite(alloc, group, table_name, &fence, descriptor, null, evidence, probe_deadline, fence.admission_cancellation, null) catch |err| {
+            const sample = if (stamped) self.prepareStatementWrite(alloc, group, table_name, &fence, descriptor, null, evidence, self.statementReadBudget(deadline, fence.admission_cancellation), null) catch |err| {
                 if (!retryStatementObservation(err)) return err;
                 retry = err;
                 continue;
@@ -57644,8 +57672,10 @@ pub const DataServer = struct {
                             // not make this background inspection an admitted
                             // structural writer ahead of retained SQL readers.
                             const source = try self.ensureKernelOwnerSource();
+                            const clock = refresh_write_source.catalog.budget(null);
                             const result = try source.reconcileServingCatalogAtRoot(group_id, table.name, .{
-                                .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
+                                .deadline_ns = clock.nowNs() +| 5 * std.time.ns_per_s,
+                                .deadline_io = clock.io,
                                 .cancellation = .fromAtomic(&self.background_jobs_shutdown),
                             });
                             const pending: usize = switch (result.state) {
@@ -75782,7 +75812,7 @@ fn consumerTests() type {
                 .incarnation = @splat(3),
                 .decision = .{ .count = 1, .phase = .aborted, .timestamp = 1 },
                 .retry_cut = 0,
-                .deadline_ns = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs()),
+                .clock = server.statementReadBudget(@import("statement_recovery.zig").operationDeadline(server.dataRaftMonotonicNs()), .fromAtomic(&server.background_jobs_shutdown)),
             };
             job.decision.groups[0] = 7;
             try std.testing.expect(server.data_raft_mutex.tryLock());
@@ -84981,7 +85011,7 @@ fn consumerTests() type {
             // Recovery owns a separate projection for one job. Each
             // delivery must independently reconfirm the metadata identity,
             // even on a cache hit. A changed revision must replace it.
-            var recovery_peers = try DataServer.StatementPeers.forRecovery(&server, "docs", group, platform_time.monotonicNs() +| std.time.ns_per_s, .none);
+            var recovery_peers = try DataServer.StatementPeers.forRecovery(&server, "docs", group, .init(platform_time.monotonicNs() +| std.time.ns_per_s));
             defer recovery_peers.deinit();
             try std.testing.expectEqual(3, point.downloads);
             const checks_before = point.tokens;
@@ -85316,6 +85346,7 @@ fn consumerTests() type {
                 expected: Fence,
                 until: u64,
                 previous: u64 = 0,
+                clock: ?*@import("vopr").vopr_io.VoprIo = null,
 
                 fn fetch(self: *@This(), url: []const u8, table: []const u8, peer: Fence, id: [16]u8, deadline: u64, _: antfly.db.types.CancellationToken) !Probe {
                     try std.testing.expectEqualStrings("docs", table);
@@ -85327,6 +85358,11 @@ fn consumerTests() type {
                     if (self.mode == .denied) return error.RowPolicyDenied;
                     if (self.mode == .stalled and self.calls < self.visited.len) {
                         try std.testing.expect(self.previous < deadline and deadline < self.until);
+                        if (self.clock) |sim| {
+                            const now: u64 = @intCast(sim.monotonic_ns);
+                            try std.testing.expectEqual(now + std.time.ns_per_s, deadline);
+                            sim.monotonic_ns = deadline;
+                        }
                         self.previous = deadline;
                         return error.Timeout;
                     }
@@ -85418,7 +85454,23 @@ fn consumerTests() type {
             try std.testing.expect(vote.phase == .prepared);
             try std.testing.expectEqual(3, reader.calls);
             for (names) |name| try std.testing.expect(std.mem.indexOfScalar(u8, &reader.visited, name) != null);
+            // Let the first two peers use their entire attempt. The third
+            // observes the remaining second on the initiating clock, even
+            // when the local monotonic epoch is unrelated.
+            var sim = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 7 * std.time.ns_per_s });
+            defer sim.deinit();
+            peers.deadline = 10 * std.time.ns_per_s;
+            peers.deadline_io = StatementBudget.initIo(peers.deadline, sim.io()).io;
+            reader = .{ .mode = .stalled, .expected = fence, .until = peers.deadline, .clock = &sim };
+            _ = try peers.readVoters(&roster, 4, .quepaxa, fence, @splat(7), &reader);
+            try std.testing.expectEqual(@as(u64, 9 * std.time.ns_per_s), peers.clock().nowNs());
+            try std.testing.expectEqual(3, reader.calls);
             reader.calls = 0;
+            sim.monotonic_ns = peers.deadline;
+            try std.testing.expectError(error.Timeout, peers.readVoters(&roster, 4, .quepaxa, fence, @splat(7), &reader));
+            try std.testing.expectEqual(0, reader.calls);
+            peers.deadline_io = null;
+            peers.deadline = deadline;
             var stop = std.atomic.Value(bool).init(true);
             peers.cancellation = .fromAtomic(&stop);
             try std.testing.expectError(error.Canceled, peers.readVoters(&roster, 4, .quepaxa, fence, @splat(7), &reader));
@@ -85716,11 +85768,11 @@ fn consumerTests() type {
 
                 fn observe(self: *@This(), peer: antfly.metadata_api.CatalogRouteFence, id: [16]u8) !Probe {
                     const p = self.peers;
-                    const reply = try DataServer.receiveParticipant(self, p.server.write_source.catalog, p.alloc, peer.route.group_id, p.table, id, peer, p.deadline, p.cancellation, .decision);
+                    const reply = try DataServer.receiveParticipant(self, p.server.write_source.catalog, p.alloc, peer.route.group_id, p.table, id, peer, p.clock(), .decision);
                     return reply.participant;
                 }
 
-                fn captureParticipant(self: *@This(), _: std.mem.Allocator, group: u64, _: []const u8, id: [16]u8, _: antfly.metadata_api.CatalogRouteFence, _: u64, _: antfly.db.types.CancellationToken, _: DataServer.StatementEvidence) !Probe {
+                fn captureParticipant(self: *@This(), _: std.mem.Allocator, group: u64, _: []const u8, id: [16]u8, _: antfly.metadata_api.CatalogRouteFence, _: StatementBudget, _: DataServer.StatementEvidence) !Probe {
                     self.attempts += 1;
                     try std.testing.expectEqual(group, @as(u64, id[0]));
                     var vote = self.roster;
@@ -85732,7 +85784,7 @@ fn consumerTests() type {
                     return vote;
                 }
 
-                fn confirmParticipant(self: *@This(), _: u64, vote: Probe, _: u64, _: antfly.db.types.CancellationToken) !DataServer.ParticipantOwner {
+                fn confirmParticipant(self: *@This(), _: u64, vote: Probe, _: StatementBudget) !DataServer.ParticipantOwner {
                     self.confirmations += 1;
                     return .{ .participant = vote, .target = .{ .root = 77 }, .history = .{ .lineage = @splat(1), .incarnation = @splat(2) } };
                 }
