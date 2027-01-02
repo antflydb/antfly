@@ -9502,6 +9502,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn logScaledHeadNormOp(ctx: *anyopaque, request: *const ops.LogScaledHeadNormRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        // No pair program: the caller normalizes each plane on its own.
+        if (request.second_input != null) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         const input = metalTensorOf(request.input) orelse return null;
         const gamma = if (request.gamma) |t| metalTensorOf(t) orelse return null else null;

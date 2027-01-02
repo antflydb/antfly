@@ -1659,6 +1659,30 @@ const Step = struct {
         self.tap += 1;
     }
 
+    /// The query heads normed, and the relative heads normed as
+    /// `[heads * rows, d_rel]`. The two planes share rows, heads and
+    /// position, so they go in one launch where the backend pairs them (each
+    /// plane keeps its own call's bits), as the resident decoder norms them.
+    fn headNorms(self: *Step, q_request: ops.LogScaledHeadNormRequest, r_request: ops.LogScaledHeadNormRequest) !struct { CT, CT } {
+        const rows = q_request.rows;
+        const q_width = q_request.heads * q_request.dim;
+        var pair = q_request;
+        pair.second_input = r_request.input;
+        pair.second_gamma = r_request.gamma;
+        pair.second_dim = r_request.dim;
+        pair.second_clip = r_request.clip;
+        if (try self.cb.logScaledHeadNorm(&pair)) |both| {
+            _ = try self.keep(both);
+            return .{
+                try self.needAt(@src(), try self.cb.elementView(&.{ .tensor = both, .first = 0, .rows = rows, .cols = q_width })),
+                try self.needAt(@src(), try self.cb.elementView(&.{ .tensor = both, .first = @as(usize, rows) * q_width, .rows = r_request.heads * rows, .cols = r_request.dim })),
+            };
+        }
+        const q_norm = try self.needAt(@src(), try self.cb.logScaledHeadNorm(&q_request));
+        const r_norm = try self.needAt(@src(), try self.cb.logScaledHeadNorm(&r_request));
+        return .{ q_norm, try self.needAt(@src(), try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = r_request.heads * rows, .cols = r_request.dim })) };
+    }
+
     fn attention(self: *Step, visit: checkpoint.Visit, ordinal: usize) !CT {
         const text = self.model.text;
         const index = visit.weight_layer;
@@ -1736,9 +1760,9 @@ const Step = struct {
         const v_dynamic = parts[7];
         const log_floor: u32 = if (layer.local) 0 else text.log_scaling_n_floor;
         if (self.lanes.len != 0) return self.attentionLanes(visit, ordinal, layer, log_floor, parts);
-        const q_norm = try self.needAt(@src(), try self.cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = self.rows, .heads = heads, .dim = text.head_dim, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
-        const r_norm = try self.needAt(@src(), try self.cb.logScaledHeadNorm(&.{ .input = r, .gamma = layer.r_scale, .rows = self.rows, .heads = heads, .dim = text.d_rel, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
-        const r_heads = try self.needAt(@src(), try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = heads * self.rows, .cols = text.d_rel }));
+        const q_request: ops.LogScaledHeadNormRequest = .{ .input = q, .gamma = layer.q_scale, .rows = self.rows, .heads = heads, .dim = text.head_dim, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps };
+        const r_request: ops.LogScaledHeadNormRequest = .{ .input = r, .gamma = layer.r_scale, .rows = self.rows, .heads = heads, .dim = text.d_rel, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps };
+        const q_norm, const r_heads = try self.headNorms(q_request, r_request);
         const relative = try self.needAt(@src(), try self.cb.bf16Linear(&.{ .input = r_heads, .weight = layer.relative_basis, .rows = heads * self.rows, .in_width = text.d_rel, .out_width = text.rel_extent, .throughput_rows = self.wide }));
 
         const group_index: usize = @intFromBool(visit.group == .sliding);
@@ -1844,9 +1868,10 @@ const Step = struct {
         for (self.lanes, 0..) |*lane, index| {
             const q = try self.rowsView(parts[0].?, index, 1, q_width);
             const r = try self.rowsView(parts[1].?, index, 1, r_width);
-            const q_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = 1, .heads = heads, .dim = text.head_dim, .position = lane.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
-            const r_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = r, .gamma = layer.r_scale, .rows = 1, .heads = heads, .dim = text.d_rel, .position = lane.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
-            const r_heads = try self.need(try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = heads, .cols = text.d_rel }));
+            const q_norm, const r_heads = try self.headNorms(
+                .{ .input = q, .gamma = layer.q_scale, .rows = 1, .heads = heads, .dim = text.head_dim, .position = lane.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps },
+                .{ .input = r, .gamma = layer.r_scale, .rows = 1, .heads = heads, .dim = text.d_rel, .position = lane.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps },
+            );
             const relative = try self.need(try self.cb.bf16Linear(&.{ .input = r_heads, .weight = layer.relative_basis, .rows = heads, .in_width = text.d_rel, .out_width = text.rel_extent }));
             const pair = lane.seq.planes[group_index][visit.slot];
             const first = lane.position == 0;

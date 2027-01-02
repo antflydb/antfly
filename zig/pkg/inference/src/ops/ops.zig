@@ -1826,6 +1826,16 @@ pub const LogScaledHeadNormRequest = struct {
     /// The lane of a batched decode step whose `position` this is
     /// (`PlanCompute.beginStepLanes`); 0 outside one.
     lane: u2 = 0,
+    /// A second plane over the same rows, heads, position and scaling,
+    /// `second_dim` wide with its own gamma and clip, normalized in the same
+    /// launch where the backend has a pair program (each plane's bits are
+    /// those of its own call). Its outputs follow the first plane's:
+    /// `[rows * heads * dim]` then `[rows * heads * second_dim]`. A backend
+    /// without a pair program declines.
+    second_input: ?CT = null,
+    second_gamma: ?CT = null,
+    second_dim: u32 = 0,
+    second_clip: f32 = 0,
 };
 
 /// `out[i] = rms_norm(table[ids[i]]) * gamma` over BF16 rows of `width`
