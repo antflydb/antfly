@@ -19235,12 +19235,12 @@ test "internal transaction HTTP responses prove not-proposed only before decisio
         try std.testing.expect(response.headers.get(distributed_txn_contract.pre_decision_outcome_header) == null);
     }
 
-    {
-        var request = try httpx.Request.init(std.testing.allocator, .POST, "http://127.0.0.1/internal/txn/prepare");
+    inline for (.{ AntflyApiHandler.InternalTxnPhase.begin, AntflyApiHandler.InternalTxnPhase.prepare }) |phase| {
+        var request = try httpx.Request.init(std.testing.allocator, .POST, "http://127.0.0.1/internal/txn/" ++ @tagName(phase));
         defer request.deinit();
         var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
         defer ctx.deinit();
-        var response = try AntflyApiHandler.internalTxnErrorResponse(&ctx, error.StorageReadTemporarilyUnavailable, .prepare);
+        var response = try AntflyApiHandler.internalTxnErrorResponse(&ctx, error.StorageReadTemporarilyUnavailable, phase);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 503), response.status.code);
         try std.testing.expectEqualStrings("storage read temporarily unavailable", response.body.?);

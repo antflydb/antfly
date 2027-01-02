@@ -1162,6 +1162,9 @@ pub const Operations = struct {
         }) catch |err| switch (distributed_txn.preDecisionCallbackError(err, supports_pre_decision_context)) {
             error.RetainedEffectsFull, error.HistoryFull => return error.RetainedEffectsFull,
             error.OnlineSourcePinPending => return error.TransactionPreDecisionOutcomeUnknown,
+            // A raw storage refusal does not certify non-delivery. Use
+            // the same unmarked 503 as a PREPARE callback failure.
+            error.StorageReadTemporarilyUnavailable => return error.StorageReadTemporarilyUnavailable,
             error.InvalidBatchRequest => return error.InvalidArgument,
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.Canceled, error.Cancelled => return error.Canceled,
@@ -2404,16 +2407,20 @@ fn consumerTests() type {
                 .txn_validator = .{ .ptr = undefined, .validate_fn = Validator.validate },
             };
             const active_deadline = operation.RequestContext{ .deadline_ns = std.math.maxInt(u64) };
-            for ([_]anyerror{ error.Timeout, error.DeadlineExceeded, error.RaftBatchWriteOutcomeUnknown }) |failure| {
+            for ([_]anyerror{ error.Timeout, error.DeadlineExceeded, error.RaftBatchWriteOutcomeUnknown, error.StorageReadTemporarilyUnavailable }) |failure| {
                 context_deadline_source.failure = failure;
-                try std.testing.expectError(error.TransactionPreDecisionOutcomeUnknown, context_deadline_operations.txnBegin(
+                const expected = if (failure == error.StorageReadTemporarilyUnavailable)
+                    error.StorageReadTemporarilyUnavailable
+                else
+                    error.TransactionPreDecisionOutcomeUnknown;
+                try std.testing.expectError(expected, context_deadline_operations.txnBegin(
                     std.testing.allocator,
                     active_deadline,
                     7,
                     "docs",
                     .{ .txn_id = txn_id, .begin_timestamp = 1, .participants = &.{"table2:docs:group:7"} },
                 ));
-                try std.testing.expectError(error.TransactionPreDecisionOutcomeUnknown, context_deadline_operations.txnPrepare(
+                try std.testing.expectError(expected, context_deadline_operations.txnPrepare(
                     std.testing.allocator,
                     active_deadline,
                     7,

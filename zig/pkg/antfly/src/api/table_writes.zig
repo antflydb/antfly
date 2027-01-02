@@ -48384,7 +48384,7 @@ fn implementationTests() type {
             defer source.deinit();
             const writes = source.source();
             const alloc = std.testing.allocator;
-            for ([_]anyerror{ error.TopologyChanged, error.CatalogRoutingSnapshotTimeout }) |err| {
+            for ([_]anyerror{ error.TopologyChanged, error.CatalogRoutingSnapshotTimeout, error.StorageReadTemporarilyUnavailable }) |err| {
                 failure = err;
                 try std.testing.expectError(error.GroupLeaderUnavailable, writes.txnBeginGroupLocalWithPreDecisionContext(alloc, 7, "docs", @splat(1), 1, 2, false, &.{"participant"}, .{ .source_producer = .ordinary }));
                 try std.testing.expectError(err, writes.txnPrepareGroupLocal(alloc, 7, "docs", @splat(1), 2, .{

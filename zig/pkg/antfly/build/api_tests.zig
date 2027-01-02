@@ -1312,7 +1312,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "decision dispatch uses an epoch-bound candidate",
             "retained read client search cohort requires a bound ordered statement envelope",
         },
-        &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator", "pre-decision group admission releases", "statement proposal admission distinguishes retained delivery", "retained read client search cohort ordinary status keeps one deadline" },
+        &[_][]const u8{ "distributed txn acknowledgement windows", "bound source admission only certifies stale catalog rejection before BEGIN", "routed statement abort preserves coordinator", "pre-decision group admission releases", "statement proposal admission distinguishes retained delivery", "retained read client search cohort ordinary status keeps one deadline" },
         &[_][]const u8{
             "participant resolution separates admission from ambiguous delivery",
             "internal transaction operations preserve pre-decision leader unavailability",

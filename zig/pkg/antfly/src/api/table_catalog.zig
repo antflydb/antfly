@@ -2874,13 +2874,16 @@ fn bindDecisionProjection(fence: *metadata_api.CatalogRouteFence, admitted_revis
 }
 
 /// Only a catalog check before dispatch can certify that a fresh BEGIN
-/// created no state. An expired routing snapshot and a stale route both
-/// leave the coordinator free to try another voter within its budget.
+/// created no state. A stale snapshot or a route still waiting for its
+/// statement baseline lets the coordinator try another voter in budget.
 /// A later phase or a failed delivery cannot supply that evidence.
 pub fn catalogAdmissionFailure(is_begin: bool, err: anyerror) anyerror {
     if (!is_begin) return err;
     return switch (err) {
-        error.TopologyChanged, error.CatalogRoutingSnapshotTimeout => error.GroupLeaderUnavailable,
+        error.TopologyChanged,
+        error.CatalogRoutingSnapshotTimeout,
+        error.StorageReadTemporarilyUnavailable,
+        => error.GroupLeaderUnavailable,
         else => err,
     };
 }
