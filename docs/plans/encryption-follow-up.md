@@ -64,7 +64,7 @@ ranges. There is no conversion between replication modes.
 | Raft | 1,041,867 | 462,083 | 1,278,074 | 32,014,531 |
 | QuePaxa | 1,792,801 | 462,083 | 1,278,074 | 37,908,579 |
 
-### Local checks on the current package
+### Earlier package checks before the snapshot handoff
 
 The macOS runs used the CLI and library above. The Linux arm64 runs
 used CLI `72aae98f2902` and library `d1117a9cf499` on native arm64
@@ -121,11 +121,33 @@ for a CLI without explicit disk opt-in. All 22 plan, selection and
 evidence checks passed (`3491319b110f`). This verifies scheduling
 and prerequisites. It does not count as a Linux recovery result.
 
-[The updated runner](https://github.com/antflydb/antfly/commit/c1cf40207ab4bbfa428b87a6f248aaaff3d58781)
-pins 671 inputs (`91e3e795e50a`), including eight public proof fixtures
+[The updated runner](https://github.com/antflydb/antfly/commit/cf5df81f4fcf07834ea275008065f920858e520f)
+pins 671 inputs (`479213035455`), including eight public proof fixtures
 from v0.3.12. Both Macs reproduced this inventory. The packaged release
 requires 151 cases in 14 ordered drills. A 12-drill report cannot
 satisfy the current contract.
+
+The stripped ReleaseFast CLI `ddb375be3164` passed both scopes on macOS
+arm64 with the updated runner. The first ran with an empty executable
+search path. The second used only the system tool directories for
+encrypted APFS. Both runs used local credentials and loopback listeners. The joint replay verified 294 distinct identities.
+
+| Scope | Result | Report SHA-256 prefix |
+| --- | --- | --- |
+| Ordinary storage | All three cases passed in 134.85 s. The catalog accepted its eighth write after restart. The data fleet reached 24 rows, including nine written during voter outages. | `e9479556a687` |
+| Encrypted APFS | The replacement case passed in 192.43 s. All six voters reopened their restored disks. Three more writes brought the total to 27 rows. | `d5e5365ab5a7` |
+
+The first volume run stopped when a live QuePaxa voter atomically
+published its next application checkpoint during a read. The
+[observer](../../scripts/recovery/quepaxa_journals.py) now allows
+up to three reads of this one file. A retry requires a different
+inode on the same device in the original directory. Stopped voters
+keep their original pins. In-place changes, malformed checkpoints,
+cancellation and repeated churn fail the check. The recovery suites
+passed 689 tests (`b57da61983fe`). Three cases skipped without packaged
+binaries and one packaged control was excluded. The separate APFS
+capacity check passed again with the updated disk helper
+(`a4518020ae37`).
 
 The two new scopes passed on macOS CLI `f30633e83de7` with the earlier
 runner at [`9238872a6a`](https://github.com/antflydb/antfly/commit/9238872a6af2895584174b1fa1a58b69c4f9d92a) (`eebe4f9ba252`).
@@ -165,8 +187,11 @@ HTTP 503 after cold restart. The revised fixtures check readiness
 before the last restart's write and the subsequent batches. They keep
 the configured gateway, track visibility through recovery, record
 only the current voter's replay events and never resubmit an uncertain
-batch. These cases and the snapshot change require a fresh
-package run before release.
+batch. All four affected rolling cases passed a targeted rerun
+in 330.99 s (`edd5142b725d`). The relational transfer also passed
+after an APFS remount in 56.79 s (`207de9b6cc0a`). These subsets
+used CLI `f30633e83de7` and the v0.3.12 writer. The full runs and
+managed checkpoint checks still need the new build.
 
 The last direct-pod run on Linux arm64 restored the six voter volumes
 and checked all 48 envelopes (`b1c3ce300cf7`). The disposable cluster
@@ -731,7 +756,7 @@ A separate emulated x86_64 Linux run of the upstream adapter suite
 passed 94 of 109 cases, log `fb615a939d3f`. Six exceeded the upstream
 30-second limit. Nine reported that authentication storage was
 unavailable. The native Mac run passed these cases with their original
-deadlines. The [native arm64 Linux package](#local-checks-on-the-current-package)
+deadlines. The [native arm64 Linux package](#earlier-package-checks-before-the-snapshot-handoff)
 also passed the entire suite. The emulated x86-64 failures remain
 unexplained.
 
@@ -3364,7 +3389,7 @@ and checks retained directory entries on filesystems with coarse clocks.
 A stripped Debug CLI (`28b4c54f604b`) passed all four remote Better Auth
 cases locally on macOS arm64. The Linux CI process exited with SIGABRT.
 The [worker stack comparison](#linux-sql-session-workers) below reproduced
-an abort under emulation. The [native Linux arm64 run](#local-checks-on-the-current-package)
+an abort under emulation. The [native Linux arm64 run](#earlier-package-checks-before-the-snapshot-handoff)
 passed all four remote tests. Native x86-64 still needs a rerun.
 Local encryption tests exclude speech inference. Check CI for current results.
 The Linux media cache and Apple Silicon lake matrix jobs were skipped.
