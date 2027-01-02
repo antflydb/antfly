@@ -9268,9 +9268,85 @@ test "antfly.search pushes node predicates into the search filter" {
     , capture.filter_json orelse return error.TestExpectedEqual);
 }
 
+/// A backend that allocates what it returns from the allocator it is handed,
+/// as a storage-backed one does. The shared fixture returns static values, so
+/// it cannot show a result that outlives the allocation it came from.
+const Owning = struct {
+    fn text(a: std.mem.Allocator, value: []const u8) ![]const u8 {
+        return a.dupe(u8, value);
+    }
+    fn identity(a: std.mem.Allocator, value: v.Identity) !v.Identity {
+        return .{ .table = try text(a, value.table), .key = try text(a, value.key) };
+    }
+    fn entries(a: std.mem.Allocator, input: []const v.Entry) ![]const v.Entry {
+        const out = try a.alloc(v.Entry, input.len);
+        for (input, out) |entry, *slot| slot.* = .{ .name = try text(a, entry.name), .value = if (entry.value == .string) .{ .string = try text(a, entry.value.string) } else entry.value };
+        return out;
+    }
+    fn node(a: std.mem.Allocator, input: *const v.Node) !*const v.Node {
+        const out = try a.create(v.Node);
+        const labels = try a.alloc([]const u8, input.labels.len);
+        for (input.labels, labels) |label, *slot| slot.* = try text(a, label);
+        out.* = .{ .identity = try identity(a, input.identity), .labels = labels, .properties = try entries(a, input.properties) };
+        return out;
+    }
+    fn scan(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, cursor: ?[]const u8, limit: usize) !b.Page(*const v.Node) {
+        var page = try Fixture.scan(ptr, a, table, cursor, limit);
+        const items = try a.alloc(*const v.Node, page.items.len);
+        for (page.items, items) |item, *slot| slot.* = try node(a, item);
+        page.items = items;
+        return page;
+    }
+    fn get(ptr: *anyopaque, a: std.mem.Allocator, key: v.Identity) !?*const v.Node {
+        const found = (try Fixture.get(ptr, a, key)) orelse return null;
+        return try node(a, found);
+    }
+    fn expand(ptr: *anyopaque, a: std.mem.Allocator, mapping: catalog.Relationship, key: v.Identity, direction: c.ast.Direction, after: ?[]const u8, limit: usize) !b.Page(*const v.Relationship) {
+        var page = try Fixture.expand(ptr, a, mapping, key, direction, after, limit);
+        const items = try a.alloc(*const v.Relationship, page.items.len);
+        for (page.items, items) |item, *slot| {
+            const out = try a.create(v.Relationship);
+            out.* = item.*;
+            out.identity = try identity(a, item.identity);
+            out.index = try text(a, item.index);
+            out.type = try text(a, item.type);
+            out.source = try identity(a, item.source);
+            out.target = try identity(a, item.target);
+            out.properties = try entries(a, item.properties);
+            slot.* = out;
+        }
+        page.items = items;
+        return page;
+    }
+};
+
 test "a node returned by one subquery can be imported by the next" {
-    try check("MATCH (a:Document {id:'a'}) CALL { WITH a MATCH (a)-[:CITES]->(b:Document) RETURN DISTINCT b } CALL { WITH b MATCH (b)-[:CITES]->(d:Document) RETURN DISTINCT d } RETURN count(*)>=0", "[[true]]");
-    try check("MATCH (a:Document) CALL { WITH a MATCH (a)-[:CITES]->(b:Document) RETURN DISTINCT b } CALL { WITH b MATCH (b)-[:CITES]->(d:Document) RETURN DISTINCT d } RETURN count(*)>=0", "[[true]]");
+    for ([_][]const u8{
+        "MATCH (a:Document {id:'a'}) CALL { WITH a MATCH (a)-[:CITES]->(b:Document) RETURN DISTINCT b } CALL { WITH b MATCH (b)-[:CITES]->(d:Document) RETURN DISTINCT d } RETURN a.id, b.id, d.id ORDER BY d.id",
+        "MATCH (a:Document) CALL { WITH a MATCH (a)-[:CITES]->(b:Document) RETURN DISTINCT b } CALL { WITH b MATCH (b)-[:CITES]->(d:Document) RETURN DISTINCT d } RETURN a.id, b.id, d.id ORDER BY a.id, b.id, d.id",
+        "MATCH (a:Document) CALL { WITH a MATCH (e:Document)-[:CITES]->(a) MATCH (e)-[:CITES]->(b) RETURN DISTINCT b } CALL { WITH b MATCH (e:Document)-[:CITES]->(b) MATCH (e)-[:CITES]->(d) RETURN DISTINCT d } RETURN a.id, d.id ORDER BY a.id, d.id LIMIT 4",
+    }) |statement| {
+        var rows: [2][]const u8 = undefined;
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        for (&rows, 0..) |*out, at| {
+            var diagnostic: c.Diagnostic = .{};
+            var compiled = try c.compile(std.testing.allocator, statement, .{}, &diagnostic);
+            defer compiled.deinit();
+            var fixture: Fixture = .{};
+            var callbacks = fixture.backend().vtable.*;
+            if (at == 1) {
+                callbacks.scan = Owning.scan;
+                callbacks.get = Owning.get;
+                callbacks.expand = Owning.expand;
+            }
+            var result = try runtime.execute(std.testing.allocator, .{ .ptr = &fixture, .vtable = &callbacks }, graph, &compiled, &.{}, .{});
+            defer result.deinit();
+            out.* = try std.json.Stringify.valueAlloc(arena.allocator(), result.rows, .{});
+        }
+        try std.testing.expect(!std.mem.eql(u8, rows[0], "[]"));
+        try std.testing.expectEqualStrings(rows[0], rows[1]);
+    }
 }
 
 test "statements over rule-derived predicates return what the stored patterns return" {

@@ -698,10 +698,15 @@ What shipped:
 - **Use in statements.** `POST /graphs/{graphName}/query` takes `rules`. The
   statement may then write a derived binary predicate as a relationship type
   and a derived unary predicate as a label. `lib/cypher/rule_expansion.zig`
-  removes each use from its `MATCH` and adds a condition on the nodes it
-  joined: one `EXISTS` subquery per derivation, over stored labels and
-  relationships only. Binding, authorization and execution never see a
-  derived name.
+  removes each use from its `MATCH` and replaces it according to what the
+  statement has already matched. With both nodes matched it adds a condition,
+  one `EXISTS` subquery per derivation. With one node matched it adds a
+  `CALL` subquery that starts from that node and produces the other. With
+  neither it adds a `CALL` subquery that produces every fact of the
+  predicate. A node counts as matched when an earlier clause bound it, or
+  when inline properties or an equality in `WHERE` pin it. All three forms
+  read stored labels and relationships only. Binding, authorization and
+  execution never see a derived name.
 - **Set semantics.** A derived fact holds once for the same nodes, however
   many derivations it has, so counts over a derived relationship count facts.
 - **Refusals.** A derived relationship takes no variable, properties or
@@ -714,11 +719,12 @@ What shipped:
   followed by the rule text. A use the engine cannot expand returns to the
   model as repair feedback. Rules the graph does not admit fail the request.
 
-Cost to know about: the two endpoints of a derived relationship are matched
-independently and then tested, so a statement whose endpoints are otherwise
-unconstrained examines every pair of nodes. It stops at the statement's
-budgets instead of running unbounded. Constraining either endpoint with a
-stored relationship or a property avoids it.
+Cost to know about: a derived relationship costs what its rules cost over the
+facts they read. From a pinned node that is the facts around the node. With
+nothing pinned it is every fact of the predicate, once. The patterns of a rule
+body are written so that each starts from a node already matched. An
+undirected use, and a use from a node to itself, are tested on nodes matched
+beforehand and so still scale with the nodes they are tested on.
 
 Where it differs from the design in this document:
 
