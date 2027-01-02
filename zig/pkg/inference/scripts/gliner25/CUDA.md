@@ -227,7 +227,8 @@ checks cancellation, output-limit failure and retry using real session owners.
 full optimizer updates plus exact partial resume/export, with larger explicit
 memory ceilings. Allow several GiB of temporary checkpoint disk space.
 
-Training job JSON accepts `"execution": "resident_cuda"`. All existing training
+Training job JSON accepts `"execution": "resident_cuda"`; each step runs on a
+plan over the CUDA backend (`planned_cuda` is the same). All existing training
 modes and export/checkpoint machinery are shared. CUDA snapshots copy logical
 tensor bytes independently of allocation-pool capacity; reshape retains immutable
 storage. Strict resident AdamW clears the new epoch's accumulation buffers while
