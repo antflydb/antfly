@@ -115,26 +115,42 @@ fn promptIds(buffer: []u32) void {
     for (buffer, 0..) |*id, i| id.* = @intCast(100 + (i * 7919) % 150_000);
 }
 
-/// Total variation between the softmax distributions of two logit rows.
+/// Total variation between the softmax distributions of two logit rows
+/// over the reference's 20 most likely tokens, as the image tests measure
+/// against vLLM: far in the tail, logits differ between schedules without
+/// moving probability.
 fn totalVariation(reference: []const f32, candidate: []const f32) f64 {
-    var sums: [2]f64 = .{ 0, 0 };
     var maxima: [2]f32 = .{ -std.math.inf(f32), -std.math.inf(f32) };
     for (reference, candidate) |a, b| {
         maxima[0] = @max(maxima[0], a);
         maxima[1] = @max(maxima[1], b);
     }
+    var sums: [2]f64 = .{ 0, 0 };
     for (reference, candidate) |a, b| {
         sums[0] += @exp(@as(f64, a - maxima[0]));
         sums[1] += @exp(@as(f64, b - maxima[1]));
     }
+    var top: [20]usize = undefined;
+    var count: usize = 0;
+    for (reference, 0..) |value, i| {
+        var at = count;
+        if (count == top.len) {
+            if (value <= reference[top[top.len - 1]]) continue;
+            at = top.len - 1;
+        }
+        while (at > 0 and reference[top[at - 1]] < value) : (at -= 1) top[at] = top[at - 1];
+        top[at] = i;
+        if (count < top.len) count += 1;
+    }
     var total: f64 = 0;
-    for (reference, candidate) |a, b| total += @abs(@exp(@as(f64, a - maxima[0])) / sums[0] - @exp(@as(f64, b - maxima[1])) / sums[1]);
+    for (top[0..count]) |i| total += @abs(@exp(@as(f64, reference[i] - maxima[0])) / sums[0] - @exp(@as(f64, candidate[i] - maxima[1])) / sums[1]);
     return total / 2;
 }
 
 /// `expectAgreement`, except that a different winner also passes where the
-/// two distributions are within `max_variation` of each other: the winner of
-/// a nearly flat distribution is not a prediction either engine makes.
+/// two distributions are within `max_variation` of each other over the
+/// reference's top 20: the winner of a nearly flat distribution is not a
+/// prediction either engine makes.
 fn expectDistributionAgreement(label: []const u8, reference: []const f32, candidate: []const f32, vocab: usize, bound: f32, max_variation: f64) !void {
     const result = Comparison.of(reference, candidate, vocab);
     const variation = totalVariation(reference[0..vocab], candidate[0..vocab]);
@@ -401,7 +417,7 @@ test "Inkling 2 ops wide appends past the local window agree with narrower ones"
     // vLLM itself ranks 157 over 220 by 0.24 nats under its default schedule
     // and by 0.33 under 256-token chunks. A different winner is accepted where
     // the two distributions are as close as vLLM's schedules are to each
-    // other on these ids (total variation up to 0.037 over its top 20).
+    // other on these ids (total variation over the top 20 up to 0.037).
     try expectDistributionAgreement("650-row against 100-row appends at 1,300 rows", results[1][0], results[0][0], vocab, 4, 0.02);
     for (1..suffix.len + 1) |i| try expectDistributionAgreement("step after 1,300 appended rows", results[1][i], results[0][i], vocab, 4, 0.02);
 }
