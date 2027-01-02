@@ -7327,7 +7327,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const producer_recovery_tests = b.addTest(.{
         .name = "producer-recovery-tests",
         .root_module = db_test_mod,
-        .filters = &.{ "db pending producer replay", "db replay retires deleted parent", "db writer open resumes generated enrichment replay from journal" },
+        .filters = &.{ "db pending producer replay", "db replay retires deleted parent", "db writer open resumes generated enrichment replay from journal", "content aware OCR reopens sealed recovery", "content aware OCR replay verifies terminal PDF", "document preparation enforces execution bytes", "incomplete PDF resume requires a complete terminal", "document extraction generated OCR batch fallback" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-producer-recovery-test", "Verify pending producer recovery preserves publication debt and retires deleted inputs")
