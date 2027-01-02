@@ -550,8 +550,13 @@ winner, even after a replacement changes the source and text.
 Each field scorer can hold one compatible pair of references to native
 statement cuts. Another field can advance with the same primary while
 this scorer is behind. The two fields need no shared replay barrier.
-Replay can publish the requested pair when either side finishes. Admission
-checks each binding, revision, identity and freshness bound again.
+Replay can publish the requested pair when either side finishes. Keep
+previously used pairs current even when there are no reads. At every 64th
+journal revision the two workers can reserve that same revision in their
+existing pending slots. A relative interval since each worker’s last
+publication would let workers that advanced separately stay out of phase.
+The interval is a scheduling hint. Admission checks each binding,
+revision, identity and freshness bound again.
 Expiration, storage pressure and retirement release catalog references.
 A statement that already acquired its readers keeps them until release.
 A shadow index takes a fresh instance ID from the serving catalog at

@@ -2232,7 +2232,8 @@ pub const IndexManager = struct {
                 while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
                 defer self.cut_mutex.unlock();
                 if (identity == null) if (self.cut) |cut| {
-                    if (std.meta.eql(cut.binding, binding) and revision -| cut.revision <= max_text_cut_lag) return;
+                    if (std.meta.eql(cut.binding, binding) and
+                        (cut.revision >= revision or (revision - cut.revision <= max_text_cut_lag and !self.wantsScopeCut(revision)))) return;
                 };
                 if (self.pending_cut) |existing| if (coalesces(existing, binding, revision, applied)) return;
                 break :blk self.replay_read_epoch;
@@ -2351,6 +2352,21 @@ pub const IndexManager = struct {
             primary.scope_requested.store(revision, .release);
         }
 
+        // Sample a common journal boundary even when neither field has
+        // been queried recently. Counting from each index's last cut would
+        // keep readers that last advanced separately permanently out of phase.
+        pub fn wantsScopeCut(self: *const TextIndex, revision: u64) bool {
+            const requested = self.scope_requested.load(.acquire);
+            return requested != 0 and (revision == requested or revision % text_cut_interval == 0);
+        }
+
+        pub fn canSeedCut(self: *const TextIndex, revision: u64) bool {
+            if (self.isPrivacyProjection()) return false;
+            if (self.coversPrimaryDocuments()) return true;
+            return self.scope_primary.load(.acquire) != 0 and self.wantsScopeCut(revision) and
+                self.chunk_name == null and self.source_artifact_names.len == 0;
+        }
+
         pub fn acquireScopedCuts(self: *TextIndex, primary_id: u64) ?[2]*TextCut {
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             defer self.cut_mutex.unlock();
@@ -2383,6 +2399,9 @@ pub const IndexManager = struct {
         }
 
         fn retireScopeFor(self: *TextIndex, primary_id: u64) void {
+            // Called under exclusive catalog ownership. Stop sampling a
+            // detached partner even if its last pair has already expired.
+            if (self.scope_primary.load(.acquire) == primary_id) self.scope_primary.store(0, .release);
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             const pair = self.scoped;
             const drop = pair != null and pair.?.primary.binding.instance == primary_id;
@@ -7413,6 +7432,7 @@ pub const IndexManager = struct {
     // Bound inactive cuts as the journal advances, including indexes whose
     // replay has stopped. Existing readers own independent pins.
     pub const max_text_cut_lag = types.max_statement_lag;
+    pub const text_cut_interval = 64;
     // The caller holds catalog and analysis admission. Both selecting
     // replay input and reserving a primary must bind the identical recipe.
     fn primaryTextBinding(self: *IndexManager, store: *docstore_mod.DocStore, entry: *TextIndex) ?TextCut.Binding {
@@ -7447,7 +7467,7 @@ pub const IndexManager = struct {
             }
             if (entry.backfill_active.load(.acquire) != 0 or !entry.analysis_mutex.tryLockShared()) continue;
             defer entry.unlockAnalysisShared();
-            if (!entry.coversPrimaryDocuments() or entry.isPrivacyProjection()) continue;
+            if (!entry.canSeedCut(revision)) continue;
             const binding = self.primaryTextBinding(store, entry) orelse continue;
             entry.requestCut(self.alloc, store, binding, revision, null, 0);
         }
@@ -7523,10 +7543,10 @@ pub const IndexManager = struct {
     // form an edge, not a connected component of every field using that
     // primary. The catalog lease protects the entries during this walk.
     pub fn refreshScopedCuts(self: *IndexManager, entry: *TextIndex, revision: u64) void {
-        if (revision == 0 or entry.scope_requested.load(.acquire) != revision or self.textCutPressure()) return;
+        if (revision == 0 or !entry.wantsScopeCut(revision) or self.textCutPressure()) return;
         const parent_id = entry.scope_primary.load(.acquire);
         for (self.text_indexes.items) |*other| {
-            if (other == entry or other.scope_requested.load(.acquire) != revision) continue;
+            if (other == entry or !other.wantsScopeCut(revision)) continue;
             if (other.instance_id == parent_id) entry.rememberScope(other, revision);
             if (other.scope_primary.load(.acquire) == entry.instance_id) other.rememberScope(entry, revision);
         }
@@ -7711,7 +7731,7 @@ pub const IndexManager = struct {
         // only, so in-flight statements can finish on their pinned cuts.
         const pressured = self.textCutPressure();
         const swept = self.text_cut_sweep.load(.acquire);
-        if ((!pressured and sequence -| swept < 64) or !self.catalog_mutex.tryLockShared()) return;
+        if ((!pressured and sequence -| swept < text_cut_interval) or !self.catalog_mutex.tryLockShared()) return;
         defer self.catalog_mutex.unlockShared();
         self.text_cut_sweep.store(sequence, .release);
         const threshold: ?u64 = if (pressured) null else sequence -| max_text_cut_lag;

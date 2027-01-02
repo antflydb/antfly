@@ -6745,7 +6745,7 @@ pub const DB = struct {
         const manager = ctx.index_manager;
         const registry = manager.schema_registry orelse return;
         if (revision == 0 or ctx.projection_only or ctx.relational_base_rows or entry.backfill_active.load(.acquire) != 0 or
-            !entry.coversPrimaryDocuments() or entry.isPrivacyProjection()) return;
+            !entry.canSeedCut(revision)) return;
         if (!entry.apply_mutex.tryLock()) return;
         defer entry.apply_mutex.unlock();
         if (!entry.analysis_mutex.tryLockShared()) return;
@@ -6761,8 +6761,8 @@ pub const DB = struct {
         // A requested intermediate boundary takes precedence over sampling.
         if (entry.acquireCut()) |cut| {
             defer cut.release();
-            if (std.meta.eql(binding, cut.binding) and revision -| cut.revision < 64 and
-                entry.text_requested.load(.acquire) != revision and entry.scope_requested.load(.acquire) != revision) return;
+            if (std.meta.eql(binding, cut.binding) and revision -| cut.revision < index_manager_mod.IndexManager.text_cut_interval and
+                entry.text_requested.load(.acquire) != revision and !entry.wantsScopeCut(revision)) return;
         }
         if (manager.textCutPressure()) return;
         var primary = try ctx.store.beginReadTxn();
@@ -167109,6 +167109,73 @@ fn checkDeferredScopeBatches(comptime lite: bool) !void {
     try t.expectEqual(64, next.hits.len);
     try t.expect(try db.deleteIndex("primary"));
     try t.expect(db.core.textIndexEntry("rank").?.acquireScopedCuts(primary_id) == null);
+}
+
+test "published text query pins the routed primary scope across idle replay and later lag on LSM" {
+    try checkIdleScopedReplay(false);
+}
+
+test "published text query pins the routed primary scope across idle replay and later lag on Lite" {
+    try checkIdleScopedReplay(true);
+}
+
+fn checkIdleScopedReplay(comptime lite: bool) !void {
+    const t = std.testing;
+    const a = t.allocator;
+    const contract = @import("../../api/query_contract.zig");
+    var tmp = try TestDirectory.init(if (lite) "scoped-idle.aflite" else "scoped-idle");
+    defer tmp.cleanup();
+    const path = tmp.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = t.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false } };
+    if (lite) try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(a, path, opts);
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "rank", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "visible", .value = "{\"source_id\":\"team\",\"body\":\"needle\"}" },
+        .{ .key = "other", .value = "{\"source_id\":\"other\",\"body\":\"needle\"}" },
+    } });
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"rank","full_text_search":{"query":"needle"},"filter_query":{"term":{"path":"/source_id","value":"team"}},"consistency":{"mode":"published"}}
+    );
+    defer parsed.deinit(a);
+    var req = parsed.req;
+    req.index_name = "primary";
+    req.primary_text_index_name = "primary";
+    {
+        var first = try db.search(a, req);
+        defer first.deinit();
+        try t.expectEqual(@as(?u64, 1), first.read_revision);
+    }
+    // No queries while this source is quiet. Updates to other sources
+    // still age out the original cut. They must also advance the pair.
+    const idle_end = types.max_statement_lag + 2;
+    for (2..idle_end + 1) |revision| {
+        var buf: [128]u8 = undefined;
+        const value = try std.fmt.bufPrint(&buf, "{{\"source_id\":\"other\",\"body\":\"needle {d}\"}}", .{revision});
+        try db.batch(.{ .sync_level = .full_index, .writes = &.{.{ .key = "other", .value = value }} });
+    }
+    try t.expect(try db.executor.pauseWorker("primary"));
+    defer db.executor.resumeWorker("primary");
+    try db.batch(.{ .sync_level = .write, .writes = &.{
+        .{ .key = "visible", .value = "{\"source_id\":\"other\",\"body\":\"changed\"}" },
+    } });
+    try db.executor.waitForIndexes(idle_end + 1, &.{"rank"});
+    var pinned = try db.captureRankedStatement(a, req, null);
+    defer pinned.deinit();
+    try t.expect(pinned.reader.revision <= idle_end);
+    try t.expect(idle_end + 1 - pinned.reader.revision <= types.max_statement_lag);
+    var result = try db.search(a, req);
+    defer result.deinit();
+    try t.expectEqual(@as(?u64, idle_end + 1), result.target_revision);
+    try t.expectEqual(1, result.hits.len);
+    try t.expectEqualStrings("visible", result.hits[0].id);
 }
 
 test "published text query pins the routed primary scope across live replacement" {

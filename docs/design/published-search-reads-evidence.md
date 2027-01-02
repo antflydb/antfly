@@ -46,6 +46,11 @@ Review of `4a3d35adfe` and the follow-up exposed these cases.
   field's last common revision. Pause each worker in turn. Require the
   current pair from the second field and the prior pair from the first.
   Verify that replay publishes the requested pair before another query.
+- A field pair could expire while other sources wrote to the same table.
+  After 1,025 unrelated replacements with no reads, the first query with
+  the document worker paused failed with `IndexRebuilding`. Keep a common
+  sampling boundary for both workers. The test exercises single-attempt
+  capture and ordinary search while the document worker remains paused.
 - A predicate on an absent field failed when the paired document reader
   lost its complete coverage flag. Test both inclusion and exclusion on
   the retained revision.
@@ -67,6 +72,13 @@ Review of `4a3d35adfe` and the follow-up exposed these cases.
   incarnation and produced HTTP 422. Exercise the alias on the wire and
   verify the receipt against the physical target. A worker still rejects
   an incomplete pair or either stale incarnation.
+- The stored-row evaluator classified an unknown predicate as a malformed
+  argument. The retained-writer test caught the change in error semantics.
+  Unsupported operators must fail with HTTP 422 even under a negation or
+  Boolean expression. Invalid arguments to recognized operators and
+  ambiguous expressions must fail with HTTP 400. Neither error may return
+  hits. The public matrix checks physical and alias routes with default
+  and explicit published reads.
 
 The delayed projection fixture uses 65 winners in reverse order on both
 Lite and LSM. Change the row on the second page and retire the original
@@ -126,6 +138,40 @@ release does not pair a retained text reader with a historical document
 transaction. The older Lake visibility setting cannot serve as a ranked
 search receipt.
 
+### Scoped scoring comparison
+
+The comparison held the base at `e0ee416b67`. It used the original PR
+`4a3d35adfe` and the reviewed scoring changes at `a2694e7a52`, before
+merging the later OCR work and adding idle replay sampling. Both servers
+used the same stripped Darwin arm64 Debug configuration with local
+inference disabled. Run one loopback server at a time. For each case run
+the original and revised servers in order and then in reverse order.
+Warm up each one with eight requests and time 200 more. The table reports
+the mean of the two process CPU costs per query and the midpoint of the
+two per-run p99 wall times in milliseconds. The host was also compiling
+unrelated projects. These are diagnostic measurements.
+
+| Storage | Rows | Hits | Original CPU | Revised CPU | Original p99 | Revised p99 |
+|---|---:|---:|---:|---:|---:|---:|
+| LSM | 128 | 10 | 3.63 | 3.63 | 6.29 | 6.85 |
+| LSM | 6,616 | 10 | 5.20 | 5.50 | 6.93 | 8.05 |
+| LSM, common term | 6,616 | 65 | 9.98 | 10.55 | 11.61 | 14.27 |
+| Lite | 6,616 | 10 | 5.85 | 5.70 | 8.31 | 8.51 |
+
+Insert rows in batches of 256 with full indexing. Select a named index
+over `content.text`, search for `scopeprobe`, filter by both `source_id`
+and `doc_type`, and request one direct snippet per parent. Put matching
+rows at alternating keys within the first twice the hit count. For the
+common-term case, put the same term three times in every other source's
+row. Check every identity, snippet, revision and freshness response.
+
+The original used out-of-scope corpus counts. The revised scorer computes
+statistics over the selected rows. The larger local cases cost about
+0.30 and 0.58 ms more CPU per page in this sample. A separate profiled
+run with 6,596 permitted rows and ten hits used 11.64 and 11.48 ms of
+CPU respectively over 500 requests. Do not treat these standalone numbers
+as distributed release qualification.
+
 Reproduce the deterministic admission tests and the local HTTP check
 from `zig/` with the pinned toolchain. The release ladder also runs these
 cases. The loopback workloads above are separate from that ladder.
@@ -138,6 +184,10 @@ python3 tools/run_bounded_zig_build.py -- build antfly-query-capture-test \
   -Dtest-filter="native text stats fallback" \
   -Dlocal-inference=false -Dstrip=true -j1
 python3 tools/run_bounded_zig_build.py -- build search-performance-test \
+  -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build antfly-storage-db-text-query-test \
+  -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build graph-admission-test \
   -Dlocal-inference=false -Dstrip=true -j1
 python3 tools/run_bounded_zig_build.py -- build antfly-api-ranked-cohort-test \
   -Dlocal-inference=false -Dstrip=true -j1

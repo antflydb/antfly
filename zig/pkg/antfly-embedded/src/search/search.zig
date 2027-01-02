@@ -1255,15 +1255,10 @@ fn executeFilterQuery(
     return buildResult(alloc, snap, hits, collector.total_count, .exact, bounded);
 }
 
-/// Exact positional verification plus bounded Tantivy-compatible phrase BM25
-/// top-k. Phrase frequency is the number of positional matches and phrase IDF
-/// is the sum of every constituent term's IDF (including repeated terms).
-// Exact phrases use positional frequency, with IDF summed once per
-// position, even when the same word is repeated. The stream binder
-// represents these positions as singleton groups. Never mix statistics
-// from two corpora or assign a score to a filter-only multi-phrase.
 const PhraseWeights = struct { idf: f32, average: f32 };
 
+// The Boolean binder represents exact positions as singleton groups.
+// Use one corpus for all positions. Alternative groups are filter-only.
 fn exactPhraseWeights(
     overrides: []const distributed_stats_mod.TextFieldStats,
     field: []const u8,
@@ -1283,6 +1278,9 @@ fn exactPhraseWeights(
     return null;
 }
 
+/// Exact positional verification plus bounded Tantivy-compatible phrase BM25
+/// top-k. Phrase frequency is the number of positional matches and phrase IDF
+/// is the sum of every constituent term's IDF (including repeated terms).
 fn executeScoredPhraseFilter(
     alloc: Allocator,
     snap: *const index_mod.IndexSnapshot,

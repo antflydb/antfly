@@ -180,6 +180,8 @@ if [[ "$stage" == release ]]; then
         "published text query pins public source projection across worker transport"
         "published text query pins the routed primary scope across deferred batches on Lite"
         "published text query pins the routed primary scope across deferred batches on LSM"
+        "published text query pins the routed primary scope across idle replay and later lag on Lite"
+        "published text query pins the routed primary scope across idle replay and later lag on LSM"
         "published text query pins the routed primary scope across live replacement"
         "published text query pins the routed primary scope for scoring statistics"
         "published text query pins the routed primary scope for deferred key filters"
