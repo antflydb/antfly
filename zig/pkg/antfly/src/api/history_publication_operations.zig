@@ -61,25 +61,48 @@ pub const ErrorResponse = struct {
         } };
     }
 };
-/// Owns the combined cancellation borrow for one synchronous read. Normalize
-/// both original clocks once and count validation work against the same budget.
+/// Own the combined cancellation borrow and the earlier cutoff for a
+/// synchronous history call. Translate only when the clocks differ.
 pub const Scope = struct {
+    const Clock = local.api_routing_budget.RoutingBudget;
     base: operation.RequestContext,
     first: @import("antfly_cancellation").CancellationToken,
     second: @import("antfly_cancellation").CancellationToken,
-    deadline_ns: u64,
+
+    pub fn bounded(original: operation.RequestContext, clock: Clock) !operation.RequestContext {
+        if (clock.io) |borrow| _ = borrow.receive() catch return error.Internal;
+        const limit = clock.nowNs() +| 5 * std.time.ns_per_s;
+        try original.ensureActive();
+        var result = original;
+        result.deadline_ns = @min(limit, clock.deadlineFrom(.{
+            .deadline_ns = original.deadline_ns,
+            .io = original.deadline_io,
+        }) orelse limit);
+        result.deadline_io = clock.io;
+        try result.ensureDeadlineActive();
+        return result;
+    }
+
     pub fn init(fence: metadata.CatalogRouteFence, original: operation.RequestContext) !Scope {
-        const started = @import("antfly_platform").time.monotonicNs();
-        const base = try original.platformDeadline();
-        const route = try (operation.RequestContext{ .deadline_ns = fence.admission_deadline_ns, .deadline_io = fence.admission_deadline_io, .cancellation = fence.admission_cancellation }).platformDeadline();
-        const deadline = @min(@min(base.deadline_ns orelse std.math.maxInt(u64), route.deadline_ns orelse std.math.maxInt(u64)), started +| 5 * std.time.ns_per_s);
-        if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.DeadlineExceeded;
-        return .{ .base = base, .first = base.cancellation, .second = if (std.meta.eql(base.cancellation, route.cancellation)) .none else route.cancellation, .deadline_ns = deadline };
+        const clock: Clock = .{ .io = original.deadline_io orelse fence.admission_deadline_io };
+        var base = try bounded(original, clock);
+        const route = operation.RequestContext{
+            .deadline_ns = fence.admission_deadline_ns,
+            .deadline_io = fence.admission_deadline_io,
+            .cancellation = fence.admission_cancellation,
+        };
+        try route.ensureActive();
+        if (clock.deadlineFrom(.{ .deadline_ns = route.deadline_ns, .io = route.deadline_io })) |deadline|
+            base.deadline_ns = @min(base.deadline_ns.?, deadline);
+        try base.ensureDeadlineActive();
+        return .{
+            .base = base,
+            .first = base.cancellation,
+            .second = if (std.meta.eql(base.cancellation, route.cancellation)) .none else route.cancellation,
+        };
     }
     pub fn context(self: *Scope) operation.RequestContext {
         var result = self.base;
-        result.deadline_ns = self.deadline_ns;
-        result.deadline_io = null;
         result.cancellation = .{ .ptr = self, .check_fn = check, .is_cancelled_fn = cancelled };
         return result;
     }
@@ -87,7 +110,7 @@ pub const Scope = struct {
         const self: *const Scope = @ptrCast(@alignCast(ptr));
         try self.first.check();
         try self.second.check();
-        if (@import("antfly_platform").time.monotonicNs() >= self.deadline_ns) return error.DeadlineExceeded;
+        try self.base.ensureDeadlineActive();
     }
     fn cancelled(ptr: *const anyopaque) bool {
         const self: *const Scope = @ptrCast(@alignCast(ptr));
@@ -198,6 +221,51 @@ test "history publication ingress binds receipts and withholds forged or cancell
     try std.testing.expectError(error.InvalidHistoryAdmission, decode(a, "{}", namespace));
     const oversized: [max_bytes + 1]u8 = @splat(' ');
     try std.testing.expectError(error.InvalidHistoryAdmission, decode(a, &oversized, namespace));
+}
+
+test "history publication ingress shares one clock across nested checks and the forwarded timeout" {
+    const Fake = struct {
+        fn now(ptr: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const time: *const u64 = @ptrCast(@alignCast(ptr.?));
+            return .{ .nanoseconds = time.* };
+        }
+    };
+    var owner_now: u64 = 17;
+    var route_now: u64 = 80 * std.time.ns_per_s;
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Fake.now;
+    const owner_io = std.Io{ .userdata = &owner_now, .vtable = &vtable };
+    const route_io = std.Io{ .userdata = &route_now, .vtable = &vtable };
+    const Clock = local.api_routing_budget.RoutingBudget;
+    const owner_clock = Clock.initIo(null, owner_io);
+    const original = try Scope.bounded(.{}, owner_clock);
+    try std.testing.expectEqual(owner_now + 5 * std.time.ns_per_s, original.deadline_ns.?);
+    try std.testing.expectEqual(5000, (try original.remainingTimeoutMs()).?);
+    var fence: metadata.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .catalog_revision = 1,
+        .table_id = 7,
+        .topology_epoch = 1,
+        .route = .{ .group_id = 17, .range_id = 19, .identity_namespace = .{ .table_id = 7, .shard_id = 17, .range_id = 19 } },
+        .admission_deadline_ns = route_now + 2 * std.time.ns_per_ms + 5,
+        .admission_deadline_io = Clock.initIo(null, route_io).io,
+    };
+    var outer = try Scope.init(fence, original);
+    const before = outer.context();
+    try std.testing.expectEqual(owner_now + 2 * std.time.ns_per_ms + 5, before.deadline_ns.?);
+    try std.testing.expectEqual(3, (try before.remainingTimeoutMs()).?);
+
+    // A later routing budget must not restart the original timeout.
+    fence.admission_deadline_ns = route_now + 30 * std.time.ns_per_s;
+    owner_now += 2 * std.time.ns_per_ms;
+    var nested = try Scope.init(fence, before);
+    const forwarded = nested.context();
+    try std.testing.expectEqual(before.deadline_ns, forwarded.deadline_ns);
+    try std.testing.expectEqual(1, (try forwarded.remainingTimeoutMs()).?);
+    owner_now += 5;
+    try std.testing.expectError(error.DeadlineExceeded, forwarded.remainingTimeoutMs());
+    try std.testing.expectError(error.DeadlineExceeded, forwarded.cancellation.check());
+    try std.testing.expectError(error.DeadlineExceeded, Scope.init(fence, before));
 }
 
 test "history publication ingress preserves both original budget and fallible route scope" {

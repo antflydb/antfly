@@ -93,6 +93,17 @@ pub const Coordinator = struct {
     recovery: @import("completion_recovery.zig").Recovery,
     policy_controls: ?HistoryControls.Port = null,
 
+    // Bound all participants on the owner executor's clock before issuing
+    // parallel reads. Crossing the platform clock on each hop introduces
+    // different deadlines for participants in the same admission wave.
+    fn boundedRequest(self: Coordinator, original: Context) !Context {
+        const clock = if (self.owner_io) |io|
+            catalog_api.RoutingBudget.initIo(null, io)
+        else
+            self.recovery.catalog.budget(null);
+        return HistoryOwners.Scope.bounded(original, clock);
+    }
+
     /// Null means no participant currently supports retained history. When a
     /// qualifying participant already retains history, an ordered policy
     /// installation can qualify the remaining roots before any BEGIN. The
@@ -103,9 +114,7 @@ pub const Coordinator = struct {
 
     fn prepareProfiled(self: Coordinator, a: A, transaction_id: [16]u8, begin_timestamp: u64, inputs: []const Input, original: Context, clocks: ?*HistoryPreflight) !?Prepared {
         if (inputs.len == 0) return null;
-        var context = try original.platformDeadline();
-        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s);
-        try context.ensureActive();
+        const context = try self.boundedRequest(original);
         var budget = self.recovery.catalog.budget(null);
         budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
         budget.cancellation = context.cancellation;
@@ -251,9 +260,7 @@ pub const Coordinator = struct {
     /// Current routing supplies transport authority only; every original owner
     /// must still match a fresh qualified observation before admission.
     pub fn restorePrepared(self: Coordinator, a: A, bytes: []const u8, digest: completion.Digest, original: Context) !Prepared {
-        var context = try original.platformDeadline();
-        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s);
-        try context.ensureActive();
+        const context = try self.boundedRequest(original);
         const plan = try plan_mod.Plan.restoreFrozen(a, bytes, digest);
         return self.qualifyRetained(a, plan, context);
     }
@@ -264,9 +271,7 @@ pub const Coordinator = struct {
     pub fn qualifyRetained(self: Coordinator, a: A, retained: plan_mod.Plan, original: Context) !Prepared {
         var plan = retained;
         errdefer plan.deinit();
-        var context = try original.platformDeadline();
-        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s);
-        try context.ensureActive();
+        const context = try self.boundedRequest(original);
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
         const scratch = arena.allocator();
@@ -388,9 +393,7 @@ pub const Coordinator = struct {
             if (ordered != (route.fence.statement_timeline != null)) return error.IncompatibleTimeline;
         }
         const transaction_id = plan.admission.transaction_id;
-        var context = try original.platformDeadline();
-        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s);
-        try context.ensureActive();
+        const context = try self.boundedRequest(original);
         const query: @import("history_decision_operations.zig").Request = .{ .version = 1, .owner = coordinator.owner, .transaction_id = transaction_id, .minimum_applied_index = 1 };
         var observed = try self.recovery.decisions.read(a, coordinator.fence, coordinator.table_name, query, context);
         defer observed.deinit();

@@ -6183,8 +6183,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         const context = scope.context();
         try context.ensureActive();
         var bounded = fence;
-        bounded.admission_deadline_ns = scope.deadline_ns;
-        bounded.admission_deadline_io = null;
+        bounded.admission_deadline_ns = context.deadline_ns;
+        bounded.admission_deadline_io = context.deadline_io;
         bounded.admission_cancellation = context.cancellation;
         var qualification = @import("antfly_local_sources").api_query_contract.operation_trace.HistoryPreflight.Timer.beginAttempt();
         defer qualification.finish();

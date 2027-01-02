@@ -37295,8 +37295,8 @@ pub const DataServer = struct {
         var scope = try @import("../api/history_publication_operations.zig").Scope.init(original_fence, original);
         const request = scope.context();
         var fence = original_fence;
-        fence.admission_deadline_ns = scope.deadline_ns;
-        fence.admission_deadline_io = null;
+        fence.admission_deadline_ns = request.deadline_ns;
+        fence.admission_deadline_io = request.deadline_io;
         fence.admission_cancellation = request.cancellation;
         if (fence.statement_timeline != null) {
             const authority: MountedAdmission = if (work) |token| .{ .completion = token } else .ordinary;
