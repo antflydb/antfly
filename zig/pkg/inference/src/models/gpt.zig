@@ -479,6 +479,21 @@ pub const Config = struct {
         return self.norm_eps * @as(f32, @floatFromInt(self.hidden_size));
     }
 
+    /// The configuration a portable KV checkpoint's layout identity binds:
+    /// the model's own fields, without the choices a loader or backend
+    /// makes at run time (expert residency, device-only recurrent state,
+    /// resident vision, compact KV storage). A checkpoint then moves between
+    /// backends that load the same files, as 26B-A4B does between Metal
+    /// (resident experts) and CUDA.
+    pub fn portableKvLayout(self: Config) Config {
+        var result = self;
+        result.resident_experts = false;
+        result.recurrent_device_only_state = false;
+        result.qwen35_metal_resident_vision = false;
+        result.compact_qwen35_kv = false;
+        return result;
+    }
+
     pub fn usesGemma4Channels(self: Config) bool {
         return self.gemma4_channel_protocol or (self.family == .gemma and self.hasPle());
     }

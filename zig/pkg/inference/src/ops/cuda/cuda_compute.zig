@@ -38225,6 +38225,33 @@ test "attention match CUDA fitted attention settled per step replays one recorde
         defer if (exec != null) ctx.destroyGraphExec(exec);
         var recorded: [2][6]u64 = undefined;
         var recordings: usize = 0;
+        // F64 oracle of the three heads: every row ever held, with the
+        // window applied at attention time (the split size changes the
+        // F32 summation order, so the kernels are checked against it).
+        const OracleRow = struct { position: u64, end: u64, bias: f64, key: f64, value: f64 };
+        var oracle: [3]std.ArrayList(OracleRow) = .{ .empty, .empty, .empty };
+        defer for (&oracle) |*rows| rows.deinit(a);
+        for (fixture.donors, 0..) |donor, d| for (donor.heads, 0..) |head, h| {
+            for (head.positions, head.coverage_ends, head.bias, head.keys, head.values) |position, end, b, k, v|
+                try oracle[d * 2 + h].append(a, .{ .position = position, .end = end, .bias = b, .key = k, .value = v });
+        };
+        const attendOracle = struct {
+            fn run(rows: []const OracleRow, query: f64, qp: u64, window: u64) f64 {
+                const first: u64 = if (window != 0 and qp >= window - 1) qp - (window - 1) else 0;
+                var maximum: f64 = -std.math.inf(f64);
+                for (rows) |row| if (row.end != 0 and row.end - 1 <= qp and row.position <= qp and (window == 0 or row.position >= first)) {
+                    maximum = @max(maximum, query * row.key + row.bias);
+                };
+                var mass: f64 = 0;
+                var sum: f64 = 0;
+                for (rows) |row| if (row.end != 0 and row.end - 1 <= qp and row.position <= qp and (window == 0 or row.position >= first)) {
+                    const p = @exp(query * row.key + row.bias - maximum);
+                    mass += p;
+                    sum += p * row.value;
+                };
+                return sum / mass;
+            }
+        }.run;
         for (4..604) |position| {
             const step: f32 = @floatFromInt(position);
             const k_rows: [2]f32 = .{ @sin(step * 0.37), @cos(step * 0.11) };
@@ -38274,6 +38301,14 @@ test "attention match CUDA fitted attention settled per step replays one recorde
             try planned_out1.copyToHost(ctx, std.mem.sliceAsBytes(actual[2..3]));
             try ctx.synchronize();
             for (expected, actual) |want, got| try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+            for (0..3) |h| {
+                const kv: usize = if (h == 2) 0 else h;
+                const k: f64 = if (precision == .f16) @as(f16, @floatCast(k_rows[kv])) else k_rows[kv];
+                const v: f64 = if (precision == .f16) @as(f16, @floatCast(v_rows[kv])) else v_rows[kv];
+                try oracle[h].append(a, .{ .position = position, .end = position + 1, .bias = 0, .key = k, .value = v });
+            }
+            const oracle_out = [3]f64{ attendOracle(oracle[0].items, q_rows[0], position, 0), attendOracle(oracle[1].items, q_rows[1], position, 0), attendOracle(oracle[2].items, q_rows[0], position, 3) };
+            for (oracle_out, expected) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-4 * (1 + @abs(want)));
             for (eager_state.heads, planned_state.heads) |want, got| {
                 try std.testing.expectEqual(want.rows, got.rows);
                 try std.testing.expectEqual(want.start, got.start);
@@ -38283,8 +38318,8 @@ test "attention match CUDA fitted attention settled per step replays one recorde
             }
             try std.testing.expectEqual(eager_state.logical_length, planned_state.logical_length);
         }
-        // Layer 0 passed 256 and 512 kept rows: three split counts.
-        try std.testing.expectEqual(@as(usize, 3), recordings);
+        // Layer 0 grew to 604 kept rows: one recording per split count.
+        try std.testing.expectEqual(attention_match_decode.splitCount(604), recordings);
         try planned.checkPlannedStatus();
         // A recorded append of a non-finite row is reported after the fact.
         const bad: [2]f32 = .{ std.math.nan(f32), 0 };
