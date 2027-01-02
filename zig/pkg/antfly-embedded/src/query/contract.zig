@@ -15,6 +15,8 @@
 
 //! One synchronous query. Borrowed capabilities cannot escape the call.
 //! The adapter retains the original typed failure and any owned page.
+pub const topology_read_attempt_limit = 4;
+
 pub const Gate = enum(u8) { deadline, grant, retained_policy };
 pub const Reply = enum(u8) {
     empty,

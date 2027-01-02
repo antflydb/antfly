@@ -3683,7 +3683,7 @@ pub const ProvisionedTableReadSource = struct {
     expected_route_fence: ?metadata_api.CatalogRouteFence = null,
     expected_route_fence_catalog: ?table_catalog.CatalogSource = null,
 
-    const topology_read_attempt_limit: usize = 4;
+    const topology_read_attempt_limit: usize = @import("antfly_query_coordinator").topology_read_attempt_limit;
 
     const PreparedKeyRead = struct {
         relation_owner_minter: ?@import("antfly_local_sources").common_relation_owner_authority.Minter = null,

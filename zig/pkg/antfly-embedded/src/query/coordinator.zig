@@ -23,7 +23,7 @@ comptime {
 
 fn run(req: *const contract.Request) callconv(.c) contract.Outcome {
     // A graph retry reruns the base scan as well as the shard fanout.
-    const limit: u8 = if (req.graph) 2 else 4;
+    const limit: u8 = if (req.graph) 2 else contract.topology_read_attempt_limit;
     var attempt: u8 = 0;
     while (true) : (attempt +%= 1) {
         if (!req.check(req.ptr, if (attempt == 0) .deadline else .grant)) return .failed;

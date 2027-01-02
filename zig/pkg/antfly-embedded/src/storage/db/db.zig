@@ -39300,12 +39300,6 @@ pub const DB = struct {
         }
     }
 
-    /// Returns a durability ticket instead of blocking for the fsync; its
-    /// single caller, `writeTransactionInternal`, waits on it immediately,
-    /// so every entry point (`writeTransaction`,
-    /// `writeReplicatedTransactionAtOrderedReceipt`) keeps its prior
-    /// fully-synchronous behavior. See `writeTransactionInternal`'s own
-    /// doc comment for why this cannot safely be staged further.
     noinline fn preparePublicationCapture(
         self: *DB,
         preparation_alloc: Allocator,
@@ -39336,6 +39330,8 @@ pub const DB = struct {
         };
     }
 
+    /// Return a durability ticket. Synchronous entry points must wait for
+    /// it before reading their writes. See `writeTransactionInternal`.
     fn writeTransactionInternalOnce(
         self: *DB,
         txn_id: types.TxnId,
