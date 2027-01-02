@@ -185,9 +185,25 @@ ranges. The scale test exercises the metadata state machine directly.
 
 ### Resume a local release run
 
-The combined run can take hours. To keep verified work if the process
-stops, create an empty private directory on persistent storage and use
-the same CLI, component log and enrollment driver throughout the run.
+The combined run can take hours. For the four database drills alone,
+use the [local storage commands](#local-storage-recovery-drills).
+For a resumable release check, first prepare the CLI and component log
+from the worktree root.
+
+```sh
+uv sync --locked --project zig/e2e/antfly
+scripts/ci/zig-statement-ladder.sh release-components
+```
+
+This [stage](../scripts/ci/zig-statement-ladder.sh) runs the release
+component checks and stops before end-to-end testing. It uses one Zig
+job, strips the binary and disables local inference. Its CLI includes
+test instrumentation. Keep that exact executable with `component.log`,
+which records its SHA-256. Set `REPORTS` to the printed directory.
+For a long run, move the entire directory to private persistent storage
+before starting the drills so cache cleanup cannot remove it.
+
+Keep the same CLI, component log and enrollment driver throughout the run.
 Keep the top-level Python modules in `scripts/recovery`, `zig/bench/consensus`
 and `zig/e2e/antfly` fixed, along with the non-test Python scripts in
 `scripts` and the E2E project configuration and lock file. The runner
@@ -205,13 +221,17 @@ name to select subcommands. An offline audit only reads the archived
 CLI and verifies its digest.
 
 ```sh
+set -eu
+: "${REPORTS:?Set REPORTS to the verified release component directory}"
+umask 077
 # Compute this on the reviewed source tree and keep it in the build record.
 FIXTURES_SHA256=$(PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -c \
   'from recovery.encryption_release import fixture_digest; print(fixture_digest())')
+printf 'fixtures_sha256=%s\n' "$FIXTURES_SHA256"
 mkdir -m 700 "$REPORTS/drills"
 cp zig/bench/consensus/hosted_catalog_recovery.py "$REPORTS/hosted_catalog_recovery.py"
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.encryption_release \
-  --binary zig/zig-out/bin/antfly --component-log "$REPORTS/component.log" \
+  --binary "$REPORTS/install/bin/antfly" --component-log "$REPORTS/component.log" \
   --fixtures-sha256 "$FIXTURES_SHA256" \
   --checkpoint-dir "$REPORTS/drills" --max-age-seconds 86400 \
   > "$REPORTS/encryption-release.json"
@@ -219,10 +239,12 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.encryption_rel
 
 Each completed drill before the last leaves a private checkpoint.
 Record the `checkpoint_sha256` printed to stderr in the trusted build
-log. After interruption, add `--resume-sha256 "$CHECKPOINT_SHA256"`
-to the command, using the latest approved digest from that log. Keep
-the original maximum age. Use a fresh directory if the latest digest
-is unavailable, the inputs changed or the run expired.
+log. After interruption, repeat only the final Python command, adding
+`--resume-sha256 "$CHECKPOINT_SHA256"` before redirecting its output.
+Use the latest approved checkpoint digest and the original fixture
+digest from that log. Keep the original maximum age. Start over in a
+fresh directory if a digest is unavailable, the inputs changed or the
+run expired.
 
 A stop request before publication leaves the previous checkpoint in
 place. Once publication starts, the runner finishes the directory sync
@@ -237,6 +259,24 @@ It refuses to mix file generations even when the bytes match. The age
 limit runs from the first start through the final check. Only the
 complete report can pass the release audit.
 
+After success, verify the saved driver and log the report digest with
+the original build record. Run this before moving the report to archival
+storage.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B - "$REPORTS" "$FIXTURES_SHA256" <<'PY'
+import sys
+from pathlib import Path
+from recovery.encryption_release import retained_report_digest
+
+root = Path(sys.argv[1])
+digest = retained_report_digest(
+    root / "encryption-release.json", root / "hosted_catalog_recovery.py", sys.argv[2]
+)
+print(f"report_sha256={digest}")
+PY
+```
+
 ### Recheck an existing local release report
 
 Keep the CLI, component log, original `zig/bench/consensus/hosted_catalog_recovery.py`
@@ -248,8 +288,10 @@ starting any clusters, run this from the worktree root. Set
 acceptable age in seconds. This example uses one day.
 
 ```sh
+set -eu
+: "${REPORTS:?Set REPORTS to the archived release directory}"
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.encryption_release \
-  --binary zig/zig-out/bin/antfly --component-log "$REPORTS/component.log" \
+  --binary "$REPORTS/install/bin/antfly" --component-log "$REPORTS/component.log" \
   --enrollment-driver "$REPORTS/hosted_catalog_recovery.py" \
   --fixtures-sha256 "$FIXTURES_SHA256" \
   --audit-report "$REPORTS/encryption-release.json" \
@@ -21620,7 +21662,11 @@ account after an anonymous request is rejected.
 [Rolling rotation](../scripts/recovery/local_rotation.py) stops the
 worker at durable boundaries and resumes from the original checkpoint.
 The fixture authenticates the journal controls while each voter is
-stopped. After restart it checks the full directory and authentication
+stopped. Before the first rewrap and on every resume, it compares the
+inventory with prior voters and all authentication stores. A duplicate
+store or envelope blocks the write. The same check on the successor
+runs before removing the previous keyrings or restarting the voter.
+After restart it checks the full directory and authentication
 envelope roster while the journal advances. The
 [report validator](../scripts/recovery/local_fleet.py) checks owners,
 key dependencies, placement, progress and row counts. The combined

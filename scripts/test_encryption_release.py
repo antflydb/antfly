@@ -23,6 +23,7 @@ import re
 import shlex
 import signal
 import stat
+import subprocess
 import sys
 import time
 from datetime import UTC, datetime, timedelta
@@ -148,6 +149,78 @@ def test_release_exercises_every_coordinator_transition(operation, pinned, requi
     targets = re.findall(r"targets\+=\(([^)]*)\)", ladder)
     assert any(
         f"{operation}-coordinator-test" in shlex.split(group) for group in targets
+    )
+
+
+@pytest.mark.parametrize("stage, status", [("release-components", 0), ("release", 43)])
+def test_release_components_only_exit_after_matching_verified_install(
+    tmp_path, stage, status
+):
+    """Run the actual stage dispatcher with synthetic tools in a disposable tree."""
+    script = Path(__file__).with_name("ci") / "zig-statement-ladder.sh"
+    driver = tmp_path / "scripts/ci" / script.name
+    builder = tmp_path / "zig/tools/run_bounded_zig_build.py"
+    checker = tmp_path / "scripts/recovery/zig_evidence.py"
+    for path in (driver, builder, checker):
+        path.parent.mkdir(parents=True)
+    driver.write_bytes(script.read_bytes())
+    builder.write_text("""
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+assert "-Dstrip=true" in args and "-Dlocal-inference=false" in args and "-j1" in args
+if "antfly" in args:
+    assert "-Dstatement-test-faults=true" in args
+    binary = Path(args[args.index("--prefix") + 1]) / "bin/antfly"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"ladder fixture")
+    binary.chmod(0o700)
+print(" ".join(args))
+""")
+    checker.write_text("""
+import sys
+from pathlib import Path
+
+log = Path(sys.argv[1])
+names = sys.stdin.read().splitlines()
+assert names
+if log.name == "component.log":
+    assert "antfly-statement-proof-scale-test" in log.read_text()
+    assert "lib-raft-test" in log.read_text()
+    assert "antfly-cmd-test" in log.read_text()
+    assert len(names) > 400
+log.with_suffix(".checked").touch()
+""")
+    # The full release must continue into the first separate sources check.
+    sources = tmp_path / "scripts/ci/check_source_native.py"
+    sources.write_text("raise SystemExit(43)\n")
+    result = subprocess.run(
+        ["bash", str(driver), stage],
+        env={
+            "PATH": os.environ["PATH"],
+            "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES": "1",
+            "ANTFLY_TEST_PYTHON": sys.executable,
+        },
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == status, result.stderr[-1000:]
+    (reports,) = (tmp_path / "zig/.zig-cache").glob("statement-ladder.*")
+    assert {path.stem for path in reports.glob("*.checked")} == {
+        "cli",
+        "component",
+        "recovery",
+    }
+    assert (reports / "install/bin/antfly").read_bytes() == b"ladder fixture"
+    digest = hashlib.sha256(b"ladder fixture").hexdigest()
+    assert (reports / "component.log").read_text().splitlines()[-1] == (
+        "antfly-encryption-release candidate_sha256=" + digest
+    )
+    assert ("Packaged drills still required" in result.stdout) == (
+        stage == "release-components"
     )
 
 

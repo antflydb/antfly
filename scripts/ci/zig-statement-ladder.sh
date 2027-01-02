@@ -16,10 +16,16 @@
 
 # Exercise one disposable local build through progressively more expensive gates.
 set -euo pipefail
-stage=${1:-medium}
-if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|isolation|recovery|topology|release)$ ]]; then
-    echo "usage: $0 [component|small|medium|isolation|recovery|topology|release]" >&2
+requested=${1:-medium}
+if [[ $# -gt 1 ]] || ! [[ "$requested" =~ ^(component|small|medium|isolation|recovery|topology|release|release-components)$ ]]; then
+    echo "usage: $0 [component|small|medium|isolation|recovery|topology|release|release-components]" >&2
     exit 2
+fi
+# A resumable run needs the identical release inventory and instrumented CLI.
+# Only the explicit release-components argument can stop at this boundary.
+stage="$requested"
+if [[ "$requested" == release-components ]]; then
+    stage=release
 fi
 cd "$(dirname "$0")/../../zig"
 build=(python3 tools/run_bounded_zig_build.py -- build -Dlocal-inference=false)
@@ -1332,6 +1338,11 @@ require_tests_passed "$reports/component.log" \
     "statement participant protocol preflight skips busy voters inside one fenced observation" \
     "statement decision protocol preflight reuses votes only across same-owner progress"
 [[ "$stage" != component ]] || exit 0
+if [[ "$requested" == release-components ]]; then
+    [[ -x "$prefix/bin/antfly" ]]
+    echo "Release components verified in $reports. Packaged drills still required."
+    exit 0
+fi
 
 # Every role must use the binary built above and a disposable local endpoint.
 unset ANTFLY_E2E_METADATA_BIN ANTFLY_E2E_DATA_BIN ANTFLY_CLI_BIN ANTFLY_E2E_QUEPAXA \
