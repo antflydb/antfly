@@ -3094,6 +3094,45 @@ pub const LocalTableWriteParticipantWorker = struct {
     }
 };
 
+test "distributed txn local resolution checks the admission deadline on its original clock" {
+    const Probe = struct {
+        calls: usize = 0,
+
+        fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) !?void {
+            return error.UnexpectedBatch;
+        }
+
+        fn resolve(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnResolveRequest, token: db_mod.types.CancellationToken) !?void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try token.check();
+            try std.testing.expect(req.admission_deadline_io != null);
+            self.calls += 1;
+        }
+    };
+    var probe = Probe{};
+    const writes = table_writes.TableWriteSource{ .ptr = &probe, .vtable = &.{
+        .batch = Probe.batch,
+        .txn_resolve_group_local_with_request = Probe.resolve,
+    } };
+    // A caller can have an entirely different epoch from platform_time.
+    // Its live budget must reach the participant even on the local path.
+    var caller = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 1 });
+    defer caller.deinit();
+    const io = caller.io();
+    const request = TxnResolveRequest{
+        .txn_id = @splat(42),
+        .status = .committed,
+        .commit_version = 1,
+        .admission_deadline_ns = 2,
+        .admission_deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
+    };
+    const alloc = std.testing.allocator;
+    try std.testing.expect((try resolveGroupLocalWithRequest(writes, alloc, 5, "docs", request, .none)) != null);
+    caller.monotonic_ns = 2;
+    try std.testing.expectError(error.DeadlineExceeded, writes.txnResolveGroupLocalWithRequest(alloc, 5, "docs", request, .none));
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+}
+
 test "distributed txn acknowledgement windows charge queued work on its original clock without serializing it" {
     const ms = std.time.ns_per_ms;
     var caller = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 7 * std.time.ns_per_s });
