@@ -716,12 +716,110 @@ def location_profile(rows, copies):
     return result
 
 
+WARM_TIMERS = (
+    "thread_cpu_ns",
+    "db_ns",
+    "access_ns",
+    "prepare_ns",
+    "filter_ns",
+    "filter_docs_ns",
+    "filter_keys_ns",
+    "filter_intersect_ns",
+    "search_ns",
+    "hbc_index_ns",
+    "hbc_setup_ns",
+    "hbc_root_ns",
+    "hbc_expand_ns",
+    "hbc_admission_ns",
+    "doc_ordinal_ns",
+    "doc_key_ns",
+    "postprocess_ns",
+    "finalize_ns",
+    "identity_ns",
+    "pin_ns",
+    "predicate_ns",
+    "capability_ns",
+    "bitmap_ns",
+    "text_execute_ns",
+    "text_project_ns",
+)
+WARM_COUNTERS = (
+    "snapshot_cache",
+    "predicate_lookups",
+    "predicate_hits",
+    "hbc_filter_candidates",
+    "hbc_filter_rejected",
+    "hbc_scored",
+)
+
+
+def warm_profile(rows):
+    """Attribute request CPU and elapsed time. Timings overlap, never sum them."""
+    if not any(row.get("warm") is not None for row in rows):
+        return {}
+    keys = {*WARM_TIMERS, *WARM_COUNTERS}
+    for row in rows:
+        profile = row.get("warm")
+        if (
+            not isinstance(profile, dict)
+            or profile.keys() != keys
+            or any(type(v) is not int or v < 0 for v in profile.values())
+            or profile["thread_cpu_ns"] == 0
+            or profile["predicate_hits"] > profile["predicate_lookups"]
+            or profile["predicate_lookups"] > profile["snapshot_cache"]
+        ):
+            raise ValueError("invalid warm profile")
+
+    def cohort(group):
+        n = len(group)
+        return {
+            "requests": n,
+            "reads": sum(row["io"]["reads"] for row in group),
+            "ordinal_hits": sum(row["ordinal"]["hits"] for row in group),
+            "ordinal_positions": sum(row["ordinal"]["positions"] for row in group),
+            "mean_ms": {
+                key.removesuffix("_ns"): sum(row["warm"][key] for row in group)
+                / n
+                / 1e6
+                for key in WARM_TIMERS
+            }
+            | {
+                key.removesuffix("_ns"): sum(row[key] for row in group) / n / 1e6
+                for key in ("elapsed_ns", "leaf_ns", "projection_ns")
+            }
+            | {
+                key.removesuffix("_ns"): sum(row["ordinal"][key] for row in group)
+                / n
+                / 1e6
+                for key in ORDINAL_TIMERS
+            },
+            "mean_counts": {
+                key: sum(row["warm"][key] for row in group) / n for key in WARM_COUNTERS
+            },
+        }
+
+    result = {
+        "all": cohort(rows),
+        "under_50_ms": sum(r["elapsed_ns"] < 50_000_000 for r in rows),
+        "thread_cpu_ms": {
+            str(p): percentile([r["warm"]["thread_cpu_ns"] / 1e6 for r in rows], p)
+            for p in (50, 95, 99)
+        },
+    }
+    tail = tail_size(len(rows))
+    if tail >= 10:
+        ordered = sorted(rows, key=lambda row: row["elapsed_ns"], reverse=True)
+        result.update(slowest=cohort(ordered[:tail]), remainder=cohort(ordered[tail:]))
+    return {"warm": result}
+
+
 def summarize(rows, copies=None):
     samples = [r["elapsed_ns"] / 1e6 for r in rows]
     if any(not math.isfinite(v) or v <= 0 for v in samples):
         raise ValueError("invalid duration")
     return dict(
         requests=len(rows),
+        **warm_profile(rows),
         **turnover_totals(rows),
         **(location_profile(rows, copies) if copies is not None else {}),
         stage_io=stage_totals(rows),
@@ -1005,6 +1103,10 @@ def run_probe(args, plan, copies):
                         os.environ.get("ANTFLY_BENCH_LEAF_LOOKUPS") == "1"
                     ):
                         raise ValueError("unexpected lookup instrumentation")
+                    if (row.get("warm") is not None) != (
+                        os.environ.get("ANTFLY_BENCH_RETAINED_WARM_PROFILE") == "1"
+                    ):
+                        raise ValueError("unexpected warm instrumentation")
                     key = row.pop("digest")
                     if isinstance(key, list):
                         key = bytes(key).decode("ascii")

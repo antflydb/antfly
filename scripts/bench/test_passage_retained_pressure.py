@@ -31,6 +31,7 @@ from passage_retained_report import (
     filter_crossover,
     verified_latency,
     verified_layout,
+    verified_warm_profile,
 )
 
 
@@ -411,6 +412,51 @@ class RetainedPressureTest(unittest.TestCase):
             },
         }
         return row
+
+    def test_warm_costs_keep_cpu_and_nested_times_separate(self):
+        raw = self.layout_row()
+        self.assertEqual(pressure.warm_profile([raw]), {})
+        warm = dict.fromkeys(pressure.WARM_TIMERS + pressure.WARM_COUNTERS, 0)
+        warm.update(thread_cpu_ns=40_000_000, filter_ns=6_000_000)
+        row = raw | {
+            "warm": warm,
+            "elapsed_ns": 48_000_000,
+            "leaf_ns": 12_000_000,
+            "projection_ns": 120_000,
+        }
+        slow = row | {"elapsed_ns": 200_000_000}
+        result = pressure.warm_profile([row] * 387 + [slow] * 21)["warm"]
+        self.assertEqual(result["under_50_ms"], 387)
+        self.assertEqual(result["thread_cpu_ms"]["95"], 40)
+        self.assertEqual(result["slowest"]["mean_ms"]["elapsed"], 200)
+        self.assertEqual(result["slowest"]["mean_ms"]["filter"], 6)
+        self.assertEqual(result["slowest"]["mean_ms"]["resolution"], 0.0001)
+        self.assertEqual(result["remainder"]["requests"], 387)
+        self.assertEqual(result["all"]["reads"], 816)
+        self.assertNotIn("private", str(result))
+        sample = dict(requests=408, io=dict(reads=816), warm=result)
+        self.assertEqual(verified_warm_profile(sample), {"warm": result})
+        self.assertEqual(verified_warm_profile({}), {})
+        for field in ("predicate_hits", "predicate_lookups"):
+            with self.assertRaisesRegex(ValueError, "warm"):
+                pressure.warm_profile([row | {"warm": warm | {field: 1}}])
+            bad = copy.deepcopy(sample)
+            bad["warm"]["all"]["mean_counts"][field] = 1
+            with self.assertRaisesRegex(ValueError, "warm"):
+                verified_warm_profile(bad)
+        for change in ({"private": "bad"}, {"reads": 0}, {"requests": 1}):
+            bad = copy.deepcopy(sample)
+            bad["warm"]["slowest"].update(change)
+            with self.assertRaisesRegex(ValueError, "warm"):
+                verified_warm_profile(bad)
+        for bad_value in (True, -1, float("nan"), "bad"):
+            bad = copy.deepcopy(sample)
+            bad["warm"]["all"]["mean_ms"]["elapsed"] = bad_value
+            with self.assertRaisesRegex(ValueError, "warm"):
+                verified_warm_profile(bad)
+        for invalid in (None, {}, warm | {"thread_cpu_ns": 0}, warm | {"id": 1}):
+            with self.assertRaisesRegex(ValueError, "invalid warm profile"):
+                pressure.warm_profile([row, row | {"warm": invalid}])
 
     def test_turnover_separates_new_returning_and_evicted_posting_pages(self):
         state = pressure.PageHistory()

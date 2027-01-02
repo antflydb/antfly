@@ -5,7 +5,7 @@
 On 64-bit Linux builds linked with libc, unset switches in the following
 table use the qualified storage path. Set any switch to `0` to disable it.
 Setting `ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS=0` restores the previous
-defaults for all ten. Explicit switches still win. Use a new process for
+defaults for this group. Explicit switches still win. Use a new process for
 each configuration so that no owner or mapped reader carries over.
 
 | Switch suffix after `ANTFLY_EXPERIMENT_` | Scope |
@@ -14,9 +14,30 @@ each configuration so that no owner or mapped reader carries over.
 | `VECTOR_HASH_PREFIXES`, `COMPACT_VECTOR_REFERENCES` | Compact lookup hints for the exact vector store |
 | `COMPACT_METADATA_READS` | Mapped vector directory metadata |
 | `ORDINAL_ADAPTIVE` | Range cursor for sustained local stride-three batches |
+| `STRUCTURED_ORDINAL_BITMAP` | Reuse snapshot-scoped membership for interleaved, fully indexed predicates |
 | `CONSTRUCTION_SLABS` | Built-in linked owner, construction allocations only |
 | `DEFER_CHECKPOINT_PATCHES` | Defer eligible non-root patches during a full rewrite |
 | `FLATTEN_PAGE_PLAN`, `FLATTEN_SCAN_PLAN`, `FLATTEN_DIRECTORY_PLAN` | Bounded topology, quantized scan and vector directory reads |
+
+The structured membership setting affects filters with at least 4,096 unique
+document ordinals and a snapshot cache key. It allows Roaring bitmaps at
+one member per 16 ordinal positions, the break-even density for 16-bit
+array and bitmap containers. The ordinary conversion threshold remains one
+in eight for other uses. Small and sparse sets retain their sorted lists.
+The cache shares the existing predicate budget. Only membership is reused.
+The snapshot, predicate bytes, index instance, projection revision and
+deletion revisions must match. Each request reapplies primary visibility.
+
+To measure this path on a disposable fixed index, pass
+`ANTFLY_BENCH_RETAINED_WARM_PROFILE=1` to the retained pressure worker.
+Use an identical build for both arms, changing only
+`ANTFLY_EXPERIMENT_STRUCTURED_ORDINAL_BITMAP` between `0` and `1`.
+Compare at least three passes through the same schedule, in both orders.
+Check ordered results, eligible documents, projections, memory, device
+reads and latency for every pass. The warm summary separates predicate
+cache hits from ordinal range hits. The wall timers are nested and should
+not be summed. Thread CPU excludes helper threads. The instrumented
+worker measures embedded requests and excludes HTTP and serialization.
 
 Construction uses up to 512 MiB of virtual address space per eligible
 owner. Physical pages are committed on demand. An unavailable automatic
@@ -27,7 +48,7 @@ four-bit document codes and ordinary replay. Search effort remains 0.50.
 
 The historical crossover runners pin the reference configuration before
 selecting treatments. Reproduce older manual examples with the bundle
-switch set to zero. For a current shipping measurement, leave all ten
+switch set to zero. For a current shipping measurement, leave all individual
 flags and the bundle switch unset. On a fixed tree, check complete ordered
 results and eligibility. On a fresh tree, also report recall and separate
 two-copy and three-copy latency distributions. Faster overall p95 can

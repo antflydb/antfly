@@ -51873,6 +51873,8 @@ pub const DB = struct {
         const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
         const summary = self.core.identity_visibility.summary orelse return DetachedSearchRead.decline("identity_summary");
         if (!doc_identity.allVisibleFromSummary(summary, snapshot_req.identity_read_generation)) return DetachedSearchRead.decline("visibility");
+        const timing = if (builtin.is_test) @import("retained_pressure.zig").preparation else null;
+        const pin_begin = if (timing != null) platform_time.monotonicNs() else 0;
         const pin_primary = req.include_stored or structured_scope or document_scope or req.document_authority_mode != .none;
         var captured = (try self.core.index_manager.captureDenseReadSnapshotForSearch(
             entry,
@@ -51881,6 +51883,11 @@ pub const DB = struct {
             if (!allow_append) .exact else if (manager.dense_query_snapshot) .either else .append_only,
         )) orelse return DetachedSearchRead.decline("generation_bundle");
         defer if (!transferred) captured.deinit();
+        const pin_end = if (timing != null) platform_time.monotonicNs() else 0;
+        if (timing) |m| {
+            m.identity_ns += pin_begin -| admitted;
+            m.pin_ns += pin_end -| pin_begin;
+        }
         // Resolve indexed policy/field predicates against this catalog and
         // primary cut. Only fully lowered, owned operands may cross unlock.
         var scope: AlgebraicDocFilterRequest = .{ .req = snapshot_req };
@@ -51904,6 +51911,7 @@ pub const DB = struct {
                 scope.req.filter_query_json.len != 0 or scope.req.exclusion_query_json.len != 0 or scope.req.doc_filter_bindings.len != 0)
                 return DetachedSearchRead.decline("filter_residual");
         }
+        if (timing) |m| m.predicate_ns += platform_time.monotonicNs() -| pin_end;
         try self.proveVectorSearchAccessPath(req.index_name, .dense_vector, hasNativeDocIdConstraints(scope.req));
         var schema_view = if (req.include_stored or req.document_authority_mode != .none) self.core.acquireSchemaView() else null;
         defer if (!transferred) if (schema_view) |*view| view.release();

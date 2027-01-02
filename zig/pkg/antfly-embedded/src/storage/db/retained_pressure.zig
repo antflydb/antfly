@@ -29,6 +29,22 @@ const Event = @import("../lifetime_memory.zig").Event;
 const hbc = @import("../hbc_adapter.zig");
 const Slabs = @import("../owner_slabs.zig");
 
+// Counters cover only the calling thread while the probe holds its read.
+// All hooks in the query path are compiled out of normal binaries.
+pub const Preparation = struct {
+    identity_ns: u64 = 0,
+    pin_ns: u64 = 0,
+    predicate_ns: u64 = 0,
+    capability_ns: u64 = 0,
+    bitmap_ns: u64 = 0,
+    text_execute_ns: u64 = 0,
+    text_project_ns: u64 = 0,
+    snapshot_cache: u64 = 0,
+    predicate_lookups: u64 = 0,
+    predicate_hits: u64 = 0,
+};
+pub threadlocal var preparation: ?*Preparation = null;
+
 // The database, shared cache and request allocator can retain different
 // allocations. Keep backing ownership stable until the final DB lease,
 // result and cache entry have all been released.
@@ -172,10 +188,16 @@ fn probe(db: anytype, text: []const u8, q: Query, request_alloc: Allocator) !boo
     if (meter.measure_lookups and !trace) return error.MissingStageMeter;
     if (trace) try meter.attach();
     defer if (trace) meter.detach();
+    const warm = platform.env.getenvBool("ANTFLY_BENCH_RETAINED_WARM_PROFILE");
+    var phases: Preparation = .{};
+    if (warm) preparation = &phases;
+    defer preparation = null;
+    const cpu_before = if (warm) platform.time.threadCpuNs() orelse return error.MissingThreadClock else 0;
     const start = now();
     var result = try db.searchWithDenseProfile(request_alloc, request);
     const duration = now() -| start;
     defer result.result.deinit();
+    const cpu_after = if (warm) platform.time.threadCpuNs() orelse return error.MissingThreadClock else 0;
     const after = try Device.sample() orelse return error.MissingBenchmarkDevice;
     const profile = result.dense_profile orelse return error.MissingProfile;
     const hits = result.result.hits;
@@ -203,6 +225,41 @@ fn probe(db: anytype, text: []const u8, q: Query, request_alloc: Allocator) !boo
         .digest = std.fmt.bytesToHex(digest.finalResult(), .lower),
         .matched = matched,
         .elapsed_ns = duration,
+        // These timers are nested. Keep the request's own CPU separate
+        // from both elapsed time and work done on helper threads.
+        .warm = if (warm) .{
+            .thread_cpu_ns = cpu_after -| cpu_before,
+            .identity_ns = phases.identity_ns,
+            .pin_ns = phases.pin_ns,
+            .predicate_ns = phases.predicate_ns,
+            .capability_ns = phases.capability_ns,
+            .bitmap_ns = phases.bitmap_ns,
+            .text_execute_ns = phases.text_execute_ns,
+            .text_project_ns = phases.text_project_ns,
+            .snapshot_cache = phases.snapshot_cache,
+            .predicate_lookups = phases.predicate_lookups,
+            .predicate_hits = phases.predicate_hits,
+            .db_ns = profile.db_request_ns,
+            .access_ns = profile.db_access_wait_ns,
+            .prepare_ns = profile.request_prepare_ns,
+            .filter_ns = profile.constraint_ns,
+            .filter_docs_ns = profile.constraint_docs_ns,
+            .filter_keys_ns = profile.constraint_keys_ns,
+            .filter_intersect_ns = profile.constraint_intersect_ns,
+            .search_ns = profile.total_ns,
+            .hbc_index_ns = profile.hbc_index_search_ns,
+            .hbc_setup_ns = profile.hbc_setup_ns,
+            .hbc_root_ns = profile.hbc_root_load_ns,
+            .hbc_expand_ns = profile.hbc_child_expand_ns,
+            .hbc_admission_ns = profile.hbc_admission_wait_ns,
+            .hbc_filter_candidates = profile.hbc_filter_candidates,
+            .hbc_filter_rejected = profile.hbc_filter_rejected,
+            .hbc_scored = profile.hbc_approx_vectors_scored,
+            .doc_ordinal_ns = profile.doc_ordinal_lookup_ns,
+            .doc_key_ns = profile.doc_key_resolve_ns,
+            .postprocess_ns = profile.postprocess_ns,
+            .finalize_ns = profile.result_finalize_ns,
+        } else null,
         .io = try after.difference(before),
         .stage_io = if (trace) try meter.finish(after) else null,
         .lookup_stats = if (meter.measure_lookups) meter.lookup_stats else null,

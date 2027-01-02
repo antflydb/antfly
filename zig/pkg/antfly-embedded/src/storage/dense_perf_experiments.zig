@@ -50,7 +50,7 @@ test "Linux storage policy preserves explicit overrides in both directions" {
     const supported = builtin.os.tag == .linux and @sizeOf(usize) == 8 and builtin.link_libc;
     const expected = supported and (enabledOverride("ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS") orelse true);
     try std.testing.expectEqual(expected, linuxStorageDefaults());
-    inline for (.{ "ORDINAL_ADAPTIVE", "FLATTEN_SCAN_PLAN", "VECTOR_HASH_PREFIXES" }) |flag| {
+    inline for (.{ "ORDINAL_ADAPTIVE", "STRUCTURED_ORDINAL_BITMAP", "FLATTEN_SCAN_PLAN", "VECTOR_HASH_PREFIXES" }) |flag| {
         const name = "ANTFLY_EXPERIMENT_" ++ flag;
         try std.testing.expectEqual(enabledOverride(name) orelse expected, linuxDefault(name));
     }

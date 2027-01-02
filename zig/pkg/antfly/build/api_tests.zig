@@ -1004,6 +1004,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "merge preserves common sorted segment index_sort metadata",
             "db text compaction preserves ordinal filters across reopen",
             "structured ordinal membership reuses sidecars and reapplies primary visibility",
+            "structured ordinal membership can reuse interleaved tenant sets without caching visibility",
             "ordinal projection preserves mixed native legacy deleted and duplicate ordinal rows",
             "structured filter doc set cache returns owned clones",
             "structured filter doc set cache separates shared namespace generation keys",
