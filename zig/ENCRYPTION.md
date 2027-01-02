@@ -4098,10 +4098,12 @@ encrypted native primary backups. Provider checks used local fixtures.
 Run these checks from `zig/` with the packaged CLI, OpenSSL 3.5 or later
 and its matching shared library. Set `ANTFLY_PQ_OPENSSL` to the executable
 and `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute libcrypto path. Require
-all seven cases to pass without skips.
+all seven cases to pass without skips. Enable QuePaxa explicitly so that
+pytest exercises all four native lifecycle cases.
 
 ```sh
-ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --extra lake \
+ANTFLY_E2E_QUEPAXA=1 ANTFLY_BIN="$PWD/zig-out/bin/antfly" \
+  uv run --project e2e/antfly --extra lake \
   pytest -q -rs \
   e2e/antfly/test_backup_inspection.py::test_offline_repository_manifest_signatures \
   e2e/antfly/test_hosted_backup_signers.py::test_hosted_native_backup_round_trips_with_two_signatures \
@@ -4111,18 +4113,20 @@ ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --extra lake \
 The native lifecycle test exercises the Zig CLI on every run. To include the
 other SDKs, build the TypeScript package and Rust replay example, then install
 the Python SDK in its project environment. With the same OpenSSL settings and
-Go and Node on PATH, run the signed case from `zig/`.
+Go and Node on PATH, run both signed cases from `zig/`.
 
 ```sh
 (cd ../ts && node scripts/run-pinned-toolchain.mjs pnpm --filter @antfly/sdk build)
 (cd ../rs && cargo build --locked -j1 -p antfly-sdk --example restore_replay)
 uv sync --project ../py/packages/sdk
-ANTFLY_RESTORE_SDK_REPLAY=1 ANTFLY_BIN="$PWD/zig-out/bin/antfly" \
+ANTFLY_E2E_QUEPAXA=1 ANTFLY_RESTORE_SDK_REPLAY=1 ANTFLY_BIN="$PWD/zig-out/bin/antfly" \
   uv run --project e2e/antfly --extra lake pytest -q -rs \
-  'e2e/antfly/test_managed_enrollment.py::test_native_encrypted_document_lifecycle[signed-cold-worker]'
+  'e2e/antfly/test_managed_enrollment.py::test_native_encrypted_document_lifecycle[signed-cold-worker]' \
+  'e2e/antfly/test_managed_enrollment.py::test_native_encrypted_document_lifecycle[signed-cold-worker-quepaxa]'
 ```
 
-Require a pass without skips. With the mutable repository reference removed,
+Require both cases to pass without skips. Each keeps its original replication
+backend. With the mutable repository reference removed,
 the Zig CLI and Go, Python, TypeScript and Rust clients must all recover
 the same completed job and destination policy using the original idempotency
 key. Reintroducing the original lease simulates a repository that missed the
@@ -5308,9 +5312,14 @@ ingress, metadata Raft and a full data-and-metadata Raft cluster. The tests
 used HAProxy 3.2.13 linked with OpenSSL 3.5.9 and PostgreSQL 18.7 `psql`.
 
 ```sh
-uv run --project zig/e2e/antfly pytest -q \
+ANTFLY_BIN="$PWD/zig/zig-out/bin/antfly" ANTFLY_E2E_QUEPAXA=1 \
+  ANTFLY_E2E_CLUSTER_RELAY=1 uv run --project zig/e2e/antfly pytest -q -rs \
   zig/e2e/antfly/test_post_quantum_ingress.py
 ```
+
+Check for skipped cases. The two flags enable QuePaxa peers and the
+six-process relay. To run the peer checks on disposable encrypted volumes,
+also set `ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1` on a supported host.
 
 The Go SDK requires TLS 1.3 with X25519MLKEM768 or SecP384r1MLKEM1024
 for SDK-owned HTTPS connections. The generated database, admin and query
@@ -5342,10 +5351,15 @@ Run from the repository root with the proxy and PostgreSQL tools above.
 
 ```sh
 (cd go/pkg/sdk && GOWORK=off GOTOOLCHAIN=go1.27.5 go test -c -o ../../../zig/zig-out/bin/tls-ingress.test .)
-ANTFLY_GO_TLS_PROBE="$PWD/zig/zig-out/bin/tls-ingress.test" \
-PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
-  --focus go-sdk-ingress --binary zig/zig-out/bin/antfly
+for focus in go-sdk-ingress cluster-relay; do
+  ANTFLY_GO_TLS_PROBE="$PWD/zig/zig-out/bin/tls-ingress.test" \
+    PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+    --focus "$focus" --binary zig/zig-out/bin/antfly > "zig/zig-out/$focus.json" || exit 1
+done
 ```
+
+Keep both receipts. The first covers four cases and the second records the
+cluster relay. The combined transport run omits the Go probe.
 
 The three ingress profiles and two-hop relay passed locally with Go 1.27.5,
 HAProxy 3.5.0 linked to OpenSSL 4.1.0, the OpenSSL 3.5.9 command, and
@@ -21462,8 +21476,10 @@ root with a local image built for the nodes. For Linux arm64 workers on
 Docker Desktop use
 
 ```sh
+export NO_PROXY="localhost,127.0.0.1,::1${NO_PROXY:+,$NO_PROXY}"
+export no_proxy="$NO_PROXY${no_proxy:+,$no_proxy}"
 (cd zig && zig build antfly -j1 --prefix-exe-dir bin/linux-arm64 \
-  -Dtarget=aarch64-linux-gnu -Doptimize=Debug -Dlocal-inference=false -Dstrip=true -Dcpu=baseline \
+  -Dtarget=aarch64-linux-gnu.2.36 -Doptimize=Debug -Dlocal-inference=false -Dstrip=true -Dcpu=baseline \
   -Dmetal=false -Dcuda=false)
 binary_sha256=$(shasum -a 256 zig/zig-out/bin/linux-arm64/antfly | cut -d ' ' -f1)
 image=antfly-recovery:local
