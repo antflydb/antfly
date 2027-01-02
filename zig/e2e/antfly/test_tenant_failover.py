@@ -7023,11 +7023,19 @@ def test_restore_diagnostics():
     }
 
 
-def _commit_failure(cluster, response):
+def _commit_failure_class(response):
     # A failure may include a transaction ID, participant keys or a raw
     # error. Emit only fixed classifications plus redacted server counters.
+    if not isinstance(response, requests.Response) or len(response.content) > 4096:
+        return "unclassified"
     reason = {
         "transaction coordinator is temporarily unavailable": "coordinator",
+        "transaction owner unavailable before dispatch": "undispatched",
+        "transaction ownership or execution changed; reconcile this transaction id": "reconcile",
+        "transaction rejection persistence unavailable; reconcile this transaction id before retrying": "rejection-persistence",
+        "transaction admission requires reconciliation; retry this transaction id": "admission-reconcile",
+        "transaction committed; durable response handoff is pending": "response-pending",
+        "transaction committed; durable repair handoff is pending": "repair-pending",
         "transaction committed; participant recovery is pending": "propagation",
         "transaction authority unavailable; reconcile this transaction id": "authority",
         "transaction outcome is unknown; retry this transaction id": "unknown",
@@ -7038,7 +7046,7 @@ def _commit_failure(cluster, response):
     }.get(response.text, "other")
     try:
         body = response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         body = None
     if isinstance(body, dict) and body.get("code") == "transaction_precommit_aborted":
         reason = (
@@ -7046,10 +7054,41 @@ def _commit_failure(cluster, response):
             if body.get("message") == "Metadata decision admission unavailable."
             else "precommit"
         )
-    counts = _restore_diagnostics(
-        _restore_log_lines([*cluster.metadata_log_paths, *cluster.data_log_paths])
+    return reason
+
+
+def _restore_counts(cluster):
+    paths = [*cluster.metadata_log_paths, *cluster.data_log_paths]
+    return dict(_restore_diagnostics(_restore_log_lines(paths)))
+
+
+def _commit_failure(cluster, response):
+    return (
+        response.status_code,
+        _commit_failure_class(response),
+        _restore_counts(cluster),
     )
-    return response.status_code, reason, dict(counts)
+
+
+@pytest.mark.parametrize(
+    "body,reason",
+    [
+        (b"transaction coordinator is temporarily unavailable", "coordinator"),
+        (b"transaction outcome is unknown; retry this transaction id", "unknown"),
+        (
+            b'{"code":"transaction_precommit_aborted","message":"sensitive"}',
+            "precommit",
+        ),
+        (b'{"message":"sensitive"}', "other"),
+        (b"transaction coordinator is temporarily unavailable: sensitive", "other"),
+        (b"x" * 4097, "unclassified"),
+    ],
+)
+def test_tenant_restore_page_redacts_commit_errors(body, reason):
+    response = requests.Response()
+    response.status_code = 503
+    response._content = body
+    assert _commit_failure_class(response) == reason
 
 
 _SEED_RETRY_SCOPES = {
@@ -7240,6 +7279,8 @@ def _commit_tenant_restore_page(admin, session, tx, timeout):
                 last_commit = reply.status_code
                 if (delay := _seed_abort_delay(reply, tx)) is not None:
                     return delay
+                if reply.status_code in (503, 504):
+                    last_commit = (reply.status_code, _commit_failure_class(reply))
             if reply.status_code in (503, 504):
                 observe = True
             else:
@@ -7678,7 +7719,13 @@ def _check_large_tenant_restore(cluster, archive, properties):
                 }
                 for i in range(start, start + batch_size)
             }
-            _seed_tenant_restore_page(admin, endpoint, docs, refresh=refresh)
+            try:
+                _seed_tenant_restore_page(admin, endpoint, docs, refresh=refresh)
+            except (AssertionError, pytest.fail.Exception):
+                print(
+                    "tenant source page failed", start, _restore_counts(c), flush=True
+                )
+                raise
 
             # Confirm each batch is visible before scheduling another.
             # Only the read is repeated, including after a leadership change.
