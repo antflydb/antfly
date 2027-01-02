@@ -385,7 +385,7 @@ fn forbidProducerPlanReads(data: *data_runtime.DataServer, storage: *?http_serve
 /// machinery once per original contract. Each run still owns isolated roots.
 pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
     var campaign = initial;
-    const alloc = if (@hasDecl(Campaign, "fixtureAllocator")) campaign.fixtureAllocator() else std.testing.allocator;
+    const alloc = std.testing.allocator;
     const process_alloc = platform.allocator.processAllocator(alloc);
     const rewrite_username = "pk-rewriter";
     const rewrite_password = "pk-rewrite-durable-password";

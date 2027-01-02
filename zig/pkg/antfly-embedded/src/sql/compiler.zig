@@ -573,10 +573,11 @@ pub fn compileDiagnostic(allocator: std.mem.Allocator, sql: []const u8, limits: 
     return compileDiagnosticControlled(allocator, sql, limits, diagnostic, null);
 }
 
-pub fn compileDiagnosticControlled(allocator: std.mem.Allocator, sql: []const u8, limits: Limits, diagnostic: *Diagnostic, control: ?WorkControl) Error!Compiled {
-    if (comptime native_compile.enabled) return native_compile.invoke(Compiled, allocator, sql, limits, diagnostic, control);
+pub fn compileDiagnosticControlled(backing: std.mem.Allocator, sql: []const u8, limits: Limits, diagnostic: *Diagnostic, control: ?WorkControl) Error!Compiled {
+    if (comptime native_compile.enabled) return native_compile.invoke(Compiled, backing, sql, limits, diagnostic, control);
     const grammar = @import("antfly_sql_grammar");
     const paired = @import("builtin").is_test and @hasDecl(grammar, "statementTrial");
+    const allocator = if (paired) grammar.statementAllocator(backing) else backing;
     const trial = if (paired) grammar.statementTrial() else {};
     if (paired and trial == .shared) return native_compile.invoke(Compiled, allocator, sql, limits, diagnostic, control);
     diagnostic.* = .{};

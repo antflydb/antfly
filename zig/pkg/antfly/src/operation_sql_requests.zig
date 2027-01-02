@@ -35,33 +35,32 @@ fn expectOk(status: usize, body: []const u8) !void {
 }
 
 const Local = struct {
-    counter: *probe.Counter,
     server: *http.ApiHttpServer,
 
     pub fn query(self: Local, statement: []const u8) !void {
-        const a = self.counter.allocator();
+        const a = std.testing.allocator;
         const body = try std.json.Stringify.valueAlloc(a, .{ .statement = statement }, .{});
         defer a.free(body);
         var reply = try http.RestoreWorkerTestDriver.request(self.server, .{ .method = .POST, .uri = "/sql", .content_type = "application/json", .body = body });
         defer reply.deinit(a);
         try expectOk(reply.status, reply.body);
-        if (std.mem.startsWith(u8, statement, "SELECT")) try probe.check(a, reply.body);
+        if (std.mem.startsWith(u8, statement, "SELECT")) try probe.check(a, statement, reply.body);
     }
 };
 
 const Standalone = struct {
-    counter: *probe.Counter,
+    counters: *probe.Counters,
     pub fn run(self: Standalone, server: *http.ApiHttpServer) !void {
-        const client: Local = .{ .counter = self.counter, .server = server };
+        const client: Local = .{ .server = server };
         try client.query(probe.create);
         try client.query(probe.insert);
-        try probe.measure("standalone", probe.selected, self.counter, client);
+        try probe.measure("standalone", probe.selected, self.counters, client);
     }
 };
 
 test "operation SQL request standalone" {
-    var counter: probe.Counter = .{ .child = std.testing.allocator };
-    try @import("standalone/runtime.zig").withOperationSql(counter.allocator(), Standalone{ .counter = &counter });
+    var counters: probe.Counters = undefined;
+    try @import("standalone/runtime.zig").withOperationSql(std.testing.allocator, Standalone{ .counters = &counters });
 }
 
 const Distributed = struct {
@@ -72,26 +71,23 @@ const Distributed = struct {
         var response = try fixture.sql(ctx.alloc, ctx.transport, ctx.headers, ctx.base, statement);
         defer response.deinit(ctx.alloc);
         try expectOk(response.status, response.body);
-        try probe.check(ctx.alloc, response.body);
+        try probe.check(ctx.alloc, statement, response.body);
     }
 };
 
 const Campaign = struct {
-    counter: *probe.Counter,
-    pub fn fixtureAllocator(self: Campaign) std.mem.Allocator {
-        return self.counter.allocator();
-    }
+    counters: *probe.Counters,
     pub fn whileMounted(self: *Campaign, ctx: *fixture.Context) !void {
         for ([_][]const u8{ probe.create, probe.insert }) |statement| {
             var reply = try mounted.execute(ctx, statement, .write_admission);
             defer reply.deinit(ctx.alloc);
             try expectOk(reply.status, reply.body);
         }
-        try probe.measure("distributed", probe.selected, self.counter, Distributed{ .ctx = ctx });
+        try probe.measure("distributed", probe.selected, self.counters, Distributed{ .ctx = ctx });
     }
 };
 
 test "operation SQL request distributed" {
-    var counter: probe.Counter = .{ .child = std.testing.allocator };
-    try fixture.runWithState(Campaign, .{ .counter = &counter });
+    var counters: probe.Counters = undefined;
+    try fixture.runWithState(Campaign, .{ .counters = &counters });
 }

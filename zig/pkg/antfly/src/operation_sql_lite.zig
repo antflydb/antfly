@@ -35,7 +35,7 @@ const Client = struct {
             std.debug.print("Lite SQL {s} {s} {s}\n", .{ statement, @tagName(code), std.mem.span(capi.capi.lastErrorDetail()) });
             return error.LiteSqlFailed;
         }
-        if (std.mem.startsWith(u8, statement, "SELECT")) try probe.check(a, output.ptr.?[0..output.len]);
+        if (std.mem.startsWith(u8, statement, "SELECT")) try probe.check(a, statement, output.ptr.?[0..output.len]);
     }
 };
 
@@ -45,10 +45,11 @@ test "operation SQL request Lite" {
     const a = std.testing.allocator;
     const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/db.aflite", .{tmp.sub_path}, 0);
     defer a.free(path);
+    var counters: probe.Counters = undefined;
     const handle = try capi.openLiteHandleAlloc(path, .{ .no_sync = true, .profile = .hosted, .busy_timeout_ms = 5000 }, true);
     const client: Client = .{ .id = try capi.publishHandle(handle) };
     defer capi.antfly_db_close(client.id);
     try client.query(probe.create);
     try client.query(probe.insert);
-    try probe.measure("lite", .scratch, &probe.preparation, client);
+    try probe.measure("lite", .scratch, &counters, client);
 }
