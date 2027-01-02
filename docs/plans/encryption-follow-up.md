@@ -35,6 +35,33 @@ one candidate passed the entire release contract.
 
 Each result below identifies its scope and the build or inputs used.
 
+### Live released-library checks
+
+[The writer check](https://github.com/antflydb/antfly/commit/8189092a1e)
+runs separately from the frozen archive check. On macOS arm64 the
+[three live upgrades](../../zig/ENCRYPTION.md#released-embedded-plaintext-upgrades)
+passed with v0.3.12 `f08d60b9c5b6` and candidate `87905d669b37`
+(receipt `95e599d46051`). The same candidate passed all 216 cases in the
+SQL, SQL catalog search and Cypher modules (log `63e734e4d028`). These
+overlap the focused tests below.
+
+The four Linux v0.3.12 libraries matched their published archives.
+The GNU libraries ran with Debian 12 and the musl libraries with Alpine.
+Each writer opened a temporary directory, advanced it to idle and
+closed it using the released C ABI. ARM64 ran natively on Docker Desktop.
+x86-64 ran under emulation. The released writer logged unavailable
+background schedulers in the manually driven profile. These writer-only
+checks establish loader compatibility. Each platform needs its own
+candidate receipt to qualify conversion.
+
+The transport runner passed 2,240 tests (`547aa385b0d9`), including
+rejection of replaced inputs and partial inventories. The scratch,
+retained receipt and storage I/O checks passed 428 tests and 1,214
+subtests (`122353fbc62b`). Both hosts selected the same 363 packaged
+cases (`332d90663050`) with the new 668-file fixture digest
+`829aece01cca` and eight released inputs. The live writer cases have
+their own receipt and do not count towards the twelve packaged drills.
+
 ### Hosted SQL and graph statements
 
 The [directory converter](https://github.com/antflydb/antfly/commit/bc6eaa32fb)
