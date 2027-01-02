@@ -255,7 +255,10 @@ const max_host_hash_bytes = 1 << 16;
 /// A relaunchable frame whose host data changed this often under one place
 /// in its forward is recorded each time instead.
 const max_static_key_changes = 3;
-const max_schedules = 64;
+/// Compiled segment schedules a plan keeps, one per segment ordinal modulo
+/// this. A GLiNER 2.5 step has about 500 segments; at 64 its ordinals shared
+/// slots and it compiled about 60 schedules a step.
+const max_schedules = 1024;
 
 const StaticKey = struct { last: u64, changes: u8 = 0 };
 
