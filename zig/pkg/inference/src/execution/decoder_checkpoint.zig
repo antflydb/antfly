@@ -400,13 +400,14 @@ pub const Shadow = struct {
     /// holds the model execution scope. Cleanup precedes scope retirement.
     fn initUnderExecution(self: *@This(), runner: *Runtime, dtype: runtime.kv.pool.KvDType) !void {
         std.debug.assert(self.manager == null and self.storage == null and self.state == null);
-        self.manager = runtime.kv.manager.KvManager.init(runner.context.allocator);
-        errdefer self.deinit();
+        // Refuse a backend without a device KV owner before any allocation.
         const backend: runtime.kv.pool.BackendKind = switch (runner.context.backend.kind()) {
             .cuda => .cuda,
             .metal => .metal,
             else => return error.UnsupportedCompactionQueryRoute,
         };
+        self.manager = runtime.kv.manager.KvManager.init(runner.context.allocator);
+        errdefer self.deinit();
         const config = decoder_storage.checkpointPool(backend, dtype, runner.context.model.*);
         const pool = try self.manager.?.addPool(config);
         self.storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(runner.context.allocator, config);
@@ -1363,10 +1364,14 @@ fn checkAttentionMatchQueryWork(raw: ?*anyopaque) !void {
 }
 
 test "checkpoint shadow provisioning failure retires metadata and execution ownership at every allocation failure" {
+    // Provisioning needs only a device KV owner, whatever the build's
+    // receivers: the probe is not a receiver, and a build without CUDA or
+    // Metal must still provision (restore checks the receiver). A backend
+    // without a device KV owner is refused before it allocates or provisions.
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const native = @import("../ops/native_compute.zig");
     const Case = struct {
-        fn run(allocator: std.mem.Allocator, caller_owns_scope: bool) !void {
+        fn run(allocator: std.mem.Allocator, caller_owns_scope: bool, backend_kind: ops.BackendKind) !void {
             var lane = execution_control.ExecutionLane{};
             var mutex = std.atomic.Mutex.unlocked;
             defer std.testing.expect(!lane.owned) catch @panic("checkpoint execution lane leaked");
@@ -1374,9 +1379,11 @@ test "checkpoint shadow provisioning failure retires metadata and execution owne
                 lane: *execution_control.ExecutionLane,
                 mutex: *std.atomic.Mutex,
                 dtype: runtime.kv.pool.KvDType,
+                backend_kind: ops.BackendKind,
                 entered: bool = false,
-                fn kind(_: *anyopaque) ops.BackendKind {
-                    return .cuda;
+                fn kind(raw: *anyopaque) ops.BackendKind {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    return self.backend_kind;
                 }
                 fn provision(raw: *anyopaque, storage: *runtime.kv.storage_runtime.KvStorageRuntime) !void {
                     const self: *@This() = @ptrCast(@alignCast(raw));
@@ -1388,7 +1395,8 @@ test "checkpoint shadow provisioning failure retires metadata and execution owne
                 }
             };
             const dtype: runtime.kv.pool.KvDType = if (caller_owns_scope) .f32 else .f16;
-            var probe = Probe{ .lane = &lane, .mutex = &mutex, .dtype = dtype };
+            var probe = Probe{ .lane = &lane, .mutex = &mutex, .dtype = dtype, .backend_kind = backend_kind };
+            const device_owner = backend_kind == .cuda or backend_kind == .metal;
             var vtable = native.vtable_impl;
             vtable.backendKind = Probe.kind;
             vtable.provisionKvDeviceWriteHook = Probe.provision;
@@ -1401,26 +1409,28 @@ test "checkpoint shadow provisioning failure retires metadata and execution owne
                 var scope = (try executor.context.execution.acquireScope()).?;
                 defer scope.deinit();
                 shadow.initUnderExecution(&executor, dtype) catch |err| switch (err) {
-                    error.InjectedCheckpointProvisionFailure => {},
+                    error.InjectedCheckpointProvisionFailure => try std.testing.expect(device_owner),
+                    error.UnsupportedCompactionQueryRoute => try std.testing.expect(!device_owner),
                     else => return err,
                 };
                 try std.testing.expect(lane.owned);
                 try std.testing.expect(shadow.manager == null and shadow.storage == null and shadow.state == null);
             } else {
                 shadow.initEmpty(&executor) catch |err| switch (err) {
-                    error.InjectedCheckpointProvisionFailure => {},
+                    error.InjectedCheckpointProvisionFailure => try std.testing.expect(device_owner),
+                    error.UnsupportedCompactionQueryRoute => try std.testing.expect(!device_owner),
                     else => return err,
                 };
             }
-            try std.testing.expect(probe.entered);
+            try std.testing.expectEqual(device_owner, probe.entered);
             try std.testing.expect(!lane.owned);
             try std.testing.expect(mutex.tryLock());
             mutex.unlock();
             try std.testing.expect(shadow.manager == null and shadow.storage == null and shadow.state == null);
         }
     };
-    for ([_]bool{ false, true }) |caller_owns_scope|
-        try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{caller_owns_scope});
+    for ([_]ops.BackendKind{ .cuda, .metal, .native }) |backend_kind| for ([_]bool{ false, true }) |caller_owns_scope|
+        try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{ caller_owns_scope, backend_kind });
 }
 
 test "checkpoint shadow CUDA owners retain independent positions without retaining the execution lane" {
