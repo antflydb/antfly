@@ -3480,6 +3480,18 @@ pub const CudaCompute = struct {
     /// whose outputs were validated with it.
     tf32_projections: bool = false,
     fused_residual_layer_norm: bool = false,
+    /// `relativeShiftAttention` runs on token-major operands
+    /// (`relativeShiftAttentionF32Op`) instead of declining to the model's
+    /// head-major tiles. Set by a model runtime whose outputs were validated
+    /// with it.
+    token_major_relative_attention: bool = false,
+    /// The conformer convolution routes: a 1x1, stride-one, unpadded,
+    /// ungrouped `conv2d` over NCHW is a channel-major F32 GEMM
+    /// (`pointwiseConv2dVendor`) instead of the direct convolution, and
+    /// `convReluDepthwise2d` / `gatedDepthwiseSilu` run their fused programs
+    /// (the last two are bit-identical to their unfused chains). Set by a
+    /// model runtime whose outputs were validated with them.
+    pointwise_conv_vendor: bool = false,
     gliner: gliner_family.State = .{},
     decider: decider_family.State = .{},
     /// Artifact-qualified specialty span models retain FP32 attention even
@@ -3521,6 +3533,7 @@ pub const CudaCompute = struct {
     ctx: context_mod.CudaContext,
     scalar_clamp_kernel: @import("scalar_clamp.zig").Kernel = .{},
     relative_score_softmax: RelativeScoreSoftmax = .{},
+    convolution_fused: ConvolutionFused = .{},
     /// Greedy transducer decoding (`transducer_core.zig`), loaded on first use.
     transducer_step: @import("transducer_core.zig").Program = .{},
     relative_score_softmax_launches: u64 = 0,
@@ -5858,6 +5871,7 @@ pub const CudaCompute = struct {
         self.scalar_clamp_kernel.deinit(&self.ctx);
         self.row_selection_stats.deinit(&self.ctx);
         self.relative_score_softmax.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
+        self.convolution_fused.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
         self.transducer_step.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
         if (self.capability_profile == .florence2 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("FLORENCE2 cuda_fused_attention_input_calls={d}\nFLORENCE2 cuda_fused_qkv_split_calls={d}\n", .{ self.florence.fused.attention_input_calls, self.florence.fused.split_calls });
@@ -21710,6 +21724,91 @@ const RelativeScoreSoftmax = @import("embedded_module.zig").EmbeddedModule(struc
     pub const image = @import("embedded_module.zig").profile(relative_score_catalog.relative_score_softmax).image;
 }, relative_score_catalog.relative_score_softmax_entries);
 
+const ConvolutionFused = @import("embedded_module.zig").EmbeddedModule(struct {
+    pub const image = @import("embedded_module.zig").profile(relative_score_catalog.convolution_fused).image;
+}, relative_score_catalog.convolution_fused_entries);
+
+/// `ComputeBackend.convReluDepthwise2d` (`lib/tile`
+/// `native_convolution.StencilReluDepthwise`): the one-channel dense
+/// stencil, ReLU and depthwise stencil in one program; the dense planes are
+/// never stored. Taken with `pointwise_conv_vendor` (the same subsampling
+/// policy); declines otherwise.
+fn convReluDepthwise2dOp(ctx: *anyopaque, input_ct: CT, dense_weight_ct: CT, dense_bias_ct: CT, depthwise_weight_ct: CT, depthwise_bias_ct: CT, channels: usize, height: usize, width: usize, kernel: usize, stride: usize, padding: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!self.pointwise_conv_vendor) return null;
+    if (self.ctx.info.compute_major * 10 + self.ctx.info.compute_minor < 75) return null;
+    if (self.convolution_fused.module == null and (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active)) return null;
+    if (channels == 0 or kernel == 0 or stride == 0) return error.InvalidShape;
+    const mid_h = (std.math.add(usize, height, 2 * padding) catch return error.InvalidShape) -| (kernel - 1);
+    const mid_w = (std.math.add(usize, width, 2 * padding) catch return error.InvalidShape) -| (kernel - 1);
+    if (mid_h == 0 or mid_w == 0) return error.InvalidShape;
+    const mid_h_out = (mid_h - 1) / stride + 1;
+    const mid_w_out = (mid_w - 1) / stride + 1;
+    if (mid_h_out + 2 * padding < kernel or mid_w_out + 2 * padding < kernel) return error.InvalidShape;
+    const out_h = (mid_h_out + 2 * padding - kernel) / stride + 1;
+    const out_w = (mid_w_out + 2 * padding - kernel) / stride + 1;
+    const count = try checkedMul(channels, try checkedMul(out_h, out_w));
+    if (count > std.math.maxInt(u32) or try checkedMul(height, width) > std.math.maxInt(u32)) return null;
+    const input = tensorFromCt(input_ct);
+    const tensors = [_]*CudaTensor{ tensorFromCt(dense_weight_ct), tensorFromCt(dense_bias_ct), tensorFromCt(depthwise_weight_ct), tensorFromCt(depthwise_bias_ct) };
+    try ensureF32(input);
+    try ensureCount(input, height * width);
+    for (tensors, 0..) |tensor, index| {
+        try ensureF32(tensor);
+        try ensureCount(tensor, if (index % 2 == 0) try checkedMul(channels, kernel * kernel) else channels);
+    }
+    var output = try OwnedF32Output.alloc(self, &.{ 1, @intCast(channels), @intCast(out_h), @intCast(out_w) }, count);
+    defer output.deinit();
+    try self.convolution_fused.init(&self.ctx);
+    var dst = output.buffer.ptr;
+    var src = input.buffer.ptr;
+    var pointers = [_]driver_mod.CUdeviceptr{ tensors[0].buffer.ptr, tensors[1].buffer.ptr, tensors[2].buffer.ptr, tensors[3].buffer.ptr };
+    var dims = [_]u32{ @intCast(channels), @intCast(height), @intCast(width), @intCast(mid_h_out), @intCast(mid_w_out), @intCast(out_h), @intCast(out_w), @intCast(kernel), @intCast(stride), @intCast(padding) };
+    var args = [_]?*anyopaque{ &dst, &src, &pointers[0], &pointers[1], &pointers[2], &pointers[3], &dims[0], &dims[1], &dims[2], &dims[3], &dims[4], &dims[5], &dims[6], &dims[7], &dims[8], &dims[9] };
+    const threads = @import("antfly_tile").native_convolution.StencilReluDepthwise.threads;
+    try self.convolution_fused.launch(&self.ctx, .stencil_relu_depthwise, @intCast((count + threads - 1) / threads), 1, threads, &args);
+    self.stats.launch_elementwise += 1;
+    return output.intoTensor();
+}
+
+/// `ComputeBackend.gatedDepthwiseSilu` (`lib/tile`
+/// `native_convolution.GatedDepthwiseSilu`): GLU, centered depthwise
+/// convolution, bias and SiLU over time-major rows in one program (`weight`
+/// `[dim, kernel_size]`, the op's contract). Taken with
+/// `pointwise_conv_vendor` (the conformer convolution policy); declines
+/// otherwise.
+fn gatedDepthwiseSiluOp(ctx: *anyopaque, input_ct: CT, weight_ct: CT, bias_ct: CT, rows: usize, dim: usize, kernel_size: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!self.pointwise_conv_vendor) return null;
+    if (self.ctx.info.compute_major * 10 + self.ctx.info.compute_minor < 75) return null;
+    if (self.convolution_fused.module == null and (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active)) return null;
+    if (rows == 0 or dim == 0 or kernel_size == 0 or kernel_size % 2 == 0) return error.InvalidShape;
+    const count = try checkedMul(rows, dim);
+    if (count > std.math.maxInt(u32) or rows > std.math.maxInt(i32) / 2) return null;
+    const input = tensorFromCt(input_ct);
+    const weight = tensorFromCt(weight_ct);
+    const bias = tensorFromCt(bias_ct);
+    try ensureF32(input);
+    try ensureF32(weight);
+    try ensureF32(bias);
+    try ensureCount(input, try checkedMul(count, 2));
+    try ensureCount(weight, try checkedMul(kernel_size, dim));
+    try ensureCount(bias, dim);
+    var output = try OwnedF32Output.alloc2(self, rows, dim, count);
+    defer output.deinit();
+    try self.convolution_fused.init(&self.ctx);
+    var dst = output.buffer.ptr;
+    var src = input.buffer.ptr;
+    var weight_ptr = weight.buffer.ptr;
+    var bias_ptr = bias.buffer.ptr;
+    var dims = [_]u32{ @intCast(rows), @intCast(dim), @intCast(kernel_size) };
+    var args = [_]?*anyopaque{ &dst, &src, &weight_ptr, &bias_ptr, &dims[0], &dims[1], &dims[2] };
+    const threads = @import("antfly_tile").native_convolution.GatedDepthwiseSilu.threads;
+    try self.convolution_fused.launch(&self.ctx, .gated_depthwise_silu, @intCast((count + threads - 1) / threads), 1, threads, &args);
+    self.stats.launch_elementwise += 1;
+    return output.intoTensor();
+}
+
 fn relativeScoreSoftmaxF32Op(ctx: *anyopaque, content_ct: CT, relative_ct: CT, geometry: ops.RelativeScoreRows, scale: f32, publish_mass: bool) anyerror!?ops.RelativeScoreSoftmax {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.ctx.info.compute_major * 10 + self.ctx.info.compute_minor < 75) return null;
@@ -21736,6 +21835,87 @@ fn relativeScoreSoftmaxF32Op(ctx: *anyopaque, content_ct: CT, relative_ct: CT, g
     try self.relative_score_softmax.launch(&self.ctx, .rows, (rows + 3) / 4, 1, 128, &args);
     self.relative_score_softmax_launches +|= 1;
     return .{ .probabilities = output.intoTensor(), .log_mass = if (mass) |*value| value.intoTensor() else null };
+}
+
+/// Transformer-XL relative attention over one sequence
+/// (`ComputeBackend.relativeShiftAttention`) straight from token-major
+/// `[t, heads * head_dim]` operands: each head's content and position
+/// products are F32 SGEMMs that read its columns in place (leading dimension
+/// `heads * head_dim`, batch stride `head_dim`), the shifted score softmax is
+/// the shared relative-score program, and the value product writes each
+/// head's columns of the token-major context. No operand is transposed or
+/// sliced. Declines (null) when the three `[heads, t, <= 2t]` score planes
+/// exceed the tiled path's budget (`conformer_ops.relativeAttentionTile`).
+fn relativeShiftAttentionF32Op(ctx: *anyopaque, q_content_ct: CT, q_position_ct: CT, k_ct: CT, v_ct: CT, positions_ct: CT, seq_len: usize, num_heads: usize, head_dim: usize, scale: f32) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!self.token_major_relative_attention) return null;
+    const blas = if (self.graph_blas) |*value| value else return null;
+    if (self.ctx.info.compute_major * 10 + self.ctx.info.compute_minor < 75) return null;
+    if (self.relative_score_softmax.module == null and (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active)) return null;
+    const t = seq_len;
+    const heads = num_heads;
+    if (t == 0 or heads == 0 or head_dim == 0) return error.InvalidShape;
+    const score_budget: usize = 80 << 20;
+    if (score_budget / (@sizeOf(f32) * 4) / heads / t < t) return null;
+    const geometry = ops.RelativeScoreRows.init(t, t, heads) orelse return null;
+    const dim = try checkedMul(heads, head_dim);
+    const rel = 2 * t - 1;
+    const operands = [_]CT{ q_content_ct, q_position_ct, k_ct, v_ct, positions_ct };
+    var tensors: [5]*CudaTensor = undefined;
+    for (operands, 0..) |value, index| {
+        const tensor = tensorFromCt(value);
+        try ensureF32(tensor);
+        try ensureCount(tensor, try checkedMul(if (index == 4) rel else t, dim));
+        tensors[index] = tensor;
+    }
+    var content = try OwnedF32Output.alloc(self, &.{ @intCast(heads), @intCast(t), @intCast(t) }, try checkedMul(heads, t * t));
+    defer content.deinit();
+    var relative = try OwnedF32Output.alloc(self, &.{ @intCast(heads), @intCast(t), @intCast(rel) }, try checkedMul(heads, t * rel));
+    defer relative.deinit();
+    var probabilities = try OwnedF32Output.alloc(self, &.{ @intCast(heads), @intCast(t), @intCast(t) }, try checkedMul(heads, t * t));
+    defer probabilities.deinit();
+    var output = try OwnedF32Output.alloc2(self, t, dim, try checkedMul(t, dim));
+    defer output.deinit();
+    try self.relative_score_softmax.init(&self.ctx);
+    const token_elements = try checkedMul(t, dim);
+    // Column-major C^T[keys, queries] = K_h Q_h^T per head.
+    const scores = struct {
+        fn layout(keys: usize, queries: usize, width: usize, pitch: usize, heads_: usize, key_elements: usize, query_elements: usize) @import("libraries.zig").F32StridedBatchedLayout {
+            return .{ .m = keys, .n = queries, .k = width, .batches = heads_, .transpose_a = true, .transpose_b = false, .lda = pitch, .ldb = pitch, .ldc = keys, .stride_a = width, .stride_b = width, .stride_c = keys * queries, .a_elements = key_elements, .b_elements = query_elements, .c_elements = heads_ * keys * queries };
+        }
+    };
+    try self.ctx.makeCurrent();
+    try blas.stridedBatchedF32(self.ctx.stream, @ptrFromInt(content.buffer.ptr), @ptrFromInt(tensors[2].buffer.ptr), @ptrFromInt(tensors[0].buffer.ptr), scores.layout(t, t, head_dim, dim, heads, token_elements, token_elements));
+    try blas.stridedBatchedF32(self.ctx.stream, @ptrFromInt(relative.buffer.ptr), @ptrFromInt(tensors[4].buffer.ptr), @ptrFromInt(tensors[1].buffer.ptr), scores.layout(rel, t, head_dim, dim, heads, try checkedMul(rel, dim), token_elements));
+    var dst = probabilities.buffer.ptr;
+    var content_ptr = content.buffer.ptr;
+    var relative_ptr = relative.buffer.ptr;
+    var rows = geometry.rows;
+    var queries = geometry.queries;
+    var keys = geometry.keys;
+    var factor = scale;
+    var mass_ptr: driver_mod.CUdeviceptr = 0;
+    var args = [_]?*anyopaque{ &dst, &content_ptr, &relative_ptr, &rows, &queries, &keys, &factor, &mass_ptr };
+    try self.relative_score_softmax.launch(&self.ctx, .rows, (rows + 3) / 4, 1, 128, &args);
+    self.relative_score_softmax_launches +|= 1;
+    // Column-major O_h[head_dim, queries] (pitch dim) = V_h[head_dim, keys] P_h^T.
+    try blas.stridedBatchedF32(self.ctx.stream, @ptrFromInt(output.buffer.ptr), @ptrFromInt(tensors[3].buffer.ptr), @ptrFromInt(probabilities.buffer.ptr), .{
+        .m = head_dim,
+        .n = t,
+        .k = t,
+        .batches = heads,
+        .lda = dim,
+        .ldb = t,
+        .ldc = dim,
+        .stride_a = head_dim,
+        .stride_b = t * t,
+        .stride_c = head_dim,
+        .a_elements = token_elements,
+        .b_elements = heads * t * t,
+        .c_elements = token_elements,
+    });
+    self.stats.launch_linear += 3;
+    return output.intoTensor();
 }
 
 fn mergeRelativeAttentionF32Op(ctx: *anyopaque, previous: ops.RelativeAttentionState, next: ops.RelativeAttentionState, heads: u32, queries: u32, dim: u32) anyerror!?ops.RelativeAttentionState {
@@ -34758,6 +34938,67 @@ fn conv1d(ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize, in_cha
     return reshapeOp(ctx, result, &shape);
 }
 
+/// `linear` / `linearNoBias` with TF32 tensor-core compute off: operands,
+/// products and sums in F32. Null (generic `linear` is already F32) unless
+/// the model runtime set `tf32_projections`.
+fn linearStrictF32(ctx: *anyopaque, input: CT, weight: CT, bias: ?CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!self.tf32_projections) return null;
+    self.tf32_projections = false;
+    defer self.tf32_projections = true;
+    return if (bias) |value| try linear(ctx, input, weight, value, rows, in_dim, out_dim) else try linearNoBias(ctx, input, weight, rows, in_dim, out_dim);
+}
+
+/// A pointwise (1x1, stride one, no padding, one group) convolution over
+/// NCHW as one F32 SGEMM per image: `out[oc, pixels] = bias[oc] +
+/// weight[oc, ic] * input[ic, pixels]`, read and written channel-major, so
+/// neither operand is transposed. The output starts as the broadcast bias and
+/// the product accumulates onto it. False when not admitted.
+fn pointwiseConv2dVendor(
+    self: *CudaCompute,
+    output: buffer_mod.DeviceBuffer,
+    input: buffer_mod.DeviceBuffer,
+    weight: buffer_mod.DeviceBuffer,
+    bias: buffer_mod.DeviceBuffer,
+    batch: usize,
+    in_channels: usize,
+    out_channels: usize,
+    height: usize,
+    width: usize,
+    kernel_h: usize,
+    kernel_w: usize,
+    stride_h: usize,
+    stride_w: usize,
+    padding_h: usize,
+    padding_w: usize,
+    groups: usize,
+) !bool {
+    if (!self.pointwise_conv_vendor or groups != 1 or kernel_h != 1 or kernel_w != 1 or stride_h != 1 or stride_w != 1 or padding_h != 0 or padding_w != 0) return false;
+    if (in_channels < 64 or out_channels < 64) return false;
+    const blas = if (self.graph_blas) |*value| value else return false;
+    const pixels = try checkedMul(height, width);
+    const image = try checkedMul(out_channels, pixels);
+    const total = try checkedMul(batch, image);
+    if (total > std.math.maxInt(u32) or pixels > std.math.maxInt(c_int) or in_channels > std.math.maxInt(c_int) or out_channels > std.math.maxInt(c_int)) return false;
+    var input_dims: [8]u32 = @splat(1);
+    var output_dims: [8]u32 = @splat(1);
+    var axes: [8]u32 = @splat(0);
+    input_dims[0] = @intCast(out_channels);
+    output_dims[0] = @intCast(batch);
+    output_dims[1] = @intCast(out_channels);
+    output_dims[2] = @intCast(pixels);
+    axes[0] = 1;
+    try self.kernels.launchPrimitiveBroadcastF32(&self.ctx, output, bias, out_channels, total, input_dims, output_dims, axes, 1, 3);
+    try self.ctx.makeCurrent();
+    for (0..batch) |index| {
+        const out_ptr: *anyopaque = @ptrFromInt(output.ptr + index * image * @sizeOf(f32));
+        const in_ptr: *const anyopaque = @ptrFromInt(input.ptr + index * in_channels * pixels * @sizeOf(f32));
+        try blas.matrix(self.ctx.stream, out_ptr, @ptrFromInt(weight.ptr), in_ptr, out_channels, in_channels, pixels, false, false, true);
+    }
+    self.stats.launch_linear += batch;
+    return true;
+}
+
 fn conv2d(
     ctx: *anyopaque,
     input: CT,
@@ -34793,6 +35034,7 @@ fn conv2d(
     var output = try OwnedF32Output.alloc(self, &.{ @as(i64, @intCast(batch)), @as(i64, @intCast(out_channels)), @as(i64, @intCast(out_h)), @as(i64, @intCast(out_w)) }, out_count);
     defer output.deinit();
     const device = output.buffer;
+    if (try pointwiseConv2dVendor(self, device, input_tensor.buffer, weight_tensor.buffer, bias_tensor.buffer, batch, in_channels, out_channels, height, width, kernel_h, kernel_w, stride_h, stride_w, padding_h, padding_w, groups)) return output.intoTensor();
     if (self.capability_profile == .embedding_gemma2 and (self.embedding_gemma2.policy.audio_conv_gemm or self.embedding_gemma2.policy.audio_conv_bf16) and groups == 1 and kernel_h == 3 and kernel_w == 3 and stride_h == 2 and stride_w == 2 and padding_h == 1 and padding_w == 1 and batch <= 65535) {
         const bf16 = self.embedding_gemma2.policy.audio_conv_bf16 and cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor);
         try (try self.encoderMultimodalModule()).launchAudioConv(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, bias_tensor.buffer, batch, in_channels, out_channels, height, width, bf16);
@@ -36679,6 +36921,10 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .linearAdd = &linearAdd,
     .linearPlanned = &linearPlanned,
     .linearNoBias = &linearNoBias,
+    .linearStrictF32 = &linearStrictF32,
+    .relativeShiftAttention = &relativeShiftAttentionF32Op,
+    .convReluDepthwise2d = &convReluDepthwise2dOp,
+    .gatedDepthwiseSilu = &gatedDepthwiseSiluOp,
     .linearPackedNamed = &embeddingGemma2PackedNamed,
     .linearNoBiasPlanned = &linearNoBiasPlanned,
     .linearNoBiasPair = &linearNoBiasPair,

@@ -283,6 +283,10 @@ pub const BackendTraits = struct {
     /// A 1x1 convolution is faster as a linear over channel-last rows than
     /// through `conv2d`.
     pointwise_conv_as_linear: bool = false,
+    /// A relative-attention query with its content and position biases is
+    /// cheaper as one `linearPair` (one weight twice, the biases as the
+    /// pair's) than as a projection and two broadcast row adds.
+    biased_query_pair: bool = false,
     /// The most rows one dense projection serves; a longer input projects
     /// in chunks of this many rows. 0 is unbounded. Metal's resident
     /// projections are qualified to 16,384 rows.
@@ -292,7 +296,7 @@ pub const BackendTraits = struct {
         return switch (backend_kind) {
             .native => .{ .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true },
             .metal => .{ .prefers_resident_inputs = true, .cache_attention_visible_spans = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
-            .cuda => .{ .attention_visible_spans = true, .cache_attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256 },
+            .cuda => .{ .biased_query_pair = true, .attention_visible_spans = true, .cache_attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256 },
             .wasm => .{ .command_frames = true, .cache_warm_rows = true },
             .webgpu => .{ .command_frames = true },
             else => .{},
@@ -2483,7 +2487,7 @@ pub const RelativeScoreRows = struct {
     relative_width: u32,
     rows: u32,
 
-    fn init(queries: usize, keys: usize, heads: usize) ?RelativeScoreRows {
+    pub fn init(queries: usize, keys: usize, heads: usize) ?RelativeScoreRows {
         const q = std.math.cast(u32, queries) orelse return null;
         const k = std.math.cast(u32, keys) orelse return null;
         const h = std.math.cast(u32, heads) orelse return null;
@@ -2826,25 +2830,10 @@ pub const NativeQuantTimingStats = struct {
     metal_runtime_deberta_encoder_layer_attempts: u64 = 0,
     metal_runtime_deberta_encoder_layer_successes: u64 = 0,
     metal_runtime_deberta_encoder_layer_fallbacks: u64 = 0,
-    metal_runtime_nomic_bert_encoder_layer_attempts: u64 = 0,
-    metal_runtime_nomic_bert_encoder_layer_successes: u64 = 0,
-    metal_runtime_nomic_bert_encoder_layer_fallbacks: u64 = 0,
-    metal_runtime_nomic_bert_encoder_layer_nanos: u128 = 0,
     metal_runtime_nomic_bert_borrowed_f32_weight_hits: u64 = 0,
     metal_runtime_nomic_bert_pool_normalize_attempts: u64 = 0,
     metal_runtime_nomic_bert_pool_normalize_successes: u64 = 0,
     metal_runtime_nomic_bert_pool_normalize_failures: u64 = 0,
-    metal_runtime_nomic_bert_qkv_rope_calls: u64 = 0,
-    metal_runtime_nomic_bert_rope_pair_calls: u64 = 0,
-    metal_runtime_nomic_bert_rope_pair_fallbacks: u64 = 0,
-    metal_runtime_nomic_bert_sdpa_q8_calls: u64 = 0,
-    metal_runtime_nomic_bert_attention_calls: u64 = 0,
-    metal_runtime_nomic_bert_attention_post_calls: u64 = 0,
-    metal_runtime_nomic_bert_ffn_pair_calls: u64 = 0,
-    metal_runtime_nomic_bert_ffn_activation_calls: u64 = 0,
-    metal_runtime_nomic_bert_ffn_output_norm_calls: u64 = 0,
-    metal_runtime_nomic_bert_ffn_fused_calls: u64 = 0,
-    metal_runtime_nomic_bert_ffn_fused_failures: u64 = 0,
     metal_runtime_deberta_relative_qk_pair_calls: u64 = 0,
     metal_runtime_deberta_relative_qk_pair_fallbacks: u64 = 0,
     metal_runtime_dense_qkv_packed_calls: u64 = 0,
@@ -3294,8 +3283,6 @@ pub const DebertaEncoderLayerSpec = backend_contracts.DebertaEncoderLayerSpec;
 pub const DebertaRelativeEmbeddingRequest = backend_contracts.DebertaRelativeEmbeddingRequest;
 pub const DebertaEncoderFramePlanRequest = backend_contracts.DebertaEncoderFramePlanRequest;
 pub const DebertaEncoderLayerRequest = backend_contracts.DebertaEncoderLayerRequest;
-pub const NomicBertEncoderLayerSpec = backend_contracts.NomicBertEncoderLayerSpec;
-pub const NomicBertEncoderLayerRequest = backend_contracts.NomicBertEncoderLayerRequest;
 pub const MaskedMeanNormalizeRequest = backend_contracts.MaskedMeanNormalizeRequest;
 pub const NomicBertPoolNormalizeRequest = MaskedMeanNormalizeRequest;
 
@@ -3919,7 +3906,6 @@ pub const ComputeBackend = struct {
         plan_segment: PlanSegmentRegion = .{},
         window_attention: WindowAttentionRegion = .{},
         action_scoring: ActionScoringRegion = .{},
-        sequence_encoder: SequenceEncoderRegion = .{},
         speculative: SpeculativeRegion = .{},
         vision: VisionRegion = .{},
         token_selection: TokenSelectionRegion = .{},
@@ -4385,13 +4371,6 @@ pub const ComputeBackend = struct {
         verifyCommit: ?*const fn (ctx: *anyopaque, request: *const Gemma4MtpVerifyCommitRequest) anyerror!?Gemma4MtpVerifyCommitResult = null,
     };
 
-    pub const SequenceEncoderRegion = struct {
-        /// Execute one NomicBERT encoder layer from a previously prepared
-        /// backend-owned slot layout. Backends return null when the shape/path
-        /// should use the ordinary eager attention + SwiGLU sequence.
-        rotaryLayer: ?*const fn (ctx: *anyopaque, request: *const NomicBertEncoderLayerRequest) anyerror!?CT = null,
-    };
-
     pub const ActionScoringRegion = struct {
         features: ?*const fn (ctx: *anyopaque, request: *const LayaActionFeaturesRequest) anyerror!CT = null,
     };
@@ -4572,6 +4551,21 @@ pub const ComputeBackend = struct {
         linearSilu: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
         /// `(x · wᵀ + bias) * scale` in one operation.
         linearScaled: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize, scale: f32) anyerror!?CT = null,
+        /// `linear` (or `linearNoBias` with a null bias) in full F32
+        /// arithmetic: F32 operands and products with F32 accumulation,
+        /// whatever reduced-precision policy the backend applies to its other
+        /// projections (TF32 or half precision tensor cores). Null declines: the
+        /// backend has no such policy, so `linear` is already F32.
+        linearStrictF32: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: ?CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
+        /// A `kernel` x `kernel` convolution with stride `stride` and padding
+        /// `padding` of a one-channel NCHW image `[1, 1, height, width]` into
+        /// `channels` planes (with `dense_bias`), ReLU, then a depthwise
+        /// convolution of each plane with the same kernel, stride and padding
+        /// (with `depthwise_bias`): `[1, channels, out_h, out_w]` of the
+        /// depthwise stage, without the intermediate planes. The same products
+        /// as `conv2d`, `relu`, `conv2d` with `groups = channels`, summed in
+        /// the same order. Null declines.
+        convReluDepthwise2d: ?*const fn (ctx: *anyopaque, input: CT, dense_weight: CT, dense_bias: CT, depthwise_weight: CT, depthwise_bias: CT, channels: usize, height: usize, width: usize, kernel: usize, stride: usize, padding: usize) anyerror!?CT = null,
 
         /// Y = X @ W^T + bias + residual. Backends may fuse projection,
         /// bias, and residual add; callers fall back to linear + add.
@@ -7488,6 +7482,21 @@ pub const ComputeBackend = struct {
         return null;
     }
 
+    /// `linear` in full F32 arithmetic (`VTable.linearStrictF32`), or
+    /// `linearNoBias` when `bias` is null. Falls back to those entries on a
+    /// backend without a reduced-precision projection policy.
+    pub fn linearStrictF32(self: *const ComputeBackend, input: CT, weight: CT, bias: ?CT, rows: usize, in_dim: usize, out_dim: usize) !CT {
+        if (self.vtable.linearStrictF32) |f| if (try f(self.ptr, input, weight, bias, rows, in_dim, out_dim)) |out| return out;
+        return if (bias) |value| self.linear(input, weight, value, rows, in_dim, out_dim) else self.linearNoBias(input, weight, rows, in_dim, out_dim);
+    }
+
+    /// A one-channel convolution, ReLU and a depthwise convolution in one
+    /// pass (`VTable.convReluDepthwise2d`); null when the backend declines.
+    pub fn convReluDepthwise2d(self: *const ComputeBackend, input: CT, dense_weight: CT, dense_bias: CT, depthwise_weight: CT, depthwise_bias: CT, channels: usize, height: usize, width: usize, kernel: usize, stride: usize, padding: usize) !?CT {
+        if (self.vtable.convReluDepthwise2d) |f| return f(self.ptr, input, dense_weight, dense_bias, depthwise_weight, depthwise_bias, channels, height, width, kernel, stride, padding);
+        return null;
+    }
+
     pub fn gatedDepthwiseSilu(self: *const ComputeBackend, input: CT, weight: CT, bias: CT, rows: usize, dim: usize, kernel_size: usize) !?CT {
         if (self.vtable.gatedDepthwiseSilu) |f| return f(self.ptr, input, weight, bias, rows, dim, kernel_size);
         return null;
@@ -9120,13 +9129,6 @@ pub const ComputeBackend = struct {
 
     pub fn debertaEncoderLayer(self: *const ComputeBackend, request: *const DebertaEncoderLayerRequest) !?CT {
         if (self.vtable.regions.relative_encoder.layer) |op| {
-            return op(self.ptr, request);
-        }
-        return null;
-    }
-
-    pub fn nomicBertEncoderLayer(self: *const ComputeBackend, request: *const NomicBertEncoderLayerRequest) !?CT {
-        if (self.vtable.regions.sequence_encoder.rotaryLayer) |op| {
             return op(self.ptr, request);
         }
         return null;

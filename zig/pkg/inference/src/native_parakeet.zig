@@ -564,6 +564,10 @@ pub const Model = struct {
         const initialized = platform.time.monotonicNs();
         compute.wide_f32_vendor = true;
         compute.fused_residual_layer_norm = true;
+        // The subsampling's pointwise convolutions as channel-major F32 GEMMs.
+        compute.pointwise_conv_vendor = true;
+        // Relative attention reads the token-major projections in place.
+        compute.token_major_relative_attention = true;
         {
             compute.runtime_policy.workspace_bytes = 32 << 20;
         }

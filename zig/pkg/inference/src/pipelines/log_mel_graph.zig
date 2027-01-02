@@ -35,6 +35,11 @@
 //! taps over a 30 s window took 4.7 ms of a 72 ms Parakeet forward on the
 //! M4 Max; the products take a fraction of it and produce time-major rows,
 //! so the transpose goes too.
+//!
+//! The block form's products are full F32 (`linearStrictF32`) on every
+//! backend, whatever precision the model's own projections take: the
+//! diarizer's CUDA backend runs its projections on TF32 tensor cores, and a
+//! TF32 DFT turned quiet stretches of a recording into speech there.
 
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
@@ -307,7 +312,7 @@ pub const Frontend = struct {
         for (0..blocks) |index| {
             const slice = try cb.sliceRows2D(allocator, rows, index, count, hop);
             defer cb.free(slice);
-            const part = try cb.linearNoBias(slice, self.dft_blocks[index].?, count, hop, 2 * bins);
+            const part = try cb.linearStrictF32(slice, self.dft_blocks[index].?, null, count, hop, 2 * bins);
             if (spectrum) |sum| {
                 defer cb.free(part);
                 const next = try cb.add(sum, part);
@@ -319,7 +324,7 @@ pub const Frontend = struct {
         defer cb.free(squared);
         cb.free(spectrum.?);
         spectrum = null;
-        const energy = try cb.linear(squared, self.mel_rows.?, self.guard, count, 2 * bins, mels);
+        const energy = try cb.linearStrictF32(squared, self.mel_rows.?, self.guard, count, 2 * bins, mels);
         defer cb.free(energy);
         return cb.primLog(energy);
     }

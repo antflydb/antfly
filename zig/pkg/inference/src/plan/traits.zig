@@ -211,6 +211,8 @@ pub fn entry(comptime op: Op) Entry {
         .linearResidual => .{ .behavior = .pure },
         .linearQuickGelu => .{ .behavior = .pure },
         .linearSilu => .{ .behavior = .pure },
+        .linearStrictF32 => .{ .behavior = .pure },
+        .convReluDepthwise2d => .{ .behavior = .pure },
         .geluNew => .{ .behavior = .pure },
         .concatRows2D => .{ .behavior = .pure },
         .reshape2D => .{ .behavior = .pure },

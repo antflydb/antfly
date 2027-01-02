@@ -29196,6 +29196,220 @@ and `test-webgpu-worker-transfers.mjs` were not run.
   device (there is no reduce-max backend op) for the max - 8 floor.
 - The diarizer F16 (skipped, as asked).
 
+## Tier 1 encoders on plans only, round five, 2027-01-02
+
+Branch `followups-encoders5` from `plan-followups` 81d785ece1 (round four
+merged). Follows "Tier 1 encoders on plans only, round four". Every number
+below is the plan path. "base" is a ReleaseFast install of 81d785ece1 built
+on glowworm the same way as the head.
+
+### Parakeet on CUDA: the subsampling and attention without layout copies
+
+A second sync-after-launch profile of base (round four's temporary profiler,
+now also wrapping cuBLAS `sgemm`/`sgemmStridedBatched`, keyed by kernel and
+grid, with the host time between synchronized calls summed) put the stem's
+`antfly_conv2d_f32` calls at 4.2 to 4.6 ms each, and all of them at a grid
+of about 24,000 blocks: 6.1 M outputs of 256 products each. That is the
+subsampling's first pointwise (1x1) convolution, not the dense 3x3 stem (9
+products an output): CUDA took every pointwise convolution through the
+direct kernel because `pointwise_conv_as_linear` is Metal-only. So the stem
+is not an implicit GEMM job; the pointwise convolution is a GEMM.
+
+Changes (all backend operations a plan reaches; Metal and the CPU decline
+the new entries and keep their routes):
+- **Pointwise convolution as a channel-major SGEMM.** `conv2d` with a 1x1
+  kernel, stride one, no padding and one group takes
+  `pointwiseConv2dVendor` when the model runtime sets
+  `pointwise_conv_vendor` (Parakeet and the diarizer): the broadcast bias,
+  then `out[oc, pixels] += weight[oc, ic] * input[ic, pixels]` as one F32
+  SGEMM per image, reading and writing NCHW directly (no transposes).
+- **Dense stem, ReLU and first depthwise stage in one program**
+  (`convReluDepthwise2d`, `lib/tile` `native_convolution.StencilReluDepthwise`,
+  standalone image `convolution_fused_f32.ptx`): one thread per depthwise
+  output evaluates the nine dense outputs under its taps in registers, so
+  the 256 dense planes (the subsampling's largest tensor, 98 MB for a 30 s
+  window) are never stored or reread. Bit-identical to the direct chain.
+- **Conformer convolution core in one program** (`gatedDepthwiseSilu`, the
+  existing op, now on CUDA: `native_convolution.GatedDepthwiseSilu`): GLU,
+  centered depthwise taps, bias and SiLU; it replaces GLU rows, the padded
+  copy, the causal depthwise, the centered slice, a materialized bias
+  broadcast, the add and SiLU. Bit-identical to that chain.
+- **Relative attention on token-major operands** (`relativeShiftAttention`,
+  existing op, now on CUDA when the three score planes fit the tiled path's
+  budget): the content and position products are strided-batched F32
+  SGEMMs that read each head's columns in place (leading dimension `heads *
+  head_dim`, batch stride `head_dim`), the shared relative-score softmax,
+  and a value product that writes each head's columns of the token-major
+  context. It replaces six transposes, the relative-position slice and the
+  context transpose per sequence and layer.
+- **Query and key/value as pair projections** (trait `biased_query_pair`,
+  CUDA): `q + u` and `q + v` come from one `linearPair` over the query
+  weight with `u` and `v` as its biases, K and V from one
+  `linearNoBiasPair`: the input is cast to F16 twice instead of three
+  times and the two materialized bias broadcasts and adds go (Parakeet has
+  no projection biases; the diarizer, which has, keeps its route).
+
+`parakeet transcribe` of the 180 s file (seven batched windows), ReleaseFast
+dev CLI, 12 repeats, last four: base 358 to 362 ms, head 221 to 225. The
+head's sync profile no longer has a transpose, broadcast or direct
+convolution near the top: cuBLASLt, the TDT decoder's LSTM steps, the
+feed-forward SiLU and 0.5 scale (`elementwise`, `scale`), the F16 casts of
+the 4,096-wide activations and the residual layer norms lead; the fused
+stem is 1.1 ms a window.
+
+Served (`sweep.py --groups parakeet`, warm server per arm, one priority
+hold, exclusive GPU, medians in ms):
+
+| Parakeet (CUDA) | head | base | PyTorch bf16 | head / fastest |
+|---|---|---|---|---|
+| 10 s | 36.4 | 44.7 | 83.0 | 0.44 |
+| 60 s | 114 | 158 | 314 | 0.36 |
+| 180 s | 267 | 393 | 1,017 | 0.26 |
+| 30 s, one | 76.3 | 98.7 | 169 | 0.45 |
+| 30 s, four at once | 176 | 263 | 237 | 0.74 |
+| 30 s, eight at once | 323 | 491 | 341 | 0.95 |
+
+Peak device memory 2,161 MiB (base 2,849, PyTorch bf16 3,085); peak RSS
+2,796 MiB (base 2,967, PyTorch 4,608). Word agreement with PyTorch bf16 is
+the same as before (100% at 10 s and 30 s, 98.8% at 60 s, 97.4% at 180 s),
+and the CLI transcripts of base and head are identical word for word at 10 s
+(29 words), 180 s (493), 300 s (812), 600 s (1,637) and 60 min (9,858, the
+FLAC of round four).
+
+Four and eight concurrent requests now beat PyTorch bf16 (round four: 263
+and 479 against 240 and 342).
+
+### The diarizer on CUDA: the front end in F32, the fused step back on
+
+The front end's block-form products now go through a new optional entry,
+`linearStrictF32` (`linear`/`linearNoBias` with full F32 arithmetic): CUDA
+runs it with the model's TF32 policy switched off for that call; backends
+without a reduced-precision policy decline and take `linear`. Both the DFT
+blocks and the filterbank product use it, so the streamed `embedRange` step
+and the offline `embedPcm` route (which had the same TF32 products on CUDA)
+are both F32 now. `Model.embedRange` no longer declines on CUDA.
+
+New test "diarization device front end matches the host features over quiet
+audio on accelerated backends": a tone, then noise at 2e-5, through the
+device range front end against the host transform; max |log-mel diff|
+1.9e-6 on CUDA and on Metal.
+
+CLI segments (CUDA), head against base (base takes the host transform on
+streamed steps): identical at 10 and 180 s; at 300, 600 s and 60 min the
+only differences are 10 ms boundary moves (1 of 16 segments at 300 s, 7 of
+33 at 600 s) and, at 60 min, a few short pauses (1 to 2 s) inside long turns
+that one arm splits and the other does not (254 against 248 segments). The
+three quiet stretches round four's TF32 front end marked as speech (225.6
+to 234.7, 285.6 to 294.7, 465.6 to 474.7 s) are silent. (The CLI writes
+its RTTM to stdout next to its log lines; the comparison read the SPEAKER
+lines of both arms from the same kind of file.)
+
+Served (`sweep.py --groups diarizer`, one priority hold, medians in ms; DER
+is the sweep's frame error of our served segments against PyTorch bf16's):
+
+| Diarizer (CUDA) | head | base | PyTorch bf16 | head / fastest | DER vs PyTorch, head | round four fused (TF32) DER |
+|---|---|---|---|---|---|---|
+| 10 s | 16.1 | 16.8 | 24.2 | 0.67 | 6.52% | 6.52% |
+| 60 s | 47.2 | 52.6 | 55.2 | 0.85 | 8.77% | 8.79% |
+| 180 s | 140 | 161 | 123 | 1.14 | 9.23% | 9.23% |
+| 300 s | 238 | 271 | 201 | 1.19 | 8.91% | 16.13% |
+| 600 s | 502 | 560 | 377 | 1.33 | 9.30% | 14.78% |
+
+The fused step gives back round four's gain (10 to 12% from 60 s) and the
+DER at 300 and 600 s returns from round four's 16.1/14.8% to 8.9/9.3%.
+Peak device memory 688 MiB (base 689, PyTorch 555), RSS 692 MiB (base 624,
+PyTorch 2,365).
+
+### Where the diarizer's 600 s request goes
+
+The Nemotron 3 diarizer is not a conformer: its step is a RoPE transformer
+over the speaker cache and the new chunk (up to 684 rows) and its embedding
+is a frame-stacking projection, so none of the Parakeet changes above touch
+it; only the front end does. A served 600 s request with
+`ANTFLY_DIARIZATION_STAGE_TRACE=1` and `ANTFLY_REQUEST_STAGE_TRACE=1` (head,
+CUDA, three warm requests; 493 ms median at the client):
+
+| 600 s served (CUDA, head) | calls | ms |
+|---|---|---|
+| step forwards (324, 664, then 684 rows) | 23 | 290 to 298 (12.6 to 13 each) |
+| PCM-to-embedding forwards | 59 | 28 to 31 |
+| rest of `speaker_advance` (analyzer host work) | 59 | 17 to 20 |
+| `speaker_read` (next step's PCM, resampled) | 59 | 19 to 20 |
+| `speaker_checkpoint_durable` (two hashes, write, fsync) | 2 | 20 to 22 |
+| `speaker_checkpoint` (memory cache) | 68 | 10 |
+| `speaker_encode` (`Analyzer.encode`) | 59 | 2.2 to 2.5 |
+| `chunk_parse` + `chunk_input` (body, base64, WAV) | 1 + 1 | 9.5 to 12.6 |
+| other server time inside the request | | 45 to 60 |
+| request span on the server | | 461 to 480 |
+
+The forwards are 320 to 330 ms of it, and 90% of that is the 23 step
+forwards. The host work between forwards inside the model code is 17 to 20
+ms; the served loop around it (reading, state encoding, memory and durable
+checkpoints) adds about 55 ms, and the request path outside the speaker loop
+another 45 to 60 ms plus about 20 ms at the client. PyTorch's 377 ms is
+measured in-process from decoded PCM (feature extraction included; no HTTP,
+no base64, no checkpoints). Removing every host cost would still leave 320
+ms of forwards against 377: the step forwards (TF32 projections, F32
+attention; the diarizer's F16 weights were skipped by decision in round
+four) are the part to attack, with the served loop's 55 ms second. A CLI
+stage trace was taken too but its lines interleave with other log output,
+so its counts are not usable.
+
+### NomicBERT on Metal: the direct route is gone (user decision)
+
+NomicBERT stays on the planned route untuned (it is not tier 1), and the
+direct Metal forward that round three made unreachable is deleted:
+`forwardEmbeddingCT`, `forwardCTImpl`'s resident-slot and command-frame
+branches, `preplanMetalEncoder` and the slot layout, the Metal encoder-layer
+executor (`nomicBertEncoderLayerOp` and its scratch-plan form, the
+`sequence_encoder.rotaryLayer` region, `NomicBertEncoderLayerRequest`),
+`nomicBertRopePairOp`, six Metal runtime wrappers only they called, and
+their timing counters. `forwardCT` is now the plain ops forward the planned
+route already ran (regions hidden, no frame), so the planned embeddings are
+the same sequence of backend calls as before. `nomic_bert` stays in
+`plan_safe_architectures`. Left in place: the Objective-C paired-RoPE program
+(`antfly_metal_encode_rotary_pair`, its pipeline and the runtime test "metal
+native Nomic paired RoPE matches two dispatches"), now reached only by that
+test; removing it needs a Metal artifact regeneration.
+
+### Tests
+
+New: "conformer CUDA subsampling and relative attention routes match the
+generic CUDA routes" (the fused stem and the fused GLU-depthwise-SiLU equal
+their unfused CUDA chains bit for bit; the pointwise GEMM matches the direct
+convolution within 1e-4 relative; token-major relative attention matches
+the head-major tiles within 1.8e-7 at 1, 7 and 45 frames) and "diarization
+device front end matches the host features over quiet audio on accelerated
+backends".
+
+Filtered Debug `-Dstrip=true` full test binaries on the head:
+- CUDA (glowworm, shared lane): `conformer`, `arakeet`, `diariz`,
+  `transducer`, `lstm step`, `log-mel`, `plan compute`: 162 selected, 149
+  passed, 13 skipped.
+- Metal (stinkbug): the same filters plus `nomic`, `Nomic`, `bert`: 289
+  selected, 268 passed, 20 skipped, 1 failed: "diarization plan steps over a
+  cached FastConformer match uncached eager steps" with FileNotFound, because
+  stinkbug has no Sortformer checkpoint and the run pointed
+  `ANTFLY_SORTFORMER_MODEL_DIR` at the store path anyway (it passed on CUDA).
+
+`zig build check -Dstrip=true` on macOS (Metal, stinkbug) and Linux
+`-Dcuda=true` (glowworm); `scripts/check_pruned_builds.sh --jobs 2`: 68 of
+68; `wasm-test -Dmetal=false` (passes, including the embedded smoke tests)
+and `inference-wasm -Dmetal=false` build.
+
+### Not done
+
+- The diarizer on CUDA is still 14 to 33% behind PyTorch bf16 from 180 s
+  (600 s: 502 against 377). The step forwards alone (about 295 ms at 600 s)
+  need a faster step (the F16 weights skipped in round four, or a faster
+  attention at 684 rows); the served speaker loop's reading, state encoding
+  and checkpoints (about 55 ms) are the next host cost.
+- The Parakeet feed-forward still runs bias, SiLU and the 0.5 scale as
+  separate passes with an F16 cast before each GEMM (`linearSilu` and
+  `linearScaled` have no CUDA entry); these and the TDT decoder's LSTM steps
+  lead the head's profile.
+- The Objective-C paired-RoPE program is reached only by its test (above).
+
 ## Gemma 4 on CUDA against the BF16 oracle, 2027-01-01
 
 Branch `plan-2106-a4bcuda-r8` (hand-back head `a4bcuda-r8-head`), on

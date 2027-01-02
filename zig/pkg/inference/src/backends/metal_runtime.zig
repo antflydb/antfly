@@ -3192,53 +3192,6 @@ fn applyTwoAxisRotary(self: anytype, request: anytype, comptime packed_qkv: bool
     return output;
 }
 
-/// Apply the same RoPE parameters to two owned destinations in one encoder.
-pub fn decoderRuntimeApplyRopePair(self: anytype, request: anytype) !?RuntimeRopePairResult {
-    const runtime = self.raw_decode_runtime orelse return null;
-    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(self.raw_decode_runtime)) return null;
-    if (!request.first.isDevice() or !request.second.isDevice()) return null;
-    if (request.head_dim == 0 or request.rope_dim == 0) return null;
-    const total_values = request.first.elemCount();
-    if (total_values == 0 or total_values != request.second.elemCount() or total_values % request.head_dim != 0) return null;
-    const total_chunks = total_values / request.head_dim;
-    if (request.positions.len != total_chunks) return null;
-
-    const positions_u32 = try std.heap.c_allocator.alloc(u32, total_chunks);
-    defer std.heap.c_allocator.free(positions_u32);
-    for (request.positions, 0..) |position, index| {
-        if (position > std.math.maxInt(u32)) return null;
-        positions_u32[index] = @intCast(position);
-    }
-
-    const bytes = try std.math.mul(usize, total_values, @sizeOf(f32));
-    var first = try MetalTensor.deviceAllocate(runtime, bytes, .private, request.first.shape());
-    var published = false;
-    defer if (!published) first.deinit();
-    var second = try MetalTensor.deviceAllocate(runtime, bytes, .private, request.second.shape());
-    defer if (!published) second.deinit();
-    const rc = antfly_metal_encode_rotary_pair(
-        runtime,
-        request.first.deviceHandle(),
-        request.first.deviceByteOffset(),
-        request.second.deviceHandle(),
-        request.second.deviceByteOffset(),
-        positions_u32.ptr,
-        total_chunks,
-        request.head_dim,
-        request.rope_dim,
-        request.theta,
-        request.freq_scale,
-        if (request.consecutive_pairs) 1 else 0,
-        first.deviceHandle(),
-        first.deviceByteOffset(),
-        second.deviceHandle(),
-        second.deviceByteOffset(),
-    );
-    if (rc != 0) return null;
-    published = true;
-    return .{ .first = first, .second = second };
-}
-
 pub fn decoderRuntimeApplyHeadRmsNormRope(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
@@ -5059,48 +5012,6 @@ pub fn decoderRuntimeNative16EmbeddingLookupDeviceToken(comptime bf16: bool, sel
         return null;
     }
     return output;
-}
-
-pub fn decoderRuntimeApplyAddLayerNormInto(
-    self: anytype,
-    request: anytype,
-    output: MetalTensor,
-    stats: anytype,
-) !bool {
-    const runtime = self.raw_decode_runtime orelse return false;
-    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return false;
-    if (request.hidden_size == 0 or request.slot >= decoder_runtime_layer_norm_slot_capacity or
-        !rawLayerNormSlotPrepared(self, request.slot) or
-        self.raw_layer_norm_slot_hidden_sizes[request.slot] != request.hidden_size)
-    {
-        return false;
-    }
-    if (!request.a.isDevice() or !request.b.isDevice() or !output.isDevice() or
-        request.a.ndim() != 2 or request.b.ndim() != 2 or output.ndim() != 2)
-    {
-        return false;
-    }
-    const rows: usize = @intCast(request.a.dim(0));
-    if (rows == 0 or @as(usize, @intCast(request.a.dim(1))) != request.hidden_size or
-        @as(usize, @intCast(request.b.dim(0))) != rows or @as(usize, @intCast(request.b.dim(1))) != request.hidden_size or
-        @as(usize, @intCast(output.dim(0))) != rows or @as(usize, @intCast(output.dim(1))) != request.hidden_size)
-    {
-        return false;
-    }
-    stats.decoder_runtime_apply_layer_norm_calls += 1;
-    return antfly_metal_decode_runtime_apply_add_layer_norm_device(
-        runtime,
-        request.slot,
-        request.a.deviceHandle(),
-        request.a.deviceByteOffset(),
-        request.b.deviceHandle(),
-        request.b.deviceByteOffset(),
-        rows,
-        request.hidden_size,
-        request.eps,
-        output.deviceHandle(),
-        output.deviceByteOffset(),
-    ) == 0;
 }
 
 /// An explicitly selected destination in the already-reserved dense plan.
@@ -8267,69 +8178,6 @@ pub fn decoderRuntimeSdpaF32Device(self: anytype, request: anytype) !?MetalTenso
     return output_device;
 }
 
-/// Strict sequence-major NomicBERT attention variant with a caller-owned
-/// output buffer. Nomic v1.5 has no additive attention bias here; retaining
-/// that restriction keeps the generic SDPA path available for every other
-/// model layout.
-pub fn decoderRuntimeApplyNomicSdpaF32Into(
-    self: anytype,
-    q: MetalTensor,
-    k: MetalTensor,
-    v: MetalTensor,
-    mask: ?MetalTensor,
-    batch: usize,
-    seq_len: usize,
-    num_heads: usize,
-    head_dim: usize,
-    output: MetalTensor,
-) !bool {
-    const runtime = self.raw_decode_runtime orelse return false;
-    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return false;
-    if (!q.isDevice() or !k.isDevice() or !v.isDevice() or !output.isDevice() or
-        batch == 0 or seq_len == 0 or num_heads == 0 or head_dim == 0)
-    {
-        return false;
-    }
-    const hidden = std.math.mul(usize, num_heads, head_dim) catch return false;
-    const rows = std.math.mul(usize, batch, seq_len) catch return false;
-    const total = std.math.mul(usize, rows, hidden) catch return false;
-    if (q.elemCount() != total or k.elemCount() != total or v.elemCount() != total or output.elemCount() != total) return false;
-    const shape = [_]i32{ @intCast(rows), @intCast(hidden) };
-    if (!std.mem.eql(i32, q.shape(), &shape) or !std.mem.eql(i32, k.shape(), &shape) or
-        !std.mem.eql(i32, v.shape(), &shape) or !std.mem.eql(i32, output.shape(), &shape))
-    {
-        return false;
-    }
-    var mask_mut: ?MetalTensor = if (mask) |tensor| tensor else null;
-    if (mask_mut) |*mask_tensor| {
-        if (!mask_tensor.isDevice() or mask_tensor.elemCount() != rows) return false;
-    }
-    return metalSdpaRuntimeSucceeded(antfly_metal_decode_runtime_sdpa_f32_device(
-        runtime,
-        q.deviceHandle(),
-        q.deviceByteOffset(),
-        k.deviceHandle(),
-        k.deviceByteOffset(),
-        v.deviceHandle(),
-        v.deviceByteOffset(),
-        null,
-        0,
-        if (mask_mut) |*mask_tensor| mask_tensor.deviceHandle() else null,
-        if (mask_mut) |*mask_tensor| mask_tensor.deviceByteOffset() else 0,
-        batch,
-        seq_len,
-        num_heads,
-        head_dim,
-        0,
-        if (mask_mut != null) 1 else 0,
-        1,
-        0,
-        1,
-        output.deviceHandle(),
-        output.deviceByteOffset(),
-    )) catch false;
-}
-
 pub fn decoderRuntimeFlorenceWindowPackF32Device(
     self: anytype,
     input: MetalTensor,
@@ -10487,42 +10335,6 @@ pub fn decoderRuntimeApplyActivationMultiplyBounded(
     if (rc == 0) return output;
     output.deinit();
     return null;
-}
-
-pub fn decoderRuntimeApplyActivationMultiplyInto(
-    self: anytype,
-    gate: MetalTensor,
-    up: MetalTensor,
-    activation: ops.DecoderRuntimeActivationKind,
-    output: MetalTensor,
-) !bool {
-    const runtime = self.raw_decode_runtime orelse return false;
-    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return false;
-    if (!gate.isDevice() or !up.isDevice() or !output.isDevice() or
-        gate.ndim() != 2 or up.ndim() != 2 or output.ndim() != 2)
-    {
-        return false;
-    }
-    const rows: usize = @intCast(gate.dim(0));
-    const dim: usize = @intCast(gate.dim(1));
-    if (rows == 0 or dim == 0 or
-        @as(usize, @intCast(up.dim(0))) != rows or @as(usize, @intCast(up.dim(1))) != dim or
-        @as(usize, @intCast(output.dim(0))) != rows or @as(usize, @intCast(output.dim(1))) != dim)
-    {
-        return false;
-    }
-    return antfly_metal_decode_runtime_apply_activation_multiply_device(
-        runtime,
-        @backingInt(activation),
-        gate.deviceHandle(),
-        gate.deviceByteOffset(),
-        up.deviceHandle(),
-        up.deviceByteOffset(),
-        rows,
-        dim,
-        output.deviceHandle(),
-        output.deviceByteOffset(),
-    ) == 0;
 }
 
 /// NomicBERT's post-attention FFN, kept entirely in the active encoder frame:
@@ -29015,14 +28827,6 @@ pub fn tryApplyDenseRuntimeLinearWithOutput(
     return finishHostOutput(output, &shape, rc);
 }
 
-/// Encode one prepared dense projection into a caller-owned private device
-/// tensor. This is intentionally active-frame-only: it avoids an otherwise
-/// short-lived Metal allocation in encoder hot paths.
-pub fn decoderRuntimeApplyDenseLinearInto(self: anytype, slot: usize, input: MetalTensor, rows: usize, in_dim: usize, out_dim: usize, output: MetalTensor) !bool {
-    if (!hasActiveFrame(self.raw_decode_runtime)) return false;
-    return decoderRuntimeApplyAudioLinearInto(self, slot, input, rows, in_dim, out_dim, output);
-}
-
 /// Prepared audio slots also support execution without an active frame.
 pub fn decoderRuntimeApplyAudioLinearInto(
     self: anytype,
@@ -29373,63 +29177,6 @@ pub fn tryApplyDenseRuntimeLinearLayerNorm(
         output_device.deviceByteOffset(),
     );
     return finishDeviceOutput(&output_device, rc);
-}
-
-/// Active-frame variant of the dense projection/residual/LayerNorm path with
-/// a caller-provided private output. It preserves the existing F32 MPS
-/// projection implementation while removing an encoder-local allocation.
-pub fn decoderRuntimeApplyDenseLinearLayerNormInto(
-    self: anytype,
-    linear_slot: usize,
-    layer_norm_slot: usize,
-    input: MetalTensor,
-    residual: MetalTensor,
-    rows: usize,
-    in_dim: usize,
-    hidden_size: usize,
-    eps: f32,
-    output: MetalTensor,
-) !bool {
-    const runtime = self.raw_decode_runtime orelse return false;
-    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return false;
-    if (linear_slot >= decoder_runtime_linear_slot_capacity or layer_norm_slot >= decoder_runtime_layer_norm_slot_capacity or
-        rows == 0 or in_dim == 0 or hidden_size == 0)
-    {
-        return false;
-    }
-    if (self.raw_linear_slot_kinds[linear_slot] != .dense or
-        !rawLayerNormSlotPrepared(self, layer_norm_slot) or
-        self.raw_linear_slot_in_dims[linear_slot] != in_dim or self.raw_linear_slot_out_dims[linear_slot] != hidden_size or
-        self.raw_layer_norm_slot_hidden_sizes[layer_norm_slot] != hidden_size)
-    {
-        return false;
-    }
-    if (!input.isDevice() or !residual.isDevice() or !output.isDevice() or
-        input.ndim() != 2 or residual.ndim() != 2 or output.ndim() != 2)
-    {
-        return false;
-    }
-    if (@as(usize, @intCast(input.dim(0))) != rows or @as(usize, @intCast(input.dim(1))) != in_dim or
-        @as(usize, @intCast(residual.dim(0))) != rows or @as(usize, @intCast(residual.dim(1))) != hidden_size or
-        @as(usize, @intCast(output.dim(0))) != rows or @as(usize, @intCast(output.dim(1))) != hidden_size)
-    {
-        return false;
-    }
-    return antfly_metal_decode_runtime_apply_dense_linear_layer_norm_device(
-        runtime,
-        linear_slot,
-        layer_norm_slot,
-        input.deviceHandle(),
-        input.deviceByteOffset(),
-        residual.deviceHandle(),
-        residual.deviceByteOffset(),
-        rows,
-        in_dim,
-        hidden_size,
-        eps,
-        output.deviceHandle(),
-        output.deviceByteOffset(),
-    ) == 0;
 }
 
 pub fn tryApplyQuantizedRuntimeLinearLayerNorm(

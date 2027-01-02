@@ -21,102 +21,11 @@
 // performs full split-half RoPE attention followed by post-norm SwiGLU blocks.
 
 const std = @import("std");
-const platform = @import("antfly_platform");
 const ops = @import("../ops/ops.zig");
 const plan_mod = @import("../plan/root.zig");
 
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
-
-fn traceMetalEncoderPrepare(comptime format: []const u8, args: anytype) void {
-    if (platform.env.getenvBool("ANTFLY_METAL_TRACE_NOMIC_BERT_PREPARE")) {
-        std.debug.print("nomic_bert_prepare: " ++ format ++ "\n", args);
-    }
-}
-
-fn traceMetalEncoderTimingEnabled() bool {
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return platform.env.getenvBool("ANTFLY_METAL_TRACE_NOMIC_BERT_TIMING");
-}
-
-fn monotonicNowNs() u128 {
-    if (@import("builtin").target.cpu.arch.isWasm()) return 0;
-    var ts: std.posix.timespec = undefined;
-    return switch (std.posix.errno(std.posix.system.clock_gettime(.MONOTONIC, &ts))) {
-        .SUCCESS => @intCast(@as(i128, ts.sec) * std.time.ns_per_s + ts.nsec),
-        else => 0,
-    };
-}
-
-fn traceMetalEncoderPhase(phase: []const u8, started_at: u128) u128 {
-    if (started_at == 0) return 0;
-    const finished_at = monotonicNowNs();
-    const elapsed_us = if (finished_at >= started_at) @divTrunc(finished_at - started_at, std.time.ns_per_us) else 0;
-    std.debug.print("nomic_bert_timing: phase={s} elapsed_us={d}\n", .{ phase, elapsed_us });
-    return finished_at;
-}
-
-fn metalEncoderFrameEnabled() bool {
-    return !@import("builtin").target.cpu.arch.isWasm();
-}
-
-// MPSMatrix is faster than the scalar reduction kernels for NomicBERT's F32
-// projections on Apple GPUs. Keep the exact F32 weights.
-fn preferF32MpsLinear() bool {
-    return !@import("builtin").target.cpu.arch.isWasm();
-}
-
-// The backend-owned layer executor is an orchestration optimization only: it
-// uses the same prepared projections and exact kernels as the generic path.
-fn metalEncoderLayerExecutorEnabled() bool {
-    return !@import("builtin").target.cpu.arch.isWasm();
-}
-
-fn metalPoolNormalizeEnabled() bool {
-    return !@import("builtin").target.cpu.arch.isWasm();
-}
-
-fn isOptimizedV15Geometry(config: Config) bool {
-    return config.hidden_size == 768 and
-        config.num_hidden_layers == 12 and
-        config.num_attention_heads == 12 and
-        config.intermediate_size == 3072 and
-        config.rope_theta == 1000.0;
-}
-
-const LinearSlotKind = enum(usize) {
-    qkv,
-    attention_output,
-    fc11,
-    fc12,
-    fc2,
-};
-
-const LayerNormSlotKind = enum(usize) {
-    attention_output,
-    ffn_output,
-};
-
-const linear_specs = [_]struct {
-    kind: LinearSlotKind,
-    weight: []const u8,
-    input_intermediate: bool = false,
-    output_intermediate: bool = false,
-}{
-    .{ .kind = .qkv, .weight = "attn.Wqkv.weight", .output_intermediate = true },
-    .{ .kind = .attention_output, .weight = "attn.out_proj.weight" },
-    .{ .kind = .fc11, .weight = "mlp.fc11.weight", .output_intermediate = true },
-    .{ .kind = .fc12, .weight = "mlp.fc12.weight", .output_intermediate = true },
-    .{ .kind = .fc2, .weight = "mlp.fc2.weight", .input_intermediate = true },
-};
-
-fn linearSlot(layer: usize, kind: LinearSlotKind) usize {
-    return layer * linear_specs.len + @backingInt(kind);
-}
-
-fn layerNormSlot(layer: usize, kind: LayerNormSlotKind) usize {
-    return layer * 2 + @backingInt(kind);
-}
 
 pub const Config = struct {
     vocab_size: u32 = 30528,
@@ -237,8 +146,17 @@ pub fn forwardCT(
     batch: usize,
     seq_len: usize,
 ) !CT {
-    return (try forwardCTImpl(cb, allocator, config, input_ids, attention_mask, token_type_ids, batch, seq_len, null)) orelse
-        error.NomicBertEncoderUnavailable;
+    const total = try validateInputs(config, input_ids, attention_mask, token_type_ids, batch, seq_len);
+    var hidden = try embeddings(cb, allocator, config, input_ids, token_type_ids, total);
+    errdefer cb.free(hidden);
+    for (0..config.num_hidden_layers) |layer| {
+        try cb.checkExecutionControl();
+        const next = try encoderLayer(cb, config, hidden, attention_mask, batch, seq_len, layer);
+        cb.free(hidden);
+        hidden = next;
+    }
+    try cb.checkExecutionControl();
+    return hidden;
 }
 
 /// The Nomic v1.5 embedding with the encoder through a plan over `cb` (regions
@@ -302,183 +220,6 @@ pub fn forwardEmbeddingPlanned(
     return pooled;
 }
 
-fn forwardCTImpl(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-    input_ids: []const i64,
-    attention_mask: []const i64,
-    token_type_ids: ?[]const i64,
-    batch: usize,
-    seq_len: usize,
-    embedding_normalize: ?bool,
-) !?CT {
-    var phase_started_at = if (traceMetalEncoderTimingEnabled()) monotonicNowNs() else 0;
-    const total = try validateInputs(config, input_ids, attention_mask, token_type_ids, batch, seq_len);
-    phase_started_at = traceMetalEncoderPhase("validate", phase_started_at);
-    const resident_slots = try preplanMetalEncoder(cb, allocator, config);
-    if (embedding_normalize != null and !resident_slots) return null;
-    phase_started_at = traceMetalEncoderPhase("preplan", phase_started_at);
-    const Submission = @import("../execution/submission.zig").Scope;
-    var frame = try Submission.beginIfNeeded(cb, resident_slots and cb.kind() == .metal and metalEncoderFrameEnabled());
-    errdefer frame.deinit();
-    if (embedding_normalize != null and !frame.owns) return null;
-    phase_started_at = traceMetalEncoderPhase("begin_frame", phase_started_at);
-    var hidden = try embeddings(cb, allocator, config, input_ids, token_type_ids, total);
-    phase_started_at = traceMetalEncoderPhase("embeddings", phase_started_at);
-    errdefer cb.free(hidden);
-    for (0..config.num_hidden_layers) |layer| {
-        try cb.checkExecutionControl();
-        const next = try encoderLayer(cb, config, hidden, attention_mask, batch, seq_len, layer, resident_slots);
-        cb.free(hidden);
-        hidden = next;
-        if (cb.execution_control != null and frame.owns and
-            (layer + 1) % 2 == 0 and layer + 1 < config.num_hidden_layers)
-        {
-            try frame.finish();
-            try cb.checkExecutionControl();
-            frame = try Submission.begin(cb);
-        }
-    }
-    phase_started_at = traceMetalEncoderPhase("layers", phase_started_at);
-
-    if (embedding_normalize) |normalize| {
-        const pooled = (try cb.nomicBertPoolNormalize(&.{
-            .hidden = hidden,
-            .attention_mask = attention_mask,
-            .batch = batch,
-            .seq_len = seq_len,
-            .hidden_size = config.hidden_size,
-            .normalize = normalize,
-        })) orelse return error.NomicBertPoolNormalizeUnavailable;
-        cb.free(hidden);
-        hidden = pooled;
-        phase_started_at = traceMetalEncoderPhase("pool_normalize", phase_started_at);
-    }
-
-    try frame.finish();
-    try cb.checkExecutionControl();
-    _ = traceMetalEncoderPhase("submit_wait", phase_started_at);
-    return hidden;
-}
-
-fn preplanMetalEncoder(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-) !bool {
-    if (cb.kind() != .metal) {
-        traceMetalEncoderPrepare("decline=backend", .{});
-        return false;
-    }
-    // Resident slots and encoder frames are backend regions. A plan hides
-    // them, so the forward takes the plain ops below and plans end to end.
-    if (cb.vtable.regions.decoder.prepareLinear == null or cb.vtable.regions.commands.beginFrame == null) {
-        traceMetalEncoderPrepare("decline=regions_hidden", .{});
-        return false;
-    }
-    if (!metalEncoderFrameEnabled()) {
-        traceMetalEncoderPrepare("decline=frame_disabled", .{});
-        return false;
-    }
-    if (cb.decoderRuntimeHasActiveFrame()) {
-        traceMetalEncoderPrepare("decline=frame_active", .{});
-        return false;
-    }
-    const layers: usize = config.num_hidden_layers;
-    const hidden: usize = config.hidden_size;
-    const intermediate: usize = config.intermediate_size;
-    if (layers == 0 or hidden == 0 or intermediate == 0) {
-        traceMetalEncoderPrepare("decline=invalid_geometry layers={d} hidden={d} intermediate={d}", .{ layers, hidden, intermediate });
-        return false;
-    }
-    if (slotsPrepared(cb, config)) {
-        traceMetalEncoderPrepare("ready=already_prepared", .{});
-        return true;
-    }
-
-    const zero_hidden_bias = try makeZeroBias(cb, allocator, config.hidden_size);
-    defer cb.free(zero_hidden_bias);
-    const zero_intermediate_bias = try makeZeroBias(cb, allocator, config.intermediate_size);
-    defer cb.free(zero_intermediate_bias);
-    const zero_qkv_bias = try makeZeroBias(cb, allocator, 3 * @as(usize, config.hidden_size));
-    defer cb.free(zero_qkv_bias);
-
-    for (0..layers) |layer| {
-        for (linear_specs) |spec| {
-            const in_dim = if (spec.input_intermediate) intermediate else hidden;
-            const out_dim = if (spec.output_intermediate) if (spec.kind == .qkv) hidden * 3 else intermediate else hidden;
-            var name_buf: [128]u8 = undefined;
-            const weight = try getLayerWeight(cb, layer, spec.weight, &name_buf);
-            defer cb.free(weight);
-            const bias = switch (spec.kind) {
-                .qkv => zero_qkv_bias,
-                .fc11, .fc12 => zero_intermediate_bias,
-                .attention_output, .fc2 => zero_hidden_bias,
-            };
-            if (!(try cb.decoderRuntimePrepareLinear(&.{
-                .slot = linearSlot(layer, spec.kind),
-                .weight = weight,
-                .bias = bias,
-                .in_dim = in_dim,
-                .out_dim = out_dim,
-                .retain_dense_fallback = false,
-                .prefer_f32_mps_fallback = preferF32MpsLinear(),
-            }))) {
-                traceMetalEncoderPrepare("decline=linear layer={d} slot={d} in={d} out={d}", .{ layer, linearSlot(layer, spec.kind), in_dim, out_dim });
-                return false;
-            }
-        }
-
-        var name_buf: [128]u8 = undefined;
-        const norm1_weight = try getLayerWeight(cb, layer, "norm1.weight", &name_buf);
-        defer cb.free(norm1_weight);
-        const norm1_bias = try getLayerWeight(cb, layer, "norm1.bias", &name_buf);
-        defer cb.free(norm1_bias);
-        if (!(try cb.decoderRuntimePrepareLayerNorm(&.{
-            .slot = layerNormSlot(layer, .attention_output),
-            .weight = norm1_weight,
-            .bias = norm1_bias,
-            .hidden_size = hidden,
-        }))) {
-            traceMetalEncoderPrepare("decline=norm1 layer={d} slot={d} hidden={d}", .{ layer, layerNormSlot(layer, .attention_output), hidden });
-            return false;
-        }
-
-        const norm2_weight = try getLayerWeight(cb, layer, "norm2.weight", &name_buf);
-        defer cb.free(norm2_weight);
-        const norm2_bias = try getLayerWeight(cb, layer, "norm2.bias", &name_buf);
-        defer cb.free(norm2_bias);
-        if (!(try cb.decoderRuntimePrepareLayerNorm(&.{
-            .slot = layerNormSlot(layer, .ffn_output),
-            .weight = norm2_weight,
-            .bias = norm2_bias,
-            .hidden_size = hidden,
-        }))) {
-            traceMetalEncoderPrepare("decline=norm2 layer={d} slot={d} hidden={d}", .{ layer, layerNormSlot(layer, .ffn_output), hidden });
-            return false;
-        }
-    }
-    traceMetalEncoderPrepare("ready=prepared", .{});
-    return true;
-}
-
-fn slotsPrepared(cb: *const ComputeBackend, config: Config) bool {
-    const layers: usize = config.num_hidden_layers;
-    const hidden: usize = config.hidden_size;
-    const intermediate: usize = config.intermediate_size;
-    for (0..layers) |layer| {
-        for (linear_specs) |spec| {
-            const in_dim = if (spec.input_intermediate) intermediate else hidden;
-            const out_dim = if (spec.output_intermediate) if (spec.kind == .qkv) hidden * 3 else intermediate else hidden;
-            if (!cb.decoderRuntimeLinearSlotPrepared(linearSlot(layer, spec.kind), in_dim, out_dim)) return false;
-        }
-        if (!cb.decoderRuntimeLayerNormSlotPrepared(layerNormSlot(layer, .attention_output), hidden)) return false;
-        if (!cb.decoderRuntimeLayerNormSlotPrepared(layerNormSlot(layer, .ffn_output), hidden)) return false;
-    }
-    return true;
-}
-
 fn embeddings(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -522,7 +263,6 @@ fn encoderLayer(
     batch: usize,
     seq_len: usize,
     layer: usize,
-    resident_slots: bool,
 ) !CT {
     const H: usize = config.hidden_size;
     const heads: usize = config.num_attention_heads;
@@ -531,34 +271,9 @@ fn encoderLayer(
     const total = batch * seq_len;
     var name_buf: [128]u8 = undefined;
 
-    if (resident_slots and metalEncoderLayerExecutorEnabled()) {
-        if (try cb.nomicBertEncoderLayer(&.{
-            .layer_index = layer,
-            .layer = .{
-                .qkv_linear_slot = linearSlot(layer, .qkv),
-                .attention_output_linear_slot = linearSlot(layer, .attention_output),
-                .fc11_linear_slot = linearSlot(layer, .fc11),
-                .fc12_linear_slot = linearSlot(layer, .fc12),
-                .fc2_linear_slot = linearSlot(layer, .fc2),
-                .attention_layer_norm_slot = layerNormSlot(layer, .attention_output),
-                .ffn_layer_norm_slot = layerNormSlot(layer, .ffn_output),
-            },
-            .hidden = hidden,
-            .attention_mask = attention_mask,
-            .batch = batch,
-            .seq_len = seq_len,
-            .hidden_size = H,
-            .intermediate_size = intermediate,
-            .num_attention_heads = heads,
-            .head_dim = head_dim,
-            .rope_theta = config.rope_theta,
-            .norm_eps = config.layer_norm_eps,
-        })) |output| return output;
-    }
-
     const qkv_w = try getLayerWeight(cb, layer, "attn.Wqkv.weight", &name_buf);
     defer cb.free(qkv_w);
-    const qkv = try linearNoBiasWithSlot(cb, hidden, qkv_w, total, H, H * 3, if (resident_slots) linearSlot(layer, .qkv) else null);
+    const qkv = try cb.linearNoBias(hidden, qkv_w, total, H, H * 3);
     defer cb.free(qkv);
     const q = try cb.sliceLastDim(qkv, 0, H);
     defer cb.free(q);
@@ -580,18 +295,7 @@ fn encoderLayer(
     const norm1_b = try getLayerWeight(cb, layer, "norm1.bias", &name_buf);
     defer cb.free(norm1_b);
     const after_attn = blk: {
-        if (resident_slots) {
-            if (try cb.decoderRuntimeApplyLinearLayerNorm(&.{
-                .linear_slot = linearSlot(layer, .attention_output),
-                .layer_norm_slot = layerNormSlot(layer, .attention_output),
-                .input = attended,
-                .residual = hidden,
-                .in_dim = H,
-                .hidden_size = H,
-                .eps = config.layer_norm_eps,
-            })) |fused| break :blk fused;
-        }
-        const attn_out = try linearNoBiasWithSlot(cb, attended, attn_out_w, total, H, H, if (resident_slots) linearSlot(layer, .attention_output) else null);
+        const attn_out = try cb.linearNoBias(attended, attn_out_w, total, H, H);
         defer cb.free(attn_out);
         if (try cb.addLayerNorm(attn_out, hidden, norm1_w, norm1_b, H, config.layer_norm_eps)) |fused| break :blk fused;
         const residual_attn = try cb.add(attn_out, hidden);
@@ -604,17 +308,7 @@ fn encoderLayer(
     defer cb.free(fc11_w);
     const fc12_w = try getLayerWeight(cb, layer, "mlp.fc12.weight", &name_buf);
     defer cb.free(fc12_w);
-    const pair = try linearPairWithSlots(
-        cb,
-        after_attn,
-        fc11_w,
-        fc12_w,
-        total,
-        H,
-        intermediate,
-        if (resident_slots) linearSlot(layer, .fc11) else null,
-        if (resident_slots) linearSlot(layer, .fc12) else null,
-    );
+    const pair = try cb.linearNoBiasPair(after_attn, fc11_w, fc12_w, total, H, intermediate);
     defer cb.free(pair.first);
     defer cb.free(pair.second);
     // Nomic's gated MLP computes fc11(x) * SiLU(fc12(x)).
@@ -627,7 +321,7 @@ fn encoderLayer(
 
     const fc2_w = try getLayerWeight(cb, layer, "mlp.fc2.weight", &name_buf);
     defer cb.free(fc2_w);
-    const ffn_out = try linearNoBiasWithSlot(cb, gated, fc2_w, total, intermediate, H, if (resident_slots) linearSlot(layer, .fc2) else null);
+    const ffn_out = try cb.linearNoBias(gated, fc2_w, total, intermediate, H);
     defer cb.free(ffn_out);
     const norm2_w = try getLayerWeight(cb, layer, "norm2.weight", &name_buf);
     defer cb.free(norm2_w);
@@ -639,45 +333,6 @@ fn encoderLayer(
     const residual_ffn = try cb.add(ffn_out, after_attn);
     defer cb.free(residual_ffn);
     return cb.layerNorm(residual_ffn, norm2_w, norm2_b, H, config.layer_norm_eps);
-}
-
-fn linearNoBiasWithSlot(
-    cb: *const ComputeBackend,
-    input: CT,
-    weight: CT,
-    rows: usize,
-    in_dim: usize,
-    out_dim: usize,
-    slot: ?usize,
-) !CT {
-    if (slot) |prepared_slot| {
-        if (try cb.decoderRuntimeApplyLinear(&.{ .slot = prepared_slot, .input = input, .in_dim = in_dim, .out_dim = out_dim })) |output| return output;
-    }
-    return cb.linearNoBias(input, weight, rows, in_dim, out_dim);
-}
-
-fn linearPairWithSlots(
-    cb: *const ComputeBackend,
-    input: CT,
-    first_weight: CT,
-    second_weight: CT,
-    rows: usize,
-    in_dim: usize,
-    out_dim: usize,
-    first_slot: ?usize,
-    second_slot: ?usize,
-) !ops.LinearNoBiasPairResult {
-    if (first_slot) |slot_a| if (second_slot) |slot_b| {
-        if (try cb.decoderRuntimeApplyLinearPair(&.{ .slot_a = slot_a, .slot_b = slot_b, .input = input, .in_dim = in_dim, .out_dim = out_dim })) |pair| return pair;
-    };
-    return cb.linearNoBiasPair(input, first_weight, second_weight, rows, in_dim, out_dim);
-}
-
-fn makeZeroBias(cb: *const ComputeBackend, allocator: std.mem.Allocator, dim: usize) !CT {
-    const values = try allocator.alloc(f32, dim);
-    defer allocator.free(values);
-    @memset(values, 0);
-    return cb.fromFloat32Shape(values, &.{@intCast(dim)});
 }
 
 fn getLayerWeight(cb: *const ComputeBackend, layer: usize, suffix: []const u8, buf: *[128]u8) !CT {
