@@ -13,11 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Optional macOS arm64 v0.3.12 writer checks alongside the frozen cross-platform archive suite."""
+"""Run a published v0.3.12 writer independently of the frozen archive suite."""
 
 import base64
 import hashlib
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -33,19 +34,40 @@ import antfly_embedded
 pytestmark = pytest.mark.usefixtures("require_native")
 
 
+# Digests of the extracted library, independently of the runner's input pin.
+# Each Linux architecture has both a GNU and a default release archive.
+PUBLISHED_LIBRARIES = {
+    ("darwin", "arm64"): ("f08d60b9c5b66ac586fdfa7bee59790be61eccf62392c7b7ee5c76620eb7d1e0",),
+    ("linux", "aarch64"): (
+        "7dd6b5bd42187d096711e4b6a4bc2ad965d0a05ceb93a61a3938466c2ec7225b",
+        "64c3d1a81f5fcb29d551f2ca6e81d7eaa6b6c5552c7ddecb4486d6e11abc9b56",
+    ),
+    ("linux", "x86_64"): (
+        "3a3e1b4f2dd618dfc98d668532aa7765f637b977f10cb9befd9b2a63da6c89fb",
+        "aeaff73f859c971357c17b4b5944dc728358dccef7e9edb47f87f623f2dd9e51",
+    ),
+}
+
+
+def library_digest(path):
+    with path.open("rb") as binary:
+        return hashlib.file_digest(binary, "sha256").hexdigest()
+
+
 @pytest.fixture
 def previous():
     previous = os.environ.get("ANTFLY_EMBEDDED_V0312_LIBRARY")
     if not previous:
-        pytest.skip("set ANTFLY_EMBEDDED_V0312_LIBRARY to the v0.3.12 macOS arm64 C library")
+        pytest.skip("set ANTFLY_EMBEDDED_V0312_LIBRARY to the v0.3.12 embedded library")
     previous = Path(previous).resolve(strict=True)
-    # Same published binary as the frozen plaintext upgrade fixtures.
-    digest = "f08d60b9c5b66ac586fdfa7bee59790be61eccf62392c7b7ee5c76620eb7d1e0"
-    with previous.open("rb") as binary:
-        assert hashlib.file_digest(binary, "sha256").hexdigest() == digest
+    target = (sys.platform, platform.machine().lower())
+    if target not in PUBLISHED_LIBRARIES:
+        pytest.fail(f"no pinned v0.3.12 library for {target}")
+    digest = library_digest(previous)
+    if digest not in PUBLISHED_LIBRARIES[target]:
+        pytest.fail(f"expected a published v0.3.12 library for {target}")
     yield previous
-    with previous.open("rb") as binary:
-        assert hashlib.file_digest(binary, "sha256").hexdigest() == digest
+    assert library_digest(previous) == digest
 
 
 def assert_writer_fenced(previous, live):

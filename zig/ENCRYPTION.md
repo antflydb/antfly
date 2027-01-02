@@ -15292,21 +15292,34 @@ released fixture, CLI, library, Python source and upgrade tests. The
 Python binding comes from the worktree. Qualify published packages
 separately.
 
-On macOS arm64, also run the live writer tests with
-`ANTFLY_EMBEDDED_V0312_LIBRARY` pointing to the published v0.3.12
-`libantfly.dylib`. Keep its companion library beside it. These tests check
-the released binary digest and exercise a graph replacement, a named
-document table and an empty SQL table with a primary key. They verify
-that the root rejects the released writer even when only a named table
-needed conversion.
+Use `released-embedded-writer` to test a live writer separately. Extract
+the matching [v0.3.12 archive](https://github.com/antflydb/antfly/releases/tag/v0.3.12)
+after checking it against the release checksums. Keep the macOS companion
+library beside `libantfly.dylib`. On Linux use `libantfly.so` from the
+`_gnu` archive for glibc or the unsuffixed archive for musl. Supply the
+trusted digest of the **extracted** library from the table below.
+
+| Release archive | SHA-256 of the writer library |
+| --- | --- |
+| `antfly-embedded_0.3.12_Darwin_arm64.tar.gz` | `f08d60b9c5b66ac586fdfa7bee59790be61eccf62392c7b7ee5c76620eb7d1e0` |
+| `antfly-embedded_0.3.12_Linux_arm64.tar.gz` | `64c3d1a81f5fcb29d551f2ca6e81d7eaa6b6c5552c7ddecb4486d6e11abc9b56` |
+| `antfly-embedded_0.3.12_Linux_arm64_gnu.tar.gz` | `7dd6b5bd42187d096711e4b6a4bc2ad965d0a05ceb93a61a3938466c2ec7225b` |
+| `antfly-embedded_0.3.12_Linux_x86_64.tar.gz` | `aeaff73f859c971357c17b4b5944dc728358dccef7e9edb47f87f623f2dd9e51` |
+| `antfly-embedded_0.3.12_Linux_x86_64_gnu.tar.gz` | `3a3e1b4f2dd618dfc98d668532aa7765f637b977f10cb9befd9b2a63da6c89fb` |
 
 ```sh
-cd py/packages/embedded
-PYTHONPATH=src ANTFLY_LITE_REQUIRE_LIBRARY=1 \
-  ANTFLY_EMBEDDED_V0312_LIBRARY="${ANTFLY_EMBEDDED_V0312_LIBRARY:?}" \
-  ANTFLY_LIBRARY="${ANTFLY_LIBRARY:?}" .venv/bin/python -m pytest -q \
-  tests/test_directory_writer_upgrade.py
+PYTHONPATH=scripts py/packages/embedded/.venv/bin/python -m recovery.local_transport \
+  --focus released-embedded-writer --embedded-library "${ANTFLY_LIBRARY:?}" \
+  --released "${ANTFLY_EMBEDDED_V0312_LIBRARY:?}" \
+  --released-sha256 "${ANTFLY_EMBEDDED_V0312_SHA256:?}"
 ```
+
+The full receipt requires all three cases. A multi-page graph replacement
+preserves the last write through encrypted backup and recovery. Converting
+a named document table or an empty SQL table with a primary key must
+exclude the old writer from the entire database. The runner pins both
+libraries, the Python binding and the fixture code. It runs without a
+server CLI and marks any `--case` subset separately.
 
 #### Local encrypted replica recovery
 

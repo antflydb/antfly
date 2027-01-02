@@ -350,12 +350,13 @@ RELEASED_CLI_VERSION = "0.3.12"
 RELEASED_PROOFS_SHA256 = (
     "750c742a14689f38b0c958cda44aa20a2a52e46ab06cc845edd9f2bea3f73764"
 )
-# The embedded upgrade consumes a frozen export, not a separate writer binary.
+# Keep the frozen export and a live released library as independent gates.
 EMBEDDED_UPGRADE_FOCUS = "released-embedded-upgrade"
+EMBEDDED_WRITER_FOCUS = "released-embedded-writer"
 EMBEDDED_KMS_FOCUS = "embedded-kms"
 # Reclamation loads the native library from the server test project.
 # Only the SDK suites use the embedded project's fixtures and conftest.
-EMBEDDED_SUITES = (EMBEDDED_UPGRADE_FOCUS, EMBEDDED_KMS_FOCUS)
+EMBEDDED_SUITES = (EMBEDDED_UPGRADE_FOCUS, EMBEDDED_WRITER_FOCUS, EMBEDDED_KMS_FOCUS)
 EMBEDDED_FOCUSES = (RECLAIM_FOCUS, *EMBEDDED_SUITES)
 # These are the files as stored. The column test also checks the
 # decompressed v0.3.12 export before opening it.
@@ -844,6 +845,15 @@ FOCUSED = {
             LITE_EXPORT_TEST: (None,),
             "test_pre_encryption_lite_writer_preserves_protected_generation": (None,),
         }
+    },
+    EMBEDDED_WRITER_FOCUS: {
+        "test_directory_writer_upgrade": {
+            "test_v0312_directory_graph_encrypted_upgrade": (None,),
+            "test_v0312_named_table_upgrade_fences_an_untouched_root": (
+                "document",
+                "relational",
+            ),
+        },
     },
     EMBEDDED_UPGRADE_FOCUS: {
         "test_released_plaintext_upgrade": {
@@ -3592,18 +3602,21 @@ def _embedded_environment(env, library):
     )
 
 
-def embedded_upgrade_inputs():
-    """Identify the actual export, local Python binding and restore driver."""
-    fixture = fingerprint(EMBEDDED / "data" / EMBEDDED_FIXTURE)
-    if fixture[1] != EMBEDDED_FIXTURE_SHA256:
-        raise ValueError("released plaintext fixture does not match its pinned SHA-256")
+def embedded_upgrade_inputs(*, live_writer=False):
+    """Identify the local Python binding, drivers and any fixture bytes."""
+    fixture = None
+    if live_writer:
+        drivers = ("directory_writer_fixture.py", "test_directory_writer_upgrade.py")
+    else:
+        fixture = fingerprint(EMBEDDED / "data" / EMBEDDED_FIXTURE)
+        if fixture[1] != EMBEDDED_FIXTURE_SHA256:
+            raise ValueError(
+                "released plaintext fixture does not match its pinned SHA-256"
+            )
+        drivers = ("test_released_plaintext_upgrade.py",)
     driver = {
         name: fingerprint(EMBEDDED / name)
-        for name in (
-            "conftest.py",
-            "test_file_encryption.py",
-            "test_released_plaintext_upgrade.py",
-        )
+        for name in ("conftest.py", "test_file_encryption.py", *drivers)
     }
     return fixture, _embedded_sources(), driver
 
@@ -3612,7 +3625,10 @@ def run_suite(directory, matrix, env, *, selection=None):
     if selection is not None:
         # Only exact, enumerated pytest node IDs can reach the subprocess.
         selectors = sorted(selected_cases(matrix, selection))
-    elif matrix is FOCUSED[EMBEDDED_UPGRADE_FOCUS]:
+    elif (
+        matrix is FOCUSED[EMBEDDED_UPGRADE_FOCUS]
+        or matrix is FOCUSED[EMBEDDED_WRITER_FOCUS]
+    ):
         # A new upgrade case must enter the inventory before it can pass.
         selectors = [f"{module}.py" for module in matrix]
     else:
@@ -3705,7 +3721,7 @@ def local_environment(tools, required):
     )
     if "managed_raft_driver" in tools:
         env["ANTFLY_MANAGED_RAFT_TEST_BIN"] = str(tools["managed_raft_driver"])
-    else:
+    elif "antfly" in tools:
         env.update(ANTFLY_BIN=str(tools["antfly"]), ANTFLY_BINARY=str(tools["antfly"]))
     return env
 
@@ -3783,7 +3799,10 @@ def qualify_focused(
     matrix = FOCUSED[focus]
     # The snapshot host is linked into the test driver. No server CLI is run.
     target = "managed_raft_driver" if focus == SNAPSHOT_FOCUS else "antfly"
-    tools = {target: binary.resolve(strict=True)}
+    live_writer = focus == EMBEDDED_WRITER_FOCUS
+    if live_writer and binary is not None:
+        raise ValueError(f"{focus} uses two libraries and does not accept --binary")
+    tools = {} if live_writer else {target: binary.resolve(strict=True)}
     if matrix is MANAGED_CHECKPOINTS and tools[target].name != "antfly":
         # Both checkpoint fixtures resolve symlinks and require this CLI name.
         raise ValueError(
@@ -3793,10 +3812,11 @@ def qualify_focused(
         if focus != GO_TLS_FOCUS:
             raise ValueError("separate TLS client requires go-sdk-ingress")
         tools["antfly_client"] = client_binary.resolve(strict=True)
-    if focus in RELEASE_FOCUSES:
+    if focus in RELEASE_FOCUSES or live_writer:
         if not released or not released_sha256:
             raise ValueError("upgrade requires --released and --released-sha256")
-        tools["released"] = released.resolve(strict=True)
+        role = "released_embedded" if live_writer else "released"
+        tools[role] = released.resolve(strict=True)
     elif released is not None or released_sha256 is not None:
         raise ValueError("unexpected released writer for this focus")
     tls = focus in (
@@ -3897,7 +3917,16 @@ def qualify_focused(
     if focus in VOLUME_FOCUSES:
         env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"
     builds = {name: fingerprint(path) for name, path in tools.items()}
-    if focus in RELEASE_FOCUSES:
+    if live_writer:
+        previous = builds["released_embedded"][1]
+        if previous != released_sha256:
+            raise ValueError(
+                "released embedded writer does not match the pinned SHA-256"
+            )
+        if previous == builds["embedded"][1]:
+            raise ValueError("candidate and released embedded libraries must differ")
+        env["ANTFLY_EMBEDDED_V0312_LIBRARY"] = str(tools["released_embedded"])
+    elif focus in RELEASE_FOCUSES:
         check_released_writer(tools["released"], builds, released_sha256, env=env)
         prefix = (
             "ANTFLY_PRE_ENCRYPTION_LITE"
@@ -3910,8 +3939,8 @@ def qualify_focused(
     inputs = None
     if focus in EMBEDDED_SUITES:
         directory = EMBEDDED
-    if focus == EMBEDDED_UPGRADE_FOCUS:
-        inputs = embedded_upgrade_inputs()
+    if focus == EMBEDDED_UPGRADE_FOCUS or live_writer:
+        inputs = embedded_upgrade_inputs(live_writer=live_writer)
     kms_inputs = embedded_kms_inputs() if matrix is SDK_RECOVERY else None
     started = datetime.now(UTC)
     if selection is None:
@@ -3922,7 +3951,10 @@ def qualify_focused(
         scope = f"local-loopback/selected-cases/{focus}"
     if client_binary is not None:
         scope += "/separate-client"
-    if inputs is not None and embedded_upgrade_inputs() != inputs:
+    if (
+        inputs is not None
+        and embedded_upgrade_inputs(live_writer=live_writer) != inputs
+    ):
         raise ValueError(
             "released embedded upgrade inputs changed during qualification"
         )
@@ -3932,15 +3964,18 @@ def qualify_focused(
     if inputs is not None:
         fixture, sources, driver = inputs
         report["sha256"].update(
-            plaintext_fixture=fixture[1],
             python_sdk_source=_source_digest(sources),
             upgrade_driver=_source_digest(driver),
         )
-        report["embedded_upgrade"] = {
-            "fixture": EMBEDDED_FIXTURE,
+        evidence = {
             "binding": "python-source-tree",
             "expected_cases": sorted(selected_cases(matrix, selection)),
         }
+        if live_writer:
+            report["embedded_writer"] = {"release": RELEASED_CLI_VERSION, **evidence}
+        else:
+            report["sha256"]["plaintext_fixture"] = fixture[1]
+            report["embedded_upgrade"] = {"fixture": EMBEDDED_FIXTURE, **evidence}
     if selection is not None:
         report["selection"] = {
             "focus": focus,
@@ -4040,7 +4075,7 @@ def main():
     parser.add_argument(
         "--binary",
         type=Path,
-        help="Path to managed-raft-recovery-tests for managed-snapshot-tls, otherwise antfly",
+        help="Path to antfly or managed-raft-recovery-tests for managed-snapshot-tls. Omit for released-embedded-writer.",
     )
     parser.add_argument(
         "--focus", choices=sorted(FOCUSED), help="Run a scoped local check only"
@@ -4065,7 +4100,7 @@ def main():
     parser.add_argument(
         "--released",
         type=Path,
-        help=f"Plaintext writer from the Antfly v{RELEASED_CLI_VERSION} release",
+        help=f"Plaintext writer (library for released-embedded-writer, otherwise CLI) from Antfly v{RELEASED_CLI_VERSION} release",
     )
     parser.add_argument(
         "--released-sha256",
@@ -4079,7 +4114,7 @@ def main():
     parser.add_argument(
         "--embedded-library",
         type=Path,
-        help="Native Python SDK library for full KMS recovery, embedded-kms, encrypted-retirement-quorum or released-embedded-upgrade",
+        help="Native Python SDK library for full KMS recovery, embedded-kms, encrypted-retirement-quorum, released-embedded-upgrade or released-embedded-writer",
     )
     args = parser.parse_args()
     if (args.case or args.list_cases) and not args.focus:
@@ -4089,7 +4124,7 @@ def main():
         return
     if args.client_binary is not None and args.focus != GO_TLS_FOCUS:
         parser.error("--client-binary requires --focus go-sdk-ingress")
-    if args.binary is None:
+    if args.binary is None and args.focus != EMBEDDED_WRITER_FOCUS:
         name = (
             "managed-raft-recovery-tests" if args.focus == SNAPSHOT_FOCUS else "antfly"
         )
@@ -4105,7 +4140,7 @@ def main():
             ):
                 parser.error("focused checks cannot qualify full-suite inputs")
             writer = {"proxy": args.proxy} if args.focus in PROXY_ENV else {}
-            if args.focus in RELEASE_FOCUSES:
+            if args.focus in RELEASE_FOCUSES or args.focus == EMBEDDED_WRITER_FOCUS:
                 if not args.released or not args.released_sha256:
                     parser.error("upgrade requires --released and --released-sha256")
                 writer = {

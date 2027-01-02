@@ -2783,6 +2783,14 @@ def test_released_embedded_inventory_matches_pytest_collection(monkeypatch):
     )
 
 
+def test_released_embedded_writer_inventory_matches_pytest_collection(monkeypatch):
+    cases = collected_embedded_ids(monkeypatch, "test_directory_writer_upgrade.py")
+    assert len(cases) == 3
+    assert cases == sorted(
+        local.expected_cases(local.FOCUSED[local.EMBEDDED_WRITER_FOCUS])
+    )
+
+
 def test_released_restore_job_inventory_matches_pytest_collection():
     cases = collected_ids(
         "test_backup_restore.py::test_released_plaintext_raft_restore_job_survives_upgrade"
@@ -3633,6 +3641,145 @@ def test_released_embedded_upgrade_receipt(
             "focus": focus,
             "focus_case_count": 28,
             "requested": selected,
+        }
+        assert report["scope"] == f"local-loopback/selected-cases/{focus}"
+    else:
+        assert "selection" not in report
+        assert report["scope"] == f"local-loopback/{focus}"
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ("complete", None),
+        ("selected", None),
+        ("missing", "missing required tests"),
+        ("skipped", "required test did not pass"),
+        ("extra", "unexpected or repeated test"),
+        ("embedded-library", "requires --embedded-library"),
+        ("released", "requires --released"),
+        ("released-sha256", "requires --released"),
+        ("binary", "does not accept --binary"),
+        ("wrong-pin", "does not match the pinned SHA-256"),
+        ("identical", "libraries must differ"),
+        ("replace-library", "changed during qualification"),
+        ("replace-released", "changed during qualification"),
+        ("replace-sdk", "changed during qualification"),
+        ("replace-helper", "changed during qualification"),
+        ("replace-driver", "changed during qualification"),
+    ],
+)
+def test_released_embedded_writer_receipt(
+    tmp_path, monkeypatch, capsys, change, reason
+):
+    focus = local.EMBEDDED_WRITER_FOCUS
+    assert focus == "released-embedded-writer"
+    cases = sorted(local.expected_cases(local.FOCUSED[focus]))
+    subset = change in ("selected", "skipped")
+    expected = cases[:1] if subset else cases
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    driver = tests / "test_directory_writer_upgrade.py"
+    helper = tests / "directory_writer_fixture.py"
+    drivers = (driver, helper, tests / "conftest.py", tests / "test_file_encryption.py")
+    for path in drivers:
+        path.write_text(path.name)
+    sdk = tmp_path / "src/antfly_embedded/__init__.py"
+    sdk.parent.mkdir(parents=True)
+    sdk.write_bytes(b"sdk")
+    library, released = tmp_path / "candidate", tmp_path / "released"
+    library.write_bytes(b"library")
+    released.write_bytes(b"library" if change == "identical" else b"released")
+    pin = hashlib.sha256(released.read_bytes()).hexdigest()
+    monkeypatch.setattr(local, "EMBEDDED", tests)
+    for key in (
+        "ANTFLY_BIN",
+        "ANTFLY_BINARY",
+        "ANTFLY_LIBRARY",
+        "ANTFLY_EMBEDDED_V0312_LIBRARY",
+    ):
+        monkeypatch.setenv(key, "ambient")
+    calls = []
+
+    def run(command, *, cwd, env, **kwargs):
+        calls.append(command)
+        assert cwd == tests
+        assert command[-1] == (expected[0] if subset else driver.name)
+        assert "ANTFLY_BIN" not in env and "ANTFLY_BINARY" not in env
+        assert env["ANTFLY_LIBRARY"] == str(library.resolve())
+        assert env["ANTFLY_EMBEDDED_V0312_LIBRARY"] == str(released.resolve())
+        assert env["ANTFLY_LITE_REQUIRE_LIBRARY"] == "1"
+        assert env["PYTHONPATH"] == str(sdk.parents[1])
+        path = next(
+            Path(s.split("=", 1)[1]) for s in command if s.startswith("--junitxml=")
+        )
+        suite = results(path, expected[:-1] if change == "missing" else expected)
+        if change == "skipped":
+            ET.SubElement(suite.find("testcase"), "skipped")
+        if change == "extra":
+            ET.SubElement(suite, "testcase", classname=driver.stem, name="test_extra")
+        ET.ElementTree(suite).write(path)
+        if change.startswith("replace-"):
+            target = {
+                "replace-library": library,
+                "replace-released": released,
+                "replace-driver": driver,
+                "replace-helper": helper,
+                "replace-sdk": sdk,
+            }[change]
+            replacement = target.with_suffix(".new")
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    args = ["local_transport", "--focus", focus]
+    required = {
+        "embedded-library": str(library),
+        "released": str(released),
+        "released-sha256": "0" * 64 if change == "wrong-pin" else pin,
+    }
+    for option, value in required.items():
+        if change != option:
+            args.extend([f"--{option}", value])
+    if change == "binary":
+        args.extend(["--binary", str(library)])
+    if subset:
+        args.extend(["--case", expected[0]])
+    monkeypatch.setattr(sys, "argv", args)
+    if reason:
+        with pytest.raises(SystemExit) as exc:
+            local.main()
+        assert exc.value.code == (2 if change in ("released", "released-sha256") else 1)
+        output = capsys.readouterr()
+        assert not output.out and reason in output.err
+        invalid = change in required or change in ("binary", "wrong-pin", "identical")
+        assert len(calls) == (0 if invalid else 1)
+        return
+    local.main()
+    report = json.loads(capsys.readouterr().out)
+    assert len(calls) == 1 and report["version"] == 1
+    assert "released_cli_version" not in report
+    assert report["embedded_writer"] == {
+        "release": "0.3.12",
+        "binding": "python-source-tree",
+        "expected_cases": expected,
+    }
+    assert report["passed"] == expected
+    assert report["sha256"] == {
+        "embedded": hashlib.sha256(b"library").hexdigest(),
+        "released_embedded": pin,
+        "python_sdk_source": canonical_json_sha256(
+            {"__init__.py": hashlib.sha256(b"sdk").hexdigest()}
+        ),
+        "upgrade_driver": canonical_json_sha256(
+            {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in drivers}
+        ),
+    }
+    if subset:
+        assert report["selection"] == {
+            "focus": focus,
+            "focus_case_count": 3,
+            "requested": expected,
         }
         assert report["scope"] == f"local-loopback/selected-cases/{focus}"
     else:
