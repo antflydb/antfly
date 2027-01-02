@@ -34,7 +34,12 @@ from .authority import digest_pinned, pin_file, read_bytes
 from .envelope_rotation import verification_command
 from .evidence import canonical_json_sha256, data_root_id, unique_fields
 from .generations import current_generations, path_absent
-from .local_receipts import AUTH_ROOT, auth_receipt
+from .local_receipts import (
+    AUTH_ROOT,
+    auth_receipt,
+    distinct_identities,
+    voter_identities,
+)
 from .local_fleet import restart_digest
 from .local_wal import initial_wal_digest
 from .quepaxa import CATALOG_GROUP, CATALOG_STORES, catalog_targets
@@ -398,6 +403,9 @@ class CatalogDrill:
             raise ValueError("expected an offline, unrotated voter")
         self.storage.check()
         checkpoint = self.workspace / f"rewrap-{node}.json"
+        reserved = distinct_identities(
+            voter_identities(self.evidence, accounts=self.auth.values())
+        )
         rows, progress = local_rotation.rotate(
             self.cli,
             self.storage.paths[node],
@@ -406,7 +414,10 @@ class CatalogDrill:
             targets,
             checkpoint,
             wal_pins=wal_pins,
+            reserved=reserved,
         )
+        # Do not revoke the old keys or launch a conflicting successor.
+        distinct_identities(voter_identities(rows), reserved=reserved)
         self.saved_checkpoints[node] = pin_file(checkpoint)
         restart = dict(
             voter=node,

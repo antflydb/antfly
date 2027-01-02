@@ -142,6 +142,8 @@ def test_private_credentials_and_retired_key_removal_before_relaunch(
     monkeypatch.setattr(local_rotation, "rotate", rotate)
     monkeypatch.setattr(cluster.api, "start_process", launch)
     monkeypatch.setattr(cluster, "connect", lambda n: None)
+    report = fleet_report("data", binary=cluster.binary)
+    cluster.auth.update({r["voter"]: r["auth"] for r in report["rotation_restarts"]})
     for node in cluster.voters:
         roles = voters.ROLES if node in voters.DATA else voters.CATALOG_STORES
         cluster.create_rings(node, roles)
@@ -159,11 +161,49 @@ def test_private_credentials_and_retired_key_removal_before_relaunch(
         assert first["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"]
         with pytest.raises(ValueError, match="predecessor"):
             cluster.launch(node, 2)
-        cluster.auth[node] = {"sha256": "b" * 64}
         cluster.restart_rotation(node, ())
         with pytest.raises(ValueError, match="offline, unrotated"):
             cluster.restart_rotation(node, ())
     assert launched == list(cluster.voters)
+
+
+@pytest.mark.parametrize("duplicate", ["store_id", "envelope_sha256", "auth_store"])
+def test_rolling_admission_stops_at_first_reused_identity(
+    cluster, monkeypatch, duplicate
+):
+    report = fleet_report("data", binary=cluster.binary)
+    cluster.auth.update({r["voter"]: r["auth"] for r in report["rotation_restarts"]})
+    cluster.evidence.extend(report["rotations"])
+    prior = cluster.evidence[-1]
+    candidate = [r for r in report["catalog_rotations"] if r["voter"] == 1]
+    if duplicate == "auth_store":
+        candidate[-1]["store_id"] = cluster.auth[3]["store_id"]
+    else:
+        candidate[-1][duplicate] = prior[duplicate]
+
+    def rotate(cli, home, root, voter, targets, checkpoint, *, reserved, **kwargs):
+        assert voter == 1
+        assert ("store", prior["store_id"]) in reserved
+        assert ("envelope", prior["envelope_sha256"]) in reserved
+        assert ("store", cluster.auth[3]["store_id"]) in reserved
+        checkpoint.write_bytes(b"published")
+        return candidate, {}
+
+    stopped = []
+    cluster.create_rings(1, voters.CATALOG_STORES)
+    old = cluster.rings(1) / "1"
+    voters.write_file(old / "profile", "{}")
+    monkeypatch.setattr(cluster.api, "stop", stopped.append)
+    monkeypatch.setattr(cluster, "check", lambda **kwargs: None)
+    monkeypatch.setattr(cluster, "catalog_stores", lambda node: ())
+    monkeypatch.setattr(cluster, "launch", lambda *_: pytest.fail("unexpected launch"))
+    monkeypatch.setattr(local_rotation, "rotate", rotate)
+    with pytest.raises(ValueError, match="reused (store|envelope)"):
+        cluster.rotate_catalog(write_during_rotation=False)
+    assert stopped == [1]
+    assert set(p.name for p in old.iterdir()) == {*voters.CATALOG_STORES, "profile"}
+    assert cluster.evidence == report["rotations"]
+    assert not cluster.restarts and not cluster.saved_checkpoints
 
 
 @pytest.mark.parametrize("change", ["binary", "live", "checkpoint"])

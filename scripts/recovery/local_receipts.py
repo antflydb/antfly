@@ -236,6 +236,37 @@ def verify_receipts(report):
     return bytes.fromhex(incarnation).decode("ascii"), applications
 
 
+def _store_identities(store, row, envelope):
+    yield "store", row["store_id"]
+    yield "envelope", envelope
+    if store == "data-apply-store":
+        yield "data root", row["key_dependency"]["member"]
+
+
+def predecessor_identities(inventory):
+    for store, item in inventory.items():
+        key = item["key"]
+        yield from _store_identities(store, key, key["sha256"])
+
+
+def voter_identities(rows, *, accounts=()):
+    """Share the same identity namespaces between rolling admission and replay."""
+    for auth in accounts:
+        yield "auth root", auth["key_dependency"]["member"]
+        yield from _store_identities(AUTH_ROOT, auth, auth["sha256"])
+    for row in rows:
+        yield from _store_identities(row["store"], row, row["envelope_sha256"])
+
+
+def distinct_identities(identities, *, reserved=()):
+    seen = set(reserved)
+    for identity in identities:
+        if identity in seen:
+            raise ValueError("reused " + identity[0])
+        seen.add(identity)
+    return frozenset(seen)
+
+
 def drill_identities(report):
     """Yield independently created identities from one verified local drill."""
     if report["audit"] == "local-lite-recovery":
@@ -251,17 +282,12 @@ def drill_identities(report):
     for restart in report["rotation_restarts"]:
         yield "storage", restart["storage_sha256"]
         yield "checkpoint", restart["progress"]["checkpoint_sha256"]
-        auth = restart["auth"]
-        yield "auth root", auth["key_dependency"]["member"]
-        yield "store", auth["store_id"]
-        yield "envelope", auth["sha256"]
     for volume in report.get("volumes", ()):
         yield "storage", volume["restored_sha256"]
-    for row in report["rotations"] + report.get("catalog_rotations", []):
-        yield "store", row["store_id"]
-        yield "envelope", row["envelope_sha256"]
-        if row["store"] == "data-apply-store":
-            yield "data root", row["key_dependency"]["member"]
+    yield from voter_identities(
+        report["rotations"] + report.get("catalog_rotations", []),
+        accounts=(restart["auth"] for restart in report["rotation_restarts"]),
+    )
 
 
 class DataProgress:

@@ -34,7 +34,13 @@ from .evidence import canonical_json_sha256 as digest
 from .evidence import file_generation, publish_checkpoint_bytes
 from .generations import current_generations
 from .key_dependency import EnvelopeDependency, valid_name, valid_nonempty_pin
-from .local_receipts import AUTH_ROOT, checked_controls, verify_reopened
+from .local_receipts import (
+    AUTH_ROOT,
+    checked_controls,
+    distinct_identities,
+    predecessor_identities,
+    verify_reopened,
+)
 from .operations import check_checkpoint_directory, locked_checkpoint_directory, require
 
 _STOPS = {"checkpointed": 69, "rewrapped": 73, "published": 74}
@@ -504,6 +510,7 @@ def rotate(
     checkpoint: Path,
     *,
     wal_pins=None,
+    reserved=(),
 ):
     """Crash after inventory, the first rewrap, and publication before reporting."""
     with locked_checkpoint_directory(checkpoint, writable=True) as directory:
@@ -518,6 +525,8 @@ def rotate(
         retry = approved is not None
         _interrupt(plan, checkpoint, approved, "checkpointed")
         before, approved = plan.load(checkpoint, approved)
+        # Recheck on every resume, before a worker may replace an envelope.
+        distinct_identities(predecessor_identities(before), reserved=reserved)
         for cut in ("rewrapped", "published"):
             check_checkpoint_directory(checkpoint, directory)
             _interrupt(plan, checkpoint, approved, cut, retry=retry)

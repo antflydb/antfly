@@ -237,6 +237,28 @@ def test_offline_progress_rejects_unrelated_receipts(completed, change):
         rotation.verify_progress(progress, rows, binary, voter)
 
 
+@pytest.mark.parametrize("identity", ["store", "envelope"])
+def test_fleet_conflict_precedes_rewrap_even_on_resume(tmp_path, identity):
+    args = _fixture(tmp_path)
+    # A conflict on the last store must prevent a write to the first.
+    paths = [args[1] / "replicas" / store / "directory.key" for _, store, _ in args[4]]
+    originals = [path.read_bytes() for path in paths]
+    last = originals[-1]
+    value = (
+        json.loads(last)["id"]
+        if identity == "store"
+        else hashlib.sha256(last).hexdigest()
+    )
+    for _ in range(2):
+        with pytest.raises(ValueError, match="reused " + identity):
+            rotation.rotate(*args, reserved={(identity, value)})
+        assert args[-1].is_file()
+        assert [path.read_bytes() for path in paths] == originals
+        assert not any(
+            call[1] == "rewrap-directory-primary" for call in _calls(tmp_path)
+        )
+
+
 def test_resume_without_rewrapping_and_cold_controls(tmp_path):
     args = _fixture(tmp_path)
     _, root, _, _, _, checkpoint = args

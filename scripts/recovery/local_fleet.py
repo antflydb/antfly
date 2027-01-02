@@ -21,6 +21,7 @@ from .local_receipts import (
     DataProgress,
     auth_receipt,
     data_groups,
+    distinct_identities,
     drill_identities,
     verify_receipts,
     verify_data_placement,
@@ -198,11 +199,7 @@ def verify_fleet(report, case, shards=3):
     sources = verify_restarts(report, order)
     auth = {row["voter"]: row["auth"]["sha256"] for row in report["rotation_restarts"]}
     cold = report["cold_catalog"]
-    seen = set()
-    for identity in drill_identities(report):
-        if identity in seen:
-            raise ValueError("reused " + identity[0])
-        seen.add(identity)
+    distinct_identities(drill_identities(report))
     if cold.get("auth_sha256") != [auth[n] for n in (1, 2, 3)]:
         raise ValueError("cold catalog auth inventory changed")
     if cold["storage"] != [sources[n] for n in (1, 2, 3)]:
