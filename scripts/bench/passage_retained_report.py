@@ -252,6 +252,49 @@ def verified_partition(sample, field, left, right):
     return safe
 
 
+def verified_repeats(probe):
+    """Historical receipts have per-pass percentiles only. Never average them."""
+    if "repeat_latency" not in probe:
+        return {}
+    repeats = probe["passes"][1:]
+    pooled = probe["repeat_latency"]
+    n = sum(p["requests"] for p in repeats)
+    if (
+        not repeats
+        or not isinstance(pooled, dict)
+        or pooled.keys() != {"requests", "under_50_ms", "latency_ms"}
+        or type(pooled["requests"]) is not int
+        or pooled["requests"] != n
+        or type(pooled["under_50_ms"]) is not int
+        or not 0 <= pooled["under_50_ms"] <= n
+    ):
+        raise ValueError("invalid repeat counts")
+    under = pooled["under_50_ms"]
+    if all("warm" in p for p in repeats) and under != sum(
+        p["warm"]["under_50_ms"] for p in repeats
+    ):
+        raise ValueError("inconsistent repeat counts")
+    latencies = pooled["latency_ms"]
+    if not isinstance(latencies, dict) or latencies.keys() != {"50", "95", "99", "100"}:
+        raise ValueError("invalid repeat percentiles")
+    previous = 0
+    for pct in (50, 95, 99, 100):
+        value = latencies[str(pct)]
+        measured = [p["latency_ms"][str(pct)] for p in repeats]
+        if (
+            type(value) not in (float, int)
+            or not math.isfinite(value)
+            or value <= 0
+            or value < previous
+            or not min(measured) <= value <= max(measured)
+            or (pct == 100 and value != max(measured))
+            or (value < 50) != (under * 100 >= pct * n)
+        ):
+            raise ValueError("inconsistent repeat percentiles")
+        previous = value
+    return {"repeat_latency": pooled}
+
+
 def summarize_probe(probe):
     if probe["passed"] is not True or probe["exit_code"] or probe.get("oom", 0):
         raise ValueError("unverified worker")
@@ -520,6 +563,7 @@ def summarize_probe(probe):
         navigation=probe.get("navigation"),
         release_ns=release,
         released_pages=pages,
+        **verified_repeats(probe),
         open_ns=probe["open_ns"],
         idle_s=probe["idle_s"],
         page_size=probe["page_size"],

@@ -813,6 +813,23 @@ def warm_profile(rows):
     return {"warm": result}
 
 
+def warm_repeats(durations_ns):
+    """Pool individual repeat durations, excluding the first pass."""
+    if not durations_ns:
+        return {}
+    if any(type(ns) is not int or ns <= 0 for ns in durations_ns):
+        raise ValueError("invalid repeat duration")
+    return {
+        "repeat_latency": {
+            "requests": len(durations_ns),
+            "under_50_ms": sum(ns < 50_000_000 for ns in durations_ns),
+            "latency_ms": {
+                str(p): percentile(durations_ns, p) / 1e6 for p in (50, 95, 99, 100)
+            },
+        }
+    }
+
+
 def summarize(rows, copies=None):
     samples = [r["elapsed_ns"] / 1e6 for r in rows]
     if any(not math.isfinite(v) or v <= 0 for v in samples):
@@ -1041,6 +1058,7 @@ def run_probe(args, plan, copies):
         text=True,
     ) as process:
         passes = []
+        repeat_ns = []
         posting = PostingActivity()
         opened = False
         rows = []
@@ -1121,6 +1139,8 @@ def run_probe(args, plan, copies):
                     if len(rows) % args.stride == 0 or len(rows) == args.queries:
                         sample("pass" + str(len(passes) + 1), len(rows), process.pid)
                     if len(rows) == args.queries:
+                        if passes:
+                            repeat_ns.extend(r["elapsed_ns"] for r in rows)
                         passes.append(
                             summarize(rows, copies)
                             | {
@@ -1184,6 +1204,7 @@ def run_probe(args, plan, copies):
         samples=samples,
         passes=passes,
         open_ns=open_ns,
+        **warm_repeats(repeat_ns),
         exit_code=rc,
         idle_s=args.idle,
         page_size=os.sysconf("SC_PAGESIZE"),
