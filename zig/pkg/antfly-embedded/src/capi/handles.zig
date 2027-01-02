@@ -392,7 +392,7 @@ pub fn closeHandle(handle: *Handle) void {
 /// their owner drives maintenance manually. Hosted directories share their
 /// filesystem I/O with named tables. This does not authorize scheduling
 /// workers or supplying the SQL executor's parallel execution I/O.
-pub fn statementIo(db: *db_mod.DB) ?std.Io {
+pub fn statementIo(db: *const db_mod.DB) ?std.Io {
     return db.backend_runtime.io() orelse db.backend_runtime.filesystemIo();
 }
 
