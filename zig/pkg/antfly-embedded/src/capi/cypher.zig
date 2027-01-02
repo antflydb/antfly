@@ -34,6 +34,13 @@ fn failure(out: *h.capi.Buffer, err: anyerror, diagnostic: cypher.compiler.Diagn
 }
 fn failureScope(out: *h.capi.Buffer, err: anyerror, diagnostic: cypher.compiler.Diagnostic, scope: @import("cypher_write.zig").Scope) h.capi.ErrorCode {
     out.* = api.stringifyJson(.{ .code = @errorName(err), .message = if (diagnostic.message.len != 0) diagnostic.message else @errorName(err), .span = diagnostic.span, .write_outcome = scope.outcome, .transaction_id = if (scope.transaction_id) |id| @as(?[32]u8, std.fmt.bytesToHex(id, .lower)) else null }) catch return .internal;
+    // A read or refused write can wait for capacity. A confirmed or
+    // unresolved commit must never be presented as safe to replay.
+    if (h.capi.isCapacityAdmissionError(err)) return switch (scope.outcome) {
+        .not_started, .aborted => .busy,
+        .committed => .stalled,
+        .unknown => .outcome_unknown,
+    };
     return switch (err) {
         error.RowPolicyAuthenticationRequired, error.CypherMutationsUnavailable, error.CypherSearchUnavailable => .unsupported,
         error.CatalogNotFound, error.IndexNotFound, error.UndefinedTable => .not_found,
@@ -510,6 +517,36 @@ fn executeInternal(handle: *h.Handle, name: []const u8, json: []const u8, out: *
     try Read.checkpoint(&read);
     out.* = .{ .ptr = bytes.ptr, .len = bytes.len };
 }
+test "capi embedded graph capacity admission respects the write receipt" {
+    const Scope = @import("cypher_write.zig").Scope;
+    const Case = struct { outcome: @FieldType(Scope, "outcome"), status: h.capi.ErrorCode };
+    const cases = [_]Case{
+        .{ .outcome = .not_started, .status = .busy },
+        .{ .outcome = .aborted, .status = .busy },
+        .{ .outcome = .committed, .status = .stalled },
+        .{ .outcome = .unknown, .status = .outcome_unknown },
+    };
+    for ([_]anyerror{ error.CapacityUnavailable, error.CapacityObservationStale }) |err| {
+        for (cases) |case| {
+            var output: h.capi.Buffer = .{};
+            defer api.antfly_buffer_free(&output);
+            const id: @FieldType(Scope, "transaction_id") = if (case.outcome == .not_started) null else @splat(7);
+            try std.testing.expectEqual(case.status, failureScope(&output, err, .{}, .{ .outcome = case.outcome, .transaction_id = id }));
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, output.ptr.?[0..output.len], .{});
+            defer parsed.deinit();
+            const receipt = parsed.value.object;
+            try std.testing.expectEqualStrings(@errorName(err), receipt.get("code").?.string);
+            try std.testing.expectEqualStrings(@tagName(case.outcome), receipt.get("write_outcome").?.string);
+            const transaction = receipt.get("transaction_id").?;
+            if (id) |bytes| {
+                try std.testing.expectEqualStrings(&std.fmt.bytesToHex(bytes, .lower), transaction.string);
+            } else {
+                try std.testing.expect(transaction == .null);
+            }
+        }
+    }
+}
+
 test "capi embedded graph retry readiness preserves status and mutation outcome" {
     const a = std.testing.allocator;
     const Scope = @import("cypher_write.zig").Scope;

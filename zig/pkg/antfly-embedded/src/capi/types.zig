@@ -360,6 +360,12 @@ pub fn mapErrorContext(err: anyerror, context: []const u8) ErrorCode {
     return recordError(code, detail);
 }
 
+/// The caller knows whether a disk reservation blocked new work or
+/// post-commit maintenance. A global retry classification would lose that distinction.
+pub fn isCapacityAdmissionError(err: anyerror) bool {
+    return err == error.CapacityUnavailable or err == error.CapacityObservationStale;
+}
+
 pub fn mapError(err: anyerror) ErrorCode {
     if (err == error.StandaloneLiteCatalogRequiresApi)
         return mapErrorContext(err, "this Lite catalog is owned by standalone; use antfly standalone and the /db/v1 API for catalog changes");
