@@ -496,37 +496,25 @@ test "gemma4 CUDA text training excludes unreachable unified modality weights" {
 
 const seq2seq_policy = @import("../ops/cuda/runtime_policy.zig");
 
-/// Every published Whisper checkpoint: the large ones are released in
-/// float16, so F16 weights are their exact values; the float32 ones gave the
-/// same transcripts on the GB10 (see plan-execution.md, "Whisper on CUDA").
-fn whisperReducedByDefault(config: anytype) bool {
-    _ = config;
-    return true;
-}
-
 /// Compatibility names are resolved only by the model adapter, once before
 /// publication. Generic compute policy never consults model-named variables.
 fn resolveSeq2seqPolicy(architecture: ArchConfig, initial: seq2seq_policy.Seq2seq) seq2seq_policy.Seq2seq {
     var policy = initial;
     if (std.meta.activeTag(architecture) != .whisper) return policy;
     if (comptime !built.has(.whisper)) return policy;
-    // Whisper takes the reduced route (F16 weights, the row-pair decoder
-    // GEMV, F16 tensor-core encoder attention and a half cross cache) unless
-    // a switch says otherwise: `ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16=0` (or the
-    // older `ANTFLY_CUDA_WHISPER_F16_WEIGHTS=0`) keeps every stage F32.
-    {
-        const enabled = if (platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null)
-            platform.env.getenvBool("ANTFLY_CUDA_WHISPER_F16_WEIGHTS")
-        else
-            whisperReducedByDefault(architecture.whisper);
-        policy.projections = if (enabled) .f16 else .f32;
-        policy.residual_sum = enabled;
-        policy.im2col = enabled;
-        policy.projection_schedule = if (enabled) .rowpair_epilogue else .legacy;
-        policy.cross_kv = if (enabled) .f16 else .f32;
-        policy.cross_schedule = if (enabled) .split_kv_128 else .legacy;
-        policy.encoder_attention = if (enabled) .f16 else .f32;
-    }
+    // Whisper takes the reduced route: F16 weights, the row-pair decoder
+    // GEMV, F16 tensor-core encoder attention and a half cross cache. Every
+    // published checkpoint allows it: the large ones are released in
+    // float16, so F16 weights are their exact values, and the float32 ones
+    // gave the same transcripts on the GB10 (see plan-execution.md,
+    // "Whisper on CUDA").
+    policy.projections = .f16;
+    policy.residual_sum = true;
+    policy.im2col = true;
+    policy.projection_schedule = .rowpair_epilogue;
+    policy.cross_kv = .f16;
+    policy.cross_schedule = .split_kv_128;
+    policy.encoder_attention = .f16;
     // The encoder attention is the flash kernel, which runs inside the
     // planned encoder's recorded frames; cuDNN refuses a capture, so the
     // encoder could not replay (planned flash 156.5/158.2 against cuDNN
@@ -1679,9 +1667,8 @@ test "A4B decode attention is partitioned by key range on the GB10 unless it is 
     try std.testing.expect(!a4bPartitionedDecode(false, 12, 1, true));
 }
 
-test "CUDA Whisper takes the reduced seq2seq route with flash encoder attention unless a switch says otherwise" {
+test "CUDA Whisper takes the reduced seq2seq route with flash encoder attention" {
     try built.skipUnlessPayload(.whisper);
-    if (platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null) return error.SkipZigTest;
     const Config = @import("whisper.zig").Config;
     const cfg = Config{ .d_model = 384, .encoder_layers = 4, .decoder_layers = 4, .encoder_attention_heads = 6, .decoder_attention_heads = 6, .encoder_ffn_dim = 1536, .decoder_ffn_dim = 1536 };
     const policy = resolveSeq2seqPolicy(.{ .whisper = cfg }, .{});

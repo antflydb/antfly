@@ -5815,7 +5815,7 @@ pub const WhisperNativeDecoder = struct {
         }
         // The frame's single rows reduce in parallel, as a plan's own frame
         // and the eager step's do.
-        const parallel_rows = frame != null and whisper_arch.whisperMetalParallelRowKernels();
+        const parallel_rows = frame != null;
         if (parallel_rows) self.cb.backend.decoderRuntimeSetParallelRowKernels(true);
         defer if (parallel_rows) self.cb.backend.decoderRuntimeSetParallelRowKernels(false);
         const result = try whisper_arch.plannedStepCached(plan, &self.cb.backend, self.allocator, self.config, tokens, &self.cache, output, workspace);
@@ -5827,7 +5827,7 @@ pub const WhisperNativeDecoder = struct {
         }
         if (frame) |*open| {
             // Its commands go to the device now, behind the step in flight.
-            if (whisper_arch.pipelinedStreamAhead()) self.cb.backend.decoderRuntimeStreamFrame();
+            self.cb.backend.decoderRuntimeStreamFrame();
             try open.handoff();
         }
         return result;
@@ -5927,8 +5927,6 @@ pub const WhisperNativeDecoder = struct {
     }
 
     pub fn deinit(self: *WhisperNativeDecoder) void {
-        var trace = whisper_arch.SetupTrace.begin();
-        defer trace.mark("teardown");
         // The plan owns none of the cache: it only held foreign handles.
         if (self.plan) |plan| {
             if (plan_mod.stats_requested()) plan_mod.logStats(plan);
@@ -7679,7 +7677,7 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
     if (comptime !build_options.enable_metal) return;
     if (session.backend() != .metal) return;
     const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (std.meta.activeTag(owner.arch_config) != .whisper or !whisper_arch.metalPackedPrefillEnabled()) return;
+    if (std.meta.activeTag(owner.arch_config) != .whisper) return;
     if (comptime !built.has(.whisper)) return built.notBuilt(.whisper);
     const config = owner.arch_config.whisper;
     var receiver = try getComputeBackendWithControl(session, owner.allocator, control);
@@ -7691,8 +7689,7 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
     const slots = try owner.allocator.alloc([3]usize, config.decoder_layers);
     defer owner.allocator.free(slots);
     const published = try whisper_arch.PreparedDecoderWeights.prepareModelQkvSlots(&receiver.backend, owner.allocator, config.d_model, slots);
-    if (!platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_MODEL_SCHEDULE_SLOTS"))
-        _ = try whisper_arch.PreparedDecoderWeights.prepareModelScheduleSlots(&receiver.backend, owner.allocator, config);
+    _ = try whisper_arch.PreparedDecoderWeights.prepareModelScheduleSlots(&receiver.backend, owner.allocator, config);
     if (published == 0) return;
     // The Q/K/V packs below are leased against the model's admission domain.
     const policy = session.run_admission orelse return;
@@ -13213,7 +13210,7 @@ test "native incremental borrowed provider retires pending command callbacks bef
     const source = try outputs.retainResources(a);
     var source_open = true;
     defer if (source_open) source.release();
-    const cache = try whisper_arch.DecodeCache.init(&cb, a, config, encoded, 2);
+    const cache = try @import("testing/incremental_encoder_decoder.zig").plannedCache(&cb, a, config, encoded, 2);
     var decoder = WhisperNativeDecoder{ .allocator = a, .cb = .{ .backend = cb, .guard = .{}, .owns_backend = false }, .config = config, .cache = cache, .gate = null, .source_resources = source, .receiver_cleanup = cleanup };
     cleanup_moved = true;
     source_open = false;
@@ -21539,10 +21536,12 @@ test "Native Whisper cross-cache construction cancels between layers without ado
     };
     var checks: usize = 0;
     backend.execution_control = .{ .ptr = &checks, .check_fn = Probe.check, .native_call_policy = .in_process };
-    try std.testing.expectError(error.Cancelled, whisper_arch.DecodeCache.initPrepared(&backend, a, decoder.config, oracle_input, 2, &weights));
+    const plan = try plan_mod.PlanCompute.create(a, backend, whisper_arch.decoderPlanOptions(&backend));
+    defer plan.destroy();
+    try std.testing.expectError(error.Cancelled, whisper_arch.DecodeCache.initPrepared(plan, &backend, a, decoder.config, oracle_input, 2, &weights));
     try std.testing.expectEqual(decoder.config.decoder_layers, weights.weights.layers.len);
     backend.execution_control = null;
-    var retried = try whisper_arch.DecodeCache.initPrepared(&backend, a, decoder.config, oracle_input, 2, &weights);
+    var retried = try whisper_arch.DecodeCache.initPrepared(plan, &backend, a, decoder.config, oracle_input, 2, &weights);
     defer retried.deinit(&backend);
     try std.testing.expectEqual(decoder.config.decoder_layers, retried.layers.len);
 }

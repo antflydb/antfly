@@ -18515,7 +18515,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// stage, or a head size it has none for).
     fn prepareCrossKvOp(ctx: *anyopaque, k_ct: CT, v_ct: CT) anyerror!?ops.LinearNoBiasPairResult {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!metal_runtime.decoderRuntimeCrossAttentionF16KvReady(self.provider_impl) or disableHalfCrossCache()) return null;
+        if (!metal_runtime.decoderRuntimeCrossAttentionF16KvReady(self.provider_impl)) return null;
         const k_buf = toBuf(k_ct);
         const v_buf = toBuf(v_ct);
         if (bufHasAnyQuantizedStorage(k_buf) or bufHasAnyQuantizedStorage(v_buf) or k_buf.integer_storage or v_buf.integer_storage) return null;
@@ -18541,14 +18541,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn crossKvPairReservationBytesOp(ctx: *anyopaque, elements_per_plane: usize) anyerror!?usize {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!metal_runtime.decoderRuntimeCrossAttentionF16KvReady(self.provider_impl) or disableHalfCrossCache()) return null;
+        if (!metal_runtime.decoderRuntimeCrossAttentionF16KvReady(self.provider_impl)) return null;
         const request = (try halfCrossKvRequest(elements_per_plane)) orelse return null;
         return try ops.physical_storage.reservationBytes(self.computeBackend(), request);
-    }
-
-    /// `ANTFLY_WHISPER_METAL_DISABLE_HALF_CROSS_CACHE=1` keeps F32 cross planes.
-    fn disableHalfCrossCache() bool {
-        return getenvBool("ANTFLY_WHISPER_METAL_DISABLE_HALF_CROSS_CACHE");
     }
 
     fn tryCrossAttentionResidentBatch(

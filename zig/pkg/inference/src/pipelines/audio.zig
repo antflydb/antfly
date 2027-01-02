@@ -148,7 +148,7 @@ pub fn whisperMelFromPcmSecondsMels(
     const prepared = try copyOrResample(allocator, window, sample_rate, WHISPER_SAMPLE_RATE);
     defer allocator.free(prepared);
     const bounded = prepared[0..@min(prepared.len, @as(usize, seconds) * WHISPER_SAMPLE_RATE)];
-    if (dense_mel_available and !platform.env.getenvBool("ANTFLY_WHISPER_DISABLE_BLAS_MEL")) {
+    if (dense_mel_available) {
         return whisperLogMelBlas(allocator, bounded, seconds, n_mels);
     }
     var config = WHISPER_CONFIG;
@@ -241,10 +241,8 @@ fn blockedProduct(allocator: std.mem.Allocator, comptime transposed: bool, rows:
     }
 }
 
-/// `ANTFLY_WHISPER_DISABLE_MEL_LIVE_FRAMES=1` transforms the silent frames
-/// past the audio as well.
 pub fn whisperLogMelBlas(allocator: std.mem.Allocator, samples: []const f32, seconds: u32, mel_bins: u32) ![]f32 {
-    return whisperLogMelBlasFrames(allocator, samples, seconds, mel_bins, platform.env.getenvBool("ANTFLY_WHISPER_DISABLE_MEL_LIVE_FRAMES"));
+    return whisperLogMelBlasFrames(allocator, samples, seconds, mel_bins, false);
 }
 
 fn whisperLogMelBlasFrames(allocator: std.mem.Allocator, samples: []const f32, seconds: u32, mel_bins: u32, all_frames: bool) ![]f32 {

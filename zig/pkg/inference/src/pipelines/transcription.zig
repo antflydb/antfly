@@ -534,17 +534,8 @@ pub const TranscriptionPipeline = struct {
             var attempt = try self.decodeAttempt(&window_decoder, &owned_input, final_attempt, enc_seq_len, enc_mask, prompt_prefix, temperature, attempt_index, &timing, &device_waiter);
             observation.completeAttempt();
             errdefer attempt.deinit(allocator);
-            // Diagnostic: treat each window's first N attempts as failing the
-            // guards, to exercise and time the retries on any recording.
             const needs_fallback = attempt.compression_ratio > self.config.compression_ratio_threshold or
-                attempt.avg_logprob < self.config.logprob_threshold or
-                attempt_index < (platform.env.getenvUsize("ANTFLY_WHISPER_FORCE_FALLBACK") orelse 0);
-            if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
-                const tokens = attempt.generated.items;
-                std.debug.print("whisper_attempt: temperature={d:.1} tokens={d} termination={s} avg_logprob={d:.3} compression={d:.2} no_speech={d:.3} retry={} head=", .{ temperature, tokens.len, @tagName(attempt.termination), attempt.avg_logprob, attempt.compression_ratio, attempt.no_speech_prob, needs_fallback });
-                for (tokens[0..@min(tokens.len, 10)]) |token| std.debug.print("{d} ", .{token});
-                std.debug.print("\n", .{});
-            }
+                attempt.avg_logprob < self.config.logprob_threshold;
             self.replaceKeepingBest(&chosen, &best_failed, attempt);
             last_failed = needs_fallback;
             if (!needs_fallback) break;
@@ -579,9 +570,6 @@ pub const TranscriptionPipeline = struct {
             errdefer attempt.deinit(allocator);
             const needs_fallback = attempt.compression_ratio > self.config.compression_ratio_threshold or
                 attempt.avg_logprob < self.config.logprob_threshold;
-            if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
-                std.debug.print("whisper_attempt: timestamped temperature={d:.1} tokens={d} termination={s} avg_logprob={d:.3} compression={d:.2} retry={}\n", .{ temperatures[0], attempt.generated.items.len, @tagName(attempt.termination), attempt.avg_logprob, attempt.compression_ratio, needs_fallback });
-            }
             self.replaceKeepingBest(&chosen, &best_failed, attempt);
             resume_sampled = needs_fallback;
         };
@@ -593,9 +581,6 @@ pub const TranscriptionPipeline = struct {
             errdefer attempt.deinit(allocator);
             const needs_fallback = attempt.compression_ratio > self.config.compression_ratio_threshold or
                 attempt.avg_logprob < self.config.logprob_threshold;
-            if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
-                std.debug.print("whisper_attempt: temperature={d:.1} tokens={d} termination={s} avg_logprob={d:.3} compression={d:.2} retry={} after a timestamped attempt\n", .{ temperature, attempt.generated.items.len, @tagName(attempt.termination), attempt.avg_logprob, attempt.compression_ratio, needs_fallback });
-            }
             self.replaceKeepingBest(&chosen, &best_failed, attempt);
             if (!needs_fallback) break;
         };
@@ -615,21 +600,9 @@ pub const TranscriptionPipeline = struct {
             const passes = attempt.compression_ratio <= self.config.compression_ratio_threshold and
                 attempt.avg_logprob >= self.config.logprob_threshold;
             const longer = attempt.termination == .eos or attempt.generated.items.len > chosen.?.generated.items.len;
-            if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
-                std.debug.print("whisper_attempt: unconditioned temperature=0.0 tokens={d} termination={s} avg_logprob={d:.3} compression={d:.2} kept={}\n", .{ attempt.generated.items.len, @tagName(attempt.termination), attempt.avg_logprob, attempt.compression_ratio, passes and longer });
-            }
             if (passes and longer) self.replaceKeepingBest(&chosen, &best_failed, attempt) else attempt.deinit(allocator);
         }
         window_decoder.deinit(allocator, &timing);
-        if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
-            const tokens = chosen.?.generated.items;
-            std.debug.print("whisper_window: samples={d} context_s={d} prefix={d} tokens={d} temperature={d:.1} termination={s} tail=", .{ samples.len, context_seconds, prompt_prefix.len, tokens.len, chosen.?.temperature, @tagName(chosen.?.termination) });
-            const rules = self.timestampRules();
-            for (tokens[tokens.len -| 8..]) |token| {
-                if (rules.isTimestamp(token)) std.debug.print("<{d}ms> ", .{@as(i64, token - rules.timestamp_begin) * 20}) else std.debug.print("{d} ", .{token});
-            }
-            std.debug.print("\n", .{});
-        }
         // When every attempt failed the guards, the window keeps the
         // failed attempt with the best average log-probability among those
         // that do not repeat (faster-whisper's choice), not the last
@@ -1196,7 +1169,6 @@ pub const TranscriptionPipeline = struct {
     ) !PipelinedTermination {
         const allocator = self.allocator;
         const max_len = try self.output_token_budget.decodeEnd(dec_len.*, self.config.max_length);
-        const trace = platform.env.getenvBool("ANTFLY_WHISPER_TRACE_PIPELINE");
         suppress_scratch.clearRetainingCapacity();
         try suppress_scratch.appendSlice(allocator, self.config.decode.suppress_tokens);
         if (rules_active) try suppress_scratch.append(allocator, rules.no_timestamps);
@@ -1206,10 +1178,7 @@ pub const TranscriptionPipeline = struct {
         };
         const vocab = self.config.vocab_size;
         const state = whisper_timestamps.grammarState(rules, generated.items, vocab, rules_active);
-        var stage = pending_step.PipelinedStage(session_factory.WhisperNativeDecoder).begin(decoder, &state) orelse {
-            if (trace) std.debug.print("whisper_pipeline: declined (backend pipeline or grammar seed)\n", .{});
-            return .declined;
-        };
+        var stage = pending_step.PipelinedStage(session_factory.WhisperNativeDecoder).begin(decoder, &state) orelse return .declined;
         defer stage.deinit();
         var mode: u32 = ops.whisper_logits_mode_device_window | ops.whisper_logits_mode_choose;
         if (rules_active) mode |= ops.whisper_logits_mode_timestamps;
@@ -1233,13 +1202,6 @@ pub const TranscriptionPipeline = struct {
         if (sampled) |sampling| params.reserved = whisper_timestamps.sampleSeed(sampling.attempt, dec_len.*);
         if (!try stage.encodePrefix(dec_ids[0..dec_len.*], params, suppress_scratch.items)) return .declined;
         try stage.submit();
-        var steps: usize = 0;
-        // With the trace on: host time encoding the lookahead against time
-        // waiting for the step in flight. Encoding longer than the wait means
-        // the host paces the steps.
-        var encode_ns: u64 = 0;
-        var wait_ns: u64 = 0;
-        defer if (trace) std.debug.print("whisper_pipeline: {d} steps in flight mode encode_us={d} wait_us={d}\n", .{ steps, encode_ns / std.time.ns_per_us, wait_ns / std.time.ns_per_us });
 
         while (true) {
             const position = dec_len.*;
@@ -1247,19 +1209,11 @@ pub const TranscriptionPipeline = struct {
             // Encode the next step while this one runs; it reads the token
             // this step's choice kernel writes to `slot`.
             if (sampled) |sampling| params.reserved = whisper_timestamps.sampleSeed(sampling.attempt, position + 1);
-            const encode_started = if (trace) platform.time.monotonicNs() else 0;
             const lookahead = if (position + 1 < max_len)
                 try stage.encodeLookahead(params, suppress_scratch.items)
             else
                 false;
-            const wait_started = if (trace) platform.time.monotonicNs() else 0;
             const stats = try stage.awaitStats();
-            if (trace) {
-                encode_ns += wait_started -| encode_started;
-                wait_ns += platform.time.monotonicNs() -| wait_started;
-            }
-            steps += 1;
-            if (trace and !lookahead and position + 1 < max_len) std.debug.print("whisper_pipeline: lookahead unsupported at position {d}\n", .{position});
             const now = platform.time.monotonicNs();
             timing.decode_ns += now -| step_started;
             timing.decode_steps += 1;
@@ -1536,7 +1490,7 @@ fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expe
     const config = whisper_arch.Config{ .d_model = 4, .decoder_layers = 0, .decoder_attention_heads = 1, .vocab_size = 4, .max_target_positions = 8 };
     const encoder = try base.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 1, 4 });
     defer base.free(encoder);
-    var cache = try whisper_arch.DecodeCache.init(&base, a, config, encoder, 1);
+    var cache = try @import("../execution/testing/incremental_encoder_decoder.zig").plannedCache(&base, a, config, encoder, 1);
     const warm = try whisper_arch.decoderStepCachedLogits(&base, a, config, &.{0}, &cache);
     a.free(warm);
     var table = base.vtable.*;
