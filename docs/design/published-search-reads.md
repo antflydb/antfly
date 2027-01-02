@@ -613,12 +613,21 @@ unrelated row must leave the score unchanged.
 Deferred expansion checks each winning key, ordinal and scope in bounded
 pages before reading the requested fields from the original transaction.
 
+Enabling a query profile or setting a verification budget must preserve
+the indexed statement and its receipt. With no dense component, a
+profiled request uses ordinary statement capture. An indexed query that
+requires no logical value verification can carry an unused scan allowance.
+The owner keeps the original limits. Admission still checks real value
+predicates, scan plans and work counters separately.
+
 `TestNativeSourceSearchDirectField` exercises the ordinary public endpoint
 with a higher-ranked foreign row, a matching row of the wrong type and a
 single permitted result. Require one HTTP query per search, a valid
 published receipt for the selected field, the correct snippet and zero
-hits for an empty scope. Exercise both local storage and Lite. Keep
-compatibility reads on releases that cannot return this evidence.
+hits for an empty scope. Repeat the alias check with a one-byte scan
+allowance, both with and without profiling. Exercise one and three LSM
+ranges and single-range Lite. Keep compatibility reads on releases that
+cannot return this evidence.
 See the [scoped direct-field checks](published-search-reads-evidence.md#scoped-direct-field-reads)
 for the paired-reader regression and its negative control.
 

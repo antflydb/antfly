@@ -147,32 +147,54 @@ func testSourceSearchDirectField(t *testing.T, endpoint *url.URL, shards int) {
 	require.NoError(t, err)
 	streams[0].Retrieval.FullText.Index = "live"
 	req.RequirePublished = true
+	// A verification budget permits a fallback. An indexed source filter
+	// needs no scan and must still work when the budget is below one row.
+	req.Verification = &SearchVerification{AllowScan: true, MaxDocuments: 1, MaxBytes: 1}
 	body, err := BuildSearchQuery(Binding{SearchVersion: SearchVersion, Streams: streams, Filter: SourceFilter(testSourceID)}, req)
 	require.NoError(t, err)
-	raw, err := p.Query(ctx, table, body)
+	// Profiling the same text request must preserve the published receipt.
+	var measured map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(body, &measured))
+	measured["profile"] = json.RawMessage("true")
+	profiled, err := json.Marshal(measured)
 	require.NoError(t, err)
-	var result struct {
-		Responses []map[string]json.RawMessage
-	}
-	require.NoError(t, json.Unmarshal(raw, &result))
-	require.Len(t, result.Responses, 1)
-	meta := map[string]any{}
-	require.NoError(t, publishedMetadata(result.Responses[0], streams[0], index, false, meta))
-	if shards > 1 {
-		require.Len(t, meta["shard_freshness"], shards)
-	} else {
-		require.Contains(t, meta, "freshness")
-	}
-	var winners struct {
-		Hits []struct {
-			ID string `json:"_id"`
+	var unprofiled map[string]float64
+	for i, query := range [][]byte{body, profiled} {
+		raw, err := p.Query(ctx, table, query)
+		require.NoError(t, err)
+		var result struct {
+			Responses []map[string]json.RawMessage
 		}
-	}
-	require.NoError(t, json.Unmarshal(result.Responses[0]["hits"], &winners))
-	require.Len(t, winners.Hits, len(expected))
-	for _, hit := range winners.Hits {
-		require.Contains(t, expected, hit.ID)
-		delete(expected, hit.ID)
+		require.NoError(t, json.Unmarshal(raw, &result))
+		require.Len(t, result.Responses, 1)
+		meta := map[string]any{}
+		require.NoError(t, publishedMetadata(result.Responses[0], streams[0], index, false, meta))
+		if shards > 1 {
+			require.Len(t, meta["shard_freshness"], shards)
+		} else {
+			require.Contains(t, meta, "freshness")
+		}
+		var winners struct {
+			Hits []struct {
+				ID    string  `json:"_id"`
+				Score float64 `json:"_score"`
+			}
+		}
+		require.NoError(t, json.Unmarshal(result.Responses[0]["hits"], &winners))
+		require.Len(t, winners.Hits, len(expected))
+		scores := make(map[string]float64, len(expected))
+		for _, hit := range winners.Hits {
+			require.Contains(t, expected, hit.ID)
+			require.NotContains(t, scores, hit.ID)
+			require.Positive(t, hit.Score)
+			scores[hit.ID] = hit.Score
+		}
+		if i == 0 {
+			unprofiled = scores
+		} else {
+			require.NotEmpty(t, result.Responses[0]["profile"])
+			require.Equal(t, unprofiled, scores)
+		}
 	}
 }
 

@@ -63781,6 +63781,13 @@ pub const DB = struct {
     /// publishing an ambiguous aggregate.
     pub fn searchWithDenseProfile(self: *DB, alloc: Allocator, req: types.SearchRequest) !SearchWithDenseProfileResult {
         if (comptime storage_engine.enabled) return storage_engine.call("searchWithDenseProfile", .{ self, alloc, req });
+        // The public API uses this entry point for any profiled query. With
+        // no dense lane there is no separate profile to collect. Keep the
+        // ordinary statement owner, including its receipt and minimum wait.
+        if (req.dense == null and req.query != .dense_knn and req.dense_queries.len == 0) {
+            const page = try self.searchWithCapturedRequest(alloc, req);
+            return .{ .request = page.request, .result = page.result };
+        }
         const started = platform_time.monotonicNs();
         var accounting = QueryRecoveryAccounting{};
         defer accounting.elapsed.deinit(self.alloc);
@@ -73597,6 +73604,13 @@ pub const DB = struct {
                 req.exclusion_query_json.len != 0 or req.filter_doc_ids_positive or
                 req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0)
                 return error.UnsupportedQueryRequest;
+            shape.value_search_execution = .{};
+        } else if (!std.meta.eql(req.value_search_execution, (types.SearchRequest{}).value_search_execution) and
+            @import("query/control_contract.zig").hasStatementText(req) and !requestHasLogicalValues(req))
+        {
+            // Indexed callers can budget an unused fallback. Only normalize
+            // the probe. Keep the actual limits and never admit a borrowed
+            // work counter, a scan plan or a logical value predicate here.
             shape.value_search_execution = .{};
         }
         // Native members can also project source ancestors and exclusions
@@ -167576,6 +167590,16 @@ test "published text query pins the routed primary scope before ranking direct f
             try t.expectEqual(@as(usize, 1), page.hits.len);
             try t.expectEqualStrings("visible", page.hits[0].id);
             try t.expect(page.read_revision != null);
+            var measured = req;
+            measured.profile = true;
+            var profiled = try db.searchWithDenseProfile(a, measured);
+            defer profiled.result.deinit();
+            try t.expect(profiled.dense_profile == null);
+            try t.expectEqual(page.read_revision, profiled.result.read_revision);
+            try t.expectEqual(page.target_revision, profiled.result.target_revision);
+            try t.expectEqual(1, profiled.result.hits.len);
+            try t.expectEqualStrings("visible", profiled.result.hits[0].id);
+            try t.expectEqual(page.hits[0].score, profiled.result.hits[0].score);
             var response = try contract.encodeQueryResponses(a, "docs", req, .{}, page);
             defer response.deinit(a);
             var decoded = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
@@ -167591,6 +167615,22 @@ test "published text query pins the routed primary scope before ranking direct f
             try t.expect(!snippet.contains("source_id"));
             try t.expectEqualStrings("needle in a haystack", snippet.get("content").?.object.get("text").?.string);
         }
+    }
+    // A scan budget is not a request to inspect stored values. Keep the
+    // limits on the statement, and reject caller-selected scan plans.
+    for ([_]bool{ false, true }) |allow| {
+        var budgeted = worker.req;
+        budgeted.value_search_execution = .{ .allow_scan = allow, .max_documents = 1, .max_bytes = 1 };
+        var retained = try db.captureRankedStatement(a, budgeted, null);
+        defer retained.deinit();
+        try t.expectEqualDeep(budgeted.value_search_execution, retained.reader.request.value_search_execution);
+        budgeted.primary_value_scan = true;
+        try t.expectError(error.UnsupportedQueryRequest, db.captureRankedStatement(a, budgeted, null));
+        budgeted.primary_value_scan = false;
+        var work: @import("../../search/value_query.zig").Work = .{};
+        defer work.deinit(a);
+        budgeted.value_search_work = &work;
+        try t.expectError(error.UnsupportedQueryRequest, db.captureRankedStatement(a, budgeted, null));
     }
     const aliases = [_]types.IndexAliasFence{ .{ .name = "rank", .incarnation = 42 }, .{ .name = "primary", .incarnation = 41 } };
     var unrouted = routed;
