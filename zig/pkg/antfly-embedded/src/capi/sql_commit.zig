@@ -259,7 +259,7 @@ fn prepareDecision(handle: *h.Handle, requests: []const contract.TableCommitRequ
         if ((request.source_producer != .unlabelled and request.source_producer != .ordinary) or request.source_admission != null) return error.SourceTransactionIdentityConflict;
     }
     try recoverLocked(handle);
-    const io = handle.db.backend_runtime.io() orelse return error.UnsupportedSqlExecution;
+    const io = h.statementIo(handle.db) orelse return error.UnsupportedSqlExecution;
     const now: u64 = @intCast(@max(0, std.Io.Clock.real.now(io).nanoseconds));
     var id: h.db_mod.types.TxnId = undefined;
     if (requested_id) |value| {

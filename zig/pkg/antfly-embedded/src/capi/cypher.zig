@@ -281,7 +281,7 @@ pub const Read = struct {
                 if (expires == null) expires = now +| 100 * std.time.ns_per_ms;
                 if (now >= expires.?) return error.CypherSnapshotNotReady;
                 try checkpoint(self);
-                const io = self.handle.db.backend_runtime.io() orelse return err;
+                const io = h.statementIo(self.handle.db) orelse return err;
                 try io.sleep(.fromMilliseconds(1), .awake);
                 continue;
             };
@@ -453,7 +453,7 @@ fn executeInternal(handle: *h.Handle, name: []const u8, json: []const u8, out: *
         out.* = .{ .ptr = bytes.ptr, .len = bytes.len };
         return;
     }
-    const io = handle.db.backend_runtime.io() orelse return error.BackendRuntimeIoUnavailable;
+    const io = h.statementIo(handle.db) orelse return error.BackendRuntimeIoUnavailable;
     // Drain derived publications before freezing replay. Capturing the primary
     // beside an older graph index would otherwise silently omit relationships.
     for (data_owners.items) |db| {

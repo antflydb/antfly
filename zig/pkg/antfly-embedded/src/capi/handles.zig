@@ -388,6 +388,14 @@ pub fn closeHandle(handle: *Handle) void {
     if (storage_owner_context) |context| if (server_context_release) |release| release(context);
 }
 
+/// Synchronous statements need clock, sleep and random values even when
+/// their owner drives maintenance manually. Hosted directories share their
+/// filesystem I/O with named tables. This does not authorize scheduling
+/// workers or supplying the SQL executor's parallel execution I/O.
+pub fn statementIo(db: *db_mod.DB) ?std.Io {
+    return db.backend_runtime.io() orelse db.backend_runtime.filesystemIo();
+}
+
 pub fn liteOpenModeCanWrite(open_mode: db_mod.OpenOptions.OpenMode) bool {
     return switch (open_mode) {
         .writer, .writer_no_replay => true,
