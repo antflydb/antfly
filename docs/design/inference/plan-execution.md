@@ -30238,3 +30238,137 @@ RSS of the hold 4.2 GB.
   readout test: each readout ends in a host read of its losses.
 - The full Inkling 2 trainer's norms, window and three-parameter AdamW stay
   on its resident path until M3.
+
+## Generic decoder migration: the eager GPT decode step is gone, 2027-01-01
+
+Every GPT-family model a planned step serves decodes only through plans, on
+Metal, CUDA and native: `gpt.plainKvServes` (Gemma 4, Qwen3, Qwen3-VL,
+llama, mistral, qwen2, phi without a sliding window) and
+`gpt.qwen35PlainStepServes` (LightOnOCR-3, the Decider). There is no eager
+arm to fall back to and no process switch that selects one.
+
+### What still reached the eager step and why
+
+- `ANTFLY_GPT_PLAIN_KV` (`=0` turned Metal planned steps off, `=1` turned
+  them on for Gemma layouts outside the default set),
+  `ANTFLY_GPT_PLAIN_KV_QWEN35` (the Decider's text model on CUDA decoded
+  eagerly unless `=1`) and `ANTFLY_GPT_PLAIN_KV_PIPELINE`.
+- Qwen3-VL's planned steps were Metal-only; CUDA and native decoded it
+  eagerly. Off native, CUDA prompt chunks were planned only for Gemma 4 and
+  the Qwen 3.5 vision models.
+- A request without the backend to itself on CUDA (cooperative decode) took
+  the eager step or the direct device decode.
+- Prompt lookup off native verified through eager rows and decoded between
+  rounds eagerly.
+- A contiguous decode state (the batch API, any caller without a KV
+  manager) has no paged views, so `plainKvStepServes` declined every step.
+- The scheduler's eager batch: decode rows the planned batch declined, mixed
+  prefill/decode steps, Gemma OCR batched greedy through the gated runtime
+  (`ANTFLY_GEMMA4_METAL_OCR_EAGER`) and the Metal LightOnOCR frame and burst
+  decode. The LightOnOCR reader epoch created its planned batch only under
+  `ANTFLY_LIGHTONOCR3_PLANNED_DECODE=1`.
+
+### Change
+
+- `plannedStepsRequested` is the backend's `planned_decode` trait and the
+  two serve predicates; `plannedPrefillRequested` is the `planned_prefill`
+  trait. `PlainKvDecode.enabled` takes no switch. A request takes its own
+  planned steps when it has the backend to itself or claims the scheduler's
+  turn for each step (now CUDA too); otherwise its steps go to the
+  scheduler's planned batch.
+- A step no plan serves fails with `PlannedDecodeUnavailable` and a log line
+  naming the family, backend and state. An attached compiled graph (PJRT, an
+  explicit partition backend) keeps its own step,
+  `decoder_forward.Runtime.compiledGraphStep`, which refuses to run without
+  the graph.
+- A contiguous state takes a request-local paged pool (`RequestPagedKv`)
+  for the request and is returned to contiguous before the pool goes.
+- Prompt lookup verifies through planned steps wherever the sequence's
+  steps are planned.
+- The scheduler never mixes phases in one step (`claimStep`); a decode step
+  runs only as the planned batch (or the attached compiled graph's forward)
+  and fails loudly when the planned batch declines. The LightOnOCR reader
+  epoch always creates its planned batch.
+- Metal pools of every `plainKvServes` model keep device KV only
+  (`decoder_routes.plannedDecodeRequested`).
+
+### Deleted
+
+- `Runtime.eagerStep`, the device decode step (`forwardDeviceStep`, pending
+  candidates, device routes), the CUDA pending-token readback loop, the
+  Metal pipelined greedy tail and its `GreedyFrame`/`Readback`, the device
+  token handoff seeding, and the switches above plus
+  `ANTFLY_GEMMA4_METAL_DIRECT_GREEDY`,
+  `ANTFLY_METAL_DISABLE_GEMMA4_DIRECT_DECODE`,
+  `ANTFLY_METAL_DISABLE_DIRECT_PLE`, `ANTFLY_METAL_DISABLE_GATED_FAMILY_DIRECT`
+  and `ANTFLY_INFERENCE_METAL_PREFILL_DIRECT_HIDDEN`.
+- From `decoder_gated_runtime.zig`, everything only the eager decode reached:
+  `forwardGreedyToken`, `forwardSampledToken`, `forwardLastLogits(Tensor)`,
+  `forwardPrefillLastLogits`, `forwardGreedyTokensBatch`, the pipelined
+  arm/step/control/cancel entries and the resident sampled frame (about 1,100
+  lines).
+- The scheduler's eager decode batch, the LightOnOCR frame/burst decode and
+  the Gemma OCR gated batch.
+- Tests that exercised only those arms.
+
+### What is left of `decoder_gated_runtime.zig` and why
+
+About 5,800 lines stay, none of them reached by planned execution (no planned
+forward reads its slots or overrides). Their remaining callers are other
+non-plan routes, out of this change's reach:
+
+- the eager prompt chunk's prepared tail (`forwardPrefillLastPreparedTail`
+  from `decoder_prefill.runChunk` and the scheduler's singleton Gemma prefill
+  frame);
+- the non-planned Gemma 4 MTP speculation's materialization
+  (`forwardGreedyTokenPreparedOnly`, `forwardGreedyTokenAndFinalHidden`) and
+  `tryMetalFinalHiddenFrame`;
+- the Qwen3 embedding and reranker preparation (`prepareTextPrefillRuntime`,
+  `buildOverridesWithLevel`, the slot layout and `fillDenseQwen3LayerSpecs`)
+  and `prepareOrReuseFamily`'s LM-head preparation.
+
+Those go when the eager prompt chunk, the non-planned speculation and the
+Qwen3 embedding's prepared runtime move to plans.
+
+### Verification
+
+- `zig build check -Dstrip=true` (Metal, stinkbug) and
+  `zig build check -Dstrip=true -Dcuda=true -Dmetal=false` (glowworm): pass.
+- `scripts/check_pruned_builds.sh --jobs 2` (glowworm, CUDA off and on):
+  68 builds, 0 failed.
+- `zig build -Dwasm=true wasm`: failed at 1d870da8da and here with the same
+  two errors (`tensor_store.zig`'s freestanding mmap stub had no `fd` field
+  that the quantized storage reads); fixed here, now builds.
+- Filtered Debug tests (pruned `gpt` test binaries; filters `planned`,
+  `plain kv`, `scheduler`, `claim`, `decoder step`, `decode step`, `Gemma`,
+  `qwen`, `LightOn`, `GPT`, `prompt lookup`, `paged`, `prefill` and case
+  variants), Metal and native on the laptop, CUDA and native on glowworm:
+  the failures that are this change's (six scheduler tests that asserted
+  mixed steps, the prompt-lookup test's contiguous case) are fixed in the
+  branch. Remaining failures are not this change's: "execution batch phase
+  metrics include coordinator backed direct prefill and decode fallback
+  once" fails identically at 1d870da8da; "ColQwen query forward ..." needs
+  `deberta` in a pruned binary; "Decider CUDA shared projection staging
+  matches independent projections" is in code this change does not touch.
+
+### Parity and timing (ReleaseFast pruned dev CLI, greedy, 48 or 128 tokens)
+
+Base is 1d870da8da, head this branch; both rows are the planned route unless
+noted. Token ids compared over the whole output.
+
+| Model | Backend | Prompt | Ids | Base | Head | Memory base / head |
+|---|---|---|---|---|---|---|
+| Gemma 4 E2B Q4_0 | CUDA (GB10, exclusive) | short | same | 126.0 tok/s | 126.4 tok/s | 1,594 / 1,594 MiB device |
+| | | ~1k | same | 126.1 tok/s, prefill 94 ms | 130.1 tok/s, 94 ms | 1,853 / 1,853 MiB |
+| | | 32k | same | 105.1 tok/s, prefill 1,474 ms | 105.9 tok/s, 1,489 ms | 2,049 / 2,049 MiB |
+| LightOnOCR-3 0.8B | CUDA served `/ai/v1/read` (exclusive) | 1,038 / 4,110 / 16,398-row pages | same text | 15.0 / 67.2 / 44.9 s | 15.0 / 67.2 / 44.7 s | 4,805 / 4,621 MiB peak device |
+| Qwen3-0.6B | CUDA (shared lane, ids only) | short, ~1k | same | | | 673 / 673 MB RSS |
+| Gemma 4 E2B, E4B | CUDA (shared lane, ids only) | short, ~1k, image (E2B) | same | | | |
+
+CUDA timings are the second of two interleaved rounds (the first round of
+each arm includes shader and graph warm-up); the E2B row's first rounds gave
+123.3 / 82.4 tok/s short (head's first run warmed up), 121.8 / 117.3 at ~1k
+and 96.1 / 101.3 at 32k. SmolLM2 (llama) and Qwen3-VL do not load on CUDA in
+either arm (`UnsupportedCudaArchitecture`); the LightOnOCR-3 and Decider dev
+CLI generate commands fail in both arms on CUDA (`UnpreparedCacheAdmission`),
+so LightOnOCR-3 was measured served.
