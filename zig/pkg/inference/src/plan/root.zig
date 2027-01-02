@@ -3692,7 +3692,11 @@ test "plan compute represents the training optimizer entries" {
         }
     }
     inline for (.{ "trainingAccumulateF32", "trainingAdamWManyF32", "trainingAccumulateIntoManyF32", "trainingAdamWIntoManyF32", "trainingGemmF32", "trainingVocabularyLossF32", "trainingNormsF32", "trainingAdamWStepF32", "trainingAllReduceF32" }) |name| {
-        try std.testing.expect(comptime traits.entry(@field(traits.Op, name)).behavior == .write);
+        const behavior = comptime blk: {
+            @setEvalBranchQuota(100_000);
+            break :blk traits.entry(@field(traits.Op, name)).behavior;
+        };
+        try std.testing.expect(behavior == .write);
     }
 }
 
