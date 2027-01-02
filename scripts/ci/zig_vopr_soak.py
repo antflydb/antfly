@@ -401,7 +401,7 @@ def merge_corpus(binary, inputs, output, retained=None, *, timeout=6600):
 REPLICATED_SCENARIOS = {
     f"replicated-{workload}-{engine}": histories
     for workload, histories in (
-        ("transaction", 64),
+        ("transaction", 1024),
         ("topology", 512),
         ("recovery", 64),
         ("worker", 1024),

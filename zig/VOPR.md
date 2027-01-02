@@ -673,10 +673,15 @@ engine ID and the validated protocol event's digest may differ.
 
 | CLI workload | Seeds per engine | Required observations |
 | --- | ---: | --- |
-| `transaction` | 64 | The coordinator and both participants reopen independent transaction stores. Every voter agrees on the outcome and exposes exactly the committed documents. |
+| `transaction` | 1,024 | The coordinator and both participants reopen independent transaction stores. Every voter agrees on the outcome and exposes exactly the committed documents. |
 | `topology` | 512 | Use the distributed-data fault schedule and public batches. Check range coverage, the split key itself, and all five acknowledged documents after split, merge and reconstruction. |
 | `recovery` | 64 | Lose a majority, lose voter responses after persistence, or lose the client reply after commit. Replace the proposer with a surviving voter, retry the same identity, heal and rebuild from independent logs. Count the effect once. |
 | `worker` | 1,024 | Pause a worker, transfer authority, and return it to the original node. Reject stale and wrong-scope publications. After cold recovery, retry the interrupted publication once. Check both former owners with fresh request IDs before and after that retry. Only one effect may survive per publication. |
+
+The transaction gate requires all 32 combinations of commit or abort,
+coordinator restart after the decision, an ambiguous reply, a stale owner
+attempt after lease adoption, and a duplicate phase-two delivery. It counts
+each combination once across different event orders.
 
 The test prints the reproducing seed on failure. Supply it to either focused
 step using `-Dconsensus-vopr-seed`. Whole-campaign coverage checks apply to
@@ -1238,7 +1243,7 @@ starting a full soak.
 | --- | --- |
 | Runner | One stripped ReleaseSafe build cached by source revision and target. Each scenario's working corpus is keyed by the executable SHA-256. A different runner starts a fresh corpus. |
 | Shards | Two single-worker shards for each of 13 scenarios. Shard 0 uses bounded-fair mutation and shard 1 uses adversarial mutation. |
-| Histories per paired shard | 64 transactions, 512 topology histories, 64 recovery histories or 1,024 worker histories per engine |
+| Histories per paired shard | 1,024 transactions, 512 topology histories, 64 recovery histories or 1,024 worker histories per engine |
 | Other histories per shard | 1,000 each for standby, Raft and secrets, 12 for distributed data and two for standby scaling. A positive dispatch override applies to every scenario. |
 | Initial histories | The scenario's baseline generator (cooperative for standby/scaling); `--exploration-policy cooperative` selects the cooperative suffix explicitly for comparisons |
 | Diagnostics | `--defer-diagnostics`: findings keep trace, flight recording, and summary; reduction and counterfactuals run separately through `vopr recipe` |

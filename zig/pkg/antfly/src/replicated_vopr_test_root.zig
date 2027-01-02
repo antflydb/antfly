@@ -117,6 +117,33 @@ fn expectCoverage(comptime names: anytype, seen: [names.len]bool) !void {
     }
 }
 
+// Transaction delivery permits many equivalent interleavings. Require
+// every combination of outcome and faults, regardless of their order.
+const TransactionHistory = packed struct(u5) {
+    durable_commit: bool = false,
+    decision_crash_restart: bool = false,
+    ambiguous_response: bool = false,
+    stale_owner_attempt: bool = false,
+    idempotent_phase_two_retry: bool = false,
+
+    const count = 1 << @bitSizeOf(TransactionHistory);
+
+    fn classify(trace: *const vopr.trace.Trace) !TransactionHistory {
+        var result: TransactionHistory = .{};
+        var aborted = false;
+        for (trace.transitions.items) |step| {
+            inline for (@typeInfo(TransactionHistory).@"struct".field_names) |field| {
+                if (std.mem.endsWith(u8, step.name, "." ++ field)) @field(result, field) = true;
+            }
+            if (std.mem.endsWith(u8, step.name, ".durable_abort")) aborted = true;
+        }
+        try std.testing.expect(result.durable_commit != aborted);
+        return result;
+    }
+};
+
+const Coverage = union(enum) { paths: usize, transaction_outcomes };
+
 /// Guard the finite schedule products as well as individual transitions.
 /// A change to weights or scheduling must not silently drop a combination.
 fn campaign(
@@ -125,9 +152,10 @@ fn campaign(
     comptime budget: usize,
     first: u64,
     histories: usize,
-    comptime distinct: ?usize,
+    comptime coverage: Coverage,
 ) !void {
     var seen: [names.len]bool = @splat(false);
+    var outcomes = std.StaticBitSet(TransactionHistory.count).empty;
     var schedules: std.AutoHashMapUnmanaged([budget + 1]u64, void) = .empty;
     defer schedules.deinit(allocator);
     for (0..if (seed != null) 1 else histories) |i| {
@@ -135,16 +163,29 @@ fn campaign(
         var trace = try paired(make, value, budget);
         defer trace.deinit();
         cover(names, &seen, &trace);
-        if (distinct != null) {
-            var path: [budget + 1]u64 = @splat(0);
-            path[0] = trace.transitions.items.len;
-            for (trace.transitions.items, 1..) |step, j| path[j] = step.id;
-            try schedules.put(allocator, path, {});
+        switch (coverage) {
+            .transaction_outcomes => {
+                const history = try TransactionHistory.classify(&trace);
+                outcomes.set(@as(u5, @bitCast(history)));
+            },
+            .paths => {
+                var path: [budget + 1]u64 = @splat(0);
+                path[0] = trace.transitions.items.len;
+                for (trace.transitions.items, 1..) |step, j| path[j] = step.id;
+                try schedules.put(allocator, path, {});
+            },
         }
     }
     try expectCoverage(names, seen);
-    if (seed == null) {
-        if (distinct) |expected| try std.testing.expectEqual(expected, schedules.count());
+    if (seed != null) return;
+    switch (coverage) {
+        .paths => |expected| try std.testing.expectEqual(expected, schedules.count()),
+        .transaction_outcomes => for (0..TransactionHistory.count) |i| {
+            if (outcomes.isSet(i)) continue;
+            const missing: TransactionHistory = @bitCast(@as(u5, @intCast(i)));
+            std.debug.print("missing transaction history {any}\n", .{missing});
+            return error.MissingCampaignCoverage;
+        },
     }
 }
 
@@ -200,23 +241,23 @@ test "paired cluster VOPR search compares the counterpart without editing the ca
 
 test "paired cluster VOPR distributed transaction lifecycle" {
     const names = .{ ".durable_commit", ".durable_abort", ".prepare_a", ".prepare_b", ".ambiguous_response", ".coordinator_crash_restart", ".decision_crash_restart", ".lease_expire_adopt", ".stale_owner_attempt", ".idempotent_phase_two_retry", ".recovery_repair" };
-    try campaign(domain.DistributedTransactionScenario.replicated, names, 20, 0xA17F_5000, 64, null);
+    try campaign(domain.DistributedTransactionScenario.replicated, names, 20, 0xA17F_5000, 1024, .transaction_outcomes);
 }
 
 test "paired cluster VOPR quorum loss and replay of ambiguous writes" {
     const names = .{ ".isolate_second", ".isolate_third", ".lose_majority", ".lose_reply", ".lose_vote_replies", ".recover_uncertain", ".restart_before_heal", ".heal", ".restart_all" };
     // Isolated voter, failure boundary, and whether the successor restarts before healing.
-    try campaign(@import("vopr/replicated_recovery.zig").Scenario, names, 12, 0xA17F_5100, 64, 2 * 3 * 2);
+    try campaign(@import("vopr/replicated_recovery.zig").Scenario, names, 12, 0xA17F_5100, 64, .{ .paths = 2 * 3 * 2 });
 }
 
 test "paired cluster VOPR fenced publication after ownership returns" {
     const names = .{ ".transfer_second", ".transfer_third", ".resume_original", ".resume_interim", ".wrong_group", ".wrong_incarnation", ".interrupt_publication", ".recover", ".resume_before_retry", ".retry", ".resume_after_retry" };
     // Interim owner, away publication order, and all permutations of the four probes.
-    try campaign(@import("vopr/replicated_worker.zig").Scenario, names, 18, 0xA17F_5200, 1024, 2 * 2 * 24);
+    try campaign(@import("vopr/replicated_worker.zig").Scenario, names, 18, 0xA17F_5200, 1024, .{ .paths = 2 * 2 * 24 });
 }
 
 test "paired cluster VOPR distributed data split and merge" {
     const names = .{ ".transport.immediate", ".transport.delayed", ".split.restart_metadata_leader", ".split.restart_source_leader", ".split.partition_metadata_leader", ".merge.no_additional_fault", ".merge.restart_metadata_leader", ".merge.restart_donor_leader", ".merge.partition_metadata_leader", ".execute_split_merge_history" };
     // Transport delay, split fault, and merge fault.
-    try campaign(@import("vopr/replicated_topology.zig").Scenario, names, 4, 0xA17F_5300, 512, 2 * 3 * 4);
+    try campaign(@import("vopr/replicated_topology.zig").Scenario, names, 4, 0xA17F_5300, 512, .{ .paths = 2 * 3 * 4 });
 }
