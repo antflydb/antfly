@@ -686,7 +686,9 @@ pub const DBCore = struct {
             .alloc = alloc,
             .path = opened.path,
             .root_generation = opened.root_generation,
-            .statement_incarnation = newStatementIncarnation(opened.index_manager.checkpointIo()),
+            // The DB runtime owns the incarnation. An in-memory index
+            // manager can lack checkpoint I/O and fall back to the host.
+            .statement_incarnation = newStatementIncarnation(io),
             .index_repair_checkpoint = opened.index_repair_checkpoint,
             .store = opened.store,
             .primary_store_owner = opened.primary_store_owner,

@@ -1342,6 +1342,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "internal transaction HTTP responses prove not-proposed only before decision",
             "source owner visibility wait bounds descriptor acquisition",
             "owner descriptor admission verifies installed timelines",
+            "owner descriptor admission polls on the execution clock",
             "owner descriptor admission reads journal proof only for a projection barrier",
             "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin",
             "retained read client search cohort bounds completed prefix refresh to one Raft mount",

@@ -19,6 +19,73 @@ const builtin = @import("builtin");
 var freestanding_counter: u64 = 0;
 const is_hostless = builtin.os.tag == .freestanding or builtin.os.tag == .wasi;
 
+/// A cooperative simulation runs all of its tasks on one OS thread.
+/// Keep native-only clock consumers (including profiling and legacy waits)
+/// on that scheduler's timeline. No override exists in production builds.
+pub const Simulation = if (builtin.is_test) struct {
+    threadlocal var active: ?std.Io = null;
+    previous: ?std.Io,
+
+    pub fn enter(io: std.Io) @This() {
+        const previous = active;
+        active = io;
+        return .{ .previous = previous };
+    }
+
+    pub fn leave(self: @This()) void {
+        active = self.previous;
+    }
+
+    /// A linked storage owner is a separate compilation. Only the driver
+    /// owns the scheduler and its TLS. Pass scalar samples across the ABI,
+    /// never a Zig Io or a pointer to another compilation's vtable.
+    pub fn provide() void {
+        @export(&serve, .{ .name = clock_symbol, .visibility = .hidden });
+    }
+} else void;
+
+pub inline fn simulatedIo() ?std.Io {
+    return if (comptime builtin.is_test) Simulation.active else null;
+}
+
+const clock_symbol = "antfly_vopr_clock_v1";
+const linked_simulation = @hasDecl(@import("root"), "vopr_scheduler_clock") and @import("root").vopr_scheduler_clock;
+pub const supports_simulation = builtin.is_test or linked_simulation;
+const Sample = enum(u8) { awake, boot, real, cpu_thread, sleep, yield_thread };
+
+fn serve(op: Sample, value: *u64) callconv(.c) bool {
+    const io = simulatedIo() orelse return false;
+    switch (op) {
+        .sleep => io.sleep(.fromNanoseconds(value.*), .awake) catch {},
+        .yield_thread => {
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            io.sleep(.fromNanoseconds(value.*), .awake) catch unreachable;
+        },
+        inline else => |kind| {
+            const clock: std.Io.Clock = @field(std.Io.Clock, @tagName(kind));
+            value.* = @intCast(@max(0, clock.now(io).nanoseconds));
+        },
+    }
+    return true;
+}
+
+inline fn sample(op: Sample, value: *u64) bool {
+    if (comptime linked_simulation) return @extern(*const @TypeOf(serve), .{ .name = clock_symbol })(op, value);
+    if (comptime builtin.is_test) return serve(op, value);
+    return false;
+}
+
+pub fn simulatedTime(op: Sample) ?u64 {
+    var ns: u64 = 0;
+    return if (sample(op, &ns)) ns else null;
+}
+
+pub fn simulatedSleep(ns: u64, protect: bool) bool {
+    var duration = ns;
+    return sample(if (protect) .yield_thread else .sleep, &duration);
+}
+
 /// Host-owned clocks for serialized freestanding execution. Install before
 /// opening any lease or request; callbacks must remain valid for the instance.
 /// Authority must include suspension, and failed/backward clocks return zero.
@@ -40,6 +107,7 @@ pub fn hasHostAuthorityClock() bool {
 
 pub fn sleepNs(ns: u64) void {
     if (comptime is_hostless) return;
+    if (comptime supports_simulation) if (simulatedSleep(ns, false)) return;
 
     var req = std.posix.timespec{
         .sec = @intCast(ns / std.time.ns_per_s),
@@ -54,6 +122,7 @@ pub fn sleepNs(ns: u64) void {
 
 pub fn yieldBriefly() void {
     if (comptime builtin.os.tag != .freestanding) {
+        if (comptime supports_simulation) if (simulatedSleep(100 * std.time.ns_per_us, true)) return;
         const io = std.Io.Threaded.global_single_threaded.io();
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
@@ -68,6 +137,7 @@ pub fn yieldNow() void {
     if (comptime builtin.os.tag == .freestanding) {
         std.atomic.spinLoopHint();
     } else {
+        if (comptime supports_simulation) if (simulatedSleep(0, true)) return;
         const io = std.Io.Threaded.global_single_threaded.io();
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
@@ -83,6 +153,7 @@ pub fn awakeNs(io: std.Io) u64 {
 }
 
 pub fn monotonicNs() u64 {
+    if (comptime supports_simulation) if (simulatedTime(.awake)) |ns| return ns;
     if (comptime is_hostless) {
         if (host_clocks) |clocks| return clocks.monotonic_ns();
         freestanding_counter +%= 1;
@@ -100,6 +171,7 @@ pub fn monotonicNs() u64 {
 /// CLOCK_BOOTTIME advances while a VM/node is suspended; MONOTONIC does not.
 /// Other supported platforms fall back to their monotonic clock.
 pub fn authorityNs() u64 {
+    if (comptime supports_simulation) if (simulatedTime(.boot)) |ns| return ns;
     if (comptime is_hostless) if (host_clocks) |clocks| return clocks.authority_ns();
     if (comptime builtin.os.tag == .linux) {
         var ts: std.posix.timespec = undefined;
@@ -114,6 +186,7 @@ pub fn authorityNs() u64 {
 }
 
 pub fn realtimeNs() u64 {
+    if (comptime supports_simulation) if (simulatedTime(.real)) |ns| return ns;
     if (comptime is_hostless) {
         if (host_clocks) |clocks| return clocks.realtime_ns();
         freestanding_counter +%= 1;
@@ -135,6 +208,7 @@ pub fn nowSeconds() u64 {
 /// CPU. Use only around synchronous work on the same thread. Unsupported
 /// targets and clock failures are explicit absence, never a fabricated zero.
 pub fn threadCpuNs() ?u64 {
+    if (comptime supports_simulation) if (simulatedTime(.cpu_thread)) |ns| return ns;
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return null;
     var ts: std.posix.timespec = undefined;
     switch (std.posix.errno(std.posix.system.clock_gettime(.THREAD_CPUTIME_ID, &ts))) {

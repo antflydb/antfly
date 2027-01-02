@@ -5286,9 +5286,6 @@ pub const ProvisionedKernelOwnerSource = struct {
         table_name: []const u8,
     ) !void {
         if (group_id == 0) return error.InvalidArgument;
-        var wait_io_impl = std.Io.Threaded.init(self.alloc, .{});
-        defer wait_io_impl.deinit();
-        const wait_io = wait_io_impl.io();
         const deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
         const name_filter: ?[]const u8 = if (table_name.len == 0) null else table_name;
         while (true) {
@@ -5305,8 +5302,9 @@ pub const ProvisionedKernelOwnerSource = struct {
                 }
             }
             if (!active) return;
-            if (platform_time.monotonicNs() >= deadline_ns) return error.StorageBusy;
-            try wait_io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
+            const remaining = deadline_ns -| platform_time.monotonicNs();
+            if (remaining == 0) return error.StorageBusy;
+            platform_time.sleepNs(@min(remaining, std.time.ns_per_ms));
         }
     }
 
@@ -8967,7 +8965,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             try controls.check();
             // The request's token is polled independently of the native
             // I/O task. Bound cancellation latency even for a stuck open.
-            waiter.done.waitTimeout(waiter.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(10) } }) catch |err| switch (err) {
+            const clock: table_catalog.RoutingBudget = .{ .io = controls.execution_io };
+            const interval = 10 * std.time.ns_per_ms;
+            const wait_ns = if (controls.execution_deadline_ns) |deadline| @min(interval, deadline -| clock.nowNs()) else interval;
+            waiter.done.waitTimeout(waiter.io, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(wait_ns) } }) catch |err| switch (err) {
                 error.Timeout => continue,
                 else => return err,
             };
@@ -13956,11 +13957,16 @@ pub const ProvisionedKernelOwnerSource = struct {
         initial_error: anyerror,
     ) !Lease {
         errdefer if (exclusive) self.clearExclusivePending(group_id, table_name);
+        // Keep the receiver alive until the final unsubscribe. An opener
+        // may wake this waiter from another thread. The caller's deadline,
+        // the contention budget and every retry must advance together.
         var wait_io_impl = std.Io.Threaded.init(self.alloc, .{});
         defer wait_io_impl.deinit();
-        const wait_io = wait_io_impl.io();
+        var receiver = if (controls.execution_io) |borrow| try borrow.receive() else null;
+        const wait_io = if (receiver) |*runtime| runtime.io() else platform_time.simulatedIo() orelse wait_io_impl.io();
+        const clock: table_catalog.RoutingBudget = .{ .io = controls.execution_io };
         const transition_wait_ns = 5 * std.time.ns_per_s;
-        const started_ns = platform_time.monotonicNs();
+        const started_ns = clock.nowNs();
         var deadline_ns = started_ns +| transition_wait_ns;
         const trace_start = if (controls.trace_query_id != null) platform_time.monotonicNs() else 0;
         var registry_retries: usize = 0;
@@ -13969,7 +13975,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var polled_ns: u64 = 0;
         defer if (controls.trace_query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=owner_retry_summary initial={s} registry={d} transition={d} slot={d} poll_ns={d} elapsed_ns={d} at_ns={d}", .{ id, group_id, @errorName(initial_error), registry_retries, transition_retries, slot_retries, polled_ns, platform_time.monotonicNs() -| trace_start, platform_time.monotonicNs() });
         const trace_wait = controls.durable_catalog or db_types.write_stall_trace.enabled();
-        errdefer if (trace_wait and platform_time.monotonicNs() -| started_ns >= 500 * std.time.ns_per_ms) {
+        errdefer if (trace_wait and clock.nowNs() -| started_ns >= 500 * std.time.ns_per_ms) {
             // Take a best-effort snapshot. Do not block or log while holding
             // the registry lock on this timeout path.
             var users: ?usize = null;
@@ -14027,15 +14033,16 @@ pub const ProvisionedKernelOwnerSource = struct {
                 // This request needs the cold-open reservation. Exclude only
                 // the observed recovery wait from the ordinary contention
                 // budget. The request's own deadline runs throughout.
-                const start = platform_time.monotonicNs();
-                if (controls.trace_query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=cold_wait_begin blocker={d} reason={s} at_ns={d}", .{ id, group_id, waiter.group, @errorName(reason), start });
+                const start = clock.nowNs();
+                if (controls.trace_query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=cold_wait_begin blocker={d} reason={s} at_ns={d}", .{ id, group_id, waiter.group, @errorName(reason), platform_time.monotonicNs() });
                 defer if (controls.trace_query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=cold_wait_end blocker={d} at_ns={d}", .{ id, group_id, waiter.group, platform_time.monotonicNs() });
                 try waitForColdOpen(&waiter, controls);
-                deadline_ns +|= platform_time.monotonicNs() -| start;
+                deadline_ns +|= clock.nowNs() -| start;
             } else {
-                const poll_start = if (controls.trace_query_id != null) platform_time.monotonicNs() else 0;
-                try wait_io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
-                if (controls.trace_query_id != null) polled_ns += platform_time.monotonicNs() -| poll_start;
+                const poll_start = clock.nowNs();
+                const until = @min(deadline_ns, controls.execution_deadline_ns orelse deadline_ns);
+                try wait_io.sleep(.fromNanoseconds(@min(std.time.ns_per_ms, until -| poll_start)), .awake);
+                if (controls.trace_query_id != null) polled_ns += clock.nowNs() -| poll_start;
             }
             try controls.check();
             return self.acquireDescriptorOnce(group_id, table_name, path, descriptor, if (exclusive) .exclusive else .shared, residency, retry_controls) catch |err| switch (err) {
@@ -14043,7 +14050,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy => {
                     reason = err;
                     try controls.check();
-                    if (platform_time.monotonicNs() >= deadline_ns) return error.StorageBusy;
+                    if (clock.nowNs() >= deadline_ns) return error.StorageBusy;
                     continue;
                 },
                 else => return err,
@@ -22855,6 +22862,7 @@ test "scheduled repair admission yields to readers and reuses exact configured g
 const PublicationWaitTest = struct {
     now_ns: i96 = 0,
     sleeps: usize = 0,
+    requested_ns: ?i96 = null,
     lease: ?*ProvisionedKernelOwnerSource.Lease = null,
     cancel: ?*std.atomic.Value(bool) = null,
 
@@ -22863,9 +22871,10 @@ const PublicationWaitTest = struct {
         return .{ .nanoseconds = self.now_ns };
     }
 
-    fn sleep(ptr: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+    fn sleep(ptr: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
         const self: *@This() = @ptrCast(@alignCast(ptr.?));
         self.sleeps += 1;
+        if (timeout == .duration and timeout.duration.clock == .awake) self.requested_ns = timeout.duration.raw.nanoseconds;
         self.now_ns += std.time.ns_per_ms;
         if (self.lease) |lease| {
             lease.deinit();
@@ -22881,6 +22890,54 @@ const PublicationWaitTest = struct {
         return .{ .userdata = self, .vtable = vtable };
     }
 };
+
+test "owner descriptor admission polls on the execution clock and observes cancellation before retry" {
+    const Source = ProvisionedKernelOwnerSource;
+    var source = Source.init(std.testing.allocator, "unused", undefined, read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    const descriptor: descriptor_contract.Descriptor = .{
+        .lsm_root_generation = 2,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+    };
+    const remainder_ns: u64 = 53 * std.time.ns_per_us;
+    for ([_]bool{ false, true }) |write| {
+        for ([_]bool{ true, false }) |borrowed| {
+            for ([_]bool{ false, true }) |cancel| {
+                var signal = std.atomic.Value(bool).init(false);
+                var clock: PublicationWaitTest = .{ .now_ns = 738, .cancel = if (cancel) &signal else null };
+                var vtable: std.Io.VTable = undefined;
+                const io = clock.io(&vtable);
+                const scope = if (!borrowed) platform_time.Simulation.enter(io) else null;
+                defer if (scope) |active| active.leave();
+                const controls: Source.ReadControls = .{
+                    .execution_io = if (borrowed) @import("antfly_runtime_abi").io_abi.Borrow.init(&io) else null,
+                    .execution_deadline_ns = 738 + (if (cancel) 5 * std.time.ns_per_ms else remainder_ns),
+                    .recovery = if (write) .join_write else .serialize,
+                    .cancellation = .fromAtomic(&signal),
+                };
+                // The first poll must end the attempt, before a descriptor
+                // can be opened or an expired publication can be retried.
+                const expected: anyerror = if (write)
+                    (if (cancel) error.Canceled else error.DeadlineExceeded)
+                else
+                    (if (cancel) error.Cancelled else error.Timeout);
+                try std.testing.expectError(expected, source.acquireDescriptorAfterTransition(
+                    7,
+                    "docs",
+                    "unused",
+                    descriptor,
+                    false,
+                    .resident,
+                    controls,
+                    error.StorageKernelOwnerTransitionRequired,
+                ));
+                try std.testing.expectEqual(@as(usize, 1), clock.sleeps);
+                try std.testing.expectEqual(@as(?i96, if (cancel) std.time.ns_per_ms else remainder_ns), clock.requested_ns);
+                try std.testing.expect(!source.cold_open.hasPendingRechecks());
+            }
+        }
+    }
+}
 
 test "owner descriptor admission verifies installed timelines without holding a lease across contention" {
     const Source = ProvisionedKernelOwnerSource;
