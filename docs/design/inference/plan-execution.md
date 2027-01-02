@@ -31484,6 +31484,7 @@ is an inference-plan failure, present on base, and was not investigated.
 | `plan-tests` (CUDA) | 145 passed, 28 skipped, 0 failed |
 | `frozen-head-training-tests` (CUDA) | 30 passed, 1 skipped (opt-in timing) |
 | `inkling2-backward-readout-tests` on the Inkling 2 Mini checkpoint (CUDA) | 20 passed, peak RSS 19.5 GB |
+| Metal (stinkbug, `-Dtest-architectures=gpt,gliner,modern_bert`), filters `plan compute runs a`, `plan compute represents the training`, `plan compute calls between`, `plan compute signatures`, `resident training`, `training AdamW`, `seeded`, `laya`, `boundary native trainer`, `Decider readout` | 207 passed, 41 skipped (CUDA-only or opt-in), 0 failed; before the `abandon` fix the five `boundary native trainer resident Metal` tests failed |
 | Full CUDA test binary, filters `QAT`, `CUDA LoRA checkpoint`, `lora state`, `seeded`, `resident training`, `training AdamW`, `plan compute`, `gliner2`, `boundary training`, `Decider` | 411 passed, 33 skipped, 1 failed: "Decider CUDA shared projection staging matches independent projections" (the inference projection kernel, `ops/cuda/families/qwen35/decider/compute.zig`; no plan, not touched here, not checked on base) |
 | "plan compute calls between forwards follow no guide", "plan compute represents the training optimizer entries" (now also the resident, download and loss-gradient entries) | pass |
 | Metal filters `plan compute runs a`, `plan compute represents the training`, `plan compute calls between`, `resident training`, `training AdamW`, `seeded`, `laya` (stinkbug, `-Dtest-architectures=gliner`) | 188 passed, 36 skipped (CUDA-only) |
@@ -31673,9 +31674,8 @@ plan's bookkeeping costs when host code is slow:
 | heads | Metal (stinkbug) | 111.6 | 135.7 |
 | full | Metal | 242.7 | 281.1 |
 
-In ReleaseFast the CUDA arms are within noise of each other (above); the
-ReleaseFast Metal arms were queued on stinkbug behind its build queue
-(below).
+In ReleaseFast the CUDA arms are within noise of each other (above); Metal
+was not measured in ReleaseFast (below).
 
 Fixes found on the way, all generic:
 
@@ -31695,6 +31695,18 @@ Fixes found on the way, all generic:
   shape query whose caller took its fallback, and the never-produced
   softmax result was read next. `Options.ask_optional` asks optional
   entries at every call; Laya's owner sets it (`Limits.plan_ask_optional`).
+
+Validation on f2503f5e36 (glowworm unless noted):
+
+| Check | Result |
+|---|---|
+| `zig build check -Dstrip=true`, with and without `-Dcuda=true` | pass |
+| `scripts/check_pruned_builds.sh --jobs 2` | 68 builds, 0 failed |
+| `plan-tests` (CUDA) | 147 passed, 29 skipped, 0 failed |
+| `frozen-head-training-tests` (CUDA) | 30 passed, 1 skipped (opt-in timing) |
+| `inkling2-backward-readout-tests` on Inkling 2 Mini (CUDA) | 20 passed (a first run lost one test to `CUDA_ERROR_OUT_OF_MEMORY` at context creation with other jobs on the GPU), peak RSS 18.3 GB |
+| Metal (stinkbug, `-Dtest-architectures=gpt,gliner,modern_bert`), filters `plan compute runs a`, `plan compute represents the training`, `plan compute calls between`, `plan compute signatures`, `resident training`, `training AdamW`, `seeded`, `laya`, `boundary native trainer`, `Decider readout` | 207 passed, 41 skipped (CUDA-only or opt-in), 0 failed; before the `abandon` fix the five `boundary native trainer resident Metal` tests failed |
+| Full CUDA test binary, filters `QAT`, `CUDA LoRA checkpoint`, `lora state`, `seeded`, `resident training`, `training AdamW`, `plan compute`, `gliner2`, `boundary training`, `Decider` | 413 passed, 36 skipped, 1 failed: "Decider CUDA shared projection staging matches independent projections", the same inference-kernel failure as round 4 |
 
 ### Qwen4 NVFP4 end to end (round 4's queued run)
 
@@ -31716,11 +31728,20 @@ GPU runs are deferred on glowworm). The Gemma 4 E2B arms of the same report
   runs take the same wall time. Relaunching the step as frames would hide
   it, but the step still reads logits and the transaction's checks on the
   host mid-step (the S1 device-stepped AdamW would remove the latter).
-- GLiNER 2.5 ReleaseFast on Metal (queued on stinkbug, a1efdf7aca, behind
-  its build queue) has no result; only the Debug Metal arms above.
-- Laya stays on the direct Metal route by default (`planned: false`): the
-  planned job's parity and timing with `ask_optional` were queued on
-  stinkbug.
+- GLiNER 2.5 ReleaseFast on Metal was not measured, only the Debug Metal
+  arms above: `install-train-gliner25` is registered with the CUDA training
+  commands, so a macOS build has no such step (the queued stinkbug build
+  stopped there). The Metal default follows the CUDA ReleaseFast result.
+- Laya stays on the direct Metal route by default (`planned: false`). With
+  `ask_optional` its planned step gets through the forward and backward and
+  then fails at the gradients' hand-over (segment 397, framed and unframed):
+  `residentTrainingPrimitive(.adopt_f32)` refuses a gradient the
+  interpreter left host-backed (`ResidentTrainingRequiresDeviceTensor`).
+  Called directly, the step catches that error and uploads the values
+  instead; on a plan the adoption is deferred, so the error surfaces at the
+  next flush where no fallback exists. The fix is an adoption entry that
+  takes a host-backed tensor itself (the backend uploads it), so nothing
+  has to be decided at call time; no Laya parity or timing yet.
 - The Decider LoRA end to end (`PlanDiverged` in the frozen backbone's
   feature forward) belongs to the inference plan work, not this round.
 - M1 (Qwen4/Gemma 4 heads from planned features) was not started.
