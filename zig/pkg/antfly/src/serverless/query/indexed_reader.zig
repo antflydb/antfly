@@ -2398,6 +2398,27 @@ test "indexed reader scores sparse segment by weighted postings" {
     try std.testing.expectEqualStrings("doc-a", hits[0].doc_id);
 }
 
+test "operation parity over an immutable serverless text segment" {
+    const corpus = @import("../../operation_query_fixture.zig");
+    const a = std.testing.allocator;
+    var docs: [corpus.ids.len]materializer_mod.Document = undefined;
+    for (&docs, corpus.ids, 1..) |*doc, id, i| doc.* = .{ .doc_id = @constCast(id), .body = @constCast(corpus.body), .last_lsn = i, .last_timestamp_ns = @intCast(i) };
+    const builder = @import("../build/builder.zig");
+    var text = try builder.allocTextSegmentAlloc(a, &docs, .{ .name = @constCast("fts"), .config_json = @constCast("{}") }, null);
+    defer text.deinit(a);
+    docs[docs.len - 1].body = @constCast("{\"body\":\"changed\"}");
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, searchTextSegmentDocIdsWithCancellationAlloc(a, text, "archive", .any_terms, 0, corpus.limit, 0, .fromAtomic(&cancelled)));
+    const all = try searchTextSegmentDocIdsAlloc(a, text, "archive", .any_terms, 0, docs.len, 0);
+    defer freeScoredDocs(a, all);
+    try std.testing.expectEqual(corpus.ids.len, all.len);
+    for (corpus.offsets) |offset| {
+        const page = try searchTextSegmentDocIdsAlloc(a, text, "archive", .any_terms, offset, corpus.limit, 0);
+        defer freeScoredDocs(a, page);
+        try corpus.expectPage(offset, page);
+    }
+}
+
 test "hybrid applies the offset once and preserves absolute ranks across paged indexes" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -174,6 +174,13 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     const production_antfly_imports = options.production_antfly_imports;
     const sql_compiler = addSqlCompiler(b, options);
     const share_sql = shared_library.sharedSqlCompiler(target.result.os.tag, target.result.cpu.arch, optimize);
+    if (b.modules.get("operation_sql_probe")) |probe| {
+        const config = b.addOptions();
+        config.addOption(bool, "shared", share_sql);
+        probe.addOptions("selection", config);
+        b.modules.get("operation_sql_lite").?.linkLibrary(sql_compiler);
+        b.modules.get("operation_sql_requests").?.linkLibrary(sql_compiler);
+    }
     const antfly_client_pkg_mod = options.antfly_client_pkg_mod;
     const capi_mod = options.capi_mod;
     const local_inference = production_antfly_imports.local_inference;

@@ -575,6 +575,10 @@ pub fn compileDiagnostic(allocator: std.mem.Allocator, sql: []const u8, limits: 
 
 pub fn compileDiagnosticControlled(allocator: std.mem.Allocator, sql: []const u8, limits: Limits, diagnostic: *Diagnostic, control: ?WorkControl) Error!Compiled {
     if (comptime native_compile.enabled) return native_compile.invoke(Compiled, allocator, sql, limits, diagnostic, control);
+    const grammar = @import("antfly_sql_grammar");
+    const paired = @import("builtin").is_test and @hasDecl(grammar, "statementTrial");
+    const trial = if (paired) grammar.statementTrial() else {};
+    if (paired and trial == .shared) return native_compile.invoke(Compiled, allocator, sql, limits, diagnostic, control);
     diagnostic.* = .{};
     if (sql.len > limits.max_bytes) {
         diagnostic.message = "SQL statement byte budget exceeded";
@@ -587,7 +591,8 @@ pub fn compileDiagnosticControlled(allocator: std.mem.Allocator, sql: []const u8
     var inline_tokens: [40]lexer.Token = undefined;
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
-    const result = lexer.tokenizeScratch(&scratch, &inline_tokens, sql, limits.max_tokens, control) catch |err| switch (err) {
+    const token_buffer: []lexer.Token = if (paired and trial == .original) inline_tokens[0..0] else &inline_tokens;
+    const result = lexer.tokenizeScratch(&scratch, token_buffer, sql, limits.max_tokens, control) catch |err| switch (err) {
         error.QueryCanceled, error.Canceled => |e| return e,
         error.OutOfMemory => return error.OutOfMemory,
         error.SqlTokenLimitExceeded => {

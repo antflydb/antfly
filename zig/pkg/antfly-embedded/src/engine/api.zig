@@ -1307,6 +1307,30 @@ test "embedded api openLite persists schema json over aflite file" {
     }
 }
 
+test "operation qualification restores released documents through Lite and reopens the file" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const path = try std.fs.path.join(a, &.{ root, "released.aflite" });
+    defer a.free(path);
+    {
+        var target = try Api.createLite(a, path, .{ .table_name = "docs" });
+        defer target.close();
+        const data = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "pkg/antfly-embedded/src/storage/testdata/v02-server/portable.afb", a, .limited(64 * 1024));
+        defer a.free(data);
+        try target.importPortable(a, data);
+    }
+    var reopened = try Api.openLite(a, path, .{ .table_name = "docs" });
+    defer reopened.close();
+    for ([_][]const u8{ "a", "b" }, [_][]const u8{ "zebrafish alpha", "harbor beta" }) |key, body| {
+        const row = try reopened.lookupJson(a, key, "{}");
+        defer a.free(row);
+        try std.testing.expect(std.mem.indexOf(u8, row, body) != null);
+    }
+}
+
 test "embedded api openLite exports imports checks and vacuums portable backup" {
     const alloc = std.testing.allocator;
 

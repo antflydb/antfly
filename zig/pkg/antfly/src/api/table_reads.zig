@@ -43144,6 +43144,84 @@ fn implementationTests() type {
             try std.testing.expectError(error.IdentityReadGenerationChanged, collectBackgroundTextStatsFromDbForRequest(alloc, &db, parsed_background));
         }
 
+        test "aggregation completeness and operation parity on one and two pinned owners" {
+            const corpus = @import("../operation_query_fixture.zig");
+            for ([_]usize{ 1, 2 }) |n| {
+                const a = std.testing.allocator;
+                var left_dir = try TestDirectory.init("antfly-api-operation-parity-left");
+                defer left_dir.cleanup();
+                var right_dir = try TestDirectory.init("antfly-api-operation-parity-right");
+                defer right_dir.cleanup();
+                var left = try db_mod.DB.open(a, left_dir.path(), .{ .start_index_workers = false });
+                defer left.close();
+                var right = try db_mod.DB.open(a, right_dir.path(), .{ .start_index_workers = false });
+                defer right.close();
+                const databases = [_]*db_mod.DB{ &left, &right };
+                for (databases[0..n], 0..) |database, owner| {
+                    try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+                    var writes: [corpus.ids.len]db_mod.types.BatchWrite = undefined;
+                    var used: usize = 0;
+                    for (corpus.ids, 0..) |id, i| {
+                        if (i % n != owner) continue;
+                        writes[used] = .{ .key = id, .value = corpus.body };
+                        used += 1;
+                    }
+                    try database.batch(.{ .writes = writes[0..used], .sync_level = .full_index });
+                }
+                const cohort = @import("search_cohort.zig");
+                const all_groups = [_]u64{ 21, 34 };
+                const groups = all_groups[0..n];
+                const req = db_mod.types.SearchRequest{ .index_name = "text", .primary_text_index_name = "text", .full_text = .{ .match = .{ .field = "body", .text = "archive" } }, .limit = corpus.ids.len };
+                var scratch = std.heap.ArenaAllocator.init(a);
+                defer scratch.deinit();
+                const shard = (try rankedShardRequest(scratch.allocator(), req)) orelse return error.ExpectedRankedRequest;
+                const wire = try local_query_contract.encodeQueryRequestWithOptions(a, shard, true, true);
+                defer a.free(wire);
+                var remote = try query_api.parseQueryRequest(a, null, "docs", wire);
+                defer remote.deinit(a);
+                // The second owner receives the retained-reader wire request.
+                // Release both fences before the intervening replacement.
+                var readers: [2]cohort.Reader(RoutedRankedPin) = undefined;
+                var used: usize = 0;
+                defer for (readers[0..used]) |*entry| entry.value.deinit();
+                for (databases[0..n], groups, readers[0..n], 0..) |database, id, *entry, i| {
+                    const request = if (i == 0) shard else remote.req;
+                    var fence = (try database.tryRankedStatementReadFence()) orelse return error.UnexpectedContention;
+                    defer fence.release();
+                    const pin = try database.captureRankedReadAtFence(a, &fence, .{ .table = "docs", .table_id = 7, .schema_version = null, .request = request });
+                    entry.* = .{
+                        .value = .{ .request = request, .owner = .{ .local = pin } },
+                        .proof = .{ .table_id = 7, .group_id = id, .topology_epoch = 1, .read_revision = pin.read_revision, .target_revision = pin.target_revision, .identity_generation = pin.identity_generation },
+                    };
+                    used += 1;
+                }
+                // This update would change both the first page and the total.
+                const changed = databases[(corpus.ids.len - 1) % n];
+                try changed.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"changed\"}" }}, .sync_level = .full_index });
+                var pins = cohort.Cohort(RoutedRankedPin){ .alloc = a, .readers = readers[0..n] };
+                var cancelled = std.atomic.Value(bool).init(true);
+                var stopped = req;
+                stopped.cancellation = .fromAtomic(&cancelled);
+                var rejected = query_api.QueryResponseMeta{};
+                defer rejected.deinit(a);
+                try std.testing.expectError(error.Cancelled, executeRankedCohort(a, groups, stopped, &pins, &rejected));
+                try std.testing.expectEqual(0, rejected.shard_reads.len);
+                for (corpus.offsets) |offset| {
+                    var page = req;
+                    page.offset = @intCast(offset);
+                    page.limit = corpus.limit;
+                    var meta = query_api.QueryResponseMeta{};
+                    defer meta.deinit(a);
+                    var result = try executeRankedCohort(a, groups, page, &pins, &meta);
+                    defer result.deinit();
+                    try std.testing.expectEqual(n, meta.shard_reads.len);
+                    try std.testing.expectEqual(corpus.ids.len, result.total_hits);
+                    try std.testing.expect(result.total_hits_relation == .exact);
+                    try corpus.expectPage(offset, result.hits);
+                }
+            }
+        }
+
         test "aggregation completeness over pinned ranked rows counts authorized text beyond the page across both owners" {
             const a = std.testing.allocator;
             var left_dir = try TestDirectory.init("antfly-api-text-count-left");

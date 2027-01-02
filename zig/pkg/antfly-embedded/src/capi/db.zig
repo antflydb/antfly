@@ -8225,7 +8225,8 @@ pub fn antfly_db_sql_json(handle_ptr: ?*anyopaque, request_json: capi.Slice, out
     // retain these pins until every byte is refunded to its stable owner.
     defer entry.release();
     const admission = entry.preparationAdmission();
-    var budget = admission.budget(std.heap.c_allocator);
+    const grammar = @import("antfly_sql_grammar");
+    var budget = admission.budget(if (builtin.is_test and @hasDecl(grammar, "statementTrial")) grammar.preparation.allocator() else std.heap.c_allocator);
     var prepared = PreparedEmbeddedSql.init(&budget, request_json.bytes());
     defer if (prepared) |*value| value.deinit() else |_| {};
     if (comptime builtin.is_test) if (admission.test_after_prepare) |hook|

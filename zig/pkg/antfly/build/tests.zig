@@ -2771,6 +2771,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "embedded api openLite resumes generated enrichment after hosted maintenance pause",
         },
     });
+    const released_lite = b.addTest(.{
+        .root_module = embedded_api_mod,
+        .use_llvm = @import("../../../build_support/embedded/source_owner.zig").llvmBackend(target.result),
+        .filters = &.{"operation qualification restores released documents"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("operation-restore-test", "Restore released backup bytes through server and Lite adapters").dependOn(&addFilteredTestRunArtifact(b, released_lite).step);
     const run_embedded_api_tests = addFilteredTestRunArtifact(b, embedded_api_tests);
     const portable_cypher_tests = b.addTest(.{
         .root_module = embedded_api_mod,

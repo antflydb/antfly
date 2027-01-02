@@ -2249,6 +2249,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     }, write_implementation_tests);
     b.step("antfly-api-aggregation-test", "Run captured aggregation collection, completeness and generation regressions").dependOn(&api_aggregation_tests.run(b).step);
+    const parity = b.step("operation-parity-test", "Check the same ranked pages on local, multi-owner and serverless readers");
+    parity.dependOn(&b.top_level_steps.get("antfly-api-aggregation-test").?.step);
+    parity.dependOn(&b.top_level_steps.get("antfly-serverless-ranking-test").?.step);
     // Pure domain tests have one small compiler owner, shared by manual API
     // gates and the normal unit aggregate instead of repeated API roots.
     inline for (.{ "antfly-api-aggregation-test", "antfly-api-table-read-test" }) |name|
@@ -2818,6 +2821,70 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-api-pk-restore-error-identity-test", "Run exact native invalid-row restore error identity regression")
         .dependOn(&pk_failure_identity_run.step);
     privacy_step.dependOn(&pk_failure_identity_run.step);
+    const probe = b.addModule("operation_sql_probe", .{ .root_source_file = b.path("tools/operation_sql.zig"), .target = target, .optimize = optimize });
+    probe.addImport("grammar", b.modules.get("antfly_sql_grammar").?);
+    probe.addImport("antfly_platform", antfly_imports.platform);
+    const operation_sql_requests = b.addModule("operation_sql_requests", .{
+        .strip = options.antfly_test_mod.strip,
+        .root_source_file = b.path("pkg/antfly/src/operation_sql_requests.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configureConsumer(b, operation_sql_requests);
+    operation_sql_requests.addImport("quepaxa", antfly_imports.quepaxa);
+    operation_sql_requests.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
+    operation_sql_requests.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
+    operation_sql_requests.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const operation_sql_requests_storage = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/usermgr/storage_imports.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    operation_sql_requests_storage.addImport("antfly_root", operation_sql_requests);
+    operation_sql_requests_storage.addImport("antfly_platform", antfly_imports.platform);
+    operation_sql_requests.addImport("usermgr_storage", operation_sql_requests_storage);
+    operation_sql_requests.addImport("antfly_sql_grammar", probe);
+    const operation_sql_lite = b.addModule("operation_sql_lite", .{
+        .strip = options.antfly_test_mod.strip,
+        .root_source_file = b.path("pkg/antfly/src/operation_sql_lite.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configure(b, operation_sql_lite, true);
+    operation_sql_lite.addImport("quepaxa", antfly_imports.quepaxa);
+    operation_sql_lite.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
+    operation_sql_lite.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
+    operation_sql_lite.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const operation_sql_lite_storage = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/usermgr/storage_imports.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    operation_sql_lite_storage.addImport("antfly_root", operation_sql_lite);
+    operation_sql_lite_storage.addImport("antfly_platform", antfly_imports.platform);
+    operation_sql_lite.addImport("usermgr_storage", operation_sql_lite_storage);
+    const lite_options = b.addOptions();
+    lite_options.addOption(bool, "linked_storage", false);
+    operation_sql_lite.addOptions("capi_build_options", lite_options);
+    operation_sql_lite.addImport("antfly_storage_root", operation_sql_lite);
+    operation_sql_lite.addImport("antfly_sql_grammar", probe);
+
+    const requests_bench = b.step("operation-sql-bench", "Compare complete SQL requests with the original parser");
+    const request_tests = operationRequestTests(b, operation_sql_requests, "operation_sql_requests");
+    const lite_tests = operationRequestTests(b, operation_sql_lite, "operation_sql_lite");
+    for ([_]*std.Build.Step.Compile{ request_tests, lite_tests }) |tests| {
+        const run = b.addRunArtifact(tests);
+        run.addArgs(&.{ "--suite-filter", "operation SQL request" });
+        run.stdio = .inherit;
+        run.has_side_effects = true;
+        requests_bench.dependOn(&run.step);
+    }
+
+    const qualification = b.step("operation-qualification", "Run full-request SQL, ranked reader parity and historical restore checks");
+    qualification.dependOn(requests_bench);
+    qualification.dependOn(parity);
+    qualification.dependOn(&b.top_level_steps.get("operation-restore-test").?.step);
+
     const sql_owner_lifecycle_test_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/api_sql_owner_lifecycle_test_root.zig"),
         .target = target,
@@ -4008,6 +4075,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-portable-fk-restore-admission-test", "Run fail-closed public portable FK restore admission regression").dependOn(&addFilteredTestRunArtifact(b, portable_fk_restore_admission_tests).step);
+    const released_restore = b.addTest(.{
+        .root_module = api_backup_restore_test_mod,
+        .filters = &.{"operation qualification restores released documents"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.top_level_steps.get("operation-restore-test").?.step.dependOn(&addFilteredTestRunArtifact(b, released_restore).step);
     const staged_restore_benchmark_tests = b.addTest(.{
         .root_module = api_backup_restore_test_mod,
         .filters = &.{"staged restore worker measures bounded LSM native and portable work"},
@@ -4061,10 +4134,22 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .hosted_recovery_tests = hosted_recovery_tests,
         .hosted_recovery_step = hosted_recovery_step,
         // Alias metadata fixtures exercise native WAL calls just like table reads.
-        .linked_consumer_tests = b.allocator.dupe(*std.Build.Step.Compile, &.{ owner_admission.executable, public_api_parity_tests, public_api_integration.executable, hosted_public_tests, lib_api_auth_tests, cypher_cohort_tests.executable, index_alias_tests.executable, api_table_reads_linked_tests.executable, lib_api_distributed_query_availability_tests.executable, api_table_writes_docid_tests.executable, api_relational_topology_contract_tests.consumer.executable, api_table_writes_production_regression_tests.consumer.executable, hosted_batch_tests.consumer.executable, replica_retirement_batch_tests.consumer.executable, api_create_structural_retry_tests.consumer.executable, api_table_writes_restore_repeat_tests.consumer.executable, hosted_fk_placement_tests, sql_owner_lifecycle_tests, hosted_initial_fk_tests, hosted_initial_fk_fault_tests, hosted_initial_fk_transfer_tests, hosted_initial_fk_offline_tests, hosted_initial_fk_recovery_tests, hosted_fk_drop_tests, hosted_graph_truncate_tests, hosted_truncate_fk_recovery_tests, hosted_self_fk_retry_tests, hosted_self_fk_diagnostic_tests, hosted_self_fk_fault_tests, hosted_self_fk_metadata_restart_tests, hosted_self_fk_leader_transfer_tests, hosted_self_fk_recovery_tests }) catch @panic("OOM"),
+        .linked_consumer_tests = b.allocator.dupe(*std.Build.Step.Compile, &.{ request_tests, owner_admission.executable, public_api_parity_tests, public_api_integration.executable, hosted_public_tests, lib_api_auth_tests, cypher_cohort_tests.executable, index_alias_tests.executable, api_table_reads_linked_tests.executable, lib_api_distributed_query_availability_tests.executable, api_table_writes_docid_tests.executable, api_relational_topology_contract_tests.consumer.executable, api_table_writes_production_regression_tests.consumer.executable, hosted_batch_tests.consumer.executable, replica_retirement_batch_tests.consumer.executable, api_create_structural_retry_tests.consumer.executable, api_table_writes_restore_repeat_tests.consumer.executable, hosted_fk_placement_tests, sql_owner_lifecycle_tests, hosted_initial_fk_tests, hosted_initial_fk_fault_tests, hosted_initial_fk_transfer_tests, hosted_initial_fk_offline_tests, hosted_initial_fk_recovery_tests, hosted_fk_drop_tests, hosted_graph_truncate_tests, hosted_truncate_fk_recovery_tests, hosted_self_fk_retry_tests, hosted_self_fk_diagnostic_tests, hosted_self_fk_fault_tests, hosted_self_fk_metadata_restart_tests, hosted_self_fk_leader_transfer_tests, hosted_self_fk_recovery_tests }) catch @panic("OOM"),
         .run_api_public_table_http_docid_tests = run_api_public_table_http_docid_tests,
         .run_raft_transition_runtime_docid_tests = run_raft_transition_runtime_docid_tests,
         .run_api_table_writes_production_regression_unit_tests = run_api_table_writes_production_regression_unit_tests,
         .run_lib_docid_lifecycle_tests = run_lib_docid_lifecycle_tests,
     };
+}
+
+fn operationRequestTests(b: *std.Build, module: *std.Build.Module, name: []const u8) *std.Build.Step.Compile {
+    const tests = b.addTest(.{
+        .name = name,
+        .root_module = module,
+        .use_llvm = @import("../../../build_support/embedded/shared_library.zig").llvmBackend(module.resolved_target.?.result),
+        .filters = &.{"operation SQL request"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    tests.stack_size = 32 * 1024 * 1024;
+    return tests;
 }
