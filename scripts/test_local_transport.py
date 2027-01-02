@@ -3553,6 +3553,7 @@ def test_retirement_quorum_inventory_matches_collection():
         "replace-fixture",
         "replace-sdk",
         "replace-driver",
+        "replace-config",
         "replace-library",
         "skipped",
         "missing",
@@ -3577,7 +3578,13 @@ def test_released_embedded_upgrade_receipt(
     sdk.parent.mkdir(parents=True)
     sdk.write_bytes(b"sdk")
     driver = tests / "test_released_plaintext_upgrade.py"
-    for path in (driver, tests / "test_file_encryption.py", tests / "conftest.py"):
+    drivers = (
+        driver,
+        tests / "test_file_encryption.py",
+        tests / "conftest.py",
+        tmp_path / "pyproject.toml",
+    )
+    for path in drivers:
         path.write_bytes(b"driver")
     library = tmp_path / "libantfly"
     library.write_bytes(b"library")
@@ -3589,6 +3596,7 @@ def test_released_embedded_upgrade_receipt(
     def run(command, *, cwd, env, **kwargs):
         calls.append(command)
         assert cwd == tests
+        assert command[command.index("-c") + 1] == "../pyproject.toml"
         assert command[-1] == (selected[0] if subset else driver.name)
         assert env["ANTFLY_BIN"] == str(tools[0].resolve())
         assert env["ANTFLY_LIBRARY"] == str(library.resolve())
@@ -3615,6 +3623,7 @@ def test_released_embedded_upgrade_receipt(
                 "replace-fixture": export,
                 "replace-sdk": sdk,
                 "replace-driver": driver,
+                "replace-config": tmp_path / "pyproject.toml",
                 "replace-library": library,
             }[change]
             replacement = target.with_suffix(".new")
@@ -3663,7 +3672,7 @@ def test_released_embedded_upgrade_receipt(
             {"__init__.py": hashlib.sha256(b"sdk").hexdigest()}
         ),
         "upgrade_driver": canonical_json_sha256(
-            {p.name: hashlib.sha256(b"driver").hexdigest() for p in tests.glob("*.py")}
+            {p.name: hashlib.sha256(b"driver").hexdigest() for p in drivers}
         ),
     }
     if change == "selected":
@@ -3697,6 +3706,7 @@ def test_released_embedded_upgrade_receipt(
         ("replace-sdk", "changed during qualification"),
         ("replace-helper", "changed during qualification"),
         ("replace-driver", "changed during qualification"),
+        ("replace-config", "changed during qualification"),
     ],
 )
 def test_released_embedded_writer_receipt(
@@ -3711,7 +3721,13 @@ def test_released_embedded_writer_receipt(
     tests.mkdir()
     driver = tests / "test_directory_writer_upgrade.py"
     helper = tests / "directory_writer_fixture.py"
-    drivers = (driver, helper, tests / "conftest.py", tests / "test_file_encryption.py")
+    drivers = (
+        driver,
+        helper,
+        tests / "conftest.py",
+        tests / "test_file_encryption.py",
+        tmp_path / "pyproject.toml",
+    )
     for path in drivers:
         path.write_text(path.name)
     sdk = tmp_path / "src/antfly_embedded/__init__.py"
@@ -3734,6 +3750,7 @@ def test_released_embedded_writer_receipt(
     def run(command, *, cwd, env, **kwargs):
         calls.append(command)
         assert cwd == tests
+        assert command[command.index("-c") + 1] == "../pyproject.toml"
         assert command[-1] == (expected[0] if subset else driver.name)
         assert "ANTFLY_BIN" not in env and "ANTFLY_BINARY" not in env
         assert env["ANTFLY_LIBRARY"] == str(library.resolve())
@@ -3754,6 +3771,7 @@ def test_released_embedded_writer_receipt(
                 "replace-library": library,
                 "replace-released": released,
                 "replace-driver": driver,
+                "replace-config": tmp_path / "pyproject.toml",
                 "replace-helper": helper,
                 "replace-sdk": sdk,
             }[change]
@@ -3821,6 +3839,8 @@ CAPACITY_DRIVERS = (
     "e2e/conftest.py",
     "e2e/encrypted_volumes.py",
     "e2e/helpers.py",
+    "e2e/port_reservations.py",
+    "e2e/pyproject.toml",
     "e2e/test_embedded_capacity.py",
     "sdk/test_cypher_performance.py",
     "sdk/test_file_encryption.py",
@@ -3881,6 +3901,7 @@ def test_embedded_capacity_receipt(tmp_path, monkeypatch, capsys, change, reason
         assert "ANTFLY_TEST_WHEEL_SITE" not in env
         assert env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1"
         assert "PYTEST_ADDOPTS" not in env
+        assert command[command.index("-c") + 1] == "pyproject.toml"
         assert command[command.index("addopts=") - 1] == "-o"
         assert command[command.index("no:e2e_scheduler") - 1] == "-p"
         path = next(
@@ -9007,6 +9028,7 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
         "substitute-export",
         "substitute-sdk",
         "substitute-driver",
+        "substitute-config",
         "substitute-proxy",
         "substitute-library",
     ],
@@ -9040,6 +9062,7 @@ def test_embedded_kms_receipt(tools, tmp_path, monkeypatch, capsys, change):
     )
     for name in drivers:
         (tests / name).write_bytes(b"driver")
+    (tmp_path / "pyproject.toml").write_bytes(b"config")
     monkeypatch.setattr(local, "EMBEDDED", tests)
     for key in ("ANTFLY_LIBRARY", "ANTFLY_KMS_TEST_TLS_PROXY", "AWS_PROFILE"):
         monkeypatch.setenv(key, "ambient")
@@ -9047,6 +9070,7 @@ def test_embedded_kms_receipt(tools, tmp_path, monkeypatch, capsys, change):
 
     def run(command, *, cwd, env, **kwargs):
         assert cwd == tests
+        assert command[command.index("-c") + 1] == "../pyproject.toml"
         assert env["ANTFLY_BINARY"] == str(binary)
         assert env["ANTFLY_LIBRARY"] == str(library)
         assert env["ANTFLY_KMS_TEST_TLS_PROXY"] == str(proxy)
@@ -9073,6 +9097,7 @@ def test_embedded_kms_receipt(tools, tmp_path, monkeypatch, capsys, change):
                 "substitute-export": export,
                 "substitute-sdk": sdk,
                 "substitute-driver": tests / "kms_fixture.py",
+                "substitute-config": tmp_path / "pyproject.toml",
             }[change]
             # Same contents and a different file generation.
             replacement = tmp_path / "replacement"
@@ -9125,7 +9150,10 @@ def test_embedded_kms_receipt(tools, tmp_path, monkeypatch, capsys, change):
             {"__init__.py": hashlib.sha256(b"sdk").hexdigest()}
         ),
         "driver": canonical_json_sha256(
-            {name: hashlib.sha256(b"driver").hexdigest() for name in drivers}
+            {
+                "pyproject.toml": hashlib.sha256(b"config").hexdigest(),
+                **{name: hashlib.sha256(b"driver").hexdigest() for name in drivers},
+            }
         ),
     }
     if subset:

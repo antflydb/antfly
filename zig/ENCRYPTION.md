@@ -5159,25 +5159,6 @@ zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
   --binary zig/zig-out/bin/antfly --focus lake-kms
 ```
 
-To verify recovery from a disk capacity stall, run the following from
-the repository root with an absolute path to the candidate library. This
-check uses the in-tree Python SDK. It does not need a server binary.
-
-```sh
-zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
-  --focus embedded-capacity --embedded-library "${ANTFLY_LIBRARY:?}"
-```
-
-Allow at least 4 GiB of free space for this test. It mounts a disposable
-2 GiB encrypted APFS or LUKS2 image. It writes 13,000 rows to each of an
-encrypted Lite file and an encrypted directory with manual maintenance,
-then fills only that image below the admission threshold. Both drain
-APIs must report `ANTFLY_STALLED` with `CapacityUnavailable`. The primary
-writes already succeeded. After freeing space, retry **maintenance**
-without resubmitting the rows. The test checks the count and range on
-cold reopen. The receipt binds the library, SDK, test drivers and volume
-profile. A skip or missing volume marker cannot produce a passing receipt.
-
 Use `--focus embedded-kms` to run the 19 embedded cases independently.
 It uses the same CLI, shared library, TLS proxy and test list as the
 combined run. Set `ANTFLY_LIBRARY` to the absolute path of the matching
@@ -5190,11 +5171,12 @@ zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
   --embedded-library "$ANTFLY_LIBRARY" --proxy zig/zig-out/s3-tls-proxy
 ```
 
-The `embedded_kms` receipt identifies the Python SDK sources, driver
-files and both v0.3.12 migration exports. The combined run checks these
-files from before the server suite through the last embedded test, since
-the lake and embedded tests share the KMS fixture. Use `--list-cases` to
-find a case ID and repeat `--case` for a focused retry. The scope
+The `embedded_kms` receipt identifies the Python SDK sources, test
+configuration, driver files and both v0.3.12 migration exports. Lake and
+embedded tests share the KMS fixture. The combined run checks these files
+from the start of the server suite through the final embedded test.
+Use `--list-cases` to find a case ID and repeat `--case` for a focused retry.
+The scope
 `local-loopback/selected-cases/embedded-kms` only covers those IDs.
 A focused receipt cannot satisfy the full transport gate.
 
@@ -15337,8 +15319,31 @@ The full receipt requires all three cases. A multi-page graph replacement
 preserves the last write through encrypted backup and recovery. Converting
 a named document table or an empty SQL table with a primary key must
 exclude the old writer from the entire database. The runner pins both
-libraries, the Python binding and the fixture code. It runs without a
-server CLI and marks any `--case` subset separately.
+libraries, the Python binding, the pytest configuration and the fixture
+code. It runs without a server CLI and marks any `--case` subset separately.
+
+#### Embedded maintenance under disk pressure
+
+To verify recovery from a disk capacity stall, run the following from
+the repository root with an absolute path to the candidate library. This
+check uses the in-tree Python SDK. It does not need a server binary.
+
+```sh
+zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
+  --focus embedded-capacity --embedded-library "${ANTFLY_LIBRARY:?}"
+```
+
+Allow at least 4 GiB of free space for this test. It mounts a disposable
+2 GiB encrypted APFS or LUKS2 image. It writes 13,000 rows to each of an
+encrypted Lite file and an encrypted directory with manual maintenance,
+then fills only that image below the admission threshold. Both drain
+APIs must report `ANTFLY_STALLED` with `CapacityUnavailable`. The primary
+writes already succeeded. After freeing space, retry **maintenance**
+without resubmitting the rows. Check that graph and full-text replay
+reach the batch without skipping any documents before closing the stores.
+The test checks the count and range on cold reopen. The receipt binds the
+library, SDK, test drivers, pytest configuration and volume profile.
+A skip or missing volume marker cannot produce a passing receipt.
 
 #### Local encrypted replica recovery
 

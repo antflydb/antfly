@@ -35,6 +35,29 @@ one candidate passed the entire release contract.
 
 Each result below identifies its scope and the build or inputs used.
 
+### Capacity admission in encrypted embedded stores
+
+[The release contract](../../scripts/recovery/encryption_qualification.py)
+requires 403 named results. Two additions check the maintenance status
+and the graph write decision when disk space runs low. All 403 names
+occur once in the Zig tests. The [separate volume check](../../zig/ENCRYPTION.md#embedded-maintenance-under-disk-pressure)
+holds back maintenance after writing 13,000 rows to each of a Lite file
+and a directory. Both stores use their own encryption keys.
+
+With library `87905d669b37`, both drain APIs reported
+`ANTFLY_INTERNAL` at the reserve. Freeing space let the same handles
+finish graph and full-text replay without skipped documents. Both cold
+reads returned 13,000 rows with scores from 0 through 12,999 (log
+`ec3c94b03c55`). The new runner rejected the incorrect status and
+emitted no receipt (`5ffadd3489f4`).
+
+The SDKs now release any diagnostics on failure and preserve the native
+error. The runner checks the pytest configuration through completion
+for capacity, live and frozen upgrades and KMS. It also checks the E2E
+port helper used during collection. All 323 selected runner checks
+passed (`017596f50e35`). The three live v0.3.12 cases passed with the
+earlier library and updated runner (`6e59cd0ee117`).
+
 ### Coordinator checks after #2343
 
 [The merge](https://github.com/antflydb/antfly/commit/a2afa73135) preserves
@@ -43,15 +66,15 @@ The distributed bootstrap and full HTTP implementation share the catalog
 worker stack setting. The authorization checks follow the server contract
 and the query adapter through to grant validation, retry and delivery.
 
-The release gate now requires 401 named outcomes. It retains the 378
-earlier checks and adds four backup, twelve restore and seven query
+At `6f5b33ea0f`, the gate required 401 named outcomes. It retained the
+378 earlier checks and added four backup, twelve restore and seven query
 transitions in their own build targets. The gate compares the lists with
 the Zig declarations and requires each named result in the candidate log.
 A build from before the merge started against the old contract. It was
 stopped when the new sources became available.
 
 Both hosts selected 363 packaged cases (`332d90663050`) and verified
-the new 668-file fixture set (`37bf19ecb305`). The transport and release
+the 668-file fixture set (`37bf19ecb305`) for that build. The transport and release
 runners passed 2,701 Python tests (`5c4e234846a1`). The updated backup
 check follows the cancellation owner through the adapter to immutable
 publication and lease cleanup. The storage, receipt and scratch check

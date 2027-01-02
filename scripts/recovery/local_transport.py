@@ -3576,22 +3576,27 @@ def _source_digest(files):
     return canonical_json_sha256({name: pin[1] for name, pin in files.items()})
 
 
+def _embedded_drivers(*names):
+    # Pass the same configuration explicitly to pytest. In particular, the
+    # SDK tests run from tests/ but read settings in the parent project.
+    return {
+        "pyproject.toml": fingerprint(EMBEDDED.parent / "pyproject.toml"),
+        **{
+            name: fingerprint(EMBEDDED / name)
+            for name in ("conftest.py", "test_file_encryption.py", *names)
+        },
+    }
+
+
 def embedded_kms_inputs():
     exports = {name: fingerprint(EMBEDDED / "data" / name) for name in KMS_EXPORTS}
     if {name: pin[1] for name, pin in exports.items()} != KMS_EXPORTS:
         raise ValueError(
             "released KMS migration export does not match its pinned SHA-256"
         )
-    driver = {
-        name: fingerprint(EMBEDDED / name)
-        for name in (
-            "conftest.py",
-            "kms_fixture.py",
-            "test_file_encryption.py",
-            "test_kms_encryption.py",
-            "test_protected_tables.py",
-        )
-    }
+    driver = _embedded_drivers(
+        "kms_fixture.py", "test_kms_encryption.py", "test_protected_tables.py"
+    )
     return exports, _embedded_sources(), driver
 
 
@@ -3625,6 +3630,8 @@ def embedded_storage_inputs(focus):
                 "conftest.py",
                 "encrypted_volumes.py",
                 "helpers.py",
+                "port_reservations.py",
+                "pyproject.toml",
                 "test_embedded_capacity.py",
             )
         }
@@ -3645,11 +3652,7 @@ def embedded_storage_inputs(focus):
                 "released plaintext fixture does not match its pinned SHA-256"
             )
         drivers = ("test_released_plaintext_upgrade.py",)
-    driver = {
-        name: fingerprint(EMBEDDED / name)
-        for name in ("conftest.py", "test_file_encryption.py", *drivers)
-    }
-    return fixture, _embedded_sources(), driver
+    return fixture, _embedded_sources(), _embedded_drivers(*drivers)
 
 
 def run_suite(directory, matrix, env, *, selection=None):
@@ -3689,8 +3692,9 @@ def run_suite(directory, matrix, env, *, selection=None):
                 "--rootdir=.",
                 # Embedded checks disable plugin autoload. Use the same
                 # single-process E2E collection as the inventory check.
+                *(("-c", "../pyproject.toml") if directory == EMBEDDED else ()),
                 *(
-                    ("-o", "addopts=", "-p", "no:e2e_scheduler")
+                    ("-c", "pyproject.toml", "-o", "addopts=", "-p", "no:e2e_scheduler")
                     if directory == E2E
                     and env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") == "1"
                     else ()

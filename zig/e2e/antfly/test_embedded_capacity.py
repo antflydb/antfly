@@ -120,7 +120,17 @@ def test_embedded_capacity_recovers_without_resubmission(request, monkeypatch):
                             drain()
                         assert failed.value.message == "CapacityUnavailable"
             for db in databases:
-                assert isinstance(db.run_until_idle_status(), dict)
+                # Cold reopen may advance replay itself. Prove that this
+                # drain reached the accepted batch on both derived indexes.
+                status = db.run_until_idle_status()
+                debt = status["tables"]["docs"]["index_replay_debt"]
+                assert {"full_text_index_v0", "links"} <= {
+                    item["index_name"] for item in debt
+                }
+                for item in debt:
+                    assert not item["catch_up_required"]
+                    assert item["applied_sequence"] >= item["target_sequence"] > 0
+                    assert item["replay_document_not_visible_skipped"] == 0
 
         for path, options, _ in stores:
             with closing(af.open_with_options(path, options)) as db:
