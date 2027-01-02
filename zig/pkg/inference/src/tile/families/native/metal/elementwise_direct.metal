@@ -20,7 +20,7 @@ kernel void antfly_quantize_rows_i8(device const float *input [[buffer(0)]], dev
 }
 // native-program:entry antfly_apply_parallel_ffn_post_residual_simd4
 // native-program:indent 11
-kernel void antfly_apply_parallel_ffn_post_residual_simd4(device const float *shared [[buffer(0)]], device const float *shared_weight [[buffer(1)]], device const float *routed [[buffer(2)]], device const float *routed_weight [[buffer(3)]], device const float *combined_weight [[buffer(4)]], device const float *residual [[buffer(5)]], device float *output [[buffer(6)]], constant antfly_metal_apply_row_norm_params &p [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {
+kernel void antfly_apply_parallel_ffn_post_residual_simd4(device const float *shared [[buffer(0)]], device const float *shared_weight [[buffer(1)]], device const float *routed [[buffer(2)]], device const float *routed_weight [[buffer(3)]], device const float *combined_weight [[buffer(4)]], device const float *residual [[buffer(5)]], device float *output [[buffer(6)]], constant antfly_metal_apply_row_norm_params &p [[buffer(7)]], constant float *output_scale [[buffer(8)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {
     if (row >= p.rows || p.hidden_size == 0u || (p.hidden_size & 3u) != 0u) return;
     if (simd_group == 0u) { shmem[simd_lane] = 0.0f; shmem[32u + simd_lane] = 0.0f; }
     uint base = row * p.hidden_size; uint vectors = p.hidden_size >> 2u;
@@ -76,7 +76,11 @@ kernel void antfly_apply_parallel_ffn_post_residual_simd4(device const float *sh
         float4 normalized = float4(rounded[i], rounded[i + 1u], rounded[i + 2u], rounded[i + 3u]);
         float4 res = float4(residual[i], residual[i + 1u], residual[i + 2u], residual[i + 3u]);
         float4 y = normalized + res;
-        output[i] = y.x; output[i + 1u] = y.y; output[i + 2u] = y.z; output[i + 3u] = y.w;
+        // The layer's output scale (1 where the model has none) multiplies
+        // the rounded sum, as a separate scale pass reading it would.
+        rounded[i] = y.x; rounded[i + 1u] = y.y; rounded[i + 2u] = y.z; rounded[i + 3u] = y.w;
+        float4 scaled = float4(rounded[i], rounded[i + 1u], rounded[i + 2u], rounded[i + 3u]) * output_scale[0];
+        output[i] = scaled.x; output[i + 1u] = scaled.y; output[i + 2u] = scaled.z; output[i + 3u] = scaled.w;
     }
 }
 // native-program:entry antfly_sample_nucleus_radix_select

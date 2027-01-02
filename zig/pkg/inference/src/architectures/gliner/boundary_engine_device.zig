@@ -23,6 +23,7 @@ const math_mod = @import("boundary_device_math.zig");
 const artifact = @import("../../models/gliner_boundary_artifact.zig");
 const head = @import("boundary_device.zig");
 const processor = @import("../../pipelines/gliner_boundary_processor.zig");
+const plan_mod = @import("../../plan/root.zig");
 const Control = @import("../../execution_control.zig").InferenceExecutionControl;
 const CT = ops.CT;
 
@@ -314,19 +315,8 @@ pub fn prepareResidentConstants(cb: *const ops.ComputeBackend, allocator: std.me
     }
 }
 
-pub fn encodeDevice(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, options: Options) !Result {
-    if (!math_mod.Context.supportedBackend(cb)) return error.UnsupportedGlinerBoundaryDevice;
-    if (config.encoder.family != .deberta) return error.UnsupportedGlinerBoundaryEncoder;
-    try cb.checkExecutionControl();
-    if (options.control) |control| try control.check();
-    var planning_options = options;
-    planning_options.backend = cb.kind();
-    const resource_plan = try plan(config, prepared, planning_options);
-    const math = try math_mod.Context.create(allocator, cb, .{ .max_device_bytes = options.max_device_bytes, .max_result_download_bytes = options.max_result_download_bytes }, options.control);
-    errdefer math.destroy();
-    math.encoder_precision = physicalPrecision(options.precision);
-    math.configure(options.execution_policy);
-    math.setTraceRole(.encoder);
+/// The DeBERTa encoder's final states, on the boundary entries.
+fn debertaHidden(math: *math_mod.Context, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, options: Options) !CT {
     const e = config.encoder;
     const h = e.hidden_size;
     const batch = prepared.samples.len;
@@ -356,9 +346,10 @@ pub fn encodeDevice(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
     const relative_values = try allocator.alloc(i32, sequence * 2 - 1);
     defer allocator.free(relative_values);
     var relative_rows: usize = e.max_position_embeddings;
-    // Native projects only the request's relative buckets, as its eager
-    // encoder does.
-    const compact = if (!math.resident_weights and ((cb.kind() == .cuda and cb.compactDebertaRelativeProjectionEnabled(sequence)) or cb.kind() == .native)) compactRelativeLayout(sequence, e.position_buckets, e.max_position_embeddings, if (cb.kind() == .native) 1 else 32) else null;
+    // The host backends (native, the browser) project only the request's
+    // relative buckets, unpadded.
+    const host = cb.kind() == .native or cb.kind() == .wasm;
+    const compact = if (!math.resident_weights and ((cb.kind() == .cuda and cb.compactDebertaRelativeProjectionEnabled(sequence)) or host)) compactRelativeLayout(sequence, e.position_buckets, e.max_position_embeddings, if (host) 1 else 32) else null;
     if (compact != null and compact.?.rows < e.max_position_embeddings) {
         const layout = compact.?;
         @memcpy(relative_values, layout.offsets[0..relative_values.len]);
@@ -380,6 +371,47 @@ pub fn encodeDevice(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
         if ((layer + 1) % 2 == 0) try math.segmentBoundary();
     }
     math.traceStage(.encoder_layers, encoder_started_ns);
+    return hidden;
+}
+
+/// The ModernBERT encoder's final states (and the Antenna neck's linear
+/// map), on the backend's ordinary operations, handed to the boundary
+/// entries as one strict F32 activation.
+fn modernBertHidden(math: *math_mod.Context, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch) !CT {
+    const e = config.encoder;
+    const modern = @import("../modern_bert.zig");
+    const cfg: modern.Config = .{ .vocab_size = e.vocab_size, .hidden_size = e.hidden_size, .num_hidden_layers = e.num_hidden_layers, .num_attention_heads = e.num_attention_heads, .intermediate_size = e.intermediate_size, .max_position_embeddings = e.max_position_embeddings, .global_rope_theta = e.global_rope_theta, .local_rope_theta = e.local_rope_theta, .global_attn_every_n_layers = e.global_attn_every_n_layers, .local_attention_window = e.local_attention_window, .layer_norm_eps = e.layer_norm_eps, .rope_interleaved = false, .checkpoint_layout = .huggingface_fused_qkv_no_bias };
+    const rows = prepared.input_ids.len;
+    const encoded = try modern.forwardCT(cb, allocator, cfg, prepared.input_ids, prepared.attention_mask, prepared.samples.len, prepared.sequence_length);
+    const states = if (config.neck == .none) encoded else blk: {
+        defer cb.free(encoded);
+        const w = try cb.getWeight(model.neck_prefix ++ ".weight");
+        defer cb.free(w);
+        const b = try cb.getWeight(model.neck_prefix ++ ".bias");
+        defer cb.free(b);
+        break :blk try cb.linear(encoded, w, b, rows, e.hidden_size, e.hidden_size);
+    };
+    defer cb.free(states);
+    return math.execute(.{ .resident_f32 = .{ .input = states } }, try mul(rows, e.hidden_size));
+}
+
+pub fn encodeDevice(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, options: Options) !Result {
+    if (!math_mod.Context.supportedBackend(cb)) return error.UnsupportedGlinerBoundaryDevice;
+    if (config.encoder.family != .deberta and options.precision != .fp32) return error.UnsupportedGlinerBoundaryEncoder;
+    try cb.checkExecutionControl();
+    if (options.control) |control| try control.check();
+    var planning_options = options;
+    planning_options.backend = cb.kind();
+    const resource_plan = try plan(config, prepared, planning_options);
+    const math = try math_mod.Context.create(allocator, cb, .{ .max_device_bytes = options.max_device_bytes, .max_result_download_bytes = options.max_result_download_bytes }, options.control);
+    errdefer math.destroy();
+    math.encoder_precision = physicalPrecision(options.precision);
+    math.configure(options.execution_policy);
+    math.setTraceRole(.encoder);
+    const e = config.encoder;
+    const h = e.hidden_size;
+    const batch = prepared.samples.len;
+    const hidden = if (e.family == .deberta) try debertaHidden(math, cb, allocator, config, prepared, options) else try modernBertHidden(math, cb, allocator, config, prepared);
     const routing_started_ns = math.traceNow();
     const text = (try route(math, hidden, prepared, prepared.text_word_indices, prepared.text_word_mask, prepared.word_width, h)).?;
     const queries = try route(math, hidden, prepared, prepared.query_marker_indices, prepared.query_marker_mask, prepared.query_width, h);
@@ -433,6 +465,66 @@ pub fn encodeDevice(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
     if (options.hand_off_segment) try math.segmentBoundary() else try math.finishSegment();
     math.traceStage(.routing, routing_started_ns);
     return .{ .math = math, .prepared = prepared, .hidden_states = hidden, .text_states = text, .query_states = queries, .classification_states = classification, .parent_states = parents, .relation_query_states = relation_states, .text_lengths = lengths, .relation_routes = relation_routes, .relation_width = relation_width, .relation_query_dim = resource_plan.native.relation_query_dim };
+}
+
+/// The routed encoder states on host memory (text words, queries,
+/// classification markers, parent markers), each `[batch, width, hidden]`
+/// with masked rows zero. `encodeRouted` owns them.
+pub const RoutedStates = struct {
+    allocator: std.mem.Allocator,
+    text: []f32,
+    queries: []f32,
+    classifications: []f32,
+    parents: []f32,
+
+    pub fn deinit(self: *RoutedStates) void {
+        for ([_][]f32{ self.text, self.queries, self.classifications, self.parents }) |values| self.allocator.free(values);
+        self.* = undefined;
+    }
+};
+
+/// The encoder alone through a plan from `cache` (`encodeDevice` over the
+/// plan's backend), with its routed states read back to host memory: the
+/// boundary distillation teacher's forward.
+pub fn encodeRouted(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, options: Options, cache: *plan_mod.Cache) !RoutedStates {
+    const Forward = struct {
+        allocator: std.mem.Allocator,
+        config: *const model.Config,
+        prepared: *const processor.PreparedBatch,
+        options: Options,
+
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) anyerror!RoutedStates {
+            var encoded = try encodeDevice(backend, f.allocator, f.config, f.prepared, f.options);
+            defer encoded.deinit();
+            const h: usize = f.config.encoder.hidden_size;
+            const b = f.prepared.samples.len;
+            var out = RoutedStates{ .allocator = f.allocator, .text = &.{}, .queries = &.{}, .classifications = &.{}, .parents = &.{} };
+            errdefer out.deinit();
+            const sources = [_]struct { tensor: ?CT, width: usize, target: *[]f32 }{
+                .{ .tensor = encoded.text_states, .width = f.prepared.word_width, .target = &out.text },
+                .{ .tensor = encoded.query_states, .width = f.prepared.query_width, .target = &out.queries },
+                .{ .tensor = encoded.classification_states, .width = f.prepared.classification_width, .target = &out.classifications },
+                .{ .tensor = encoded.parent_states, .width = f.prepared.group_width, .target = &out.parents },
+            };
+            for (sources) |source| {
+                const elements = try mul(try mul(b, source.width), h);
+                source.target.* = if (source.tensor) |tensor| try encoded.math.downloadTo(f.allocator, tensor, elements, false) else try f.allocator.alloc(f32, 0);
+            }
+            return out;
+        }
+
+        pub fn discard(_: @This(), result: RoutedStates) void {
+            var owned = result;
+            owned.deinit();
+        }
+    };
+    const forward = Forward{ .allocator = allocator, .config = config, .prepared = prepared, .options = options };
+    const key = plan_mod.key("gliner-boundary-encoder", &.{ prepared.samples.len, prepared.sequence_length, prepared.word_width, prepared.query_width, prepared.classification_width, prepared.group_width });
+    if (plan_mod.requested()) {
+        if (try plan_mod.runOnce(allocator, cb.*, cache, key, .hidden, Forward, forward)) |states| return states;
+    }
+    var backend = cb.*;
+    return forward.run(&backend);
 }
 
 const built_architectures = @import("../../architectures/built.zig");

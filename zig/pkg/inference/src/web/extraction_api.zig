@@ -39,6 +39,7 @@ const embedding = @import("embedding_decisions.zig");
 const gemma = @import("../architectures/embedding_gemma2.zig");
 const embedding_identity = @import("../models/embedding_gemma2_identity.zig");
 const LayaCache = @import("../architectures/laya_trunk_cache.zig").Cache;
+const plan_mod = @import("../plan/root.zig");
 
 pub const Metadata = struct {
     config: []const u8,
@@ -69,9 +70,29 @@ pub const Model = struct {
     embedding_model_identity: [64]u8 = undefined,
     ready: bool = false,
     handle: u32,
+    /// The cache the GLiNER2.5 boundary forward (`boundary_request_device`)
+    /// takes its plan from; made on first use. It keeps no idle plan: in the
+    /// browser a kept plan saved no time (119 tokens: 971 ms through a cached
+    /// plan, 969 ms calling the entries directly) and would hold model-budget
+    /// bytes between requests.
+    boundary_plans: ?*plan_mod.Cache = null,
+
+    fn boundaryPlans(self: *Model) !*plan_mod.Cache {
+        if (self.boundary_plans) |cache| return cache;
+        const a = self.budget.allocator();
+        const cache = try a.create(plan_mod.Cache);
+        cache.* = .init(a, .{ .max_idle = 0 });
+        self.boundary_plans = cache;
+        return cache;
+    }
 
     fn deinit(self: *Model) void {
         const a = self.budget.allocator();
+        // Before the backend: idle plans hold its tensors.
+        if (self.boundary_plans) |cache| {
+            cache.deinit();
+            a.destroy(cache);
+        }
         if (self.tokenizer) |tok| tok.deinitSelf();
         for (self.descriptors.items) |d| {
             a.free(d.name);
@@ -152,6 +173,7 @@ pub fn create(json: []const u8) !u32 {
     model.descriptors = .empty;
     model.identity = null;
     model.ready = false;
+    model.boundary_plans = null;
     model.handle = next_handle;
     next_handle +%= 1;
     if (next_handle == 0) next_handle = 1;
@@ -454,6 +476,7 @@ fn runWithDecision(handle: u32, json: []const u8, validate_only: bool, decision:
         .engine = .{ .limits = .{ .max_batch = 1, .max_sequence_tokens = 2048, .max_batch_tokens = 2048 } },
         .long_document = .{ .max_request_windows = 32, .max_total_encoded_tokens = 32 * 2048 },
     };
+    if (!validate_only) options.plan_cache = try model.boundaryPlans();
     options.pipeline.regex_context = &validator;
     if (model.encoder_gpu) options.engine.scope = .{ .ptr = model, .enter = enterEncoder, .leave = leaveEncoder };
     options.pipeline.validate_value_fn = regex.Context.validateValue;

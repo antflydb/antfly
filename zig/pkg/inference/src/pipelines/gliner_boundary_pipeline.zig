@@ -1020,12 +1020,6 @@ fn cloneOwned(comptime T: type, allocator: Allocator, value: T) Allocator.Error!
     };
 }
 
-/// Runs one admitted, already encoded batch. No partial batch is returned on
-/// validation, cancellation, solver exhaustion, or allocation failure.
-pub fn runNative(cb: *const compute.ComputeBackend, allocator: Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema_mod.CompiledSchema, core: CoreView, options: Options) !Result {
-    return runNativePerSample(cb, allocator, config, prepared, schemas, core, options, &.{});
-}
-
 /// Validate semantic options before allocating or encoding a request. Backend
 /// shape/resource plans and compiled route checks remain separate preflight.
 pub fn validateOptions(options: Options) !void {
@@ -1082,46 +1076,6 @@ fn optionsForSample(common: Options, item: Options) Options {
     result.joint_candidates.entity_weight = item.joint_candidates.entity_weight;
     result.joint_candidates.relation_weight = item.joint_candidates.relation_weight;
     return result;
-}
-
-/// Scores a heterogeneous batch once, then applies each complete item option
-/// replacement. Empty per_sample selects the common options for every item.
-pub fn runNativePerSample(cb: *const compute.ComputeBackend, allocator: Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema_mod.CompiledSchema, core: CoreView, options: Options, per_sample: []const Options) !Result {
-    if (cb.kind() != .native and cb.kind() != .wasm) return error.UnsupportedGlinerBoundaryBackend;
-    try cb.checkExecutionControl();
-    if (options.control) |control| try control.check();
-    try validateOptions(options);
-    const batch = prepared.samples.len;
-    if (per_sample.len != 0 and per_sample.len != batch) return error.InvalidBoundaryPipelineOptions;
-    for (per_sample) |item| try validateOptions(item);
-    const h: usize = config.encoder.hidden_size;
-    if (batch == 0 or schemas.len != batch or core.text_lengths.len != batch or
-        prepared.query_marker_mask.len != try mul(batch, prepared.query_width)) return error.InvalidBoundaryPipelineInput;
-    try finite(core.text_states, try mul(try mul(batch, prepared.word_width), h));
-    try finite(core.query_states, try mul(try mul(batch, prepared.query_width), h));
-    try finite(core.classification_states, try mul(try mul(batch, prepared.classification_width), h));
-    for (prepared.samples, schemas, core.text_lengths) |sample, schema, length| {
-        if (!std.mem.eql(u8, &sample.schema_fingerprint, &schema.fingerprint) or length != sample.words.len or length > prepared.word_width or
-            sample.queries.len > prepared.query_width or sample.classification_labels.len > prepared.classification_width)
-            return error.InvalidBoundaryPipelineRouting;
-        if (options.validate_value_fn == null) {
-            for (schema.schema.entities) |entity| if (entity.validators.len > 0) return error.MissingExtractionValidator;
-            for (schema.schema.structures) |structure| for (structure.fields) |field| if (field.validators.len > 0) return error.MissingExtractionValidator;
-        }
-    }
-    var scores: ?head.Result = if (prepared.query_width > 0) try head.forwardNative(cb, allocator, config, .{
-        .batch = batch,
-        .text_length = prepared.word_width,
-        .queries = prepared.query_width,
-        .text_states = core.text_states,
-        .query_states = core.query_states,
-        .text_lengths = core.text_lengths,
-        .query_mask = prepared.query_marker_mask,
-        .control = options.control,
-    }, options.head_limits) else null;
-    defer if (scores) |*value| value.deinit();
-    var native = scoring.NativeContext{ .cb = cb, .config = config, .prepared = prepared, .core = core, .scores = if (scores) |*value| value else null };
-    return runScoredPerSample(allocator, config, prepared, schemas, if (scores) |*value| scoring.CandidateScoreView.fromNative(value) else null, native.scorer(), options, per_sample);
 }
 
 /// Shared decoder for CPU and resident-device scoring. Only final scalar
@@ -1895,7 +1849,6 @@ fn familyCheckpointParity(comptime expected: FamilyCheckpoint) !void {
     const fixtures = @import("../architectures/gliner/boundary_parity_test.zig");
     const safetensors = @import("../models/safetensors.zig");
     const native = @import("../ops/native_compute.zig");
-    const engine = @import("../architectures/gliner/boundary_engine.zig");
     const a = std.testing.allocator;
 
     const capture_bytes = if (capture_path) |path|
@@ -2005,19 +1958,11 @@ fn familyCheckpointParity(comptime expected: FamilyCheckpoint) !void {
             prepared.classification_width,
             prepared.group_width,
         });
-        var encoded = try engine.encodeNative(&cb, a, &config, &prepared, .{});
-        defer encoded.deinit();
-        const core: CoreView = .{
-            .text_states = encoded.text_states,
-            .query_states = encoded.query_states,
-            .classification_states = encoded.classification_states,
-            .text_lengths = encoded.text_lengths,
-        };
+        const device_request = @import("../architectures/gliner/boundary_request_device.zig");
         if (request.native_classification) |reference| {
             try std.testing.expectEqualSlices(i64, reference.input_ids, prepared.samples[0].input_ids);
-            var context = scoring.NativeContext{ .cb = &cb, .config = &config, .prepared = &prepared, .core = core, .scores = null };
-            var scores = try context.scorer().classify(a, .{}, null);
-            defer scores.deinit();
+            // The raw logits are checked through their probabilities below
+            // (the planned route returns decisions, not logits).
             var offset: usize = 0;
             for (reference.tasks, 0..) |task, task_index| {
                 try std.testing.expect(task_index < schema.schema.classifications.len);
@@ -2025,18 +1970,16 @@ fn familyCheckpointParity(comptime expected: FamilyCheckpoint) !void {
                 try std.testing.expectEqualStrings(task.name, compiled.name);
                 try std.testing.expectEqual(task.labels.len, task.raw_logits.len);
                 try std.testing.expectEqual(task.labels.len, compiled.labels.len);
-                for (task.labels, task.raw_logits, 0..) |label, raw_logit, label_index| {
+                for (task.labels, 0..) |label, label_index| {
                     try std.testing.expectEqualStrings(label, compiled.labels[label_index]);
                     const route = prepared.samples[0].classification_labels[offset + label_index];
                     try std.testing.expectEqual(task_index, route.schema_index);
                     try std.testing.expectEqual(label_index, route.label_index);
                     try std.testing.expectEqualStrings(label, route.name);
-                    try std.testing.expectApproxEqAbs(raw_logit, scores.logits[offset + label_index], fp32_confidence_tolerance);
                 }
                 offset += task.labels.len;
             }
             try std.testing.expectEqual(prepared.classification_width, offset);
-            try std.testing.expectEqual(offset, scores.logits.len);
 
             // Exercise the public typed-decision presentation contract with
             // every label retained. Removing only structured cardinality
@@ -2064,8 +2007,9 @@ fn familyCheckpointParity(comptime expected: FamilyCheckpoint) !void {
             try std.testing.expectEqualSlices(i64, prepared.cls_marker_indices, ordinary_prepared.cls_marker_indices);
             try std.testing.expectEqualSlices(bool, prepared.cls_marker_mask, ordinary_prepared.cls_marker_mask);
             try std.testing.expectEqualSlices(i64, prepared.cls_group_index, ordinary_prepared.cls_group_index);
-            var ordinary_result = try runNative(&cb, a, &config, &ordinary_prepared, &.{&ordinary_schema}, core, .{ .offset_unit = .unicode_codepoints });
-            defer ordinary_result.deinit();
+            var ordinary_planned = try device_request.run(&cb, a, &config, &ordinary_prepared, &.{&ordinary_schema}, .{ .pipeline = .{ .offset_unit = .unicode_codepoints } });
+            defer ordinary_planned.deinit();
+            const ordinary_result = ordinary_planned.outputs;
             try std.testing.expectEqual(@as(usize, 1), ordinary_result.samples.len);
             try std.testing.expectEqual(reference.tasks.len, ordinary_result.samples[0].classifications.len);
             for (reference.tasks, ordinary_result.samples[0].classifications, ordinary_schema.schema.classifications) |task, actual, compiled| {
@@ -2080,18 +2024,17 @@ fn familyCheckpointParity(comptime expected: FamilyCheckpoint) !void {
                 }
             }
         } else try std.testing.expectEqual(.extract, request.kind);
-        var planned = try @import("../architectures/gliner/boundary_request_device.zig").run(&cb, a, &config, &prepared, &.{&schema}, .{ .pipeline = .{ .offset_unit = .unicode_codepoints } });
+        var planned = try device_request.run(&cb, a, &config, &prepared, &.{&schema}, .{ .pipeline = .{ .offset_unit = .unicode_codepoints } });
         defer planned.deinit();
         const result = planned.outputs;
         try std.testing.expectEqual(@as(usize, 1), result.samples.len);
         try expectFamilySample(expected, request.id, request.text, request.native_expected, result.samples[0], fp32_confidence_tolerance, .unicode_codepoints);
         // Endpoint texts are intentionally ASCII, so the pinned spans are
-        // identical under both public offset units. Reuse the same encoded
-        // states and logits to qualify presentation without a second encoder
-        // pass obscuring the comparison.
+        // identical under both public offset units.
         if (expected.exercise_utf8_offsets) {
-            var utf8_result = try runNative(&cb, a, &config, &prepared, &.{&schema}, core, .{ .offset_unit = .utf8_bytes });
-            defer utf8_result.deinit();
+            var utf8_planned = try device_request.run(&cb, a, &config, &prepared, &.{&schema}, .{ .pipeline = .{ .offset_unit = .utf8_bytes } });
+            defer utf8_planned.deinit();
+            const utf8_result = utf8_planned.outputs;
             try std.testing.expectEqual(@as(usize, 1), utf8_result.samples.len);
             try expectFamilySample(expected, request.id, request.text, request.native_expected, utf8_result.samples[0], fp32_confidence_tolerance, .utf8_bytes);
         }
@@ -2258,7 +2201,6 @@ fn convertedCheckpointParity(comptime variant: []const u8, comptime environment:
     const factory = @import("../architectures/session_factory.zig");
     const manifest_mod = @import("../models/manifest.zig");
     const bundle = @import("../models/gliner_boundary_bundle.zig");
-    const engine = @import("../architectures/gliner/boundary_engine.zig");
     const request_device = @import("../architectures/gliner/boundary_request_device.zig");
     const Watchdog = @import("../hard_cancellation_watchdog.zig").HardCancellationWatchdog;
     const a = std.testing.allocator;
@@ -2330,22 +2272,8 @@ fn convertedCheckpointParity(comptime variant: []const u8, comptime environment:
         const control = Control{ .hard_cancellation = if (watchdog) |owner| owner.boundary() else null, .deadline_ns = @import("antfly_platform").time.monotonicNs() + 120 * std.time.ns_per_s };
         var managed = try compute_provider.acquire(session, a, null, control);
         defer managed.deinit();
-        var result = switch (device_backend) {
-            .native => blk: {
-                var encoded = try engine.encodeNative(&managed.backend, a, &config, &prepared, .{ .control = control });
-                defer encoded.deinit();
-                break :blk try runNative(&managed.backend, a, &config, &prepared, &.{&schema}, .{
-                    .text_states = encoded.text_states,
-                    .query_states = encoded.query_states,
-                    .classification_states = encoded.classification_states,
-                    .text_lengths = encoded.text_lengths,
-                }, .{ .offset_unit = .unicode_codepoints, .control = control });
-            },
-            .metal => blk: {
-                const device = try request_device.run(&managed.backend, a, &config, &prepared, &.{&schema}, .{ .precision = identity.precision, .pipeline = .{ .offset_unit = .unicode_codepoints, .control = control } });
-                break :blk device.outputs;
-            },
-        };
+        const device = try request_device.run(&managed.backend, a, &config, &prepared, &.{&schema}, .{ .precision = identity.precision, .pipeline = .{ .offset_unit = .unicode_codepoints, .control = control } });
+        var result = device.outputs;
         defer result.deinit();
         try std.testing.expectEqual(@as(usize, 1), result.samples.len);
         try expectSample(case.expected, result.samples[0], fp16_encoder_confidence_tolerance);

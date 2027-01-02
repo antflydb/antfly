@@ -26,7 +26,6 @@ const decoder_rms_runtime = @import("decoder_rms_runtime.zig");
 const decoder_tail_runtime = @import("decoder_tail_runtime.zig");
 const metal_compute_mod = @import("../ops/metal_compute.zig");
 const ops = @import("../ops/ops.zig");
-const native_blas = @import("native.zig");
 
 const c_std = std.c;
 
@@ -319,14 +318,6 @@ fn tracePrefillSeedRequested() bool {
     return c_std.getenv("ANTFLY_METAL_DUMP_DECODE_KV_LAYER") != null;
 }
 
-fn disableDirectGatedFamilyRequested() bool {
-    return getenvBool("ANTFLY_METAL_DISABLE_GATED_FAMILY_DIRECT");
-}
-
-fn disableGemma4DirectDecodeRequested() bool {
-    return getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_DIRECT_DECODE");
-}
-
 fn disableGemmaFusedQkvRequested() bool {
     return getenvBool("ANTFLY_INFERENCE_METAL_DISABLE_GEMMA_FUSED_QKV");
 }
@@ -359,10 +350,6 @@ fn shouldDisableMappedGemmaSharedKvQ(gpt_config: gpt_mod.Config, layer: usize) b
     return gpt_config.family == .gemma and
         gpt_config.num_kv_shared_layers != 0 and
         gpt_config.layerSharesKv(layer);
-}
-
-fn disableDirectPleRequested() bool {
-    return getenvBool("ANTFLY_METAL_DISABLE_DIRECT_PLE");
 }
 
 fn materializeDirectPleSliceRequested() bool {
@@ -1411,7 +1398,6 @@ fn supportsPreparedDecodeConfig(gpt_config: gpt_mod.Config) bool {
 }
 
 fn supportsDirectGatedRuntime(gpt_config: gpt_mod.Config, configured_layer_count: usize, decode_context: *const gpt_arch.DecodeContext) bool {
-    if (disableDirectGatedFamilyRequested()) return false;
     if (!supportsConfig(gpt_config)) return false;
     if (gpt_config.family == .gemma) return false;
     if (gpt_config.isMultimodal()) return false;
@@ -1423,18 +1409,10 @@ fn supportsDirectGatedRuntime(gpt_config: gpt_mod.Config, configured_layer_count
 }
 
 fn supportsDirectGemmaRuntime(gpt_config: gpt_mod.Config, configured_layer_count: usize, decode_context: *const gpt_arch.DecodeContext) bool {
-    if (disableDirectGatedFamilyRequested()) return false;
     if (gpt_config.family != .gemma) return false;
     if (!supportsPreparedDecodeConfig(gpt_config)) return false;
     if (gpt_config.usesMoe() and
         (decode_context.attention_mode != .paged_decode or decode_context.query_sequence_len != 1))
-    {
-        return false;
-    }
-    if (gpt_config.hasPle() and
-        decode_context.attention_mode == .paged_decode and
-        decode_context.query_sequence_len == 1 and
-        disableGemma4DirectDecodeRequested())
     {
         return false;
     }
@@ -1493,31 +1471,6 @@ fn tryBackendOwnedGreedyTokenResult(
         capture_final_hidden,
         false,
         .full,
-    );
-}
-
-fn tryBackendOwnedGreedyTokenResultPhase(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    token_id: i64,
-    seq_len: usize,
-    decode_context: *const gpt_arch.DecodeContext,
-    capture_final_hidden: bool,
-    phase: contracts.DecoderRuntimeDecodePhase,
-) !?BackendOwnedGreedyTokenResult {
-    return tryBackendOwnedGreedyTokenResultPhaseHidden(
-        cb,
-        allocator,
-        gpt_config,
-        configured_layer_count,
-        token_id,
-        seq_len,
-        decode_context,
-        capture_final_hidden,
-        false,
-        phase,
     );
 }
 
@@ -1690,272 +1643,6 @@ fn tryBackendOwnedTokenResultPhaseHidden(
         output_hidden = null;
     }
     return null;
-}
-
-pub const GreedyBatchItem = struct {
-    token_id: i64,
-    seq_len: usize,
-    decode_context: *const gpt_arch.DecodeContext,
-};
-
-/// Coordinate independent paged Gemma4 sequences with the prepared singleton
-/// arithmetic. Metal owns the layer-major cohort and returns token IDs only.
-pub fn forwardGreedyTokensBatch(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    cfg: gpt_mod.Config,
-    configured_layers: usize,
-    items: []const GreedyBatchItem,
-) !?[]u32 {
-    if (cb.kind() != .metal or items.len == 0 or items.len > 4 or !cfg.hasPle() or cfg.usesMoe()) return null;
-    for (items) |item| {
-        if (!supportsDirectGemmaRuntime(cfg, configured_layers, item.decode_context) or
-            item.decode_context.attention_mode != .paged_decode or item.decode_context.query_sequence_len != 1) return null;
-    }
-    if (getenvBool("ANTFLY_GEMMA4_METAL_OCR_DIFFERENTIAL") and getenvBool("ANTFLY_GEMMA4_METAL_OCR_DIFFERENTIAL_STEP")) return error.UnsupportedBackend;
-    const choices = try allocator.alloc(u32, items.len);
-    var success = false;
-    defer if (!success) allocator.free(choices);
-    if (items.len == 1) {
-        const token = (try forwardGreedyToken(cb, allocator, cfg, configured_layers, items[0].token_id, items[0].seq_len, items[0].decode_context)) orelse return null;
-        choices[0] = @intCast(token);
-        success = true;
-        return choices;
-    }
-    var maximum_seq: usize = 0;
-    for (items) |item| maximum_seq = @max(maximum_seq, item.seq_len);
-    if (!(try cb.decoderRuntimePrepareOrReuseFamily(allocator, cfg, maximum_seq, configured_layers)).prepared) return null;
-    var layers_buf: [256]contracts.DecoderRuntimeLayerSpec = undefined;
-    if (cfg.num_hidden_layers > layers_buf.len) return null;
-    const layers = try gemma4_runtime.fillLayerSpecsCached(cb, allocator, cfg, configured_layers, &layers_buf, true, items[0].decode_context.gemma4_layer_spec_cache);
-    var decode_items: [4]contracts.DecoderRuntimeDecodeItem = undefined;
-    var token_ids: [4]i64 = undefined;
-    for (items, decode_items[0..items.len]) |item, *decoded| {
-        decoded.* = .{ .token_id = item.token_id, .position = item.seq_len - 1, .seq_len = item.seq_len, .attention = gpt_arch.attentionContextFromDecode(item.decode_context) };
-    }
-    const embedding = try gpt_arch.getEmbeddingWeight(cb, cfg);
-    defer cb.free(embedding);
-    const ple_embedding = try gpt_arch.getPerLayerEmbeddingWeight(cb, cfg);
-    defer cb.free(ple_embedding);
-    const request = contracts.DecoderRuntimeDecodeRequest{
-        .contract = .gemma4_gated_ple_shared_kv,
-        .configured_layer_count = configured_layers,
-        .layer_count = layers.len,
-        .hidden_size = cfg.hidden_size,
-        .vocab_size = cfg.vocab_size,
-        .num_attention_heads = cfg.num_attention_heads,
-        .norm_eps = cfg.norm_eps,
-        .ple_hidden_size = cfg.ple_hidden_size,
-        .token_embedding_scale = cfg.tokenEmbeddingScale(),
-        .global_head_dim = cfg.global_head_dim,
-        .rope_freq_scale = cfg.rope_freq_scale,
-        .rope_consecutive_pairs = cfg.rope_layout == .consecutive_pairs,
-        .activation = decoderActivationKind(cfg),
-        .final_norm_slot = finalNormSlot(configured_layers),
-        .final_lm_head_slot = finalLmHeadSlot(configured_layers),
-        .ple_model_proj_slot = pleModelProjSlot(configured_layers),
-        .ple_proj_norm_slot = pleProjNormSlot(configured_layers),
-        .layers = layers,
-        .items = decode_items[0..items.len],
-        .token_embedding_weight = embedding,
-        .ple_token_embedding_weight = ple_embedding,
-        .suppress_token_ids = cfg.suppressTokenIds(),
-        .output_token_ids = token_ids[0..items.len],
-    };
-    if (!try cb.decoderRuntimeDecodeBatch(&request)) return null;
-    for (choices, token_ids[0..items.len], items, 0..) |*choice, token, item, row| {
-        if (token < 0 or token >= cfg.vocab_size) return error.InvalidModelOutput;
-        var selected = token;
-        if (getenvBool("ANTFLY_GEMMA4_METAL_OCR_DIFFERENTIAL_STEP")) {
-            // Matrix runs first with the canonical committed prefix. This
-            // singleton rewrites the same current KV positions across all
-            // layers, and its choice is emitted. Thus the NEXT step again has
-            // canonical history; no divergent token or matrix KV accumulates.
-            var canonical = (try tryBackendOwnedGreedyTokenResult(cb, allocator, cfg, configured_layers, item.token_id, item.seq_len, item.decode_context, true)) orelse return error.UnsupportedBackend;
-            defer canonical.deinit(cb);
-            selected = canonical.token_id;
-            const hidden = canonical.final_hidden orelse return error.UnexpectedNull;
-            const logits = (try cb.decoderRuntimeApplyLinear(&.{ .slot = finalLmHeadSlot(configured_layers), .input = hidden, .in_dim = cfg.hidden_size, .out_dim = cfg.vocab_size })) orelse return error.UnsupportedBackend;
-            defer cb.free(logits);
-            const values = try cb.toFloat32(logits, allocator);
-            defer allocator.free(values);
-            const summary = try @import("../util/ocr_parity.zig").ocrLogitSummary(values, cfg.suppressTokenIds());
-            std.debug.print("ocr-parity-step row={d} seq={d} input={d} matrix={d} canonical={d} match={} canonical_runner_up={d} canonical_margin={e} head_matches={}\n", .{ row, item.seq_len, item.token_id, token, selected, token == selected, summary.runner_up, summary.margin, summary.token == selected });
-        }
-        if (getenvBool("ANTFLY_GEMMA4_METAL_OCR_CONFIRM_EOS") and cfg.isEosToken(@intCast(token))) {
-            // The batched suffix has written this input token's KV already.
-            // Recompute the same position without appending another slot. A
-            // canonical singleton checks termination before a page is retired.
-            selected = (try forwardGreedyTokenPreparedOnly(cb, allocator, cfg, configured_layers, item.token_id, item.seq_len, item.decode_context)) orelse return error.UnsupportedBackend;
-            if (selected < 0 or selected >= cfg.vocab_size) return error.InvalidModelOutput;
-            if (getenvBool("ANTFLY_METAL_TRACE_GEMMA4_OCR_STOP")) std.debug.print("metal-ocr-stop-check: seq={d} batched={d} canonical={d} replaced={}\n", .{ item.seq_len, token, selected, selected != token });
-        }
-        if (selected < 0 or selected >= cfg.vocab_size) return error.InvalidModelOutput;
-        choice.* = @intCast(selected);
-    }
-    success = true;
-    return choices;
-}
-
-/// Backend-owned sampled decode: run the whole forward through the planned
-/// decode frame (same as greedy), capture the PRE-norm backbone row, and
-/// sample from it via the fused norm+lm-head tail. The frame's argmax token
-/// is discarded — KV commits do not depend on the sampled token id.
-fn tryBackendOwnedSampledToken(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    token_id: i64,
-    seq_len: usize,
-    decode_context: *const gpt_arch.DecodeContext,
-    sampling: model_runtime.SamplingConfig,
-    token_history: []const i64,
-) !?i64 {
-    // Fastest path: the frame's fused lm-head tail leaves full logits
-    // resident in the backend sample-logits buffer — sample from them
-    // directly, skipping a second lm-head pass. Gate upfront so unsupported
-    // configs don't pay for a wasted frame: unbounded top-p over a large
-    // vocab has no device sampler, and final-logit softcap is only applied
-    // on-device by the Gumbel (pure-temperature) kernel.
-    const device_sampler_bounded = sampling.top_p <= 0.0 or sampling.top_p >= 1.0 or
-        sampling.top_k > 0 or gpt_config.vocab_size <= 256;
-    const gumbel_shape = sampling.top_k <= 0 and
-        (sampling.top_p <= 0.0 or sampling.top_p >= 1.0) and
-        sampling.min_p <= 0.0 and
-        sampling.temperature > 0.0;
-    const softcap_ok = gpt_config.final_logit_softcapping <= 0.0 or gumbel_shape;
-    if (device_sampler_bounded and softcap_ok) {
-        if (try tryBackendOwnedGreedyToken(
-            cb,
-            allocator,
-            gpt_config,
-            configured_layer_count,
-            token_id,
-            seq_len,
-            decode_context,
-        )) |_| {
-            if (try cb.decoderRuntimeSampleResidentLogits(&.{
-                .linear_slot = finalLmHeadSlot(configured_layer_count),
-                .hidden_size = gpt_config.hidden_size,
-                .out_dim = gpt_config.vocab_size,
-                .final_logit_softcap = if (gpt_config.final_logit_softcapping > 0.0) gpt_config.final_logit_softcapping else 0,
-                .temperature = sampling.temperature,
-                .top_k = if (sampling.top_k > 0) @intCast(sampling.top_k) else 0,
-                .top_p = sampling.top_p,
-                .min_p = sampling.min_p,
-                .repetition_penalty = sampling.repetition_penalty,
-                .frequency_penalty = sampling.frequency_penalty,
-                .presence_penalty = sampling.presence_penalty,
-                .token_history = token_history,
-            })) |sampled_token| {
-                return @intCast(sampled_token);
-            }
-            // Resident sampling unavailable: re-run the forward capturing the
-            // pre-norm hidden (KV writes are idempotent for the same position).
-        }
-    }
-    var result = (try tryBackendOwnedGreedyTokenResultPhaseHidden(
-        cb,
-        allocator,
-        gpt_config,
-        configured_layer_count,
-        token_id,
-        seq_len,
-        decode_context,
-        true,
-        true,
-        .full,
-    )) orelse return null;
-    defer result.deinit(cb);
-    const pre_norm_hidden = result.final_hidden orelse return null;
-    if (try decoder_tail_runtime.forwardPreparedSampledFromFinalHidden(
-        cb,
-        gpt_config,
-        pre_norm_hidden,
-        .rms,
-        finalNormSlot(configured_layer_count),
-        finalLmHeadSlot(configured_layer_count),
-        sampling,
-        token_history,
-    )) |sampled_token| {
-        return sampled_token;
-    }
-    return try decoder_tail_runtime.forwardSampledFromFinalHidden(
-        cb,
-        allocator,
-        gpt_config,
-        pre_norm_hidden,
-        .rms,
-        finalNormSlot(configured_layer_count),
-        sampling,
-        token_history,
-    );
-}
-
-const ResidentSampledFramePolicy = struct {
-    active_frame_enabled: bool,
-    direct_family_enabled: bool,
-    direct_model_decode_enabled: bool,
-    active_paged_block_enabled: bool,
-    compare_disabled: bool,
-    reference_decode_disabled: bool,
-};
-
-fn residentSampledFramePolicyAllows(policy: ResidentSampledFramePolicy) bool {
-    return policy.active_frame_enabled and
-        policy.direct_family_enabled and
-        policy.direct_model_decode_enabled and
-        policy.active_paged_block_enabled and
-        policy.compare_disabled and
-        policy.reference_decode_disabled;
-}
-
-fn residentSampledNucleusContractSupported(sampling: model_runtime.SamplingConfig) bool {
-    return sampling.temperature > 0.0 and
-        sampling.top_k <= 0 and
-        sampling.top_p > 0.0 and
-        sampling.top_p < 1.0 and
-        sampling.min_p <= 0.0 and
-        sampling.repetition_penalty == 1.0 and
-        sampling.frequency_penalty == 0.0 and
-        sampling.presence_penalty == 0.0;
-}
-
-fn tryBackendOwnedGreedyToken(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    token_id: i64,
-    seq_len: usize,
-    decode_context: *const gpt_arch.DecodeContext,
-) !?i64 {
-    const trace_choices = gpt_config.hasPle() and !gpt_config.usesMoe() and getenvBool("ANTFLY_GEMMA4_METAL_OCR_TRACE_CHOICES");
-    var result = (try tryBackendOwnedGreedyTokenResult(
-        cb,
-        allocator,
-        gpt_config,
-        configured_layer_count,
-        token_id,
-        seq_len,
-        decode_context,
-        trace_choices,
-    )) orelse return null;
-    defer result.deinit(cb);
-    if (trace_choices) {
-        // Read the actual singleton result without recomputing this position
-        // or replacing its KV. Matrix tracing likewise retains free-running
-        // history, unlike the canonical-prefix differential diagnostics.
-        const hidden = result.final_hidden orelse return error.UnexpectedNull;
-        const logits = (try cb.decoderRuntimeApplyLinear(&.{ .slot = finalLmHeadSlot(configured_layer_count), .input = hidden, .in_dim = gpt_config.hidden_size, .out_dim = gpt_config.vocab_size })) orelse return error.UnsupportedBackend;
-        defer cb.free(logits);
-        const values = try cb.toFloat32(logits, allocator);
-        defer allocator.free(values);
-        const summary = try @import("../util/ocr_parity.zig").ocrLogitSummary(values, gpt_config.suppressTokenIds());
-        std.debug.print("ocr-parity-singleton seq={d} input={d} token={d} runner_up={d} margin={e} top_logit={e} runner_up_logit={e} head_matches={}\n", .{ seq_len, token_id, result.token_id, summary.runner_up, summary.margin, values[summary.token], values[summary.runner_up], summary.token == result.token_id });
-    }
-    return result.token_id;
 }
 
 fn shouldUseDecoderRuntimeFrame(
@@ -2297,7 +1984,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
             !disableGatedFamilyRuntimePrefillBlockRequested(gpt_config, configured_layer_count) and
             !(gpt_config.family == .gemma and gpt_config.global_head_dim != 0) and
             !shouldCompareGatedFamilyLayer(layer) and
-            (ple_vectors == null or !disableDirectPleRequested()))
+            true)
         {
             var block_ple_input: ?ops.CT = null;
             defer if (block_ple_input) |ple_ct| cb.free(ple_ct);
@@ -2951,11 +2638,9 @@ fn forwardFinalHiddenTensorGemmaDirect(
             var block_ple_input: ?ops.CT = null;
             defer if (block_ple_input) |ple_ct| cb.free(ple_ct);
             if (cb.kind() == .metal) if (ple_vectors) |ple| {
-                if (!disableDirectPleRequested()) {
-                    const ple_dim: usize = gpt_config.ple_hidden_size;
-                    const ple_offset = layer * ple_dim;
-                    block_ple_input = try cb.sliceLastDim(ple, ple_offset, ple_offset + ple_dim);
-                }
+                const ple_dim: usize = gpt_config.ple_hidden_size;
+                const ple_offset = layer * ple_dim;
+                block_ple_input = try cb.sliceLastDim(ple, ple_offset, ple_offset + ple_dim);
             };
             var block_output_scale: ?ops.CT = null;
             defer if (block_output_scale) |scale| cb.free(scale);
@@ -3015,12 +2700,9 @@ fn forwardFinalHiddenTensorGemmaDirect(
                     }
                 } else if (ple_vectors) |ple| {
                     const ple_started_at = monotonicNowNs();
-                    const ple_output_scale = if (!disableDirectPleRequested())
-                        try gpt_arch.getLayerOutputScaleWeight(cb, gpt_config, layer)
-                    else
-                        null;
+                    const ple_output_scale = try gpt_arch.getLayerOutputScaleWeight(cb, gpt_config, layer);
                     defer if (ple_output_scale) |scale| cb.free(scale);
-                    const ple_result = if (!disableDirectPleRequested()) if (try applyPleDirect(
+                    const ple_result = if (try applyPleDirect(
                         cb,
                         gpt_config,
                         configured_layer_count,
@@ -3053,17 +2735,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
                         if (owns_hidden) cb.free(hidden);
                         cancelDecoderRuntimeFrame(cb, &decoder_frame_active);
                         return null;
-                    } else try gpt_arch.applyPle(
-                        cb,
-                        allocator,
-                        gpt_config,
-                        block_hidden,
-                        ple,
-                        decode_context.query_sequence_len,
-                        layer,
-                        ple_output_scale,
-                        &name_buf,
-                    );
+                    };
                     if (ple_output_scale != null) {
                         layer_result_output_scaled = true;
                         if (phase == .prefill) timing_stats.prefill_output_scale_ops += 1;
@@ -3154,12 +2826,9 @@ fn forwardFinalHiddenTensorGemmaDirect(
                 var layer_result_output_scaled = false;
                 if (ple_vectors) |ple| {
                     const ple_started_at = monotonicNowNs();
-                    const ple_output_scale = if (!disableDirectPleRequested())
-                        try gpt_arch.getLayerOutputScaleWeight(cb, gpt_config, layer)
-                    else
-                        null;
+                    const ple_output_scale = try gpt_arch.getLayerOutputScaleWeight(cb, gpt_config, layer);
                     defer if (ple_output_scale) |scale| cb.free(scale);
-                    const ple_result = if (!disableDirectPleRequested()) if (try applyPleDirect(
+                    const ple_result = if (try applyPleDirect(
                         cb,
                         gpt_config,
                         configured_layer_count,
@@ -3192,17 +2861,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
                         if (owns_hidden) cb.free(hidden);
                         cancelDecoderRuntimeFrame(cb, &decoder_frame_active);
                         return null;
-                    } else try gpt_arch.applyPle(
-                        cb,
-                        allocator,
-                        gpt_config,
-                        block_hidden,
-                        ple,
-                        decode_context.query_sequence_len,
-                        layer,
-                        ple_output_scale,
-                        &name_buf,
-                    );
+                    };
                     if (ple_output_scale != null) {
                         layer_result_output_scaled = true;
                         if (phase == .prefill) timing_stats.prefill_output_scale_ops += 1;
@@ -4521,12 +4180,9 @@ fn forwardFinalHiddenTensorGemmaDirect(
             const ple_started_at = monotonicNowNs();
             if (phase == .prefill) timing_stats.prefill_ple_ops += 1;
             var used_direct_ple = false;
-            const ple_output_scale = if (!disableDirectPleRequested())
-                try gpt_arch.getLayerOutputScaleWeight(cb, gpt_config, layer)
-            else
-                null;
+            const ple_output_scale = try gpt_arch.getLayerOutputScaleWeight(cb, gpt_config, layer);
             defer if (ple_output_scale) |scale| cb.free(scale);
-            const ple_result = if (!disableDirectPleRequested()) if (try applyPleDirect(
+            const ple_result = if (try applyPleDirect(
                 cb,
                 gpt_config,
                 configured_layer_count,
@@ -4561,19 +4217,6 @@ fn forwardFinalHiddenTensorGemmaDirect(
                 if (owns_hidden) cb.free(hidden);
                 cancelDecoderRuntimeFrame(cb, &decoder_frame_active);
                 return null;
-            } else blk: {
-                if (phase == .prefill) timing_stats.prefill_ple_fallbacks += 1;
-                break :blk try gpt_arch.applyPle(
-                    cb,
-                    allocator,
-                    gpt_config,
-                    layer_hidden,
-                    ple,
-                    decode_context.query_sequence_len,
-                    layer,
-                    ple_output_scale,
-                    &name_buf,
-                );
             };
             if (!used_direct_ple and ple_output_scale != null) {
                 layer_hidden_output_scaled = true;
@@ -4871,36 +4514,6 @@ fn forwardFinalHiddenTensorDirect(
         .hidden = hidden,
         .total_rows = decode_context.query_sequence_len,
     };
-}
-
-fn forwardFinalHiddenLastRowDirect(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    hidden_input: ops.CT,
-    seq_len: usize,
-    decode_context: *const gpt_arch.DecodeContext,
-    phase: BlockTimingPhase,
-    ple_vectors: ?ops.CT,
-) !?ops.CT {
-    const hidden_result = (try forwardFinalHiddenTensorDirect(
-        cb,
-        allocator,
-        gpt_config,
-        configured_layer_count,
-        hidden_input,
-        seq_len,
-        decode_context,
-        phase,
-        ple_vectors,
-        .all,
-    )) orelse return null;
-    errdefer cb.free(hidden_result.hidden);
-    if (hidden_result.total_rows == 1) return hidden_result.hidden;
-    const last_hidden = try cb.sliceRows2D(allocator, hidden_result.hidden, hidden_result.total_rows - 1, 1, gpt_config.hidden_size);
-    cb.free(hidden_result.hidden);
-    return last_hidden;
 }
 
 pub fn buildOverridesWithLevel(
@@ -5501,246 +5114,6 @@ fn prepareRuntime(
     return true;
 }
 
-pub fn forwardGreedyToken(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    token_id: i64,
-    seq_len: usize,
-    decode_context: *const gpt_arch.DecodeContext,
-) !?i64 {
-    if (!supportsPreparedDecodeConfig(gpt_config)) return null;
-    if (decode_context.query_sequence_len != 1) return null;
-    if (decode_context.attention_mode != .paged_decode) return null;
-    timing_stats.greedy_calls += 1;
-
-    if (try tryBackendOwnedGreedyToken(
-        cb,
-        allocator,
-        gpt_config,
-        configured_layer_count,
-        token_id,
-        seq_len,
-        decode_context,
-    )) |token| return token;
-    // A4B has no dense prepared fallback. If the backend-owned frame declines,
-    // let the caller use the canonical MoE graph path.
-    if (gpt_config.usesMoe()) return null;
-
-    var started_at = monotonicNowNs();
-    const hidden = try decoder_rms_runtime.embedToken(cb, allocator, gpt_config, token_id);
-    var finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.greedy_embed_nanos += finished_at - started_at;
-    const ple_input_ids = [_]i64{token_id};
-    started_at = monotonicNowNs();
-    const ple_vectors = if (try computePleVectorsDirect(
-        cb,
-        gpt_config,
-        configured_layer_count,
-        .{ .host = &ple_input_ids },
-        hidden,
-        1,
-    )) |direct_ple|
-        direct_ple
-    else
-        try gpt_arch.computePleVectors(cb, allocator, gpt_config, &ple_input_ids, hidden, 1);
-    defer if (ple_vectors) |pv| cb.free(pv);
-    var compare_hidden_input: ?ops.CT = null;
-    defer if (compare_hidden_input) |ct| cb.free(ct);
-    if (gatedFamilyCompareRequested()) {
-        compare_hidden_input = try cloneTensorForCompare(cb, allocator, hidden);
-    }
-
-    started_at = monotonicNowNs();
-    const direct_hidden: ?ops.CT = if (referenceGatedFamilyDecodeRequested())
-        null
-    else
-        try forwardFinalHiddenLastRowDirect(
-            cb,
-            allocator,
-            gpt_config,
-            configured_layer_count,
-            hidden,
-            seq_len,
-            decode_context,
-            .greedy,
-            ple_vectors,
-        );
-    const final_hidden = if (direct_hidden) |direct_hidden_row|
-        direct_hidden_row
-    else blk: {
-        const overrides = buildOverrides(gpt_config, configured_layer_count);
-        break :blk try gpt_arch.forwardFinalHiddenLastRowFromEmbeddingsWithLayer0Overrides(
-            cb,
-            allocator,
-            gpt_config,
-            hidden,
-            overrides,
-            1,
-            seq_len,
-            decode_context,
-            ple_vectors,
-        );
-    };
-    finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.greedy_block_nanos += finished_at - started_at;
-    errdefer cb.free(final_hidden);
-
-    var compare_fallback_hidden: ?ops.CT = null;
-    defer if (compare_fallback_hidden) |ct| cb.free(ct);
-    if (direct_hidden != null and compare_hidden_input != null) {
-        const overrides = buildOverrides(gpt_config, configured_layer_count);
-        compare_fallback_hidden = try gpt_arch.forwardFinalHiddenLastRowFromEmbeddingsWithLayer0Overrides(
-            cb,
-            allocator,
-            gpt_config,
-            compare_hidden_input.?,
-            overrides,
-            1,
-            seq_len,
-            decode_context,
-            ple_vectors,
-        );
-        compare_hidden_input = null;
-        _ = try compareLastHiddenRow(
-            cb,
-            allocator,
-            "decode-final-hidden",
-            final_hidden,
-            1,
-            compare_fallback_hidden.?,
-            1,
-            gpt_config.hidden_size,
-        );
-    }
-
-    started_at = monotonicNowNs();
-    const token = if (try decoder_tail_runtime.forwardPreparedGreedyFromFinalHidden(
-        cb,
-        gpt_config,
-        final_hidden,
-        .rms,
-        finalNormSlot(configured_layer_count),
-        finalLmHeadSlot(configured_layer_count),
-    )) |prepared_token|
-        prepared_token
-    else
-        try decoder_tail_runtime.forwardGreedyFromFinalHidden(
-            cb,
-            allocator,
-            gpt_config,
-            final_hidden,
-            .rms,
-            finalNormSlot(configured_layer_count),
-        );
-    finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.greedy_tail_nanos += finished_at - started_at;
-    if (compare_fallback_hidden) |fallback_hidden| {
-        const fallback_token = try decoder_tail_runtime.forwardGreedyFromFinalHidden(
-            cb,
-            allocator,
-            gpt_config,
-            fallback_hidden,
-            .rms,
-            finalNormSlot(configured_layer_count),
-        );
-        std.debug.print(
-            "gated-family-compare decode-token: direct={any} fallback={any}\n",
-            .{ token, fallback_token },
-        );
-    }
-    return token;
-}
-
-pub fn forwardGreedyTokenPipelinedArm(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    token_id: i64,
-    seq_len: usize,
-    decode_context: *const gpt_arch.DecodeContext,
-) !bool {
-    if (!supportsPreparedDecodeConfig(gpt_config)) return false;
-    if (decode_context.query_sequence_len != 1) return false;
-    if (decode_context.attention_mode != .paged_decode) return false;
-    const result = try tryBackendOwnedGreedyTokenResultPhase(
-        cb,
-        allocator,
-        gpt_config,
-        configured_layer_count,
-        token_id,
-        seq_len,
-        decode_context,
-        false,
-        .submit_only,
-    );
-    return result != null;
-}
-
-pub fn forwardGreedyTokenPipelinedStep(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    seq_len: usize,
-    decode_context: *const gpt_arch.DecodeContext,
-) !?i64 {
-    if (!supportsPreparedDecodeConfig(gpt_config)) return null;
-    if (decode_context.query_sequence_len != 1) return null;
-    if (decode_context.attention_mode != .paged_decode) return null;
-    timing_stats.greedy_calls += 1;
-    const result = (try tryBackendOwnedGreedyTokenResultPhase(
-        cb,
-        allocator,
-        gpt_config,
-        configured_layer_count,
-        -1,
-        seq_len,
-        decode_context,
-        false,
-        .step,
-    )) orelse return null;
-    if (result.token_id < 0) return error.InvalidModelOutput;
-    return result.token_id;
-}
-
-pub fn decoderRuntimePipelinedControl(
-    cb: *const ops.ComputeBackend,
-    phase: contracts.DecoderRuntimeDecodePhase,
-) !?i64 {
-    var output_token_ids = [_]i64{-1};
-    const request = contracts.DecoderRuntimeDecodeRequest{
-        .contract = .gemma4_gated_ple_shared_kv,
-        .mode = .greedy_argmax,
-        .phase = phase,
-        .configured_layer_count = 0,
-        .layer_count = 0,
-        .hidden_size = 0,
-        .vocab_size = 0,
-        .num_attention_heads = 0,
-        .norm_eps = 0,
-        .ple_hidden_size = 0,
-        .token_embedding_scale = 1.0,
-        .global_head_dim = 0,
-        .rope_freq_scale = 1.0,
-        .rope_consecutive_pairs = false,
-        .activation = .gelu,
-        .final_norm_slot = 0,
-        .final_lm_head_slot = 0,
-        .layers = &.{},
-        .items = &.{},
-        .output_token_ids = output_token_ids[0..],
-    };
-    if (!(try cb.decoderRuntimeDecodeBatch(&request))) return null;
-    return output_token_ids[0];
-}
-
-pub fn pipelinedCancelPending(cb: *const ops.ComputeBackend) !void {
-    _ = (try decoderRuntimePipelinedControl(cb, .cancel_pending)) orelse return error.PendingDecodeCancelDeclined;
-}
-
 /// Canonical backend-owned singleton, without the unused normalized-hidden
 /// snapshot. Declines rather than changing to the generic decoder route.
 pub fn forwardGreedyTokenPreparedOnly(
@@ -5789,30 +5162,6 @@ pub fn forwardGreedyTokenAndFinalHidden(
         .token_id = result.token_id,
         .final_hidden = hidden,
     };
-}
-
-pub fn forwardLastLogits(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    token_id: i64,
-    seq_len: usize,
-    decode_context: *const gpt_arch.DecodeContext,
-) !?[]f32 {
-    const logits = (try forwardLastLogitsTensor(
-        cb,
-        allocator,
-        gpt_config,
-        configured_layer_count,
-        token_id,
-        seq_len,
-        decode_context,
-    )) orelse return null;
-    const logits_host = try cb.toFloat32(logits, allocator);
-    cb.free(logits);
-    gpt_arch.applyFinalLogitSoftcapInPlace(gpt_config, logits_host);
-    return logits_host;
 }
 
 pub const PrefillPreparedTail = struct {
@@ -6236,325 +5585,6 @@ pub fn forwardFinalHiddenRows(
         decode_context,
         .all,
     );
-}
-
-pub fn forwardPrefillLastLogits(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    input_ids: []const i64,
-    seq_len: usize,
-    decode_context: *const gpt_arch.DecodeContext,
-) !?[]f32 {
-    const tail = (try forwardPrefillLastPreparedTail(
-        cb,
-        allocator,
-        gpt_config,
-        configured_layer_count,
-        input_ids,
-        seq_len,
-        decode_context,
-        .{},
-    )) orelse return null;
-    defer cb.free(tail.final_hidden);
-
-    const started_at = monotonicNowNs();
-    const logits = try decoder_tail_runtime.completePreparedLogits(
-        cb,
-        allocator,
-        gpt_config,
-        tail.final_hidden,
-        .rms,
-        tail.final_norm_slot,
-        tail.final_lm_head_slot,
-    );
-    timing_stats.prefill_tail_logits_ops += 1;
-    defer cb.free(logits);
-    const result = try cb.toFloat32(logits, allocator);
-    gpt_arch.applyFinalLogitSoftcapInPlace(gpt_config, result);
-    const finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.prefill_tail_nanos += finished_at - started_at;
-    return result;
-}
-
-pub fn forwardLastLogitsTensor(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    token_id: i64,
-    seq_len: usize,
-    decode_context: *const gpt_arch.DecodeContext,
-) !?ops.CT {
-    if (!supportsConfig(gpt_config)) return null;
-    if (decode_context.query_sequence_len != 1) return null;
-    if (decode_context.attention_mode != .paged_decode and decode_context.attention_mode != .paged_prefill) return null;
-
-    const hidden = try decoder_rms_runtime.embedToken(cb, allocator, gpt_config, token_id);
-    const ple_input_ids = [_]i64{token_id};
-    const ple_vectors = try gpt_arch.computePleVectors(cb, allocator, gpt_config, &ple_input_ids, hidden, 1);
-    defer if (ple_vectors) |pv| cb.free(pv);
-    try maybeDumpInitialGatedInputs(
-        cb,
-        allocator,
-        hidden,
-        ple_vectors,
-        1,
-        gpt_config.hidden_size,
-        gpt_config.ple_hidden_size,
-    );
-    var compare_hidden_input: ?ops.CT = null;
-    defer if (compare_hidden_input) |ct| cb.free(ct);
-    if (gatedFamilyCompareRequested()) {
-        compare_hidden_input = try cloneTensorForCompare(cb, allocator, hidden);
-    }
-    const direct_hidden = try forwardFinalHiddenLastRowDirect(
-        cb,
-        allocator,
-        gpt_config,
-        configured_layer_count,
-        hidden,
-        seq_len,
-        decode_context,
-        .greedy,
-        ple_vectors,
-    );
-    const final_hidden = if (direct_hidden) |direct_hidden_row|
-        direct_hidden_row
-    else blk: {
-        const overrides = buildOverrides(gpt_config, configured_layer_count);
-        break :blk try gpt_arch.forwardFinalHiddenLastRowFromEmbeddingsWithLayer0Overrides(
-            cb,
-            allocator,
-            gpt_config,
-            hidden,
-            overrides,
-            1,
-            seq_len,
-            decode_context,
-            ple_vectors,
-        );
-    };
-    defer cb.free(final_hidden);
-    if (direct_hidden != null and compare_hidden_input != null) {
-        const overrides = buildOverrides(gpt_config, configured_layer_count);
-        const compare_fallback = try gpt_arch.forwardFinalHiddenLastRowFromEmbeddingsWithLayer0Overrides(
-            cb,
-            allocator,
-            gpt_config,
-            compare_hidden_input.?,
-            overrides,
-            1,
-            seq_len,
-            decode_context,
-            ple_vectors,
-        );
-        compare_hidden_input = null;
-        defer cb.free(compare_fallback);
-        _ = try compareLastHiddenRow(
-            cb,
-            allocator,
-            "decode-final-hidden",
-            final_hidden,
-            1,
-            compare_fallback,
-            1,
-            gpt_config.hidden_size,
-        );
-    }
-    if (syncGatedFamilyFinalHiddenRequested()) {
-        const synced_hidden = try cb.toFloat32(final_hidden, allocator);
-        allocator.free(synced_hidden);
-    }
-
-    return try decoder_tail_runtime.completePreparedLogits(
-        cb,
-        allocator,
-        gpt_config,
-        final_hidden,
-        .rms,
-        finalNormSlot(configured_layer_count),
-        finalLmHeadSlot(configured_layer_count),
-    );
-}
-
-pub fn forwardSampledToken(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    token_id: i64,
-    seq_len: usize,
-    decode_context: *const gpt_arch.DecodeContext,
-    sampling: model_runtime.SamplingConfig,
-    token_history: []const i64,
-) !?i64 {
-    if (!supportsPreparedDecodeConfig(gpt_config)) return null;
-    if (decode_context.query_sequence_len != 1) return null;
-    if (decode_context.attention_mode != .paged_decode) return null;
-    // The backend sample contracts do not currently carry model-level token
-    // suppression. Defer to the fused-logits + canonical host sampler instead
-    // of allowing a forbidden control token to escape.
-    if (!sampledBackendSupportsTokenConstraints(gpt_config)) return null;
-    timing_stats.sampled_calls += 1;
-
-    if (try tryBackendOwnedSampledToken(
-        cb,
-        allocator,
-        gpt_config,
-        configured_layer_count,
-        token_id,
-        seq_len,
-        decode_context,
-        sampling,
-        token_history,
-    )) |token| return token;
-    if (gpt_config.usesMoe()) return null;
-
-    var started_at = monotonicNowNs();
-    const hidden = try decoder_rms_runtime.embedToken(cb, allocator, gpt_config, token_id);
-    var finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.sampled_embed_nanos += finished_at - started_at;
-    const ple_input_ids = [_]i64{token_id};
-    const ple_vectors = try gpt_arch.computePleVectors(cb, allocator, gpt_config, &ple_input_ids, hidden, 1);
-    defer if (ple_vectors) |pv| cb.free(pv);
-
-    started_at = monotonicNowNs();
-    const final_hidden = if (try forwardFinalHiddenLastRowDirect(
-        cb,
-        allocator,
-        gpt_config,
-        configured_layer_count,
-        hidden,
-        seq_len,
-        decode_context,
-        .sampled,
-        ple_vectors,
-    )) |direct_hidden|
-        direct_hidden
-    else blk: {
-        const overrides = buildOverrides(gpt_config, configured_layer_count);
-        break :blk try gpt_arch.forwardFinalHiddenLastRowFromEmbeddingsWithLayer0Overrides(
-            cb,
-            allocator,
-            gpt_config,
-            hidden,
-            overrides,
-            1,
-            seq_len,
-            decode_context,
-            ple_vectors,
-        );
-    };
-    finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.sampled_block_nanos += finished_at - started_at;
-    defer cb.free(final_hidden);
-
-    started_at = monotonicNowNs();
-    if (try decoder_tail_runtime.forwardPreparedSampledFromFinalHidden(
-        cb,
-        gpt_config,
-        final_hidden,
-        .rms,
-        finalNormSlot(configured_layer_count),
-        finalLmHeadSlot(configured_layer_count),
-        sampling,
-        token_history,
-    )) |prepared_token| {
-        finished_at = monotonicNowNs();
-        if (finished_at > started_at) timing_stats.sampled_tail_nanos += finished_at - started_at;
-        return prepared_token;
-    }
-
-    started_at = monotonicNowNs();
-    const token = try decoder_tail_runtime.forwardSampledFromFinalHidden(
-        cb,
-        allocator,
-        gpt_config,
-        final_hidden,
-        .rms,
-        finalNormSlot(configured_layer_count),
-        sampling,
-        token_history,
-    );
-    finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.sampled_tail_nanos += finished_at - started_at;
-    return token;
-}
-
-fn sampledBackendSupportsTokenConstraints(gpt_config: gpt_mod.Config) bool {
-    return gpt_config.suppressTokenIds().len == 0;
-}
-
-test "sampled gated runtime defers configs with suppressed tokens" {
-    var config: gpt_mod.Config = .{};
-    try std.testing.expect(sampledBackendSupportsTokenConstraints(config));
-
-    config.suppress_token_ids[0] = 42;
-    config.suppress_token_ids_len = 1;
-    try std.testing.expect(!sampledBackendSupportsTokenConstraints(config));
-}
-
-test "resident sampled decode rejects disabled frame and direct policies before submission" {
-    const enabled = ResidentSampledFramePolicy{
-        .active_frame_enabled = true,
-        .direct_family_enabled = true,
-        .direct_model_decode_enabled = true,
-        .active_paged_block_enabled = true,
-        .compare_disabled = true,
-        .reference_decode_disabled = true,
-    };
-    try std.testing.expect(residentSampledFramePolicyAllows(enabled));
-
-    var disabled = enabled;
-    disabled.active_frame_enabled = false;
-    try std.testing.expect(!residentSampledFramePolicyAllows(disabled));
-
-    disabled = enabled;
-    disabled.direct_family_enabled = false;
-    try std.testing.expect(!residentSampledFramePolicyAllows(disabled));
-
-    disabled = enabled;
-    disabled.direct_model_decode_enabled = false;
-    try std.testing.expect(!residentSampledFramePolicyAllows(disabled));
-}
-
-test "resident sampled decode rejects sampling outside exact nucleus contract before submission" {
-    const matched = model_runtime.SamplingConfig{
-        .temperature = 0.8,
-        .top_k = 0,
-        .top_p = 0.95,
-        .min_p = 0.0,
-        .repetition_penalty = 1.0,
-        .frequency_penalty = 0.0,
-        .presence_penalty = 0.0,
-    };
-    try std.testing.expect(residentSampledNucleusContractSupported(matched));
-
-    var unsupported = matched;
-    unsupported.top_k = 64;
-    try std.testing.expect(!residentSampledNucleusContractSupported(unsupported));
-
-    unsupported = matched;
-    unsupported.top_p = 1.0;
-    try std.testing.expect(!residentSampledNucleusContractSupported(unsupported));
-
-    unsupported = matched;
-    unsupported.min_p = 0.05;
-    try std.testing.expect(!residentSampledNucleusContractSupported(unsupported));
-
-    unsupported = matched;
-    unsupported.repetition_penalty = 1.1;
-    try std.testing.expect(!residentSampledNucleusContractSupported(unsupported));
-
-    unsupported = matched;
-    unsupported.frequency_penalty = 0.2;
-    try std.testing.expect(!residentSampledNucleusContractSupported(unsupported));
-
-    unsupported = matched;
-    unsupported.presence_penalty = 0.2;
-    try std.testing.expect(!residentSampledNucleusContractSupported(unsupported));
 }
 
 test "gated decoder frame completion propagates a failed submission once" {

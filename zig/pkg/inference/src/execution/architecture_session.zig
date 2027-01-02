@@ -1925,10 +1925,6 @@ fn makeMetalHostedComputeBackend(self: *ArchSession, allocator: std.mem.Allocato
         // Gemma 4's text decoders give the same tokens under the parallel
         // row-norm reduce (E2B, E4B, A4B checked) and run faster with it.
         .parallel_row_norms = self.arch_config == .gpt and self.arch_config.gpt.gemma4_channel_protocol and !self.arch_config.gpt.gemma4_mtp_assistant,
-        // E2B's and E4B's greedy steps screen their Q6_K head through a
-        // Q4_0 copy (216 and 360 MB): 0.2 and 0.4 ms a token. Long prompts
-        // go without it (`holdGreedyHeadScreen`).
-        .greedy_head_screen = self.arch_config == .gpt and @import("decoder_prefill.zig").metalGreedyHeadScreenByDefault(self.arch_config.gpt),
     });
 }
 
@@ -22047,19 +22043,26 @@ pub fn createSessionFromManifestWithCudaOptions(
     if (manifest.isInkling2()) {
         if (comptime !built.has(.inkling2)) return built.notBuilt(.inkling2);
         if (jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
+        // The resident sessions serve by default while the ops session
+        // (plans) trails their decode; ANTFLY_INKLING2_OPS_SESSION=1 loads
+        // the ops session on either backend.
         const ops_session = @import("../architectures/inkling2_ops_session.zig");
-        if (ops_session.requested() and (backend == .metal or backend == .cuda)) {
-            if (backend == .metal and !build_options.enable_metal) return error.MetalNotEnabled;
-            if (backend == .cuda and !build_options.enable_cuda) return error.CudaNotEnabled;
-            return ops_session.Runtime.load(allocator, manifest, if (backend == .metal) .metal else .cuda);
+        switch (backend) {
+            .metal => if (comptime !build_options.enable_metal) return error.MetalNotEnabled,
+            .cuda => if (comptime !build_options.enable_cuda) return error.CudaNotEnabled,
+            else => return error.UnsupportedBackend,
         }
+        if (ops_session.requested())
+            return ops_session.Runtime.load(allocator, manifest, if (backend == .metal) .metal else .cuda);
         if (comptime build_options.enable_metal) {
             if (backend == .metal)
                 return @import("../architectures/inkling2_session_metal.zig").Runtime.load(allocator, manifest);
         }
-        if (backend != .cuda or manifest.usesGgufWeights()) return error.UnsupportedBackend;
-        if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
-        return @import("../architectures/inkling2_session.zig").Runtime.load(allocator, manifest);
+        if (manifest.usesGgufWeights()) return error.UnsupportedBackend;
+        if (comptime build_options.enable_cuda) {
+            if (backend == .cuda) return @import("../architectures/inkling2_session.zig").Runtime.load(allocator, manifest);
+        }
+        return error.UnsupportedBackend;
     }
     return switch (backend) {
         .native => openHostSessionFromManifest(allocator, model_path, manifest, null, .{}),

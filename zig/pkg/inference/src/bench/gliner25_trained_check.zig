@@ -240,7 +240,8 @@ fn executeCase(owner: *contract.Owner, session: anytype, config: anytype, tokeni
         .head_limits = .{ .max_batch = 1, .max_text_words = 128, .max_queries = 64 },
     };
     var metal_stats: ?@FieldType(device.Result, "stats") = null;
-    var result = if (envelope.backend == .metal) blk: {
+    // Native and Metal run the same planned boundary forward.
+    var result = blk: {
         const output_device = try device.run(&managed.backend, a, config, &prepared, &.{&schema}, .{
             .precision = .fp32,
             .pipeline = options,
@@ -252,17 +253,8 @@ fn executeCase(owner: *contract.Owner, session: anytype, config: anytype, tokeni
                 .scorer = .{ .max_result_download_bytes = envelope.limits.result_download_bytes },
             },
         });
-        metal_stats = output_device.stats;
+        if (envelope.backend == .metal) metal_stats = output_device.stats;
         break :blk output_device.outputs;
-    } else blk: {
-        var encoded = try engine.encodeNative(&managed.backend, a, config, &prepared, .{ .limits = encoderLimits(), .control = control });
-        defer encoded.deinit();
-        break :blk try pipeline.runNative(&managed.backend, a, config, &prepared, &.{&schema}, .{
-            .text_states = encoded.text_states,
-            .query_states = encoded.query_states,
-            .classification_states = encoded.classification_states,
-            .text_lengths = encoded.text_lengths,
-        }, options);
     };
     defer result.deinit();
     if (result.samples.len != 1) return error.InvalidExtractionOutput;
