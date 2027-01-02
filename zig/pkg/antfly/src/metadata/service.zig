@@ -5431,7 +5431,9 @@ test "system catalog CHECK identity decoder barrier covers admission and planles
     const marked: metadata_storage.TransitionCommand = .{ .apply_fk_generation_publication = "{\"catalog_coverage\":\"checks_v1\",\"plan\":null}" };
     try std.testing.expectEqual(protocol.fk_generation_column_addition_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, marked)));
     const named: metadata_storage.TransitionCommand = .{ .apply_fk_generation_publication = "{\"catalog_coverage\":\"checks_v1\",\"plan\":{\"constraint_name_guard\":{\"constraint_name_admission\":{\"namespace_id\":2}}}}" };
-    try std.testing.expectEqual(protocol.fk_generation_column_addition_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, named)));
+    // A name reservation also needs the voter cohort that can decode
+    // constraint occupancy, even on a plan that adds no columns.
+    try std.testing.expectEqual(protocol.constraint_occupancy_decoder_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, named)));
     const legacy: metadata_storage.TransitionCommand = .{ .apply_fk_generation_publication = "{}" };
     try std.testing.expectEqual(protocol.fk_generation_column_addition_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, legacy)));
     const unknown: metadata_storage.TransitionCommand = .{ .apply_fk_generation_publication = "{\"catalog_coverage\":\"future\"}" };

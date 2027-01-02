@@ -8535,6 +8535,9 @@ test "SQL pgwire retained reads track the serving policy of hidden join keys in 
             .admitted = credential.readRevision(),
             .lease_epoch = null,
         };
+        // The table resolver is local to the fixture. Use the real
+        // binder to admit and record private columns consumed by the join.
+        backend.managed_read_authorizer = source.backend().managed_read_authorizer;
         backend.execution_binding_validator = .{ .ptr = &tables, .validate = Tables.validate };
         opening.install(&backend);
         var inspected = try native.execute(a, backend, &plan, &.{}, .{});
