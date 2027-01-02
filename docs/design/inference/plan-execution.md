@@ -34935,3 +34935,374 @@ investigated, not rerun).
   belongs to the shared audio encoder owner.
 - The encoders of concurrent windows batch only as far as the dispatcher
   stacks them; not measured separately.
+
+## Gemma 4 leftovers after #2105, 2027-01-01
+
+Branch `followups-gemma-leftovers` (from `plan-followups` 9ede96dad7, with
+`plan-followups` merged again before hand-back). Three items: Metal KV
+checkpoints to parity with CUDA (plus two CUDA round 6 findings on the same
+route), the native E2B short prefill, and a reference for Gemma 4 video on
+Metal.
+
+### Native CPU: the untimed split-rule commit, and the E2B short prefill
+
+**Split rule (4d0d606914).** Round 12's last commit (split query heads only
+while each part keeps a worker of its own) was untimed. stinkbug M4 Max CPU,
+ReleaseFast pruned dev CLI (`-Ddev-architectures=gpt -Dmetal=false`), base
+is its parent af36ec6f0d, both built from one tree. Three interleaved rounds,
+the arm order rotated, second passes of `gpt generate --repeat 2`, 64 tokens,
+each model and prompt in one hold of the GPU lock and the timing slot
+(planned route in every arm):
+
+| E2B Q4_0 | base af36ec6f0d | split rule 4d0d606914 |
+|---|---|---|
+| ~3k (3,638) decode tok/s, rounds 1-3 | 64.3 / 73.5 / 73.3 | 74.6 / 74.9 / 70.8 |
+| ~3k prefill ms | 2,398 / 2,342 / 2,341 | 2,305 / 2,487 / 2,388 |
+| short decode tok/s | 41.5 / 98.2 / 98.0 | 86.6 / 98.5 / 95.0 |
+| short prefill ms | 74 / 42 / 43 | 48 / 43 / 43 |
+| generated ids | identical | identical |
+
+Round 1's base ~3k and both round-1 short arms ran beside another session's
+job. Medians: ~3k decode 73.3 against 74.6 tok/s (llama.cpp 66.5 in round
+12's session), so the commit is not slower; it stays.
+
+**Short prefill.** Plan statistics of the E2B short prompt on stinkbug (base
+above, four passes, one generated token; the second to fourth passes are
+guided):
+
+| per guided prefill forward (22 tokens) | ms |
+|---|---|
+| whole forward (`prefill` in `generate_timing_ms`) | 37-39 |
+| plan flush (executing the recorded nodes) | 30.3-31.8 |
+| of it, `linearNoBias` x177 | 17.4-17.8 |
+| of it, `linearNoBiasPair` x50 | 7.5-8.1 |
+| of it, `cacheAttention` x35, `rmsNorm` x242 | 1.2-1.5, 1.2-1.3 |
+| outside the flush: the model's forward code issuing 1,146 nodes | 7.2-7.4 |
+
+llama.cpp is 24 ms for the whole prefill. Two findings:
+
+- About 7 ms of every prefill is host time before any kernel runs. A guided
+  native prefill is one segment: the forward code issues all 1,146 calls
+  (about 6 us each: tensors, signatures, the guide check; `record` is only
+  0.1 ms of it) and the flush at `end` then runs them. Native has no relaunch
+  of a recorded program (GPU backends replay frames), so this host pass
+  repeats on every prefill and cannot overlap the kernels, which run on the
+  same caller thread and its pool. A native program relaunch (skip the
+  forward code when the guide matches, as Metal and CUDA frames do) is the
+  restructuring that would remove it; not done here.
+- The quantized projections take 25 ms. A micro-benchmark of the row-pair
+  inner loop (1,536 x 6,144, 16 rows, one thread) rules out the SMMLA
+  dependency chain: splitting each block's four-SMMLA chain into two or four
+  independent chains summed in integers (bit-identical by construction) is
+  no faster (0.99 and 1.16 ms against 0.92 ms). The loop runs at about
+  164 GMAC/s a core, so the 35 layers' matrices at 15 rows are about 12 ms of
+  kernel work at ten cores against 25 ms measured: the rest is per-call cost
+  (two pool round trips a call, one for the row-pair activation
+  quantization and one for the GEMM, 227 calls). Not changed this round.
+
+On glowworm (GB10 CPU, `-Dcpu=native`, same tree) the same prefill takes
+2.8 s, with `linearNoBias` at 2.66 s: something on the Linux native route is
+about 70 times slower than on macOS. Not chased (outside this brief); noted
+for the native owner.
+
+### Metal KV checkpoints to CUDA parity
+
+**What was missing.** After A3 a Metal server prepared, exported and
+restored checkpoints, but four things stayed CUDA only: the cycle probe
+(`probeAttentionMatchCycles`), the diagnostic fit install
+(`ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_INSTALL`), the clone of an installed
+fitted cache (used by `verifyRestoredAttentionMatch`, the cycle probe and any
+query capture over a resumed cache) and the snapshot of one (re-export of a
+resumed checkpoint). Rotated (rotated4) rows were refused at upload.
+
+**Changes** (`ops/metal/attention_match.zig`,
+`tile/families/native/metal/attention_match_decode.metal`,
+`execution/decoder_checkpoint.zig`):
+
+- `DeviceState.clone` copies a fitted cache into a new owner with room for a
+  request's extra appends. The planes are Shared storage, so after fencing
+  any submitted frame the host linearizes each head's ring (start zero) and
+  copies rows, positions, coverage, bias and packed rows. The copy cannot
+  roll back below its length, as on CUDA.
+- `DeviceState.download` reads a fitted cache as a checkpoint at its current
+  length (local heads keep their last window), decoding halves exactly and
+  keeping rotated heads' packed bytes and span tables; the result is
+  validated like any import.
+- `install` puts a fitted candidate on a live owner: it replaces a previous
+  fitted cache only with one describing the same layers at the same length
+  with no more rows (CUDA's rule), or retires the sequence's exact paged
+  slots. `cloneInstalled` and `snapshotInstalled` are the backend entries.
+- `decoder_checkpoint.Receiver` gains `cloneInstalled` and
+  `snapshotInstalled`; the shadow prefix clone, the snapshot, the query
+  collector's ragged-repeat check, the probe's upload/install and the cycle
+  probe now go through the receiver. The cycle probe on Metal needs the
+  install and residual switches (it fits on the host; CUDA still needs its
+  device-fit and cooperative switches). No new switch.
+- Rotated rows: a layer holding them adds an index plane (packed row p >= 0,
+  or exact row -e - 1, per physical row) and packed key and value planes; its
+  exact planes hold only exact rows, so rotated4 saves the memory it does on
+  CUDA. New programs: `antfly_attention_match_rotate_queries` (the rotated4
+  transform, CUDA's butterfly), `antfly_attention_match_packed_f16/f32` (the
+  split partials that score packed rows against the rotated query with the
+  16 centroids and read int8 values), and `append_indexed_f16/f32`. The
+  launch parameters carry each head's exact-row base. Rotated rows occur only
+  in full-history heads, as the checkpoint format requires.
+
+**Two findings from CUDA round 6, fixed here on both backends.**
+
+1. *Every A4B checkpoint was refused before the fit* (`CompactionQueryLimit`):
+   the query collector capped its host peak at 64 MiB, and 320 samples over
+   A4B's five global layers (16 query heads of 512) plus one 512-row capture
+   materialization need about 69 MB. The peak is now derived from the
+   geometry (`PrepareRequest.queryHostBytes`, hard ceiling 512 MiB): a
+   prepare request's admission reserves fit bytes + 64 MiB of transfer
+   buffers + max(64 MiB, the capture peak), which leaves E4B's reservation
+   unchanged, and the collector admits exactly that peak. Test: "native
+   checkpoint host plan reserves the A4B query capture its five global
+   layers need".
+2. *A resumed E4B step cost 1.5 times a plain one on CUDA* (23.2 against
+   15.2 ms), in `attention_match_partial_word_f16`: one block per 256 kept
+   rows and query head (24 blocks on a 512-row sliding layer), each walking
+   its rows serially. Splits are now 64 rows (`split_rows`, `AM_TILE`) on
+   CUDA and Metal: four times the blocks and a quarter of each block's serial
+   value loop. The per-split partial and merge are unchanged; the split count
+   is still a launch argument, so a planned CUDA step records again at each
+   64-row boundary instead of each 256. The summation order changes, so the
+   kernels are validated against an F64 oracle: the CUDA replay test now also
+   checks every eager output against one (600 steps per precision, within
+   2e-4 relative) and expects one recording per split count; Metal's host
+   oracle test already did. The CUDA image was regenerated with NVCC 13.5.79.
+
+**Resumed decode after the split change** (E4B Q4_0, the 8,189-token fact
+checkpoint, f16, resumed with 128 tokens and end of turn ignored, then the
+same prompt as an ordinary request; one warm server, four repetitions each,
+`checkpoint_resume_steps.py`; server `generate_timing_ms` decode over 127
+steps):
+
+| | resumed step | ordinary step | resumed / ordinary |
+|---|---|---|---|
+| CUDA GB10, round 6's measurement (256-row splits) | 23.2 ms | 15.2 ms | 1.53 |
+| CUDA GB10, this branch (64-row splits), exclusive lane | 17.8 ms (2,258-2,270 ms) | 15.5 ms (1,953-1,972 ms) | 1.15 |
+| Metal M4 Max, this branch, GPU lock and timing slot | 14.9 ms (1,898-1,922 ms) | 12.0 ms (1,521-1,523 ms) | 1.25 |
+
+The resumed step is 23% cheaper on CUDA; it still costs 1.15 (CUDA) and 1.25 (Metal) times an
+ordinary step, because a fitted layer still reads its keys once per query
+head (no grouping by KV head yet). No Metal 256-row baseline was built.
+
+**Evidence: install, clone and re-export on Metal** (E4B Q4_0, fact
+fixture, stinkbug, ReleaseFast full install, reference probe with
+`ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_PROBE`, `_FIT_INSTALL`,
+`_FIT_RESIDUAL`, `_FIT_NATIVE_POLICY`, `_FIT_PRESERVE_REJECTED`,
+`_VERIFY_RESTORE`, 320 query samples, 4 fit workers; all existing switches):
+
+- Query capture by cloning the live request: 7 consumers, 56 heads,
+  470 MB cloned, 15.5 s (the repeat pass, the ordinary chunked prompt
+  attention on Metal). This needed one fix: an ordinary Metal request kept
+  its sliding layers in a window ring, which a clone at logical positions
+  refuses (`UnsupportedDeviceKvCloneLayout`); under the reference probe a
+  request now keeps full-history sliding layers, as checkpoint requests do.
+- Host fit 8.4 s, 6 heads validated, 2 preserved, then installed on the live
+  request (281.5 MB of fitted planes). The request went on decoding from the
+  fitted cache: `attention_match_serving backend=metal logical_tokens=8200
+  attention_calls=462 donor_appends=264 invalid=0`.
+- Restore parity (`verifyRestoredAttentionMatch`): the installed cache was
+  snapshotted (re-export of a fitted cache), encoded, decoded and restored
+  into a fresh owner, and compared with a shadow clone of the installed cache:
+  `attention_match_restore wire_version=2 greedy_comparisons=11
+  appended_tokens=10 bitwise_logits=1 source_unchanged=1 invalid=0`.
+- The cycle probe (`_CYCLES=2`, with and without the fit probe's switches)
+  was refused with `InvalidCompactionProbe` before its first cycle, in its
+  precondition check; which input failed was not identified at first. The
+  refusal now logs its inputs, and makes cycles and restore parity request the
+  prefill's full host logits themselves (one candidate cause: without the fit
+  probe's switch the prefill keeps no host logits). The rerun is listed under
+  "Not met".
+
+**Evidence: A4B (26B-A4B Q4_0) fit parity.** The Metal prepare of the
+"violet-729" fact fixture (8,193 tokens, f32 encoding) dumped all ten global
+heads (five global layers, two KV heads, head dim 512, 2,048 training and 512
+held-out queries per head). The same files were fitted by the host FP64
+fitter on stinkbug and the CUDA device fitter on the GB10 (cooperative
+selection, 43,158 launches, 0 restarts), both with `gpt attention-match-fit`
+and the serving policy:
+
+| Head | Kept rows, host / CUDA | Same row set | max abs bias diff | max abs value diff | max value diff / max abs value | held-out mass error, host / CUDA | output RMSE, host / CUDA |
+|---|---|---|---|---|---|---|---|
+| layer 5, head 0 | 5,185 / 5,185 | yes | 0 | 0 | 0 | 0.0436882094367097 / …7064 | 0.00388607833172011 / …2008 |
+| layer 5, head 1 | 3,681 / 3,681 | yes | 0 | 0 | 0 | 0.0389336055061784 / …1784 | 0.00252731065115387 / …5385 |
+| layer 11, head 0 | 5,185 / 5,185 | yes | 0 | 0 | 0 | 0.0323523486225401 / …5381 | 0.00379349618891748 / …1751 |
+| layer 11, head 1 | 5,185 / 5,185 | yes | 0 | 0 | 0 | 0.0370843723345291 / …5308 | 0.00666175472963597 / …3592 |
+| layer 17, head 0 | 5,185 / 5,185 | yes | 0 | 0 | 0 | 0.0201287815918879 / …8827 | 0.00669337825793928 / …3925 |
+| layer 17, head 1 | 4,185 / 4,185 | yes | 0 | 0 | 0 | 0.0374910547235381 / …5399 | 0.011966250017847 / …7847 |
+| layer 23, head 0 | 3,681 / 3,681 | yes | 0 | 5.96e-8 | 5.5e-10 | 0.0493216663017755 / …7737 | 0.0119870927704748 / …4748 |
+| layer 23, head 1 | 4,185 / 4,185 | yes | 0 | 0 | 0 | 0.0287265803820436 / …0509 | 0.00893703521426573 / …6582 |
+| layer 29, head 0 | 4,185 / 4,185 | yes | 0 | 0 | 0 | 0.0387234326206034 / …5996 | 0.00644741603215687 / …5678 |
+| layer 29, head 1 | 4,185 / 4,185 | yes | 0 | 5.96e-8 | 2.1e-10 | 0.0466143042334686 / …4628 | 0.00487933752338617 / …8625 |
+
+Same rows in every head, the stored f32 bias bit-identical, two values one
+f32 ulp apart, the FP64 metrics within 3e-13 relative: inside the A3 bar
+("same row set, values within a few f32 ulps, metrics within 1e-9"). One
+fitter each, correctness lanes: host 21.2 s for the ten heads, CUDA 52.1 s.
+
+**Evidence: A4B export and resume on Metal** (stinkbug, ReleaseFast full
+install of this branch, `qualify_native_checkpoint_http.py --backend metal`,
+f32 encoding). Baseline "violet-729" (8,193 prompt tokens, 19.7 s cold);
+prepare on Metal 26.1 s, compacted; same-process resume "violet-729"
+(8,193 cached tokens, 1.34 s); appended ordinary baseline "violet-729"
+(9,630 tokens). The appended multi-chunk resume was refused with
+`KvCheckpointPrefixMismatch`, and so were the bounded quality suite's
+resumes (first case prepared "unchanged, insufficient savings", the second
+refused). That is not a Metal fault; see "A4B appended resumes" below.
+
+**Cross-backend A4B resume: a layout identity that moved with residency.**
+Importing the Metal A4B export on CUDA (after raising the CUDA runner's
+budgets, which E4B's sizes could not hold: host 24 GB, device 40 GB, KV
+12 GB, now flags of `qualify_native_checkpoint_http.py`) was refused with
+`KvCheckpointModelMismatch`. Weights, tokenizer and template digests
+matched; the layout digest did not (Metal 74e35b1c…, CUDA 9b6826af…). The
+layout hashes the whole loaded `gpt.Config`, and the Metal loader sets
+`resident_experts` when every routed expert is resident, which CUDA's does
+not. E4B has no experts, so A3's cross-backend resumes were unaffected. The
+layout now hashes `Config.portableKvLayout()`, which clears the loader's
+runtime choices (expert residency, device-only recurrent state, resident
+vision, compact KV storage); E4B's digest is unchanged by construction.
+Test: "portable KV layout ignores the loader's expert residency". The A4B
+import in both directions with rebuilt binaries follows.
+
+With the layout fixed (Metal and CUDA binaries rebuilt with it), the Metal A4B export (stinkbug, f32, 609 MB, same-process resume
+"violet-729") imported on CUDA (GB10, `--import-only`, correctness lane):
+
+| CUDA importer request | HTTP | text | matches the Metal exporter |
+|---|---|---|---|
+| cross-backend resume (8,193 cached) | 200 | "violet-729" | yes |
+| changed prefix / corrupted checksum | 400 `INVALID_KV_CHECKPOINT` | | yes |
+| recovery after the rejections | 200 | "violet-729" | yes |
+
+(The appended continuation is skipped: the exporter had none, see "A4B
+appended resumes".) A CUDA A4B export (GB10, rebuilt full install, same
+budgets) now gets past query capture (the A4B host plan of finding 1) but
+fails in prepare with `KvBytesUnavailable`: the snapshot fell back to reading
+the host KV pool, which a device-only pool does not keep. So CUDA's A4B KV
+owner offers no device reader for the snapshot (inferred from the error; the
+exporter logged no more). That is CUDA A4B route work, outside this brief.
+
+
+**A4B appended resumes (not fixed).** A checkpoint holds the rendered
+prompt's tokens through the generation prompt, and a resume must extend them
+token for token (`attention_match_resume.validate`). E4B's template renders
+the generation prompt as `<|turn>model\n`, which is also how a later turn's
+history renders the assistant message, so a follow-up turn extends the
+checkpoint. The 26B-A4B template, with thinking disabled, adds an empty
+reasoning channel to the generation prompt (`<|turn>model\n<|channel>thought\n<channel|>`)
+but renders a historical assistant turn without it. Every follow-up turn on
+an A4B checkpoint, and every quality-suite resume, therefore differs from the
+checkpoint three tokens before its end: a prefix mismatch on any backend.
+The fix belongs to checkpoint preparation: end the checkpoint before a
+trailing empty reasoning channel, so the resume re-prefills those tokens as
+its suffix (the host plan admission and the saved logits then follow the
+shortened prompt). Not done here; it touches the server's admission sizing
+and the prepare contract, and the 8k A4B quality suite is blocked until it
+lands.
+
+### Gemma 4 video on Metal against llama.cpp
+
+**Reference.** llama.cpp 1.2.0 (`llama-server` on stinkbug) takes video
+input: it decodes with the ffmpeg binary and projects the sampled frames as
+ordinary images (no Gemma-specific video template). It was run with
+`--video-fps 1 --video-timestamp-interval 1000 --image-min-tokens 70
+--image-max-tokens 70 -ngl 99 -fa on --reasoning-budget 0`, which matches
+our Gemma 4 video route's sampling (one frame a second, up to 32) and its 70
+soft tokens a frame; llama.cpp writes its own timestamp text, so its prompt
+is 634 tokens against our 615 for the same clip. PyTorch was not needed (transformers cannot decode video on these hosts;
+see the DiffusionGemma compact-tower notes).
+
+**Measurement.** stinkbug M4 Max, `clip.mp4` (8 s, 640x360 H.264, 8 frames),
+"Describe this video.", thinking disabled, greedy. Warm servers, two warm-up
+requests then five, a nonce in the text so no prompt cache serves; both
+arms in one GPU hold and the timing slot, two rounds with the order
+swapped. Ours is a ReleaseFast full install of this branch (planned media
+prefill and decode, the defaults). TTFT is the wall time of a 1-token
+request (video decode, tower, prefill); "64 tokens" is the wall time of a
+64-token request. Memory is the serving process's peak physical footprint
+(our worker process; llama-server's RSS was 4.85 / 6.83 GB):
+
+| Medians of 5, rounds 1 / 2 | E2B ours | E2B llama.cpp | E4B ours | E4B llama.cpp |
+|---|---|---|---|---|
+| TTFT, ms | 386 / 380 | 496 / 492 | 602 / 599 | 850 / 853 |
+| 64 tokens, ms | 793 / 796 | 961 / 961 | 1,323 / 1,313 | 1,607 / 1,615 |
+| prompt tokens | 615 | 634 | 615 | 634 |
+| peak footprint | 680 / 644 MB | 1.5 GB | 739 / 734 MB | 1.8 GB |
+
+Ours is 22-23% faster to the first token on E2B and 29-30% on E4B, 17-18%
+faster for the whole request, at 40-45% of llama-server's footprint. Both
+runtimes' first token is "This", and both describe the clip the same way (an
+abstract data visualization evolving over time; the clip is synthetic), so
+the outputs agree at the level this reference allows: the token streams
+cannot be compared exactly because the two prompts differ in their
+timestamp text. No gap to fix.
+
+### Validation
+
+- `zig build check -Dstrip=true`, plain and `-Dcuda=true`: on macOS
+  (laptop) for the final tree, and on glowworm for the merged
+  tree before the identity and probe commits; the tile region and the
+  precompiled Metal libraries were regenerated after the last merge (6
+  artifacts match their inputs and load).
+- `scripts/check_pruned_builds.sh --jobs 2` on glowworm: 68 builds, 0 failed
+  (twice: before and after the first merge of `plan-followups`).
+- Metal filtered tests, stinkbug, Debug, `-Dtest-architectures=gpt`, run from
+  `zig/pkg/inference`: "attention match", "attention_match", "checkpoint
+  request admission", "checkpoint shadow", "native checkpoint", "device
+  clone", "Metal KV hook", "Metal KV binding" and the three `metal_runtime`
+  source-text tests (which read source relative to the working directory):
+  211 selected, 183 passed, 28 skipped (CUDA and PJRT), 0 failed; peak
+  footprint 0.59 GB. New: "attention match Metal serves rotated rows against
+  the decoded oracle", "... clone and snapshot of a fitted cache continue
+  identically", "... install replaces a fitted cache only with a compatible
+  one", "native checkpoint host plan reserves the A4B query capture ...". The
+  first run failed the clone test (a ring layer's rows written at their old
+  physical rows); fixed before the rerun.
+- Native GPT filters, same binary: "Q4_0", "pair", "Native chunked paged
+  decode", "paged decode", "GPT plain KV", "legacy activation", "GELU
+  multiply", "Gemma 4", "gemma4" (the Gemma 4 video tests included): 539
+  selected, 454 passed, 82 skipped; the three failures were the source-text
+  tests above run from the wrong directory, which pass from the package.
+- CUDA filtered tests, glowworm, Debug, `-Dtest-architectures=gpt`, shared
+  lane, `ANTFLY_TEST_CUDA_REPEAT=1`: A3's filters plus "native checkpoint":
+  216 selected, 179 passed, 37 skipped, 0 failed (the replay test with the F64
+  oracle and 64-row splits, and the A4B host-plan test, among them); peak
+  0.62 GB RSS. "gemma4 video" and "Gemma 4 video": 40 selected, 33 passed, 7
+  skipped.
+- Rerun with the identity-layout change, CUDA: "portable KV layout",
+  "attention match", "attention_match", "checkpoint shadow", "checkpoint
+  request admission", "native checkpoint", "device clone": 207 selected, 170
+  passed, 37 skipped, 0 failed, the new layout test among them.
+
+### Not met
+
+- **A4B 8k quality suite**: blocked by the template's empty reasoning
+  channel (every resume of an A4B checkpoint with a follow-up turn is a
+  prefix mismatch, on any backend); the fix belongs to checkpoint
+  preparation (above).
+- **A4B cross-backend resume, CUDA to Metal**: Metal to CUDA passes with the
+  layout fix; CUDA to Metal needs a CUDA A4B export,
+  which fails in prepare with `KvBytesUnavailable` (CUDA's A4B KV owner has
+  no device snapshot reader). E4B cross-backend resume in both directions
+  stands from A3; this branch's changes to the shared paths were covered by
+  the restore-parity probe and the CUDA filters, not by a new E4B cross run.
+- **The cycle probe on Metal** was refused in its precondition check. With
+  the new logging the refusal showed every input in range but
+  `device_fit=0`: the check compared the receiver with its CUDA tag, whose
+  payload is `noreturn` in a Metal build, and the comparison came out wrong.
+  The check now asks for the Metal tag; not rerun (no Metal build of it
+  reached stinkbug's queue head before hand-back).
+- **Resumed decode** still costs 1.15 (CUDA) and 1.25 (Metal) ordinary
+  steps. A read grouped by KV head (one block reading each fitted key row
+  once for all of its query heads) is the next step.
+- **E2B short prefill on native CPU**: 37-39 ms against llama.cpp's 24 ms, not
+  changed. About 7 ms is the forward code re-issuing a guided plan (a native
+  program relaunch would remove it) and about 13 ms is per-call cost around
+  the projections; the projection kernel itself was not the limiter.
+- Metal 256-row baseline for the resumed step, rotated4 end-to-end on a real
+  model (only the unit test, against the decoded F64 oracle, covers Metal's
+  rotated rows), and the Linux native prefill slowdown seen on glowworm.
