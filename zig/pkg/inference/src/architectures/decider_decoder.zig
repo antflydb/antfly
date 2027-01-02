@@ -263,10 +263,6 @@ fn attentionStrategy() @FieldType(ops.SegmentAttentionGrouped, "metal_strategy")
 /// KV head's 128-row tile over 262,144 keys.
 pub const gemm_attention_workspace_cap: usize = 2 * 1024 * 1024 * 1024;
 
-/// Rows a backend without a fused gated FFN (Metal) runs through the FFN at
-/// once (`decoderLayer`).
-const ffn_tile_rows: usize = 1024;
-
 /// Packed token count above which a controlled forward submits its Metal frame
 /// every `long_forward_layers_per_frame` layers (an 8k-token 0.8B forward
 /// takes several seconds on an M4).
@@ -562,31 +558,6 @@ const Forward = struct {
             break :normalized request.input;
         };
         defer cb.free(ffn_in);
-        if (rows <= ffn_tile_rows) return self.ffnRows(ffn_in, attn_res, rows, layer);
-        // A backend without a fused FFN (Metal) works a row tile at a time:
-        // the gate, up and product planes are three [rows, intermediate] F32
-        // tensors, 0.9 GB at 8,192 Flash tokens, and a tile bounds them.
-        const out = (try cb.zeroTensor(rows, hidden_size)) orelse return error.UnsupportedOperation;
-        errdefer cb.free(out);
-        var first: usize = 0;
-        while (first < rows) : (first += ffn_tile_rows) {
-            const count = @min(ffn_tile_rows, rows - first);
-            const tile_input = try cb.sliceRows2D(self.allocator, ffn_in, first, count, hidden_size);
-            defer cb.free(tile_input);
-            const tile_residual = try cb.sliceRows2D(self.allocator, attn_res, first, count, hidden_size);
-            defer cb.free(tile_residual);
-            const tile = try self.ffnRows(tile_input, tile_residual, count, layer);
-            defer cb.free(tile);
-            if (!try cb.copyRows2D(self.allocator, out, first, tile, 0, count, hidden_size)) return error.UnsupportedOperation;
-        }
-        return out;
-    }
-
-    /// `residual + down(silu(gate(x)) * up(x))` over `rows` normalized rows.
-    fn ffnRows(self: *Forward, ffn_in: CT, residual: CT, rows: usize, layer: usize) !CT {
-        const cb = self.cb;
-        const hidden_size: usize = self.config.hidden_size;
-        const intermediate: usize = self.config.intermediate_size;
         const activated = blk: {
             const gate = try self.linear(ffn_in, rows, layer, "mlp.gate_proj.weight", hidden_size, intermediate);
             defer cb.free(gate);
@@ -602,7 +573,7 @@ const Forward = struct {
             break :blk try self.linear(activated, rows, layer, "mlp.down_proj.weight", intermediate, hidden_size);
         };
         defer cb.free(down);
-        return cb.add(down, residual);
+        return cb.add(down, attn_res);
     }
 
     /// Bidirectional full attention over each row's tokens. `queries` selects
