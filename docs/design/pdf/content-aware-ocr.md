@@ -907,14 +907,16 @@ that a redacted interior is blank or that its transcript has been verified.
 ### Retry a cold recovery reader without repeating a terminal primary
 
 For eligible durable PDF enrichment, checkpoint a terminal failed primary
-before dispatching the recovery reader. The private journal is scoped to the
+before dispatching the recovery reader. Checkpoint terminal siblings even
+when another page yields or the failed page has no recovery route. This
+requires a validated batch and never publishes a subset of it. The private journal is scoped to the
 logical request, replay sequence, source bytes, producer and execution
 settings, catalog revision, target generation and preservation witnesses.
 The checkpoint holds the native fallback and failure evidence. It cannot
 publish text or schedule work on its own.
 
 A retry verifies the native page identity, geometry and text. Recovery
-reuses the same bounded crop response or terminal output limit only under
+reuses the same bounded crop response or deterministic page failure only under
 the matching slot, request, rendered bytes and revision identity. Cached
 responses still pass through decoding, evidence checks and the page budget.
 An admission refusal leaves the slot open. A different crop or model remains

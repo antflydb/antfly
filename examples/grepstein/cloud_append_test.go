@@ -28,7 +28,7 @@ import (
 
 func TestCloudAppendPlanAndBounds(t *testing.T) {
 	o := cloudAppendOptions{Feed: "expansion", Connection: "abc", Table: "docs", TableID: "123", Bucket: "originals", Artifact: corpusUnits, MaxPages: 5}
-	defs := []byte(`{"artifacts":[{"name":"document_units_v1","field":"url","kind":"asset","execution":{"max_output_tokens_per_item":8192}}]}`)
+	defs := []byte(`{"artifacts":[{"name":"document_units_v1","field":"url","kind":"asset","ocr_policy":{"resolution":"model_input"},"execution":{"max_output_tokens_per_item":8192}}]}`)
 	job, err := o.plan(defs)
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +62,7 @@ func TestCloudAppendPlanAndBounds(t *testing.T) {
 	if err = o.checkFeed([]byte(strings.Replace(string(row), `"metadata"`, `"title":"changed","metadata"`, 1)), prior); err == nil {
 		t.Fatal("changed source row was accepted")
 	}
-	for _, bad := range []string{strings.Replace(string(row), "originals/", "different/", 1), strings.Replace(string(row), "generation=17", "generation=18", 1), strings.Replace(string(row), "end\":5", "end\":6", 1), string(row) + "\n" + string(row)} {
+	for _, bad := range []string{strings.Replace(string(row), `"page_end":5`, `"page_end":5.0`, 1), strings.Replace(string(row), "originals/", "different/", 1), strings.Replace(string(row), "generation=17", "generation=18", 1), strings.Replace(string(row), "end\":5", "end\":6", 1), string(row) + "\n" + string(row)} {
 		if o.checkFeed([]byte(bad)) == nil {
 			t.Fatal("unsafe handoff accepted")
 		}
@@ -88,21 +88,28 @@ func TestCloudAppendSealedFixture(t *testing.T) {
 
 func TestAppendCloudJobsRequireProtocol(t *testing.T) {
 	o := cloudAppendOptions{Feed: "daily", Connection: "abc", Table: "docs", TableID: "1", Bucket: "docs", Artifact: "pages", MaxPages: 500}
-	job, err := o.plan([]byte(`{"artifacts":[{"field":"url","name":"pages","kind":"asset"}]}`))
+	job, err := o.plan([]byte(`{"artifacts":[{"field":"url","name":"pages","kind":"asset","ocr_policy":{"resolution":"model_input"}}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, v := range []int{0, 1, 2} {
+	for _, v := range []int{0, 1, 2, 3} {
 		count := 0
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
+			case r.URL.Path == "/capabilities" && v == 3:
+				fmt.Fprint(w, `{"data":{"providers":[{"provider":"gcs","modes":["unstructured"],"append_manifest_version":1}]}}`)
+			case r.Method == "GET" && v == 3:
+				paused := job
+				paused.ID = "one"
+				paused.Status = "paused"
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []cloudSourceJob{paused}})
 			case r.URL.Path == "/capabilities":
 				fmt.Fprintf(w, `{"data":{"providers":[{"provider":"gcs","modes":["unstructured"],"append_manifest_version":%d}]}}`, v)
 			case r.Method == "GET":
 				fmt.Fprint(w, `{"data":[]}`)
 			case r.Method == "POST":
 				count++
-				fmt.Fprint(w, `{"id":"one"}`)
+				fmt.Fprint(w, `{"id":"one","status":"active"}`)
 			}
 		}))
 		err = reconcileCloudJobs(server.Client(), server.URL, "test", []cloudSourceJob{job})

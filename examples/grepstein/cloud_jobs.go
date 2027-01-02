@@ -32,6 +32,7 @@ import (
 )
 
 type cloudSourceJob struct {
+	Status           string         `json:"status,omitempty"`
 	ID               string         `json:"id,omitempty"`
 	Name             string         `json:"name"`
 	ProviderAuthID   string         `json:"provider_auth_id"`
@@ -59,6 +60,11 @@ func cloudJobsCmd(args []string) error {
 	if token == "" {
 		return fmt.Errorf("%s is required", *tokenEnv)
 	}
+	unlock, err := corpusLock(filepath.Dir(*planFile))
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	var jobs []cloudSourceJob
 	if err = readCorpusJSON(*planFile, &jobs); err != nil {
 		return err
@@ -66,11 +72,6 @@ func cloudJobsCmd(args []string) error {
 	if len(jobs) == 0 || len(jobs) > 1000 {
 		return fmt.Errorf("invalid job plan")
 	}
-	unlock, err := corpusLock(filepath.Dir(*planFile))
-	if err != nil {
-		return err
-	}
-	defer unlock()
 	client := &http.Client{Timeout: time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return reconcileCloudJobs(client, strings.TrimRight(*endpoint, "/"), token, jobs)
 }
@@ -179,6 +180,9 @@ func reconcileCloudJobs(client *http.Client, endpoint, token string, jobs []clou
 			if target == "" {
 				target = current.TableName
 			}
+			if _, appendJob := job.SourceConfig["append_manifest"]; appendJob && current.Status != "active" {
+				return fmt.Errorf("existing append job %s is not active, inspect its diagnostics before resuming", job.Name)
+			}
 			if current.ID == "" || current.ProviderAuthID != job.ProviderAuthID || target != job.TargetTable || current.Mode != job.Mode || current.RunPolicy != job.RunPolicy || current.ScheduleInterval != job.ScheduleInterval || !reflect.DeepEqual(ac, bc) {
 				return fmt.Errorf("existing job %s differs; review its lifecycle before replacing it", job.Name)
 			}
@@ -191,6 +195,9 @@ func reconcileCloudJobs(client *http.Client, endpoint, token string, jobs []clou
 		var created cloudSourceJob
 		if json.Unmarshal(raw, &created) != nil || created.ID == "" {
 			return fmt.Errorf("Cloud returned no created job identity")
+		}
+		if _, appendJob := job.SourceConfig["append_manifest"]; appendJob && created.Status != "active" {
+			return fmt.Errorf("created append job %s has no active schedule", job.Name)
 		}
 		// Scheduled jobs are admitted and run by Colony. Never publish their catalog
 		// directly or infer query readiness from this create response.

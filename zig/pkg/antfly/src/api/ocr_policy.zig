@@ -42,6 +42,37 @@ pub fn newProducer(a: std.mem.Allocator, raw: []const u8) !?[]u8 {
     return try std.json.Stringify.valueAlloc(a, parsed.value, .{});
 }
 
+// This is a fingerprint of the public routing policy, not the entire
+// provider configuration. In particular never hash credentials, private
+// endpoints, custom prompts or arbitrary provider options into diagnostics.
+fn routingDigest(arena: std.mem.Allocator, ocr: *Value) ![]const u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("ocr-routing-v1");
+    for ([_][]const u8{ "", "reader", "generator", "detector", "recovery_generator", "render", "recovery_render" }) |section| {
+        const obj = if (section.len == 0) ocr else child(ocr, section) orelse continue;
+        const fields: []const []const u8 = if (section.len == 0)
+            &.{ "mode", "content_aware", "prompt", "recovery_model", "caption_format", "caption_revision" }
+        else if (std.mem.endsWith(u8, section, "render"))
+            &.{ "dpi", "resolution", "sampling", "max_dimension", "max_pixels" }
+        else
+            &.{ "provider", "model", "max_tokens" };
+        for (fields) |key| {
+            const v = child(obj, key) orelse continue;
+            const scalar: Value = switch (v.*) {
+                .string => |str| if (std.mem.eql(u8, key, "prompt") and !std.mem.eql(u8, str, "grounding")) .{ .string = "custom" } else v.*,
+                .integer, .bool => v.*,
+                else => continue,
+            };
+            // Fixed order and typed JSON framing distinguish missing fields,
+            // different roles and concatenations of variable-length names.
+            hash.update(try std.json.Stringify.valueAlloc(arena, .{ section, key, scalar }, .{}));
+        }
+    }
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    return std.fmt.allocPrint(arena, "{x}", .{&digest});
+}
+
 /// Only return known policy values. Never copy provider configuration,
 /// arbitrary strings, headers, prompts, paths or credential references.
 pub fn describe(arena: std.mem.Allocator, raw: []const u8) !?Value {
@@ -53,6 +84,7 @@ pub fn describe(arena: std.mem.Allocator, raw: []const u8) !?Value {
     const ocr = ocrConfig(&root) orelse return null;
     const render = child(ocr, "render");
     var result = Value{ .object = .{} };
+    try result.object.put(arena, "routing_sha256", .{ .string = try routingDigest(arena, ocr) });
     const resolution = if (render) |r| child(r, "resolution") else null;
     const adaptive = if (resolution) |v| v.* == .string and std.mem.eql(u8, v.string, "model_input") else false;
     try result.object.put(arena, "resolution", .{ .string = if (adaptive) "model_input" else "requested_dpi" });
@@ -93,4 +125,24 @@ test "adaptive OCR is persisted on creation only and diagnostics omit private fi
         \\{"type":"document_extraction","config":{"ocr":{"render":{"resolution":"requested_dpi"}}}}
     ;
     try std.testing.expect(try newProducer(a, explicit) == null);
+}
+
+test "OCR routing identity covers model roles without depending on provider secrets or field order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var base = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"reader":{"model":"a","api_key":"one"},"detector":{"model":"d"},"recovery_model":"b","prompt":"grounding","recovery_render":{"dpi":300}}
+    , .{});
+    var same = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"recovery_render":{"dpi":300},"reader":{"api_key":"two","model":"a"},"detector":{"model":"d"},"prompt":"grounding","recovery_model":"b"}
+    , .{});
+    const digest = try routingDigest(a, &base);
+    try std.testing.expectEqualStrings(digest, try routingDigest(a, &same));
+    for ([_][]const u8{ "reader", "detector", "recovery_model", "prompt", "recovery_render" }) |key| {
+        const saved = base.object.get(key).?;
+        _ = base.object.orderedRemove(key);
+        try std.testing.expect(!std.mem.eql(u8, digest, try routingDigest(a, &base)));
+        try base.object.put(a, key, saved);
+    }
 }

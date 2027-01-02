@@ -1146,7 +1146,7 @@ set -- --state ./release-08 --feed candidate --bucket "$BUCKET" \
 ```
 
 The plan command is offline. Enqueue uses Application Default Credentials and
-checks the saved job, batch digest and accepted-state arguments again. It writes
+checks the saved job, batch digest and sealed digest of each accepted state again. It writes
 `objects/sha256/feeds/<feed>/<sha256>.ndjson` and a local
 `cloud-append-receipt.json`. Repeating it verifies an existing object. Only
 enqueue reviewed publications. Never watch the whole originals prefix. The
@@ -1155,9 +1155,13 @@ each window at its original generation. Split oversized batches during
 preparation. One table has one scheduled import owner.
 
 Check the Cloud job every five minutes. A run at `awaiting_extraction` has
-observed the batch and will check it again. An unchanged document retains
+observed the batch and will check it again. While a sampled row remains pending,
+Cloud can defer the full audit for up to 30 minutes. An unchanged document retains
 its existing extraction. A different row at the same ID, a missing reserved
 manifest, an unexpected receipt or changed pipeline needs investigation.
+The binding includes the public OCR routing digest on runtimes that return
+it. Keep private provider options fixed during import. A paused schedule must
+be investigated and resumed explicitly.
 A terminal OCR warning has its own record and page diagnostic. Check those
 against the originals. Import completion grants no permission to promote.
 Continue comparing literal evidence, search results, citations, coverage,
