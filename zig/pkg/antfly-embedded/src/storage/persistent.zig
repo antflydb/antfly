@@ -8466,6 +8466,48 @@ test "persistent index doc map names each key's current version" {
     try std.testing.expect((try cursor.first()) == null);
 }
 
+test "persistent index field withdrawals survive retries and do not erase newer copies" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var test_sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer test_sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try openVersionedTestIndex(alloc, &test_sink, path);
+    defer pi.close();
+
+    const first = try buildSimpleSegment(alloc, "a", "original");
+    defer alloc.free(first);
+    try pi.indexSegment(first);
+    const old = (try test_sink.docVersion("a")).?;
+    const second = try buildSimpleSegment(alloc, "b", "other");
+    defer alloc.free(second);
+    try pi.indexSegment(second);
+    const sibling = (try test_sink.docVersion("b")).?;
+    const record = nextTestWriteSequence();
+    const withdrawal = VersionedChange{ .key = "a", .version = DocVersion.deletion(try DocVersion.of(record, 3)) };
+    const deleted = try DocVersion.of(record, 0);
+    try pi.deleteVersionedWithWithdrawals(&.{"b"}, &.{deleted}, &.{withdrawal});
+    try t.expectEqual(withdrawal.version, (try test_sink.docVersion("a")).?);
+    try t.expectEqual(DocVersion.deletion(deleted), (try test_sink.docVersion("b")).?);
+    try t.expect(try test_sink.isDead(old));
+    try t.expect(try test_sink.isDead(sibling));
+    try t.expect(DocVersion.coversReplayCopy(withdrawal.version, try DocVersion.of(record, 3)));
+
+    const newest = try buildSimpleSegment(alloc, "a", "restored");
+    defer alloc.free(newest);
+    try pi.indexSegment(newest);
+    const live = (try test_sink.docVersion("a")).?;
+    try t.expect(live > DocVersion.order(withdrawal.version));
+    try pi.deleteVersionedWithWithdrawals(&.{}, &.{}, &.{withdrawal});
+    try t.expectEqual(live, (try test_sink.docVersion("a")).?);
+    try t.expect(!try test_sink.isDead(live));
+    const snap = pi.writer.acquireSnapshot();
+    defer snap.release();
+    try t.expectEqual(@as(u32, 1), snap.liveDocCount());
+}
+
 // A replay of a record some process already applied must not publish a
 // second copy of a published version: a merge that drops one copy prunes the
 // version from the dead set, and the other copy is live again. The replay

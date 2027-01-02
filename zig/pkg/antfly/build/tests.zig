@@ -9193,6 +9193,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "deleteById removes every live duplicate across historical segments",
             "tracked multi-segment deletion can roll back before persistence",
             "persistent index preserves deletion of repeated document versions across reopen",
+            "persistent index field withdrawals survive retries and do not erase newer copies",
         },
     });
     const run_persistent_delete_regression_tests = addFilteredTestRunArtifact(b, persistent_delete_regression_tests);

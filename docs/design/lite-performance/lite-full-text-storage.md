@@ -43,10 +43,17 @@ copy:
 
 Inline publication, replay and bounded replay chunks use the position in the
 original journal record, before index filtering, sorting or coalescing.
-Position zero is reserved for a key's delete marker. This lets replay process
-the overwrite separately from its replacement copy. A live entry for the
-same key and source sequence already covers that copy, including entries
-written with an older position assignment. A merge preserves the version.
+Position zero is reserved for a key's explicit delete marker. This lets
+replay process the overwrite separately from its replacement copy. When
+an upsert no longer projects a selected field, there is no replacement
+copy. Publish a deletion at that upsert's original nonzero position.
+The marker covers the same input on retry, even if replay splits or
+coalesces the batch. An older withdrawal cannot hide a newer copy.
+Inline publication and asynchronous replay use the same resolver.
+
+A live entry for the same key and source sequence already covers that
+copy, including entries written with an older position assignment. A merge
+preserves the version.
 A full rebuild assigns versions from the rebuild cut while indexing primary rows.
 
 Liveness is a property of the version, not of where the copy sits. A copy is
