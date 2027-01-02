@@ -214,6 +214,9 @@ test "boundary training job CUDA published full small durable resume and portabl
 // plan. Each arm runs the job at two lengths; the difference over the extra
 // microbatches is the step time without source loading and export. Arms
 // alternate and the planned run must end in the direct run's exact state.
+// Device jobs now always run on a plan (`Execution.onPlan`), so the
+// `resident_*` arm is a second planned arm; the direct numbers are recorded
+// in plan-execution.md ("Training on plans, S2 round 5").
 test "boundary training job small timing planned vs direct" {
     try built_architectures.skipUnless(.gliner);
     const source_path = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_TRAINING_TIMING_MODEL_DIR") orelse return error.SkipZigTest;
