@@ -1681,7 +1681,7 @@ def test_cluster_relay_requires_independent_proofs(tmp_path, key, fault):
         local.verify_results(path, matrix)
 
 
-def collected_ids(*selectors, directory=None):
+def _fixture_pytest(*selectors, directory=None):
     # Catch missing or renamed evidence before starting any voter. The
     # recovery CI environment does not install the E2E xdist scheduler.
     result = subprocess.run(
@@ -1689,7 +1689,6 @@ def collected_ids(*selectors, directory=None):
             sys.executable,
             "-m",
             "pytest",
-            "--collect-only",
             "-q",
             "--color=no",
             "-o",
@@ -1706,7 +1705,12 @@ def collected_ids(*selectors, directory=None):
         text=True,
     )
     assert result.returncode == 0, result.stdout
-    return sorted(line for line in result.stdout.splitlines() if ".py::" in line)
+    return result.stdout
+
+
+def collected_ids(*selectors, directory=None):
+    output = _fixture_pytest("--collect-only", *selectors, directory=directory)
+    return sorted(line for line in output.splitlines() if ".py::" in line)
 
 
 def collected_cases(module, *selectors):
@@ -1715,6 +1719,48 @@ def collected_cases(module, *selectors):
         for case in collected_ids(module, *selectors)
         if case.startswith(module + "::")
     ]
+
+
+def test_native_linux_plan_includes_local_storage_without_mount_tools(
+    tmp_path, monkeypatch
+):
+    # Use the base job's marker and real shard planner. An empty PATH keeps
+    # collection independent of a container engine, cluster CLI or disk tools.
+    ci = local.ROOT / "scripts/ci"
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(ci), str(local.E2E))))
+    monkeypatch.delenv("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES", raising=False)
+    monkeypatch.delenv("ANTFLY_E2E_SHARD_PLAN", raising=False)
+    monkeypatch.setenv("ANTFLY_E2E_DURATION_FILE", str(tmp_path / "history.json"))
+    marker = subprocess.check_output(
+        [sys.executable, ci / "zig_e2e_shard.py", "base-marker"], text=True
+    ).strip()
+    plan = tmp_path / "plan.json"
+    module = "test_local_storage_recovery.py"
+    observed = collected_cases(
+        module,
+        "-m",
+        marker,
+        "-p",
+        "zig_e2e_shard",
+        "--antfly-ci-plan-output",
+        str(plan),
+    )
+    filesystem = local.expected_cases(local.FOCUSED[local.LOCAL_STORAGE_FOCUS])
+    mounted = local.expected_cases(local.FOCUSED[local.LOCAL_VOLUME_FOCUS])
+    assert len(filesystem) == 3 and len(mounted) == 1
+    assert set(observed) == filesystem | mounted
+    assert set(observed) & local.VOLUME_ONLY_CASES == mounted
+    assignments = json.loads(plan.read_text())["assignments"]
+    assert sorted(assignments) == observed
+    assert all(shard.startswith("ordinary-") for shard in assignments.values())
+
+    # The same plan is used on hosts without any mount privileges. Even
+    # looking for the CLI must come after the explicit physical-disk opt-in.
+    (replacement,) = mounted
+    monkeypatch.setenv("ANTFLY_BIN", str(tmp_path / "missing"))
+    output = _fixture_pytest("-rs", replacement)
+    assert "1 skipped" in output and "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1" in output
 
 
 def test_server_and_focused_selectors_match_pytest_collection(monkeypatch):

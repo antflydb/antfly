@@ -30,6 +30,11 @@ python3 tools/run_bounded_zig_build.py -- build antfly libantfly \
   -Doptimize=Debug -Dlocal-inference=false -Dstrip=true -j1
 ```
 
+Run the [storage recovery drills](#local-storage-recovery-drills) directly
+on the host. The Lite, catalog and data cases need the CLI and loopback
+networking. You can omit `libantfly` from the build for these cases.
+No local container engine or Kubernetes cluster is required.
+
 For throughput and memory measurements, use `-Doptimize=ReleaseFast`
 with the same flags. Record the exact binary hashes with the results.
 
@@ -438,8 +443,9 @@ For GCP, capture the actual client, proxy, peer, GCS and Cloud KMS connections
 and restore a retained backup with the recovery identity. Verify cold reads
 with successor keys before approving retirement. Keep AWS S3, EBS and KMS
 verification tooling in this PR. AWS deployment in Colony is deferred.
-Neither local nor operator tests on kind establish provider identity, cloud inventory
-completeness or hosted recovery.
+Local process tests and Colony operator tests on kind cover different
+parts of recovery. Only a hosted drill can establish provider identity,
+cloud inventory completeness and hosted recovery.
 
 ## Format and release policy
 
@@ -21553,8 +21559,14 @@ authorize a plaintext image paired with a protected witness.
 Use the [packaged recovery tests](e2e/antfly/test_local_storage_recovery.py)
 to check database behavior on synthetic data. Both scopes need the
 multi-role `antfly` executable and the locked Zig E2E Python environment.
-Run the first scope on an ordinary local filesystem with loopback
-networking. Only the second needs mounted volumes.
+Run the first scope natively on macOS during development. The
+[Linux E2E job](../scripts/ci/zig-e2e-base-linux.sh) runs the same
+three tests against its native binary in the regular pytest shards.
+There is no need to run a Linux image on a Mac.
+
+Run these commands from the worktree root after the
+[local build](#local-encryption-builds). Only the second scope requires
+mount privileges. It creates and releases its own encrypted disks.
 
 ```sh
 uv sync --locked --project zig/e2e/antfly

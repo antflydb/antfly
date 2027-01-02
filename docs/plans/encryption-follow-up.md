@@ -113,6 +113,14 @@ The release audit checks a separate fleet on fresh disks. Only the
 physical replacement scenario needs mounts. Operator reconciliation,
 pod scheduling and PVC rebinding belong in Colony.
 
+Run the database drills directly on macOS and leave Linux compatibility
+to native CI. The [CI plan check](../../scripts/test_local_transport.py)
+collected the Lite, catalog and data tests with an empty executable
+search path. It also checked that the fourth case skips before looking
+for a CLI without explicit disk opt-in. All 22 plan, selection and
+evidence checks passed (`3491319b110f`). This verifies scheduling
+and prerequisites. It does not count as a Linux recovery result.
+
 [The updated runner](https://github.com/antflydb/antfly/commit/c1cf40207ab4bbfa428b87a6f248aaaff3d58781)
 pins 671 inputs (`91e3e795e50a`), including eight public proof fixtures
 from v0.3.12. Both Macs reproduced this inventory. The packaged release
