@@ -60,6 +60,34 @@ cache locks or worker joins. Transferred windows and units being copied are
 protected until their owner releases them. The future task never
 mutates the scanner's active request identity or progress state.
 
+## Overlap within a PDF
+
+On a fresh durable pass with a singleton reader and a recovery model, the
+collector can hold the current OCR page until the next native unit arrives.
+It flushes immediately at the byte limit or the end of the stream. The
+reader still gets one page per request. When the current result needs
+recovery, the owner checkpoints any terminal primary before dispatching
+the adjacent primary in the current document's vacated slot. The other
+slot remains available for the following document. Recovery stays on the
+owner, so one slow page cannot create a queue of outstanding crops.
+
+The page worker borrows the immutable recipe, takes its own source and
+prepared PDF leases, and renders from a separate session. It never downloads
+or scans the document again. The owner joins before using the next page,
+revalidates the same evidence and execution identity as for document
+lookahead, and drains workers on all exits. Only the owner writes checkpoints
+or publishes results. If optional work cannot start, normal processing
+continues. Replay of prior attempts, repairs, dependent page consumers,
+and wider reader batches retain their original scheduling.
+
+A render window grows scratch credit only when live allocations exceed its
+initial grant. Each request covers the measured demand or a 50% increment,
+whichever is larger, up to the existing ceiling. Concurrent render lanes
+serialize only the growth callback for their window and recheck the grant
+before charging memory. A partial grant that cannot satisfy the allocation
+ends growth for that window. Every increment is released with the window.
+This leaves room for recovery and preparation to render concurrently.
+
 Set `ANTFLY_ENRICHMENT_DOCUMENT_PREFETCH=false` on data nodes to disable this
 optimization. This leaves the ordinary single-document pipeline intact. The
 optimization does not fetch through a staging bucket or copy remote sources.
@@ -166,13 +194,14 @@ has continuation capacity.
 
 ## Reproduction and limits
 
-Run the native PDF orchestration smoke (real PDF parser/rendering, deterministic
-fake reader with a pinned revision, four independent one-page PDFs, exact-once
-first-page reuse, DPI provenance and no speculative publication):
+The native PDF integration test renders actual pages with deterministic readers.
+It checks first-page reuse across four PDFs, DPI provenance and ordered ownership.
+For pinned and unpinned readers a two-page test requires recovery of page one
+and recognition of page two to rendezvous, with exactly three calls overall.
 
 ```sh
 cd zig
-ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global" zig build pdf-ocr-integration-test -j1
+zig build pdf-ocr-integration-test antfly-producer-recovery-test -Dstrip=true
 ```
 
 Run the CUDA inference HTTP comparison against an isolated server with the pinned

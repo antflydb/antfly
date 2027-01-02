@@ -1023,9 +1023,10 @@ const RenderBatchBudget = struct {
         var current = self.live_bytes.load(.acquire);
         while (true) {
             if (bytes > self.limit() -| current) {
-                if (!self.grow()) break;
+                if (bytes > std.math.maxInt(usize) - current or !self.grow(current + bytes)) break;
+                // A peer may have consumed the grant while we grew the limit.
                 current = self.live_bytes.load(.acquire);
-                if (bytes > self.limit() -| current) break;
+                continue;
             }
             if (self.live_bytes.cmpxchgWeak(current, current + bytes, .acq_rel, .acquire)) |observed| {
                 current = observed;
@@ -1041,16 +1042,34 @@ const RenderBatchBudget = struct {
         return self.max_live_bytes + self.extra_bytes.load(.acquire);
     }
 
-    fn grow(self: *@This()) bool {
+    fn grow(self: *@This(), required: usize) bool {
         const growth = self.growth orelse return false;
-        if (self.growth_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
-            const granted = @min(growth.max_bytes, growth.grow_fn(growth.context));
-            self.extra_bytes.store(granted -| self.max_live_bytes, .release);
-            self.growth_state.store(2, .release);
-        } else {
-            while (self.growth_state.load(.acquire) == 1) std.atomic.spinLoopHint();
+        if (required > growth.max_bytes) return false;
+        // Only a high-water miss enters here. Recheck after acquiring the
+        // callback so concurrent lanes never reserve the same delta twice.
+        while (true) {
+            if (required <= self.limit()) return true;
+            if (self.growth_state.cmpxchgStrong(0, 1, .acq_rel, .acquire)) |state| {
+                if (state == 2) return required <= self.limit();
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            const current = self.limit();
+            if (required <= current) {
+                self.growth_state.store(0, .release);
+                return true;
+            }
+            const grant = if (growth.grow_to_fn) |request|
+                request(growth.context, required)
+            else
+                growth.grow_fn(growth.context);
+            const granted = std.math.clamp(grant, current, growth.max_bytes);
+            self.extra_bytes.store(granted - self.max_live_bytes, .release);
+            // A partial or denied grant must not spin or flood admission.
+            const finished = growth.grow_to_fn == null or granted < required or granted == growth.max_bytes;
+            self.growth_state.store(if (finished) 2 else 0, .release);
+            return granted >= required;
         }
-        return self.extra_bytes.load(.acquire) > 0;
     }
 
     fn release(self: *@This(), bytes: usize) void {
@@ -1081,6 +1100,35 @@ test "render scratch growth is admitted once and obeys its hard ceiling" {
         budget.release(if (grew) 65 else 64);
         try std.testing.expectEqual(@as(usize, 0), budget.live_bytes.load(.acquire));
     }
+}
+
+test "render scratch growth follows live demand across allocations and respects partial grants" {
+    const Grow = struct {
+        calls: usize = 0,
+        fn legacy(_: *anyopaque) usize {
+            unreachable;
+        }
+        fn request(context: *anyopaque, required: usize) usize {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            return @min(required, 120);
+        }
+    };
+    var growth: Grow = .{};
+    var budget = RenderBatchBudget{ .max_live_bytes = 64, .growth = .{ .context = &growth, .max_bytes = 128, .grow_fn = Grow.legacy, .grow_to_fn = Grow.request } };
+    try std.testing.expect(budget.reserve(70));
+    try std.testing.expectEqual(@as(usize, 70), budget.limit());
+    try std.testing.expect(budget.reserve(30));
+    budget.release(20);
+    try std.testing.expect(budget.reserve(20));
+    try std.testing.expectEqual(@as(usize, 2), growth.calls);
+    try std.testing.expect(!budget.reserve(29));
+    try std.testing.expect(!budget.reserve(25));
+    try std.testing.expect(!budget.reserve(25));
+    try std.testing.expectEqual(@as(usize, 3), growth.calls);
+    try std.testing.expect(budget.reserve(20));
+    try std.testing.expectEqual(@as(usize, 120), budget.limit());
+    budget.release(120);
 }
 
 const RenderWorkerBudgetAllocator = struct {
