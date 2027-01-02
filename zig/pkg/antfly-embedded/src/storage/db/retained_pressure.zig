@@ -285,6 +285,42 @@ fn probe(db: anytype, text: []const u8, q: Query, request_alloc: Allocator) !boo
     return matched;
 }
 
+/// Only the read-only benchmark uses this extra owner. Open the sibling
+/// vector snapshot once, with the foreground manager borrowed until join.
+/// Cgroup I/O now includes both owners, never attribute it just to the query.
+const PeerOpen = struct {
+    path: []const u8,
+    manager: *Manager,
+    progress: std.atomic.Value(usize) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+    failure: ?anyerror = null,
+    elapsed: u64 = 0,
+    shards: usize = 0,
+
+    fn run(self: *PeerOpen) void {
+        defer self.done.store(true, .release);
+        self.check() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn check(self: *PeerOpen) !void {
+        const native = @import("../vector_block_store.zig");
+        const a = platform.allocator.processAllocator(std.heap.page_allocator);
+        var disk = try @import("../lsm_backend/mod.zig").NativeStorage.init(a, .threaded);
+        defer disk.deinit();
+        var control = native.OpenControl.recovery(self.manager, .fromAtomic(&self.stop));
+        control.progress = &self.progress;
+        const start = now();
+        var opened = try native.Store.openForAdmission(a, disk.storage(), self.path, .{}, true, null, control);
+        defer opened.deinit();
+        self.elapsed = now() -| start;
+        self.shards = opened.store.manifest_segments.len;
+        if (self.shards == 0 or self.progress.load(.acquire) != self.shards) return error.IncompletePeerValidation;
+    }
+};
+
 pub fn run(comptime DB: type, path: []const u8) !void {
     const a = platform.allocator.processAllocator(std.heap.page_allocator);
     var inputs = std.heap.ArenaAllocator.init(a);
@@ -368,6 +404,21 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     if (requested != null) sampleBacking(domain, &slabs, ledger, .opened, 0);
     std.debug.print("retained_open {d}\n", .{open_ns});
     try fence();
+    var peer: PeerOpen = undefined;
+    var initial: usize = 0;
+    var worker: ?std.Thread = null;
+    defer if (worker) |thread| {
+        peer.stop.store(true, .release);
+        thread.join();
+    };
+    if (platform.env.getenv("ANTFLY_BENCH_RETAINED_PEER_OPEN")) |dir| {
+        if (dir.len == 0 or manager == null or requested != null or tracking) return error.InvalidPeerOpen;
+        peer = .{ .path = dir, .manager = manager.? };
+        worker = try std.Thread.spawn(.{}, PeerOpen.run, .{&peer});
+        while (peer.progress.load(.acquire) == 0 and !peer.done.load(.acquire))
+            platform.time.sleepNs(std.time.ns_per_ms);
+        initial = peer.progress.load(.acquire);
+    }
     var changed: usize = 0;
     for (0..passes) |pass| {
         for (0..count) |i| {
@@ -382,6 +433,18 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             if (stride != 0 and ((i + 1) % stride == 0 or i + 1 == count))
                 observe(db, ledger, pass * count + i + 1);
             try fence();
+        }
+        if (worker) |thread| {
+            const concurrent = peer.progress.load(.acquire);
+            thread.join();
+            worker = null;
+            if (peer.failure) |err| return err;
+            std.debug.print("retained_peer {f}\n", .{std.json.fmt(.{
+                .validated_before_pass = initial,
+                .validated_during_pass = concurrent - initial,
+                .shards = peer.shards,
+                .open_ns = peer.elapsed,
+            }, .{})});
         }
     }
     if (changed != 0) return error.ArchivedOrderingMismatch;

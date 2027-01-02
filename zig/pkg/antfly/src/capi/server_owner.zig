@@ -7366,6 +7366,16 @@ fn storageOwnerOpenImpl(
             // catalog descriptor. Keep exact restore bootstrap failures strict.
             if (err == error.SchemaVersionRegression and restore_bootstrap == null)
                 return storageOwnerStatusFromError(error.StorageBusy);
+            // Stopping the process intentionally cancels unpublished owners.
+            // Preserve the cancellation status and report unrelated failures.
+            if ((err == error.Canceled or err == error.Cancelled) and open_options.primary_open_observer != null) {
+                if (open_options.resource_manager) |manager| {
+                    if (manager.physical_maintenance_stopping.load(.acquire)) {
+                        std.log.debug("storage owner open canceled during shutdown", .{});
+                        return storageOwnerStatusFromError(err);
+                    }
+                }
+            }
             std.log.err("storage owner open failed table={s} group_id={} err={s}", .{
                 table_name, request.group_id, @errorName(err),
             });

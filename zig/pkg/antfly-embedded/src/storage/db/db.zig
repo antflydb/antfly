@@ -6267,6 +6267,7 @@ pub const DB = struct {
         // Restore, Raft apply and an existing writer's checkpoint handoff
         // do not use this observer and keep their own durability fences.
         if (primary_observer != null) {
+            source_policy.recovery_manager = self.core.index_manager.resource_manager;
             if (self.core.index_manager.resource_manager) |manager|
                 source_policy.cancellation = .fromAtomic(&manager.physical_maintenance_stopping);
         }
