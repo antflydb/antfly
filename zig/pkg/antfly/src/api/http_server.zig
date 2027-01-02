@@ -34418,6 +34418,10 @@ test "staged restore worker rejects distributed document migration before reserv
     }
 }
 
+test "operation qualification restores released documents through standalone and distributed staging" {
+    try @import("restore_worker_fixture.zig").runReleasedBackup(RestoreWorkerTestDriver);
+}
+
 test "staged restore worker measures bounded LSM native and portable work" {
     for ([_]bool{ false, true }) |portable| {
         try @import("restore_worker_fixture.zig").runWithPolicy(RestoreWorkerTestDriver, false, null, null, .{ .portable = portable, .benchmark_rows = 256 });

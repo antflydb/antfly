@@ -62,15 +62,23 @@ pub const Reduction = extern struct {
     fuse: bool,
     counts: bool,
     count_only: bool,
+    routed: bool = false,
+    relation: bool = false,
+    units: bool = false,
     read: *const fn (*anyopaque, usize, *ShardBudget) callconv(.c) bool,
 };
 pub const Merge = enum(u8) { page, fusion, counts, numeric_count, failed, invalid };
+/// Which domain to fold, and which stage owns the visible window. Numeric
+/// folds score the original page, while fusion already produces a page and
+/// a separate complete domain. All other folds page after aggregation.
+pub const Fold = enum(u8) { none, numeric, local_rows, local_units, captured, fused };
+pub const Window = extern struct { offset: u32, limit: u32 };
 pub const Plan = extern struct {
-    offset: u32,
-    limit: u32,
+    merge: Window,
+    page: Window,
     total: u32,
-    numeric: bool,
+    fold: Fold,
 };
 pub const Reduce = *const fn (*const Reduction, *Plan) callconv(.c) Merge;
-pub const reduce_symbol = "antfly_query_reduce_v1";
+pub const reduce_symbol = "antfly_query_reduce_v2";
 pub const reduce = @extern(Reduce, .{ .name = reduce_symbol, .visibility = .hidden });

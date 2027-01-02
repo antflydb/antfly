@@ -314,6 +314,55 @@ fn lazy() void { _ = @import("local.zig"); }
             ["stub.zig", "remote"],
         )
 
+    def test_conditional_optional_return_type_keeps_body_and_unknown_flags(self):
+        source = (
+            'fn client() if (build_options.enable_pjrt) ?@import("pjrt").pjrt.Client '
+            'else void { _ = @import("local.zig"); }'
+        )
+        for options, expected in (
+            ({"enable_pjrt": False}, ["local.zig"]),
+            ({"enable_pjrt": True}, ["pjrt", "local.zig"]),
+            ({}, ["pjrt", "local.zig"]),
+        ):
+            self.assertEqual(
+                production_imports(
+                    source,
+                    include_named=True,
+                    target_os="freestanding",
+                    options=options,
+                ),
+                expected,
+            )
+
+    def test_direct_import_option_guard_preserves_unknown_and_enabled_paths(self):
+        source = (
+            'fn load() void { if (comptime !@import("build_options").enable_pjrt) return; '
+            '_ = @import("pjrt"); }'
+        )
+        for opts, expected in (
+            ({}, True),
+            ({"enable_pjrt": True}, True),
+            ({"enable_pjrt": False}, False),
+        ):
+            self.assertEqual(
+                "pjrt" in production_imports(source, include_named=True, options=opts),
+                expected,
+            )
+
+    def test_guards_in_comments_and_other_modules_do_not_hide_imports(self):
+        for guard in (
+            '// if (!@import("build_options").enable_pjrt) return;\n',
+            'if (!@import("other_options").enable_pjrt) return;',
+            'if (!build_options.enable_pjrt) return use(";", @import("pjrt"));',
+        ):
+            source = "fn load() void { " + guard + ' _ = @import("pjrt"); }'
+            self.assertIn(
+                "pjrt",
+                production_imports(
+                    source, include_named=True, options={"enable_pjrt": False}
+                ),
+            )
+
     def test_disabled_backend_guard_excludes_only_its_function(self):
         source = (
             "fn disabled() void { if (comptime !build_options.enable_pjrt) return error.Unavailable; "

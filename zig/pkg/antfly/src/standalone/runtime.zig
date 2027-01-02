@@ -21493,6 +21493,41 @@ test "standalone cdc review rejects replication sources with scoped HA ownership
     try std.testing.expectError(error.HACatalogReplicationSourcesUnsupported, LocalStandaloneMetadata.createTable(&metadata, a, "tickets", .{ .replication_sources_json = sources }));
 }
 
+/// Mount the same local metadata and data server as the transaction tests.
+pub fn withOperationSql(alloc: std.mem.Allocator, runner: anytype) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/standalone-sql-prepared", .{tmp.sub_path});
+    defer alloc.free(root);
+    const catalog_path = try std.fmt.allocPrint(alloc, "{s}/catalog.json", .{root});
+    defer alloc.free(catalog_path);
+    const sessions_path = try std.fmt.allocPrint(alloc, "{s}/sql-sessions", .{root});
+    defer alloc.free(sessions_path);
+    {
+        var backend = try antfly.db.background_runtime.BackendRuntimeHandle.init(alloc, .{});
+        defer backend.deinit();
+        var metadata = try LocalStandaloneMetadata.init(alloc, 1, 1, "http://localhost", root, catalog_path, backend.ptr(), null, .local);
+        defer metadata.deinit();
+        var server = antfly.data.runtime.DataServer.initFromLocalMetadataSources(alloc, .{
+            .replica_root_dir = root,
+            .replica_catalog_path = catalog_path,
+            .backend_runtime = backend.ptr(),
+            .store_registration = .{ .node_id = 1, .store_id = 1, .api_url = "http://localhost", .role = "data" },
+            .api_server_cfg = .{ .deployment_mode = .standalone, .session_store_path = sessions_path },
+        }, metadata.catalogSource(), metadata.statusSource());
+        defer server.deinit();
+        if (comptime !control_only_storage_sources) server.write_source.write_cache = &server.provisioned_storage.write_cache;
+        metadata.data_server = &server;
+        metadata.local_schema_progress_provider = localSchemaProgressProvider(&server);
+        metadata.attachRestoreRetirementOwnership();
+        try activateStandaloneNativeFixture(&metadata);
+        try server.initApiServer();
+        try awaitStandaloneRelationFixture(&metadata, &server);
+        const api = &server.http_server.?;
+        try runner.run(api);
+    }
+}
+
 test "standalone SQL prepared transactions preserve node-zero ownership and row decisions across cold reopen" {
     const alloc = std.testing.allocator;
     const SQLResponse = @import("antfly_metadata_openapi").types.SQLResponse;

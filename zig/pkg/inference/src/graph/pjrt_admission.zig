@@ -19,15 +19,7 @@ const compiled_artifact = @import("../compiled_artifact.zig");
 const model_manager_mod = @import("../server/model_manager.zig");
 const runtime = @import("../runtime/root.zig");
 
-pub const Context = struct {
-    allocator: std.mem.Allocator,
-    manager: *model_manager_mod.ModelManager,
-    policy: ?model_manager_mod.ModelLoadPolicy = null,
-    decode_steps_limit: ?usize = null,
-    /// Reserve independent execution envelopes before fixing the CUDA pool.
-    /// Runtime creation borrows one slot until that runtime releases its KV.
-    runtime_capacity: usize = 1,
-};
+pub const Context = @import("pjrt_admission_context.zig").Context;
 
 fn artifactShapeBytes(shape: []const i64, element_bytes: usize) !usize {
     var bytes = element_bytes;

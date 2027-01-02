@@ -58,6 +58,7 @@ const Fixture = struct {
     write_gate: ?db.ReplicationWriteGate = null,
     mirror: ?db.ReplicationAsyncEffectMirror = null,
     owner_count: usize = 3,
+    single_table: ?[]const u8 = null,
     population_mode: bool = false,
     population_names: [3][]const u8 = @splat(""),
     node_config: ?*const @import("antfly_local_sources").common_config.Config = null,
@@ -321,6 +322,7 @@ const Fixture = struct {
         return null;
     }
     fn tableIndex(self: *Fixture, name: []const u8) !usize {
+        if (self.single_table) |table| return if (std.mem.eql(u8, table, name)) 0 else error.TableNotFound;
         if (self.population_mode) {
             for (self.population_names, 0..) |stored, i| if (std.mem.eql(u8, stored, name)) return i;
             if (!std.mem.startsWith(u8, name, "table:")) return error.TableNotFound;
@@ -900,7 +902,7 @@ pub fn runWithPersistence(comptime Driver: type, invalid_child: bool, override: 
     return runWithPolicy(Driver, invalid_child, override, persistence, .{});
 }
 
-pub const Policy = struct { failover_safe: bool = false, guard: ?http.RestoreExecutionGuard = null, gate: ?db.ReplicationWriteGate = null, mirror: ?db.ReplicationAsyncEffectMirror = null, term: u64 = 1, portable: bool = false, restart_after_commit: bool = false, table_restore: bool = false, migration: bool = false, generated: bool = false, remote_owner: bool = false, benchmark_rows: usize = 1, benchmark_deadline_ms: u32 = 30_000, validation_route_gaps: usize = 0, validation_refusals: usize = 0, remove_connection_after_publication: bool = false };
+pub const Policy = struct { failover_safe: bool = false, guard: ?http.RestoreExecutionGuard = null, gate: ?db.ReplicationWriteGate = null, mirror: ?db.ReplicationAsyncEffectMirror = null, term: u64 = 1, portable: bool = false, released_docs: bool = false, restart_after_commit: bool = false, table_restore: bool = false, migration: bool = false, generated: bool = false, remote_owner: bool = false, benchmark_rows: usize = 1, benchmark_deadline_ms: u32 = 30_000, validation_route_gaps: usize = 0, validation_refusals: usize = 0, remove_connection_after_publication: bool = false };
 
 fn generatedSchema(alloc: std.mem.Allocator, input: []const u8, default_base: []const u8) ![]const u8 {
     var schema = try std.json.parseFromSlice(std.json.Value, alloc, input, .{});
@@ -1013,6 +1015,16 @@ fn publishSourceChildSchema(alloc: std.mem.Allocator, parent: *db.DB, source: *d
     try std.testing.expect((try source.relationalTopologyStatus()).fence == null);
 }
 pub fn runStandaloneMigration(comptime Driver: type, portable: bool) !void {
+    return runStandalone(Driver, .{ .portable = portable, .migration = true, .restart_after_commit = true });
+}
+
+pub fn runReleasedBackup(comptime Driver: type) !void {
+    const policy: Policy = .{ .portable = true, .released_docs = true };
+    try runStandalone(Driver, policy);
+    try runWithPolicy(Driver, false, null, null, policy);
+}
+
+fn runStandalone(comptime Driver: type, policy: Policy) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1024,7 +1036,7 @@ pub fn runStandaloneMigration(comptime Driver: type, portable: bool) !void {
     defer runtime.deinit();
     var catalog = try @import("../standalone/runtime.zig").DirectWriterTestCatalog.init(alloc, root, path, runtime.ptr());
     defer catalog.deinit();
-    try runWithPolicy(Driver, false, catalog.status(), null, .{ .portable = portable, .migration = true, .restart_after_commit = true });
+    try runWithPolicy(Driver, false, catalog.status(), null, policy);
 }
 
 pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http.StatusSource, persistence: ?restore_jobs.ReplicatedPersistence, policy: Policy) !void {
@@ -1047,7 +1059,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     var raft = raft_engine.core.MemoryStorage.init(alloc);
     defer raft.deinit();
     var svc: metadata_service.MetadataService = undefined;
-    var fixture: Fixture = .{ .alloc = alloc, .raft = &raft, .runtime = &runtime, .non_raft = override != null, .write_gate = policy.gate, .mirror = policy.mirror, .restart_after_commit = policy.restart_after_commit, .owner_count = if (policy.table_restore) 1 else 3, .validation_route_gaps = policy.validation_route_gaps, .validation_refusals = policy.validation_refusals, .publication_reply_gap = .init(policy.remove_connection_after_publication) };
+    var fixture: Fixture = .{ .alloc = alloc, .raft = &raft, .runtime = &runtime, .non_raft = override != null, .write_gate = policy.gate, .mirror = policy.mirror, .restart_after_commit = policy.restart_after_commit, .single_table = if (policy.released_docs) "docs" else null, .owner_count = if (policy.table_restore or policy.released_docs) 1 else 3, .validation_route_gaps = policy.validation_route_gaps, .validation_refusals = policy.validation_refusals, .publication_reply_gap = .init(policy.remove_connection_after_publication) };
     var opened: usize = 0;
     defer for (fixture.dbs[0..opened], 0..) |target, i| {
         if (fixture.target_open[i]) target.close();
@@ -1092,109 +1104,144 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     }
     const location = try std.fmt.allocPrint(a, "file://{s}", .{root});
     const incarnation = (try source.status()).metadata_incarnation orelse return error.MetadataIncarnationUnavailable;
-    const admitted = try server.restore_job_store.start(a, .{ .expected_incarnation = incarnation, .scope = if (policy.table_restore) .table else .cluster, .source_kind = .cluster_cohort, .table_name = if (policy.table_restore) "parent" else null, .backup_id = "daily", .location = location, .connection = "test-backups", .idempotency_namespace = "restore-worker-mixed", .table_names = if (policy.table_restore) null else &.{ "parent", "child", "docs" } });
+    const admitted = try server.restore_job_store.start(a, .{ .expected_incarnation = incarnation, .scope = if (policy.table_restore) .table else .cluster, .source_kind = .cluster_cohort, .table_name = if (policy.table_restore) "parent" else null, .backup_id = "daily", .location = location, .connection = "test-backups", .idempotency_namespace = "restore-worker-mixed", .table_names = if (policy.table_restore) null else if (policy.released_docs) &.{"docs"} else &.{ "parent", "child", "docs" } });
     const queued = try std.json.parseFromSlice(restore_jobs.JobState, a, admitted, .{});
     const running = (try server.restore_job_store.begin(a, queued.value.job_id)).?;
     const worker = try std.json.parseFromSlice(restore_jobs.JobState, a, running, .{});
     _ = try server.restore_job_store.ensureStagingAttempt(a, worker.value.job_id, worker.value.attempt_id);
     const plan_id = try stages.idForAttempt(worker.value.job_id, worker.value.attempt_id);
-    const plain_schema = "{\"version\":1,\"storage_mode\":\"relational\",\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}}";
-    const parent_schema = "{\"version\":2,\"storage_mode\":\"relational\",\"default_type\":\"row\",\"unique_constraints\":[{\"name\":\"pk\",\"columns\":[\"id\"]}],\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}}";
-    const child_schema = "{\"version\":2,\"storage_mode\":\"relational\",\"default_type\":\"row\",\"foreign_keys\":[{\"name\":\"parent_fk\",\"child_columns\":[\"id\"],\"parent_table\":\"parent\",\"parent_columns\":[\"id\"]}],\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}}";
-    const previous_doc_schema = "{\"version\":0,\"default_type\":\"doc\",\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"x-antfly-types\":[\"text\"]}}}}}}";
-    const active_doc_schema = "{\"version\":1,\"default_type\":\"doc\",\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"x-antfly-types\":[\"keyword\"]}}}}}}";
     var manifests: [3]backups.TableBackupManifest = undefined;
-    var owners: [3]cohort.Owner = undefined;
-    var proofs: [3]cohort.TableProof = undefined;
-    var seals: [3]cohort.SealReceipt = undefined;
-    var originals: [3]db.DB = undefined;
-    var originals_open: usize = 0;
-    defer for (originals[0..originals_open]) |*original| original.close();
-    var namespaces: [3]@import("antfly_local_sources").storage_db_doc_identity.Namespace = undefined;
-    var schemas: [3][]const u8 = undefined;
-    for ([_][]const u8{ "parent", "child", "docs" }, 0..) |_, i| {
-        const namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace = .{ .table_id = 10 + i, .shard_id = 20 + i, .range_id = 20 + i };
-        const path = try std.fmt.allocPrint(a, "{s}/source-{d}", .{ root, i });
-        originals[i] = try db.DB.open(alloc, path, .{ .backend_runtime = &runtime, .identity_namespace = namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
-        originals_open += 1;
-        const original = &originals[i];
-        namespaces[i] = namespace;
-        try original.setSchemaJson(alloc, if (i == 2) (if (policy.migration) previous_doc_schema else "{}") else if (policy.generated) try generatedSchema(a, plain_schema, "0") else plain_schema);
-        const input = try a.alloc(db.types.BatchWrite, policy.benchmark_rows);
-        for (input, 0..) |*row, ordinal| row.* = .{ .key = if (ordinal == 0) "row" else try std.fmt.allocPrint(a, "row-{d:0>8}", .{ordinal}), .value = if (policy.migration and i == 2) "{\"id\":1,\"name\":\"Old Mapping\"}" else try std.fmt.allocPrint(a, "{{\"id\":{d}}}", .{ordinal + (if (invalid_child and i == 1) @as(usize, 2) else 1)}) };
-        if (policy.generated and i < 2) for (input, 0..) |*row, ordinal| {
-            row.value = if (ordinal == 0 and !(invalid_child and i == 1)) "{}" else try std.fmt.allocPrint(a, "{{\"base\":{d}}}", .{ordinal + @intFromBool(invalid_child and i == 1)});
-        };
-        try original.batch(.{ .timestamp_ns = 123, .writes = input });
-        const base_schema = switch (i) {
-            0 => parent_schema,
-            1 => child_schema,
-            else => if (policy.migration) active_doc_schema else "{}",
-        };
-        const schema = if (policy.generated and i < 2) try generatedSchema(a, base_schema, "7") else base_schema;
-        schemas[i] = schema;
-        if (i != 1) try original.setSchemaJson(alloc, schema);
-    }
-    if (policy.table_restore) {
-        // This request intentionally selects only the parent table. A source
-        // parent with an accepted external child generation would require a
-        // dependency-complete multi-table restore, so keep this one-table
-        // fixture independent instead of bypassing Plan validation.
-        schemas[1] = if (policy.generated) try generatedSchema(a, plain_schema, "0") else plain_schema;
-    } else {
-        // The child source is published only after its parent owner durably
-        // accepts the exact FK generation. Snapshot seals then see one
-        // coherent source cohort, including the parent admission record.
-        try publishSourceChildSchema(alloc, &originals[0], &originals[1], schemas[1], namespaces[1]);
-    }
-    for ([_][]const u8{ "parent", "child", "docs" }, 0..) |name, i| {
-        const original = &originals[i];
-        const namespace = namespaces[i];
-        const schema = schemas[i];
-        const identity = try original.relationalTopologyIdentity();
-        const fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence = .{ .transition_id = 700, .attempt = 1, .owner_group_id = namespace.shard_id, .peer_group_id = namespace.shard_id, .admission_epoch = identity.next_epoch, .role = .backup_snapshot, .namespace = namespace, .catalog_digest = identity.catalog_digest };
-        try original.applyRelationalTopologyControl(.{ .fence = fence, .action = .begin }, null);
-        const seal = try original.sealBackupCohort("cohort", fence, .none);
-        try original.applyRelationalTopologyControl(.{ .fence = fence, .action = .release }, null);
-        const format: backups.BackupFormat = if (policy.portable) .portable else .native;
-        const relative = if (policy.portable) try std.fmt.allocPrint(a, "source-{d}.afb", .{i}) else try std.fmt.allocPrint(a, "source-{d}.snapshots/snapshot", .{i});
-        const artifact_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, relative });
-        var source_summary: ?[]portable_backup.SourceGenerationAdmissionSummaryEntry = null;
-        if (policy.portable) {
-            var file = try std.Io.Dir.cwd().createFile(std.testing.io, artifact_path, .{});
-            defer file.close(std.testing.io);
-            var buffer: [65536]u8 = undefined;
-            var writer = file.writer(std.testing.io, &buffer);
-            try original.exportBackupCohortPortable(seal, &writer.interface, .{ .source_generation_summary_output = .{ .alloc = a, .output = &source_summary } }, .none);
-            try writer.end();
-            try file.sync(std.testing.io);
-        } else _ = try original.exportBackupCohort(seal, "snapshot", .none);
-        const integrity = try backups.artifactIntegrityAlloc(a, std.testing.io, format, artifact_path);
-        const inventory = if (!policy.portable) try backups.nativeGenerationManifestIntegrityAllocWithCancellation(a, std.testing.io, artifact_path, .none) else null;
-        // This descriptor came from the same pinned read transaction as the
-        // AFB blocks, even though the live source resumed after its seal.
-        const accepted_summary: []const portable_backup.SourceGenerationAdmissionSummaryEntry = if (policy.portable) source_summary orelse return error.BackupIntegrityFailure else &.{};
-        const accepted_digest: ?[32]u8 = if (policy.portable) try portable_backup.sourceGenerationAdmissionSummaryDigest(namespace, accepted_summary) else null;
-        const table: tables.TableRecord = .{ .table_id = namespace.table_id, .name = name, .schema_json = schema, .read_schema_json = if (policy.migration and i == 2) previous_doc_schema else "", .indexes_json = if (policy.migration and i == 2) "{\"full_text_index_v0\":{\"type\":\"full_text\"},\"full_text_index_v1\":{\"type\":\"full_text\"}}" else "{}" };
-        manifests[i] = try backups.createManifest(a, "daily", format, &table, &.{.{ .group_id = namespace.shard_id, .range_id = namespace.range_id, .doc_identity_shard_id = namespace.shard_id, .doc_identity_range_id = namespace.range_id, .start_key = "", .snapshot_path = relative, .artifact_size_bytes = integrity.size_bytes, .artifact_sha256 = integrity.sha256, .native_manifest_size_bytes = if (inventory) |v| v.size_bytes else 0, .native_manifest_sha256 = if (inventory) |v| v.sha256 else "", .accepted_generation_summary = accepted_summary, .accepted_generation_summary_digest = accepted_digest }});
-        owners[i] = .{ .table_name = name, .range_start = "", .range_end = "", .fence = fence, .artifact_id = "snapshot", .capture_node_id = 1 };
-        proofs[i] = .{ .table_id = namespace.table_id, .name = name, .definition = @splat(1), .manifest_definition = cohort.manifestDefinition(name, table.description, schema, table.read_schema_json, table.indexes_json, table.replication_sources_json) };
-        seals[i] = .{ .handle = seal, .source_node_id = 1 };
-    }
-    const proof: cohort.Job = .{ .id = 700, .revision = 20, .attempt_id = "fixture", .backup_id = "daily", .location = location, .connection = "test-backups", .artifact_format = if (policy.portable) .portable else .native, .tables = &proofs, .state = .{ .phase = .publishing, .metadata_digest = @splat(4), .owners = &owners }, .seals = &seals };
     var sources: [3]driver.SourceTable = undefined;
-    std.mem.sort(cohort.Owner, &owners, {}, struct {
-        fn less(_: void, lhs: cohort.Owner, rhs: cohort.Owner) bool {
-            return std.mem.lessThan(u8, lhs.table_name, rhs.table_name);
+    const aggregate: backups.ClusterBackupManifest = if (policy.released_docs) released: {
+        // The released artifact predates cohort seals. Exercise the same
+        // independent repository path used for historical cluster manifests.
+        const prefix = "pkg/antfly-embedded/src/storage/testdata/v02-server/";
+        const schema = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, prefix ++ "schema.json", a, .limited(16 * 1024));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, prefix ++ "portable.afb", a, .limited(64 * 1024));
+        const artifact = try std.fmt.allocPrint(a, "{s}/docs.afb", .{root});
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = artifact, .data = bytes });
+        const integrity = try backups.artifactIntegrityAlloc(a, std.testing.io, .portable, artifact);
+        try std.testing.expectEqualStrings("0ad23cc649f9c4be700f109d43a7428c8407541cf6d9e5746373ce30a33a3eea", integrity.sha256);
+        // IDs in the released doc_identity_batch, key 03 ff 00. The
+        // repository verifier checks all three against the AFB before import.
+        const group = 0x3c6295b055693e76;
+        const table: tables.TableRecord = .{
+            .table_id = 0xfcbe982a19ad5897,
+            .name = "docs",
+            .schema_json = schema,
+            .indexes_json =
+            \\{"full_text_index_v0":{"type":"full_text"},"dense":{"type":"embeddings","external":true,"dimension":3},"links":{"type":"graph","edge_types":[{"name":"knows"}]}}
+            ,
+        };
+        manifests[0] = try backups.createManifest(a, "daily", .portable, &table, &.{.{
+            .group_id = group,
+            .range_id = group,
+            .doc_identity_shard_id = group,
+            .doc_identity_range_id = group,
+            .start_key = "",
+            .snapshot_path = "docs.afb",
+            .artifact_size_bytes = integrity.size_bytes,
+            .artifact_sha256 = integrity.sha256,
+        }});
+        sources[0] = try driver.repositorySource(a, &manifests[0]);
+        break :released .{ .backup_id = "daily", .timestamp = "2026-01-01T00:00:00Z", .location = location, .antfly_version = "0.2.5", .expected_table_count = 1, .completed_table_count = 1, .tables = &.{.{ .name = "docs", .table_backup_id = "daily" }} };
+    } else current: {
+        const plain_schema = "{\"version\":1,\"storage_mode\":\"relational\",\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}}";
+        const parent_schema = "{\"version\":2,\"storage_mode\":\"relational\",\"default_type\":\"row\",\"unique_constraints\":[{\"name\":\"pk\",\"columns\":[\"id\"]}],\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}}";
+        const child_schema = "{\"version\":2,\"storage_mode\":\"relational\",\"default_type\":\"row\",\"foreign_keys\":[{\"name\":\"parent_fk\",\"child_columns\":[\"id\"],\"parent_table\":\"parent\",\"parent_columns\":[\"id\"]}],\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}}";
+        const previous_doc_schema = "{\"version\":0,\"default_type\":\"doc\",\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"x-antfly-types\":[\"text\"]}}}}}}";
+        const active_doc_schema = "{\"version\":1,\"default_type\":\"doc\",\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"x-antfly-types\":[\"keyword\"]}}}}}}";
+        var owners: [3]cohort.Owner = undefined;
+        var proofs: [3]cohort.TableProof = undefined;
+        var seals: [3]cohort.SealReceipt = undefined;
+        var originals: [3]db.DB = undefined;
+        var originals_open: usize = 0;
+        defer for (originals[0..originals_open]) |*original| original.close();
+        var namespaces: [3]@import("antfly_local_sources").storage_db_doc_identity.Namespace = undefined;
+        var schemas: [3][]const u8 = undefined;
+        for ([_][]const u8{ "parent", "child", "docs" }, 0..) |_, i| {
+            const namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace = .{ .table_id = 10 + i, .shard_id = 20 + i, .range_id = 20 + i };
+            const path = try std.fmt.allocPrint(a, "{s}/source-{d}", .{ root, i });
+            originals[i] = try db.DB.open(alloc, path, .{ .backend_runtime = &runtime, .identity_namespace = namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
+            originals_open += 1;
+            const original = &originals[i];
+            namespaces[i] = namespace;
+            try original.setSchemaJson(alloc, if (i == 2) (if (policy.migration) previous_doc_schema else "{}") else if (policy.generated) try generatedSchema(a, plain_schema, "0") else plain_schema);
+            const input = try a.alloc(db.types.BatchWrite, policy.benchmark_rows);
+            for (input, 0..) |*row, ordinal| row.* = .{ .key = if (ordinal == 0) "row" else try std.fmt.allocPrint(a, "row-{d:0>8}", .{ordinal}), .value = if (policy.migration and i == 2) "{\"id\":1,\"name\":\"Old Mapping\"}" else try std.fmt.allocPrint(a, "{{\"id\":{d}}}", .{ordinal + (if (invalid_child and i == 1) @as(usize, 2) else 1)}) };
+            if (policy.generated and i < 2) for (input, 0..) |*row, ordinal| {
+                row.value = if (ordinal == 0 and !(invalid_child and i == 1)) "{}" else try std.fmt.allocPrint(a, "{{\"base\":{d}}}", .{ordinal + @intFromBool(invalid_child and i == 1)});
+            };
+            try original.batch(.{ .timestamp_ns = 123, .writes = input });
+            const base_schema = switch (i) {
+                0 => parent_schema,
+                1 => child_schema,
+                else => if (policy.migration) active_doc_schema else "{}",
+            };
+            const schema = if (policy.generated and i < 2) try generatedSchema(a, base_schema, "7") else base_schema;
+            schemas[i] = schema;
+            if (i != 1) try original.setSchemaJson(alloc, schema);
         }
-    }.less);
-    std.mem.sort(cohort.TableProof, &proofs, {}, struct {
-        fn less(_: void, lhs: cohort.TableProof, rhs: cohort.TableProof) bool {
-            return std.mem.lessThan(u8, lhs.name, rhs.name);
+        if (policy.table_restore) {
+            // This request intentionally selects only the parent table. A source
+            // parent with an accepted external child generation would require a
+            // dependency-complete multi-table restore, so keep this one-table
+            // fixture independent instead of bypassing Plan validation.
+            schemas[1] = if (policy.generated) try generatedSchema(a, plain_schema, "0") else plain_schema;
+        } else {
+            // The child source is published only after its parent owner durably
+            // accepts the exact FK generation. Snapshot seals then see one
+            // coherent source cohort, including the parent admission record.
+            try publishSourceChildSchema(alloc, &originals[0], &originals[1], schemas[1], namespaces[1]);
         }
-    }.less);
-    for (&manifests, &sources) |*manifest, *selected| selected.* = try driver.cohortSource(a, proof, manifest);
-    const aggregate: backups.ClusterBackupManifest = .{ .backup_id = "daily", .timestamp = "2026-01-01T00:00:00Z", .location = location, .antfly_version = "test", .expected_table_count = 3, .completed_table_count = 3, .tables = &.{ .{ .name = "parent", .table_backup_id = "daily" }, .{ .name = "child", .table_backup_id = "daily" }, .{ .name = "docs", .table_backup_id = "daily" } }, .cohort_json = try std.json.Stringify.valueAlloc(a, proof, .{}) };
+        for ([_][]const u8{ "parent", "child", "docs" }, 0..) |name, i| {
+            const original = &originals[i];
+            const namespace = namespaces[i];
+            const schema = schemas[i];
+            const identity = try original.relationalTopologyIdentity();
+            const fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence = .{ .transition_id = 700, .attempt = 1, .owner_group_id = namespace.shard_id, .peer_group_id = namespace.shard_id, .admission_epoch = identity.next_epoch, .role = .backup_snapshot, .namespace = namespace, .catalog_digest = identity.catalog_digest };
+            try original.applyRelationalTopologyControl(.{ .fence = fence, .action = .begin }, null);
+            const seal = try original.sealBackupCohort("cohort", fence, .none);
+            try original.applyRelationalTopologyControl(.{ .fence = fence, .action = .release }, null);
+            const format: backups.BackupFormat = if (policy.portable) .portable else .native;
+            const relative = if (policy.portable) try std.fmt.allocPrint(a, "source-{d}.afb", .{i}) else try std.fmt.allocPrint(a, "source-{d}.snapshots/snapshot", .{i});
+            const artifact_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, relative });
+            var source_summary: ?[]portable_backup.SourceGenerationAdmissionSummaryEntry = null;
+            if (policy.portable) {
+                var file = try std.Io.Dir.cwd().createFile(std.testing.io, artifact_path, .{});
+                defer file.close(std.testing.io);
+                var buffer: [65536]u8 = undefined;
+                var writer = file.writer(std.testing.io, &buffer);
+                try original.exportBackupCohortPortable(seal, &writer.interface, .{ .source_generation_summary_output = .{ .alloc = a, .output = &source_summary } }, .none);
+                try writer.end();
+                try file.sync(std.testing.io);
+            } else _ = try original.exportBackupCohort(seal, "snapshot", .none);
+            const integrity = try backups.artifactIntegrityAlloc(a, std.testing.io, format, artifact_path);
+            const inventory = if (!policy.portable) try backups.nativeGenerationManifestIntegrityAllocWithCancellation(a, std.testing.io, artifact_path, .none) else null;
+            // This descriptor came from the same pinned read transaction as the
+            // AFB blocks, even though the live source resumed after its seal.
+            const accepted_summary: []const portable_backup.SourceGenerationAdmissionSummaryEntry = if (policy.portable) source_summary orelse return error.BackupIntegrityFailure else &.{};
+            const accepted_digest: ?[32]u8 = if (policy.portable) try portable_backup.sourceGenerationAdmissionSummaryDigest(namespace, accepted_summary) else null;
+            const table: tables.TableRecord = .{ .table_id = namespace.table_id, .name = name, .schema_json = schema, .read_schema_json = if (policy.migration and i == 2) previous_doc_schema else "", .indexes_json = if (policy.migration and i == 2) "{\"full_text_index_v0\":{\"type\":\"full_text\"},\"full_text_index_v1\":{\"type\":\"full_text\"}}" else "{}" };
+            manifests[i] = try backups.createManifest(a, "daily", format, &table, &.{.{ .group_id = namespace.shard_id, .range_id = namespace.range_id, .doc_identity_shard_id = namespace.shard_id, .doc_identity_range_id = namespace.range_id, .start_key = "", .snapshot_path = relative, .artifact_size_bytes = integrity.size_bytes, .artifact_sha256 = integrity.sha256, .native_manifest_size_bytes = if (inventory) |v| v.size_bytes else 0, .native_manifest_sha256 = if (inventory) |v| v.sha256 else "", .accepted_generation_summary = accepted_summary, .accepted_generation_summary_digest = accepted_digest }});
+            owners[i] = .{ .table_name = name, .range_start = "", .range_end = "", .fence = fence, .artifact_id = "snapshot", .capture_node_id = 1 };
+            proofs[i] = .{ .table_id = namespace.table_id, .name = name, .definition = @splat(1), .manifest_definition = cohort.manifestDefinition(name, table.description, schema, table.read_schema_json, table.indexes_json, table.replication_sources_json) };
+            seals[i] = .{ .handle = seal, .source_node_id = 1 };
+        }
+        const proof: cohort.Job = .{ .id = 700, .revision = 20, .attempt_id = "fixture", .backup_id = "daily", .location = location, .connection = "test-backups", .artifact_format = if (policy.portable) .portable else .native, .tables = &proofs, .state = .{ .phase = .publishing, .metadata_digest = @splat(4), .owners = &owners }, .seals = &seals };
+        std.mem.sort(cohort.Owner, &owners, {}, struct {
+            fn less(_: void, lhs: cohort.Owner, rhs: cohort.Owner) bool {
+                return std.mem.lessThan(u8, lhs.table_name, rhs.table_name);
+            }
+        }.less);
+        std.mem.sort(cohort.TableProof, &proofs, {}, struct {
+            fn less(_: void, lhs: cohort.TableProof, rhs: cohort.TableProof) bool {
+                return std.mem.lessThan(u8, lhs.name, rhs.name);
+            }
+        }.less);
+        for (&manifests, &sources) |*manifest, *selected| selected.* = try driver.cohortSource(a, proof, manifest);
+        break :current .{ .backup_id = "daily", .timestamp = "2026-01-01T00:00:00Z", .location = location, .antfly_version = "test", .expected_table_count = 3, .completed_table_count = 3, .tables = &.{ .{ .name = "parent", .table_backup_id = "daily" }, .{ .name = "child", .table_backup_id = "daily" }, .{ .name = "docs", .table_backup_id = "daily" } }, .cohort_json = try std.json.Stringify.valueAlloc(a, proof, .{}) };
+    };
     const aggregate_bytes = try std.json.Stringify.valueAlloc(a, aggregate, .{});
     var aggregate_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(aggregate_bytes, &aggregate_digest, .{});
@@ -1214,8 +1261,10 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     plan.expected_incarnation = incarnation;
     plan.source_location = location;
     plan.source_connection = "test-backups";
-    try plan.bindCohortAudiences(a, try driver.hasSingleTableCohortLineage(a, plan));
-    try driver.rebindCohortContextSources(a, &plan);
+    if (!policy.released_docs) {
+        try plan.bindCohortAudiences(a, try driver.hasSingleTableCohortLineage(a, plan));
+        try driver.rebindCohortContextSources(a, &plan);
+    }
     try plan.validate(a);
     const command = try std.json.Stringify.valueAlloc(a, stages.Command{ .id = plan.id, .action = .reserve, .plan = plan }, .{});
     if (distributed_migration) {
@@ -1300,7 +1349,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
         if (state.value.phase == .succeeded) {
             try std.testing.expect(!invalid_child);
             if (policy.remove_connection_after_publication and !connection_removed) return error.PublicationReplyFaultNotObserved;
-            if (policy.portable and !policy.table_restore) {
+            if (policy.portable and !policy.table_restore and !policy.released_docs) {
                 var parent_progress = (try fixture.dbs[0].restoreStagingStatus(a)) orelse return error.RestoreSourceProofMissing;
                 defer parent_progress.deinit();
                 // The proof-only page must commit before validation and
@@ -1315,7 +1364,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
                 try std.testing.expect(result.value.object.get("tables") == null);
             } else {
                 try std.testing.expectEqualStrings("completed", result.value.object.get("status").?.string);
-                try std.testing.expectEqual(@as(i64, 3), result.value.object.get("committed_table_count").?.integer);
+                try std.testing.expectEqual(@as(i64, @intCast(fixture.owner_count)), result.value.object.get("committed_table_count").?.integer);
             }
             break;
         }
@@ -1426,12 +1475,23 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
         return;
     }
     try std.testing.expectEqual(fixture.owner_count, published.tables.len);
-    try std.testing.expect(fixture.imports >= fixture.owner_count and fixture.validations >= fixture.owner_count and fixture.sequence > 0);
+    try std.testing.expect(fixture.imports >= fixture.owner_count and fixture.validations >= fixture.owner_count);
+    // Documents have no relational constraint activation transaction.
+    if (policy.released_docs) try std.testing.expectEqual(0, fixture.sequence) else try std.testing.expect(fixture.sequence > 0);
     if (policy.restart_after_commit or policy.remove_connection_after_publication) try std.testing.expect(fixture.publications >= fixture.owner_count) else try std.testing.expectEqual(fixture.owner_count, fixture.publications);
-    for (fixture.dbs[0..fixture.owner_count]) |target| {
-        var row = (try target.lookup(alloc, "row", .{})).?;
-        defer row.deinit(alloc);
-        try std.testing.expect(std.mem.indexOf(u8, row.json, "1") != null);
+    for (fixture.dbs[0..fixture.owner_count], job.value.plan.targets) |target, plan_target| {
+        if (policy.released_docs and std.mem.eql(u8, plan_target.table.name, "docs")) {
+            for ([_][]const u8{ "a", "b" }, [_][]const u8{ "zebrafish alpha", "harbor beta" }) |key, body| {
+                var row = (try target.lookup(alloc, key, .{ .include_all_fields = true })) orelse return error.MissingReleasedDocument;
+                defer row.deinit(alloc);
+                try std.testing.expect(std.mem.indexOf(u8, row.json, body) != null);
+            }
+            try std.testing.expect((try target.lookup(alloc, "row", .{})) == null);
+        } else {
+            var row = (try target.lookup(alloc, "row", .{})).?;
+            defer row.deinit(alloc);
+            try std.testing.expect(std.mem.indexOf(u8, row.json, "1") != null);
+        }
         var progress = (try target.restoreStagingStatus(alloc)).?;
         defer progress.deinit();
         try std.testing.expectEqual(native.Phase.published, progress.value.phase);

@@ -23,6 +23,11 @@ pub fn linuxBaselineCx16(target: std.Target) bool {
     return target.cpu.model == baseline.model and target.cpu.features.eql(features);
 }
 
+/// Reserve 20% above peak, rounded up to Zig's 256-byte units.
+pub fn reservationForPeak(peak: u64) u64 {
+    return @divCeil(peak * 6, 5 * 256) * 256;
+}
+
 /// One row per compiler in the remote-only server link. Each peak is
 /// bytes, never a sum of process peaks. A missing observation preserves
 /// the existing reservation. See COMPILATION.md for the measurement runs.
@@ -56,14 +61,17 @@ pub const StrippedRemote = enum {
     const MB = 1_000_000;
     const GB = 1_000_000_000;
     const measurements = [_]Measurement{
-        // API and operation peaks through the bdbd142d48 comparison.
+        // Linux Fast API at e4ef519022. Keep larger historical consumer peaks.
         // Linux Fast storage kernel and serverless from jobs in 53072200036.
         // Use the larger of sampled RSS and the single-job process high water mark.
-        .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 25_219_956_736, .linux_fast = 11_290_796_032 },
+        .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 25_219_956_736, .linux_fast = 11_310_477_312 },
         // Short-lived operation owners use the next MB above Zig's MaxRSS.
         .{ .name = "antfly-restore-coordinator", .darwin_debug = 100 * MB, .linux_debug = 125 * MB, .darwin_fast = 111 * MB, .linux_fast = 134 * MB },
-        .{ .name = "antfly-backup-coordinator", .darwin_debug = 102 * MB, .linux_debug = 124 * MB, .darwin_fast = 109 * MB, .linux_fast = 132 * MB },
+        .{ .name = "antfly-backup-coordinator", .darwin_debug = 102 * MB, .linux_debug = 125 * MB, .darwin_fast = 109 * MB, .linux_fast = 132 * MB },
         .{ .name = "antfly-query-coordinator", .darwin_debug = 100 * MB, .linux_debug = 125 * MB, .darwin_fast = 109 * MB, .linux_fast = 133 * MB },
+        // Cold, isolated frontend compiles. Rebuilding the grammar with
+        // cached dependencies takes considerably less memory.
+        .{ .name = "antfly-sql-compiler", .darwin_debug = 1_146_028_032, .linux_debug = 1_239_732_224, .darwin_fast = 1_162_100_736 },
         .{ .name = "antfly-storage-kernel", .darwin_debug_timed = 13_207_764_992, .darwin_debug = 11_249_745_920, .linux_debug = 13 * GB, .darwin_fast = 23_827_415_040, .linux_fast = 11_237_855_232 },
         // Opt-in staging. Backend peaks include the concurrent Clang child.
         .{ .name = "antfly-runtime-api_kernel-bc", .linux_debug = 6_038_634_496, .linux_debug_timed = 8_516_177_920, .darwin_debug = 6_318_620_672, .darwin_debug_timed = 10 * GB },
@@ -112,8 +120,7 @@ pub const StrippedRemote = enum {
             const peak = timed_peak orelse switch (self) {
                 inline else => |profile| @field(row, @tagName(profile)),
             } orelse return null;
-            // Reserve 20% above peak, rounded up to Zig's 256-byte units.
-            return @divCeil(peak * 6, 5 * 256) * 256;
+            return reservationForPeak(peak);
         }
         return null;
     }

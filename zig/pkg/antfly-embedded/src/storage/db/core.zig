@@ -4511,8 +4511,25 @@ test "store snapshot import restores legacy and streaming v2 records" {
     var source = try docstore_mod.DocStore.openRuntime(a, try source_backend.runtimeStore(a, .{}));
     defer source.close();
     try source.put("key", "value");
-    for ([_]bool{ false, true }) |streaming| {
-        if (streaming) {
+    // One ALSMTBL3 logical snapshot written with the v11 encoder from
+    // 86292a7974. Keep these bytes independent of today's table writer.
+    const legacy_hex =
+        "414c534d54424c330b0000000100000015000000000000000003000000050000006b6579" ++
+        "76616c7565414c534d4f46463100001c00000041424c4f4f4d3101000000400000000a08" ++
+        "00000008000080888888880100000000000000150000000000000001000000ffffffff03" ++
+        "0000006b6579010000001c00000041424c4f4f4d3101000000400000000a080000000800" ++
+        "008088888888010000000000000001000000000000001500000000000000e62a18530100" ++
+        "0000ffffffff030000006b6579010000001400000041424c4f4f4d310100000000000000" ++
+        "0a00000000010000001400000041424c4f4f4d3101000000000000000a00000000414c53" ++
+        "4d494458330b000000000000002900000000000000d00000000000000001000000150000" ++
+        "009c768ed7506c3b8f";
+    const Format = enum { frozen, current, streaming };
+    for ([_]Format{ .frozen, .current, .streaming }) |format| {
+        const streaming = format == .streaming;
+        if (format == .frozen) {
+            var raw: [legacy_hex.len / 2]u8 = undefined;
+            try tmp.dir.writeFile(io, .{ .sub_path = store_snapshot_file_name, .data = try std.fmt.hexToBytes(&raw, legacy_hex) });
+        } else if (streaming) {
             var snapshot: LogicalPinnedStoreSnapshot = .{ .txn = try source.beginReadTxn() };
             defer snapshot.deinit();
             _ = try snapshot.materialize(a, io, root, .none);

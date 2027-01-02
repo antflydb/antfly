@@ -35,8 +35,12 @@ pub const Provider = struct {
     compiled_context: ?compiled.AttachContext = null,
 };
 
-const PjrtExecutor = if (@import("build_options").enable_pjrt) @import("../graph/pjrt_executor.zig").PjrtExecutor else opaque {};
-const ParameterStore = if (@import("build_options").enable_pjrt) @import("../graph/pjrt_parameters.zig").Store else opaque {};
+const build_options = @import("build_options");
+const pjrt_lib = if (build_options.enable_pjrt) @import("pjrt") else struct {};
+const pjrt_executor = if (build_options.enable_pjrt) @import("../graph/pjrt_executor.zig") else struct {};
+const pjrt_parameters = if (build_options.enable_pjrt) @import("../graph/pjrt_parameters.zig") else struct {};
+const PjrtExecutor = if (@import("build_options").enable_pjrt) pjrt_executor.PjrtExecutor else opaque {};
+const ParameterStore = if (@import("build_options").enable_pjrt) pjrt_parameters.Store else opaque {};
 
 const Frame = struct {
     backend: ops.ComputeBackend,
@@ -193,7 +197,7 @@ const Entry = struct {
         if (forward.resident_capacity != 0) {
             if (comptime @import("build_options").enable_pjrt) {
                 const context = options.compiled orelse return error.MissingPjrtClient;
-                const client: *@import("pjrt").pjrt.Client = @ptrCast(@alignCast(context.pjrt_client orelse return error.MissingPjrtClient));
+                const client: *pjrt_lib.pjrt.Client = @ptrCast(@alignCast(context.pjrt_client orelse return error.MissingPjrtClient));
                 const count = entry.program.graph.nodeCount();
                 const nodes = try allocator.alloc(@import("ml").graph.NodeId, count);
                 defer allocator.free(nodes);
@@ -202,7 +206,7 @@ const Entry = struct {
                 const visibility: ?[]const u8 = for (inputs) |input| {
                     if (std.mem.eql(u8, input.tensor.name, "attention_or_mask")) break input.tensor.data;
                 } else null;
-                entry.resident = try @import("../graph/pjrt_executor.zig").createExecutorWithOptions(allocator, &entry.program.graph, &part, &frame.backend, &frame.backend, client, .{ .resident_capacity = forward.resident_capacity, .resident_initial = forward.resident_initial, .resident_visibility = visibility, .precision = forward.precision, .mutable_parameters = entry.program.mutable_parameters }, if (context.pjrt_parameter_store) |store| @ptrCast(@alignCast(store)) else null);
+                entry.resident = try pjrt_executor.createExecutorWithOptions(allocator, &entry.program.graph, &part, &frame.backend, &frame.backend, client, .{ .resident_capacity = forward.resident_capacity, .resident_initial = forward.resident_initial, .resident_visibility = visibility, .precision = forward.precision, .mutable_parameters = entry.program.mutable_parameters }, if (context.pjrt_parameter_store) |store| @ptrCast(@alignCast(store)) else null);
             } else return error.PjrtNotEnabled;
         } else {
             if (provider.compiled_context == null) {
@@ -355,7 +359,7 @@ pub const Cache = struct {
         } else self.identity = provider;
         if (resolved_provider.compiled_context) |*context| if (context.requested_backend == .pjrt and context.pjrt_parameter_store == null) {
             if (comptime @import("build_options").enable_pjrt) {
-                const client: *@import("pjrt").pjrt.Client = @ptrCast(@alignCast(context.pjrt_client orelse {
+                const client: *pjrt_lib.pjrt.Client = @ptrCast(@alignCast(context.pjrt_client orelse {
                     self.mutex.unlock();
                     return error.MissingPjrtClient;
                 }));
@@ -407,7 +411,7 @@ pub const Cache = struct {
         if (victim) |old| old.release();
         return built;
     }
-    pub fn runResident(self: *Cache, model_allocator: std.mem.Allocator, provider: Provider, forward: capture.Forward, inputs: []const capture.Input, state: *@import("../graph/pjrt_decoder_state.zig").State, allocator: std.mem.Allocator, control: ?Control) ![]Tensor {
+    pub fn runResident(self: *Cache, model_allocator: std.mem.Allocator, provider: Provider, forward: capture.Forward, inputs: []const capture.Input, state: *@import("resident_decoder.zig").Resident, allocator: std.mem.Allocator, control: ?Control) ![]Tensor {
         if (comptime !@import("build_options").enable_pjrt) return error.PjrtNotEnabled;
         if (forward.resident_capacity == 0) return error.NotResidentDecoder;
         for (inputs) |input| if (input.resident != null) return error.ResidentInputNotSupported;
@@ -420,7 +424,7 @@ pub const Cache = struct {
         defer entry.returnFrame(frame);
         frame.backend.execution_control = control;
         defer frame.backend.execution_control = null;
-        const Operand = @import("../graph/pjrt_executor.zig").ResidentOperand;
+        const Operand = pjrt_executor.ResidentOperand;
         var local: [8]Operand = undefined;
         const values = if (inputs.len <= local.len) local[0..inputs.len] else try allocator.alloc(Operand, inputs.len);
         defer if (inputs.len > local.len) allocator.free(values);
@@ -846,7 +850,7 @@ test "captured forward PJRT pooling excludes nonfinite padding and normalizes tr
 
 test "captured forward BF16 storage preserves F32 pooling and output normalization" {
     if (comptime !@import("build_options").enable_pjrt) return error.SkipZigTest;
-    var client = try @import("pjrt").pjrt.Client.initFromEnvWithMemoryPolicy(std.testing.allocator, .cpu);
+    var client = try pjrt_lib.pjrt.Client.initFromEnvWithMemoryPolicy(std.testing.allocator, .cpu);
     defer client.deinit();
     try TestPooling.qualifyPrecision(@ptrCast(&client), .bf16);
 }
@@ -855,7 +859,7 @@ test "captured forward BF16 rotary preserves coefficient product and partial-lay
     if (comptime !@import("build_options").enable_pjrt) return error.SkipZigTest;
     const a = std.testing.allocator;
     const round = @import("antfly_tile").fexpr.roundBf16Value;
-    var client = try @import("pjrt").pjrt.Client.initFromEnvWithMemoryPolicy(a, .cpu);
+    var client = try pjrt_lib.pjrt.Client.initFromEnvWithMemoryPolicy(a, .cpu);
     defer client.deinit();
     var source = TestProvider{ .weights = .{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} } };
     defer source.weights.deinitOwned();
@@ -885,8 +889,8 @@ test "captured forward BF16 rotary preserves coefficient product and partial-lay
     };
 }
 
-fn testPjrtClient(a: std.mem.Allocator) !@import("pjrt").pjrt.Client {
-    const Client = @import("pjrt").pjrt.Client;
+fn testPjrtClient(a: std.mem.Allocator) !pjrt_lib.pjrt.Client {
+    const Client = pjrt_lib.pjrt.Client;
     // Standalone CUDA qualification needs an explicit, small pool; the
     // native CUDA backend is deliberately unnecessary for these tests.
     const policy: Client.MemoryPolicy = if (platform.env.getenv("ANTFLY_PJRT_TEST_CUDA_DEVICE_BYTES")) |bytes|
@@ -996,7 +1000,7 @@ test "captured temporal PJRT independent reductions publish BF16 values after F3
 test "forward KV reuse captured PJRT preserves donor values and local windows" {
     if (comptime !@import("build_options").enable_pjrt) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var client = try @import("pjrt").pjrt.Client.initFromEnvWithMemoryPolicy(a, .cpu);
+    var client = try pjrt_lib.pjrt.Client.initFromEnvWithMemoryPolicy(a, .cpu);
     defer client.deinit();
     var source = TestProvider{ .weights = .{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} } };
     defer source.weights.deinitOwned();

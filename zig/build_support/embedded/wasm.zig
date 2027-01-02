@@ -30,7 +30,7 @@ pub const Result = struct {
     smoke: *std.Build.Step.Run,
 };
 
-pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result {
+pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath, version: []const u8) Result {
     // ReleaseSafe avoids LLVM inference miscompilation and V8's local-variable
     // limit for unoptimized database batch functions.
     const optimize: std.lang.Optimize = .safe;
@@ -205,9 +205,24 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
     });
     const wasm_storage_boundary = @import("storage_boundary.zig").createWithOptions(b, wasm_target, optimize, .{ .runtime_abi = wasm_runtime_abi_mod });
     @call(.auto, configureBrowserModule, .{ b, wasm_storage_boundary, embedded_support_wasm_mod } ++ embedded_wasm_deps ++ .{addSnowballModule});
+    embedded_support_wasm_mod.addImport("antfly_google", wasm_google_mod);
+    embedded_support_wasm_mod.addImport("antfly_embeddings_openapi", api.embeddings);
+    embedded_support_wasm_mod.addImport("antfly_common_openapi", api.common);
+    embedded_support_wasm_mod.addImport("antfly_credentials", wasm_credentials_mod);
+    embedded_support_wasm_mod.addImport("antfly_inference_config_openapi", api.inference_config);
+    embedded_support_wasm_mod.addImport("antfly_logging_openapi", api.logging);
+    embedded_support_wasm_mod.addImport("antfly_middleware_openapi", api.middleware);
+    embedded_support_wasm_mod.addImport("antfly_scraping_openapi", api.scraping);
+    embedded_support_wasm_mod.addImport("antfly_s3_openapi", api.s3);
     embedded_support_wasm_mod.addImport("sql_parser", wasm_sql_parser_mod);
+    embedded_support_wasm_mod.addImport("antfly_sql_grammar", b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/sql/grammar.zig"),
+        .target = wasm_sql_parser_mod.resolved_target,
+        .optimize = wasm_sql_parser_mod.optimize,
+    }));
     embedded_support_wasm_mod.addImport("antfly_compress", b.createModule(.{
         .root_source_file = b.path("lib/compress/src/mod.zig"),
+        .imports = &.{.{ .name = "antfly_hash", .module = wasm_hash_mod }},
         .target = wasm_target,
         .optimize = optimize,
     }));
@@ -547,6 +562,12 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
     const wasm_cloudflare_mod = b.createModule(.{ .root_source_file = b.path("lib/cloudflare/root.zig"), .target = wasm_target, .optimize = optimize });
     wasm_cloudflare_mod.addImport("antfly_cloudflare_config", cloudflare_config_mod);
     wasm_decisions_mod.addImport("antfly_cloudflare", wasm_cloudflare_mod);
+    const wasm_synthesizing_mod = b.createModule(.{ .root_source_file = b.path("lib/synthesizing/src/mod.zig"), .target = wasm_target, .optimize = optimize });
+    wasm_synthesizing_mod.addImport("antfly_audio_openapi", api.audio);
+    wasm_synthesizing_mod.addImport("httpx", httpx_mod);
+    wasm_synthesizing_mod.addImport("antfly_cloudflare", wasm_cloudflare_mod);
+    wasm_synthesizing_mod.addImport("antfly_google", wasm_google_mod);
+    embedded_support_wasm_mod.addImport("antfly_synthesizing", wasm_synthesizing_mod);
     // Browser enrichment needs provider capabilities, not native transport,
     // credentials or audio acquisition implementations.
     const wasm_transcribing_types_mod = b.createModule(.{ .root_source_file = b.path("lib/transcribing/src/types.zig"), .target = wasm_target, .optimize = optimize });
@@ -569,6 +590,15 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
     embedded_support_wasm_mod.addImport("antfly_generating", wasm_generating_mod);
     embedded_support_wasm_mod.addImport("antfly_structured", wasm_structured_mod);
     embedded_support_wasm_mod.addImport("antfly_decisions", wasm_decisions_mod);
+    inference_wasm_inference_mod.addImport("antfly_documents", wasm_documents);
+    inference_wasm_inference_mod.addImport("antfly_jsonschema", wasm_schema_mod);
+    const info = @import("../../lib/build_info/build_support.zig").create(b, .{
+        .root = b.path("lib/build_info"),
+        .target = wasm_target,
+        .optimize = optimize,
+        .version = version,
+    });
+    inference_wasm_inference_mod.addImport("build_info", info.module);
     inference_wasm_inference_mod.addImport("antfly_decisions", wasm_decisions_mod);
     inference_wasm_inference_mod.addImport("antfly_extracting", wasm_extracting_mod);
     // Live diarization keeps its speaker timeline in the chunker library.
@@ -637,9 +667,7 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
     antfly_wasm_mod.addImport("antfly_embedded_api", antfly_embedded_api_pkg_wasm_mod);
     antfly_wasm_mod.addImport("inference_runtime", inference_wasm_inference_mod);
 
-    const wasm_boundary = @import("embedded_boundary.zig").add(b, antfly_wasm_mod);
-    b.step("embedded-wasm-module-boundary-check", "Resolve the browser engine and inference module boundary").dependOn(&wasm_boundary.step);
-
+    info.link(antfly_wasm_mod);
     antfly_wasm_mod.single_threaded = true;
     const antfly_wasm = b.addExecutable(.{
         .name = "antfly_wasm",
@@ -653,6 +681,8 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
     antfly_wasm.entry = .disabled;
     // Embedded batch commits can have over 1 MiB of nested wasm32 frames.
     antfly_wasm.stack_size = 4 * 1024 * 1024;
+    const boundary = b.step("embedded-wasm-module-boundary-check", "Resolve the browser engine and inference module boundary");
+    @import("embedded_boundary.zig").afterBinding(boundary, antfly_wasm, null);
     antfly_wasm.rdynamic = true;
     antfly_wasm.export_memory = true;
     const install_antfly_wasm = b.addInstallArtifact(antfly_wasm, .{

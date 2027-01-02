@@ -59,6 +59,7 @@ comptime {
 
 fn reduce(req: *const contract.Reduction, plan: *contract.Plan) callconv(.c) contract.Merge {
     if (req.count == 0) return .invalid;
+    const allow_numeric = req.aggregate and !req.routed and !req.units;
     var budget: contract.ShardBudget = .{ .remaining = req.budget, .lane = .initial };
     var index: usize = 0;
     while (index < req.count) : (index +%= 1) {
@@ -66,24 +67,38 @@ fn reduce(req: *const contract.Reduction, plan: *contract.Plan) callconv(.c) con
         if (!req.read(req.ptr, index, &budget)) return .failed;
         if (budget.remaining > previous.remaining or
             (budget.lane != .rows and budget.lane != .numeric) or
-            (budget.lane == .numeric and !req.aggregate) or
+            (budget.lane == .numeric and !allow_numeric) or
             (previous.lane != .initial and previous.lane != budget.lane)) return .invalid;
     }
     const total = req.budget -% budget.remaining;
     const numeric = budget.lane == .numeric;
     // Full row aggregation precedes pagination. The generic merger treats
     // a zero limit as unbounded, even on an empty domain.
-    const full = req.aggregate and !numeric;
+    const fold: contract.Fold = if (!req.aggregate)
+        .none
+    else if (req.fuse)
+        .fused
+    else if (req.routed or req.relation)
+        .captured
+    else if (numeric)
+        .numeric
+    else if (req.units)
+        .local_units
+    else
+        .local_rows;
+    // A relation or fusion can own the domain even when shard readers
+    // report a numeric lane. Only a numeric fold can skip full aggregation.
+    const full = fold != .none and fold != .numeric;
     plan.* = .{
-        .offset = if (full) 0 else req.offset,
-        .limit = if (full) @max(1, total) else req.limit,
-        .numeric = numeric,
+        .merge = if (full) .{ .offset = 0, .limit = @max(1, total) } else .{ .offset = req.offset, .limit = req.limit },
+        .page = .{ .offset = req.offset, .limit = if (req.count_only) 0 else req.limit },
+        .fold = fold,
         .total = total,
     };
     if (req.fuse) return .fusion;
     if (req.count_only or req.limit == 0) {
         if (req.counts) return .counts;
-        if (numeric) return .numeric_count;
+        if (fold == .numeric) return .numeric_count;
     }
     return .page;
 }

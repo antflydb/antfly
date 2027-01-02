@@ -22,7 +22,7 @@ const graph = @import("../../graph/graph.zig");
 const types = @import("types.zig");
 const docstore = @import("../docstore.zig");
 const collectors = @import("result_collectors.zig");
-const engine = @import("../engine_selection.zig");
+const engine = @import("../engine_dispatch.zig").implementation;
 const A = std.mem.Allocator;
 const Enrichment = @import("catalog/enrichment_catalog.zig").EnrichmentConfig;
 
@@ -58,7 +58,7 @@ pub const Snapshot = struct {
     }
 
     pub fn deinit(self: *Snapshot) void {
-        if (comptime engine.enabled) return @import("../engine.zig").call("cypherPinnedSnapshotDeinit", .{self}) catch @panic("incompatible storage owner");
+        if (comptime engine.enabled) return engine.call("cypherPinnedSnapshotDeinit", .{self}) catch @panic("incompatible storage owner");
         for (self.graphs) |*entry| {
             entry.context.deinit();
             entry.owner.release();

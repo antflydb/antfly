@@ -16527,10 +16527,11 @@ fn reduceRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc
     // Merge only corresponding lists across shards. Two logical lists can
     // target the same field, even on indexes with different analyzers.
     const Stats = []const distributed_stats_mod.TextFieldStats;
-    const fields = try alloc.alloc(Stats, group_ids.len);
-    defer alloc.free(fields);
     const terms = try alloc.alloc(Stats, if (temporal or primaryReduction(req) or tables_api.primaryRowPopulation(req) or statementVectorOnly(req)) 0 else @max(1, req.full_text_queries.len));
     defer alloc.free(terms);
+    // A vector, temporal or primary-only query needs no per-shard text buffers.
+    const fields = try alloc.alloc(Stats, if (terms.len == 0) 0 else group_ids.len);
+    defer alloc.free(fields);
     var initialized: usize = 0;
     defer for (terms[0..initialized]) |item| distributed_stats_mod.deinitTextFieldStats(alloc, item);
     for (terms, 0..) |*list, component| {
@@ -16667,13 +16668,15 @@ fn reduceRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc
         .fuse = fuse_lists,
         .count_only = req.count_only,
         .counts = !fuse_lists and (req.count_only or req.limit == 0) and (local_query_contract.primaryStatementRows(req) or requiresStatementCount(routed_pins or ranked.read_time != null, req)),
+        .routed = routed_pins,
+        .relation = relation != null,
+        .units = units,
         .read = Shards.read,
     }, &plan);
     if (merge == .failed) return shards.failure orelse error.InvalidRemoteResponse;
     if (merge == .invalid) return error.CatalogGenerationChanged;
     try query_authorization.checkCoordinator(&req);
     const total: usize = plan.total;
-    const numeric = plan.numeric;
     // Generic merge treats a zero limit as unbounded. Metrics-only
     // requests have already proved the exact domain on every owner.
     var domain_rows: std.ArrayListUnmanaged(db_mod.types.SearchHit) = .empty;
@@ -16682,10 +16685,10 @@ fn reduceRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc
         const merge_start = if (statement_id.stats != null) platform_time.monotonicNs() else 0;
         defer if (statement_id.stats) |stats| stats.observeMerge(platform_time.monotonicNs() -| merge_start, 0);
         break :merging switch (merge) {
-            .fusion => try statement_fusion.mergeCaptured(alloc, req, results, if (aggregate) &domain_rows else null, if (relation) |r| r.original.captured_relations else &.{}),
+            .fusion => try statement_fusion.mergeCaptured(alloc, req, results, if (plan.fold == .fused) &domain_rows else null, if (relation) |r| r.original.captured_relations else &.{}),
             .counts => try mergeStatementCounts(alloc, results),
             .numeric_count => db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = plan.total },
-            .page => try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, plan.offset, plan.limit, sort_schema),
+            .page => try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, plan.merge.offset, plan.merge.limit, sort_schema),
             .failed, .invalid => unreachable,
         };
     };
@@ -16693,12 +16696,12 @@ fn reduceRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc
     if (comptime routed_pins) {
         if (units) try resolveRoutedUnits(alloc, req, readers, terms, &merged);
     }
-    if (routed_pins or (aggregate and (fuse_lists or relation != null))) {
-        if (aggregate) {
+    if (routed_pins or plan.fold == .captured or plan.fold == .fused) {
+        if (plan.fold != .none) {
             if (!aggregation_contract.supportsStatementDomain(requests, routed_pins and queryNeedsDistributedTextStats(req))) return error.UnsupportedQueryRequest;
-            if (!fuse_lists and (merged.total_hits_relation != .exact or merged.hits.len != merged.total_hits or (!units and merged.hits.len != total)))
+            if (plan.fold == .captured and (merged.total_hits_relation != .exact or merged.hits.len != merged.total_hits or (!units and merged.hits.len != total)))
                 return error.QueryCandidateBudgetExceeded;
-            const domain = if (fuse_lists)
+            const domain = if (plan.fold == .fused)
                 db_mod.types.SearchResult{ .alloc = alloc, .hits = domain_rows.items, .total_hits = @intCast(domain_rows.items.len), .total_hits_relation = .exact }
             else
                 merged;
@@ -16707,11 +16710,11 @@ fn reduceRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc
             if (routed_pins and !aggregation_contract.supportsStatementRows(requests)) {
                 try reducePinnedBackground(alloc, req, readers, requests, domain, &meta);
             } else try applyAggregationResults(alloc, req, domain, .{}, &meta);
-            if (!fuse_lists) try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
+            if (plan.fold == .captured) try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, plan.page.offset, plan.page.limit);
             if (relation == null) try projectRankedPage(alloc, req, &merged);
         }
     } else {
-        if (numeric) {
+        if (plan.fold == .numeric) {
             if (merged.total_hits_relation != .exact or merged.total_hits != total) return error.QueryCandidateBudgetExceeded;
             var page = try db_mod.DB.RankedStatement.NumericPage.init(alloc, requests, merged.hits);
             defer page.deinit();
@@ -16726,11 +16729,11 @@ fn reduceRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc
             try query_authorization.checkCoordinator(&req);
             meta.aggregation_results = try page.finish(requests);
             if (req.include_stored or req.highlight != null) try db_mod.DB.RankedStatement.projectReductionPage(req, &merged);
-        } else if (aggregate and req.hierarchy_group_level == .unit) {
+        } else if (plan.fold == .local_units) {
             try query_authorization.checkCoordinator(&req);
             meta.aggregation_results = try db_mod.DB.RankedStatement.reduceUnitRows(alloc, req, requests, &merged, readers);
-            try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
-        } else if (aggregate) {
+            try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, plan.page.offset, plan.page.limit);
+        } else if (plan.fold == .local_rows) {
             if (merged.total_hits_relation != .exact or merged.hits.len != total or merged.total_hits != total) return error.QueryCandidateBudgetExceeded;
             if (aggregation_contract.containsDateHistogram(requests) and meta.aggregation_execution == null)
                 meta.aggregation_execution = "scan";
@@ -16752,7 +16755,7 @@ fn reduceRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc
                 .statement_texts = domains,
                 .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
             });
-            try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, req.offset, if (req.count_only) 0 else req.limit);
+            try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, &merged, merged.hits.len, plan.page.offset, plan.page.limit);
             try db_mod.DB.RankedStatement.projectReductionPage(req, &merged);
         }
         if (req.hierarchy_group_level == .unit) {
@@ -43139,6 +43142,84 @@ fn implementationTests() type {
             var parsed_background = try parseTextStatsRequest(alloc, "docs", background_body);
             defer parsed_background.deinit(alloc);
             try std.testing.expectError(error.IdentityReadGenerationChanged, collectBackgroundTextStatsFromDbForRequest(alloc, &db, parsed_background));
+        }
+
+        test "aggregation completeness and operation parity on one and two pinned owners" {
+            const corpus = @import("../operation_query_fixture.zig");
+            for ([_]usize{ 1, 2 }) |n| {
+                const a = std.testing.allocator;
+                var left_dir = try TestDirectory.init("antfly-api-operation-parity-left");
+                defer left_dir.cleanup();
+                var right_dir = try TestDirectory.init("antfly-api-operation-parity-right");
+                defer right_dir.cleanup();
+                var left = try db_mod.DB.open(a, left_dir.path(), .{ .start_index_workers = false });
+                defer left.close();
+                var right = try db_mod.DB.open(a, right_dir.path(), .{ .start_index_workers = false });
+                defer right.close();
+                const databases = [_]*db_mod.DB{ &left, &right };
+                for (databases[0..n], 0..) |database, owner| {
+                    try database.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+                    var writes: [corpus.ids.len]db_mod.types.BatchWrite = undefined;
+                    var used: usize = 0;
+                    for (corpus.ids, 0..) |id, i| {
+                        if (i % n != owner) continue;
+                        writes[used] = .{ .key = id, .value = corpus.body };
+                        used += 1;
+                    }
+                    try database.batch(.{ .writes = writes[0..used], .sync_level = .full_index });
+                }
+                const cohort = @import("search_cohort.zig");
+                const all_groups = [_]u64{ 21, 34 };
+                const groups = all_groups[0..n];
+                const req = db_mod.types.SearchRequest{ .index_name = "text", .primary_text_index_name = "text", .full_text = .{ .match = .{ .field = "body", .text = "archive" } }, .limit = corpus.ids.len };
+                var scratch = std.heap.ArenaAllocator.init(a);
+                defer scratch.deinit();
+                const shard = (try rankedShardRequest(scratch.allocator(), req)) orelse return error.ExpectedRankedRequest;
+                const wire = try local_query_contract.encodeQueryRequestWithOptions(a, shard, true, true);
+                defer a.free(wire);
+                var remote = try query_api.parseQueryRequest(a, null, "docs", wire);
+                defer remote.deinit(a);
+                // The second owner receives the retained-reader wire request.
+                // Release both fences before the intervening replacement.
+                var readers: [2]cohort.Reader(RoutedRankedPin) = undefined;
+                var used: usize = 0;
+                defer for (readers[0..used]) |*entry| entry.value.deinit();
+                for (databases[0..n], groups, readers[0..n], 0..) |database, id, *entry, i| {
+                    const request = if (i == 0) shard else remote.req;
+                    var fence = (try database.tryRankedStatementReadFence()) orelse return error.UnexpectedContention;
+                    defer fence.release();
+                    const pin = try database.captureRankedReadAtFence(a, &fence, .{ .table = "docs", .table_id = 7, .schema_version = null, .request = request });
+                    entry.* = .{
+                        .value = .{ .request = request, .owner = .{ .local = pin } },
+                        .proof = .{ .table_id = 7, .group_id = id, .topology_epoch = 1, .read_revision = pin.read_revision, .target_revision = pin.target_revision, .identity_generation = pin.identity_generation },
+                    };
+                    used += 1;
+                }
+                // This update would change both the first page and the total.
+                const changed = databases[(corpus.ids.len - 1) % n];
+                try changed.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"changed\"}" }}, .sync_level = .full_index });
+                var pins = cohort.Cohort(RoutedRankedPin){ .alloc = a, .readers = readers[0..n] };
+                var cancelled = std.atomic.Value(bool).init(true);
+                var stopped = req;
+                stopped.cancellation = .fromAtomic(&cancelled);
+                var rejected = query_api.QueryResponseMeta{};
+                defer rejected.deinit(a);
+                try std.testing.expectError(error.Cancelled, executeRankedCohort(a, groups, stopped, &pins, &rejected));
+                try std.testing.expectEqual(0, rejected.shard_reads.len);
+                for (corpus.offsets) |offset| {
+                    var page = req;
+                    page.offset = @intCast(offset);
+                    page.limit = corpus.limit;
+                    var meta = query_api.QueryResponseMeta{};
+                    defer meta.deinit(a);
+                    var result = try executeRankedCohort(a, groups, page, &pins, &meta);
+                    defer result.deinit();
+                    try std.testing.expectEqual(n, meta.shard_reads.len);
+                    try std.testing.expectEqual(corpus.ids.len, result.total_hits);
+                    try std.testing.expect(result.total_hits_relation == .exact);
+                    try corpus.expectPage(offset, result.hits);
+                }
+            }
         }
 
         test "aggregation completeness over pinned ranked rows counts authorized text beyond the page across both owners" {

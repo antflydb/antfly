@@ -96,6 +96,71 @@ pub const AddRuntimeResult = struct {
     runtime_library_artifacts: RuntimeArtifacts,
 };
 
+fn sqlCompileModule(b: *std.Build, options: AddRuntimeOptions, kind: enum { owner, client, bench }) *std.Build.Module {
+    const imports = options.production_antfly_imports;
+    const mod = b.createModule(.{
+        .root_source_file = b.path(switch (kind) {
+            .owner => "pkg/antfly-embedded/src/sql_compile_root.zig",
+            .client => "pkg/antfly-embedded/src/sql_compile_test_root.zig",
+            .bench => "pkg/antfly-embedded/src/sql_compile_bench.zig",
+        }),
+        .target = options.target,
+        .optimize = options.optimize,
+        .strip = options.strip,
+        .pic = true,
+        .sanitize_thread = options.sanitize_thread,
+    });
+    mod.addImport("antfly_sql_grammar", b.modules.get(if (kind == .client) "antfly_sql_linked" else "antfly_sql_grammar").?);
+    mod.addImport("sql_parser", imports.sql_parser);
+    mod.addImport("antfly_schema_openapi", imports.schema_openapi);
+    if (kind == .client) {
+        // The existing compiler regression tests also bind and inspect
+        // catalog values. These capabilities stay out of the provider.
+        imports.configureRuntimeContracts(mod);
+        mod.addImport("antfly_decisions", imports.decisions);
+        mod.addImport("antfly-json", imports.json);
+        mod.addImport("antfly_hash", imports.hash);
+        mod.addImport("antfly_regex", imports.regex);
+        mod.addImport("antfly_sql_regex", imports.sql_regex);
+        mod.addImport("antfly_vector", imports.vector);
+        mod.addImport("bloom", imports.bloom);
+    } else {
+        mod.addImport("cypher", imports.cypher);
+        mod.addImport("antfly_runtime_abi", imports.runtime_abi);
+        mod.addImport("antfly_public_limits", imports.public_limits);
+    }
+    if (kind != .owner) mod.addImport("antfly_platform", imports.platform);
+    return mod;
+}
+
+fn addSqlCompiler(b: *std.Build, options: AddRuntimeOptions) *std.Build.Step.Compile {
+    const mod = sqlCompileModule(b, options, .owner);
+    const owner = b.addLibrary(.{
+        .name = "antfly-sql-compiler",
+        .root_module = mod,
+        .linkage = .static,
+        .use_llvm = shared_library.llvmBackend(options.target.result),
+        .max_rss = 2 * 1024 * 1024 * 1024,
+    });
+    b.step("runtime-unit-sql-compiler", "Compile the schema-independent SQL frontend").dependOn(&owner.step);
+    const client = sqlCompileModule(b, options, .client);
+    client.linkLibrary(owner);
+    const tests = b.addTest(.{
+        .root_module = client,
+        .use_llvm = owner.use_llvm,
+        .filters = &.{ "native SQL client", "sql.compiler." },
+    });
+    const check = b.step("sql-compiler-owner-test", "Check the linked native SQL frontend");
+    b.top_level_steps.get("operation-tests").?.step.dependOn(check);
+    check.dependOn(&b.addRunArtifact(tests).step);
+    check.dependOn(&@import("../../../build_support/embedded/embedded_boundary.zig").add(b, mod.import_table.get("antfly_sql_grammar").?).step);
+    const bench = sqlCompileModule(b, options, .bench);
+    bench.linkLibrary(owner);
+    bench.link_libc = true;
+    @import("operation_bench.zig").add(b, bench, "sql-compiler-bench", "paired SQL frontend");
+    return owner;
+}
+
 pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     const target = options.target;
     const optimize = options.optimize;
@@ -107,6 +172,15 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     const platform_mod = options.platform_mod;
     const hash_mod = options.hash_mod;
     const production_antfly_imports = options.production_antfly_imports;
+    const sql_compiler = addSqlCompiler(b, options);
+    const share_sql = shared_library.sharedSqlCompiler(target.result.os.tag, target.result.cpu.arch, optimize);
+    if (b.modules.get("operation_sql_probe")) |probe| {
+        const config = b.addOptions();
+        config.addOption(bool, "shared", share_sql);
+        probe.addOptions("selection", config);
+        b.modules.get("operation_sql_lite").?.linkLibrary(sql_compiler);
+        b.modules.get("operation_sql_requests").?.linkLibrary(sql_compiler);
+    }
     const antfly_client_pkg_mod = options.antfly_client_pkg_mod;
     const capi_mod = options.capi_mod;
     const local_inference = production_antfly_imports.local_inference;
@@ -179,6 +253,14 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         // The storage kernel provides audio kernels for the other server archives.
         if (unit == .storage_kernel) role_mod.addImport("inference_audio", production_antfly_imports.inference_audio);
         var role_imports = production_antfly_imports;
+        role_imports.linked_sql = switch (unit) {
+            .distributed, .api_kernel, .storage_kernel => share_sql,
+            .serverless => target.result.os.tag == .macos or target.result.os.tag == .linux,
+            else => false,
+        };
+        // Serverless imports SQL result types but never parses text. Keep
+        // the grammar out of its cache key without building an unused archive.
+        if (role_imports.linked_sql and unit != .serverless) role_mod.linkLibrary(sql_compiler);
         if (unit == .api_kernel or unit == .storage_kernel) {
             role_imports.raft_engine = raft_contracts;
             role_imports.read_state_observer = read_observer;
@@ -328,10 +410,18 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     // Install the exact production owners for emitted-code attribution. This
     // reuses their compiler steps; it does not create a second build profile.
     const archive_step = b.step("runtime-archives", "Install all production runtime and physical owner archives for attribution");
+    const operation_archives = &b.top_level_steps.get("operation-archives").?.step;
+    archive_step.dependOn(operation_archives);
+    if (share_sql)
+        operation_archives.dependOn(&b.addInstallArtifact(sql_compiler, .{}).step);
     for (runtime_library_link_order) |unit| {
         if (!local_inference and unit == .inference) continue;
         const owner = runtime_library_artifacts[@backingInt(unit)].?;
-        archive_step.dependOn(&b.addInstallArtifact(owner, .{}).step);
+        const install = &b.addInstallArtifact(owner, .{}).step;
+        switch (unit) {
+            .api_kernel, .distributed, .storage_kernel, .serverless => operation_archives.dependOn(install),
+            else => archive_step.dependOn(install),
+        }
     }
     if (options.native_storage) |owner| {
         archive_step.dependOn(&b.addInstallArtifact(owner, .{}).step);

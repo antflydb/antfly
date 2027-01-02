@@ -35,7 +35,6 @@ const internal_keys = @import("../internal_keys.zig");
 const portable_backup = @import("../portable_backup.zig");
 const query_api = @import("../../api/query.zig");
 const tables_api = @import("../../api/tables.zig");
-const table_writes = @import("../../api/table_writes.zig");
 const fs_paths = @import("portable_restore.zig").fs_paths;
 
 const full_text_index_defaults = @import("../../common/full_text_index_defaults.zig");
@@ -3742,6 +3741,7 @@ test "lite restore staging exports stable aflite data while writer has open tran
 }
 
 test "lite portable backup roundtrips through normal table backup APIs" {
+    const table_writes = @import("../../api/table_writes.zig");
     // Keep leak/safety checks without capturing every allocation/free stack.
     // Opt into tracing when diagnosing a failure.
     var no_stack_allocator: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });

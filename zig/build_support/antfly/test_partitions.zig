@@ -41,6 +41,19 @@ pub fn setMemoryProfile(b: *std.Build, profile: runtime_memory.TestPartitionProf
     memory_profiles.put(b.allocator, b, profile) catch @panic("OOM");
 }
 
+/// These benchmarks name every case in the root file. Imported implementations
+/// still compile in that root, but have no independent benchmark to run.
+/// Keep the runner's missing-filter error and leave all suite discovery intact.
+pub fn addRootBenchmark(b: *std.Build, tests: *std.Build.Step.Compile, cases: []const []const u8) *std.Build.Step.Run {
+    std.debug.assert(tests.kind == .@"test" and tests.filters.len != 0 and cases.len != 0);
+    const run = b.addRunArtifact(tests);
+    for (cases) |name| run.addArgs(&.{ "--test-filter", name });
+    run.stdio = .inherit;
+    run.has_side_effects = true;
+    processed.putNoClobber(b.allocator, run, {}) catch @panic("OOM");
+    return run;
+}
+
 fn testObject(artifact: *std.Build.Step.Compile) ?*std.Build.Step.Compile {
     if (artifact.kind == .@"test" or artifact.kind == .test_obj) return artifact;
     if (artifact.kind != .exe or artifact.root_module.root_source_file != null) return null;

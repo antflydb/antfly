@@ -2771,6 +2771,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "embedded api openLite resumes generated enrichment after hosted maintenance pause",
         },
     });
+    const released_lite = b.addTest(.{
+        .root_module = embedded_api_mod,
+        .use_llvm = @import("../../../build_support/embedded/source_owner.zig").llvmBackend(target.result),
+        .filters = &.{"operation qualification restores released documents"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("operation-restore-test", "Restore released backup bytes through server and Lite adapters").dependOn(&addFilteredTestRunArtifact(b, released_lite).step);
     const run_embedded_api_tests = addFilteredTestRunArtifact(b, embedded_api_tests);
     const portable_cypher_tests = b.addTest(.{
         .root_module = embedded_api_mod,
@@ -5234,13 +5241,22 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_document_facts_tests = addFilteredTestRunArtifact(b, document_facts_tests);
     b.step("antfly-document-facts-test", "Run focused immutable document facts and scheduling tests").dependOn(&run_document_facts_tests.step);
 
+    const fusion_bench = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/serverless_fusion_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configure(b, fusion_bench, true);
+    @import("operation_bench.zig").add(b, fusion_bench, "serverless-fusion-bench", "paired serverless fusion");
     const ranking_tests = b.addTest(.{
         .name = "serverless-ranking-tests",
         .root_module = document_facts_test_mod,
         .filters = &.{ "serverless.query.top_docs.", "serverless.query.indexed_reader.", "serverless.query.exact_scan." },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    b.step("antfly-serverless-ranking-test", "Run bounded serverless ranking, pagination and exact scan tests").dependOn(&addFilteredTestRunArtifact(b, ranking_tests).step);
+    const ranking_step = b.step("antfly-serverless-ranking-test", "Run bounded serverless ranking, pagination and exact scan tests");
+    ranking_step.dependOn(&addFilteredTestRunArtifact(b, ranking_tests).step);
+    b.top_level_steps.get("operation-tests").?.step.dependOn(ranking_step);
 
     const publication_protocol_tests = b.addTest(.{
         .root_module = document_facts_test_mod,

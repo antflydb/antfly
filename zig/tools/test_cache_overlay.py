@@ -85,16 +85,21 @@ Build Summary: 36/36 steps succeeded
             for path in frozen:
                 self.assertEqual(path.resolve(), path)
                 path.write_text("old")
-                self.assertEqual((source / path.relative_to(overlay)).read_text(), "new")
+                self.assertEqual(
+                    (source / path.relative_to(overlay)).read_text(), "new"
+                )
 
-    def phases(self, step, existing, mode="debug"):
+    def phases(self, step, existing, mode="debug", linux_baseline=True):
         from unittest.mock import patch
 
-        from measure_restore_units import OWNERS, phases
+        from measure_restore_units import OWNERS, SQL, phases
 
-        files = {Path(OWNERS[f"antfly-{name}-coordinator"]) for name in existing}
+        files = {
+            Path(OWNERS[SQL if name == "sql" else f"antfly-{name}-coordinator"])
+            for name in existing
+        }
         with patch.object(Path, "exists", lambda path: path in files):
-            return list(phases(Path("."), mode, "runtime-unit-" + step))
+            return list(phases(Path("."), mode, "runtime-unit-" + step, linux_baseline))
 
     def test_caller_control_and_existing_restore_owner(self):
         from measure_restore_units import API, HANDLER, OWNERS
@@ -108,11 +113,14 @@ Build Summary: 36/36 steps succeeded
         self.assertEqual(self.phases("api_kernel", ["restore"], "fast"), [cold, owner])
 
     def test_private_edits_follow_consumers(self):
-        owners = ["restore", "backup", "query"]
+        owners = ["restore", "backup", "query", "sql"]
         for step, expected in [
-            ("api_kernel", ["cold", "edit-restore", "edit-backup", "edit-query"]),
-            ("storage-adapter", ["cold", "edit-query"]),
-            ("distributed", ["cold", "edit-query"]),
+            (
+                "api_kernel",
+                ["cold", "edit-restore", "edit-backup", "edit-query", "edit-sql"],
+            ),
+            ("storage-adapter", ["cold", "edit-query", "edit-sql"]),
+            ("distributed", ["cold", "edit-query", "edit-sql"]),
             ("serverless", ["cold"]),
         ]:
             with self.subTest(step=step):
@@ -120,6 +128,40 @@ Build Summary: 36/36 steps succeeded
         storage = self.phases("storage-adapter", ["restore"])
         self.assertEqual(storage[-1][1], "antfly-storage-kernel")
         self.assertTrue(storage[-1][2].endswith("/table_reads.zig"))
+
+    def test_fast_profiles_only_measure_linked_sql(self):
+        from unittest.mock import patch
+
+        owners = ["restore", "backup", "query", "sql"]
+        with (
+            patch("platform.system", return_value="Darwin"),
+            patch("platform.machine", return_value="arm64"),
+        ):
+            for step in ("api_kernel", "storage-adapter", "distributed"):
+                with self.subTest(step=step):
+                    darwin = self.phases(step, owners, "fast", linux_baseline=False)
+                    self.assertEqual(darwin[-1][0], "edit-sql")
+                    self.assertEqual(self.phases(step, owners, "fast"), darwin[:-1])
+
+    def test_debug_cache_matrix_tracks_grammar_ownership(self):
+        from unittest.mock import patch
+
+        from check_query_owner_cache import operation_matrix
+
+        with (
+            patch("platform.system", return_value="Linux"),
+            patch("platform.machine", return_value="aarch64"),
+        ):
+            units, edits = operation_matrix(False)
+            self.assertNotIn("sql", units)
+            self.assertEqual(
+                edits["grammar"][1], {"api", "distributed", "storage", "embedded"}
+            )
+            self.assertFalse(edits["sql_compiler"][1])
+            units, edits = operation_matrix(True)
+            self.assertIn("sql", units)
+            self.assertEqual(edits["grammar"][1], {"sql", "embedded"})
+            self.assertEqual(edits["sql_compiler"][1], {"sql"})
 
     def test_candidate_only_uses_one_snapshot_and_no_baseline(self):
         from unittest.mock import patch

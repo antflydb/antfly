@@ -60,6 +60,7 @@ pub const AntflyRootImports = struct {
     darwin_shared_storage_sdk27: bool = false,
     darwin_cross_release_memory: bool = false,
     sanitize_thread: bool = false,
+    linked_sql: bool = false,
     boundary_profile: @import("../embedded/storage_boundary.zig").Profile = .all,
     build_info: @import("../../lib/build_info/build_support.zig").BuildInfo,
     build_options: *std.Build.Step.Options,
@@ -519,6 +520,7 @@ pub const AntflyRootImports = struct {
 
     fn configureBase(self: @This(), mod: *std.Build.Module, link_libc: bool) void {
         mod.addImport("sql_parser", self.sql_parser);
+        mod.addImport("antfly_sql_grammar", mod.owner.modules.get(if (self.linked_sql) "antfly_sql_linked" else "antfly_sql_grammar").?);
         mod.addImport("antfly_decisions", self.decisions);
         self.storage_boundary.configureProfile(mod, false, false, self.boundary_profile);
         // Source/client selection belongs to the final Compile context, after

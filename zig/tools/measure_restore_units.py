@@ -24,7 +24,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-from cache_overlay import compile_state, freeze_zig_sources, link_children
+from cache_overlay import (
+    compile_state,
+    freeze_zig_sources,
+    link_children,
+    shared_sql_compiler,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent / "scripts"))
@@ -37,7 +42,8 @@ OWNERS = {
     f"antfly-{name}-coordinator": f"pkg/antfly-embedded/src/{name}/coordinator.zig"
     for name in ("restore", "backup", "query")
 }
-
+SQL = "antfly-sql-compiler"
+OWNERS[SQL] = "pkg/antfly-embedded/src/sql/grammar.zig"
 
 STORAGE = "antfly-storage-kernel"
 SERVERLESS = "antfly-runtime-serverless"
@@ -46,12 +52,12 @@ PROFILES = {
     "runtime-unit-storage-adapter": (
         STORAGE,
         "pkg/antfly/src/api/table_reads.zig",
-        ("antfly-query-coordinator",),
+        ("antfly-query-coordinator", SQL),
     ),
     "runtime-unit-distributed": (
         "antfly-runtime-distributed",
         "pkg/antfly/src/api/table_reads.zig",
-        ("antfly-query-coordinator",),
+        ("antfly-query-coordinator", SQL),
     ),
     "runtime-unit-serverless": (
         SERVERLESS,
@@ -61,9 +67,15 @@ PROFILES = {
 }
 
 
-def phases(root, optimize, step):
+def profile_owners(step, optimize, linux_baseline=False):
+    shared_sql = shared_sql_compiler(optimize, linux_baseline)
+    return [name for name in PROFILES[step][2] if name != SQL or shared_sql]
+
+
+def phases(root, optimize, step, linux_baseline=False):
     yield "cold", None, None
-    unit, caller, owners = PROFILES[step]
+    unit, caller, _ = PROFILES[step]
+    owners = profile_owners(step, optimize, linux_baseline)
     existing = [name for name in owners if (root / OWNERS[name]).exists()]
     # One edit of the original caller measures the pre-extraction rebuild.
     # Avoid a second cold ReleaseFast compile just for that control.
@@ -106,9 +118,19 @@ def snapshot(root, ref):
     # copies. Refuse to mix versions of assets, submodules or generated data.
     freeze_zig_sources(ROOT, root)
     if ref:
-        changes = git(
-            "diff", "--relative", "--no-renames", "--name-only", "-z", ref, "--", "."
-        ) + new_sources()
+        changes = (
+            git(
+                "diff",
+                "--relative",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                ref,
+                "--",
+                ".",
+            )
+            + new_sources()
+        )
         for name in changes.decode().split("\0"):
             if not name or name.startswith("tools/") or name == "COMPILATION.md":
                 continue
@@ -128,7 +150,8 @@ def snapshot(root, ref):
 
 def measure(root, args, label, report):
     cache = root / ".zig-cache"
-    caller, _, profiles = PROFILES[args.unit]
+    caller, _, _ = PROFILES[args.unit]
+    profiles = profile_owners(args.unit, args.optimize, args.linux_baseline)
     owners = [unit for unit in profiles if (root / OWNERS[unit]).exists()]
     flags = [
         args.unit,
@@ -154,7 +177,9 @@ def measure(root, args, label, report):
             ]
         )
     env = dict(os.environ, ZIG_LOCAL_CACHE_DIR=str(cache))
-    for phase, changed, path in phases(root, args.optimize, args.unit):
+    for phase, changed, path in phases(
+        root, args.optimize, args.unit, args.linux_baseline
+    ):
         if path:
             with (root / path).open("a") as f:
                 f.write(f"\n// Isolated change in {changed}.\n")
@@ -194,6 +219,8 @@ def measure(root, args, label, report):
             )
         }
         output = log.read_text()
+        if SQL not in profiles and f"compile lib {SQL} " in output:
+            raise RuntimeError(f"{name}: unexpected SQL compiler dependency")
         overruns = list(reservation_overruns(output))
         row.update(flags=flags, units={}, reservation_overruns=overruns)
         for overrun in overruns:
@@ -240,7 +267,9 @@ def main():
     ref = None
     if not args.candidate_only:
         ref = (
-            git("rev-parse", "--verify", "--end-of-options", args.baseline + "^{commit}")
+            git(
+                "rev-parse", "--verify", "--end-of-options", args.baseline + "^{commit}"
+            )
             .decode()
             .strip()
         )

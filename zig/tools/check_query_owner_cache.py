@@ -33,7 +33,13 @@ import tempfile
 import time
 from pathlib import Path
 
-from cache_overlay import compile_state, freeze_zig_sources, link_children, own
+from cache_overlay import (
+    compile_state,
+    freeze_zig_sources,
+    link_children,
+    own,
+    shared_sql_compiler,
+)
 
 ZIG_ROOT = Path(__file__).resolve().parents[1]
 
@@ -60,6 +66,7 @@ OPERATION_UNITS = {
     "distributed": ("lib", "antfly-runtime-distributed"),
     "restore": ("lib", "antfly-restore-coordinator"),
     "backup": ("lib", "antfly-backup-coordinator"),
+    "sql": ("lib", "antfly-sql-compiler"),
     "query_page": ("lib", "antfly-query-coordinator"),
     "serverless": ("lib", "antfly-runtime-serverless"),
     "embedded": ("lib", "antfly-storage-engine"),
@@ -85,11 +92,29 @@ OPERATION_EDITS = {
         {"restore"},
     ),
     "restore_plan": ("pkg/antfly/src/api/restore_staging_driver.zig", {"api"}),
+    "sql_compiler": ("pkg/antfly-embedded/src/sql_compile_root.zig", {"sql"}),
+    "grammar": ("pkg/antfly-embedded/src/sql/grammar.zig", {"sql", "embedded"}),
     "staging": (
         "pkg/antfly-embedded/src/storage/lite/restore_staging.zig",
         {"storage", "embedded"},
     ),
 }
+
+
+def operation_matrix(linux_baseline):
+    if shared_sql_compiler("debug", linux_baseline):
+        return OPERATION_UNITS, OPERATION_EDITS
+    # In a direct build a grammar edit must invalidate the parsing callers.
+    # A private edit to the native provider has no production consumers.
+    units = OPERATION_UNITS.copy()
+    del units["sql"]
+    edits = OPERATION_EDITS.copy()
+    edits["sql_compiler"] = (edits["sql_compiler"][0], set())
+    edits["grammar"] = (
+        edits["grammar"][0],
+        {"api", "distributed", "storage", "embedded"},
+    )
+    return units, edits
 
 
 def embedded_link_state(output):
@@ -115,14 +140,15 @@ def main():
     args = parser.parse_args()
     if args.linux_baseline and not args.operations:
         parser.error("--linux-baseline requires --operations")
-    units = OPERATION_UNITS if args.operations else QUERY_UNITS
-    edits = OPERATION_EDITS if args.operations else QUERY_EDITS
+    units, edits = (
+        operation_matrix(args.linux_baseline)
+        if args.operations
+        else (QUERY_UNITS, QUERY_EDITS)
+    )
     steps = ["opaque-query-consumer-compile"]
     if args.operations:
         steps = [
-            "runtime-unit-api_kernel",
-            "runtime-unit-distributed",
-            "runtime-unit-serverless",
+            "operation-archives",
             "capi",
             "lib-raft-test",
             "query-paging-test",

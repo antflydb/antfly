@@ -128,10 +128,10 @@ test "shard paging spends one budget and publishes only a complete plan" {
     var request: api.Reduction = .{ .ptr = &pages, .count = 3, .budget = 8, .offset = 4, .limit = 2, .aggregate = false, .fuse = false, .counts = false, .count_only = false, .read = Page.read };
     var plan: api.Plan = undefined;
     try equal(api.Merge.page, api.reduce(&request, &plan));
-    try equal(api.Plan{ .offset = 4, .limit = 2, .total = 8, .numeric = false }, plan);
+    try equal(api.Plan{ .merge = .{ .offset = 4, .limit = 2 }, .page = .{ .offset = 4, .limit = 2 }, .total = 8, .fold = .none }, plan);
     request.aggregate = true;
     try equal(api.Merge.page, api.reduce(&request, &plan));
-    try equal(api.Plan{ .offset = 0, .limit = 8, .total = 8, .numeric = false }, plan);
+    try equal(api.Plan{ .merge = .{ .offset = 0, .limit = 8 }, .page = .{ .offset = 4, .limit = 2 }, .total = 8, .fold = .local_rows }, plan);
     const previous = plan;
     pages[1].failed = true;
     try equal(api.Merge.failed, api.reduce(&request, &plan));
@@ -151,11 +151,68 @@ test "empty domains and numeric counts keep their distinct merge contracts" {
     var request: api.Reduction = .{ .ptr = &page, .count = 1, .budget = 0, .offset = 4, .limit = 0, .aggregate = true, .fuse = false, .counts = false, .count_only = true, .read = Page.read };
     var plan: api.Plan = undefined;
     try equal(api.Merge.page, api.reduce(&request, &plan));
-    try equal(1, plan.limit);
+    try equal(1, plan.merge.limit);
     page.lane = .numeric;
     try equal(api.Merge.numeric_count, api.reduce(&request, &plan));
     request.counts = true;
     try equal(api.Merge.counts, api.reduce(&request, &plan));
     request.fuse = true;
     try equal(api.Merge.fusion, api.reduce(&request, &plan));
+}
+
+test "ranked pages fold the complete domain before the final visible window" {
+    var pages = [_]Page{ .{ .rows = 4 }, .{ .rows = 3 } };
+    var request: api.Reduction = .{ .ptr = &pages, .count = 2, .budget = 7, .offset = 3, .limit = 2, .aggregate = true, .fuse = false, .counts = false, .count_only = false, .read = Page.read };
+    var plan: api.Plan = undefined;
+    for ([_]bool{ false, true }) |routed| {
+        request.routed = routed;
+        for ([_]bool{ false, true }) |relation| {
+            request.relation = relation;
+            for ([_]bool{ false, true }) |units| {
+                request.units = units;
+                for ([_]bool{ false, true }) |fusion| {
+                    request.fuse = fusion;
+                    for ([_]bool{ false, true }) |count| {
+                        request.count_only = count;
+                        try equal(if (fusion) api.Merge.fusion else api.Merge.page, api.reduce(&request, &plan));
+                        const expected: api.Fold = if (fusion) .fused else if (relation or routed) .captured else if (units) .local_units else .local_rows;
+                        try equal(expected, plan.fold);
+                        try equal(api.Window{ .offset = 0, .limit = 7 }, plan.merge);
+                        try equal(api.Window{ .offset = 3, .limit = if (count) 0 else 2 }, plan.page);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "numeric folds keep the requested window and reject incompatible owners without publishing" {
+    var page = Page{ .rows = 6, .lane = .numeric };
+    var request: api.Reduction = .{ .ptr = &page, .count = 1, .budget = 6, .offset = 4, .limit = 1, .aggregate = true, .fuse = false, .counts = false, .count_only = false, .read = Page.read };
+    var plan: api.Plan = undefined;
+    try equal(api.Merge.page, api.reduce(&request, &plan));
+    try equal(api.Fold.numeric, plan.fold);
+    try equal(api.Window{ .offset = 4, .limit = 1 }, plan.merge);
+    const initial = plan;
+    request.routed = true;
+    try equal(api.Merge.invalid, api.reduce(&request, &plan));
+    request.routed = false;
+    request.units = true;
+    try equal(api.Merge.invalid, api.reduce(&request, &plan));
+    try equal(initial, plan);
+
+    // A captured relation needs the entire domain. A numeric shard lane
+    // alone cannot select the keys-only page or count shortcut.
+    request.units = false;
+    request.relation = true;
+    try equal(api.Merge.page, api.reduce(&request, &plan));
+    try equal(api.Fold.captured, plan.fold);
+    try equal(api.Window{ .offset = 0, .limit = 6 }, plan.merge);
+    request.count_only = true;
+    try equal(api.Merge.page, api.reduce(&request, &plan));
+    try equal(0, plan.page.limit);
+    request.relation = false;
+    request.fuse = true;
+    try equal(api.Merge.fusion, api.reduce(&request, &plan));
+    try equal(api.Fold.fused, plan.fold);
 }
