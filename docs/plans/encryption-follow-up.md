@@ -350,7 +350,18 @@ passed with v0.3.12 `f08d60b9c5b6` and candidate `87905d669b37`
 SQL, SQL catalog search and Cypher modules (log `63e734e4d028`). These
 overlap the focused tests below.
 
-The four Linux v0.3.12 libraries matched their published archives.
+The [native Linux upgrade job](../../.github/workflows/qualify-release-archives.yml)
+uses the same candidate archives as release qualification. It selects
+the runner from the archive architecture and checks Python's loader
+before running all three writer cases. Both workflows passed
+`actionlint` locally. All 19 [pairing and evidence tests](../../scripts/test_local_embedded_upgrade.py)
+passed without Linux binaries (`e2ebf47a50a1`). The broader release and
+dependency checks passed 81 tests and 55 subtests with one skip
+(`4b984a9edd45`), including those 19 cases. All four local copies of
+the released Linux archives and their libraries matched the pinned
+digests. Execution against the four current libraries awaits native CI.
+
+The earlier four Linux v0.3.12 libraries matched their published archives.
 The GNU libraries ran with Debian 12 and the musl libraries with Alpine.
 Each writer opened a temporary directory, advanced it to idle and
 closed it using the released C ABI. ARM64 ran natively on Docker Desktop.

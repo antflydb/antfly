@@ -15329,6 +15329,21 @@ PYTHONPATH=scripts py/packages/embedded/.venv/bin/python -m recovery.local_trans
   --released-sha256 "${ANTFLY_EMBEDDED_V0312_SHA256:?}"
 ```
 
+The [Linux release workflow](../.github/workflows/qualify-release-archives.yml)
+reuses the four production qualification archives. Each runs on a native
+runner selected by archive architecture, including the cross-compiled
+ARM64 musl archive. The job uses the matching GNU or
+[dynamically linked musl Python](https://github.com/astral-sh/python-build-standalone/blob/main/docs/quirks.rst)
+on the host. No local Linux runtime is required.
+
+The [upgrade check](../scripts/ci/qualify_embedded_upgrade.py) verifies
+the interpreter loader, source revision and matching v0.3.12 archive
+before it opens the libraries. Each `embedded-upgrade-<artifact>` report
+contains the native target, Python version, commit, both archive digests
+and the full upgrade receipt, including both library digests. Require
+one report for each Linux row above. A successful cross-compile alone
+cannot qualify an upgrade.
+
 The full receipt requires all three cases. A multi-page graph replacement
 preserves the last write through encrypted backup and recovery. Converting
 a named document table or an empty SQL table with a primary key must

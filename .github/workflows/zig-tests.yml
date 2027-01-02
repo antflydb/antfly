@@ -414,6 +414,7 @@ jobs:
             scripts/ci/test_embedded_sdk_native.py \
             ':(glob)scripts/recovery/**' \
             ':(glob)scripts/test_local_*.py' \
+            scripts/ci/qualify_embedded_upgrade.py \
             scripts/revoke_cluster_access.py \
             scripts/test_revoke_cluster_access.py \
             scripts/managed_fleet.py \
@@ -2912,6 +2913,7 @@ jobs:
           scripts/test_checkpoint_journal_retention.py
           scripts/test_local_cluster.py
           scripts/test_local_data.py
+          scripts/test_local_embedded_upgrade.py
           scripts/test_local_lite.py
           scripts/test_local_receipts.py
           scripts/test_local_rotation.py
