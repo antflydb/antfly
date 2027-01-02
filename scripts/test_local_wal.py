@@ -213,8 +213,13 @@ def test_only_stopped_reads_pin_every_cursor_before_the_first_sample(
     monkeypatch.setattr(
         local_wal, "live_generation_checkpoint", replace_before_reading_last
     )
-    with pytest.raises(ValueError, match="changed during sample"):
-        pins.check(root, targets)
+    # Stopped readers now reject a changed generation at the cursor itself,
+    # before reading its replacement or reaching the end-of-cut recheck.
+    for check in (lambda: pins.check(root, targets), lambda: drill.stores(4)):
+        with pytest.raises(ValueError, match="^pinned QuePaxa checkpoint changed$"):
+            check()
+    assert drill.wal_pins[4] == pins
+    drill.api.processes[4] = object()
     assert drill.stores(4) == targets
     assert drill.wal_pins[4] == pins
 
