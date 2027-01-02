@@ -1059,9 +1059,33 @@ func (db *DB) RunUntilIdle() error {
 // RunUntilIdleJSON drains pending enrichment and index work and returns the
 // post-drain pending work stats JSON.
 func (db *DB) RunUntilIdleJSON() ([]byte, error) {
-	return db.readBuffer(func(handle unsafe.Pointer, out *C.antfly_buffer) C.antfly_error_code {
-		return C.antfly_db_run_until_idle_json((*C.antfly_db)(handle), out)
-	})
+	out, err := db.runUntilIdleBuffer()
+	return takeIdleBuffer(&out, err)
+}
+
+// On failure the caller owns both the native diagnostic and the status.
+// Capture the thread-local error before any cleanup can replace it.
+func (db *DB) runUntilIdleBuffer() (out C.antfly_buffer, err error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	handle, release, err := db.acquire()
+	if err != nil {
+		return out, err
+	}
+	defer release()
+	defer runtime.KeepAlive(db)
+	err = check(C.antfly_db_run_until_idle_json((*C.antfly_db)(handle), &out))
+	return out, err
+}
+
+func takeIdleBuffer(out *C.antfly_buffer, err error) ([]byte, error) {
+	if err != nil {
+		if out.ptr != nil {
+			C.antfly_buffer_free(out)
+		}
+		return nil, err
+	}
+	return takeBuffer(*out), nil
 }
 
 // PendingWorkStatsJSON returns pending index/enrichment work as JSON.

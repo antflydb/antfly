@@ -33,6 +33,7 @@ import {
   InvalidArgumentError,
   NotFoundError,
   OutcomeUnknownError,
+  StalledError,
   UnsupportedError,
 } from "../src/errors.js";
 import { restore, restoreFile } from "../src/files.js";
@@ -40,6 +41,32 @@ import { withArchive } from "../src/marshal.js";
 import { loadNative, type NativeLibrary } from "../src/native.js";
 import { OpenMode, Storage } from "../src/types.js";
 import { describeWithLibrary } from "./helpers.js";
+
+it("releases failed maintenance diagnostics once and preserves the native error", async () => {
+  const bufferFree = vi.fn();
+  const diagnostic = { index_name: "notes", indexed: 1, expected: 2 };
+  let bytes = Buffer.from(JSON.stringify(diagnostic));
+  const drain = (_handle: unknown, out: object, done: (error: null, code: number) => void) => {
+    Object.assign(out, { ptr: koffi.address(bytes), len: bytes.length });
+    done(null, ErrorCode.Stalled);
+  };
+  const db = new Database(
+    { dbRunUntilIdleJson: { async: drain }, bufferFree } as unknown as NativeLibrary,
+    null
+  );
+  try {
+    await expect(db.runUntilIdleStatus()).rejects.toMatchObject({
+      code: ErrorCode.Stalled,
+      body: diagnostic,
+    });
+    expect(bufferFree).toHaveBeenCalledWith({ ptr: koffi.address(bytes), len: bytes.length });
+    bytes = Buffer.from("{");
+    await expect(db.runUntilIdleStatusRaw()).rejects.toThrow(StalledError);
+    expect(bufferFree).toHaveBeenCalledTimes(2);
+  } finally {
+    await db.close();
+  }
+});
 
 it("publishes legacy buffered backups only to new paths and wipes failed writes", async () => {
   const dir = mkdtempSync(join(tmpdir(), "antfly-legacy-afb-"));

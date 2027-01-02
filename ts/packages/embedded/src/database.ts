@@ -20,6 +20,7 @@ import { validateAbi } from "./abi.js";
 import {
   checkCode,
   ErrorCode,
+  errorFromCode,
   InternalError,
   InvalidArgumentError,
   OutcomeUnknownError,
@@ -474,7 +475,24 @@ export class Database implements AsyncDisposable {
     return this.#invokeCode(this.#native.dbRunUntilIdle);
   }
   runUntilIdleStatusRaw(): Promise<Buffer> {
-    return this.#invokeBuffer(this.#native.dbRunUntilIdleJson);
+    return this.#run(async (handle) => {
+      const out = newBufferOut();
+      const code = await callAsync(this.#native.dbRunUntilIdleJson, handle, out);
+      if (code === ErrorCode.OK) return takeBuffer(this.#native, out);
+
+      // The native status is authoritative even if the optional diagnostic
+      // contains only pending work stats or cannot be decoded.
+      const error = errorFromCode(code);
+      const diagnostic = takeBuffer(this.#native, out);
+      if (diagnostic.length) {
+        try {
+          error.body = parseJson(diagnostic);
+        } catch {
+          // Keep the original typed failure.
+        }
+      }
+      throw error;
+    });
   }
   async runUntilIdleStatus(): Promise<PendingWorkStatus> {
     return parseJson(await this.runUntilIdleStatusRaw()) as PendingWorkStatus;
