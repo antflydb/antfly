@@ -56969,7 +56969,19 @@ pub const DataServer = struct {
             // to the pre-restart cache first can pin `runtime_unavailable`
             // for the whole duration of a provider retry even though the
             // certified generation is already queryable.
-            if (try self.snapshotManagedWriterGroupStatusBestEffort(self.alloc, table.name, group_id)) |live_status| {
+            const live = self.snapshotManagedWriterGroupStatusBestEffort(self.alloc, table.name, group_id) catch |err| switch (err) {
+                // The placement view can include an unpublished split target,
+                // or a donor whose public descriptor has just been retired.
+                // Only an owner observation can supply fresh statistics. Keep
+                // the retry and sample the other groups in the same pass.
+                error.TableNotFound => {
+                    budget.recordDeferred();
+                    try self.appendCachedOrSyntheticRuntimeStatus(&items, table, group_id, .stale, budget);
+                    continue;
+                },
+                else => return err,
+            };
+            if (live) |live_status| {
                 var status = live_status;
                 status.withMetadataDefaults(.live_writer_publish, platform_time.monotonicNs());
                 self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
@@ -78689,6 +78701,89 @@ fn consumerTests() type {
             try std.testing.expect((try server.snapshotManagedWriterGroupStatusBestEffort(std.testing.allocator, "docs", 77)) == null);
             try std.testing.expectEqual(@as(usize, 1), probe.calls);
             try std.testing.expect(server.runtime_status_dirty.load(.acquire));
+        }
+
+        test "data runtime missing owner descriptor defers only that group and never fabricates fresh statistics" {
+            if (comptime !control_only_storage_sources) return error.SkipZigTest;
+            const Probe = struct {
+                missing: ?anyerror = error.TableNotFound,
+
+                fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: antfly.db.types.BatchRequest) !?void {
+                    return error.UnexpectedBatch;
+                }
+
+                fn observe(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, table: []const u8) !?runtime_status.LocalTableRuntimeStatus {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqualStrings("docs", table);
+                    if (group_id == 77) {
+                        if (self.missing) |err| return err;
+                    }
+                    return .{ .group_id = group_id, .stats = .{ .source_doc_count = group_id } };
+                }
+            };
+            var probe = Probe{};
+            var server: DataServer = .{
+                .alloc = std.testing.allocator,
+                .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(std.testing.allocator),
+                .read_source = antfly.public_api.ProvisionedTableReadSource.init(
+                    ".",
+                    antfly.public_api.table_catalog.emptyCatalogSource(),
+                    antfly.raft.read_gate.alreadyReadSafeBarrier(),
+                ),
+                .write_source = antfly.public_api.ProvisionedTableWriteSource.init(".", antfly.public_api.table_catalog.emptyCatalogSource()),
+                .status_source = undefined,
+                .api_server_cfg = .{},
+                .query_async_limit = .limited(8),
+                .listener_cfg = undefined,
+            };
+            defer server.deinit();
+            _ = server.write_source.withLocalWriteSource(.{
+                .ptr = &probe,
+                .vtable = &.{ .batch = Probe.batch, .local_runtime_status_group_local = Probe.observe },
+            });
+            const alloc = std.testing.allocator;
+            const groups = [_]RuntimeStatusGroupIndex.Group{
+                .{ .table_id = 7, .group_id = 77 },
+                .{ .table_id = 7, .group_id = 78 },
+            };
+            const table = antfly.metadata.table_manager.TableRecord{ .table_id = 7, .name = "docs" };
+            for (0..3) |pass| {
+                var budget = DataServer.RuntimeStatusRefreshBudget{ .max_db_opens = 0 };
+                var snapshot = (try server.collectOwnedRuntimeSnapshotForTable(&groups, table, null, &budget)).?;
+                defer snapshot.deinit(alloc);
+                const rows = snapshot.statuses.items;
+                try std.testing.expectEqual(2, rows.len);
+                try std.testing.expectEqual(77, rows[0].group_id);
+                try std.testing.expectEqual(78, rows[1].group_id);
+                try std.testing.expectEqual(78, rows[1].stats.source_doc_count);
+                try std.testing.expectEqual(.live_writer_publish, rows[1].metadata.source);
+                try std.testing.expectEqual(.fresh, rows[1].metadata.freshness);
+                try std.testing.expectEqual(0, budget.db_opens);
+                if (pass == 2) {
+                    try std.testing.expectEqual(0, budget.deferred_group_count);
+                    try std.testing.expectEqual(.fresh, rows[0].metadata.freshness);
+                    try std.testing.expectEqual(77, rows[0].stats.source_doc_count);
+                } else {
+                    try std.testing.expectEqual(1, budget.deferred_group_count);
+                    try std.testing.expectEqual(.stale, rows[0].metadata.freshness);
+                    if (pass == 0) {
+                        try std.testing.expectEqual(.synthetic_config, rows[0].metadata.source);
+                        try std.testing.expectEqual(1, budget.placeholder_group_count);
+                        try publishRuntimeStatusGroupForTest(&server.provisioned_storage.runtime_status_cache, "docs", .{
+                            .group_id = 77,
+                            .metadata = .{ .source = .live_writer_publish, .freshness = .fresh, .updated_at_ns = 1 },
+                            .stats = .{ .doc_count = 13, .source_doc_count = 13 },
+                        });
+                    } else {
+                        try std.testing.expectEqual(.cached_snapshot, rows[0].metadata.source);
+                        try std.testing.expectEqual(13, rows[0].stats.source_doc_count);
+                        probe.missing = null;
+                    }
+                }
+            }
+            var budget = DataServer.RuntimeStatusRefreshBudget{ .max_db_opens = 0 };
+            probe.missing = error.OutOfMemory;
+            try std.testing.expectError(error.OutOfMemory, server.collectOwnedRuntimeSnapshotForTable(&groups, table, null, &budget));
         }
 
         test "data runtime raft status changes force immediate store status publication" {
