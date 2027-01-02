@@ -410,6 +410,82 @@ test "blas log-mel skips silent frames without changing a value" {
     }
 }
 
+/// The Whisper front end's input for a device transform
+/// (`whisper.deviceLogMel`): the recording, resampled and bounded as
+/// `whisperMelFromPcmSecondsMels` takes it, reflect-padded by half a window
+/// at both ends and cut into `frames + blocks - 1` rows of one hop, so frame
+/// `t` reads rows `t` to `t + blocks - 1`. Caller frees `rows`.
+pub const WhisperPcmRows = struct {
+    rows: []f32,
+    count: usize,
+    frames: usize,
+
+    /// Hop-wide rows a frame reads.
+    pub const blocks = (WHISPER_N_FFT + WHISPER_HOP_LENGTH - 1) / WHISPER_HOP_LENGTH;
+};
+
+pub fn whisperPcmRows(allocator: std.mem.Allocator, samples: []const f32, sample_rate: u32, seconds: u32) !WhisperPcmRows {
+    if (seconds == 0 or seconds > WHISPER_CHUNK_LENGTH) return error.UnsupportedAudioFormat;
+    const window = try whisperInputWindow(samples, sample_rate);
+    const prepared = try copyOrResample(allocator, window, sample_rate, WHISPER_SAMPLE_RATE);
+    defer allocator.free(prepared);
+    const bounded = prepared[0..@min(prepared.len, @as(usize, seconds) * WHISPER_SAMPLE_RATE)];
+    const n_fft: usize = WHISPER_N_FFT;
+    const hop: usize = WHISPER_HOP_LENGTH;
+    const max_frames = @as(usize, seconds) * WHISPER_SAMPLE_RATE / hop;
+    const padded_len = @max(bounded.len, @as(usize, seconds) * WHISPER_SAMPLE_RATE);
+    const frames = @min(padded_len / hop, max_frames);
+    if (frames == 0) return error.UnsupportedAudioFormat;
+    const count = frames + WhisperPcmRows.blocks - 1;
+    const rows = try allocator.alloc(f32, count * hop);
+    for (rows, 0..) |*value, j| {
+        // As `whisperLogMelBlasFrames` reads frame samples.
+        const idx = generic.reflectSampleIndex(@as(isize, @intCast(j)) - @as(isize, n_fft / 2), padded_len);
+        value.* = if (idx < bounded.len) bounded[idx] else 0;
+    }
+    return .{ .rows = rows, .count = count, .frames = frames };
+}
+
+/// The device transform's constants (`whisper.deviceLogMel`): for each of
+/// `WhisperPcmRows.blocks` hop-wide tap blocks, the windowed DFT rows
+/// `[2 * bins, hop]` (cosine rows, then sine rows, zero past the window),
+/// then the Slaney filterbank over both halves `[n_mels, 2 * bins]`, so the
+/// power spectrum's two halves sum in the filterbank product.
+pub fn whisperDeviceMelConstants(allocator: std.mem.Allocator, n_mels: u32) ![]f32 {
+    const n_fft: usize = WHISPER_N_FFT;
+    const hop: usize = WHISPER_HOP_LENGTH;
+    const bins = n_fft / 2 + 1;
+    const block_len = 2 * bins * hop;
+    const out = try allocator.alloc(f32, WhisperPcmRows.blocks * block_len + @as(usize, n_mels) * 2 * bins);
+    errdefer allocator.free(out);
+    for (0..WhisperPcmRows.blocks) |block| {
+        const columns = out[block * block_len ..][0..block_len];
+        for (0..bins) |k| for (0..hop) |c| {
+            const i = block * hop + c;
+            var cos_value: f32 = 0;
+            var sin_value: f32 = 0;
+            if (i < n_fft) {
+                // The host windows each sample (f32) and then takes the basis.
+                const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n_fft));
+                const w: f32 = 0.5 * (1.0 - @cos(2.0 * std.math.pi * t));
+                const angle = 2.0 * std.math.pi * @as(f64, @floatFromInt(i * k)) / @as(f64, @floatFromInt(n_fft));
+                cos_value = w * @as(f32, @floatCast(@cos(angle)));
+                sin_value = w * @as(f32, @floatCast(-@sin(angle)));
+            }
+            columns[k * hop + c] = cos_value;
+            columns[(bins + k) * hop + c] = sin_value;
+        };
+    }
+    const filters = try generic.melFilterbankWithScale(allocator, n_mels, @intCast(n_fft), WHISPER_SAMPLE_RATE, 0, 0, .slaney);
+    defer allocator.free(filters);
+    const mel = out[WhisperPcmRows.blocks * block_len ..];
+    for (0..n_mels) |m| {
+        @memcpy(mel[m * 2 * bins ..][0..bins], filters[m * bins ..][0..bins]);
+        @memcpy(mel[m * 2 * bins + bins ..][0..bins], filters[m * bins ..][0..bins]);
+    }
+    return out;
+}
+
 /// Mel frames produced for a `seconds` context (100 per second at 16 kHz).
 pub fn whisperFramesForSeconds(seconds: u32) usize {
     return @as(usize, seconds) * (WHISPER_SAMPLE_RATE / WHISPER_HOP_LENGTH);

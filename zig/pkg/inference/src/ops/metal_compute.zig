@@ -29443,6 +29443,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return try cb.cacheRowsEach(self.allocator, q, null, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window);
     }
 
+    /// Several sequences' decode rows as one entry, one row at a time over
+    /// this backend (`ComputeBackend.decodeAttentionRowsEach`).
+    fn decodeAttentionRowsOp(ctx: *anyopaque, q: CT, k: ?CT, v: ?CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, head_dim: usize) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const cb = self.computeBackend();
+        return try cb.decodeAttentionRowsEach(self.allocator, q, k, v, k_caches, v_caches, lengths, heads, head_dim);
+    }
+
     fn pagedKvViewOp(ctx: *anyopaque, request: *const ops.PagedKvViewRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const view = try denseBuf(self.allocator, &.{}, false, &.{0});
@@ -42848,6 +42856,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.kvCacheWrite = kvCacheWriteOp;
         vt.cacheAppendAttentionRows = cacheAppendAttentionRowsOp;
         vt.cacheAttentionRows = cacheAttentionRowsOp;
+        vt.decodeAttentionRows = decodeAttentionRowsOp;
         vt.concatRows2D = concatRows2DOp;
         vt.sliceRows2D = sliceRows2DOp;
         vt.embeddingLookup = embeddingLookupOp;

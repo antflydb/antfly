@@ -4987,6 +4987,10 @@ pub const Node = struct {
     /// Three keeps every stage busy; a fourth would hold its run admission
     /// while it waited inside the model.
     pipelined_transcription_turns: runtime.scheduler.generation_admission.Lane = .{},
+    /// Whisper transcriptions on CUDA run up to `shared_transcription_depth`
+    /// at once: their encoders take the model in turn and their greedy
+    /// decode steps run as one shared step (`execution/whisper_rows.zig`).
+    shared_transcription_turns: runtime.scheduler.generation_admission.Lane = .{},
     /// Live streaming transcription sessions (voice API).
     transcription_sessions: transcription_sessions.Registry,
     /// Coalesce cold VAD construction independently of the warm cache lock.
@@ -13449,6 +13453,7 @@ pub const Node = struct {
         const lease = switch (kind) {
             .serial => self.transcription_turns.acquire(control, true, .{ .active = 1, .queued = limits.queued }),
             .pipelined => self.pipelined_transcription_turns.acquire(control, false, .{ .active = pipelinedTranscriptionDepth(), .queued = limits.queued }),
+            .shared => self.shared_transcription_turns.acquire(control, false, .{ .active = shared_transcription_depth, .queued = limits.queued }),
         };
         return lease catch |err| switch (err) {
             error.GenerationQueueFull => error.QueueFull,
@@ -13468,16 +13473,21 @@ pub const Node = struct {
         return std.math.clamp(depth, 1, 16);
     }
 
+    /// Whisper transcriptions whose decode steps share a step at once.
+    const shared_transcription_depth = 8;
+
     /// Which lane a transcription waits on.
     const TranscriptionTurn = enum {
-        /// One at a time (Whisper).
+        /// One at a time (Whisper on the CPU and Metal).
         serial,
         /// Encoder and decode of different requests overlap (Parakeet).
         pipelined,
+        /// Decode steps of different requests run as one (Whisper on CUDA).
+        shared,
 
         fn of(pipeline: *const TranscriberPipeline) TranscriptionTurn {
             return switch (pipeline.*) {
-                .whisper => .serial,
+                .whisper => |*whisper| if (session_factory.whisperRows(whisper.decoder) != null) .shared else .serial,
                 .parakeet => .pipelined,
             };
         }

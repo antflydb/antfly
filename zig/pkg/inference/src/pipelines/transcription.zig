@@ -437,6 +437,11 @@ pub const TranscriptionPipeline = struct {
     ) !TranscribeResult {
         try self.output_token_budget.check();
         defer if (self.memory_trace_model_key) |key| session_factory.traceCudaMemoryPhase(self.decoder, key, .retirement, .{});
+        // Counted among the model's windows in flight: beside others, the
+        // window's greedy steps share one step with theirs.
+        const rows = session_factory.whisperRows(self.decoder);
+        if (rows) |shared| shared.enterWindow();
+        defer if (rows) |shared| shared.leaveWindow();
         const consumed_before = self.output_token_budget.consumed;
         if (self.execution_control) |control| try control.update(.tokenizing, 0, 1);
         const allocator = self.allocator;
@@ -455,8 +460,13 @@ pub const TranscriptionPipeline = struct {
         const mel_elements = std.math.mul(usize, n_mels, n_frames) catch return error.ResourceLimitExceeded;
         const mel_bytes = std.math.mul(usize, mel_elements, @sizeOf(f32)) catch return error.ResourceLimitExceeded;
         const pcm_bytes = std.math.mul(usize, samples.len, @sizeOf(f32)) catch return error.ResourceLimitExceeded;
+        // A GPU encoder takes the PCM rows and computes the log-mel itself
+        // (`whisper.deviceLogMel`); others take the host's log-mel.
+        const device_frontend = session_factory.whisperDeviceFrontend(self.encoder);
+        const pcm_rows = audio.whisperFramesForSeconds(context_seconds) + audio.WhisperPcmRows.blocks - 1;
         const mel_shape = [_]i64{ 1, @intCast(n_mels), @intCast(n_frames) };
-        var planned = try self.encoder.planShapes(&.{.{ .name = "input_features", .shape = &mel_shape, .dtype = .f32 }}, 1);
+        const pcm_shape = [_]i64{ 1, @intCast(pcm_rows), audio.WHISPER_HOP_LENGTH };
+        var planned = try self.encoder.planShapes(&.{.{ .name = "input_features", .shape = if (device_frontend) &pcm_shape else &mel_shape, .dtype = .f32 }}, 1);
         planned.sequence = @max(planned.sequence, n_frames);
         planned.host_preprocess_bytes = std.math.add(usize, pcm_bytes, mel_bytes) catch return error.ResourceLimitExceeded;
         // Request-owned CPU preprocessing is admitted as it allocates. The
@@ -474,15 +484,20 @@ pub const TranscriptionPipeline = struct {
         if (encoder_permit) |*permit| try stage_runtime.prepareEncoderPermit(self.encoder, self.decoder, self.batch_dispatch, self.execution_control, .incremental, permit);
 
         const mel_started = platform.time.monotonicNs();
-        const mel = try audio.whisperMelFromPcmSecondsMels(allocator, samples, sample_rate, context_seconds, @intCast(n_mels));
-        var mel_owned = true;
-        defer if (mel_owned) allocator.free(mel);
+        var mel_tensor = if (device_frontend) device: {
+            const pcm = try audio.whisperPcmRows(allocator, samples, sample_rate, context_seconds);
+            errdefer allocator.free(pcm.rows);
+            if (pcm.count != pcm_rows) return error.InvalidInputShape;
+            break :device try backends.Tensor.initFloat32Owned(allocator, "input_features", &pcm_shape, pcm.rows);
+        } else host: {
+            const mel = try audio.whisperMelFromPcmSecondsMels(allocator, samples, sample_rate, context_seconds, @intCast(n_mels));
+            errdefer allocator.free(mel);
+            break :host try backends.Tensor.initFloat32Owned(allocator, "input_features", &mel_shape, mel);
+        };
         timing.mel_ns = platform.time.monotonicNs() -| mel_started;
 
-        // 1. Run encoder on [1, n_mels, n_frames] log-mel input.
+        // 1. Run the encoder.
         const encoder_started = platform.time.monotonicNs();
-        var mel_tensor = try backends.Tensor.initFloat32Owned(allocator, "input_features", &mel_shape, mel);
-        mel_owned = false;
         var tensor_owned = true;
         defer if (tensor_owned) mel_tensor.deinit();
         var input_cleanup: RootInput.Cleanup = if (self.incremental_cleanup_contract == .no_enclosing_lanes)
@@ -509,7 +524,14 @@ pub const TranscriptionPipeline = struct {
         @memset(enc_mask, 1);
         var owned_input = try RootInput.OwnedIncrementalInput.take(allocator, &encoder_outputs, self.decoder, &input_cleanup);
         encoder_outputs_live = false;
-        defer owned_input.deinit();
+        // Beside other windows the model gate is taken per call, so the
+        // encoder output's release takes it too (`whisperSharedGate`).
+        defer {
+            const gate = session_factory.whisperSharedGate(self.decoder);
+            if (gate) |mutex| platform.sync.lockYielding(mutex);
+            owned_input.deinit();
+            if (gate) |mutex| mutex.unlock();
+        }
 
         // 2. Decode, retrying at rising temperature when the greedy pass
         //    fails the reference guards (repetitive text or low confidence).
@@ -1010,7 +1032,12 @@ pub const TranscriptionPipeline = struct {
             // forward pass fills KV and predicts the first free token together.
             const prefill_step = decoder_position == 0 or generated_position < prompt_end;
             var decoder_row = try decoder_runtime.step(dec_ids[0..dec_len], decoder_position, stats_request, self.batch_dispatch);
-            if (final_attempt and first_step) input.retireAfterPrefill(decoder_runtime);
+            if (final_attempt and first_step) {
+                const gate = session_factory.whisperSharedGate(self.decoder);
+                if (gate) |mutex| platform.sync.lockYielding(mutex);
+                defer if (gate) |mutex| mutex.unlock();
+                input.retireAfterPrefill(decoder_runtime);
+            }
             first_step = false;
             decoder_position = dec_len;
             defer decoder_row.deinit();
@@ -1129,6 +1156,8 @@ pub const TranscriptionPipeline = struct {
             }
         }
 
+        // The attempt's steps are over: shared steps stop waiting for them.
+        if (decoder_runtime.nativeDecoder()) |decoder| decoder.endSteps();
         // The reference divides by the token count plus the EOT that ended it.
         const avg_logprob: f32 = @floatCast(logprob_sum / @as(f64, @floatFromInt(generated.items.len + 1)));
         const text = try self.tokenizer.decode(allocator, generated.items);
