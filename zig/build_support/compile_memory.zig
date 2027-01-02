@@ -23,6 +23,11 @@ pub fn linuxBaselineCx16(target: std.Target) bool {
     return target.cpu.model == baseline.model and target.cpu.features.eql(features);
 }
 
+/// Reserve 20% above peak, rounded up to Zig's 256-byte units.
+pub fn reservationForPeak(peak: u64) u64 {
+    return @divCeil(peak * 6, 5 * 256) * 256;
+}
+
 /// One row per compiler in the remote-only server link. Each peak is
 /// bytes, never a sum of process peaks. A missing observation preserves
 /// the existing reservation. See COMPILATION.md for the measurement runs.
@@ -115,8 +120,7 @@ pub const StrippedRemote = enum {
             const peak = timed_peak orelse switch (self) {
                 inline else => |profile| @field(row, @tagName(profile)),
             } orelse return null;
-            // Reserve 20% above peak, rounded up to Zig's 256-byte units.
-            return @divCeil(peak * 6, 5 * 256) * 256;
+            return reservationForPeak(peak);
         }
         return null;
     }

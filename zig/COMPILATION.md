@@ -581,6 +581,16 @@ measurement leaves the existing reservation in place.
 | Native compiler runtime | 0.26 | — | 0.26 | — |
 | Zig executable link | — | 4.47 | 2.09 | — |
 
+The separate [Linux Debug qualification](https://github.com/antflydb/antfly/actions/runs/53276627007)
+exceeded its 8 GiB reservation for the LLVM table-write tests, forcing a
+second compilation. The compiler peaked at 11,895,599,104 bytes, and the process sampler
+recorded 11,897,327,616 bytes. Use the higher peak plus 20% (13.30 GiB).
+The local partition peaked at 6.58 GB and keeps its independent 8 GiB
+reservation. The SQL request and Lite benchmark compilers peaked at
+11,448,709,120 and 12,880,146,432 bytes respectively. On Apple Silicon
+Debug the same two compilers reported 13G and 14G. Cover the full reported
+bucket before adding the same 20% margin.
+
 The [operation unit measurements](../docs/design/compilation/operation-boundaries.md#stripped-operation-unit-builds)
 raised the Apple Silicon Debug peaks for serverless, distributed and
 storage adapter compilers. They also supplied the Linux ReleaseFast

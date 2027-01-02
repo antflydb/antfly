@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const reservationForPeak = @import("../../../build_support/compile_memory.zig").reservationForPeak;
 const Arm64GnuRelease = @import("../../../build_support/compile_memory.zig").Arm64GnuRelease;
 const test_owner_names = @import("test_owner_names.zig");
 
@@ -437,6 +438,11 @@ pub fn testCompileMaxRss(name: []const u8, host: std.Target, target: std.Target,
     if (host.os.tag == .macos and host.cpu.arch == .aarch64 and
         target.os.tag == .macos and target.cpu.arch == .aarch64 and optimize == .debug)
     {
+        // Stripped Debug reports 13G and 14G. Cover the whole displayed
+        // bucket before adding headroom to each independent compilation.
+        if (std.mem.eql(u8, name, "operation_sql_requests")) return @max(authored, reservationForPeak(14_000_000_000));
+        if (std.mem.eql(u8, name, "operation_sql_lite")) return @max(authored, reservationForPeak(15_000_000_000));
+
         // Zig 0.17.0, SDK 27.0, baseline CPU, CPU inference dependencies in
         // ReleaseFast. Complete cold compiler peaks were 17,932,107,776 and
         // 14,813,134,848 bytes; the external-transaction Debug correctness
@@ -492,6 +498,11 @@ pub fn testCompileMaxRss(name: []const u8, host: std.Target, target: std.Target,
     if (host.os.tag != .linux or host.cpu.arch != .x86_64 or
         target.os.tag != .linux or target.cpu.arch != .x86_64 or target.abi != .gnu or optimize != .debug)
         return authored;
+    // Stripped x86-64 GNU runs 53274554731 and 53276627007. The LLVM
+    // write tests exceeded 8 GiB and Zig compiled them twice.
+    if (std.mem.eql(u8, name, "api-table-write-implementation-tests")) return @max(authored, reservationForPeak(11_897_327_616));
+    if (std.mem.eql(u8, name, "operation_sql_requests")) return @max(authored, reservationForPeak(11_448_709_120));
+    if (std.mem.eql(u8, name, "operation_sql_lite")) return @max(authored, reservationForPeak(12_880_146_432));
     // Run 38693574492: 16,964,825,088 and 11,133,898,752 bytes.
     // Each floor includes >=25% headroom and fits CI's 22 GiB budget alone.
     // Native Nix glibc-linked Zig 0.17.0, baseline x86_64 GNU Debug:
@@ -982,6 +993,18 @@ test "native Linux Debug auth admission covers measured peak and retains small-o
     try std.testing.expectEqual(7 * gib, testCompileMaxRss("api-derived-coverage-tests", linux, linux, .debug, 7 * gib));
 }
 
+test "SQL request test compilers reserve native Debug peaks independently" {
+    const macos = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
+    const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
+    for ([_][]const u8{ "operation_sql_requests", "operation_sql_lite" }, [_]u64{ 14_000_000_000, 15_000_000_000 }, [_]u64{ 11_448_709_120, 12_880_146_432 }) |name, mac_peak, linux_peak| {
+        try std.testing.expectEqual(reservationForPeak(mac_peak), testCompileMaxRss(name, macos, macos, .debug, 0));
+        try std.testing.expectEqual(reservationForPeak(linux_peak), testCompileMaxRss(name, linux, linux, .debug, 0));
+        try std.testing.expectEqual(0, testCompileMaxRss(name, macos, linux, .debug, 0));
+        try std.testing.expectEqual(0, testCompileMaxRss(name, linux, linux, .fast, 0));
+        try std.testing.expectEqual(20_000_000_000, testCompileMaxRss(name, linux, linux, .debug, 20_000_000_000));
+    }
+}
+
 test "native Darwin Debug test reservations cover measured peaks without unsafe overlap" {
     const macos = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
     const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
@@ -1026,8 +1049,17 @@ test "native Darwin Debug test reservations cover measured peaks without unsafe 
         try std.testing.expectEqual(12 * gib, testCompileMaxRss(name, macos, linux, .debug, 12 * gib));
         try std.testing.expectEqual(12 * gib, testCompileMaxRss(name, linux, macos, .debug, 12 * gib));
         // Some implementation closures now have independent Linux evidence.
-        const linux_floor: usize = if (std.mem.eql(u8, name, "data-runtime-implementation-tests")) 18 else if (std.mem.eql(u8, name, "antfly-hosted-initial-fk-recovery")) 14 else if (std.mem.eql(u8, name, "api-auth-tests")) 17 else 7;
-        try std.testing.expectEqual(linux_floor * gib, testCompileMaxRss(name, linux, linux, .debug, 7 * gib));
+        const linux_floor: usize = if (std.mem.eql(u8, name, "data-runtime-implementation-tests"))
+            18 * gib
+        else if (std.mem.eql(u8, name, "antfly-hosted-initial-fk-recovery"))
+            14 * gib
+        else if (std.mem.eql(u8, name, "api-auth-tests"))
+            17 * gib
+        else if (std.mem.eql(u8, name, "api-table-write-implementation-tests"))
+            reservationForPeak(11_897_327_616)
+        else
+            7 * gib;
+        try std.testing.expectEqual(linux_floor, testCompileMaxRss(name, linux, linux, .debug, 7 * gib));
     }
 }
 

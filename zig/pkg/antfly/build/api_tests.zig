@@ -2178,6 +2178,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .max_rss = @import("runtime_memory.zig").testCompileMaxRss("api-table-write-implementation-tests", b.graph.host.result, target.result, optimize, @as(usize, if (target.result.os.tag == .macos) 12 else 8) * 1024 * 1024 * 1024),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    // The local partition peaked at 6.58 GB. Keep its own 8 GiB floor
+    // independent of the larger LLVM consumer.
+    if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64 and optimize == .debug)
+        @import("../../../build_support/antfly/test_partitions.zig").setAuthoredMaxRss(b, write_implementation_tests, 8 * 1024 * 1024 * 1024);
     const alias_hierarchy_run = b.addRunArtifact(write_implementation_tests);
     @import("../../../build_support/antfly/test_support.zig").configureTestRun(alias_hierarchy_run);
     alias_hierarchy_run.addArgs(&.{ "--test-filter", "hosted distributed grouped hierarchy expands the globally selected shard page" });
@@ -4147,6 +4151,7 @@ fn operationRequestTests(b: *std.Build, module: *std.Build.Module, name: []const
         .name = name,
         .root_module = module,
         .use_llvm = @import("../../../build_support/embedded/shared_library.zig").llvmBackend(module.resolved_target.?.result),
+        .max_rss = @import("runtime_memory.zig").testCompileMaxRss(name, b.graph.host.result, module.resolved_target.?.result, module.optimize, 0),
         .filters = &.{"operation SQL request"},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
