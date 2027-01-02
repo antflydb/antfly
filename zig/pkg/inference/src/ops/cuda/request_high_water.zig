@@ -23,14 +23,22 @@
 //! (in use plus idle) stay under the most it had in use during that request,
 //! and gives back idle buffers that did not fit before a fresh allocation
 //! would pass that mark. The request therefore never holds more device memory
-//! than it already needed at its peak, and at its end the cache is trimmed to
-//! the ordinary budget, so an idle server holds what it held before.
+//! than it already needed at its peak (plus the ordinary budget, unless the
+//! session releases idle temporaries), and at its end the cache is trimmed to
+//! the ordinary budget (or emptied), so an idle server holds what it held
+//! before.
 
 const std = @import("std");
 
 pub const State = struct {
     /// Set at load for the sessions that open requests.
     enabled: bool = false,
+    /// Idle temporaries stay cached only under the request's in-use peak,
+    /// with no ordinary-budget allowance beside it, and the request's end
+    /// releases them all (`idleBudget`). Set at load for LightOnOCR-3: its
+    /// pages' planes (up to 1 GiB each) otherwise left up to the ordinary
+    /// budget idle beside the next request's own peak.
+    release_idle: bool = false,
     /// A request is running.
     active: bool = false,
     /// Device bytes in use at their highest during the current request.
@@ -59,6 +67,12 @@ pub const State = struct {
 
     pub fn note(self: *State, in_use: usize) void {
         if (self.active) self.peak = @max(self.peak, in_use);
+    }
+
+    /// The idle bytes allowed beside what a request holds in use, and kept
+    /// cached after it ends: the ordinary cache budget, or none.
+    pub fn idleBudget(self: *const State, ordinary: usize) usize {
+        return if (self.release_idle) 0 else ordinary;
     }
 };
 
@@ -108,6 +122,23 @@ test "request high-water reuse never holds more than the request had in use" {
     // A new peak keeps no idle bytes beyond the ordinary budget.
     try std.testing.expectEqual(@as(usize, 0), idleAllowance(9 * gb, 2 * gb, 10 * gb, 0));
     try std.testing.expectEqual(gb, idleAllowance(9 * gb, gb / 2, 0, gb));
+}
+
+test "request high-water release keeps idle bytes under the in-use peak and none after the request" {
+    const gb: usize = 1 << 30;
+    var state = State{ .enabled = true, .release_idle = true };
+    try std.testing.expectEqual(@as(usize, 0), state.idleBudget(gb));
+    // Under a 10 GB peak a release that leaves 10 GB held is kept; one GB
+    // more is refused, where the ordinary budget would have kept it.
+    try std.testing.expect(retains(10 * gb, 7 * gb, 10 * gb, state.idleBudget(gb)));
+    try std.testing.expect(!retains(11 * gb, 10 * gb, 10 * gb, state.idleBudget(gb)));
+    try std.testing.expect(retains(11 * gb, 10 * gb, 10 * gb, gb));
+    // A miss that raises the peak keeps no idle bytes; one under the peak
+    // keeps what fits beneath it.
+    try std.testing.expectEqual(@as(usize, 0), idleAllowance(9 * gb, 2 * gb, 10 * gb, state.idleBudget(gb)));
+    try std.testing.expectEqual(2 * gb, idleAllowance(6 * gb, 2 * gb, 10 * gb, state.idleBudget(gb)));
+    state.release_idle = false;
+    try std.testing.expectEqual(gb, state.idleBudget(gb));
 }
 
 test "request high-water state tracks one request at a time" {

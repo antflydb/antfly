@@ -188,10 +188,6 @@ pub const Executor = struct {
     continuation: ?execution_control.InferenceExecutionControl = null,
     access: execution_control.ExecutionAccess = .{},
     prepared_lighton_decode: bool = false,
-    single_frame_lighton_decode: bool = false,
-    gpu_token_burst_lighton_decode: bool = false,
-    gpu_token_burst_width: u8 = 2,
-    gpu_greedy_stream_lighton_decode: bool = false,
     packed_prefill_items: u8 = 1,
     packed_shared_frame: bool = false,
     /// Decode-only steps of sequences a planned step serves run as one

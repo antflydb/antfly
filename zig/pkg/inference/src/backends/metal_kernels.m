@@ -1874,6 +1874,7 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> buffer_copy4_pipeline;
     uint64_t buffer_copy4_dispatches;
     id<MTLComputePipelineState> lightonocr3_recurrent_parallel_pipeline;
+    id<MTLComputePipelineState> lightonocr3_recurrent_parallel_from_pipeline;
     id<MTLComputePipelineState> lightonocr3_prefill_prepare_pipeline;
     id<MTLComputePipelineState> lightonocr3_prefill_norm_pipeline;
     uint64_t lightonocr3_prefill_norm_dispatches;
@@ -7867,13 +7868,17 @@ static NSString *antfly_metal_gated_delta_source(void) {
         "    device float *buffers[15];\n"
         "    CoreParams params;\n"
         "};\n"
+        "struct CoreStateSource {\n"
+        "    device const float *state;\n"
+        "};\n"
            // tile-codegen:begin recurrence.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-        "kernel void antfly_lightonocr3_recurrent_parallel(constant CoreRow *rows [[buffer(0)]],\n"
-        "                                                   uint2 group [[threadgroup_position_in_grid]],\n"
-        "                                                   uint d [[thread_index_in_threadgroup]],\n"
-        "                                                   ushort lane [[thread_index_in_simdgroup]],\n"
-        "                                                   ushort simd [[simdgroup_index_in_threadgroup]]) {\n"
-        "    constant CoreRow &r = rows[group.y];\n"
+        "// One row's step. The state is read from `state_in` and written to the\n"
+        "// row's state buffer; the in-place entry passes that buffer for both. Each\n"
+        "// lane reads every element it writes before writing it, so the two\n"
+        "// entries compute the same values.\n"
+        "__attribute__((always_inline)) inline void antfly_lightonocr3_recurrent_row(constant CoreRow &r, device const float *state_in, uint2 group,\n"
+        "        uint d, ushort lane, ushort simd, threadgroup float *q, threadgroup float *k, threadgroup float *values,\n"
+        "        threadgroup float *reduction, threadgroup float *scales) {\n"
         "    constant CoreParams &p = r.params;\n"
         "    uint h = group.x;\n"
         "    device const float *mixed = r.buffers[0];\n"
@@ -7892,7 +7897,6 @@ static NSString *antfly_metal_gated_delta_source(void) {
         "    device const float *norm = r.buffers[13];\n"
         "    device float *output = r.buffers[14];\n"
         "\n"
-        "    threadgroup float q[128], k[128], values[128], reduction[64], scales[4];\n"
         "    const uint TM = 8, SG = 128 / TM;\n"
         "    antfly_gdn_fused_prepare<true>(mixed,weight,beta,a,alog,dt,history,next,conv,gates,p,h,d,uint(lane),uint(simd),q,k,values,reduction,scales,core!=nullptr);\n"
         "    uint col = simd * TM;\n"
@@ -7906,7 +7910,7 @@ static NSString *antfly_metal_gated_delta_source(void) {
         "#pragma unroll\n"
         "        for (uint t = 0; t < TM / 4; t++) {\n"
         "            float4 v = p.initialized\n"
-        "                           ? *((device const float4 *)(state + h * 128 * 128 + key * 128 + col + t * 4))\n"
+        "                           ? *((device const float4 *)(state_in + h * 128 * 128 + key * 128 + col + t * 4))\n"
         "                           : float4(0);\n"
         "            previous[i][t] = v * scales[2];\n"
         "            memories[t] += previous[i][t] * k[key];\n"
@@ -7959,7 +7963,29 @@ static NSString *antfly_metal_gated_delta_source(void) {
         "        }\n"
         "    }\n"
         "}\n"
+        "kernel void antfly_lightonocr3_recurrent_parallel(constant CoreRow *rows [[buffer(0)]],\n"
+        "                                                   uint2 group [[threadgroup_position_in_grid]],\n"
+        "                                                   uint d [[thread_index_in_threadgroup]],\n"
+        "                                                   ushort lane [[thread_index_in_simdgroup]],\n"
+        "                                                   ushort simd [[simdgroup_index_in_threadgroup]]) {\n"
+        "    threadgroup float q[128], k[128], values[128], reduction[64], scales[4];\n"
+        "    constant CoreRow &r = rows[group.y];\n"
+        "    antfly_lightonocr3_recurrent_row(r, r.buffers[8], group, d, lane, simd, q, k, values, reduction, scales);\n"
+        "}\n"
            // tile-codegen:end recurrence.direct.0 family
+           // tile-codegen:begin recurrence.direct.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+        "// The same step reading each row's state from `sources` (a planned step's\n"
+        "// other slot), so the slot it writes needs no copy of it first.\n"
+        "kernel void antfly_lightonocr3_recurrent_parallel_from(constant CoreRow *rows [[buffer(0)]],\n"
+        "                                                        constant CoreStateSource *sources [[buffer(1)]],\n"
+        "                                                        uint2 group [[threadgroup_position_in_grid]],\n"
+        "                                                        uint d [[thread_index_in_threadgroup]],\n"
+        "                                                        ushort lane [[thread_index_in_simdgroup]],\n"
+        "                                                        ushort simd [[simdgroup_index_in_threadgroup]]) {\n"
+        "    threadgroup float q[128], k[128], values[128], reduction[64], scales[4];\n"
+        "    antfly_lightonocr3_recurrent_row(rows[group.y], sources[group.y].state, group, d, lane, simd, q, k, values, reduction, scales);\n"
+        "}\n"
+           // tile-codegen:end recurrence.direct.8 family
         ANTFLY_MSL_GDN_PREPARE(antfly_lightonocr3_prefill_prepare_parallel, CoreParams, 32, true, p.seq*p.value_heads, ", ushort lane [[thread_index_in_simdgroup]]", "uint(lane)")
            // tile-codegen:begin reduce.recurrent_norm family (do not edit; run: zig build tile-kernel-codegen -- --write)
         ANTFLY_MSL_GDN_NORM(antfly_lightonocr3_prefill_norm_parallel, CoreParams, 32, p.seq*p.value_heads, ", ushort lane [[thread_index_in_simdgroup]]", "uint(lane)")
@@ -9888,32 +9914,37 @@ static NSString *antfly_metal_shader_source(void) {
            "}\n"
            // tile-codegen:end quant_metal.gemv_q8_1.0 family
            "// MMV schedules retain separate exact one-/two-projection accumulator folds.\n"
-           "template<typename Input> inline void antfly_q8_0_mmv_single(device const Input *input, device const uchar *weight, device float *output,\n"
+           "// NR0 output rows per threadgroup share each lane's activation loads;\n"
+           "// every row keeps the same lane split, fold order and reductions.\n"
+           "template<typename Input, uint NR0 = 2u> inline void antfly_q8_0_mmv_single(device const Input *input, device const uchar *weight, device float *output,\n"
            "    uint rows, uint in_dim, uint out_dim, uint row_blocks, threadgroup float *shmem,\n"
            "    ushort lane, ushort sgitg, uint first_o, uint r) {\n"
-           "    const uint NR0 = 2u; const uint NSG = 4u; const uint NQ = 8u; const uint NW = 32u; if (r >= rows || lane >= NW) return;\n"
-           "    uint ix = lane / (NW / NQ); uint il = lane - ix * (NW / NQ); uint ib0 = uint(sgitg) * NQ + ix; uint in_row = r * in_dim; float acc0 = 0.0f; float acc1 = 0.0f;\n"
-           "    for (uint b = ib0; b < row_blocks; b += NSG * NQ) { float x[8]; uint in_off = in_row + b * 32u + il * NQ; for (uint i = 0u; i < NQ; ++i) { x[i] = float(input[in_off + i]); } for (uint row = 0u; row < NR0; ++row) { uint o = first_o + row; if (o >= out_dim) continue; uint off = o * row_blocks * 34u + b * 34u; float d = antfly_q8_0_block_scale(weight, off); float block_acc = 0.0f; for (uint i = 0u; i < NQ; ++i) { block_acc += x[i] * antfly_q8_0_block_value(weight, off, il * NQ + i); } if (row == 0u) acc0 += d * block_acc; else acc1 += d * block_acc; } }\n"
-           "    if (sgitg == 0u) { shmem[lane] = 0.0f; shmem[32u + lane] = 0.0f; } acc0 = simd_sum(acc0); acc1 = simd_sum(acc1); threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "    if (lane == 0u) { shmem[sgitg] = acc0; shmem[32u + sgitg] = acc1; } threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "    float total0 = simd_sum(shmem[lane]); float total1 = simd_sum(shmem[32u + lane]); if (lane == 0u && sgitg == 0u) { uint idx = r * out_dim + first_o; if (first_o < out_dim) output[idx] = total0; if (first_o + 1u < out_dim) output[idx + 1u] = total1; }\n"
+           "    const uint NSG = 4u; const uint NQ = 8u; const uint NW = 32u; if (r >= rows || lane >= NW) return;\n"
+           "    uint ix = lane / (NW / NQ); uint il = lane - ix * (NW / NQ); uint ib0 = uint(sgitg) * NQ + ix; uint in_row = r * in_dim; float acc[NR0]; for (uint row = 0u; row < NR0; ++row) acc[row] = 0.0f;\n"
+           "    for (uint b = ib0; b < row_blocks; b += NSG * NQ) { float x[8]; uint in_off = in_row + b * 32u + il * NQ; for (uint i = 0u; i < NQ; ++i) { x[i] = float(input[in_off + i]); } for (uint row = 0u; row < NR0; ++row) { uint o = first_o + row; if (o >= out_dim) continue; uint off = o * row_blocks * 34u + b * 34u; float d = antfly_q8_0_block_scale(weight, off); float block_acc = 0.0f; for (uint i = 0u; i < NQ; ++i) { block_acc += x[i] * antfly_q8_0_block_value(weight, off, il * NQ + i); } acc[row] += d * block_acc; } }\n"
+           "    if (sgitg == 0u) { for (uint row = 0u; row < NR0; ++row) shmem[row * 32u + lane] = 0.0f; } for (uint row = 0u; row < NR0; ++row) acc[row] = simd_sum(acc[row]); threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    if (lane == 0u) { for (uint row = 0u; row < NR0; ++row) shmem[row * 32u + sgitg] = acc[row]; } threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    float total[NR0]; for (uint row = 0u; row < NR0; ++row) total[row] = simd_sum(shmem[row * 32u + lane]); if (lane == 0u && sgitg == 0u) { uint idx = r * out_dim + first_o; for (uint row = 0u; row < NR0; ++row) { if (first_o + row < out_dim) output[idx + row] = total[row]; } }\n"
            "}\n"
-           "inline void antfly_q8_0_mmv_pair(device const float *input, device const uchar *weight_a, device const uchar *weight_b,\n"
+           "// NR0 output rows of each projection a threadgroup, with each row's\n"
+           "// lane split, fold order and reductions unchanged.\n"
+           "template<uint NR0 = 2u> inline void antfly_q8_0_mmv_pair(device const float *input, device const uchar *weight_a, device const uchar *weight_b,\n"
            "    device float *output_a, device float *output_b, uint rows, uint in_dim, uint out_dim, uint row_blocks,\n"
            "    threadgroup float *shmem, ushort lane, ushort sgitg, uint first_o, uint r) {\n"
-           "    const uint NR0 = 2u; const uint NSG = 4u; const uint NQ = 8u; const uint NW = 32u; if (r >= rows || lane >= NW) return;\n"
-           "    uint ix = lane / (NW / NQ); uint il = lane - ix * (NW / NQ); uint ib0 = sgitg * NQ + ix; uint in_row = r * in_dim; float acc_a0 = 0.0f; float acc_b0 = 0.0f; float acc_a1 = 0.0f; float acc_b1 = 0.0f;\n"
-           "    for (uint b = ib0; b < row_blocks; b += NSG * NQ) { float x[8]; uint in_off = in_row + b * 32u + il * NQ; for (uint i = 0; i < NQ; ++i) { x[i] = input[in_off + i]; } uint o0 = first_o; if (o0 < out_dim) { uint off = o0 * row_blocks * 34u + b * 34u;   float d_a = antfly_q8_0_block_scale(weight_a, off); float d_b = antfly_q8_0_block_scale(weight_b, off); float block_a = 0.0f; float block_b = 0.0f; for (uint i = 0; i < NQ; ++i) { float xv = x[i]; block_a += xv * antfly_q8_0_block_value(weight_a, off, il * NQ + i); block_b += xv * antfly_q8_0_block_value(weight_b, off, il * NQ + i); } acc_a0 += d_a * block_a; acc_b0 += d_b * block_b; } uint o1 = first_o + 1u; if (o1 < out_dim) { uint off = o1 * row_blocks * 34u + b * 34u;   float d_a = antfly_q8_0_block_scale(weight_a, off); float d_b = antfly_q8_0_block_scale(weight_b, off); float block_a = 0.0f; float block_b = 0.0f; for (uint i = 0; i < NQ; ++i) { float xv = x[i]; block_a += xv * antfly_q8_0_block_value(weight_a, off, il * NQ + i); block_b += xv * antfly_q8_0_block_value(weight_b, off, il * NQ + i); } acc_a1 += d_a * block_a; acc_b1 += d_b * block_b; } }\n"
-           "    if (sgitg == 0u) { shmem[lane] = 0.0f; shmem[32u + lane] = 0.0f; shmem[64u + lane] = 0.0f; shmem[96u + lane] = 0.0f; } acc_a0 = simd_sum(acc_a0); acc_b0 = simd_sum(acc_b0); acc_a1 = simd_sum(acc_a1); acc_b1 = simd_sum(acc_b1); threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "    if (lane == 0u) { shmem[sgitg] = acc_a0; shmem[32u + sgitg] = acc_b0; shmem[64u + sgitg] = acc_a1; shmem[96u + sgitg] = acc_b1; } threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "    float total_a0 = simd_sum(shmem[lane]); float total_b0 = simd_sum(shmem[32u + lane]); float total_a1 = simd_sum(shmem[64u + lane]); float total_b1 = simd_sum(shmem[96u + lane]); if (lane == 0u && sgitg == 0u) { uint idx = r * out_dim + first_o; if (first_o < out_dim) { output_a[idx] = total_a0; output_b[idx] = total_b0; } if (first_o + 1u < out_dim) { output_a[idx + 1u] = total_a1; output_b[idx + 1u] = total_b1; } }\n"
+           "    const uint NSG = 4u; const uint NQ = 8u; const uint NW = 32u; if (r >= rows || lane >= NW) return;\n"
+           "    uint ix = lane / (NW / NQ); uint il = lane - ix * (NW / NQ); uint ib0 = sgitg * NQ + ix; uint in_row = r * in_dim; float acc_a[NR0]; float acc_b[NR0]; for (uint row = 0u; row < NR0; ++row) { acc_a[row] = 0.0f; acc_b[row] = 0.0f; }\n"
+           "    for (uint b = ib0; b < row_blocks; b += NSG * NQ) { float x[8]; uint in_off = in_row + b * 32u + il * NQ; for (uint i = 0; i < NQ; ++i) { x[i] = input[in_off + i]; } for (uint row = 0u; row < NR0; ++row) { uint o = first_o + row; if (o >= out_dim) continue; uint off = o * row_blocks * 34u + b * 34u; float d_a = antfly_q8_0_block_scale(weight_a, off); float d_b = antfly_q8_0_block_scale(weight_b, off); float block_a = 0.0f; float block_b = 0.0f; for (uint i = 0; i < NQ; ++i) { float xv = x[i]; block_a += xv * antfly_q8_0_block_value(weight_a, off, il * NQ + i); block_b += xv * antfly_q8_0_block_value(weight_b, off, il * NQ + i); } acc_a[row] += d_a * block_a; acc_b[row] += d_b * block_b; } }\n"
+           "    // Slots: row r of projection a at 64r, of projection b at 64r + 32.\n"
+           "    if (sgitg == 0u) { for (uint row = 0u; row < NR0; ++row) { shmem[64u * row + lane] = 0.0f; shmem[64u * row + 32u + lane] = 0.0f; } } for (uint row = 0u; row < NR0; ++row) { acc_a[row] = simd_sum(acc_a[row]); acc_b[row] = simd_sum(acc_b[row]); } threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    if (lane == 0u) { for (uint row = 0u; row < NR0; ++row) { shmem[64u * row + sgitg] = acc_a[row]; shmem[64u * row + 32u + sgitg] = acc_b[row]; } } threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    float total_a[NR0]; float total_b[NR0]; for (uint row = 0u; row < NR0; ++row) { total_a[row] = simd_sum(shmem[64u * row + lane]); total_b[row] = simd_sum(shmem[64u * row + 32u + lane]); } if (lane == 0u && sgitg == 0u) { uint idx = r * out_dim + first_o; for (uint row = 0u; row < NR0; ++row) { if (first_o + row < out_dim) { output_a[idx + row] = total_a[row]; output_b[idx + row] = total_b[row]; } } }\n"
            "}\n"
            // tile-codegen:begin quant_metal.gemv_q8_1.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            ANTFLY_MSL_ABI_QUANT_REDUCE(antfly_q8_0_linear_mmv) "\n"
-           "    antfly_q8_0_mmv_single(input, weight + p.weight_offset, output, p.rows, p.in_dim, p.out_dim, p.row_blocks, shmem, lane, sgitg, tg.x * 2u, tg.y);\n"
+           "    antfly_q8_0_mmv_single<float, 8u>(input, weight + p.weight_offset, output, p.rows, p.in_dim, p.out_dim, p.row_blocks, shmem, lane, sgitg, tg.x * 8u, tg.y);\n"
            "}\n"
            ANTFLY_MSL_ABI_QUANT_F16_REDUCE(antfly_q8_0_linear_mmv_in_f16) "\n"
-           "    antfly_q8_0_mmv_single(input, weight + p.weight_offset, output, p.rows, p.in_dim, p.out_dim, p.row_blocks, shmem, lane, sgitg, tg.x * 2u, tg.y);\n"
+           "    antfly_q8_0_mmv_single<half, 8u>(input, weight + p.weight_offset, output, p.rows, p.in_dim, p.out_dim, p.row_blocks, shmem, lane, sgitg, tg.x * 8u, tg.y);\n"
            "}\n"
            "kernel void antfly_q8_0_linear_rms_scale_mmv(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_linear_params &p [[buffer(3)]], device const float *norm_weight [[buffer(4)]], device const float *inv_scale [[buffer(5)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    weight += p.weight_offset;\n"
@@ -12577,7 +12608,7 @@ static NSString *antfly_metal_shader_source(void) {
            // tile-codegen:end quant_metal.q8_0_pair_activation_mm_sg_v2.2 family
            // tile-codegen:begin projection.direct.abi.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            ANTFLY_MSL_ABI_QUANT_PAIR_PROJECTION_REDUCE(antfly_q8_0_pair_linear_mmv) "\n"
-           "    antfly_q8_0_mmv_pair(input, weight_a + p.weight_offset, weight_b + p.second_weight_offset, output_a, output_b, p.rows, p.in_dim, p.out_dim, p.row_blocks, shmem, lane, sgitg, tg.x * 2u, tg.y);\n"
+           "    antfly_q8_0_mmv_pair<4u>(input, weight_a + p.weight_offset, weight_b + p.second_weight_offset, output_a, output_b, p.rows, p.in_dim, p.out_dim, p.row_blocks, shmem, lane, sgitg, tg.x * 4u, tg.y);\n"
            "}\n"
            // tile-codegen:end projection.direct.abi.8 family
            // tile-codegen:begin quant_metal.q8_0_pair_linear_r_ext family (do not edit; run: zig build tile-kernel-codegen -- --write)
@@ -34989,8 +35020,9 @@ static int antfly_metal_encode_quant_matmul_none_on_encoder_family(
     } else if (use_mm || use_mm_f16_input) {
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((descriptor->out_dim + 31u) / 32u, (descriptor->rows + 7u) / 8u, 1), MTLSizeMake(128, 1, 1));
     } else if (use_mmv || use_mmv_f16_input) {
-        [encoder setThreadgroupMemoryLength:64u * sizeof(float) atIndex:0];
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((descriptor->out_dim + 1u) / 2u, descriptor->rows, 1), MTLSizeMake(128, 1, 1));
+        // Eight output rows a threadgroup (antfly_q8_0_mmv_single<_, 8>).
+        [encoder setThreadgroupMemoryLength:256u * sizeof(float) atIndex:0];
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((descriptor->out_dim + 7u) / 8u, descriptor->rows, 1), MTLSizeMake(128, 1, 1));
     } else if (use_small_batch) {
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((descriptor->out_dim + 15u) / 16u, (descriptor->rows + small_batch_rows_per_tg - 1u) / small_batch_rows_per_tg, 1), MTLSizeMake(128, 1, 1));
     } else {
@@ -35483,8 +35515,9 @@ static int antfly_metal_encode_quant_matmul_pair_on_encoder(
     if (use_small_batch) {
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((descriptor->out_dim + 15u) / 16u, (descriptor->rows + small_batch_rows_per_tg - 1u) / small_batch_rows_per_tg, 1), MTLSizeMake(128, 1, 1));
     } else if (use_mmv) {
-        [encoder setThreadgroupMemoryLength:128u * sizeof(float) atIndex:0];
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((descriptor->out_dim + 1u) / 2u, descriptor->rows, 1), MTLSizeMake(128, 1, 1));
+        // Four output rows of each projection a threadgroup (antfly_q8_0_mmv_pair<4>).
+        [encoder setThreadgroupMemoryLength:256u * sizeof(float) atIndex:0];
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((descriptor->out_dim + 3u) / 4u, descriptor->rows, 1), MTLSizeMake(128, 1, 1));
     } else {
         const size_t total = descriptor->rows * descriptor->out_dim;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(total, 1, 1), MTLSizeMake(antfly_metal_thread_width(pipeline, total), 1, 1));
@@ -42689,6 +42722,8 @@ static void antfly_metal_initialize_lightonocr3_recurrent(antfly_metal_decode_ru
     if (library != nil) {
         runtime->lightonocr3_recurrent_parallel_pipeline = antfly_metal_make_pipeline(
             runtime->device, library, @"antfly_lightonocr3_recurrent_parallel");
+        runtime->lightonocr3_recurrent_parallel_from_pipeline = antfly_metal_make_pipeline(
+            runtime->device, library, @"antfly_lightonocr3_recurrent_parallel_from");
         runtime->lightonocr3_prefill_prepare_pipeline = antfly_metal_make_pipeline(
             runtime->device, library, @"antfly_lightonocr3_prefill_prepare_parallel");
         runtime->lightonocr3_prefill_norm_pipeline = antfly_metal_make_pipeline(
@@ -44070,6 +44105,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     }
     antfly_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_embed_absolute_position_pipeline, antfly_metal_clear_index_qwen35_fused_decode_pipeline - antfly_metal_clear_index_embed_absolute_position_pipeline + 1u);
     runtime->lightonocr3_recurrent_parallel_pipeline = nil;
+    runtime->lightonocr3_recurrent_parallel_from_pipeline = nil;
     runtime->lightonocr3_prefill_prepare_pipeline = nil;
     runtime->lightonocr3_prefill_norm_pipeline = nil;
     runtime->lightonocr3_prefill_attention_mpp_pipeline = nil;
@@ -47057,11 +47093,15 @@ _Static_assert(offsetof(antfly_metal_lightonocr3_recurrent_row, params) == 120,
                "Metal recurrent params ABI");
 
 // 0 declines before encoding, 1 encoded, negative values report a frame error.
+// `source_handles` (one per row, or NULL) names where each row's state is
+// read from; its state buffer then receives the next state without a copy.
 static int antfly_metal_lightonocr3_encode_recurrent_parallel_narrow(antfly_metal_decode_runtime *runtime,
                                                                id<MTLCommandBuffer> cb, void *const *handles,
                                                                const size_t *offsets, const size_t *bytes,
-                                                               const uint32_t *params, size_t rows, bool store_intermediates) {
-    id<MTLComputePipelineState> pipeline = runtime->lightonocr3_recurrent_parallel_pipeline;
+                                                               const uint32_t *params, size_t rows, bool store_intermediates,
+                                                               void *const *source_handles, const size_t *source_offsets) {
+    id<MTLComputePipelineState> pipeline = source_handles != NULL ? runtime->lightonocr3_recurrent_parallel_from_pipeline
+                                                                  : runtime->lightonocr3_recurrent_parallel_pipeline;
     if (!runtime->lightonocr3_projections_enabled || !runtime->qwen35_ocr_vector_loads_enabled ||
         rows < 1 ||
         rows > 16 || pipeline == nil || pipeline.threadExecutionWidth != 32 ||
@@ -47069,8 +47109,9 @@ static int antfly_metal_lightonocr3_encode_recurrent_parallel_narrow(antfly_meta
         pipeline.staticThreadgroupMemoryLength > runtime->device.maxThreadgroupMemoryLength)
         return 0;
     antfly_metal_lightonocr3_recurrent_row table[16];
-    antfly_metal_planned_encoder_range accesses[16 * 15];
-    __unsafe_unretained id<MTLResource> resources[16 * 15];
+    uint64_t sources[16];
+    antfly_metal_planned_encoder_range accesses[16 * 16];
+    __unsafe_unretained id<MTLResource> resources[16 * 16];
     __unsafe_unretained id<MTLResource> writes[16 * 6];
     size_t resource_count = 0, write_count = 0;
     const size_t write_indices[6] = {7, 8, 9, 10, 11, 14};
@@ -47115,6 +47156,28 @@ static int antfly_metal_lightonocr3_encode_recurrent_parallel_narrow(antfly_meta
                     offsets[ri] < offsets[wi] + bytes[wi])
                     return 0;
             }
+        if (source_handles != NULL) {
+            // The source is read while the state buffer is written: the two
+            // must not overlap, nor may the source overlap any other write.
+            const size_t state_bytes = bytes[row * 15 + 8];
+            id<MTLBuffer> source = (__bridge id<MTLBuffer>)source_handles[row];
+            const uint64_t address = source.gpuAddress;
+            if (source == nil || address == 0 || source_offsets[row] % 16 != 0 ||
+                source_offsets[row] > source.length || state_bytes > source.length - source_offsets[row])
+                return 0;
+            for (size_t w = 0; w < 6; w++) {
+                const size_t wi = row * 15 + write_indices[w];
+                if (table[row].buffers[write_indices[w]] == 0) continue;
+                if (handles[wi] == source_handles[row] && offsets[wi] < source_offsets[row] + state_bytes &&
+                    source_offsets[row] < offsets[wi] + bytes[wi])
+                    return 0;
+            }
+            sources[row] = address + source_offsets[row];
+            resources[resource_count] = source;
+            if (antfly_metal_planned_range_make(source, source_offsets[row], state_bytes,
+                                                 ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[resource_count++], -12) != 0)
+                return -12;
+        }
     }
     // Coalescing is independently qualified; ordinary tracked serial encoders
     // remain the fallback. Range tracking includes all indirect GPU accesses.
@@ -47138,6 +47201,7 @@ static int antfly_metal_lightonocr3_encode_recurrent_parallel_narrow(antfly_meta
     }
     antfly_metal_set_compute_pipeline(encoder, (pipeline));
     [encoder setBytes:table length:rows * sizeof(table[0]) atIndex:0];
+    if (source_handles != NULL) [encoder setBytes:sources length:rows * sizeof(sources[0]) atIndex:1];
     [encoder useResources:resources count:resource_count usage:MTLResourceUsageRead];
     [encoder useResources:writes count:write_count usage:MTLResourceUsageWrite];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(params[2], rows, 1), MTLSizeMake(512, 1, 1));
@@ -47149,7 +47213,7 @@ static int antfly_metal_lightonocr3_encode_recurrent_parallel(antfly_metal_decod
                                                                id<MTLCommandBuffer> cb, void *const *handles,
                                                                const size_t *offsets, const size_t *bytes,
                                                                const uint32_t *params, size_t rows, bool store_intermediates) {
-    if (rows <= 16) return antfly_metal_lightonocr3_encode_recurrent_parallel_narrow(runtime, cb, handles, offsets, bytes, params, rows, store_intermediates);
+    if (rows <= 16) return antfly_metal_lightonocr3_encode_recurrent_parallel_narrow(runtime, cb, handles, offsets, bytes, params, rows, store_intermediates, NULL, NULL);
     return 0;
 }
 static int antfly_metal_finish_recurrent_batch(antfly_metal_decode_runtime *runtime, bool store_intermediates) {
@@ -47538,6 +47602,55 @@ int antfly_metal_decode_runtime_qwen35_core_device(
 ) {
     return antfly_metal_encode_recurrent_core(runtime, handles, offsets, seq, key_heads,
         value_heads, dim, kernel, initialized, false);
+}
+
+/// One planned single-token step that reads its recurrent state from
+/// `source` and writes the next state to handles[8], with no copy between
+/// them and no intermediate stores (handles 9 to 11 are unused). 1 when
+/// encoded, 0 when the parallel kernel declines (the caller copies the state
+/// and runs the ordinary core), negative on a frame error.
+int antfly_metal_decode_runtime_qwen35_step_from_device(
+    antfly_metal_decode_runtime *runtime, void *const *handles, const size_t *offsets,
+    void *source, size_t source_offset, size_t key_heads, size_t value_heads
+) {
+    if (runtime == NULL || handles == NULL || offsets == NULL || source == NULL) return -1;
+    if (key_heads == 0 || key_heads > 64 || value_heads == 0 || value_heads > 64 || value_heads % key_heads != 0) return -2;
+    if (!antfly_metal_decode_runtime_qwen35_core_available(runtime)) return 0;
+    const size_t dim = 128, kernel = 4, channels = (2 * key_heads + value_heads) * dim;
+    const size_t counts[15] = {channels, channels * kernel, value_heads, value_heads, value_heads, value_heads, channels * kernel,
+        channels * kernel, value_heads * dim * dim, 0, 0, 0, value_heads * dim, dim, value_heads * dim};
+    @autoreleasepool {
+        size_t bytes[15];
+        for (size_t i = 0; i < 15; i++) {
+            bytes[i] = counts[i] * sizeof(float);
+            if (i >= 9 && i <= 11) continue;
+            if (handles[i] == NULL) return -4;
+            id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)handles[i];
+            if (offsets[i] > buffer.length || bytes[i] > buffer.length - offsets[i]) return -5;
+        }
+        bool frame_owned = true;
+        id<MTLCommandBuffer> cb = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
+        if (cb == nil) return -6;
+        if (!frame_owned) {
+            for (size_t i = 0; i < 15; i++) {
+                if (i >= 9 && i <= 11) continue;
+                if (antfly_metal_decode_runtime_retain_frame_resource(runtime, (__bridge id<MTLBuffer>)handles[i]) != 0) return -7;
+            }
+            if (antfly_metal_decode_runtime_retain_frame_resource(runtime, (__bridge id<MTLBuffer>)source) != 0) return -7;
+        }
+        const uint32_t params[6] = {1, (uint32_t)key_heads, (uint32_t)value_heads, (uint32_t)dim, (uint32_t)kernel, 1};
+        void *sources[1] = {source};
+        const size_t source_offsets[1] = {source_offset};
+        const int rc = antfly_metal_lightonocr3_encode_recurrent_parallel_narrow(
+            runtime, cb, handles, offsets, bytes, params, 1, false, sources, source_offsets);
+        if (rc <= 0) {
+            // Nothing was encoded; a frame this call opened has no work.
+            if (frame_owned) (void)antfly_metal_decode_runtime_finish_command_buffer(cb, frame_owned, -9);
+            return rc;
+        }
+        const int status = antfly_metal_decode_runtime_finish_command_buffer(cb, frame_owned, -9);
+        return status < 0 ? status : 1;
+    }
 }
 
 int antfly_metal_decode_runtime_apply_mrope_device(
@@ -68326,7 +68439,7 @@ int antfly_metal_decode_runtime_gliner_boundary_reduced_linear_device(
                     break;
                 case ANTFLY_METAL_QUANT_FORMAT_Q8_0:
                     pipeline = runtime->q8_0_mmv_pipeline;
-                    thread_count = 128; outputs_per_group = 2; scratch_floats = 64;
+                    thread_count = 128; outputs_per_group = 8; scratch_floats = 256;
                     break;
                 case ANTFLY_METAL_QUANT_FORMAT_Q4_K:
                     pipeline = runtime->q4_k_reduce_pipeline;
