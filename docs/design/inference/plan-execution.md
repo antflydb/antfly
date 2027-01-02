@@ -30175,6 +30175,295 @@ checkpoint does not fit stinkbug).
   of the E2B tower); an MPP epilogue with bounds would fold them.
 - DiffusionGemma on Metal: see above.
 
+## Gemma 4 on Metal: short-prompt memory attributed, the head screen deleted, the tower's output clips in the projection, the context limit, DiffusionGemma's Q4_0, 2027-01-01 (5)
+
+Branch `followups-gemma-metal6` (on plan-followups 62fdb3201a, round (4)
+merged). stinkbug (M4 Max, 36 GB), ReleaseFast `bench-server` against
+`llama-server` 1.2.0 with `--reasoning-budget 0`, the method of (4): warm,
+prompt cache off, first token the median of `max_tokens` 1 requests, a decode
+token (N-token request − first token) / (N − 1), N = 65 for E2B and E4B and
+129 for A4B. b0 is round (4)'s final head binary (`~/g5-h2x`); h1 is this
+branch with the frame-scratch retention and dense token table described
+below (both reverted before hand-back); h2 is the final head (h1 without
+those two). Each session's arms ran in one hold of the host's GPU lock with
+no build running (`mac-build-slot.sh --timing`). Every row is the planned
+route.
+
+### Short-prompt memory, attributed
+
+Footprint of the worker process (`footprint`, `vmmap -summary`, `heap -s`)
+after round (4)'s request sequence over the 190-token prompt (two warm-ups
+and six `max_tokens` 1 requests, then three of 65 tokens), taken right after
+the last request and again after 5, 20 and 60 s idle. llama.cpp ran without
+`--mmproj` and with `-c 8192`, so no projector figure is subtracted.
+
+E2B, MB:
+
+| | b0 now | b0 20 s | h1 now | h1 20 s | h2 now | h2 20 s | llama.cpp now | llama.cpp 20 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| phys_footprint | 537 | 321 | 426 | 277 | 414 | 263 | 364 | 222 |
+| owned unmapped (graphics) | 196 | 50 | 218 | 74 | 196 | 50 | 136 | 0 |
+| MALLOC_LARGE | 211 | 159 | 78 | 78 | 88 | 88 | 79 | 79 |
+| MALLOC_SMALL | 53 | 41 | 54 | 54 | 54 | 54 | 57 | 57 |
+| untagged VM_ALLOCATE | 51 | 51 | 51 | 51 | 51 | 51 | 79 | 79 |
+| IOAccelerator (graphics) | 15 | 10 | 15 | 10 | 15 | 10 | 7 | 1 |
+
+E4B, MB:
+
+| | b0 now | b0 20 s | h1 now | h1 20 s | h2 now | h2 20 s | llama.cpp now | llama.cpp 20 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| phys_footprint | 586 | 376 | 461 | 318 | 465 | 320 | 482 | 339 |
+| owned unmapped (graphics) | 238 | 100 | 242 | 105 | 238 | 100 | 136 | 0 |
+| MALLOC_LARGE | 211 | 159 | 78 | 78 | 88 | 88 | 81 | 81 |
+
+What the categories hold:
+- **"Metal-owned" is the GPU's recently used memory, not our allocations.**
+  The category that (4) called Metal-owned (`Owned physical footprint
+  (unmapped) (graphics)`) falls within 5 s of the last request, for
+  llama.cpp as for us: llama.cpp's 136 MB goes to 0, ours from 196 to 50 MB
+  (E2B). The 50 MB that stays resident was not attributed further. A
+  buffer trace over every size (`ANTFLY_METAL_TRACE_BUFFER_ALLOC_MIN_MB=0.0001`)
+  puts our own Metal buffers at 72 MB peak and 52 MB live; after warm-up, three
+  requests allocated 425 MB over 2,836 buffers, among them one 1 MiB private
+  buffer per decode step (192 of them) and 769 of about 50 KiB.
+- **Pipeline states and libraries are small.** The worker holds 636 compute
+  pipelines (`heap`: 592 `AGX::HAL200::ComputeProgramVariant`, 3.0 MB; 588
+  `AGXG16XFamilyComputeProgram`, 0.75 MB; 636 pipelines, 0.49 MB) and two
+  decompressed metallibs as `NSConcreteData` (13.6 MB). A standalone probe
+  that builds 400 pipelines from our fast metallib the way the runtime does
+  (concurrently) grows the footprint by 25 MB, nearly all `MALLOC_SMALL`,
+  1.8 MB of it `IOAccelerator`. Command-buffer resource lists are 4.7 MB
+  (96 `MTLResourceList`). The runtime creates no `MTLHeap`; its residency
+  sets hold mapped weights, not new memory.
+- **MALLOC_LARGE was the tokenizer's load, twice over.** `vmmap` split b0's
+  211 MB into 86 MB live and 125.5 MB of `MALLOC_LARGE (empty)`: freed blocks
+  of 110, 69, 38, 30 and 16 MB of virtual size, by their sizes the chunks of
+  the two arenas a Gemma 4 tokenizer is built from (the GGUF metadata parse
+  with the vocabulary and merge arrays, and the JSON tree handed to the
+  tokenizer); with the change below they are gone (MALLOC_LARGE 211 → 88 MB,
+  no empty blocks).
+  On macOS 26 freed large malloc blocks stay dirty, and
+  `malloc_zone_pressure_relief` (what `reclaimUnusedProcessMemory` calls)
+  releases none of them: a standalone check freed 261 MB of large blocks with
+  65 MB touched, and 65.2 MB stayed `MALLOC_LARGE (empty)` after the call, on
+  the default zone and on every zone (only the system's `MallocLargeCache=0`
+  releases them). Both arenas now map their chunks from the OS
+  (`std.heap.page_allocator`) and give them back at deinit. Of the live
+  86 MB, the tokenizer's string merge table (21.5 MB) repeated every merge the
+  packed ID-pair table holds; it now keeps only merges the packed table cannot
+  answer and keys with more than one space (the legacy lookup also matches
+  their other splits), so lookups return the same ranks.
+
+Tried and reverted: keeping up to 32 MiB of released frame scratch on every
+runtime (only the resident-expert runtime keeps it) so that decode steps
+reuse their buffers. The per-step 1 MiB allocations went away (after
+warm-up, three requests allocated 164 MB instead of 425), but the graphics
+figure right after a request did not fall (E2B 196 → 218 MB), which confirms
+it is the GPU's recent working set rather than freed buffers, and the
+retained scratch added 24 MB at idle (50 → 74).
+A dense ID-to-token array (−6.5 MB) made the ordered-WordPiece
+allocation-failure test nondeterministic on Linux and was reverted too.
+
+With the memory bar read the same way for both servers, E2B is
+15% above llama.cpp right after a request (414 against 360 MB in the same
+session) and 20% above at rest (263 against 219: the 50 MB we keep
+resident, where llama.cpp keeps none);
+E4B is below llama.cpp at both points. A4B's served footprint after its
+194-token arm went from 839 MB (b0) to 716 MB (llama.cpp 792).
+
+### The greedy head's Q4_0 screen is deleted
+
+`ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN=q4` was the only way to reach the
+screen; no model declared it. Deleted with it: the screen's runtime state and
+hold API, the long-prompt hold in `generation.zig`, the bounded Q6_K argmax
+kernels (`bounded_q6_argmax.metal`), the fused greedy-head entry and the
+Metal-only `greedy-head` plan rewrite (whose only caller declined wherever the
+screen did not apply), the four screen tests and the host-FFN harness check.
+The two decode tails that called the screen's entry project the head with the
+one-row Q6_K kernel, as the screen did when it did not apply.
+
+The exhaustive Q6_K vocabulary GEMV is at this Mac's read bandwidth. A
+standalone benchmark (262,144 rows, random blocks, median of five command
+buffers of 20 dispatches, `GPUEndTime − GPUStartTime`):
+
+| head width (bytes) | our kernel (llama.cpp's decomposition) | fastest variant tried | uint4 streaming read of the same bytes |
+| --- | --- | --- | --- |
+| 1,536 (330 MB, E2B) | 0.832 ms, 397 GB/s | 0.834 ms (16-bit loads, dot products) | 0.862 ms, 383 GB/s |
+| 2,560 (551 MB, E4B) | 1.378 ms, 400 GB/s | 1.378 ms (four SIMD groups) | 1.437 ms, 383 GB/s |
+| 2,816 (606 MB, A4B) | 1.561 ms, 388 GB/s | 1.557 ms (16-bit loads) | 1.594 ms, 380 GB/s |
+
+Four rows a SIMD group, one row, four SIMD groups, one SIMD group of four
+rows, 16-bit loads with dot products: all within 1% of the current kernel.
+Three streaming probes (one, four and contiguous-slab loads in flight, three
+grid sizes) read no faster. llama.cpp's kernel is the same decomposition at
+the same bandwidth, so an exhaustive head cannot be made clearly faster than
+llama.cpp's; only reading fewer bytes does, which is what the deleted copy
+did.
+
+### The vision sandwich's Q, K, V, O and down output clips in the projection
+
+A many-row BF16 projection whose output alone is clipped now stores the
+clipped product from the two-group 32x64 MPP tile
+(`antfly_bf16_affine_clamp_tile32x64`, epilogue mode 5: the clamp kernel's
+`max` then `min`), the same bits as the projection followed by the clamp pass
+(test "metal clamped BF16 projection equals the projection and the clamp
+pass", bit for bit over three bound combinations at 2,430 x 768 x 768 and
+97 x 256 x 336). Metal's `clippedLinear` serves these requests and declines
+any shape the plain projection serves with another tile. `clippedProjection`
+in the shared sandwich layer asks for an output-only clipped linear once a
+projection's input clip has run, so Q, K, V, O and down lose their separate
+output-clip passes (five a layer). CUDA's clipped linear serves the first
+request with both clips, as before.
+
+| image first token (285 / 292 tokens), ms | b0 | h1 | llama.cpp |
+| --- | ---: | ---: | ---: |
+| E2B | 208.9 | 206.9 | 210.2 |
+| E4B | 318.2 | 315.2 | 329.2 |
+
+The texts after the image are b0's (`f2c4e8968bfa`, `f997a1df02a8`).
+
+### Served (session 1, h1)
+
+| row | first token b0 / h1 / llama.cpp, ms | decode b0 / h1 / llama.cpp, ms a token |
+| --- | --- | --- |
+| E2B, 190 / 197 | 39.5 / 39.6 / 43.3 | 6.96 / 6.86–6.92 / 7.18–7.26 |
+| E2B, 793 / 800 | 109.0 / 108.9 / 124.1 | 6.96–6.97 / 6.90–6.93 / 7.27 |
+| E2B image | 208.9 / 206.9 / 210.2 | 6.98–7.01 / 6.89–6.94 / 7.25–7.27 |
+| E4B, 190 / 197 | 109.1 / 109.3 / 120.1 | 11.85–11.93 / 11.83–11.94 / 11.67–11.83 |
+| E4B, 793 / 800 | 374.0 / 373.7 / 408.4 | 11.95–11.98 / 11.95–11.98 / 11.84–11.87 |
+| E4B image | 318.2 / 315.2 / 329.2 | 11.93–11.96 / 11.95–11.97 / 11.81–11.82 |
+| A4B, 194 / 197 | 201.9 / 201.9 / 204.9 | 9.71–9.85 / 9.80–9.84 / 9.87–9.88 |
+
+Same texts as b0 on every row. E4B decodes 0.1–0.15 ms a token behind
+llama.cpp in this session (round (4)'s session 2 had it ahead); with the
+head at the bandwidth limit the gap is in the layers, not the head.
+
+### Served (session 2, h2, the final head)
+
+Arms b0, h2, llama.cpp, h2 in one hold; the h2 rows are the second h2 arm.
+
+| row | first token b0 / h2 / llama.cpp, ms | decode b0 / h2 / llama.cpp, ms a token |
+| --- | --- | --- |
+| E2B, 190 / 197 | 39.8 / 39.9 / 41.4 | 6.51–6.62 / 6.52–6.54 / 6.81–6.86 |
+| E2B, 793 / 800 | 109.7 / 110.4 / 123.7 | 6.59–6.72 / 6.59–6.85 / 6.87–7.01 |
+| E2B image | 212.7 / 219.6 / 210.3 | 6.54–6.57 / 6.45–6.66 / 6.78–6.82 |
+| E4B, 190 / 197 | 109.2 / 109.3 / 120.0 | 11.31–11.35 / 11.35–11.39 / 11.27–11.31 |
+| E4B, 793 / 800 | 374.4 / 374.3 / 407.3 | 11.37–11.40 / 11.40–11.45 / 11.32–11.37 |
+| E4B image | 324.5 / 321.7 / 328.4 | 11.31–11.36 / 11.32–11.47 / 11.28–11.31 |
+
+Same texts as b0 on every row. Footprint after the arms (image included;
+llama.cpp holds its projector, about 1.02 GB): E2B 656 / 543 / 1,493 MB,
+E4B 706 / 589 / 1,740 MB.
+
+Session 2's h2 image first token (219.6 ms) is an outlier: an image-only
+session right after it, arms b0, h2, b0, h2, gave 211.5, 209.2, 211.5 and
+209.2 ms (the same texts), the 2.0–2.3 ms of session 1; llama.cpp's was
+210.2–210.3 ms in both sessions.
+
+### The context limit (130,891 tokens)
+
+A 1-token request then a 65-token (E2B, E4B) or 129-token (A4B) request,
+one server each, ours and llama.cpp in one hold per model; peak is the
+serving process's `phys_footprint_peak`. llama.cpp loaded the projector for
+E2B and E4B (about 1.02 GB of untagged memory), subtracted here as in round 2.
+Decode is a single 65- or 129-token request, so it moves by about 2 ms a
+token between runs (E4B below).
+
+| model | first token ours / llama.cpp, ms | decode ours / llama.cpp, ms a token | peak ours / llama.cpp, MB |
+| --- | --- | --- | --- |
+| E2B (h1) | 53,681 / 76,746 | 10.42 / 15.50 | 1,390 / ~1,415 |
+| E4B (h1, h2) | 116,896, 116,986 / 140,567, 141,830, 140,424 | 20.80, 18.18 / 101.05, 17.11, 20.02 | 2,750, 2,800 / ~2,780, ~2,830 |
+| A4B (h1) | 270,194 / 288,010 | 16.66 / 23.79 | 3,747 / 3,874 |
+
+llama.cpp's first E4B run (101 ms a token) followed our server in the same
+hold and is an outlier; two later runs gave 17.11 and 20.02. Round 2 had E2B
+at 53,772 ms, 14.50 ms a token and 1,524 MB, and E4B at 116,847 ms, 22.88
+and 2,925 MB. First token is ahead of llama.cpp on all three models, decode
+ahead on E2B and A4B and level on E4B within its spread, and the peak at or
+below llama.cpp's.
+
+### DiffusionGemma: Q4_0 round-to-nearest breaks it
+
+The CUDA planned forward (the shared-base `qwen4-diffusion_gemma` dev CLI,
+`diffusion_gemma generate --full-generate --max-tokens 32`, the raw 12-token
+prompt "What is the capital of France? Answer in one sentence.") on the BF16
+GGUF and on the Q4_0 GGUF's values written back as BF16 (`dgdeq.py`, every
+Q4_0 and Q8_0 tensor dequantized; same names, metadata and order), one
+priority hold:
+
+| weights | planned text |
+| --- | --- |
+| BF16 | `Wait, a plug is a device used to stop the flow of liquid, gas, or electricity. (Wait, a plug is also a device used to stop` |
+| Q4_0 values as BF16 | `111-1111115-the-example-of-a-1511-1111-11` |
+
+The same forward gives fluent text from BF16 and digit noise from the Q4_0
+values, the kind of text both Metal expert schedules gave in (4). Q4_0
+round-to-nearest alone breaks the model (it is not QAT-trained); the Metal
+forward is not shown to be at fault. (The raw prompt has no chat template,
+hence the BF16 text does not answer it; it is the reference only.)
+
+A Q8_0 GGUF in the Q4_0 file's layout is derived on glowworm
+(`google/diffusiongemma-26B-A4B-it-q8_0-gguf/text-q8_0.gguf`, 26.9 GB,
+sha256 b7a45cb6…; every Q4_0 tensor re-quantized to Q8_0 from the BF16 GGUF,
+the Q8_0 token table, F32 norms and BF16 router and self-conditioning
+unchanged). Against BF16 its tensors have cosine 0.99998 and relative error
+0.54–0.61% (Q4_0: 0.9952–0.9962 and 8.7–9.8%).
+
+Not done:
+- The Metal forward on Q8_0 experts. The planned forward admits only BF16
+  streamed banks (the Q4_0 admission of (3) was reverted), and the generic
+  routed-expert path it would take serves Q4_0, Q4_K, Q6_K and BF16 banks
+  only (`routedExpertsPlain`), so Q8_0 banks need a Q8_0 routed-expert kernel
+  in the shared MoE block.
+- The CUDA check of Q8_0 (the CUDA forward needs BF16 banks, so the Q8_0
+  values written back as BF16: a 50 GB file) and the BF16 streamed alternative
+  on Metal (the 50 GB BF16 GGUF on stinkbug, paging on a 36 GB host) both
+  write more than 30 GB and wait for approval.
+- Validation against the CUDA BF16 text and timing.
+
+### Tests and checks
+
+- `zig build check -Dstrip=true`, plain and `-Dcuda=true` (laptop, final
+  tree): pass.
+- `scripts/check_pruned_builds.sh --jobs 2` (glowworm, the final tree less the
+  loader-test commit): 68 builds, 0 failed.
+- Filtered Metal Debug tests (stinkbug, `-Dtest-architectures=gpt`, the h1
+  tree's binary, the stale loader test skipped): 888 selected, 722 passed,
+  160 skipped, 11 failed. Ten are five tests of architectures the pruned
+  binary does not build (`ArchitectureNotBuilt`, each also counted for its
+  error logs); one is "Native source linear assigned scratch preserves all
+  source conversions without transient allocations"
+  (`PreparedKernelBindingChanged`, native CPU, matched by the added
+  `scratch` filter, not touched here). Filters: round (4)'s, plus "clamped
+  BF16", "greedy", "Q6_K", "scratch", "tokenizer". Among the passes: "metal
+  clamped BF16 projection equals the projection and the clamp pass", "metal
+  bounded activation multiply ...", "metal parallel FFN epilogue ...", "long
+  prompts take the deep chunks".
+- The final tree's loader and tokenizer tests (glowworm, pruned CUDA test
+  binary; filters "GGUF BPE", "tokenizer", "rewrite", "long prompts"): 105
+  selected, 88 passed, 14 skipped, 6 failed (three `ArchitectureNotBuilt`
+  tests, each counted twice). "GGUF BPE retains duplicate decode IDs, merge
+  order, normalization and special tokens" passes.
+- `zig build test-tokenizer` (glowworm, final tree): 102 passed, 3 skipped,
+  1 failed: "legacy Unigram normalization is compatible and never publishes
+  a partial strict profile" (`NondeterministicMemoryUsage`), which fails the
+  same way on the base tree (62fdb3201a) on glowworm.
+- Tile codegen (`tile-kernel-codegen -- --write`, twice): the new tile's
+  region and the deleted kernels' region only. Precompiled Metal libraries
+  regenerated (laptop, Xcode toolchain).
+
+### Not done
+
+- E2B's short-prompt footprint is 15% above llama.cpp right after a request
+  and 20% above at rest (the 50 MB kept resident); E4B and A4B are below.
+- E4B decode is 0.05–0.15 ms a token behind llama.cpp at short depth in both
+  sessions; the exhaustive Q6_K head is at the read bandwidth, so the gap is
+  in the layers.
+- DiffusionGemma on Metal with Q8_0 experts (above).
+- The 50 MB of GPU memory kept resident at idle (llama.cpp keeps none) is not
+  attributed, and the per-request buffer churn (425 MB over 2,836 buffers for
+  three requests) was not reduced.
+
 ## Training on plans, S0: the optimizer entries as plan operations, 2027-01-01
 
 Training moves onto plans (`PlanCompute` over `ComputeBackend`) like
