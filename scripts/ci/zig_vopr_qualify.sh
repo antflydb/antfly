@@ -40,6 +40,7 @@ case "$1" in
       --output "$RUNNER_TEMP/vopr-qualify-disk.json" \
       --path /mnt/cache --path "$GITHUB_WORKSPACE" -- \
       python3 tools/run_bounded_zig_build.py --max-rss-cap 23622320128 -- build \
+      quepaxa-vopr-test replicated-cluster-vopr-test \
       antfly-raft-transport-test standby-vopr-test vopr-runtime-test \
       restore-admission-vopr-test secrets-vopr-test \
       -Doptimize=safe --summary all \

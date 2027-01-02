@@ -284,6 +284,25 @@ test "checked seed replays property violations and interrupted executions before
         }));
         try std.testing.expectEqual(@as(u8, 2), probe.starts);
     }
+
+    // The presented choice stream may have come from search. Its cursor
+    // must advance only once, including when execution fails.
+    const injected_id = FailingScenario.fault_id;
+    var probe: Probe = .{ .mode = .interrupted };
+    const config: runner.Config = .{ .seed = 5, .transition_budget = 4, .scenario_context = &probe };
+    var script = choice.Scripted{ .selections = &.{ injected_id, injected_id } };
+    try std.testing.expectError(error.InjectedExecutionFailure, replay.recordChoices(Case, std.testing.allocator, script.source(), config));
+    try std.testing.expectEqual(@as(usize, 2), script.cursor);
+    try std.testing.expectEqual(@as(u8, 2), probe.starts);
+
+    probe = .{ .mode = .interrupted };
+    script = .{ .selections = &.{injected_id} };
+    try std.testing.expectError(error.ScriptExhausted, replay.recordChoices(Case, std.testing.allocator, script.source(), config));
+    try std.testing.expectEqual(@as(u8, 1), probe.starts);
+    probe = .{ .mode = .violation };
+    script = .{ .selections = &.{ injected_id, injected_id, injected_id } };
+    try std.testing.expectError(error.UnusedScriptChoices, replay.recordChoices(Case, std.testing.allocator, script.source(), config));
+    try std.testing.expectEqual(@as(u8, 1), probe.starts);
 }
 
 test "property violations are recorded with stable failure fingerprints" {

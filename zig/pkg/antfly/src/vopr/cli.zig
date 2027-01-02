@@ -157,6 +157,12 @@ fn runCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     }
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output_path, .data = encoded });
     report("recorded", output_path, &artifact);
+    // A campaign retains the candidate before exact replay. A one-shot run
+    // also needs to leave the original evidence behind if replay diverges.
+    if (artifact.failures.items.len != 0 or artifact.summary.?.property_failures != 0) {
+        var verified = try replayKnownScenario(alloc, &artifact);
+        verified.deinit();
+    }
 }
 
 fn replayCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
@@ -832,6 +838,8 @@ fn replayKnownScenarioWithRecorder(
     var replayed = try runKnownScenarioWithChoicesAndRecorder(alloc, recorded, source.source(), recorder);
     errdefer replayed.deinit();
     if (!try recorded.canonicalEqual(&replayed, alloc)) return error.VoprReplayArtifactDiverged;
+    if (antfly.domain_vopr.kindFromArtifact(recorded) != null)
+        try antfly.domain_vopr.verifyCounterpart(alloc, recorded);
     return replayed;
 }
 
@@ -994,7 +1002,10 @@ fn recordCampaignScenario(
 
 fn artifactMatchesScenario(artifact: *const vopr.trace.Trace, scenario: []const u8) bool {
     if (std.mem.eql(u8, scenario, "metadata")) return std.mem.eql(u8, artifact.header.scenario, "metadata-vopr");
-    if (std.mem.eql(u8, scenario, "distributed-data")) return std.mem.eql(u8, artifact.header.scenario, antfly.metadata_vopr_harness.DistributedDataVoprScenario.name);
+    if (std.mem.eql(u8, scenario, "distributed-data")) {
+        _ = antfly.metadata_vopr_harness.DistributedDataVoprCampaignConfig.fromTrace(artifact) catch return false;
+        return true;
+    }
     if (std.mem.eql(u8, scenario, "transaction")) return std.mem.eql(u8, artifact.header.scenario, antfly.transaction_vopr.Scenario.name);
     if (std.mem.eql(u8, scenario, "wal")) return std.mem.eql(u8, artifact.header.scenario, antfly.wal_vopr.CliScenario.name);
     if (std.mem.eql(u8, scenario, "persistent")) return std.mem.eql(u8, artifact.header.scenario, antfly.persistent_vopr.CliScenario.name);

@@ -73,6 +73,12 @@ fn paired(comptime make: anytype, value: u64, budget: u64) !vopr.trace.Trace {
     try std.testing.expect(domain.artifactMatchesCliName(&right, name ++ "-quepaxa"));
     try std.testing.expect(!domain.artifactMatchesCliName(&right, name ++ "-raft"));
     var malformed = left;
+    malformed.config.seed = null;
+    try std.testing.expect(domain.kindFromArtifact(&malformed) == null);
+    malformed = left;
+    malformed.header.system = "unexpected-system";
+    try std.testing.expect(domain.kindFromArtifact(&malformed) == null);
+    malformed = left;
     malformed.config.backend_ids = &.{};
     try std.testing.expect(domain.kindFromArtifact(&malformed) == null);
     const mixed = cluster.backendIds(.raft) ++ cluster.backendIds(.quepaxa);
@@ -130,6 +136,42 @@ fn campaign(
     try expectCoverage(names, seen);
     if (seed == null) {
         if (distinct) |expected| try std.testing.expectEqual(expected, schedules.count());
+    }
+}
+
+test "paired cluster VOPR search compares the counterpart without editing the candidate" {
+    inline for (.{ "transaction", "recovery", "worker", "topology" }) |workload| {
+        inline for (.{ cluster.Engine.raft, cluster.Engine.quepaxa }) |engine| {
+            const name = "replicated-" ++ workload ++ "-" ++ @tagName(engine);
+            const kind = comptime domain.kindFromCliName(name).?;
+            const ids = cluster.backendIds(engine);
+            var original = try vopr.replay.recordSeed(kind.scenario(), allocator, .{
+                .system = "antfly",
+                .seed = 42,
+                .transition_budget = kind.transitionBudget(),
+                .backend_ids = &ids,
+            });
+            defer original.deinit();
+            const initial = try original.renderAlloc(allocator);
+            defer allocator.free(initial);
+            try domain.verifyCounterpart(allocator, &original);
+            const after = try original.renderAlloc(allocator);
+            defer allocator.free(after);
+            try std.testing.expectEqualSlices(u8, initial, after);
+
+            // A disagreement must be observable even when every recorded
+            // transition is still enabled on the other engine.
+            const before = original.observations.items[0];
+            defer original.observations.items[0] = before;
+            const alternate = [_]vopr.observation.Feature{.named("test.unexpected_value", 1)};
+            original.observations.items[0] = .{
+                .index = 0,
+                .features = &alternate,
+                .digest = vopr.observation.digestFeatures(&alternate),
+            };
+            @import("antfly_test_error_logs").expectErrorLogs(1);
+            try std.testing.expectError(error.BackendDivergence, domain.verifyCounterpart(allocator, &original));
+        }
     }
 }
 

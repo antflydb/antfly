@@ -37,14 +37,45 @@ pub fn checkedSeed(comptime Scenario: type, allocator: std.mem.Allocator, config
     return recorded;
 }
 
-/// Return an exactly reproduced failure trace to callers that persist and
-/// reduce it. Interrupted executions must also reproduce before returning.
-pub fn replayedSeed(comptime Scenario: type, allocator: std.mem.Allocator, config: runner.Config) !trace.Trace {
+/// Record a seed when the caller persists the candidate before exact replay.
+/// An execution that returns no complete trace must reproduce here, since
+/// the caller has no valid artifact to pass to the normal replay path.
+pub fn recordSeed(comptime Scenario: type, allocator: std.mem.Allocator, config: runner.Config) !trace.Trace {
     const seed = config.seed orelse return error.MissingReplaySeed;
     var seeded = choice.Seeded.init(seed);
+    return recordChoices(Scenario, allocator, seeded.source(), config);
+}
+
+// A mutator can reject a splice or exhaust a scripted suffix. That is a
+// rejection of the supplied choices, not an interrupted scenario. It must
+// reach the search policy intact instead of replaying an incomplete input.
+const Selection = struct {
+    inner: choice.Source,
+    rejected: bool = false,
+
+    fn source(self: *@This()) choice.Source {
+        return .{ .ptr = self, .choose_fn = choose, .finish_fn = finish };
+    }
+    fn choose(ptr: *anyopaque, request: choice.Request) !@import("id.zig").StableId {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        errdefer self.rejected = true;
+        return self.inner.choose(request);
+    }
+    fn finish(ptr: *anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        errdefer self.rejected = true;
+        try self.inner.finish();
+    }
+};
+
+/// Cover scripted, mutated and spliced schedules too. Replay the recorded
+/// decisions, never rerun a stateful mutator to reconstruct its choices.
+pub fn recordChoices(comptime Scenario: type, allocator: std.mem.Allocator, choices: choice.Source, config: runner.Config) !trace.Trace {
+    var selection: Selection = .{ .inner = choices };
     var interrupted: ?trace.Trace = null;
     defer if (interrupted) |*partial| partial.deinit();
-    var recorded = runner.runCapturingFailure(Scenario, allocator, seeded.source(), config, &interrupted) catch |err| {
+    return runner.runCapturingFailure(Scenario, allocator, selection.source(), config, &interrupted) catch |err| {
+        if (selection.rejected) return err;
         const prefix = if (interrupted) |*p| p else null;
         var source: choice.Replay = .{
             .records = if (prefix) |p| p.choices.items else &.{},
@@ -67,6 +98,12 @@ pub fn replayedSeed(comptime Scenario: type, allocator: std.mem.Allocator, confi
         unexpected.deinit();
         return error.ReplayFailureDiverged;
     };
+}
+
+/// Standalone qualification must verify discovery and replay in fresh
+/// worlds before deciding whether the seed passed.
+pub fn replayedSeed(comptime Scenario: type, allocator: std.mem.Allocator, config: runner.Config) !trace.Trace {
+    var recorded = try recordSeed(Scenario, allocator, config);
     errdefer recorded.deinit();
     var repeated = try exactWithContext(Scenario, allocator, &recorded, config.scenario_context);
     defer repeated.deinit();

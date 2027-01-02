@@ -119,6 +119,7 @@ class SoakTests(unittest.TestCase):
             )
             result = subprocess.run(
                 ["bash", "-e", "-o", "pipefail", "-c", command],
+                check=False,
                 cwd=root,
                 env={
                     **os.environ,
@@ -199,6 +200,7 @@ class SoakTests(unittest.TestCase):
                 command = textwrap.dedent(step.split("        run: |\n", 1)[1])
                 result = subprocess.run(
                     shell + ["-c", command],
+                    check=False,
                     cwd=root,
                     env={
                         **os.environ,
@@ -232,6 +234,8 @@ class SoakTests(unittest.TestCase):
                 "Test production transport and runtime scheduling",
                 "runtime",
                 [
+                    "quepaxa-vopr-test",
+                    "replicated-cluster-vopr-test",
                     "antfly-raft-transport-test",
                     "standby-vopr-test",
                     "vopr-runtime-test",

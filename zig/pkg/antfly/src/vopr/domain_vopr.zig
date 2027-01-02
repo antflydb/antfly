@@ -1130,9 +1130,41 @@ pub fn recordClockLeaseTtl(allocator: Allocator, seed: u64) !vopr.trace.Trace {
 }
 
 pub fn replayKnown(allocator: Allocator, artifact: *const vopr.trace.Trace) !vopr.trace.Trace {
-    return switch (kindFromArtifact(artifact) orelse return error.UnsupportedDomainScenario) {
-        inline else => |kind| vopr.replay.exact(kind.scenario(), allocator, artifact),
+    var replayed = switch (kindFromArtifact(artifact) orelse return error.UnsupportedDomainScenario) {
+        inline else => |kind| try vopr.replay.exact(kind.scenario(), allocator, artifact),
     };
+    errdefer replayed.deinit();
+    try verifyCounterpart(allocator, artifact);
+    return replayed;
+}
+
+/// Call after the producing engine has replayed the artifact exactly. A
+/// mutated or spliced history cannot be reconstructed from its seed alone.
+/// Require the other engine to consume the very same decisions, including
+/// transition parameters, and to reproduce every application observation.
+pub fn verifyCounterpart(allocator: Allocator, artifact: *const vopr.trace.Trace) !void {
+    const original = kindFromArtifact(artifact) orelse return error.UnsupportedDomainScenario;
+    const engine = original.consensusEngine() orelse return;
+    var reference = artifact.*;
+    const other_ids = switch (engine) {
+        .raft => replication.backendIds(.quepaxa),
+        .quepaxa => replication.backendIds(.raft),
+    };
+    reference.config.backend_ids = &other_ids;
+    const counterpart = kindFromArtifact(&reference) orelse return error.MissingReplicationCounterpart;
+    if (counterpart.consensusEngine() == null or counterpart.consensusEngine() == engine) return error.InvalidReplicationCounterpart;
+    var choices = vopr.choice.Replay{
+        .records = reference.choices.items,
+        .expected_transitions = reference.transitions.items,
+    };
+    var compared = switch (counterpart) {
+        inline else => |kind| if (comptime kind.spec().engine != null)
+            try runWithChoices(kind.scenario(), allocator, &reference, choices.source(), null)
+        else
+            return error.InvalidReplicationCounterpart,
+    };
+    defer compared.deinit();
+    if (!try reference.canonicalEqual(&compared, allocator)) return error.BackendDivergence;
 }
 
 /// Every CLI operation uses the same registration for execution, exact
@@ -1222,9 +1254,16 @@ pub const Kind = enum {
         };
     }
 
+    pub fn consensusEngine(self: Kind) ?replication.Engine {
+        return switch (self) {
+            inline else => |kind| kind.spec().engine,
+        };
+    }
+
     fn matches(comptime self: Kind, artifact: *const vopr.trace.Trace) bool {
         if (!std.mem.eql(u8, artifact.header.scenario, self.scenario().name)) return false;
         if (self.spec().engine) |engine| {
+            if (artifact.config.seed == null or !std.mem.eql(u8, artifact.header.system, "antfly")) return false;
             const ids = replication.backendIds(engine);
             return std.mem.eql(u64, artifact.config.backend_ids, &ids);
         }
@@ -1252,7 +1291,7 @@ pub fn recordNamed(allocator: Allocator, cli_name: []const u8, seed: u64) !vopr.
             const registration = comptime kind.spec();
             if (registration.engine) |engine| {
                 const ids = replication.backendIds(engine);
-                break :blk try vopr.replay.replayedSeed(kind.scenario(), allocator, .{
+                break :blk try vopr.replay.recordSeed(kind.scenario(), allocator, .{
                     .system = "antfly",
                     .seed = seed,
                     .transition_budget = registration.budget,
@@ -1277,7 +1316,7 @@ fn runWithChoices(
     source: vopr.choice.Source,
     recorder: ?*vopr.flight_recorder.Recorder,
 ) !vopr.trace.Trace {
-    return vopr.runner.run(Scenario, allocator, source, .{
+    return vopr.replay.recordChoices(Scenario, allocator, source, .{
         .system = artifact.header.system,
         .seed = artifact.config.seed,
         .transition_budget = artifact.config.transition_budget,
