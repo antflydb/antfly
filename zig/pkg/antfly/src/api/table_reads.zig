@@ -15284,6 +15284,12 @@ const RoutedRankedPin = struct {
             .remote => |*read| try read.validateCurrent(),
         }
     }
+    pub fn hasReservation(self: *const @This()) bool {
+        return switch (self.owner) {
+            inline else => |read| read.reserved,
+        };
+    }
+
     pub fn alignReserved(self: *@This()) !bool {
         return switch (self.owner) {
             .local => |*read| read.alignReserved(),

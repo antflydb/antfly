@@ -6720,7 +6720,7 @@ pub const DB = struct {
         if (!entry.analysis_mutex.tryLockShared()) return .busy;
         defer entry.analysis_mutex.unlockShared();
         const pin = entry.takePendingThrough(revision) orelse return .done;
-        defer pin.release();
+        defer pin.finish();
         // Never combine a skipped primary boundary with later postings.
         const registry = manager.schema_registry orelse return .done;
         if (pin.revision != revision or entry.backfill_active.load(.acquire) != 0 or
@@ -69897,6 +69897,7 @@ pub const DB = struct {
 
             fn atTarget(pin: Reservation, target: u64, generation: u64) !?*index_mod.IndexSnapshot {
                 if (pin.revision() != target or pin.identity() != generation) return error.CatalogGenerationChanged;
+                if (pin == .pending and pin.pending.abandoned.load(.acquire)) return error.IndexRebuilding;
                 return pin.snapshot();
             }
 
@@ -167648,6 +167649,23 @@ test "published text query pins the routed primary scope before ranking direct f
         try db.executor.waitForIndexes(2, &.{"rank"});
         // An overlapping physical fence needs exactly revision 2. It
         // cannot admit revision 1 or follow the next writer to revision 3.
+        {
+            var fence = try acquireFixtureStatementFence(&db);
+            defer fence.release();
+            aligning = try db.captureRankedStatementAtFence(a, routed, &fence);
+        }
+        try t.expect(aligning.?.canAlign());
+        try t.expect(!try aligning.?.alignReserved());
+        // Cancel the publisher's handoff before the predicate replays.
+        // A discarded slot must not sleep until the request deadline or
+        // consume the scorer alone. A fresh admission can reserve it again.
+        const primary = db.core.textIndexEntry("primary").?;
+        const retired = primary.takePendingThrough(2) orelse return error.MissingScopedReservation;
+        retired.finish();
+        try t.expectError(error.IndexRebuilding, aligning.?.alignReserved());
+        try t.expectEqual(1, aligning.?.revision());
+        aligning.?.deinit();
+        aligning = null;
         {
             var fence = try acquireFixtureStatementFence(&db);
             defer fence.release();

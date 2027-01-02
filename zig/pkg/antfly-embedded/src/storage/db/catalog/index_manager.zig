@@ -2212,6 +2212,7 @@ pub const IndexManager = struct {
             // One producer, immutable after publication, lifetime shared
             // with the pending primary transaction.
             ready: std.atomic.Value(?*index_mod.IndexSnapshot) = .init(null),
+            abandoned: std.atomic.Value(bool) = .init(false),
 
             refs: std.atomic.Value(usize) = .init(1),
             alloc: Allocator,
@@ -2223,6 +2224,15 @@ pub const IndexManager = struct {
             pub fn complete(self: *PendingCut, view: *index_mod.IndexSnapshot) void {
                 if (!view.private_visibility or view.read_context != null or self.refs.load(.acquire) == 1) return;
                 self.ready.store(view.retain(), .release);
+            }
+
+            /// Drop the publication slot's reference. Readers can stop
+            /// waiting immediately if replay skipped this exact boundary,
+            /// the binding changed or retention pressure retired the slot.
+            /// Borrowers only release their own references.
+            pub fn finish(self: *PendingCut) void {
+                if (self.ready.load(.acquire) == null) self.abandoned.store(true, .release);
+                self.release();
             }
 
             pub fn release(self: *PendingCut) void {
@@ -2295,7 +2305,7 @@ pub const IndexManager = struct {
                 (old == null or !coalesces(old.?, binding, revision, applied));
             if (install) self.pending_cut = pin;
             self.cut_mutex.unlock();
-            if (!install) pin.release() else if (old) |prev| prev.release();
+            if (!install) pin.release() else if (old) |prev| prev.finish();
         }
 
         fn retainPendingForReplay(self: *TextIndex, sequence: u64, binding: ?TextCut.Binding, retired: *?*PendingCut) ?*PendingCut {
@@ -2443,7 +2453,7 @@ pub const IndexManager = struct {
             const pending = self.pending_cut;
             const discard = pending != null and (revision == null or pending.?.revision < revision.?);
             if (discard) self.pending_cut = null;
-            defer if (discard) pending.?.release();
+            defer if (discard) pending.?.finish();
             if (old == null or (revision != null and old.?.revision >= revision.?)) {
                 self.cut_mutex.unlock();
                 return;
@@ -2483,7 +2493,7 @@ pub const IndexManager = struct {
                 // A foreground capture may publish before the replay
                 // callback. It owns the same handoff obligation, but a
                 // newer or rebuilt projection cannot fulfill this pin.
-                defer pending.release();
+                defer pending.finish();
                 if (pending.revision == revision and pending.identity == identity) pending.complete(snapshot);
             }
             if (!install) candidate.release() else if (old) |cut| cut.release();
@@ -7523,7 +7533,7 @@ pub const IndexManager = struct {
         // opened earlier but still waiting to enter the pending slot.
         var current = try store.beginReadTxn();
         var retired: ?*TextIndex.PendingCut = null;
-        defer if (retired) |old| old.release();
+        defer if (retired) |old| old.finish();
         const pin = blk: {
             self.catalog_mutex.lockShared();
             defer self.catalog_mutex.unlockShared();

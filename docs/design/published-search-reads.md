@@ -580,6 +580,14 @@ generation and that the predicate has ordinal coverage. Advance them
 together or leave the original pair intact. Beginning statistics or
 ranking releases unused reservations and fixes the statement view.
 
+Once an owner has reserved the exact target, poll that reservation under
+the statement deadline and replay budget. Acquiring the owner again can
+race the next write and discard every other shard's usable reader. If a
+publisher drops a pending slot without fulfilling it, wake the reader at
+its next poll so it can abandon the whole cut. A remote owner can report
+that retirement only as an acknowledged admission failure. A lost reply
+cannot authorize retrying the operation on the same handle.
+
 A shadow index takes a fresh instance ID from the serving catalog at
 adoption. Detach drops private replay state. The catalog unlinks dependent
 readers before retiring the predecessor so the later close need not walk
