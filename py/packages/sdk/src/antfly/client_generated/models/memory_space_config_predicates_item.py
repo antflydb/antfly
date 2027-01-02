@@ -6,6 +6,7 @@ from typing import Any, TypeVar, cast
 from attrs import define as _attrs_define
 
 from ..models.memory_space_config_predicates_item_cardinality import MemorySpaceConfigPredicatesItemCardinality
+from ..models.memory_space_config_predicates_item_properties_item import MemorySpaceConfigPredicatesItemPropertiesItem
 from ..types import UNSET, Unset
 
 T = TypeVar("T", bound="MemorySpaceConfigPredicatesItem")
@@ -20,12 +21,18 @@ class MemorySpaceConfigPredicatesItem:
             MemorySpaceConfigPredicatesItemCardinality.MANY.
         subject_type (None | str | Unset):
         object_type (None | str | Unset):
+        inverse (None | str | Unset):
+        properties (list[MemorySpaceConfigPredicatesItemPropertiesItem] | Unset):
+        sub_predicate_of (None | str | Unset):
     """
 
     name: str
     cardinality: MemorySpaceConfigPredicatesItemCardinality | Unset = MemorySpaceConfigPredicatesItemCardinality.MANY
     subject_type: None | str | Unset = UNSET
     object_type: None | str | Unset = UNSET
+    inverse: None | str | Unset = UNSET
+    properties: list[MemorySpaceConfigPredicatesItemPropertiesItem] | Unset = UNSET
+    sub_predicate_of: None | str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         name = self.name
@@ -46,6 +53,25 @@ class MemorySpaceConfigPredicatesItem:
         else:
             object_type = self.object_type
 
+        inverse: None | str | Unset
+        if isinstance(self.inverse, Unset):
+            inverse = UNSET
+        else:
+            inverse = self.inverse
+
+        properties: list[str] | Unset = UNSET
+        if not isinstance(self.properties, Unset):
+            properties = []
+            for properties_item_data in self.properties:
+                properties_item = properties_item_data.value
+                properties.append(properties_item)
+
+        sub_predicate_of: None | str | Unset
+        if isinstance(self.sub_predicate_of, Unset):
+            sub_predicate_of = UNSET
+        else:
+            sub_predicate_of = self.sub_predicate_of
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -59,6 +85,12 @@ class MemorySpaceConfigPredicatesItem:
             field_dict["subject_type"] = subject_type
         if object_type is not UNSET:
             field_dict["object_type"] = object_type
+        if inverse is not UNSET:
+            field_dict["inverse"] = inverse
+        if properties is not UNSET:
+            field_dict["properties"] = properties
+        if sub_predicate_of is not UNSET:
+            field_dict["sub_predicate_of"] = sub_predicate_of
 
         return field_dict
 
@@ -92,11 +124,41 @@ class MemorySpaceConfigPredicatesItem:
 
         object_type = _parse_object_type(d.pop("object_type", UNSET))
 
+        def _parse_inverse(data: object) -> None | str | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(None | str | Unset, data)
+
+        inverse = _parse_inverse(d.pop("inverse", UNSET))
+
+        _properties = d.pop("properties", UNSET)
+        properties: list[MemorySpaceConfigPredicatesItemPropertiesItem] | Unset = UNSET
+        if _properties is not UNSET:
+            properties = []
+            for properties_item_data in _properties:
+                properties_item = MemorySpaceConfigPredicatesItemPropertiesItem(properties_item_data)
+
+                properties.append(properties_item)
+
+        def _parse_sub_predicate_of(data: object) -> None | str | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(None | str | Unset, data)
+
+        sub_predicate_of = _parse_sub_predicate_of(d.pop("sub_predicate_of", UNSET))
+
         memory_space_config_predicates_item = cls(
             name=name,
             cardinality=cardinality,
             subject_type=subject_type,
             object_type=object_type,
+            inverse=inverse,
+            properties=properties,
+            sub_predicate_of=sub_predicate_of,
         )
 
         return memory_space_config_predicates_item

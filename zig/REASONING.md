@@ -758,6 +758,74 @@ Code:
 - `e2e/antfly/test_graph_rules.py`: the preview and rules in statements
   against a real graph. `e2e/antfly/test_reason.py` covers the tool.
 
+### Memory: predicates, pattern recall and derivation
+
+Phases 2, 3 and 5 are in the tree for memory, as an experimental surface.
+All three run inside the memory service, under the caller's memory
+capability, within one space. Nothing here gives SQL or Cypher access to
+memory.
+
+- **Predicates.** A space's `predicates` entries accept `inverse`,
+  `properties` (`transitive`, `symmetric`) and `sub_predicate_of`. They are
+  checked when the space is created or configured. A space on the
+  `software_team_v1` ontology pack gets `is_a` and `part_of` as transitive and
+  `alternative_to` as symmetric without declaring them.
+- **Rule pack.** `rules` in the space configuration holds rule text in the
+  language above, at most 64 KiB. A predicate is the claim relation
+  `predicate(subject, value)`. A pack that does not parse, is not stratified or
+  leaves a head variable unbound is refused with the configuration.
+- **Pattern recall.** `pattern` on a recall request is a list of
+  `[subject, predicate, value]` triples, at most eight, where a leading `?`
+  marks a variable. The response has `retrieval: "pattern"` and a `pattern`
+  object with `variables` and `bindings`. Each binding lists its `values`, the
+  `memory_ids` that support it and whether a rule or property was needed
+  (`inferred`). `items` holds those claims. Properties and the rule pack apply
+  at read time, so a derived predicate can be queried without storing
+  anything. `valid_at`, `known_at`, `scope`, `environment`, `task` and `kind`
+  still filter the claims; `query`, `subject`, `predicate`, `graph`, `cursor`
+  and embeddings are refused with a pattern.
+- **Derivation.** `POST /memory/v1/spaces/{space}/derivations` evaluates the
+  properties and rule pack over the caller's current, settled claims and
+  stores each conclusion as an assertion with `role: inferred`,
+  `producer: "rules"`, `depends_on` naming its premises, the premises'
+  evidence, and a `derivation` with the rule text (or the property) and the
+  configuration generation. Its validity interval is the intersection of its
+  premises', under the half-open convention. It is team-visible only when
+  every premise is. The receipt lists `derived_ids`. A call writes at most
+  `limit` claims (128 by default); repeating it writes the rest and then
+  nothing. A caller cannot supply `derivation` on its own assertions.
+- **Retraction.** A conclusion is a dependent claim, so retracting or losing a
+  premise takes it out of recall through the support handling memory already
+  has. `explain` on a conclusion reaches its premises.
+- **Evaluator.** `lib/datalog/src/eval.zig` evaluates an analyzed program
+  bottom-up over facts in memory, stratum by stratum, semi-naive within a
+  stratum, and keeps up to four firings per derived fact. It accepts general
+  recursion. One evaluation reads at most 4,096 claims and holds at most
+  50,000 facts. Past either bound a pattern answer is marked truncated and a
+  derivation fails with a work-limit error, because a rule with negation is
+  unsound over part of the claims.
+
+Where it differs from the design:
+
+| Design | In the tree |
+| --- | --- |
+| One predicate type shared by the graph catalog and memory | Memory only. A graph states the same properties as directives in its stored rules. Extraction does not validate against either |
+| One `support_sets` entry per rule firing | The first firing becomes `depends_on` and `evidence`. Other firings are not stored |
+| Constraints raise disputes | Not built. A rule with a head such as `violation(S, M)` can be queried by pattern or derived like any other predicate; it changes no lifecycle |
+| Derivation follows writes | Derivation runs when a caller asks. No background work was added, so nothing here is leader-owned |
+| Incremental materialized graph edges (phase 6) | Not built. The evaluator recomputes from the claims each time |
+
+Ordinary values are compared as text, and as numbers when both sides parse
+as numbers. Pattern constants and claims use canonical entity ids.
+
+Code:
+
+- `lib/datalog/src/eval.zig`: the evaluator.
+- `pkg/antfly-embedded/src/memory/reasoning.zig`: claims to facts, predicate
+  properties to directives, a pattern to a rule, and firings back to claims.
+- `pkg/antfly-embedded/src/memory/service.zig`: `patternRecall`, `derive`,
+  `conclude` and `ruleClaims`.
+
 ## Evaluation Gate
 
 Phase 1 ships with an evaluation, and phases 4 to 6 proceed only if it

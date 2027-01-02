@@ -1492,6 +1492,7 @@ from .media_output_coverage_counts import MediaOutputCoverageCounts
 from .media_output_coverage_values import MediaOutputCoverageValues
 from .memory_access import MemoryAccess
 from .memory_assertion import MemoryAssertion
+from .memory_assertion_derivation_type_0 import MemoryAssertionDerivationType0
 from .memory_assertion_embedding_model_type_0 import MemoryAssertionEmbeddingModelType0
 from .memory_assertion_evidence_item import MemoryAssertionEvidenceItem
 from .memory_assertion_evidence_item_span_type_0 import MemoryAssertionEvidenceItemSpanType0
@@ -1536,6 +1537,7 @@ from .memory_count import MemoryCount
 from .memory_create_space_request import MemoryCreateSpaceRequest
 from .memory_delete_space_request import MemoryDeleteSpaceRequest
 from .memory_delete_space_result import MemoryDeleteSpaceResult
+from .memory_derive_request import MemoryDeriveRequest
 from .memory_embedding_batch import MemoryEmbeddingBatch
 from .memory_embedding_batch_items_item import MemoryEmbeddingBatchItemsItem
 from .memory_embedding_batch_model import MemoryEmbeddingBatchModel
@@ -1775,6 +1777,9 @@ from .memory_inspection_state_config_predicates_item import MemoryInspectionStat
 from .memory_inspection_state_config_predicates_item_cardinality import (
     MemoryInspectionStateConfigPredicatesItemCardinality,
 )
+from .memory_inspection_state_config_predicates_item_properties_item import (
+    MemoryInspectionStateConfigPredicatesItemPropertiesItem,
+)
 from .memory_inspection_state_config_processing import MemoryInspectionStateConfigProcessing
 from .memory_inspection_state_config_semantic_discovery import MemoryInspectionStateConfigSemanticDiscovery
 from .memory_inspection_state_config_source_rules_item import MemoryInspectionStateConfigSourceRulesItem
@@ -1816,6 +1821,9 @@ from .memory_inspection_state_pending_config_type_0_predicates_item import (
 )
 from .memory_inspection_state_pending_config_type_0_predicates_item_cardinality import (
     MemoryInspectionStatePendingConfigType0PredicatesItemCardinality,
+)
+from .memory_inspection_state_pending_config_type_0_predicates_item_properties_item import (
+    MemoryInspectionStatePendingConfigType0PredicatesItemPropertiesItem,
 )
 from .memory_inspection_state_pending_config_type_0_processing import MemoryInspectionStatePendingConfigType0Processing
 from .memory_inspection_state_pending_config_type_0_semantic_discovery import (
@@ -1951,6 +1959,9 @@ from .memory_recall_result_items_item_evidence_metadata_item_metadata import (
 )
 from .memory_recall_result_items_item_memory import MemoryRecallResultItemsItemMemory
 from .memory_recall_result_items_item_memory_assertion import MemoryRecallResultItemsItemMemoryAssertion
+from .memory_recall_result_items_item_memory_assertion_derivation_type_0 import (
+    MemoryRecallResultItemsItemMemoryAssertionDerivationType0,
+)
 from .memory_recall_result_items_item_memory_assertion_embedding_model_type_0 import (
     MemoryRecallResultItemsItemMemoryAssertionEmbeddingModelType0,
 )
@@ -1999,9 +2010,12 @@ from .memory_recall_result_items_item_memory_explicit_disposition_type_0_provena
     MemoryRecallResultItemsItemMemoryExplicitDispositionType0ProvenanceType0EvidenceItemSpanType0,
 )
 from .memory_recall_result_items_item_memory_lifecycle import MemoryRecallResultItemsItemMemoryLifecycle
+from .memory_recall_result_pattern_type_0 import MemoryRecallResultPatternType0
+from .memory_recall_result_pattern_type_0_bindings_item import MemoryRecallResultPatternType0BindingsItem
 from .memory_recall_result_retrieval import MemoryRecallResultRetrieval
 from .memory_record import MemoryRecord
 from .memory_record_assertion import MemoryRecordAssertion
+from .memory_record_assertion_derivation_type_0 import MemoryRecordAssertionDerivationType0
 from .memory_record_assertion_embedding_model_type_0 import MemoryRecordAssertionEmbeddingModelType0
 from .memory_record_assertion_evidence_item import MemoryRecordAssertionEvidenceItem
 from .memory_record_assertion_evidence_item_span_type_0 import MemoryRecordAssertionEvidenceItemSpanType0
@@ -2031,6 +2045,7 @@ from .memory_record_lifecycle import MemoryRecordLifecycle
 from .memory_record_page import MemoryRecordPage
 from .memory_record_page_items_item import MemoryRecordPageItemsItem
 from .memory_record_page_items_item_assertion import MemoryRecordPageItemsItemAssertion
+from .memory_record_page_items_item_assertion_derivation_type_0 import MemoryRecordPageItemsItemAssertionDerivationType0
 from .memory_record_page_items_item_assertion_embedding_model_type_0 import (
     MemoryRecordPageItemsItemAssertionEmbeddingModelType0,
 )
@@ -2067,6 +2082,7 @@ from .memory_record_page_items_item_explicit_disposition_type_0_provenance_type_
 from .memory_record_page_items_item_lifecycle import MemoryRecordPageItemsItemLifecycle
 from .memory_relationship_proposal import MemoryRelationshipProposal
 from .memory_relationship_proposal_assertion import MemoryRelationshipProposalAssertion
+from .memory_relationship_proposal_assertion_derivation_type_0 import MemoryRelationshipProposalAssertionDerivationType0
 from .memory_relationship_proposal_assertion_embedding_model_type_0 import (
     MemoryRelationshipProposalAssertionEmbeddingModelType0,
 )
@@ -2090,6 +2106,9 @@ from .memory_relationship_proposal_assertion_visibility import MemoryRelationshi
 from .memory_relationship_proposal_model_type_0 import MemoryRelationshipProposalModelType0
 from .memory_relationship_proposal_request import MemoryRelationshipProposalRequest
 from .memory_relationship_proposal_request_assertion import MemoryRelationshipProposalRequestAssertion
+from .memory_relationship_proposal_request_assertion_derivation_type_0 import (
+    MemoryRelationshipProposalRequestAssertionDerivationType0,
+)
 from .memory_relationship_proposal_request_assertion_embedding_model_type_0 import (
     MemoryRelationshipProposalRequestAssertionEmbeddingModelType0,
 )
@@ -2159,6 +2178,7 @@ from .memory_space_config_models_generator_type_0 import MemorySpaceConfigModels
 from .memory_space_config_ontology_pack import MemorySpaceConfigOntologyPack
 from .memory_space_config_predicates_item import MemorySpaceConfigPredicatesItem
 from .memory_space_config_predicates_item_cardinality import MemorySpaceConfigPredicatesItemCardinality
+from .memory_space_config_predicates_item_properties_item import MemorySpaceConfigPredicatesItemPropertiesItem
 from .memory_space_config_processing import MemorySpaceConfigProcessing
 from .memory_space_config_semantic_discovery import MemorySpaceConfigSemanticDiscovery
 from .memory_space_config_source_rules_item import MemorySpaceConfigSourceRulesItem
@@ -4464,6 +4484,7 @@ __all__ = (
     "MediaOutputCoverageValues",
     "MemoryAccess",
     "MemoryAssertion",
+    "MemoryAssertionDerivationType0",
     "MemoryAssertionEmbeddingModelType0",
     "MemoryAssertionEvidenceItem",
     "MemoryAssertionEvidenceItemSpanType0",
@@ -4502,6 +4523,7 @@ __all__ = (
     "MemoryCreateSpaceRequest",
     "MemoryDeleteSpaceRequest",
     "MemoryDeleteSpaceResult",
+    "MemoryDeriveRequest",
     "MemoryEmbeddingBatch",
     "MemoryEmbeddingBatchItemsItem",
     "MemoryEmbeddingBatchModel",
@@ -4687,6 +4709,7 @@ __all__ = (
     "MemoryInspectionStateConfigOntologyPack",
     "MemoryInspectionStateConfigPredicatesItem",
     "MemoryInspectionStateConfigPredicatesItemCardinality",
+    "MemoryInspectionStateConfigPredicatesItemPropertiesItem",
     "MemoryInspectionStateConfigProcessing",
     "MemoryInspectionStateConfigSemanticDiscovery",
     "MemoryInspectionStateConfigSourceRulesItem",
@@ -4705,6 +4728,7 @@ __all__ = (
     "MemoryInspectionStatePendingConfigType0OntologyPack",
     "MemoryInspectionStatePendingConfigType0PredicatesItem",
     "MemoryInspectionStatePendingConfigType0PredicatesItemCardinality",
+    "MemoryInspectionStatePendingConfigType0PredicatesItemPropertiesItem",
     "MemoryInspectionStatePendingConfigType0Processing",
     "MemoryInspectionStatePendingConfigType0SemanticDiscovery",
     "MemoryInspectionStatePendingConfigType0SourceRulesItem",
@@ -4789,6 +4813,7 @@ __all__ = (
     "MemoryRecallResultItemsItemEvidenceMetadataItemMetadata",
     "MemoryRecallResultItemsItemMemory",
     "MemoryRecallResultItemsItemMemoryAssertion",
+    "MemoryRecallResultItemsItemMemoryAssertionDerivationType0",
     "MemoryRecallResultItemsItemMemoryAssertionEmbeddingModelType0",
     "MemoryRecallResultItemsItemMemoryAssertionEvidenceItem",
     "MemoryRecallResultItemsItemMemoryAssertionEvidenceItemSpanType0",
@@ -4807,9 +4832,12 @@ __all__ = (
     "MemoryRecallResultItemsItemMemoryExplicitDispositionType0ProvenanceType0EvidenceItem",
     "MemoryRecallResultItemsItemMemoryExplicitDispositionType0ProvenanceType0EvidenceItemSpanType0",
     "MemoryRecallResultItemsItemMemoryLifecycle",
+    "MemoryRecallResultPatternType0",
+    "MemoryRecallResultPatternType0BindingsItem",
     "MemoryRecallResultRetrieval",
     "MemoryRecord",
     "MemoryRecordAssertion",
+    "MemoryRecordAssertionDerivationType0",
     "MemoryRecordAssertionEmbeddingModelType0",
     "MemoryRecordAssertionEvidenceItem",
     "MemoryRecordAssertionEvidenceItemSpanType0",
@@ -4831,6 +4859,7 @@ __all__ = (
     "MemoryRecordPage",
     "MemoryRecordPageItemsItem",
     "MemoryRecordPageItemsItemAssertion",
+    "MemoryRecordPageItemsItemAssertionDerivationType0",
     "MemoryRecordPageItemsItemAssertionEmbeddingModelType0",
     "MemoryRecordPageItemsItemAssertionEvidenceItem",
     "MemoryRecordPageItemsItemAssertionEvidenceItemSpanType0",
@@ -4851,6 +4880,7 @@ __all__ = (
     "MemoryRecordPageItemsItemLifecycle",
     "MemoryRelationshipProposal",
     "MemoryRelationshipProposalAssertion",
+    "MemoryRelationshipProposalAssertionDerivationType0",
     "MemoryRelationshipProposalAssertionEmbeddingModelType0",
     "MemoryRelationshipProposalAssertionEvidenceItem",
     "MemoryRelationshipProposalAssertionEvidenceItemSpanType0",
@@ -4866,6 +4896,7 @@ __all__ = (
     "MemoryRelationshipProposalModelType0",
     "MemoryRelationshipProposalRequest",
     "MemoryRelationshipProposalRequestAssertion",
+    "MemoryRelationshipProposalRequestAssertionDerivationType0",
     "MemoryRelationshipProposalRequestAssertionEmbeddingModelType0",
     "MemoryRelationshipProposalRequestAssertionEvidenceItem",
     "MemoryRelationshipProposalRequestAssertionEvidenceItemSpanType0",
@@ -4905,6 +4936,7 @@ __all__ = (
     "MemorySpaceConfigOntologyPack",
     "MemorySpaceConfigPredicatesItem",
     "MemorySpaceConfigPredicatesItemCardinality",
+    "MemorySpaceConfigPredicatesItemPropertiesItem",
     "MemorySpaceConfigProcessing",
     "MemorySpaceConfigSemanticDiscovery",
     "MemorySpaceConfigSourceRulesItem",

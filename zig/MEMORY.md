@@ -1051,6 +1051,27 @@ These follow the layer model in Anthropic's [components of agent memory](https:/
 
 Consolidation review is model-free. Proposal preparation and explicit access recording are separate durable mutations, available through native, HTTP, MCP and all four first-party SDKs.
 
+## Predicate properties, pattern recall and derivation
+
+Experimental; the design and its limits are in `REASONING.md` under
+"Memory: predicates, pattern recall and derivation".
+
+- **Predicates and rules.** A predicate definition may state `inverse`,
+  `properties` (`transitive`, `symmetric`) and `sub_predicate_of`. A space may
+  carry a rule pack in `rules`. Both are validated at `create` and
+  `configure`. Neither changes ordinary recall.
+- **Pattern recall.** `recall` with `pattern` answers a conjunction of
+  `[subject, predicate, value]` triples with bindings and the claims that
+  support each. It reads only claims the caller could recall, stated as fact
+  and not disputed.
+- **Derivation.** `derive` (`POST .../derivations`) stores what the rules
+  conclude as `role: inferred` assertions that depend on their premises and
+  cite their evidence. Conclusions go stale with their premises. The action
+  needs write access and runs only when called.
+- **Encoding.** `inverse`, `properties`, `sub_predicate_of`, `rules`,
+  `derivation`, `pattern` and `derived_ids` are left out of encodings when
+  unset, so records and pinned inputs written before them keep their bytes.
+
 ## Public operations and bounded execution
 
 All timestamps are signed milliseconds since Unix epoch. `valid_at` asks about

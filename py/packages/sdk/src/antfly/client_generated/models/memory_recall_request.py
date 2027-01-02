@@ -45,6 +45,7 @@ class MemoryRecallRequest:
         embedding (list[float] | None | Unset):
         embedding_model (MemoryRecallRequestEmbeddingModelType0 | None | Unset):
         utility_weight (float | Unset):  Default: 0.0.
+        pattern (list[list[str]] | None | Unset):
     """
 
     lifecycle: MemoryRecallRequestLifecycle | Unset = UNSET
@@ -69,6 +70,7 @@ class MemoryRecallRequest:
     embedding: list[float] | None | Unset = UNSET
     embedding_model: MemoryRecallRequestEmbeddingModelType0 | None | Unset = UNSET
     utility_weight: float | Unset = 0.0
+    pattern: list[list[str]] | None | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.memory_recall_request_embedding_model_type_0 import MemoryRecallRequestEmbeddingModelType0
@@ -181,6 +183,19 @@ class MemoryRecallRequest:
 
         utility_weight = self.utility_weight
 
+        pattern: list[list[str]] | None | Unset
+        if isinstance(self.pattern, Unset):
+            pattern = UNSET
+        elif isinstance(self.pattern, list):
+            pattern = []
+            for pattern_type_0_item_data in self.pattern:
+                pattern_type_0_item = pattern_type_0_item_data
+
+                pattern.append(pattern_type_0_item)
+
+        else:
+            pattern = self.pattern
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update({})
@@ -228,6 +243,8 @@ class MemoryRecallRequest:
             field_dict["embedding_model"] = embedding_model
         if utility_weight is not UNSET:
             field_dict["utility_weight"] = utility_weight
+        if pattern is not UNSET:
+            field_dict["pattern"] = pattern
 
         return field_dict
 
@@ -409,6 +426,28 @@ class MemoryRecallRequest:
 
         utility_weight = d.pop("utility_weight", UNSET)
 
+        def _parse_pattern(data: object) -> list[list[str]] | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, list):
+                    raise TypeError()
+                pattern_type_0 = []
+                _pattern_type_0 = data
+                for pattern_type_0_item_data in _pattern_type_0:
+                    pattern_type_0_item = cast(list[str], pattern_type_0_item_data)
+
+                    pattern_type_0.append(pattern_type_0_item)
+
+                return pattern_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(list[list[str]] | None | Unset, data)
+
+        pattern = _parse_pattern(d.pop("pattern", UNSET))
+
         memory_recall_request = cls(
             lifecycle=lifecycle,
             graph=graph,
@@ -432,6 +471,7 @@ class MemoryRecallRequest:
             embedding=embedding,
             embedding_model=embedding_model,
             utility_weight=utility_weight,
+            pattern=pattern,
         )
 
         return memory_recall_request

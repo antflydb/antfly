@@ -6369,6 +6369,27 @@ pub const Client = struct {
         return ApiResponse(types.MemoryOperation).fromResponse(self.allocator, &resp);
     }
 
+    /// POST /memory/v1/spaces/{space}/derivations
+    pub fn deriveMemory(self: *@This(), space: []const u8, body: types.MemoryDeriveRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/derivations" },
+        }, &.{});
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
+        defer request_headers.deinit(self.allocator);
+        if (self.auth_header) |header| try request_headers.append(self.allocator, header);
+        if (x_antfly_database) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Database", value });
+        if (x_antfly_namespace) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Namespace", value });
+        if (x_antfly_memory_branch) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Memory-Branch", value });
+        try request_headers.append(self.allocator, .{ "Idempotency-Key", idempotency_key });
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = request_headers.items });
+        return ApiResponse(types.MemoryOperation).fromResponse(self.allocator, &resp);
+    }
+
     /// POST /memory/v1/spaces/{space}/embeddings
     pub fn stageMemoryEmbeddings(self: *@This(), space: []const u8, body: types.MemoryEmbeddingBatch, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
         const url = try openApiUrl(self.allocator, self.base_url, &.{

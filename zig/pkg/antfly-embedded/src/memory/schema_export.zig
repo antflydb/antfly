@@ -122,6 +122,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "MemoryCount", t.Count },
         .{ "MemoryBrief", t.Brief },
         .{ "MemoryConsolidationRequest", t.ConsolidationRequest },
+        .{ "MemoryDeriveRequest", t.DeriveRequest },
         .{ "MemoryFinding", t.Finding },
         .{ "MemorySpaceStats", t.SpaceStats },
         .{ "MemoryConsolidation", t.Consolidation },

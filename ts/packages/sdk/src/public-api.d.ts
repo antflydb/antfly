@@ -7070,6 +7070,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/memory/v1/spaces/{space}/derivations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["deriveMemory"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/memory/v1/spaces/{space}/memories/{id}/supersession-candidates": {
         parameters: {
             query?: never;
@@ -30129,7 +30145,14 @@ export interface components {
                 subject_type?: string | null;
                 /** @default null */
                 object_type?: string | null;
+                /** @default null */
+                inverse?: string | null;
+                properties?: ("transitive" | "symmetric")[];
+                /** @default null */
+                sub_predicate_of?: string | null;
             }[];
+            /** @default null */
+            rules?: string | null;
             source_rules?: {
                 source_id: string;
                 /** @default null */
@@ -30363,6 +30386,12 @@ export interface components {
              */
             metadata?: {
                 [key: string]: unknown;
+            } | null;
+            /** @default null */
+            derivation?: {
+                rule: string;
+                /** Format: uint64 */
+                config_generation: number;
             } | null;
         };
         MemoryObservationRequest: {
@@ -30674,12 +30703,15 @@ export interface components {
              * @default 0
              */
             utility_weight?: number;
+            /** @default null */
+            pattern?: string[][] | null;
         };
         MemoryOperation: {
             evidence_ids?: string[];
             duplicate_ids?: string[];
             near_duplicate_ids?: string[];
             proposal_ids?: string[];
+            derived_ids?: string[];
             /** @default null */
             review_cursor?: string | null;
             /** @default null */
@@ -30814,6 +30846,12 @@ export interface components {
                  */
                 metadata?: {
                     [key: string]: unknown;
+                } | null;
+                /** @default null */
+                derivation?: {
+                    rule: string;
+                    /** Format: uint64 */
+                    config_generation: number;
                 } | null;
             };
             input_hash?: string;
@@ -31825,6 +31863,12 @@ export interface components {
                 metadata?: {
                     [key: string]: unknown;
                 } | null;
+                /** @default null */
+                derivation?: {
+                    rule: string;
+                    /** Format: uint64 */
+                    config_generation: number;
+                } | null;
             };
             actor?: string;
         };
@@ -31972,6 +32016,12 @@ export interface components {
                  */
                 metadata?: {
                     [key: string]: unknown;
+                } | null;
+                /** @default null */
+                derivation?: {
+                    rule: string;
+                    /** Format: uint64 */
+                    config_generation: number;
                 } | null;
             };
             owner: string;
@@ -32154,6 +32204,12 @@ export interface components {
                         metadata?: {
                             [key: string]: unknown;
                         } | null;
+                        /** @default null */
+                        derivation?: {
+                            rule: string;
+                            /** Format: uint64 */
+                            config_generation: number;
+                        } | null;
                     };
                     input_hash?: string;
                     /**
@@ -32270,7 +32326,7 @@ export interface components {
             /** Format: uint64 */
             config_generation: number;
             /** @enum {string} */
-            retrieval: "lexical" | "lexical_vector" | "graph";
+            retrieval: "lexical" | "lexical_vector" | "graph" | "pattern";
             entities?: {
                 entity: {
                     /**
@@ -32500,6 +32556,15 @@ export interface components {
                 omitted: number;
                 algorithm?: string;
             } | null;
+            /** @default null */
+            pattern?: {
+                variables: string[];
+                bindings: {
+                    values: string[];
+                    memory_ids: string[];
+                    inferred: boolean;
+                }[];
+            } | null;
         };
         MemoryRecordPage: {
             items: {
@@ -32608,6 +32673,12 @@ export interface components {
                      */
                     metadata?: {
                         [key: string]: unknown;
+                    } | null;
+                    /** @default null */
+                    derivation?: {
+                        rule: string;
+                        /** Format: uint64 */
+                        config_generation: number;
                     } | null;
                 };
                 input_hash?: string;
@@ -32904,7 +32975,14 @@ export interface components {
                         subject_type?: string | null;
                         /** @default null */
                         object_type?: string | null;
+                        /** @default null */
+                        inverse?: string | null;
+                        properties?: ("transitive" | "symmetric")[];
+                        /** @default null */
+                        sub_predicate_of?: string | null;
                     }[];
+                    /** @default null */
+                    rules?: string | null;
                     source_rules?: {
                         source_id: string;
                         /** @default null */
@@ -33100,7 +33178,14 @@ export interface components {
                         subject_type?: string | null;
                         /** @default null */
                         object_type?: string | null;
+                        /** @default null */
+                        inverse?: string | null;
+                        properties?: ("transitive" | "symmetric")[];
+                        /** @default null */
+                        sub_predicate_of?: string | null;
                     }[];
+                    /** @default null */
+                    rules?: string | null;
                     source_rules?: {
                         source_id: string;
                         /** @default null */
@@ -33326,6 +33411,13 @@ export interface components {
             stale_after_ms?: number | null;
             /** @default null */
             cursor?: string | null;
+        };
+        MemoryDeriveRequest: {
+            /**
+             * Format: uint32
+             * @default 128
+             */
+            limit?: number;
         };
         MemoryFinding: {
             /** @enum {string} */
@@ -52755,6 +52847,122 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["MemoryConsolidationRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted durable operation or requested memory result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryOperation"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+        };
+    };
+    deriveMemory: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Database"?: string;
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Namespace"?: string;
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Memory-Branch"?: string;
+                /** @description Stable per-principal operation key. Conflicting reuse returns 409. */
+                "Idempotency-Key": string;
+            };
+            path: {
+                space: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryDeriveRequest"];
             };
         };
         responses: {

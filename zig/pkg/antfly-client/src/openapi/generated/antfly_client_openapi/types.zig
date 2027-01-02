@@ -31069,6 +31069,7 @@ pub const MemoryAssertion = struct {
     reconciliation_reason: OpenApiOptionalNullable([]const u8) = .absent,
     /// Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
     metadata: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
+    derivation: OpenApiOptionalNullable(std.json.Value) = .absent,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -31101,6 +31102,7 @@ pub const MemoryAssertion = struct {
         .{ "embedding_model", "embedding_model", false },
         .{ "reconciliation_reason", "reconciliation_reason", false },
         .{ "metadata", "metadata", false },
+        .{ "derivation", "derivation", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -31277,6 +31279,17 @@ pub const MemoryAssertion = struct {
             },
             .value => |value| {
                 try jw.objectField("metadata");
+                try jw.write(value);
+            },
+        }
+        switch (self.derivation) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("derivation");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("derivation");
                 try jw.write(value);
             },
         }
@@ -31737,6 +31750,32 @@ pub const MemoryDeleteSpaceRequest = struct {
 
 pub const MemoryDeleteSpaceResult = struct {
     deleted: bool,
+};
+
+pub const MemoryDeriveRequest = struct {
+    limit: ?u32 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "limit", "limit", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.limit) |value| {
+            try jw.objectField("limit");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 pub const MemoryEmbeddingBatch = struct {
@@ -34643,6 +34682,7 @@ pub const MemoryOperation = struct {
     duplicate_ids: ?[]const []const u8 = null,
     near_duplicate_ids: ?[]const []const u8 = null,
     proposal_ids: ?[]const []const u8 = null,
+    derived_ids: ?[]const []const u8 = null,
     review_cursor: OpenApiOptionalNullable([]const u8) = .absent,
     evaluation_id: OpenApiOptionalNullable([]const u8) = .absent,
     branch: ?[]const u8 = null,
@@ -34668,6 +34708,7 @@ pub const MemoryOperation = struct {
         .{ "duplicate_ids", "duplicate_ids", true },
         .{ "near_duplicate_ids", "near_duplicate_ids", true },
         .{ "proposal_ids", "proposal_ids", true },
+        .{ "derived_ids", "derived_ids", true },
         .{ "review_cursor", "review_cursor", false },
         .{ "evaluation_id", "evaluation_id", false },
         .{ "branch", "branch", true },
@@ -34712,6 +34753,10 @@ pub const MemoryOperation = struct {
         }
         if (self.proposal_ids) |value| {
             try jw.objectField("proposal_ids");
+            try jw.write(value);
+        }
+        if (self.derived_ids) |value| {
+            try jw.objectField("derived_ids");
             try jw.write(value);
         }
         switch (self.review_cursor) {
@@ -34862,6 +34907,7 @@ pub const MemoryRecallRequest = struct {
     embedding: OpenApiOptionalNullable([]const f32) = .absent,
     embedding_model: OpenApiOptionalNullable(std.json.Value) = .absent,
     utility_weight: ?f64 = null,
+    pattern: OpenApiOptionalNullable([]const []const []const u8) = .absent,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -34887,6 +34933,7 @@ pub const MemoryRecallRequest = struct {
         .{ "embedding", "embedding", false },
         .{ "embedding_model", "embedding_model", false },
         .{ "utility_weight", "utility_weight", true },
+        .{ "pattern", "pattern", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -35099,6 +35146,17 @@ pub const MemoryRecallRequest = struct {
             try jw.objectField("utility_weight");
             try jw.write(value);
         }
+        switch (self.pattern) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("pattern");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("pattern");
+                try jw.write(value);
+            },
+        }
         try jw.endObject();
     }
 };
@@ -35117,6 +35175,7 @@ pub const MemoryRecallResult = struct {
     entities: ?[]const std.json.Value = null,
     episodes: ?[]const std.json.Value = null,
     graph: OpenApiOptionalNullable(std.json.Value) = .absent,
+    pattern: OpenApiOptionalNullable(std.json.Value) = .absent,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -35133,6 +35192,7 @@ pub const MemoryRecallResult = struct {
         .{ "entities", "entities", true },
         .{ "episodes", "episodes", true },
         .{ "graph", "graph", false },
+        .{ "pattern", "pattern", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -35181,6 +35241,17 @@ pub const MemoryRecallResult = struct {
             },
             .value => |value| {
                 try jw.objectField("graph");
+                try jw.write(value);
+            },
+        }
+        switch (self.pattern) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("pattern");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("pattern");
                 try jw.write(value);
             },
         }
@@ -35588,6 +35659,7 @@ pub const MemorySpaceConfig = struct {
     semantic_discovery: ?std.json.Value = null,
     ontology_pack: ?[]const u8 = null,
     predicates: ?[]const std.json.Value = null,
+    rules: OpenApiOptionalNullable([]const u8) = .absent,
     source_rules: ?[]const std.json.Value = null,
     max_input_bytes: ?u32 = null,
     max_output_items: ?u32 = null,
@@ -35610,6 +35682,7 @@ pub const MemorySpaceConfig = struct {
         .{ "semantic_discovery", "semantic_discovery", true },
         .{ "ontology_pack", "ontology_pack", true },
         .{ "predicates", "predicates", true },
+        .{ "rules", "rules", false },
         .{ "source_rules", "source_rules", true },
         .{ "max_input_bytes", "max_input_bytes", true },
         .{ "max_output_items", "max_output_items", true },
@@ -35676,6 +35749,17 @@ pub const MemorySpaceConfig = struct {
         if (self.predicates) |value| {
             try jw.objectField("predicates");
             try jw.write(value);
+        }
+        switch (self.rules) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("rules");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("rules");
+                try jw.write(value);
+            },
         }
         if (self.source_rules) |value| {
             try jw.objectField("source_rules");

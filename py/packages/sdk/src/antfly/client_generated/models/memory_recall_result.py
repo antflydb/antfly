@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from ..models.memory_recall_result_episodes_item import MemoryRecallResultEpisodesItem
     from ..models.memory_recall_result_graph_type_0 import MemoryRecallResultGraphType0
     from ..models.memory_recall_result_items_item import MemoryRecallResultItemsItem
+    from ..models.memory_recall_result_pattern_type_0 import MemoryRecallResultPatternType0
 
 
 T = TypeVar("T", bound="MemoryRecallResult")
@@ -35,6 +36,7 @@ class MemoryRecallResult:
         entities (list[MemoryRecallResultEntitiesItem] | Unset):
         episodes (list[MemoryRecallResultEpisodesItem] | Unset):
         graph (MemoryRecallResultGraphType0 | None | Unset):
+        pattern (MemoryRecallResultPatternType0 | None | Unset):
     """
 
     items: list[MemoryRecallResultItemsItem]
@@ -50,9 +52,11 @@ class MemoryRecallResult:
     entities: list[MemoryRecallResultEntitiesItem] | Unset = UNSET
     episodes: list[MemoryRecallResultEpisodesItem] | Unset = UNSET
     graph: MemoryRecallResultGraphType0 | None | Unset = UNSET
+    pattern: MemoryRecallResultPatternType0 | None | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.memory_recall_result_graph_type_0 import MemoryRecallResultGraphType0
+        from ..models.memory_recall_result_pattern_type_0 import MemoryRecallResultPatternType0
 
         items = []
         for items_item_data in self.items:
@@ -100,6 +104,14 @@ class MemoryRecallResult:
         else:
             graph = self.graph
 
+        pattern: dict[str, Any] | None | Unset
+        if isinstance(self.pattern, Unset):
+            pattern = UNSET
+        elif isinstance(self.pattern, MemoryRecallResultPatternType0):
+            pattern = self.pattern.to_dict()
+        else:
+            pattern = self.pattern
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -122,6 +134,8 @@ class MemoryRecallResult:
             field_dict["episodes"] = episodes
         if graph is not UNSET:
             field_dict["graph"] = graph
+        if pattern is not UNSET:
+            field_dict["pattern"] = pattern
 
         return field_dict
 
@@ -131,6 +145,7 @@ class MemoryRecallResult:
         from ..models.memory_recall_result_episodes_item import MemoryRecallResultEpisodesItem
         from ..models.memory_recall_result_graph_type_0 import MemoryRecallResultGraphType0
         from ..models.memory_recall_result_items_item import MemoryRecallResultItemsItem
+        from ..models.memory_recall_result_pattern_type_0 import MemoryRecallResultPatternType0
 
         d = dict(src_dict)
         items = []
@@ -198,6 +213,23 @@ class MemoryRecallResult:
 
         graph = _parse_graph(d.pop("graph", UNSET))
 
+        def _parse_pattern(data: object) -> MemoryRecallResultPatternType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                pattern_type_0 = MemoryRecallResultPatternType0.from_dict(data)
+
+                return pattern_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryRecallResultPatternType0 | None | Unset, data)
+
+        pattern = _parse_pattern(d.pop("pattern", UNSET))
+
         memory_recall_result = cls(
             items=items,
             next_cursor=next_cursor,
@@ -212,6 +244,7 @@ class MemoryRecallResult:
             entities=entities,
             episodes=episodes,
             graph=graph,
+            pattern=pattern,
         )
 
         return memory_recall_result

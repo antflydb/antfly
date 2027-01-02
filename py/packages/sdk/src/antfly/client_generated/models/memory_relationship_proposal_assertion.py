@@ -13,6 +13,9 @@ from ..models.memory_relationship_proposal_assertion_visibility import MemoryRel
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.memory_relationship_proposal_assertion_derivation_type_0 import (
+        MemoryRelationshipProposalAssertionDerivationType0,
+    )
     from ..models.memory_relationship_proposal_assertion_embedding_model_type_0 import (
         MemoryRelationshipProposalAssertionEmbeddingModelType0,
     )
@@ -69,6 +72,7 @@ class MemoryRelationshipProposalAssertion:
         reconciliation_reason (None | str | Unset):
         metadata (MemoryRelationshipProposalAssertionMetadataType0 | None | Unset): Application metadata. String, number
             and boolean values only, up to 4096 encoded bytes per object.
+        derivation (MemoryRelationshipProposalAssertionDerivationType0 | None | Unset):
     """
 
     id: str
@@ -104,8 +108,12 @@ class MemoryRelationshipProposalAssertion:
     embedding_model: MemoryRelationshipProposalAssertionEmbeddingModelType0 | None | Unset = UNSET
     reconciliation_reason: None | str | Unset = UNSET
     metadata: MemoryRelationshipProposalAssertionMetadataType0 | None | Unset = UNSET
+    derivation: MemoryRelationshipProposalAssertionDerivationType0 | None | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
+        from ..models.memory_relationship_proposal_assertion_derivation_type_0 import (
+            MemoryRelationshipProposalAssertionDerivationType0,
+        )
         from ..models.memory_relationship_proposal_assertion_embedding_model_type_0 import (
             MemoryRelationshipProposalAssertionEmbeddingModelType0,
         )
@@ -244,6 +252,14 @@ class MemoryRelationshipProposalAssertion:
         else:
             metadata = self.metadata
 
+        derivation: dict[str, Any] | None | Unset
+        if isinstance(self.derivation, Unset):
+            derivation = UNSET
+        elif isinstance(self.derivation, MemoryRelationshipProposalAssertionDerivationType0):
+            derivation = self.derivation.to_dict()
+        else:
+            derivation = self.derivation
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -302,11 +318,16 @@ class MemoryRelationshipProposalAssertion:
             field_dict["reconciliation_reason"] = reconciliation_reason
         if metadata is not UNSET:
             field_dict["metadata"] = metadata
+        if derivation is not UNSET:
+            field_dict["derivation"] = derivation
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.memory_relationship_proposal_assertion_derivation_type_0 import (
+            MemoryRelationshipProposalAssertionDerivationType0,
+        )
         from ..models.memory_relationship_proposal_assertion_embedding_model_type_0 import (
             MemoryRelationshipProposalAssertionEmbeddingModelType0,
         )
@@ -505,6 +526,23 @@ class MemoryRelationshipProposalAssertion:
 
         metadata = _parse_metadata(d.pop("metadata", UNSET))
 
+        def _parse_derivation(data: object) -> MemoryRelationshipProposalAssertionDerivationType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                derivation_type_0 = MemoryRelationshipProposalAssertionDerivationType0.from_dict(data)
+
+                return derivation_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryRelationshipProposalAssertionDerivationType0 | None | Unset, data)
+
+        derivation = _parse_derivation(d.pop("derivation", UNSET))
+
         memory_relationship_proposal_assertion = cls(
             id=id,
             subject=subject,
@@ -535,6 +573,7 @@ class MemoryRelationshipProposalAssertion:
             embedding_model=embedding_model,
             reconciliation_reason=reconciliation_reason,
             metadata=metadata,
+            derivation=derivation,
         )
 
         return memory_relationship_proposal_assertion

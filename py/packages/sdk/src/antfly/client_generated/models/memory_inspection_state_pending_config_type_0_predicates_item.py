@@ -8,6 +8,9 @@ from attrs import define as _attrs_define
 from ..models.memory_inspection_state_pending_config_type_0_predicates_item_cardinality import (
     MemoryInspectionStatePendingConfigType0PredicatesItemCardinality,
 )
+from ..models.memory_inspection_state_pending_config_type_0_predicates_item_properties_item import (
+    MemoryInspectionStatePendingConfigType0PredicatesItemPropertiesItem,
+)
 from ..types import UNSET, Unset
 
 T = TypeVar("T", bound="MemoryInspectionStatePendingConfigType0PredicatesItem")
@@ -22,6 +25,9 @@ class MemoryInspectionStatePendingConfigType0PredicatesItem:
             MemoryInspectionStatePendingConfigType0PredicatesItemCardinality.MANY.
         subject_type (None | str | Unset):
         object_type (None | str | Unset):
+        inverse (None | str | Unset):
+        properties (list[MemoryInspectionStatePendingConfigType0PredicatesItemPropertiesItem] | Unset):
+        sub_predicate_of (None | str | Unset):
     """
 
     name: str
@@ -30,6 +36,9 @@ class MemoryInspectionStatePendingConfigType0PredicatesItem:
     )
     subject_type: None | str | Unset = UNSET
     object_type: None | str | Unset = UNSET
+    inverse: None | str | Unset = UNSET
+    properties: list[MemoryInspectionStatePendingConfigType0PredicatesItemPropertiesItem] | Unset = UNSET
+    sub_predicate_of: None | str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         name = self.name
@@ -50,6 +59,25 @@ class MemoryInspectionStatePendingConfigType0PredicatesItem:
         else:
             object_type = self.object_type
 
+        inverse: None | str | Unset
+        if isinstance(self.inverse, Unset):
+            inverse = UNSET
+        else:
+            inverse = self.inverse
+
+        properties: list[str] | Unset = UNSET
+        if not isinstance(self.properties, Unset):
+            properties = []
+            for properties_item_data in self.properties:
+                properties_item = properties_item_data.value
+                properties.append(properties_item)
+
+        sub_predicate_of: None | str | Unset
+        if isinstance(self.sub_predicate_of, Unset):
+            sub_predicate_of = UNSET
+        else:
+            sub_predicate_of = self.sub_predicate_of
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -63,6 +91,12 @@ class MemoryInspectionStatePendingConfigType0PredicatesItem:
             field_dict["subject_type"] = subject_type
         if object_type is not UNSET:
             field_dict["object_type"] = object_type
+        if inverse is not UNSET:
+            field_dict["inverse"] = inverse
+        if properties is not UNSET:
+            field_dict["properties"] = properties
+        if sub_predicate_of is not UNSET:
+            field_dict["sub_predicate_of"] = sub_predicate_of
 
         return field_dict
 
@@ -96,11 +130,43 @@ class MemoryInspectionStatePendingConfigType0PredicatesItem:
 
         object_type = _parse_object_type(d.pop("object_type", UNSET))
 
+        def _parse_inverse(data: object) -> None | str | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(None | str | Unset, data)
+
+        inverse = _parse_inverse(d.pop("inverse", UNSET))
+
+        _properties = d.pop("properties", UNSET)
+        properties: list[MemoryInspectionStatePendingConfigType0PredicatesItemPropertiesItem] | Unset = UNSET
+        if _properties is not UNSET:
+            properties = []
+            for properties_item_data in _properties:
+                properties_item = MemoryInspectionStatePendingConfigType0PredicatesItemPropertiesItem(
+                    properties_item_data
+                )
+
+                properties.append(properties_item)
+
+        def _parse_sub_predicate_of(data: object) -> None | str | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(None | str | Unset, data)
+
+        sub_predicate_of = _parse_sub_predicate_of(d.pop("sub_predicate_of", UNSET))
+
         memory_inspection_state_pending_config_type_0_predicates_item = cls(
             name=name,
             cardinality=cardinality,
             subject_type=subject_type,
             object_type=object_type,
+            inverse=inverse,
+            properties=properties,
+            sub_predicate_of=sub_predicate_of,
         )
 
         return memory_inspection_state_pending_config_type_0_predicates_item

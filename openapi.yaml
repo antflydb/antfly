@@ -20789,6 +20789,112 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/MemoryConsolidationRequest'
+  /memory/v1/spaces/{space}/derivations:
+    post:
+      operationId: deriveMemory
+      tags:
+        - memory
+      parameters:
+        - name: space
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Antfly-Database
+          in: header
+          schema:
+            type: string
+            default: default
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+        - name: X-Antfly-Namespace
+          in: header
+          schema:
+            type: string
+            default: public
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+        - name: X-Antfly-Memory-Branch
+          in: header
+          schema:
+            type: string
+            default: ''
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            maxLength: 256
+          description: Stable per-principal operation key. Conflicting reuse returns 409.
+      responses:
+        '200':
+          description: Accepted durable operation or requested memory result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryOperation'
+        '400':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '401':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '403':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '404':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '409':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '413':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '422':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '429':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '503':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemoryDeriveRequest'
   /memory/v1/spaces/{space}/memories/{id}/supersession-candidates:
     post:
       operationId: getMemorySupersessionCandidates
@@ -67835,9 +67941,31 @@ components:
                 default: null
                 nullable: true
                 x-go-type-skip-optional-pointer: false
+              inverse:
+                type: string
+                default: null
+                nullable: true
+                x-go-type-skip-optional-pointer: false
+              properties:
+                type: array
+                items:
+                  type: string
+                  enum:
+                    - transitive
+                    - symmetric
+              sub_predicate_of:
+                type: string
+                default: null
+                nullable: true
+                x-go-type-skip-optional-pointer: false
             required:
               - name
             additionalProperties: false
+        rules:
+          type: string
+          default: null
+          nullable: true
+          x-go-type-skip-optional-pointer: false
         source_rules:
           type: array
           items:
@@ -68350,6 +68478,23 @@ components:
           additionalProperties: true
           description: Application metadata. String, number and boolean values only, up to 4096 encoded
             bytes per object.
+          default: null
+          nullable: true
+        derivation:
+          type: object
+          properties:
+            rule:
+              type: string
+            config_generation:
+              type: integer
+              minimum: 0
+              maximum: 18446744073709551615
+              format: uint64
+              x-go-type: uint64
+          required:
+            - rule
+            - config_generation
+          additionalProperties: false
           default: null
           nullable: true
       required:
@@ -69080,6 +69225,14 @@ components:
           format: double
           default: 0
           x-go-type-skip-optional-pointer: false
+        pattern:
+          type: array
+          items:
+            type: array
+            items:
+              type: string
+          default: null
+          nullable: true
       additionalProperties: false
     MemoryOperation:
       type: object
@@ -69097,6 +69250,10 @@ components:
           items:
             type: string
         proposal_ids:
+          type: array
+          items:
+            type: string
+        derived_ids:
           type: array
           items:
             type: string
@@ -69436,6 +69593,23 @@ components:
               additionalProperties: true
               description: Application metadata. String, number and boolean values only, up to 4096 encoded
                 bytes per object.
+              default: null
+              nullable: true
+            derivation:
+              type: object
+              properties:
+                rule:
+                  type: string
+                config_generation:
+                  type: integer
+                  minimum: 0
+                  maximum: 18446744073709551615
+                  format: uint64
+                  x-go-type: uint64
+              required:
+                - rule
+                - config_generation
+              additionalProperties: false
               default: null
               nullable: true
           required:
@@ -71864,6 +72038,23 @@ components:
                 bytes per object.
               default: null
               nullable: true
+            derivation:
+              type: object
+              properties:
+                rule:
+                  type: string
+                config_generation:
+                  type: integer
+                  minimum: 0
+                  maximum: 18446744073709551615
+                  format: uint64
+                  x-go-type: uint64
+              required:
+                - rule
+                - config_generation
+              additionalProperties: false
+              default: null
+              nullable: true
           required:
             - id
             - subject
@@ -72244,6 +72435,23 @@ components:
               additionalProperties: true
               description: Application metadata. String, number and boolean values only, up to 4096 encoded
                 bytes per object.
+              default: null
+              nullable: true
+            derivation:
+              type: object
+              properties:
+                rule:
+                  type: string
+                config_generation:
+                  type: integer
+                  minimum: 0
+                  maximum: 18446744073709551615
+                  format: uint64
+                  x-go-type: uint64
+              required:
+                - rule
+                - config_generation
+              additionalProperties: false
               default: null
               nullable: true
           required:
@@ -72692,6 +72900,23 @@ components:
                           to 4096 encoded bytes per object.
                         default: null
                         nullable: true
+                      derivation:
+                        type: object
+                        properties:
+                          rule:
+                            type: string
+                          config_generation:
+                            type: integer
+                            minimum: 0
+                            maximum: 18446744073709551615
+                            format: uint64
+                            x-go-type: uint64
+                        required:
+                          - rule
+                          - config_generation
+                        additionalProperties: false
+                        default: null
+                        nullable: true
                     required:
                       - id
                       - subject
@@ -73001,6 +73226,7 @@ components:
             - lexical
             - lexical_vector
             - graph
+            - pattern
         entities:
           type: array
           items:
@@ -73568,6 +73794,39 @@ components:
           additionalProperties: false
           default: null
           nullable: true
+        pattern:
+          type: object
+          properties:
+            variables:
+              type: array
+              items:
+                type: string
+            bindings:
+              type: array
+              items:
+                type: object
+                properties:
+                  values:
+                    type: array
+                    items:
+                      type: string
+                  memory_ids:
+                    type: array
+                    items:
+                      type: string
+                  inferred:
+                    type: boolean
+                required:
+                  - values
+                  - memory_ids
+                  - inferred
+                additionalProperties: false
+          required:
+            - variables
+            - bindings
+          additionalProperties: false
+          default: null
+          nullable: true
       required:
         - items
         - next_cursor
@@ -73832,6 +74091,23 @@ components:
                     additionalProperties: true
                     description: Application metadata. String, number and boolean values only, up to 4096
                       encoded bytes per object.
+                    default: null
+                    nullable: true
+                  derivation:
+                    type: object
+                    properties:
+                      rule:
+                        type: string
+                      config_generation:
+                        type: integer
+                        minimum: 0
+                        maximum: 18446744073709551615
+                        format: uint64
+                        x-go-type: uint64
+                    required:
+                      - rule
+                      - config_generation
+                    additionalProperties: false
                     default: null
                     nullable: true
                 required:
@@ -74493,9 +74769,31 @@ components:
                         default: null
                         nullable: true
                         x-go-type-skip-optional-pointer: false
+                      inverse:
+                        type: string
+                        default: null
+                        nullable: true
+                        x-go-type-skip-optional-pointer: false
+                      properties:
+                        type: array
+                        items:
+                          type: string
+                          enum:
+                            - transitive
+                            - symmetric
+                      sub_predicate_of:
+                        type: string
+                        default: null
+                        nullable: true
+                        x-go-type-skip-optional-pointer: false
                     required:
                       - name
                     additionalProperties: false
+                rules:
+                  type: string
+                  default: null
+                  nullable: true
+                  x-go-type-skip-optional-pointer: false
                 source_rules:
                   type: array
                   items:
@@ -74870,9 +75168,31 @@ components:
                         default: null
                         nullable: true
                         x-go-type-skip-optional-pointer: false
+                      inverse:
+                        type: string
+                        default: null
+                        nullable: true
+                        x-go-type-skip-optional-pointer: false
+                      properties:
+                        type: array
+                        items:
+                          type: string
+                          enum:
+                            - transitive
+                            - symmetric
+                      sub_predicate_of:
+                        type: string
+                        default: null
+                        nullable: true
+                        x-go-type-skip-optional-pointer: false
                     required:
                       - name
                     additionalProperties: false
+                rules:
+                  type: string
+                  default: null
+                  nullable: true
+                  x-go-type-skip-optional-pointer: false
                 source_rules:
                   type: array
                   items:
@@ -75420,6 +75740,18 @@ components:
           default: null
           nullable: true
           x-go-type-skip-optional-pointer: false
+      additionalProperties: false
+    MemoryDeriveRequest:
+      type: object
+      properties:
+        limit:
+          type: integer
+          minimum: 0
+          maximum: 65535
+          format: uint32
+          default: 128
+          x-go-type-skip-optional-pointer: false
+          x-go-type: uint32
       additionalProperties: false
     MemoryFinding:
       type: object

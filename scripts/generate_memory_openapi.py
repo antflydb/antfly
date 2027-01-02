@@ -533,6 +533,7 @@ def main():
             "prepareMemoryConsolidation",
             "MemoryConsolidationRequest",
         ),
+        ("derivations", "deriveMemory", "MemoryDeriveRequest"),
     ):
         operation(prefix + "/{space}/" + suffix, "post", name, request, mutation=True)
     operation(

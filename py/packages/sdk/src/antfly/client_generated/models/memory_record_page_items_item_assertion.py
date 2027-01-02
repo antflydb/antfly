@@ -13,6 +13,9 @@ from ..models.memory_record_page_items_item_assertion_visibility import MemoryRe
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.memory_record_page_items_item_assertion_derivation_type_0 import (
+        MemoryRecordPageItemsItemAssertionDerivationType0,
+    )
     from ..models.memory_record_page_items_item_assertion_embedding_model_type_0 import (
         MemoryRecordPageItemsItemAssertionEmbeddingModelType0,
     )
@@ -69,6 +72,7 @@ class MemoryRecordPageItemsItemAssertion:
         reconciliation_reason (None | str | Unset):
         metadata (MemoryRecordPageItemsItemAssertionMetadataType0 | None | Unset): Application metadata. String, number
             and boolean values only, up to 4096 encoded bytes per object.
+        derivation (MemoryRecordPageItemsItemAssertionDerivationType0 | None | Unset):
     """
 
     id: str
@@ -102,8 +106,12 @@ class MemoryRecordPageItemsItemAssertion:
     embedding_model: MemoryRecordPageItemsItemAssertionEmbeddingModelType0 | None | Unset = UNSET
     reconciliation_reason: None | str | Unset = UNSET
     metadata: MemoryRecordPageItemsItemAssertionMetadataType0 | None | Unset = UNSET
+    derivation: MemoryRecordPageItemsItemAssertionDerivationType0 | None | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
+        from ..models.memory_record_page_items_item_assertion_derivation_type_0 import (
+            MemoryRecordPageItemsItemAssertionDerivationType0,
+        )
         from ..models.memory_record_page_items_item_assertion_embedding_model_type_0 import (
             MemoryRecordPageItemsItemAssertionEmbeddingModelType0,
         )
@@ -242,6 +250,14 @@ class MemoryRecordPageItemsItemAssertion:
         else:
             metadata = self.metadata
 
+        derivation: dict[str, Any] | None | Unset
+        if isinstance(self.derivation, Unset):
+            derivation = UNSET
+        elif isinstance(self.derivation, MemoryRecordPageItemsItemAssertionDerivationType0):
+            derivation = self.derivation.to_dict()
+        else:
+            derivation = self.derivation
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -300,11 +316,16 @@ class MemoryRecordPageItemsItemAssertion:
             field_dict["reconciliation_reason"] = reconciliation_reason
         if metadata is not UNSET:
             field_dict["metadata"] = metadata
+        if derivation is not UNSET:
+            field_dict["derivation"] = derivation
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.memory_record_page_items_item_assertion_derivation_type_0 import (
+            MemoryRecordPageItemsItemAssertionDerivationType0,
+        )
         from ..models.memory_record_page_items_item_assertion_embedding_model_type_0 import (
             MemoryRecordPageItemsItemAssertionEmbeddingModelType0,
         )
@@ -503,6 +524,23 @@ class MemoryRecordPageItemsItemAssertion:
 
         metadata = _parse_metadata(d.pop("metadata", UNSET))
 
+        def _parse_derivation(data: object) -> MemoryRecordPageItemsItemAssertionDerivationType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                derivation_type_0 = MemoryRecordPageItemsItemAssertionDerivationType0.from_dict(data)
+
+                return derivation_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryRecordPageItemsItemAssertionDerivationType0 | None | Unset, data)
+
+        derivation = _parse_derivation(d.pop("derivation", UNSET))
+
         memory_record_page_items_item_assertion = cls(
             id=id,
             subject=subject,
@@ -533,6 +571,7 @@ class MemoryRecordPageItemsItemAssertion:
             embedding_model=embedding_model,
             reconciliation_reason=reconciliation_reason,
             metadata=metadata,
+            derivation=derivation,
         )
 
         return memory_record_page_items_item_assertion

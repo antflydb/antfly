@@ -55,6 +55,7 @@ class MemoryInspectionStatePendingConfigType0:
         ontology_pack (MemoryInspectionStatePendingConfigType0OntologyPack | Unset):  Default:
             MemoryInspectionStatePendingConfigType0OntologyPack.NONE.
         predicates (list[MemoryInspectionStatePendingConfigType0PredicatesItem] | Unset):
+        rules (None | str | Unset):
         source_rules (list[MemoryInspectionStatePendingConfigType0SourceRulesItem] | Unset):
         max_input_bytes (int | Unset):  Default: 262144.
         max_output_items (int | Unset):  Default: 128.
@@ -80,6 +81,7 @@ class MemoryInspectionStatePendingConfigType0:
         MemoryInspectionStatePendingConfigType0OntologyPack.NONE
     )
     predicates: list[MemoryInspectionStatePendingConfigType0PredicatesItem] | Unset = UNSET
+    rules: None | str | Unset = UNSET
     source_rules: list[MemoryInspectionStatePendingConfigType0SourceRulesItem] | Unset = UNSET
     max_input_bytes: int | Unset = 262144
     max_output_items: int | Unset = 128
@@ -129,6 +131,12 @@ class MemoryInspectionStatePendingConfigType0:
             for predicates_item_data in self.predicates:
                 predicates_item = predicates_item_data.to_dict()
                 predicates.append(predicates_item)
+
+        rules: None | str | Unset
+        if isinstance(self.rules, Unset):
+            rules = UNSET
+        else:
+            rules = self.rules
 
         source_rules: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.source_rules, Unset):
@@ -180,6 +188,8 @@ class MemoryInspectionStatePendingConfigType0:
             field_dict["ontology_pack"] = ontology_pack
         if predicates is not UNSET:
             field_dict["predicates"] = predicates
+        if rules is not UNSET:
+            field_dict["rules"] = rules
         if source_rules is not UNSET:
             field_dict["source_rules"] = source_rules
         if max_input_bytes is not UNSET:
@@ -280,6 +290,15 @@ class MemoryInspectionStatePendingConfigType0:
 
                 predicates.append(predicates_item)
 
+        def _parse_rules(data: object) -> None | str | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(None | str | Unset, data)
+
+        rules = _parse_rules(d.pop("rules", UNSET))
+
         _source_rules = d.pop("source_rules", UNSET)
         source_rules: list[MemoryInspectionStatePendingConfigType0SourceRulesItem] | Unset = UNSET
         if _source_rules is not UNSET:
@@ -323,6 +342,7 @@ class MemoryInspectionStatePendingConfigType0:
             semantic_discovery=semantic_discovery,
             ontology_pack=ontology_pack,
             predicates=predicates,
+            rules=rules,
             source_rules=source_rules,
             max_input_bytes=max_input_bytes,
             max_output_items=max_output_items,

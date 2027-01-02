@@ -225,6 +225,7 @@ test "native memory routes expose access usage and reviewed consolidation" {
     try std.testing.expectEqual(memory.Action.usage, usage.action);
     try std.testing.expectEqualStrings("a", usage.id);
     try std.testing.expectEqual(memory.Action.prepare_consolidation, (try route("POST", "/memory/v1/spaces/team/consolidation-proposals")).action);
+    try std.testing.expectEqual(memory.Action.derive, (try route("POST", "/memory/v1/spaces/team/derivations")).action);
     try std.testing.expectError(error.MethodNotAllowed, route("GET", "/memory/v1/spaces/team/accesses"));
 }
 

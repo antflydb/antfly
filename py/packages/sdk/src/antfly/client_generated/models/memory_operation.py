@@ -36,6 +36,7 @@ class MemoryOperation:
         duplicate_ids (list[str] | Unset):
         near_duplicate_ids (list[str] | Unset):
         proposal_ids (list[str] | Unset):
+        derived_ids (list[str] | Unset):
         review_cursor (None | str | Unset):
         evaluation_id (None | str | Unset):
         branch (str | Unset):
@@ -60,6 +61,7 @@ class MemoryOperation:
     duplicate_ids: list[str] | Unset = UNSET
     near_duplicate_ids: list[str] | Unset = UNSET
     proposal_ids: list[str] | Unset = UNSET
+    derived_ids: list[str] | Unset = UNSET
     review_cursor: None | str | Unset = UNSET
     evaluation_id: None | str | Unset = UNSET
     branch: str | Unset = UNSET
@@ -110,6 +112,10 @@ class MemoryOperation:
         proposal_ids: list[str] | Unset = UNSET
         if not isinstance(self.proposal_ids, Unset):
             proposal_ids = self.proposal_ids
+
+        derived_ids: list[str] | Unset = UNSET
+        if not isinstance(self.derived_ids, Unset):
+            derived_ids = self.derived_ids
 
         review_cursor: None | str | Unset
         if isinstance(self.review_cursor, Unset):
@@ -162,6 +168,8 @@ class MemoryOperation:
             field_dict["near_duplicate_ids"] = near_duplicate_ids
         if proposal_ids is not UNSET:
             field_dict["proposal_ids"] = proposal_ids
+        if derived_ids is not UNSET:
+            field_dict["derived_ids"] = derived_ids
         if review_cursor is not UNSET:
             field_dict["review_cursor"] = review_cursor
         if evaluation_id is not UNSET:
@@ -224,6 +232,8 @@ class MemoryOperation:
 
         proposal_ids = cast(list[str], d.pop("proposal_ids", UNSET))
 
+        derived_ids = cast(list[str], d.pop("derived_ids", UNSET))
+
         def _parse_review_cursor(data: object) -> None | str | Unset:
             if data is None:
                 return data
@@ -278,6 +288,7 @@ class MemoryOperation:
             duplicate_ids=duplicate_ids,
             near_duplicate_ids=near_duplicate_ids,
             proposal_ids=proposal_ids,
+            derived_ids=derived_ids,
             review_cursor=review_cursor,
             evaluation_id=evaluation_id,
             branch=branch,

@@ -842,6 +842,7 @@ pub const MemoryCount = types.MemoryCount;
 pub const MemoryCreateSpaceRequest = types.MemoryCreateSpaceRequest;
 pub const MemoryDeleteSpaceRequest = types.MemoryDeleteSpaceRequest;
 pub const MemoryDeleteSpaceResult = types.MemoryDeleteSpaceResult;
+pub const MemoryDeriveRequest = types.MemoryDeriveRequest;
 pub const MemoryEmbeddingBatch = types.MemoryEmbeddingBatch;
 pub const MemoryEntity = types.MemoryEntity;
 pub const MemoryEntityCandidate = types.MemoryEntityCandidate;
