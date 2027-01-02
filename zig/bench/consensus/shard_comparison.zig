@@ -488,34 +488,121 @@ test "competing proposals replay exactly under arbitrary VOPR packet order" {
     }
 }
 
-test "survivors recover a fast decision after the proposer crashes before announcing it" {
-    var group = try QuePaxa.init(std.testing.allocator, 19);
-    defer group.deinit();
-    group.independent = true;
-    var links = Links{ .fault = .healthy, .seed = 19 };
-    group.slots[0][0].proposer = try .init(slotId(0), 0, 17, &group.slots[0][0].stable);
-    try group.broadcast(&links, 0, 0, 0);
-    // Only one remote recorder has the proposal when the leader acknowledges.
-    for (0..20) |now| {
-        var i: usize = 0;
-        while (i < group.pending.items.len) {
-            const p = group.pending.items[i];
-            if (p.to == 2 or p.due > now) {
-                i += 1;
-                continue;
+// A client can receive an acknowledgement before either other voter
+// learns the decision. Persist exactly one remote copy, discard queued
+// packets and the proposer's volatile state, then require each survivor
+// to rediscover the value from records despite proposing a different one.
+const Unannounced = struct {
+    pub const name: []const u8 = "quepaxa-unannounced-decision";
+    pub const version: u32 = 1;
+    pub const World = Agreement.World;
+    pub const init = TimedAgreement.init;
+    pub const initWithSeed = TimedAgreement.initWithSeed;
+    pub const deinit = Agreement.deinit;
+    pub const properties = &[_]vopr.property.Declaration{
+        .named(.always, "quepaxa.acknowledgement_preserved"),
+        .named(.reachable, "quepaxa.both_survivors_decided"),
+    };
+    const acknowledged = 17;
+
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        if (w.now == 0) {
+            for (1..3) |peer| try list.append(a, .{
+                .id = vopr.id.derive("quepaxa.recorder", 1, peer),
+                .name = "quepaxa.record_and_acknowledge",
+                .kind = .scheduler,
+                .actor_id = peer + 1,
+                .parameter = @intCast(peer),
+            });
+        } else if (w.links.fault == .healthy) {
+            try list.append(a, .{
+                .id = vopr.id.stable("transition", "quepaxa.lose_proposer"),
+                .name = "quepaxa.lose_proposer",
+                .kind = .fault,
+                .actor_id = 1,
+            });
+        } else try TimedAgreement.enumerate(w, list, a);
+    }
+
+    pub fn execute(w: *World, choice: vopr.transition.Transition, _: *vopr.event.Sink, _: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        const slots = &w.group.slots[0];
+        if (w.now == 0) {
+            const peer: usize = @intCast(choice.parameter);
+            slots[0].proposer = try .init(slotId(0), 0, acknowledged, &slots[0].stable);
+            try w.group.broadcast(&w.links, 0, 0, 0);
+            while (w.now < 20 and slots[0].learned == null) : (w.now += 1) {
+                var i: usize = 0;
+                while (i < w.group.pending.items.len) {
+                    const p = w.group.pending.items[i];
+                    if ((p.to != 0 and p.to != peer) or p.due > w.now) {
+                        i += 1;
+                        continue;
+                    }
+                    try w.group.deliver(&w.links, w.now, w.group.pending.orderedRemove(i));
+                }
             }
-            try group.deliver(&links, now, group.pending.orderedRemove(i));
+            if (slots[0].learned != acknowledged or
+                slots[0].stable.recorder.current.value != acknowledged or
+                slots[peer].stable.recorder.current.value != acknowledged or
+                slots[3 - peer].stable.recorder.step != 0 or
+                slots[1].learned != null or slots[2].learned != null) return error.InvalidAcknowledgementCut;
+        } else if (w.links.fault == .healthy) {
+            w.group.pending.clearRetainingCapacity();
+            slots[0].proposer = null;
+            slots[0].learned = null;
+            w.links.fault = .crash;
+            w.now = fault_at;
+        } else {
+            for (1..3) |peer| {
+                const start = fault_at + ((w.links.seed >> @intCast(2 * (peer - 1))) & 3);
+                if (w.now != start) continue;
+                slots[peer].proposer = try .init(slotId(0), @intCast(peer), @intCast(peer), &slots[peer].stable);
+                try w.group.broadcast(&w.links, w.now, 0, peer);
+            }
+            try w.group.drain(&w.links, w.now);
+            w.now += 1;
+        }
+        return .applied();
+    }
+
+    pub fn observe(w: *World, obs: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try obs.addNamed(a, "time", @intCast(w.now));
+        try obs.addNamed(a, "sent", @intCast(w.links.sent));
+        try obs.addNamed(a, "in_flight", @intCast(w.group.pending.items.len));
+        inline for (w.group.slots[0], 0..) |slot, peer| {
+            const prefix = std.fmt.comptimePrint("recorder.{d}.", .{peer});
+            try obs.addNamed(a, prefix ++ "step", @intCast(slot.stable.recorder.step));
+            try obs.addNamed(a, prefix ++ "value", slot.stable.recorder.current.value);
+            try obs.addNamed(a, prefix ++ "learned", slot.learned orelse 0);
         }
     }
-    try std.testing.expectEqual(@as(?u24, 17), group.slots[0][0].learned);
-    group.pending.clearRetainingCapacity();
-    links.fault = .crash;
-    for (1..3) |node| {
-        group.slots[0][node].proposer = try .init(slotId(0), @intCast(node), @intCast(node), &group.slots[0][node].stable);
-        try group.broadcast(&links, fault_at, 0, node);
+
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        var valid = w.group.independent;
+        for (w.group.slots[0]) |slot| {
+            if (slot.learned) |v| valid = valid and v == acknowledged;
+        }
+        try sink.check(a, properties[0].id, valid);
+        try sink.check(a, properties[1].id, done(w));
     }
-    for (fault_at..fault_at + 500) |now| try group.drain(&links, now);
-    for (group.slots[0][1..]) |survivor| try std.testing.expectEqual(@as(?u24, 17), survivor.learned);
+
+    pub fn done(w: *World) bool {
+        const slots = &w.group.slots[0];
+        return w.links.fault == .crash and slots[1].learned == acknowledged and slots[2].learned == acknowledged;
+    }
+};
+
+test "survivors recover a fast decision after the proposer crashes before announcing it" {
+    const single = @import("consensus_vopr_options").seed;
+    var witnesses = [_]bool{ false, false };
+    for (0..if (single != null) @as(usize, 1) else 32) |offset| {
+        const seed = single orelse @as(u64, offset);
+        errdefer std.debug.print("replay {s} with zig build quepaxa-vopr-test -Dconsensus-vopr-seed={d} -Dstrip=true -Dlocal-inference=false\n", .{ Unannounced.name, seed });
+        var trace = try vopr.replay.checkedSeed(Unannounced, std.testing.allocator, .{ .seed = seed, .transition_budget = 502 });
+        defer trace.deinit();
+        witnesses[@intCast(trace.transitions.items[0].parameter - 1)] = true;
+    }
+    if (single == null) try std.testing.expect(witnesses[0] and witnesses[1]);
 }
 
 test {

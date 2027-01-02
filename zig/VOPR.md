@@ -655,7 +655,10 @@ zig build replicated-cluster-vopr-test -Dconsensus-vopr-seed=947 -Dstrip=true -D
 
 The first step replays 256 timed independent-proposer schedules, 16 arbitrary
 packet orders, and 32 ordered recovery histories at each of three and five
-voters. It also checks recovery of an acknowledged but unannounced decision.
+voters. Another 32 schedules lose the proposer after acknowledgement and
+before announcement. Either survivor can be the sole remaining recorder.
+Both must independently recover the acknowledged value, with no decision
+notifications. Use `-Dconsensus-vopr-seed=<seed>` to replay any individual seed.
 The second step drives the same application history through three Raft
 `RawNode` voters and three QuePaxa `Peer` instances with independent in-memory
 journals. The QuePaxa peers submit, route authenticated frames, race and
