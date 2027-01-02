@@ -152,7 +152,53 @@ def close_progress(log):
     return list(attempts.values())
 
 
-def checked_stop(docker, container, phase, *, profile=False):
+PAPER_IO = (
+    "LSM_MERGE_READS",
+    "COMPACT_METADATA_READS",
+    "RETAIN_TABLE_PAGES",
+    "RETAIN_POSTING_PAGES",
+    "DEFER_SERVING_REWRITE",
+)
+OWNER_STAGES = (
+    "begin",
+    "stores",
+    "queries",
+    "runtime",
+    "caches",
+    "allocator",
+    "context",
+    "end",
+)
+
+
+def owner_progress(log):
+    attempts = {}
+    for stage, remaining, sequence in re.findall(
+        r"antfly_owner_(?:close stage=([a-z_]+)|slabs remaining_bytes=(\d+)) sequence=(\d+)",
+        log,
+    ):
+        # Only allow known phase names and byte counts into diagnostic output.
+        event = (
+            (stage if stage in OWNER_STAGES else "unknown") if stage else int(remaining)
+        )
+        attempts.setdefault(sequence, []).append(event)
+    return list(attempts.values())
+
+
+def checked_stop(
+    docker,
+    container,
+    phase,
+    *,
+    profile=False,
+    owner_slabs=None,
+    construction=False,
+    storage=False,
+):
+    if (construction or storage) and not owner_slabs:
+        raise ValueError("construction check requires owner slab tracing")
+    if owner_slabs is not None and not profile:
+        raise ValueError("owner check requires close tracing")
     # Stop is idempotent even for a process that already crashed.
     docker("stop", "--timeout", "60", container)
     state = json.loads(docker("inspect", "--format", "{{json .State}}", container))
@@ -171,6 +217,9 @@ def checked_stop(docker, container, phase, *, profile=False):
         )
         attempts = close_progress(logs)
     detail = f", close phases={sorted(a[-1] for a in attempts)}" if profile else ""
+    if owner_slabs is not None:
+        owners = owner_progress(logs)
+        detail += f", owner progress={owners}"
     if state["Status"] != "exited" or state["ExitCode"] != 0 or state["OOMKilled"]:
         raise RuntimeError(
             f"unclean shutdown after {phase}, exit={state['ExitCode']} "
@@ -187,6 +236,35 @@ def checked_stop(docker, container, phase, *, profile=False):
                 )
         if len(attempts) < 2:
             raise RuntimeError(f"missing shutdown evidence after {phase}{detail}")
+    if owner_slabs is not None:
+        expected = list(OWNER_STAGES)
+        if owner_slabs:
+            expected.insert(expected.index("context"), 0)
+        if not owners or any(events != expected for events in owners):
+            raise RuntimeError(f"incomplete owner shutdown after {phase}{detail}")
+        samples = re.findall(
+            r"antfly_owner_construction peak_bytes=(\d+) pool_misses=(\d+) sequence=(\d+)",
+            logs,
+        )
+        if construction or storage:
+            sequences = re.findall(
+                r"antfly_owner_close stage=begin sequence=(\d+)", logs
+            )
+            if sorted(s[2] for s in samples) != sorted(sequences):
+                raise RuntimeError("missing or mismatched construction pool trace")
+            peaks = [int(s[0]) for s in samples]
+            capacity = (2048 if storage else 512) * 1024**2
+            if any(n > capacity or n % 32768 for n in peaks):
+                raise RuntimeError("invalid construction pool peak")
+            peak = max(peaks)
+            if phase == "ingestion" and not peak:
+                raise RuntimeError("construction pool unused during ingestion")
+            return {
+                "largest_owner_peak_bytes": peak,
+                "pool_misses": sum(int(s[1]) for s in samples),
+            }
+        if samples:
+            raise RuntimeError("unexpected construction pool")
 
 
 def run(args, dense):
@@ -200,8 +278,20 @@ def run(args, dense):
     image = docker("image", "inspect", "-f", "{{.Id}}", "busybox:1.36")
     lifecycle = dense and args.tenant_lifecycle
     check_scope = dense and (args.verify_ordinal_scope or lifecycle)
-    transition = dense and (args.serving_transition or lifecycle)
-    extra = []
+    transition = dense and (args.serving_transition or args.paper_io or lifecycle)
+    extra = ["-e", "ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS=0"]
+    if args.storage_slabs or args.cache_slabs:
+        mode = "LSM_CACHE_SLABS" if args.cache_slabs else "STORAGE_SLABS"
+        extra.extend(("-e", f"ANTFLY_EXPERIMENT_{mode}=1"))
+        if lifecycle:
+            extra.extend(("-e", "ANTFLY_BENCH_OWNER_CLOSE=1"))
+    if args.paper_io:
+        if args.construction_slabs:
+            extra.extend(("-e", "ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS=1"))
+        if not args.legacy_close_trace:
+            extra.extend(("-e", "ANTFLY_BENCH_OWNER_CLOSE=1"))
+        for setting in PAPER_IO:
+            extra.extend(("-e", "ANTFLY_EXPERIMENT_" + setting + "=1"))
     if args.serving_transition and dense:
         for setting in (
             "ORDINAL_EXPAND=1",
@@ -369,7 +459,7 @@ def run(args, dense):
                 "body": {"type": "string", "x-antfly-field": {"type": "text"}}
             },
         }
-        if check_scope:
+        if check_scope or args.paper_io:
             schema["properties"]["group_id"] = {
                 "type": "string",
                 "x-antfly-field": {"type": "keyword"},
@@ -431,7 +521,7 @@ def run(args, dense):
             docs = {}
             for k in range(start, start + 128):
                 doc = {"body": ("sample passage " + str(k) + " ") * 44}
-                if check_scope:
+                if check_scope or args.paper_io:
                     doc["group_id"] = str(k % 2)
                 if dense:
                     doc["_embeddings"] = {
@@ -503,7 +593,14 @@ def run(args, dense):
                 trial.receipt[f"drain_{cycle}"] = stop_under_load(
                     lambda group, **kwargs: trial.query(group, probes[0], **kwargs),
                     lambda: checked_stop(
-                        docker, container, f"cycle {cycle}", profile=True
+                        docker,
+                        container,
+                        f"cycle {cycle}",
+                        profile=True,
+                        owner_slabs=True
+                        if args.storage_slabs or args.cache_slabs
+                        else None,
+                        storage=args.storage_slabs,
                     ),
                     args.timeout,
                     write=(lambda: insert(serving, {"0": sentinel(cycle)}))
@@ -528,14 +625,30 @@ def run(args, dense):
                 total, hits = 0, 0
                 for q in probes:
                     results.append(ordered_ids(request(table + "/query", q), args.rows))
-                    if check_scope:
+                    if check_scope or args.paper_io:
                         for group in (0, 1):
                             query = dict(
                                 q,
                                 fields=["group_id"],
-                                profile=True,
+                                profile=check_scope,
                                 filter_query={"term": {"group_id": str(group)}},
                             )
+                            if args.paper_io:
+                                reply = request(table + "/query", query)
+                                ids = ordered_ids(reply, args.rows)
+                                rows = reply.get("responses", [reply])[0]["hits"][
+                                    "hits"
+                                ]
+                                if any(
+                                    int(i) % 2 != group
+                                    or row["_source"]["group_id"] != str(group)
+                                    for i, row in zip(ids, rows, strict=True)
+                                ):
+                                    raise ValueError(
+                                        "filtered identity or projection changed"
+                                    )
+                                results.append(ids)
+                                continue
                             ids, count, reused = scoped_reply(
                                 request(table + "/query", query),
                                 group,
@@ -554,7 +667,27 @@ def run(args, dense):
             before = search(True)
             if check_scope:
                 docker("exec", container, "touch", "/tmp/control")
-            checked_stop(docker, container, "ingestion", profile=transition)
+            check_owner = (
+                (
+                    args.owner_slabs
+                    or args.construction_slabs
+                    or args.storage_slabs
+                    or args.cache_slabs
+                )
+                if args.paper_io and not args.legacy_close_trace
+                else None
+            )
+            usage = checked_stop(
+                docker,
+                container,
+                "ingestion",
+                profile=transition,
+                owner_slabs=check_owner,
+                construction=args.construction_slabs,
+                storage=args.storage_slabs,
+            )
+            if usage is not None:
+                timeline["construction_pool"] = usage
             for cycle in range(1, args.restarts + 1):
                 docker("start", container)
                 refresh_ports()
@@ -567,7 +700,15 @@ def run(args, dense):
                     if not args.unprofiled:
                         time.sleep(12)
                     timeline["recovered"] = measure()
-                checked_stop(docker, container, f"recovery {cycle}", profile=transition)
+                checked_stop(
+                    docker,
+                    container,
+                    f"recovery {cycle}",
+                    profile=transition,
+                    owner_slabs=check_owner,
+                    construction=args.construction_slabs,
+                    storage=args.storage_slabs,
+                )
         else:
             checked_stop(docker, container, "ingestion")
         return timeline
@@ -582,7 +723,21 @@ def main():
     p.add_argument("--rows", type=int, default=16384)
     p.add_argument("--polls", type=int, default=64)
     p.add_argument("--timeout", type=int, default=180)
-    p.add_argument("--owner-slabs", action="store_true")
+    slabs = p.add_mutually_exclusive_group()
+    slabs.add_argument("--owner-slabs", action="store_true")
+    slabs.add_argument("--construction-slabs", action="store_true")
+    slabs.add_argument("--storage-slabs", action="store_true")
+    slabs.add_argument("--cache-slabs", action="store_true")
+    p.add_argument(
+        "--legacy-close-trace",
+        action="store_true",
+        help="for an older paper binary, require DB close traces and clean exit but report shared teardown as unverified",
+    )
+    p.add_argument(
+        "--paper-io",
+        action="store_true",
+        help="use the five paper I/O switches without changing ordinal defaults and verify shared owner teardown",
+    )
     p.add_argument(
         "--serving-transition",
         action="store_true",
@@ -628,6 +783,34 @@ def main():
     )
     p.add_argument("--require-attribution", action="store_true")
     args = p.parse_args()
+    if args.cache_slabs and (
+        not args.unprofiled
+        or not (args.paper_io or args.tenant_lifecycle)
+        or args.legacy_close_trace
+    ):
+        p.error(
+            "--cache-slabs requires --unprofiled, current close tracing and either --paper-io or --tenant-lifecycle"
+        )
+    if args.storage_slabs and (
+        not (args.paper_io or args.tenant_lifecycle) or args.legacy_close_trace
+    ):
+        p.error(
+            "--storage-slabs requires --paper-io or --tenant-lifecycle and current close tracing"
+        )
+    if args.construction_slabs and (not args.paper_io or args.legacy_close_trace):
+        p.error("--construction-slabs requires --paper-io and current close tracing")
+    if args.legacy_close_trace and not args.paper_io:
+        p.error("--legacy-close-trace requires --paper-io")
+    if args.paper_io and (
+        not args.verify_restart
+        or not args.unprofiled
+        or args.tenant_lifecycle
+        or args.verify_ordinal_scope
+        or args.serving_transition
+    ):
+        p.error(
+            "--paper-io requires --unprofiled --verify-restart and runs separately from other transitions"
+        )
     if not 1 <= args.restarts <= 100 or (
         args.restarts != 1 and not args.verify_restart
     ):
@@ -669,7 +852,7 @@ def main():
         )
     with args.binary.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
-    for dense in (True,) if args.tenant_lifecycle else (False, True):
+    for dense in (True,) if args.tenant_lifecycle or args.paper_io else (False, True):
         series = run(args, dense)
         lifecycle = series.pop("tenant_lifecycle", None)
         print(
@@ -679,7 +862,18 @@ def main():
                     "sha256": digest,
                     "rows": args.rows,
                     "owner_slabs": args.owner_slabs,
+                    "construction_slabs": args.construction_slabs,
+                    "storage_slabs": args.storage_slabs,
+                    "cache_slabs": args.cache_slabs,
                     "serving_transition": args.serving_transition and dense,
+                    **(
+                        {
+                            "paper_io": True,
+                            "owner_close_checked": not args.legacy_close_trace,
+                        }
+                        if args.paper_io
+                        else {}
+                    ),
                     "ordinal_scope_checked": dense and args.verify_ordinal_scope,
                     **(
                         {

@@ -1,5 +1,13 @@
 # Mixed indexing on VectorDBBench OpenAI 5M
 
+For current Linux defaults use `--arm shipping` without overrides. To
+reproduce the original full-rewrite planner experiments below, include
+`--prior-linux-defaults` on **every** Linux ingestion arm, including the
+reference. This pins the earlier defaults and lets each treatment enable
+only the specified stages. Receipts record the common switch and the
+comparison rejects mixed baselines. A pinned shipping arm measures the
+previous configuration on the current binary.
+
 This is an Antfly lifecycle extension using the VectorDBBench OpenAI large
 dataset and public packed-vector interface. Results are distinct from stock
 leaderboard scores. The input is public and requires no OfficeQA material.

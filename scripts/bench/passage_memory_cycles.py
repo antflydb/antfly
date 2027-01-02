@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -33,6 +34,8 @@ ORDINAL_CASES = {
     "ordinal_control": (),
     "ordinal_expand": ("EXPAND",),
     "ordinal_fill": ("EXPAND", "FIRST_FILL"),
+    "ordinal_scoped": ("EXPAND", "FIRST_FILL", "SCOPE"),
+    "ordinal_preserved": ("EXPAND", "FIRST_FILL", "SCOPE", "COMPACTION"),
     "ordinal_cursor": ("EXPAND", "FIRST_FILL", "INTERLEAVED"),
     "ordinal_prefix": ("EXPAND", "FIRST_FILL", "INTERLEAVED", "WINDOW_PREFIX"),
 }
@@ -52,9 +55,147 @@ def ordinal_environment(base, name):
     }
     env["ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS"] = "1"
     env["ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES"] = "1"
-    for k in ("EXPAND", "FIRST_FILL", "INTERLEAVED", "WINDOW_PREFIX"):
+    for k in (
+        "EXPAND",
+        "FIRST_FILL",
+        "INTERLEAVED",
+        "WINDOW_PREFIX",
+        "SCOPE",
+        "COMPACTION",
+    ):
         env["ANTFLY_EXPERIMENT_ORDINAL_" + k] = "1" if k in ORDINAL_CASES[name] else "0"
     return env
+
+
+MERGE_CASES = {
+    "collect": (False, False),
+    "merge_reads": (True, False),
+    "merge_paced": (True, False),
+    "merge_scratch": (False, True),
+    "merge_both": (True, True),
+}
+
+
+# Every comparison keeps grouped merge reads and compact metadata fixed.
+# The unbounded benchmark-only table switch would obscure retention costs.
+POSTING_CASES = {
+    "posting_control": (),
+    "posting_selected": ("SELECTED_POSTING_READS",),
+    "posting_adaptive": ("ADAPTIVE_POSTING_READS",),
+    "posting_keep": ("RETAIN_POSTING_PAGES",),
+    "directory_keep": ("RETAIN_VECTOR_DIRECTORY",),
+    "keep_vector_pair": ("RETAIN_POSTING_PAGES", "RETAIN_VECTOR_DIRECTORY"),
+    "keep_with_directory": (
+        "RETAIN_POSTING_PAGES",
+        "RETAIN_TABLE_PAGES",
+        "RETAIN_VECTOR_DIRECTORY",
+    ),
+    "leveled_keep": (
+        "RETAIN_POSTING_PAGES",
+        "RETAIN_VECTOR_DIRECTORY",
+        "RETAIN_LEVELED_PAGES",
+    ),
+    "keep_with_reserve": (
+        "RETAIN_POSTING_PAGES",
+        "RETAIN_VECTOR_DIRECTORY",
+        "RETAIN_TABLE_PAGES",
+        "RETAIN_LEVELED_PAGES",
+    ),
+    "table_keep": ("RETAIN_TABLE_PAGES",),
+    "keep_both": ("RETAIN_POSTING_PAGES", "RETAIN_TABLE_PAGES"),
+    "posting_combined": (
+        "ADAPTIVE_POSTING_READS",
+        "RETAIN_POSTING_PAGES",
+        "RETAIN_TABLE_PAGES",
+    ),
+}
+for control in (
+    "keep_with_directory",
+    "keep_with_reserve",
+    "leveled_keep",
+    "keep_vector_pair",
+):
+    POSTING_CASES[control + "_batched"] = (
+        *POSTING_CASES[control],
+        "COVERAGE_BATCH_READS",
+    )
+    POSTING_CASES[control + "_reserved_directory"] = (
+        *POSTING_CASES[control + "_batched"],
+        "RESERVE_VECTOR_DIRECTORY",
+    )
+POSTING_SWITCHES = sorted({s for arm in POSTING_CASES.values() for s in arm})
+
+
+def posting_environment(base, name):
+    if name not in POSTING_CASES:
+        return base
+    env = merge_environment(base, "merge_reads")
+    for key in (
+        "ANTFLY_BENCH_RETAIN_SST_PAGES",
+        "ANTFLY_BENCH_PRIME_VECTOR_DIRECTORY",
+        "ANTFLY_BENCH_WIDE_POSTINGS",
+    ):
+        env.pop(key, None)
+    env.update(
+        ANTFLY_EXPERIMENT_COMPACT_METADATA_READS="1",
+        ANTFLY_EXPERIMENT_ORDERED_POSTING_READS="1",
+        ANTFLY_EXPERIMENT_KEEP_SMALL_POSTINGS="0",
+        ANTFLY_EXPERIMENT_CHECKPOINT_SCRATCH="0",
+        ANTFLY_BENCH_MAINTENANCE_IO="1",
+    )
+    for key in POSTING_SWITCHES:
+        env["ANTFLY_EXPERIMENT_" + key] = str(int(key in POSTING_CASES[name]))
+    return env
+
+
+TABLE_OUTPUT = re.compile(r"passage_table_output level=(\d+) bytes=(\d+) advised=(\d+)")
+
+
+def posting_activity(lines):
+    # One record per completed advice or successful single-leaf read. A zero
+    # is useful evidence that a treatment did not reach the selected path.
+    totals = {
+        "selected_reads": 0,
+        "selected_bytes": 0,
+        "ordered_reads": 0,
+        "ordered_bytes": 0,
+        "tables_bytes": 0,
+        "leveled_tables_bytes": 0,
+        "l0_output_bytes": 0,
+        "l0_advised_bytes": 0,
+        "leveled_output_bytes": 0,
+        "leveled_advised_bytes": 0,
+        "postings_bytes": 0,
+        "vector_directory_bytes": 0,
+    }
+    for line in lines:
+        if match := re.search(
+            r"passage_output_admission kind=(tables|leveled_tables|postings|vector_directory) bytes=(\d+)",
+            line,
+        ):
+            totals[match[1] + "_bytes"] += int(match[2])
+        elif match := TABLE_OUTPUT.search(line):
+            tier = "leveled" if int(match[1]) else "l0"
+            totals[tier + "_output_bytes"] += int(match[2])
+            totals[tier + "_advised_bytes"] += int(match[3])
+        elif match := re.search(r"passage_selected_read bytes=(\d+)", line):
+            totals["selected_reads"] += 1
+            totals["selected_bytes"] += int(match[1])
+        elif match := re.search(r"passage_ordered_reads calls=(\d+) bytes=(\d+)", line):
+            totals["ordered_reads"] += int(match[1])
+            totals["ordered_bytes"] += int(match[2])
+    return totals
+
+
+def merge_environment(base, name):
+    if name not in MERGE_CASES and name not in ORDINAL_CASES:
+        return base
+    reads, scratch = MERGE_CASES.get(name, (False, False))
+    return base | {
+        "ANTFLY_EXPERIMENT_LSM_MERGE_READS": str(int(reads)),
+        "ANTFLY_EXPERIMENT_LSM_MERGE_PACING": str(int(name == "merge_paced")),
+        "ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH": str(int(scratch)),
+    }
 
 
 CASES = {
@@ -64,8 +205,8 @@ CASES = {
     "dense": {"NO_TEXT": "1"},
     "both": {},
     "sync": {"SYNC": "1"},
-    "collect": {"SYNC": "1", "COLLECT": "1"},
-    "merge_reads": {"SYNC": "1", "COLLECT": "1"},
+    **{name: {"SYNC": "1", "COLLECT": "1"} for name in MERGE_CASES},
+    **{name: {"SYNC": "1", "COLLECT": "1"} for name in POSTING_CASES},
     "capture": {"SYNC": "1", "COLLECT": "1"},
     "capture_pool": {"SYNC": "1", "COLLECT": "1", "WAL_POOL": "1"},
     "pool": {"SYNC": "1", "COLLECT": "1", "WAL_POOL": "1"},
@@ -294,18 +435,56 @@ def summarize(
     return report
 
 
-def transition_summary(lines, count, release, *, interleaved_rows=None):
-    from passage_transition_io import maintenance_summary, verify_intervals
+def transition_summary(
+    lines, count, release, *, interleaved_rows=None, catchup_io=False
+):
+    from passage_transition_io import (
+        maintenance_summary,
+        ordinal_summary,
+        verify_intervals,
+    )
 
     intervals = []
+    progress_io = []
+    stages = []
     maintenance = []
+    ordinals = []
     truth = []
     passes = []
     filters = []
     event = None
+    # This single-cycle fixture emits progress once the full index catches
+    # up. A merge finishing before that marker can move I/O out of the
+    # measured search and consolidation intervals.
+    tables = {}
+    progress_seen = False
     for line in lines:
-        if "maintenance_io {" in line:
+        if "memory_progress {" in line:
+            if progress_seen:
+                raise ValueError("multiple transition progress markers")
+            progress_seen = True
+        elif "memory_progress_io {" in line:
+            progress_io.append(json.loads(line.split("memory_progress_io ", 1)[1]))
+        elif "memory_replay_io {" in line:
+            progress_io.append(json.loads(line.split("memory_replay_io ", 1)[1]))
+        elif "memory_catchup_stage {" in line:
+            stages.append(json.loads(line.split("memory_catchup_stage ", 1)[1]))
+        elif "passage_table_output " in line:
+            match = TABLE_OUTPUT.search(line)
+            if not match:
+                raise ValueError("invalid table output counters")
+            where = "after_progress" if progress_seen else "before_progress"
+            tier = "leveled" if int(match[1]) else "l0"
+            totals = tables.setdefault(where, {}).setdefault(
+                tier, {"files": 0, "bytes": 0, "advised": 0}
+            )
+            totals["files"] += 1
+            totals["bytes"] += int(match[2])
+            totals["advised"] += int(match[3])
+        elif "maintenance_io {" in line:
             maintenance.append(line)
+        elif "ordinal_io {" in line:
+            ordinals.append(line)
         elif "memory_interval {" in line:
             intervals.append(json.loads(line.split("memory_interval ", 1)[1]))
         elif "memory_transition_truth {" in line:
@@ -369,18 +548,39 @@ def transition_summary(lines, count, release, *, interleaved_rows=None):
             ):
                 raise ValueError("inconsistent interleaved work")
             sample["ordinal_work"] = work
+            primary = item.get("primary")
+            if primary is not None:
+                if not isinstance(primary, dict) or any(
+                    type(primary.get(k)) is not int or primary[k] < 0
+                    for k in ("loads", "bytes", "decodes", "hits", "misses")
+                ):
+                    raise ValueError("invalid primary read counters")
+                sample["primary"] = primary
         if not truth:
             raise ValueError("missing filtered exhaustive reference")
     elif filters:
         raise ValueError("unexpected interleaved run")
     before, after = passes[1]["anon_after"], passes[2]["anon_before"]
-    measurements = verify_intervals(intervals, truth, count)
-    if maintenance:
+    measurements = verify_intervals(
+        intervals,
+        truth,
+        count,
+        progress=progress_io if catchup_io or progress_io else None,
+        stages=stages,
+    )
+    if tables:
+        if not progress_seen:
+            raise ValueError("missing table output progress marker")
+        measurements["table_output"] = tables
+    if maintenance or ordinals:
         bounds = {
             phase: (event["start_unix_ns"], event["end_unix_ns"])
             for phase, event in measurements.get("intervals", {}).items()
         }
-        measurements["maintenance"] = maintenance_summary(maintenance, bounds)
+        if maintenance:
+            measurements["maintenance"] = maintenance_summary(maintenance, bounds)
+        if ordinals:
+            measurements["ordinals"] = ordinal_summary(ordinals, bounds)
     return {
         "passes": passes,
         **measurements,
@@ -568,6 +768,21 @@ def scratch_environment(base, arm):
     return env
 
 
+def merge_scratch_coverage(name, scratch):
+    if not scratch or not scratch["scratch_admitted"]:
+        raise ValueError("missing merge scratch measurements")
+    checkpoint = SCRATCH_DOMAINS.index("checkpoint")
+    admitted = scratch["scratch_admitted"][-1][checkpoint]
+    denied = scratch["scratch_denied"][-1][checkpoint]
+    if not MERGE_CASES[name][1]:
+        if admitted or denied:
+            raise ValueError("unexpected merge scratch activity in " + name)
+        return "disabled"
+    if admitted:
+        return "admitted"
+    return "denied" if denied else "unexercised"
+
+
 def scratch_coverage(arm, scratch):
     if not scratch or not scratch["scratch_admitted"]:
         raise ValueError("missing scratch measurements")
@@ -654,6 +869,26 @@ def effort_sweep(lines, count):
     return result
 
 
+def glibc_summary(lines, samples, policy):
+    markers = [
+        line.split("memory_glibc_policy ", 1)[1]
+        for line in lines
+        if "memory_glibc_policy " in line
+    ]
+    if markers != [policy]:
+        raise ValueError("expected exactly one matching glibc startup policy marker")
+    return {
+        "policy": policy,
+        "samples": [
+            {
+                k: row[k]
+                for k in ("phase", "cycle", "anon", "malloc_used", "malloc_reserved")
+            }
+            for row in samples
+        ],
+    }
+
+
 def check_capacity(total, free):
     # ResourceManager's default reserve. The fixture uses std.testing.tmpDir
     # and no override. A permanently full device otherwise leaves replay
@@ -668,7 +903,19 @@ def check_capacity(total, free):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument(
+        "--glibc-policy",
+        choices=("startup", "off"),
+        nargs="+",
+        help="Compare Antfly CLI malloc settings and libc defaults, one fresh GNU/Linux process per policy",
+    )
     parser.add_argument("--rows", type=int, default=1024)
+    parser.add_argument(
+        "--cache-mib",
+        type=int,
+        default=16,
+        help="LSM cache size for the fixture, including reopen",
+    )
     parser.add_argument(
         "--effort-queries",
         type=int,
@@ -713,6 +960,11 @@ def main():
         "--mapping-slots",
         type=int,
         help="Scale mapping capacity in the test process only (power of two from 2 to 2048)",
+    )
+    parser.add_argument(
+        "--catchup-io",
+        action="store_true",
+        help="Include write, acknowledgement sampling and full-index waits in the I/O timeline",
     )
     parser.add_argument(
         "--transition-queries",
@@ -768,6 +1020,8 @@ def main():
         help="Check per-cycle top-ten overlap against exhaustive neighbors and require unchanged order on the same index. Includes reference work in elapsed time.",
     )
     args = parser.parse_args()
+    if not 1 <= args.cache_mib <= 2048:
+        parser.error("expected an LSM cache size from 1 to 2048 MiB")
     if not 10 <= args.rows <= 1_000_000:
         parser.error("expected 10-1000000 rows")
     if args.check_order and all("NO_VECTOR" in CASES[c] for c in args.cases):
@@ -795,6 +1049,8 @@ def main():
         parser.error(
             "--mapping-slots requires --interleaved and a power of two from 2 to 2048"
         )
+    if args.catchup_io and not args.transition_queries:
+        parser.error("--catchup-io requires --transition-queries")
     if "slabs_release" in args.cases and not args.transition_queries:
         parser.error("slabs_release requires --transition-queries")
     if not 0 <= args.transition_queries <= 512 or (
@@ -827,6 +1083,24 @@ def main():
         parser.error(
             "use --read-repeats with both indexes and at most 100000 repetitions"
         )
+    if any(name in POSTING_CASES for name in args.cases) and (
+        not set(args.cases) <= POSTING_CASES.keys()
+        or args.scratch_arms
+        or not (
+            args.filtered
+            and args.check_order
+            and args.transition_queries
+            and args.cycle_truth
+        )
+    ):
+        parser.error(
+            "use only posting cases with --filtered --check-order --transition-queries N --cycle-truth"
+        )
+    compare_merges = any(c in ("merge_scratch", "merge_both") for c in args.cases)
+    if compare_merges and (
+        args.scratch_arms or not set(args.cases) <= MERGE_CASES.keys()
+    ):
+        parser.error("use only merge cases without --scratch-arms for merge scratch")
     if args.scratch_arms and not args.filtered:
         parser.error("--scratch-arms requires --filtered")
     if args.exact_small is not None and (
@@ -852,13 +1126,17 @@ def main():
     orders = {}
     sweep_orders = {}
     cases = (
-        (arm, name) for arm in (args.scratch_arms or [None]) for name in args.cases
+        (arm, name, policy)
+        for arm in (args.scratch_arms or [None])
+        for name in args.cases
+        for policy in (args.glibc_policy or [None])
     )
-    for arm, name in cases:
+    for arm, name, policy in cases:
         compare_order = ordinal_comparison or args.check_order or arm is not None
         config = dict(
             CASES[name],
             ROWS=str(args.rows),
+            CACHE_MIB=str(args.cache_mib),
             CYCLES=str(args.cycles),
             SEED_OFFSET=str(args.seed_offset),
             READ_REPEATS=str(args.read_repeats),
@@ -866,6 +1144,8 @@ def main():
             TRANSITION_QUERIES=str(args.transition_queries),
             IDLE_MS=str(args.idle_ms),
         )
+        if policy is not None:
+            config["GLIBC_POLICY"] = policy
         if args.interleaved:
             config["INTERLEAVED"] = "1"
             if args.mapping_slots is not None:
@@ -893,14 +1173,16 @@ def main():
         env = {
             **ordinal_environment(scratch_environment(base, arm), name),
             **{PREFIX + k: v for k, v in config.items()},
+            "ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS": "0",
         }
         env.pop("ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE", None)
+        env["ANTFLY_BENCH_CATCHUP_IO"] = "1" if args.catchup_io else "0"
         # Force both arms explicitly so a shell override cannot contaminate
         # the control. Leave unrelated cases alone.
-        if name in ("collect", "merge_reads") or ordinal_comparison:
-            env["ANTFLY_EXPERIMENT_LSM_MERGE_READS"] = (
-                "1" if name == "merge_reads" else "0"
-            )
+        env = posting_environment(merge_environment(env, name), name)
+        if compare_merges:
+            # Keep other checkpoint users out of the shared scratch counters.
+            env[SCRATCH_KEYS["checkpoint"]] = "0"
         if name in ("capture", "capture_pool"):
             env["ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE"] = "1"
         root = Path(".zig-cache/tmp")
@@ -944,6 +1226,7 @@ def main():
                 args.transition_queries,
                 "PURGE" in config,
                 interleaved_rows=args.rows if args.interleaved else None,
+                catchup_io=args.catchup_io,
             )
             if args.interleaved:
                 transition["mapping_slots_override"] = args.mapping_slots
@@ -988,6 +1271,8 @@ def main():
             summary["paired_admission"] = paired_admission(
                 result.stdout.splitlines(), args.cycles
             )
+        if name in POSTING_CASES:
+            summary["posting_activity"] = posting_activity(result.stdout.splitlines())
         if scratch := scratch_summary(samples):
             summary["scratch"] = scratch
             summary["filtered"] = args.filtered
@@ -1007,6 +1292,14 @@ def main():
                         "TRANSIENT_ADMISSION",
                         "FLEX_REPLAY",
                         "LSM_MERGE_READS",
+                        "LSM_MERGE_PACING",
+                        "LSM_MERGE_SCRATCH",
+                        "DEFER_SERVING_REWRITE",
+                        "POST_INGEST_RECLAIM",
+                        "COMPACT_METADATA_READS",
+                        "ORDERED_POSTING_READS",
+                        "KEEP_SMALL_POSTINGS",
+                        *POSTING_SWITCHES,
                         "SNAPSHOT_ORDINAL_RANGES",
                         "SNAPSHOT_ORDINAL_WINDOWS",
                         "ORDINAL_EXPAND",
@@ -1016,15 +1309,22 @@ def main():
                         "ORDINAL_MIB",
                         "ORDINAL_PARTIAL",
                         "ORDINAL_SCOPE",
+                        "ORDINAL_COMPACTION",
                         "ORDINAL_TWO_WAY",
                     )
                 }
             }
+        if compare_merges:
+            summary["merge_scratch_coverage"] = merge_scratch_coverage(name, scratch)
         if arm is not None:
             summary["scratch_arm"] = arm
             summary["scratch_coverage"] = scratch_coverage(arm, scratch)
         if arm in PRESSURE_ARMS:
             summary["synthetic_pressure"] = pressure_counts(samples)
+        if policy is not None:
+            summary["glibc"] = glibc_summary(
+                result.stdout.splitlines(), samples, policy
+            )
         summary["elapsed_ms"] = elapsed_ms
         if name in ("capture", "capture_pool"):
             rows, blocks, current = samples[-1]["capture_blocks"]

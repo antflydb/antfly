@@ -228,7 +228,11 @@ def read_run(
     if "checkpoint_flatten_phase " in text or "checkpoint_flatten_advice " in text:
         advice = {k: int(v) for k, v in one("checkpoint_flatten_advice").items()}
         require(advice.pop("through") == cold["through"])
-        for kind in ("topology", "directory"):
+        kinds = ["topology", "directory"]
+        if "overlay_calls" in advice or "overlay_bytes" in advice:
+            require("overlay_calls" in advice and "overlay_bytes" in advice)
+            kinds.append("overlay")
+        for kind in kinds:
             calls, size = advice[kind + "_calls"], advice[kind + "_bytes"]
             limit = 256 * 1024 if kind == "directory" else 1024 * 1024
             require(
@@ -297,6 +301,39 @@ def summarize(folder):
         if (folder / "profile").exists()
         else None
     )
+    if profile == "overlay":
+        for arm in ("shipping", "overlay", "combined", "all"):
+            trials[arm] = []
+            for n in (1, 2):
+                path = folder / f"{n}-{arm}.log"
+                proof, m = read_run(path, evicted=False)
+                if reference is None:
+                    reference = proof
+                if reference != proof:
+                    raise ValueError(
+                        "full rewrite input, file hash, order or recall changed"
+                    )
+                planned = arm in ("combined", "all")
+                if "phases" not in m or bool(m["deferred_patches"]) != planned:
+                    raise ValueError("missing full rewrite phases or unexpected layout")
+                if "overlay_calls" not in m:
+                    raise ValueError("missing overlay advice counters")
+                if arm in ("overlay", "all"):
+                    if not m["overlay_calls"]:
+                        missing.append(path.name + ":overlay")
+                elif m["overlay_calls"]:
+                    raise ValueError("unexpected overlay advice in control")
+                if not planned and any(
+                    m[k]
+                    for k in ("topology_calls", "directory_calls", "scan_plan_calls")
+                ):
+                    raise ValueError("unexpected secondary planner in control")
+                if planned and not m["topology_calls"]:
+                    missing.append(path.name + ":topology")
+                trials[arm].append(m)
+        return dict(
+            binary_sha256=digest, proof=reference, trials=trials, inactive=missing
+        )
     if profile in ("private", "mixed"):
         prefix = int((folder / "prefix").read_text())
         if prefix not in (3840, 3968, 4092) and not (

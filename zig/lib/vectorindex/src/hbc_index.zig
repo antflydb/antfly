@@ -2868,6 +2868,8 @@ fn searchProfiledRequestAttempt(
     // frontier is known, the adapter sums its authenticated per-posting costs
     // and obtains scan bandwidth before any candidate payload is touched.
     var ordered_lookup_ns: u64 = 0;
+    const read_window = if (comptime builtin.is_test and @hasDecl(Index, "benchmarkPostingWindow")) Index.benchmarkPostingWindow() else 0;
+    var ordered_frontier_end: usize = 0;
     var prepared_flat_selection: ?spfresh_index.FlatCentroidSelection = null;
     const use_flat_routing = spfresh_index.usesFlatCentroidDirectoryAtCount(&self.config, published_snapshot.active_count);
     if (use_flat_routing) {
@@ -2912,7 +2914,8 @@ fn searchProfiledRequestAttempt(
                         @min(search_width_usize, self.config.flat_centroid_probe_count)
                     else
                         search_width_usize;
-                    const limit = if (exhaustive_coverage) frontier.len else @min(initial, frontier.len);
+                    ordered_frontier_end = if (exhaustive_coverage) frontier.len else @min(initial, frontier.len);
+                    const limit = if (read_window == 0) ordered_frontier_end else @min(read_window, ordered_frontier_end);
                     const lookup_start = now_fn_u64();
                     const queued = search_admission.scan_bandwidth_queue_ns;
                     try self.readAdmittedFlatPostings(&search_admission, &txn, frontier[0..limit], req);
@@ -2936,6 +2939,9 @@ fn searchProfiledRequestAttempt(
     var filter_state = try search_types.RequestFilterState.init(self.alloc, req);
     defer filter_state.deinit(self.alloc);
     const global_plan_prepared = try prepareGlobalSubgroupPlan(self, &txn, &scratch_handle, req, &filter_state, coverage_policy, @intCast(@min(@as(u64, search_width) + 1, published_snapshot.node_count)));
+    if (builtin.is_test) if (passage_rerank_probe) |probe| {
+        probe.plans += @intFromBool(global_plan_prepared);
+    };
 
     var approx_results = if (exhaustive_coverage)
         try search_results.ApproxSearchResults.initExactCapacity(self.alloc, req.k, candidate_limit)
@@ -3070,7 +3076,23 @@ fn searchProfiledRequestAttempt(
                     native_lookup_start = now_fn_u64();
                 }
             }
-            const native_leaf = try loadNativeLeafScanForProbe(self, &txn, probe, &profile);
+            // Test the same admitted frontier in bounded groups. Only
+            // fetch a group after the stopping proof at its boundary. The
+            // frontier, scoring order and adaptive effort are unchanged.
+            if (comptime builtin.is_test and @hasDecl(Index, "benchmarkPostingWindow")) {
+                if (read_window != 0 and i != 0 and i < ordered_frontier_end and i % read_window == 0) {
+                    const queued = search_admission.scan_bandwidth_queue_ns;
+                    const end = @min(ordered_frontier_end, i +| read_window);
+                    try self.readAdmittedFlatPostings(&search_admission, &txn, probes[i..end], req);
+                    const wait_ns = search_admission.scan_bandwidth_queue_ns -| queued;
+                    profile.scan_admission_wait_ns +|= wait_ns;
+                    profile.native_leaf_lookup_ns += elapsed_fn_u64(native_lookup_start) -| wait_ns;
+                    self.noteSearchAdmissionProfile(&search_admission, &profile);
+                    native_lookup_start = now_fn_u64();
+                }
+            }
+            // The read above may have marked this probe as resident.
+            const native_leaf = try loadNativeLeafScanForProbe(self, &txn, probes[i], &profile);
             profile.native_leaf_lookup_ns += elapsed_fn_u64(native_lookup_start);
             if (native_leaf) |native_scan| {
                 defer native_scan.lease.release();
@@ -3947,6 +3969,7 @@ fn drainGlobalSubgroups(self: anytype, txn: anytype, scratch: anytype, req: sear
     const route_start = now();
     var total: u64 = 0;
     const certified = prune and if (comptime @hasDecl(childType(@TypeOf(self)), "nativeCertifiedSubgroupsEnabled")) self.nativeCertifiedSubgroupsEnabled() else false;
+    const certificate_scale = if (certified) @import("posting_subgroups.zig").View.queryScale(req.query) else null;
     var can_prune = prune and !certified;
     var compact_query: [@import("posting_subgroups.zig").max_dims]i8 = undefined;
     var compact_query_scale: ?f32 = null;
@@ -3963,7 +3986,11 @@ fn drainGlobalSubgroups(self: anytype, txn: anytype, scratch: anytype, req: sear
             const count = range.end - range.start;
             total += count;
             const id = leaf.first_group + group;
-            const score = if (!prune or certified) 0 else if (compact_query_scale != null and leaf.plan.compact != null) compact: {
+            // Rank potential witnesses by their worst possible source
+            // distance. A missing certificate cannot support a cutoff.
+            const score = if (certificate_scale) |scale|
+                -(leaf.plan.upperBoundScaled(group, req.query, scale) orelse 2)
+            else if (!prune or certified) 0 else if (compact_query_scale != null and leaf.plan.compact != null) compact: {
                 profile.subgroup_compact_groups_scored += 1;
                 break :compact leaf.plan.compact.?.score(group, compact_query[0..req.query.len], compact_query_scale.?);
             } else planner.dot(req.query, leaf.plan.centers[group * self.config.dims ..][0..self.config.dims]);
@@ -3972,25 +3999,17 @@ fn drainGlobalSubgroups(self: anytype, txn: anytype, scratch: anytype, req: sear
         }
     }
     const cancellation: ?quantizer_mod.CancellationToken = if (req.cancellation) |token| .{ .ptr = token.ptr, .is_cancelled_fn = token.is_cancelled_fn } else null;
+    const cancel: ?planner.weighted.Cancellation = if (req.cancellation) |token| .{ .ptr = token.ptr, .cancelled = token.is_cancelled_fn } else null;
     if (can_prune) {
-        _ = try planner.weighted.select(plan.entries[0..plan.group_count], plan.selected[0..plan.group_count], (total * 3 + 3) / 4, if (req.cancellation) |token| .{ .ptr = token.ptr, .cancelled = token.is_cancelled_fn } else null);
+        _ = try planner.weighted.select(plan.entries[0..plan.group_count], plan.selected[0..plan.group_count], (total * 3 + 3) / 4, cancel);
     }
+    // RaBitQ error intervals are statistical. They cannot certify the k
+    // witnesses needed to discard an entire subgroup before scoring.
+    const certified_upper = if (certificate_scale != null) try plan.witnessUpper(req.k, total, cancel) else null;
     profile.subgroup_routing_ns += elapsed(route_start);
     const scan_start = now();
-    var certified_upper: ?f32 = null;
-    const certificate_scale = if (certified) @import("posting_subgroups.zig").View.queryScale(req.query) else null;
-    for (plan.leaves[0..plan.leaf_count], 0..) |*leaf, leaf_index| {
+    for (plan.leaves[0..plan.leaf_count]) |*leaf| {
         try search_types.checkCancelled(req);
-        // A stale upper bound from k already-observed members remains safe.
-        // Refresh in bounded waves, not by sorting the candidate heap for
-        // every tiny group. This changes proof tightness, not search effort.
-        if (certified and (certified_upper == null or leaf_index % 64 == 0)) {
-            // A cold fused/global scan may never have allocated score scratch.
-            // Do not silently disable certification until a prior rerank happens
-            // to leave a sufficiently large buffer in the scratch pool.
-            try scratch.ensureScoreCapacity(self.alloc, results.items.items.len);
-            certified_upper = approxTopKUpperBound(results.items.items, req.k, scratch.distances);
-        }
         var ranges: [16]quantizer_mod.ScoreRange = undefined;
         var count: usize = 0;
         var selected_rows: usize = 0;
@@ -4022,7 +4041,15 @@ fn drainGlobalSubgroups(self: anytype, txn: anytype, scratch: anytype, req: sear
                 count += 1;
             }
         };
-        var sink = RangeCandidateScoreSink{ .base = .{ .results = results, .ids = leaf.ids } };
+        // The range sink sees physical row numbers, including gaps. Feed
+        // those same rows through ordinary extended-code refinement.
+        var ex_stack: ExRefine.Stack = .{};
+        var refine = try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &leaf.set, approx_query, leaf.leaf_id);
+        defer if (refine) |*r| {
+            profile.ex_refined_vectors += r.refined;
+            r.deinit();
+        };
+        var sink = RangeCandidateScoreSink{ .base = streamedLeafSink(results, leaf.ids, if (refine) |*r| r else null) };
         try self.quantizer.estimateDistancesInRangesTo(&leaf.set, approx_query, &scratch.estimate, cancellation, ranges[0..count], &sink);
         sink.base.flush();
         profile.subgroup_leaves_scored += @intFromBool(can_prune or certified);
@@ -4073,6 +4100,31 @@ const SubgroupScoreSink = struct {
 // Test-only physical row trace. The DB fixture scopes this to one frozen
 // query on its worker thread. No vector data or document keys are logged.
 pub threadlocal var refinement_trace_ordinal: ?usize = null;
+
+/// Scoped by the generated passage benchmark. These knobs change an ANN
+/// decision, so never expose them through a serving configuration.
+pub const PassageRerankProbe = struct {
+    plans: u64 = 0,
+    grouped_leaves: u64 = 0,
+    missing_groups: u64 = 0,
+    row_snapshots: u64 = 0,
+    adaptive: bool = false,
+    tail_scale: f32 = 1,
+    four_bit_scale: f32 = 1,
+    refined: u64 = 0,
+    reordered: u64 = 0,
+    checked: u64 = 0,
+    outside: u64 = 0,
+};
+pub threadlocal var passage_rerank_probe: ?*PassageRerankProbe = null;
+
+fn passageRefinedBound(bits: u32, bound: f32) f32 {
+    if (builtin.is_test and bits == 4) if (passage_rerank_probe) |probe| {
+        probe.refined += 1;
+        return bound * probe.four_bit_scale;
+    };
+    return bound;
+}
 
 // Test-only sidecar for a frozen HBC fixture. The callback must validate
 // membership order and both generations before returning a selected row.
@@ -4168,7 +4220,7 @@ const ExRefine = struct {
         }
         const e = self.est.?.estimate(self.set, index);
         distance.* = e.distance;
-        bound.* = e.bound;
+        bound.* = passageRefinedBound(self.set.ex_bits, e.bound);
         self.refined += 1;
         if (builtin.is_test) if (refinement_trace_ordinal) |ordinal| {
             std.debug.print("passage_refine ordinal={d} posting={d} row={d}\n", .{ ordinal, self.trace_leaf, index });
@@ -4381,6 +4433,9 @@ fn scoreNativeLeafScan(
 ) !void {
     profile.native_directory_reuses += @intFromBool(scan.directory_reused);
     if (scan.row_snapshot) |rows| {
+        if (builtin.is_test) if (passage_rerank_probe) |probe| {
+            probe.row_snapshots += 1;
+        };
         profile.native_row_scans += 1;
         profile.native_row_resident_hits += @intFromBool(scan.lease.ctx != null);
         // Drain earlier subgroups before capturing the leaf cutoff, even
@@ -4429,7 +4484,7 @@ fn scoreNativeLeafScan(
                         if (set.hasEx() and set.ex_bits == est.codec.bits and (out.refine_all or d - out.refine_margin * b <= out.leaf_cutoff)) {
                             const e = est.estimate(set, row);
                             d = e.distance;
-                            b = e.bound;
+                            b = passageRefinedBound(set.ex_bits, e.bound);
                             out.refined += 1;
                         }
                     }
@@ -4732,7 +4787,10 @@ fn scoreLeafMemberIds(
             var groups = native_subgroups.?;
             if (comptime @hasDecl(childType(@TypeOf(self)), "nativeCompactSubgroups"))
                 groups.compact = self.nativeCompactSubgroups(txn, groups);
-            if (scratch.global_subgroups.append(member_ids, native_quantized.?.rabit, groups)) {
+            if (scratch.global_subgroups.append(leaf_id, member_ids, native_quantized.?.rabit, groups)) {
+                if (builtin.is_test) if (passage_rerank_probe) |probe| {
+                    probe.grouped_leaves += 1;
+                };
                 profile.max_leaf_vectors_considered = @max(profile.max_leaf_vectors_considered, member_ids.len);
                 profile.subgroup_routing_ns += elapsed_fn_u64(start);
                 return;
@@ -4740,6 +4798,9 @@ fn scoreLeafMemberIds(
         }
         // A dirty/unsupported leaf invalidates pruning for this work plan, not
         // the query. Drain in original order before entering ordinary fallback.
+        if (builtin.is_test) if (passage_rerank_probe) |probe| {
+            probe.missing_groups += @intFromBool(native_subgroups == null);
+        };
         try drainGlobalSubgroups(self, txn, scratch, req, approx_query, results, profile, false, now_fn_u64, elapsed_fn_u64);
         start = now_fn_u64();
     }
@@ -5477,7 +5538,11 @@ fn rerankResultsWithCachePolicy(
 
     var rerank_selection = selectRerankCandidatesInto(scratch.flags[0..ranked_items.len], ranked_items, rerankBoundaryK(req), req, self.config.rerank_policy);
 
-    const complete_scores = req.exact_result_scores and self.config.rerank_policy != .never;
+    // A group certificate only excludes distant rows. It does not turn
+    // an unambiguous four-bit estimate into an authoritative score.
+    const certified_page = profile.subgroup_leaves_scored != 0 and
+        (if (comptime @hasDecl(childType(@TypeOf(self)), "nativeCertifiedSubgroupsEnabled")) self.nativeCertifiedSubgroupsEnabled() else false);
+    const complete_scores = (req.exact_result_scores or certified_page) and self.config.rerank_policy != .never;
     // Postprocessing may select any returned row. Use the full window for
     // exact completion and its stop proof, keeping pairwise diagnostics at
     // the requested rerank boundary.
@@ -5689,11 +5754,29 @@ fn rerankResultsWithCachePolicy(
             // so the boundary proof can still stop before loading a long tail.
             const max_external_rerank_batch = externalRerankBatchSize(self.config.dims, rerank_positions.len);
             try scratch.ensureVectorDecodeCapacity(self.alloc, max_external_rerank_batch);
+            const adapt = score_count != 0 and adaptiveExternalRerank(req, self.config);
+            if (adapt) {
+                // Collect likely witnesses first, then test the most competitive
+                // lower bounds. Restore physical loader order within each batch.
+                if (builtin.is_test) if (passage_rerank_probe) |probe| {
+                    probe.reordered += rerank_positions.len;
+                };
+                std.mem.sort(usize, rerank_positions, ranked_items, lowerBoundFirst);
+            }
             var offset: usize = 0;
             while (offset < rerank_positions.len) {
                 try search_types.checkCancelled(req);
-                const batch_end = @min(offset + max_external_rerank_batch, rerank_positions.len);
+                const remaining = rerank_positions.len - offset;
+                const batch_end = offset + if (adapt)
+                    adaptiveBatchSize(max_external_rerank_batch, score_count, offset, remaining)
+                else
+                    @min(max_external_rerank_batch, remaining);
                 const batch_positions = rerank_positions[offset..batch_end];
+                if (adapt) std.mem.sort(usize, batch_positions, ranked_items, struct {
+                    fn less(items: []const search_results.ApproxSearchResult, a: usize, b: usize) bool {
+                        return items[a].vector_id < items[b].vector_id;
+                    }
+                }.less);
                 const batch_distances = exact_distances[0..batch_positions.len];
                 const score_start = now_fn_u64();
                 const handled = if (!use_search_cache and comptime @hasDecl(Index, "scoreExternalRerankVectorsSortedWithScratchUncached"))
@@ -5754,6 +5837,12 @@ fn rerankResultsWithCachePolicy(
                     if (slot % 64 == 0) try search_types.checkCancelled(req);
                     const item = &ranked_items[index];
                     const dist = batch_distances[slot];
+                    if (builtin.is_test) if (passage_rerank_probe) |probe| {
+                        if (std.math.isFinite(dist) and item.error_bound > 0 and !item.bounded_projection) {
+                            probe.checked += 1;
+                            probe.outside += @intFromBool(@abs(dist - item.distance) > item.error_bound);
+                        }
+                    };
                     rerank_selection.flags[index] = false;
                     if (!std.math.isFinite(dist)) {
                         if (coverage_policy == .complete_snapshot) return error.IncompletePublishedSnapshot;
@@ -5928,6 +6017,63 @@ test "public rerank completes estimated prefix members and newly promoted hits" 
 
 const external_rerank_locality_target_bytes: usize = 2 * 1024 * 1024;
 const external_rerank_large_set_batch: usize = 128;
+
+fn pendingLowerDistance(item: search_results.ApproxSearchResult) f32 {
+    if (builtin.is_test and !item.bounded_projection) if (passage_rerank_probe) |probe| {
+        return item.distance - item.error_bound * probe.tail_scale;
+    };
+    return item.distance - item.error_bound;
+}
+
+fn lowerBoundFirst(items: []const search_results.ApproxSearchResult, a: usize, b: usize) bool {
+    const lhs = pendingLowerDistance(items[a]);
+    const rhs = pendingLowerDistance(items[b]);
+    if (std.math.isNan(lhs) != std.math.isNan(rhs)) return std.math.isNan(lhs);
+    if (lhs < rhs) return true;
+    if (rhs < lhs) return false;
+    return items[a].vector_id < items[b].vector_id;
+}
+
+fn adaptiveExternalRerank(req: search_types.SearchRequest, config: anytype) bool {
+    const enabled = req.adaptive_rerank or (builtin.is_test and passage_rerank_probe != null and passage_rerank_probe.?.adaptive);
+    return enabled and config.metric == .cosine and config.use_quantization and config.quantization_bits == 4 and
+        config.rerank_policy == .boundary and !search_types.requiresExhaustiveCoverage(req) and
+        req.distance_over == null and req.distance_under == null;
+}
+
+test "adaptive external batches preserve exhaustive and threshold requests" {
+    const Config = @import("types.zig").HBCConfig;
+    var cfg: Config = .{ .dims = 768, .metric = .cosine, .use_quantization = true, .quantization_bits = 4, .rerank_policy = .boundary };
+    var req: search_types.SearchRequest = .{ .query = &.{}, .k = 100, .search_effort = 0.5 };
+    try std.testing.expect(!adaptiveExternalRerank(req, cfg));
+    req.adaptive_rerank = true;
+    try std.testing.expect(adaptiveExternalRerank(req, cfg));
+    req.search_effort = 1;
+    try std.testing.expect(!adaptiveExternalRerank(req, cfg));
+    req.search_effort = 0.5;
+    req.distance_under = 0.7;
+    try std.testing.expect(!adaptiveExternalRerank(req, cfg));
+    req.distance_under = null;
+    cfg.rerank_policy = .always;
+    try std.testing.expect(!adaptiveExternalRerank(req, cfg));
+    cfg.rerank_policy = .boundary;
+    cfg.quantization_bits = 1;
+    try std.testing.expect(!adaptiveExternalRerank(req, cfg));
+}
+
+fn adaptiveBatchSize(cap: usize, k: usize, scored: usize, remaining: usize) usize {
+    // Get a page of witnesses before testing the boundary. Check more
+    // often near the tail while retaining both hard limits.
+    const target = if (scored < k) k - scored else std.math.clamp(remaining / 4, 16, 64);
+    return @min(cap, target, remaining);
+}
+
+test "adaptive external batches respect witness, byte and tail limits" {
+    try std.testing.expectEqual(@as(usize, 100), adaptiveBatchSize(128, 100, 0, 300));
+    try std.testing.expectEqual(@as(usize, 32), adaptiveBatchSize(32, 100, 32, 400));
+    try std.testing.expectEqual(@as(usize, 50), adaptiveBatchSize(128, 100, 100, 200));
+    try std.testing.expectEqual(@as(usize, 5), adaptiveBatchSize(128, 100, 295, 5));
+}
 
 fn externalRerankBatchSize(dims: usize, candidate_count: usize) usize {
     if (candidate_count == 0) return 0;
@@ -6271,7 +6417,7 @@ fn remainingRerankCandidatesCannotEnter(
     var pending_lower = std.math.inf(f32);
     for (ranked_items, pending_flags) |item, pending| {
         if (pending) {
-            pending_lower = @min(pending_lower, item.distance - item.error_bound);
+            pending_lower = @min(pending_lower, pendingLowerDistance(item));
             continue;
         }
         // An estimated hit can still disappear when its source or residual
@@ -6297,6 +6443,27 @@ fn remainingRerankCandidatesCannotEnter(
         }
     }.lessThan);
     return upper_storage[top_k - 1] < pending_lower;
+}
+
+test "guarded adaptive batches widen only uncertain tail distances" {
+    var items = [_]search_results.ApproxSearchResult{
+        .{ .vector_id = 2, .distance = 1, .source_scored = true },
+        .{ .vector_id = 1, .distance = 1.25, .error_bound = 0.125 },
+    };
+    const saved = passage_rerank_probe;
+    defer passage_rerank_probe = saved;
+    var probe = PassageRerankProbe{ .adaptive = true };
+    passage_rerank_probe = &probe;
+    var scratch: [items.len]f32 = undefined;
+    for ([_]bool{ true, false }) |count| {
+        probe.tail_scale = 1;
+        items[1].bounded_projection = false;
+        try std.testing.expect(remainingRerankCandidatesCannotEnter(&items, &.{ false, true }, 1, true, &scratch, count));
+        probe.tail_scale = 2.5;
+        try std.testing.expect(!remainingRerankCandidatesCannotEnter(&items, &.{ false, true }, 1, true, &scratch, count));
+        items[1].bounded_projection = true;
+        try std.testing.expect(remainingRerankCandidatesCannotEnter(&items, &.{ false, true }, 1, true, &scratch, count));
+    }
 }
 
 test "progressive rerank witness counting agrees with sorted bounds at every cutoff" {

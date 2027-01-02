@@ -27,6 +27,7 @@ const Crc32 = @import("antfly_hash").Crc32;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const checked_region = @import("checked_region.zig");
+const mapped_read = @import("mapped_checksum_read.zig");
 
 const magic: [8]u8 = .{ 'A', 'F', 'V', 'B', 'L', 'K', 0, 0 };
 const version: u16 = 4;
@@ -832,6 +833,7 @@ pub const Writer = struct {
 pub const StreamingWriter = struct {
     file_hash: std.hash.XxHash64 = std.hash.XxHash64.init(0),
     cluster_projections: bool = false,
+    align_exact_arena: bool = false,
     alloc: Allocator,
     page: Writer,
     index: std.ArrayListUnmanaged(u8) = .empty,
@@ -872,10 +874,22 @@ pub const StreamingWriter = struct {
         const last_key = try self.alloc.dupe(u8, previous.key);
         errdefer self.alloc.free(last_key);
         self.page.cluster_projections = self.cluster_projections;
+        const aligned = std.mem.alignForward(usize, sink.len(), @alignOf(u64));
+        // Align the *start* of each large packed float32 arena. A 3072-byte
+        // stride starting at an arbitrary key boundary can straddle two 4 KiB
+        // pages for three of four rows. An aligned start cuts that to two.
+        // Pad after the keys, once per flush, never between vectors. Offset
+        // fixups, per-row checksums and the existing reader remain unchanged.
+        if (self.align_exact_arena and self.page.encoding == .float32 and
+            self.page.vector_data.items.len >= page_bytes / 4)
+        {
+            const start = try std.math.add(usize, aligned - header_size, self.page.data.items.len);
+            const padding = (0 -% start) & (4096 - 1);
+            try self.page.data.appendNTimes(self.alloc, 0, padding);
+        }
         const bytes = try self.page.build();
         defer self.alloc.free(bytes);
         const reader = try Reader.init(bytes);
-        const aligned = std.mem.alignForward(usize, sink.len(), @alignOf(u64));
         var zeros: [@alignOf(u64)]u8 = @splat(0);
         try self.emit(sink, zeros[0 .. aligned - sink.len()]);
         const bias = sink.len() - header_size;
@@ -928,6 +942,54 @@ pub const StreamingWriter = struct {
         return .{ .bytes = sink.len(), .admission_checksum = Crc32.hash(&identity), .exact_residuals = self.exact_residuals };
     }
 };
+
+test "vector block streaming exact arena alignment preserves scores and bounds padding" {
+    const Sink = struct {
+        bytes: std.ArrayListUnmanaged(u8) = .empty,
+        fn len(self: *@This()) usize {
+            return self.bytes.items.len;
+        }
+        fn appendSlice(self: *@This(), bytes: []const u8) !void {
+            try self.bytes.appendSlice(std.testing.allocator, bytes);
+        }
+    };
+    const alloc = std.testing.allocator;
+    const n = 1024;
+    var sizes: [2]usize = undefined;
+    var touches: [2]usize = @splat(0);
+    for (0..2) |variant| {
+        var sink: Sink = .{};
+        defer sink.bytes.deinit(alloc);
+        var writer = try StreamingWriter.init(alloc, &sink, 1, 0, 1, n, .float32);
+        defer writer.deinit();
+        writer.align_exact_arena = variant != 0;
+        var chunks: usize = 1;
+        for (0..n) |i| {
+            const row: [768]f32 = @splat(@floatFromInt(i + 1));
+            try writer.page.appendVector("same-key", i + 1, i + 1, &row);
+            const count = writer.count;
+            try writer.flushIfNeeded(&sink);
+            if (writer.count != count) chunks += 1;
+        }
+        try std.testing.expect(chunks > 1);
+        const finished = try writer.finish(&sink);
+        sizes[variant] = sink.len();
+        const reader = try Reader.init(sink.bytes.items);
+        try std.testing.expectEqual(n, reader.count);
+        try std.testing.expectEqual(finished.admission_checksum, reader.admissionChecksum());
+        for (0..n) |i| {
+            const row = (try reader.get("same-key", i + 1, i + 1)).vector;
+            const exact = row.vectorView() orelse return error.ExpectedFloat32;
+            try std.testing.expectEqual(768, exact.len);
+            for (exact) |value| try std.testing.expectEqual(@as(f32, @floatFromInt(i + 1)), value);
+            const off = @intFromPtr(row.bytes.ptr) - @intFromPtr(sink.bytes.items.ptr);
+            touches[variant] += 1 + (off + row.bytes.len - 1) / 4096 - off / 4096;
+        }
+        if (variant != 0) try std.testing.expect(sizes[1] <= sizes[0] + 4096 * chunks);
+    }
+    try std.testing.expect(touches[1] < touches[0]);
+    std.debug.print("packed arena bytes {d} -> {d}, logical 4K touches {d} -> {d}\n", .{ sizes[0], sizes[1], touches[0], touches[1] });
+}
 
 test "vector block streaming pages preserve exact values and global ordering" {
     const alloc = std.testing.allocator;
@@ -1154,6 +1216,12 @@ pub const Reader = struct {
     distinct_digest_vector_bytes: ?u64 = null,
     // Private to the lifetime of the admitted mapping. Never serialized.
     digest_rows: []align(1) const DigestRow = &.{},
+    // Optional, immutable, generation-owned. Equal prefixes only narrow
+    // the search. Key bytes and version history remain authoritative.
+    hash_prefixes: []align(1) const u16 = &.{},
+    // Optional side column in the prefix lease. Key bytes and the referenced
+    // digest stay in the original immutable mapping.
+    reference_column: []const u8 = &.{},
 
     const DigestRow = extern struct {
         hash: u64,
@@ -1258,7 +1326,7 @@ pub const Reader = struct {
         }
         @memcpy(bytes[compact_index..][0..index.len], index);
         @memcpy(bytes[bytes.len - footer_size ..], &footer);
-        return .{ .bytes = bytes, .reader = try initView(bytes, bytes, false, source.logical_len) };
+        return .{ .bytes = bytes, .reader = try initView(bytes, bytes, false, source.logical_len, false) };
     }
 
     /// Admission established fixed-width keys, so sizing needs no second
@@ -1349,19 +1417,25 @@ pub const Reader = struct {
     }
 
     pub fn init(data: []const u8) !Reader {
-        return initView(data, data, false, null);
+        return initView(data, data, false, null, false);
+    }
+
+    /// Only for a pinned, native file mapping with random-access advice.
+    /// Key and index checksums still cover the same bytes as init().
+    pub fn initMapped(data: []align(std.heap.page_size_min) const u8) !Reader {
+        return initView(data, data, false, null, true);
     }
 
     /// Both slices must remain immutable and pinned together. The expected
     /// admission checksum comes from the selected native manifest descriptor.
     /// Payload CRCs are checked on demand, as for a native reader.
     pub fn initWithMetadata(payload: []const u8, image: []const u8, expected: u32) !Reader {
-        const r = try initView(payload, image, true, null);
+        const r = try initView(payload, image, true, null, false);
         if (r.admissionChecksum() != expected) return error.VectorBlockDescriptorMismatch;
         return r;
     }
 
-    fn initView(payload: []const u8, data: []const u8, split: bool, range_len: ?usize) !Reader {
+    fn initView(payload: []const u8, data: []const u8, split: bool, range_len: ?usize, comptime mapped: bool) !Reader {
         if (data.len < header_size + footer_size) return error.CorruptedVectorBlock;
         if (!std.mem.eql(u8, data[0..8], &magic)) return error.CorruptedVectorBlock;
         const block_version = readU16(data[8..10]);
@@ -1394,7 +1468,7 @@ pub const Reader = struct {
         if (index_region.len > data.len - footer_size - header_size) return error.CorruptedVectorBlock;
         const index_start = data.len - footer_size - index_region.len;
         if (split and (data.len > std.math.maxInt(u32) or count * 4 > index_start - header_size)) return error.CorruptedVectorBlock;
-        if (range_len == null and readU32(footer[32..36]) != Crc32.hash(data[index_start..][0..index_region.len])) return error.VectorBlockIndexChecksumMismatch;
+        if (range_len == null and readU32(footer[32..36]) != indexChecksum(data[index_start..][0..index_region.len], mapped)) return error.VectorBlockIndexChecksumMismatch;
         var reader: Reader = .{
             .data = payload,
             .compact = if (split) data else &.{},
@@ -1409,7 +1483,7 @@ pub const Reader = struct {
             .covered_source_sequence = covered_source_sequence,
             .encoding = encoding,
         };
-        reader.distinct_digest_vector_bytes = try reader.validateAndCount();
+        reader.distinct_digest_vector_bytes = try reader.validateAndCount(mapped);
         return reader;
     }
 
@@ -1475,6 +1549,109 @@ pub const Reader = struct {
         };
     }
 
+    // A native reference block with fixed strides only needs a sequence
+    // delta, full revision and payload CRC per row. This in-memory image is
+    // never persisted. The ordinary validated directory remains authoritative.
+    const reference_header = 24;
+    const reference_stride = 14;
+
+    pub fn referenceColumnSize(self: Reader) usize {
+        if (self.encoding != .artifact_reference or self.compact.len != 0 or
+            self.count == 0 or self.index_offset > std.math.maxInt(u32)) return 0;
+        return reference_header + self.count * reference_stride;
+    }
+
+    pub fn withReferenceColumn(self: Reader, bytes: []u8) ?Reader {
+        if (bytes.len == 0 or bytes.len != self.referenceColumnSize() or
+            self.hash_prefixes.len != self.count) return null;
+        const first = self.entryAssumeValidated(0);
+        var base = first.source_sequence;
+        for (1..self.count) |i| base = @min(base, self.entryAssumeValidated(i).source_sequence);
+        writeU64(bytes[0..8], base);
+        writeU32(bytes[8..12], @intCast(first.key_offset));
+        writeU32(bytes[12..16], @intCast(first.key_len));
+        writeU32(bytes[16..20], @intCast(first.vector_offset));
+        writeU32(bytes[20..24], first.dims);
+        var key_offset = first.key_offset;
+        var vector_offset = first.vector_offset;
+        for (0..self.count) |i| {
+            const e = self.entryAssumeValidated(i);
+            if (e.flags != 0 or e.dims != first.dims or e.key_len != first.key_len or
+                e.key_offset != key_offset or e.vector_offset != vector_offset or
+                e.source_sequence - base > std.math.maxInt(u16) or e.vector_scale != 1 or
+                e.quantization_error_norm != 0 or e.decoded_norm_lower_bound != 0) return null;
+            const row = bytes[reference_header + i * reference_stride ..];
+            writeU16(row[0..2], @intCast(e.source_sequence - base));
+            writeU64(row[2..10], e.revision);
+            writeU32(row[10..14], e.vector_checksum);
+            key_offset += e.key_len;
+            vector_offset += 32;
+        }
+        var indexed = self;
+        indexed.reference_column = bytes;
+        return indexed;
+    }
+
+    fn locateReference(self: Reader, index: usize, key: []const u8, hash: u64, max_sequence: u64, revision: ?u64) !LocatedLookup {
+        const image = self.reference_column;
+        const width: usize = readU32(image[12..16]);
+        const offset = readU32(image[8..12]) + index * width;
+        if (key.len != width or keyHash(key) != hash or
+            !std.mem.eql(u8, self.metadata()[offset..][0..width], key)) return .missing;
+        const row = image[reference_header + index * reference_stride ..];
+        const seq = readU64(image[0..8]) + readU16(row[0..2]);
+        if (seq > max_sequence) return .missing;
+        const rev = readU64(row[2..10]);
+        if (revision) |expected| if (rev != expected) return error.VectorBlockRevisionMismatch;
+        return .{ .vector = .{
+            .index_row = index,
+            .source_sequence = seq,
+            .revision = rev,
+            .dims = readU32(image[20..24]),
+            .encoding = .artifact_reference,
+            .scale = 1,
+            .quantization_error_norm = 0,
+            .decoded_norm_lower_bound = 0,
+            .vector_offset = readU32(image[16..20]) + index * 32,
+            .vector_len = 32,
+            .vector_checksum = readU32(row[10..14]),
+            .residual_offset = 0,
+            .residual_len = 0,
+            .residual_checksum = 0,
+        } };
+    }
+
+    pub fn withHashPrefixes(self: Reader, bytes: []u8) !Reader {
+        if (bytes.len != self.count * @sizeOf(u16)) return error.InvalidMetadataSize;
+        const prefixes = std.mem.bytesAsSlice(u16, bytes);
+        for (prefixes, 0..) |*p, i| p.* = @truncate(self.indexHashAt(i) >> 48);
+        var indexed = self;
+        indexed.hash_prefixes = prefixes;
+        return indexed;
+    }
+
+    fn prefixRange(self: Reader, hash: u64) struct { start: usize, end: usize } {
+        const prefixes = self.hash_prefixes;
+        if (prefixes.len == 0) return .{ .start = 0, .end = self.count };
+        const target: u16 = @truncate(hash >> 48);
+        var lo: usize = 0;
+        var hi = prefixes.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (prefixes[mid] < target) lo = mid + 1 else hi = mid;
+        }
+        const start = lo;
+        if (start == prefixes.len or prefixes[start] != target) return .{ .start = start, .end = start };
+        lo += 1;
+        if (lo == prefixes.len or prefixes[lo] != target) return .{ .start = start, .end = lo };
+        hi = prefixes.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (prefixes[mid] <= target) lo = mid + 1 else hi = mid;
+        }
+        return .{ .start = start, .end = lo };
+    }
+
     /// Performs the complete checked key/revision lookup without touching the
     /// vector arena. Storage layers can use the returned offsets with pread.
     pub fn locateHashed(self: Reader, key: []const u8, hash: u64, max_source_sequence: u64, expected_revision: ?u64) !LocatedLookup {
@@ -1486,8 +1663,13 @@ pub const Reader = struct {
             if (expected_revision) |rev| if (row.revision != rev) return error.VectorBlockRevisionMismatch;
             return self.locationAt(index);
         }
-        var lo: usize = 0;
-        var hi = self.count;
+        const range = self.prefixRange(hash);
+        // A prefix collision includes all versions of a repeated key. Use
+        // normal history resolution whenever more than one row is possible.
+        if (self.reference_column.len != 0 and range.end - range.start == 1)
+            return self.locateReference(range.start, key, hash, max_source_sequence, expected_revision);
+        var lo = range.start;
+        var hi = range.end;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             const found = self.entryAssumeValidated(mid);
@@ -1496,7 +1678,7 @@ pub const Reader = struct {
 
         var selected: ?usize = null;
         var pos = lo;
-        while (pos < self.count) : (pos += 1) {
+        while (pos < range.end) : (pos += 1) {
             const candidate = self.entryAssumeValidated(pos);
             if (self.compareEntryKeyAssumeValidated(candidate, hash, key) != .eq) break;
             if (candidate.source_sequence > max_source_sequence) break;
@@ -1579,13 +1761,14 @@ pub const Reader = struct {
     pub fn sourceIndex(self: Reader, key: []const u8, hash: u64) ?usize {
         if ((hash & (@as(u64, self.shard_count) - 1)) != self.shard_id) return null;
         if (self.digest_rows.len != 0) return self.digestIndex(key, hash);
-        var lo: usize = 0;
-        var hi: usize = self.count;
+        const range = self.prefixRange(hash);
+        var lo = range.start;
+        var hi = range.end;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             if (self.compareEntryKeyAssumeValidated(self.entryAssumeValidated(mid), hash, key) == .gt) hi = mid else lo = mid + 1;
         }
-        if (lo == 0) return null;
+        if (lo == range.start) return null;
         const index = lo - 1;
         const found = self.entryAssumeValidated(index);
         if (self.compareEntryKeyAssumeValidated(found, hash, key) != .eq or (found.flags & tombstone_flag) != 0) return null;
@@ -1729,10 +1912,46 @@ pub const Reader = struct {
     }
 
     pub fn validate(self: Reader) !void {
-        _ = try self.validateAndCount();
+        _ = try self.validateAndCount(false);
     }
 
-    fn validateAndCount(self: Reader) !?u64 {
+    fn indexChecksum(bytes: []const u8, comptime mapped: bool) u32 {
+        if (!mapped) return Crc32.hash(bytes);
+        var crc = Crc32.init();
+        var rest = bytes;
+        while (rest.len != 0) {
+            const window = rest[0..@min(rest.len, mapped_read.max_advice_bytes)];
+            var hint = mapped_read.advise(window);
+            defer hint.release();
+            crc.update(window);
+            rest = rest[window.len..];
+        }
+        return crc.final();
+    }
+
+    // Streaming writers interleave runs of keys with much larger vector
+    // arenas. Look ahead only across adjacent keys in the CRC-checked
+    // directory. Never trust a later offset or length for slicing. Each row
+    // still passes through entry() and entryKey() in the original order.
+    fn keyRunEnd(self: Reader, row: usize, first: Entry) usize {
+        const start = first.key_offset;
+        const limit = start + @min(self.index_offset - start, mapped_read.max_advice_bytes);
+        var end = @min(limit, start + first.key_len);
+        var i = row + 1;
+        while (i < self.count and end < limit) : (i += 1) {
+            const raw = self.indexBytes()[i * index_entry_size ..][0..index_entry_size];
+            if (readU64(raw[8..16]) != end) break;
+            const len = readU32(raw[16..20]);
+            if (len == 0 or len > limit - end) break;
+            end += len;
+        }
+        return end;
+    }
+
+    fn validateAndCount(self: Reader, comptime mapped: bool) !?u64 {
+        var hint: mapped_read.Hint = .{};
+        defer if (mapped) hint.release();
+        var hinted_end: usize = 0;
         var key_cursor = header_size + self.count * 4;
         var unique_bytes: ?u64 = 0;
         var previous: ?Writer.OrderingKey = null;
@@ -1741,6 +1960,11 @@ pub const Reader = struct {
             if (self.compact.len != 0) {
                 if (current.key_offset != key_cursor) return error.CorruptedVectorBlock;
                 key_cursor += current.key_len;
+            }
+            if (mapped and current.key_offset >= hinted_end) {
+                hint.release();
+                hinted_end = self.keyRunEnd(i, current);
+                hint = mapped_read.advise(self.data[current.key_offset..hinted_end]);
             }
             const current_key = try self.entryKey(current);
             if (keyHash(current_key) != current.hash) return error.CorruptedVectorBlock;
@@ -1896,6 +2120,110 @@ fn readU32(bytes: []const u8) u32 {
 }
 fn readU64(bytes: []const u8) u64 {
     return std.mem.readInt(u64, bytes[0..8], .big);
+}
+
+test "reference column preserves full key, sequence, revision, offsets and lazy CRC" {
+    const a = std.testing.allocator;
+    var writer = try Writer.initWithEncoding(a, 1, 0, 1, 70000, .artifact_reference);
+    defer writer.deinit();
+    var keys = [_]u32{ 12, 23, 37 };
+    std.mem.sort(u32, &keys, {}, struct {
+        fn less(_: void, lhs: u32, rhs: u32) bool {
+            return keyHash(std.mem.asBytes(&lhs)) < keyHash(std.mem.asBytes(&rhs));
+        }
+    }.less);
+    const sequences = [_]u64{ 70000, 4465, 16020 };
+    const revision = std.math.maxInt(u64);
+    const digest: [32]u8 = @splat(41);
+    for (&keys, 0..) |*k, i| {
+        try writer.appendEncodedVector(std.mem.asBytes(k), sequences[i], revision - i, 768, &digest, 1);
+    }
+    const bytes = try writer.build();
+    defer a.free(bytes);
+    const native = try Reader.init(bytes);
+    var prefixes: [keys.len * 2]u8 = undefined;
+    const narrowed = try native.withHashPrefixes(&prefixes);
+    var image: [Reader.reference_header + keys.len * Reader.reference_stride]u8 = undefined;
+    try std.testing.expect(native.withReferenceColumn(&image) == null);
+    try std.testing.expect(narrowed.withReferenceColumn(image[1..]) == null);
+    const indexed = narrowed.withReferenceColumn(&image).?;
+    for (&keys, 0..) |*k, i| {
+        const key = std.mem.asBytes(k);
+        const hash = keyHash(key);
+        const range = indexed.prefixRange(hash);
+        try std.testing.expectEqual(1, range.end - range.start);
+        try std.testing.expectEqualDeep(try native.locationAt(i), try indexed.locateHashed(key, hash, sequences[i], revision - i));
+        try std.testing.expect((try indexed.get(key, sequences[i] - 1, null)) == .missing);
+        try std.testing.expectError(error.VectorBlockRevisionMismatch, indexed.get(key, 70000, 7));
+        try std.testing.expect((try indexed.locateHashed(key, hash ^ 1, 70000, null)) == .missing);
+        try std.testing.expect((try indexed.locateHashed("fake", hash, 70000, null)) == .missing);
+        const row = (try indexed.get(key, 70000, null)).vector;
+        try std.testing.expectEqualSlices(u8, &digest, row.bytes);
+    }
+    bytes[(try native.locationAt(1)).vector.vector_offset] ^= 1;
+    try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, indexed.get(std.mem.asBytes(&keys[1]), 70000, null));
+}
+
+test "reference column falls back for history, tombstones, heterogeneous rows and wide sequences" {
+    const a = std.testing.allocator;
+    const digest: [32]u8 = @splat(17);
+    for (0..4) |i| {
+        var writer = try Writer.initWithEncoding(a, 1, 0, 1, 70000, .artifact_reference);
+        defer writer.deinit();
+        try writer.appendEncodedVector("doc", 1, 12, 768, &digest, 1);
+        switch (i) {
+            0 => try writer.appendEncodedVector("doc", 2, 13, 768, &digest, 1),
+            1 => try writer.appendTombstone("doc", 2, 13),
+            2 => try writer.appendEncodedVector("doc", 2, 13, 384, &digest, 1),
+            else => try writer.appendEncodedVector("doc", 65537, 13, 768, &digest, 1),
+        }
+        const bytes = try writer.build();
+        defer a.free(bytes);
+        const native = try Reader.init(bytes);
+        var prefixes: [4]u8 = undefined;
+        const narrowed = try native.withHashPrefixes(&prefixes);
+        var image: [Reader.reference_header + 2 * Reader.reference_stride]u8 = undefined;
+        const candidate = narrowed.withReferenceColumn(&image);
+        try std.testing.expectEqual(i == 0, candidate != null);
+        const indexed = candidate orelse narrowed;
+        for ([_]u64{ 0, 1, 2, 70000 }) |seq|
+            try std.testing.expectEqualDeep(try native.locateHashed("doc", keyHash("doc"), seq, null), try indexed.locateHashed("doc", keyHash("doc"), seq, null));
+    }
+}
+
+test "vector block planned admission checks the full directory and bounded key runs" {
+    const count = mapped_read.max_advice_bytes / index_entry_size + 2;
+    var writer = try Writer.init(std.testing.allocator, 1, 0, 1, count);
+    defer writer.deinit();
+    const key = "01234567890123456789012345678901";
+    for (0..count) |i| try writer.appendVector(key, i + 1, i + 1, &.{1});
+    const encoded = try writer.build();
+    defer std.testing.allocator.free(encoded);
+    const data = try std.heap.page_allocator.alloc(u8, encoded.len);
+    defer std.heap.page_allocator.free(data);
+    @memcpy(data, encoded);
+    const mapped = @as([]align(std.heap.page_size_min) u8, @alignCast(data));
+    const reader = try Reader.initMapped(mapped);
+    const native = try Reader.init(encoded);
+    try std.testing.expectEqual(native.admissionChecksum(), reader.admissionChecksum());
+    try std.testing.expectEqualDeep(try native.locationAt(count - 1), try reader.locationAt(count - 1));
+    const first = try reader.entry(0);
+    const last = try reader.entry(count - 1);
+    try std.testing.expectEqual(last.key_offset + last.key_len, reader.keyRunEnd(0, first));
+    // A corrupt or discontinuous later offset must never expand a hint.
+    const next = data[reader.index_offset + index_entry_size + 8 ..][0..8];
+    writeU64(next, std.math.maxInt(u64));
+    try std.testing.expectEqual(first.key_offset + first.key_len, reader.keyRunEnd(0, first));
+    @memcpy(data, encoded);
+    data[data.len - footer_size - 1] ^= 1;
+    try std.testing.expectError(error.VectorBlockIndexChecksumMismatch, Reader.initMapped(mapped));
+    @memcpy(data, encoded);
+    data[last.key_offset] ^= 1;
+    try std.testing.expectError(error.VectorBlockKeyChecksumMismatch, Reader.initMapped(mapped));
+    @memcpy(data, encoded);
+    data[last.vector_offset] ^= 1;
+    const damaged = try Reader.initMapped(mapped);
+    try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, damaged.get(key, count, count));
 }
 
 test "vector block preserves generation revisions and tombstones" {

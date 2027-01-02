@@ -146,6 +146,9 @@ pub const NamespaceReadTxn = struct {
     /// The planning and scoring passes each start with a fresh warm-up.
     posting_plan_probe: std.atomic.Value(u8) = .init(0),
     posting_score_probe: std.atomic.Value(u8) = .init(0),
+    /// Advisory locality of selected leaves. Tags include the complete
+    /// group number. A conflict can only lose a read-ahead opportunity.
+    posting_density: [4]std.atomic.Value(u64) = @splat(.init(0)),
 
     pub const VTable = struct {
         abort: *const fn (Allocator, *anyopaque) void,

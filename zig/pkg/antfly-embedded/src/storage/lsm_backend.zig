@@ -50,6 +50,7 @@ const managed_directory = @import("lsm_backend/managed_directory.zig");
 const wal_trace = @import("write_amplification_trace.zig");
 const internal_keys = @import("internal_keys.zig");
 const resource_manager_mod = @import("resource_manager.zig");
+const MaintenanceTrace = @import("benchmark_device_io.zig").Maintenance;
 const platform_time = @import("antfly_platform").time;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
@@ -2182,6 +2183,7 @@ pub const Backend = struct {
     recovery_replaying_wal: bool = false,
     runs: RunStore = .{ .destroy_run = destroyOwnedRun },
     read_version: ?*runtime_mod.ReadVersion = null,
+    inherited_prefix: ?runtime_mod.ReadVersion.PrefixIdentity = null,
     run_directory: ?*RunDirectory = null,
     manifest_directory: ?*RunDirectory = null,
     manifest_journal: repository_mod.ManifestJournal = .{},
@@ -4017,41 +4019,41 @@ pub const Backend = struct {
     }
 
     pub fn runMaintenanceStep(self: *Backend) !bool {
-        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.lsm);
+        var maintenance_io = MaintenanceTrace.beginLsm(self.options.resource_manager);
         defer if (maintenance_io) |trace| trace.finish();
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
-        return try self.runMaintenanceStepLocked(false);
+        return try self.runMaintenanceStepLocked(false, &maintenance_io);
     }
 
     /// An explicitly requested rewrite must make progress under sustained
     /// query traffic. It still uses ordinary I/O/memory admission and yields
     /// inside streaming work; only the optional idle-grace deferral is bypassed.
     pub fn runValueReclamationStep(self: *Backend) !bool {
-        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.lsm);
+        var maintenance_io = MaintenanceTrace.beginLsm(self.options.resource_manager);
         defer if (maintenance_io) |trace| trace.finish();
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
-        return try self.runMaintenanceStepLocked(true);
+        return try self.runMaintenanceStepLocked(true, &maintenance_io);
     }
 
     pub fn runMaintenanceStepBestEffort(self: *Backend) !bool {
-        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.lsm);
+        var maintenance_io = MaintenanceTrace.beginLsm(self.options.resource_manager);
         defer if (maintenance_io) |trace| trace.finish();
         if (!self.mu.tryLock()) return false;
         defer self.unlockWithReclamation();
-        return try self.runMaintenanceStepLocked(false);
+        return try self.runMaintenanceStepLocked(false, &maintenance_io);
     }
 
     /// Keep the readiness recheck, attempt, and any stale-debt refresh in
     /// the same lock acquisition. Contention never falls through to scoring.
     pub fn runReadyMaintenanceStepBestEffort(self: *Backend, due_only: bool) !bool {
-        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.lsm);
+        var maintenance_io = MaintenanceTrace.beginLsm(self.options.resource_manager);
         defer if (maintenance_io) |trace| trace.finish();
         if (!self.mu.tryLock()) return false;
         defer self.unlockWithReclamation();
         if (self.readyMaintenanceScoreLocked(due_only) == 0) return false;
-        const progressed = try self.runMaintenanceStepLocked(false);
+        const progressed = try self.runMaintenanceStepLocked(false, &maintenance_io);
         if (!progressed and self.maintenanceDebtHint() != 0) {
             _ = self.refreshCachedMaintenanceHintLocked();
         }
@@ -4066,7 +4068,7 @@ pub const Backend = struct {
         self.last_wal_retention_enforce_ns = 0;
     }
 
-    fn runMaintenanceStepLocked(self: *Backend, required_gc: bool) !bool {
+    fn runMaintenanceStepLocked(self: *Backend, required_gc: bool, trace: *?MaintenanceTrace) !bool {
         // Cleanup is safe even after a durability fence or under pressure.
         // The unlock path executes one bounded FIFO reclamation turn.
         if (self.retired_ledger_snapshots != null and !self.ledger_reclaim_in_flight) return true;
@@ -4089,6 +4091,7 @@ pub const Backend = struct {
         const bulk_retired = self.retireUnneededBulkPlanLocked();
         compaction_mod.retireObsoleteAdmissions(self);
         if (!self.manifest_checkpoint_build_in_flight and self.manifest_journal.sequence != null and self.manifest_journal.checkpointDue()) {
+            MaintenanceTrace.select(trace, .manifest);
             return try self.manifest_journal.runCheckpoint(self);
         }
         self.maintenance_io_budget_remaining = if (self.options.background_io_budget_bytes > 0)
@@ -4097,6 +4100,7 @@ pub const Backend = struct {
             null;
         defer self.maintenance_io_budget_remaining = null;
         if (self.wal_checkpoint_pending and self.reliefRetryDelay() == 0 and self.walCheckpointRetryDueLocked()) {
+            MaintenanceTrace.select(trace, .wal);
             if (try self.runWalPressureMaintenanceStepLocked()) return true;
         }
         // Retry a failed immutable prefix before rotating newer writes.
@@ -4125,6 +4129,7 @@ pub const Backend = struct {
         if (self.tombstone_reconcile_turn % 2 == 1 and !self.tombstone_reconcile_in_flight and
             (self.tombstoneReconcileDelayLocked() orelse 1) == 0)
         {
+            MaintenanceTrace.select(trace, .reconcile);
             return try compaction_mod.reconcileTombstonesStep(self);
         }
         // Ordinary leveled compaction remains deferred during bulk ingest, but
@@ -4135,6 +4140,7 @@ pub const Backend = struct {
             if (self.reliefRetryDelay() == 0 and self.immutablePressureFlushDue() and try self.flushMaintenanceWindow(true, false)) return true;
             if (!self.bulkTieredL0MaintenanceDueLocked() or self.optionalMaintenanceDeferredLocked())
                 return bulk_retired or (self.tombstoneReconcileDelayLocked() orelse 1) == 0;
+            MaintenanceTrace.select(trace, .bulk);
             const compacted = try compaction_mod.compactBulkL0TierScheduledBeforeSequence(
                 Backend,
                 self,
@@ -4155,6 +4161,7 @@ pub const Backend = struct {
         const before_obsolete_paths = self.obsolete_paths.count();
 
         if (self.root_dir != null and self.hasReclaimableObsoletePathsLocked()) {
+            MaintenanceTrace.select(trace, .manifest);
             try self.persistManifestLocked();
             _ = self.refreshCachedMaintenanceHintLocked();
             return self.write_stats.manifest_writes != before_manifest_writes or
@@ -4173,6 +4180,7 @@ pub const Backend = struct {
             mutable_size_flush_required or
             mutable_wal_flush_required;
         const immutable_flush_required = self.shouldFlushImmutableForIdleLocked() or self.immutablePressureFlushDue();
+        MaintenanceTrace.select(trace, .flush);
         if (!reserved_turn and mutable_flush_required and self.reliefRetryDelay() == 0) {
             try self.rotateForMaintenance();
         }
@@ -4192,6 +4200,7 @@ pub const Backend = struct {
         }
         // An incomplete window or a denied flush must not veto compaction.
         if (!flushed) {
+            MaintenanceTrace.select(trace, .compaction);
             const score = self.maintenanceScoreLocked();
             // Compare L0 pressure against every lower level even when L0 is
             // above its soft bound. The old L0-only branch bypassed normalized
@@ -6274,6 +6283,8 @@ pub const Backend = struct {
 
     fn runImmutableFlushJob(ptr: *anyopaque) !void {
         const self: *Backend = @ptrCast(@alignCast(ptr));
+        var maintenance_io = MaintenanceTrace.beginLsm(self.options.resource_manager);
+        defer if (maintenance_io) |trace| trace.finish();
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
         var progressed = false;
@@ -6294,8 +6305,9 @@ pub const Backend = struct {
             // denial. A maintenance turn can service earlier cleanup.
             progressed = true;
             defer self.l0_skipped_turns = 0;
-            _ = try self.runMaintenanceStepLocked(false);
+            _ = try self.runMaintenanceStepLocked(false, &maintenance_io);
         } else {
+            MaintenanceTrace.select(&maintenance_io, .flush);
             progressed = try self.flushMaintenanceWindow(self.immutablePressureFlushDue(), true);
         }
         _ = self.refreshCachedMaintenanceHintLocked();
@@ -8010,6 +8022,7 @@ pub const Backend = struct {
     }
 
     pub fn invalidateReadVersion(self: *Backend) void {
+        self.inherited_prefix = null;
         self.run_directory_dirty = true;
         self.run_directory_generation +%= 1;
         if (self.domain_index) |index| index.destroy(self.allocator);
@@ -8195,6 +8208,7 @@ pub const Backend = struct {
         errdefer directory.destroy(self.allocator);
         const version = try self.allocator.create(runtime_mod.ReadVersion);
         version.* = .{ .allocator = self.allocator, .directory = directory, .prepared = false, .registered = true, .live_next = self.live_read_versions };
+        version.inherited_prefix = self.inherited_prefix;
         self.live_read_versions = version;
         self.read_version = version;
         self.syncTrackedInMemoryStateUsageCurrentLocked();
@@ -19405,6 +19419,68 @@ fn implementationTests() type {
             try std.testing.expect(backend.runs.count() > 0);
             try std.testing.expectEqualStrings(value[0..], try read.get(.{ .name = "docs" }, "doc:a"));
             try std.testing.expectEqualStrings("doc:a", (try cursor.seekAtOrAfter("doc:a")).?.key);
+        }
+
+        test "persisted merge carries only scoped ordinal proofs across verified rewrites" {
+            const a = std.testing.allocator;
+            for ([_]bool{ false, true }) |preserve| {
+                var rm = resource_manager_mod.ResourceManager.init(.{});
+                defer rm.deinit(a);
+                rm.ordinal_compaction = preserve;
+                rm.lsm_merge_reads = true;
+                var storage = storage_io.MemoryStorage.init(a);
+                defer storage.deinit();
+                var backend = try Backend.open(a, "/lsm-ordinal-merge", .{
+                    .storage = storage.storage(),
+                    .resource_manager = &rm,
+                    .flush_threshold = 1,
+                    .compact_threshold_runs = 16,
+                    .foreground_soft_compaction = false,
+                });
+                defer backend.close();
+                var docs = try backend.runtimeStore(a, .{ .name = "docs" });
+                defer docs.deinit();
+                for ([_][]const u8{ "first", "second", "third" }) |value| {
+                    var w = try docs.beginWrite();
+                    try w.put("ord:1", value);
+                    try w.put("ord:2", "keep");
+                    try w.commit();
+                    try backend.sync(true);
+                }
+                try std.testing.expect(backend.runs.count() >= 2);
+                var pinned = try docs.beginRead();
+                defer pinned.abort();
+                var scoped: [128]u8 = undefined;
+                var full: [128]u8 = undefined;
+                var tmp: [128]u8 = undefined;
+                const original = pinned.snapshotPrefixCacheKey("ord:", &scoped).?;
+                const physical = pinned.snapshotCacheKey(&full).?;
+                {
+                    const locked = runtime_mod.lockBackend(Backend, &backend);
+                    defer runtime_mod.unlockBackend(Backend, &backend, locked);
+                    try backend.compactOldestPair();
+                }
+                try std.testing.expect(backend.compaction_stats.compactions > 0);
+                var after = try docs.beginRead();
+                defer after.abort();
+                try std.testing.expect(!std.mem.eql(u8, physical, after.snapshotCacheKey(&tmp).?));
+                try std.testing.expectEqual(preserve, std.mem.eql(u8, original, after.snapshotPrefixCacheKey("ord:", &tmp).?));
+                try std.testing.expectEqualStrings("third", try after.get("ord:1"));
+                try std.testing.expectEqualStrings("keep", try after.get("ord:2"));
+                for ([_]?[]const u8{ "updated", null, "reinserted" }) |value| {
+                    var w = try docs.beginWrite();
+                    if (value) |v| try w.put("ord:1", v) else try w.delete("ord:1");
+                    try w.commit();
+                    try backend.sync(true);
+                    var r = try docs.beginRead();
+                    defer r.abort();
+                    try std.testing.expect(!std.mem.eql(u8, original, r.snapshotPrefixCacheKey("ord:", &tmp).?));
+                    if (value) |v| try std.testing.expectEqualStrings(v, try r.get("ord:1")) else try std.testing.expectError(error.NotFound, r.get("ord:1"));
+                    try std.testing.expectEqualSlices(u8, original, pinned.snapshotPrefixCacheKey("ord:", &tmp).?);
+                    try std.testing.expectEqualStrings("third", try pinned.get("ord:1"));
+                    try std.testing.expectEqualStrings("third", try after.get("ord:1"));
+                }
+            }
         }
 
         test "lifetime scratch ordinal prefix proof ignores unrelated entries and fences tombstones" {

@@ -794,6 +794,41 @@ class Lifecycle(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     screen(root)
 
+            (root / "profile").write_text("overlay")
+            for n in (1, 2):
+                for arm in ("shipping", "overlay", "combined", "all"):
+                    planned = int(arm in ("combined", "all"))
+                    overlay = int(arm in ("overlay", "all"))
+                    data = receipt(False, 0)
+                    if not planned:
+                        data = data.replace("deferred_patches=1", "deferred_patches=0")
+                        for kind in ("topology", "directory", "scan_plan"):
+                            data = data.replace(
+                                f"{kind}_calls=1 {kind}_bytes=8192",
+                                f"{kind}_calls=0 {kind}_bytes=0",
+                            )
+                    data = data.replace(
+                        "checkpoint_flatten_advice ",
+                        f"checkpoint_flatten_advice overlay_calls={overlay} overlay_bytes={8192 * overlay} ",
+                    )
+                    (root / f"{n}-{arm}.log").write_text(data)
+            self.assertEqual([], screen(root)["inactive"])
+            active = root / "2-all.log"
+            saved = active.read_text()
+            active.write_text(
+                saved.replace(
+                    "overlay_calls=1 overlay_bytes=8192",
+                    "overlay_calls=0 overlay_bytes=0",
+                )
+            )
+            self.assertEqual(["2-all.log:overlay"], screen(root)["inactive"])
+            for reason in ("overlay_calls=0 overlay_bytes=8192", "overlay_calls=1", ""):
+                active.write_text(
+                    saved.replace("overlay_calls=1 overlay_bytes=8192", reason)
+                )
+                with self.assertRaises(ValueError):
+                    screen(root)
+
             (root / "profile").write_text("private")
             (root / "prefix").write_text("3840")
             for n in (1, 2):

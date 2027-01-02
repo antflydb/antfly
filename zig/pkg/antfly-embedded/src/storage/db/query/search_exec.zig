@@ -13964,6 +13964,7 @@ fn collectSearchQueryResolvedDocSetAlloc(
 ) !?doc_set.ResolvedDocSet {
     var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
     defer identity_scratch.deinit();
+    const timing = if (builtin.is_test) @import("../retained_pressure.zig").preparation else null;
     const bench_profile = getenv("ANTFLY_BENCH_QUERY_PROFILE") != null;
     const total_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     var snapshot_ns: u64 = 0;
@@ -13979,7 +13980,7 @@ fn collectSearchQueryResolvedDocSetAlloc(
     const search_query = if (logical) |l| try textQueryToSearchQueryWithValues(arena_alloc, l.query, text_entry.text_analysis, text_entry.runtime_schema, &values) else unresolved_query;
 
     if (bench_profile) snapshot_ns = platform_time.monotonicNs() - snapshot_start_ns;
-    const capability_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+    const capability_start_ns = if (bench_profile or timing != null) platform_time.monotonicNs() else 0;
     if (!(try searchQueryCanUseSnapshotWithControl(
         snapshot,
         search_query,
@@ -13988,7 +13989,11 @@ fn collectSearchQueryResolvedDocSetAlloc(
         allow_analyzed_terms,
         control,
     ))) return null;
-    if (bench_profile) capability_ns = platform_time.monotonicNs() - capability_start_ns;
+    if (bench_profile or timing != null) capability_ns = platform_time.monotonicNs() - capability_start_ns;
+    if (timing) |m| {
+        m.capability_ns += capability_ns;
+        m.snapshot_cache += @intFromBool(snapshot.graph_predicates.manager.load(.acquire) != null);
+    }
 
     const filter_compile_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     const filter = search_mod.searchQueryToFilterArena(arena_alloc, search_query) catch return null;
@@ -13999,7 +14004,13 @@ fn collectSearchQueryResolvedDocSetAlloc(
         break :key try structuredOrdinalCacheKey(arena_alloc, snapshot, text_entry.instance_id, text_entry.projection_revision, json);
     } else null;
     if (cache_key) |key| {
+        const bitmap_start = if (timing != null) platform_time.monotonicNs() else 0;
+        if (timing) |m| m.predicate_lookups += 1;
         if (try snapshot.graph_predicates.get(alloc, key, control)) |rows| {
+            if (timing) |m| {
+                m.predicate_hits += 1;
+                m.bitmap_ns += platform_time.monotonicNs() -| bitmap_start;
+            }
             var owned = rows;
             snapshot.checkScoringReadContext() catch |err| {
                 owned.deinit();
@@ -14013,9 +14024,10 @@ fn collectSearchQueryResolvedDocSetAlloc(
             return visible;
         }
     }
-    const execute_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+    const execute_start_ns = if (bench_profile or timing != null) platform_time.monotonicNs() else 0;
     const doc_nums = try snapshot.executeFilter(alloc, filter.withControl(control));
-    if (bench_profile) execute_ns = platform_time.monotonicNs() - execute_start_ns;
+    if (bench_profile or timing != null) execute_ns = platform_time.monotonicNs() - execute_start_ns;
+    if (timing) |m| m.text_execute_ns += execute_ns;
     defer alloc.free(doc_nums);
     if (doc_nums.len == 0) {
         if (cache_key) |key| {
@@ -14034,8 +14046,16 @@ fn collectSearchQueryResolvedDocSetAlloc(
     }
 
     if (try snapshot.hasDocOrdinalCoverage()) {
-        const ordinal_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-        if (try projectTextDocOrdinalsAlloc(alloc, snapshot, doc_nums)) |resolved| {
+        const ordinal_start_ns = if (bench_profile or timing != null) platform_time.monotonicNs() else 0;
+        // Preserve the normal representation outside this snapshot's
+        // cacheable, fully indexed predicates. Only raw membership is shared.
+        // Every reader still reconciles primary visibility below.
+        const reusable = cache_key != null and if (snapshot.graph_predicates.manager.load(.acquire)) |manager|
+            manager.structured_ordinal_bitmap
+        else
+            false;
+        if (try projectTextDocOrdinalsAlloc(alloc, snapshot, doc_nums, .{ .reusable_membership = reusable })) |resolved| {
+            if (timing) |m| m.text_project_ns += platform_time.monotonicNs() -| ordinal_start_ns;
             if (cache_key) |key| {
                 if (resolved == .ordinal_bitmap) snapshot.graph_predicates.put(snapshot.alloc, key, &resolved.ordinal_bitmap);
             }
@@ -14178,17 +14198,17 @@ fn resolvedDocSetForTextDocNumsFromOrdinalSidecarAlloc(
     doc_nums: []const u32,
     executor: StructuredFilterResolverExecutor,
 ) !?doc_set.ResolvedDocSet {
-    const set = (try projectTextDocOrdinalsAlloc(alloc, snapshot, doc_nums)) orelse return null;
+    const set = (try projectTextDocOrdinalsAlloc(alloc, snapshot, doc_nums, .{})) orelse return null;
     return try reconcileOwnedOrdinalSet(alloc, set, executor);
 }
 
-fn projectTextDocOrdinalsAlloc(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot, doc_nums: []const u32) !?doc_set.ResolvedDocSet {
+fn projectTextDocOrdinalsAlloc(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot, doc_nums: []const u32, policy: doc_set.BitmapPolicy) !?doc_set.ResolvedDocSet {
     const ordinals = (try snapshot.docOrdinalsForDocNumsAlloc(alloc, doc_nums)) orelse return null;
     if (ordinals.len == 0) {
         alloc.free(ordinals);
         return null;
     }
-    return try doc_set.fromOwnedOrdinalsAlloc(alloc, ordinals, .{});
+    return try doc_set.fromOwnedOrdinalsAlloc(alloc, ordinals, policy);
 }
 
 fn reconcileOwnedOrdinalSet(alloc: Allocator, projected: doc_set.ResolvedDocSet, executor: StructuredFilterResolverExecutor) !doc_set.ResolvedDocSet {
@@ -16335,6 +16355,9 @@ fn deriveNativeDenseConstraintsAlloc(
         out.filter_ids = req.filter_ids;
     }
 
+    const DeviceIo = @import("../../benchmark_device_io.zig").SearchIo;
+    const before_filter = DeviceIo.enter(.filter);
+    defer DeviceIo.restore(before_filter);
     const apply_broad_live_docs = apply_live_all_docs and
         !(try canSkipBroadLiveDenseConstraint(req, executor));
     const doc_constraints_start_ns = if (measure) platform_time.monotonicNs() else 0;
@@ -16355,6 +16378,7 @@ fn deriveNativeDenseConstraintsAlloc(
     });
     if (measure) doc_constraints_ns = platform_time.monotonicNs() - doc_constraints_start_ns;
     defer doc_constraints.deinit(alloc);
+    if (before_filter != null) _ = DeviceIo.enter(.mapping);
 
     if (doc_constraints.positive_filter) {
         var mapped: []u64 = &.{};
@@ -21087,6 +21111,7 @@ fn searchDenseInternalScoped(
             .search_width = resolved_search_width,
             .epsilon = resolved_epsilon,
             .rerank_factor = resolveRerankFactor(effort),
+            .adaptive_rerank = if (entry.index.resource_manager) |m| m.adaptive_rerank and entry.index.leann == null else false,
             .filter_prefix = req.filter_prefix,
             .key_predicate = candidate_scope.predicate(),
             .distance_over = dense.min_distance orelse req.distance_over,
@@ -21101,10 +21126,19 @@ fn searchDenseInternalScoped(
         };
 
         const stage_io = vectorindex_mod.hbc_index.passage_io;
+        // Device deltas include helper threads. Nested rerank and payload
+        // intervals restore traversal on exit, so no read is counted twice.
+        const DeviceIo = @import("../../benchmark_device_io.zig").SearchIo;
+        const before_traversal = DeviceIo.enter(.traversal);
+        defer DeviceIo.restore(before_traversal);
         const parent_stage = stage_io.enter(.search);
         defer _ = stage_io.enter(parent_stage);
         const hbc_search_start = platform_time.monotonicNs();
         var route_costs = entry.index.denseRouteCostSnapshot();
+        if (entry.index.resource_manager) |manager| {
+            if (manager.io_aware_exact and entry.index.leann == null and !entry.leann_transient and entry.index.hasExternalVectorLoader())
+                @import("../../exact_io.zig").priceExternalMisses(&route_costs, effective_native_filter_candidate_count, hbc_effective_k, entry.dims);
+        }
         const exact_has_residual = hbc_req.key_predicate != null or hbc_req.filter_prefix.len != 0;
         if (!exact_has_residual) route_costs.exact_residual_ns_per_candidate = 0;
         const hbc_cache_pressured = if (entry.index.resource_manager) |manager|
@@ -21140,6 +21174,14 @@ fn searchDenseInternalScoped(
             hbc_cache_residency_permille,
         );
         if (entry.index.resource_manager) |manager| {
+            if (manager.small_filter_exact and native_constraints.positive_filter and
+                entry.index.leann == null and !entry.leann_transient and entry.index.hasExternalVectorLoader() and
+                entry.index.config.metric == .cosine and entry.index.config.use_quantization and entry.index.config.quantization_bits == 4 and
+                !(builtin.is_test and passage_verify_hbc) and effort < 1 and
+                hbc_req.distance_over == null and hbc_req.distance_under == null)
+            {
+                preferSmallExact(&route, route_costs, effective_native_filter_candidate_count, hbc_effective_k, entry.dims);
+            }
             if (manager.conservative_exact and entry.index.leann == null and entry.index.hasExternalVectorLoader())
                 guardSpeculativeExact(&route, route_costs, effective_native_filter_candidate_count);
         }
@@ -21397,6 +21439,7 @@ fn searchDenseInternalScoped(
             else => return err,
         };
         _ = stage_io.enter(parent_stage);
+        if (before_traversal != null) _ = DeviceIo.enter(.identity);
         profile.hbc_search_ns += platform_time.monotonicNs() - hbc_search_start;
         defer results.deinit();
 
@@ -21510,6 +21553,7 @@ fn searchDenseInternalScoped(
         // predicates; post-processing also consumes the native ID constraints.
         try lookupDenseHitDocOrdinals(alloc, hydration_req, executor, native_constraints.ordinal_hint, hit_vector_ids.items, hits.items, if (collect_hbc_profile) profile else null);
         _ = stage_io.enter(parent_stage);
+        DeviceIo.restore(before_traversal);
         profile.doc_ordinal_lookup_ns += platform_time.monotonicNs() - ordinal_lookup_start;
 
         const postprocess_start = platform_time.monotonicNs();
@@ -21532,6 +21576,8 @@ fn searchDenseInternalScoped(
             if (executor.load_projected_documents != null and candidate_postprocess_req.include_stored and !group_chunk_parents and !unresolved_stored_filters) {
                 const projection_stage = stage_io.enter(.projection);
                 defer _ = stage_io.enter(projection_stage);
+                const before_projection = DeviceIo.enter(.projection);
+                defer DeviceIo.restore(before_projection);
                 const source_profile = try loadMissingProjectedDenseHitDocuments(alloc, candidate_postprocess_req, executor, owned.hits);
                 profile.load_projected_document_ns +|= source_profile.total_ns;
                 projected_source_profile.requested_count += source_profile.requested_count;
@@ -21557,6 +21603,8 @@ fn searchDenseInternalScoped(
         if (postprocess_req.include_stored and !group_chunk_parents) {
             const projection_stage = stage_io.enter(.projection);
             defer _ = stage_io.enter(projection_stage);
+            const before_projection = DeviceIo.enter(.projection);
+            defer DeviceIo.restore(before_projection);
             const source_profile = if (page.deferMembers())
                 try loadMissingProjectedHitDocuments(.primaries, alloc, postprocess_req, executor, result.hits)
             else if (executor.load_page_documents != null)
@@ -21597,6 +21645,38 @@ const DenseSearchRoute = struct {
     estimated_hbc_work_ns: u64 = 0,
 };
 
+// Probe a small native candidate set when only HBC cost has been observed.
+// Compare the scan with a few pages of reranks and cap the raw payload.
+// After an exact observation at comparable scale, use the normal cost model.
+fn preferSmallExact(route: *DenseSearchRoute, costs: hbc_mod.HBCIndex.DenseRouteCostSnapshot, count: usize, k: u32, dims: u32) void {
+    if (route.exact_native_filter or count == 0 or k == 0 or dims == 0 or
+        count > @min(512, @as(usize, k) *| 6, selectiveExactCandidateWorkBudget(dims)) or
+        count > (2 * 1024 * 1024) / (@as(usize, dims) *| @sizeOf(f32))) return;
+    if (costs.exact_observations != 0 and costs.last_exact_candidates *| 2 >= count and
+        costs.last_exact_candidates <= count *| 2) return;
+    route.exact_native_filter = true;
+    route.name = "exact_native_filter";
+    route.reason = "exact_small_filter_probe";
+}
+
+test "dense search route small exact probes respect payload, work and observed costs" {
+    const initial = DenseSearchRoute{ .exact_native_filter = false, .name = "hbc", .reason = "prior" };
+    for ([_]usize{ 0, 256, 512, 513, 4096 }) |n| {
+        var choice = initial;
+        preferSmallExact(&choice, .{}, n, 100, 768);
+        try std.testing.expectEqual(n == 256 or n == 512, choice.exact_native_filter);
+    }
+    var choice = initial;
+    preferSmallExact(&choice, .{}, 512, 100, 1536);
+    try std.testing.expect(!choice.exact_native_filter);
+    preferSmallExact(&choice, .{}, 256, 10, 768);
+    try std.testing.expect(!choice.exact_native_filter);
+    preferSmallExact(&choice, .{ .exact_observations = 1, .last_exact_candidates = 270 }, 256, 100, 768);
+    try std.testing.expect(!choice.exact_native_filter);
+    preferSmallExact(&choice, .{ .exact_observations = 1, .last_exact_candidates = 10 }, 256, 100, 768);
+    try std.testing.expect(choice.exact_native_filter);
+}
+
 // A cold HBC wave can inflate the moving average before any of the
 // concurrent callers completes an exact scan. Avoid multiplying the I/O
 // footprint on the strength of a slow HBC sample or a tiny exact probe.
@@ -21608,6 +21688,21 @@ fn guardSpeculativeExact(route: *DenseSearchRoute, cost: hbc_mod.HBCIndex.DenseR
     route.exact_native_filter = false;
     route.name = "hbc";
     route.reason = "hbc_unproven_exact_amplification";
+}
+
+test "dense search route does not assume thousands of cheap lookups after observing cold reranks" {
+    var costs: hbc_mod.HBCIndex.DenseRouteCostSnapshot = .{
+        .artifact_read_decode_ns_per_vector = 3_000_000,
+        .last_route = .hbc,
+        .hbc_observations = 1,
+    };
+    const automatic = denseSearchRouteWithCosts(true, 6554, 65536, 768, 100, 68, 128, true, true, costs, false, 1000);
+    try std.testing.expect(automatic.exact_native_filter);
+    @import("../../exact_io.zig").priceExternalMisses(&costs, 6554, 100, 768);
+    const corrected = denseSearchRouteWithCosts(true, 6554, 65536, 768, 100, 68, 128, true, true, costs, false, 1000);
+    try std.testing.expect(!corrected.exact_native_filter);
+    try std.testing.expectEqual(automatic.estimated_hbc_work_ns, corrected.estimated_hbc_work_ns);
+    try std.testing.expect(corrected.estimated_exact_work_ns >= 6554 * @as(u64, 3_000_000));
 }
 
 test "dense search route avoids speculative broad reads after a cold HBC pause" {
@@ -21657,7 +21752,7 @@ fn resolveDenseRouteCosts(
     const filter_prior_ns: u64 = 64;
     const quantized_prior_ns = @max(@as(u64, 32), dimensions / 8);
     const artifact_miss_prior_ns = if (external_vector_storage)
-        @max(@as(u64, 1_000), dimensions *| 8)
+        @import("../../exact_io.zig").externalPrior(dimensions)
     else
         @max(@as(u64, 64), dimensions / 2);
     const exact_distance_prior_ns = @max(@as(u64, 32), dimensions / 4);
@@ -42537,9 +42632,23 @@ test "structured text filter hit resolution uses ordinal sidecar" {
 }
 
 test "structured ordinal membership reuses sidecars and reapplies primary visibility" {
+    try checkStructuredOrdinalMembership(1, false, true);
+}
+
+test "structured ordinal membership can reuse interleaved tenant sets without caching visibility" {
+    // Every tenth ordinal belongs to one tenant. Prove the old policy
+    // misses and the reusable representation hits for identical requests.
+    try checkStructuredOrdinalMembership(5, false, false);
+    try checkStructuredOrdinalMembership(5, true, true);
+    // An even sparser tenant remains on the ordinary path under both policies.
+    try checkStructuredOrdinalMembership(9, true, false);
+}
+
+fn checkStructuredOrdinalMembership(stride: u32, enabled: bool, tenant_cache: bool) !void {
     const a = std.testing.allocator;
     var manager = @import("../../resource_manager.zig").ResourceManager.init(.{});
     defer manager.deinit(a);
+    manager.structured_ordinal_bitmap = enabled;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/ordinal-membership", .{tmp.sub_path}, 0);
@@ -42565,7 +42674,7 @@ test "structured ordinal membership reuses sidecars and reapplies primary visibi
     defer tenants.deinit();
     var ordinals: [2 * doc_set.bitmap_min_cardinality + 1]u32 = undefined;
     for (&ordinals, 0..) |*ordinal, i| {
-        ordinal.* = @intCast(i + 1);
+        ordinal.* = @as(u32, @intCast(i)) * stride + 1;
         try tenants.addDocument(@intCast(i), &.{.{ .term = if (i % 2 == 0) "one" else "two", .freq = 1, .norm = 1 }});
         var buf: [32]u8 = undefined;
         try seg.addStoredDoc(try std.fmt.bufPrint(&buf, "doc-{d}", .{i}), "{}");
@@ -42591,7 +42700,7 @@ test "structured ordinal membership reuses sidecars and reapplies primary visibi
     var warm = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
     defer warm.deinit(a);
     try std.testing.expectEqual(hits + 1, snapshot.graph_predicates.hits);
-    try std.testing.expect(!warm.containsOrdinal(1) and warm.containsOrdinal(2));
+    try std.testing.expect(!warm.containsOrdinal(1) and warm.containsOrdinal(1 + stride));
     executor.nonvisible_doc_set = null;
     entry.projection_revision += 1;
     var refreshed = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
@@ -42611,14 +42720,23 @@ test "structured ordinal membership reuses sidecars and reapplies primary visibi
             var members = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, scoped, false, .{}, null, effective)).?;
             defer members.deinit(a);
             try std.testing.expectEqual(i == 0, members.containsOrdinal(1));
-            try std.testing.expectEqual(i == 1, members.containsOrdinal(2));
+            try std.testing.expectEqual(i == 1, members.containsOrdinal(1 + stride));
         }
-        try std.testing.expectEqual(hits + 2 + 2 * pass, snapshot.graph_predicates.hits);
+        try std.testing.expectEqual(hits + 2 + (if (tenant_cache) 2 * pass else 0), snapshot.graph_predicates.hits);
     }
+    // A cache hit must still consult this statement's new visibility cut.
+    executor.nonvisible_doc_set = testNonVisibleDocSetCallback;
+    const one = search_mod.SearchQuery{ .term = .{ .field = "tenant.keyword", .term = "one" } };
+    const one_json = "{\"term\":{\"tenant\":\"one\"}}";
+    var restricted = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, one, false, .{}, null, one_json)).?;
+    defer restricted.deinit(a);
+    try std.testing.expect(!restricted.containsOrdinal(1));
+    try std.testing.expect(restricted.containsOrdinal(1 + 2 * stride));
+    executor.nonvisible_doc_set = null;
     try std.testing.expect(try writer.deleteById("doc-1"));
     var deleted = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
     defer deleted.deinit(a);
-    try std.testing.expect(deleted.containsOrdinal(1) and !deleted.containsOrdinal(2));
+    try std.testing.expect(deleted.containsOrdinal(1) and !deleted.containsOrdinal(1 + stride));
 }
 
 test "structured filter doc set cache returns owned clones" {

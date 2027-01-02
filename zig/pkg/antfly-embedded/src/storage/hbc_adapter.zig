@@ -195,27 +195,67 @@ test "HBC posting headroom is bounded by the experimental cache offset" {
 // scoring path as the base, including after a retained prefix is reopened.
 // Each reader still starts with independent verification and lease state.
 const PostingReadPolicy = struct {
+    physical_spans: bool = false,
     hot_limit: usize = 0,
     refill: bool = false,
     sample: bool = false,
+    selected: bool = false,
+    adaptive: bool = false,
 
     fn current() @This() {
         const perf = @import("dense_perf_experiments.zig");
         const refill = builtin.os.tag == .linux and perf.enabledDefault("ANTFLY_EXPERIMENT_REFILL_EVICTED_POSTINGS", true);
         return .{
             .hot_limit = hotPostingLimit(),
+            .physical_spans = builtin.os.tag == .linux and builtin.is_test and perf.enabled("ANTFLY_EXPERIMENT_PHYSICAL_POSTING_SPANS"),
             .refill = refill,
             .sample = refill and perf.enabled("ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY"),
+            .selected = builtin.os.tag == .linux and perf.enabled("ANTFLY_EXPERIMENT_SELECTED_POSTING_READS"),
+            .adaptive = builtin.os.tag == .linux and perf.enabled("ANTFLY_EXPERIMENT_ADAPTIVE_POSTING_READS"),
         };
+    }
+
+    // Ordinary base reads fault in just the postings reached by scoring.
+    // The selected and adaptive experiments need the ordered reader's
+    // claims. An explicit zero still wins over both experiments.
+    fn useOrderedBase(self: @This(), linux: bool, override: ?bool) bool {
+        return linux and (override orelse (self.selected or self.adaptive));
     }
 
     fn configure(self: @This(), directory: *vectorindex_quantized_directory.VerifiedReader, mapped: bool) void {
         directory.mapped_checksum_reads = mapped;
         directory.refill_evicted = mapped and self.refill;
         directory.sample_refill = directory.refill_evicted and self.sample;
+        directory.selected_reads = mapped and (self.selected or self.adaptive);
+        directory.adaptive_reads = mapped and self.adaptive;
         if (mapped) directory.enableHotLeaves(self.hot_limit);
     }
+
+    fn configureDelta(self: @This(), directory: *vectorindex_quantized_directory.VerifiedReader, mapped: bool) void {
+        self.configure(directory, mapped);
+        if (builtin.is_test and builtin.os.tag == .linux and mapped and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_POSTING_READS"))
+        {
+            // Singleton directories have independent offsets, verification
+            // and claims. Never insert them into the base selection bitmap.
+            directory.enableOrderedReads() catch return;
+            directory.selected_reads = true;
+        }
+    }
 };
+
+test "checkpoint patch window mapped base reads keep refill independent and ordered reads opt-in" {
+    const mapped: PostingReadPolicy = .{ .refill = true };
+    try std.testing.expect(!mapped.useOrderedBase(true, null));
+    try std.testing.expect(!mapped.useOrderedBase(true, false));
+    try std.testing.expect(mapped.useOrderedBase(true, true));
+    try std.testing.expect(!mapped.useOrderedBase(false, true));
+    for ([_]PostingReadPolicy{ .{ .selected = true }, .{ .adaptive = true } }) |policy| {
+        try std.testing.expect(policy.useOrderedBase(true, null));
+        try std.testing.expect(!policy.useOrderedBase(true, false));
+        try std.testing.expect(!policy.useOrderedBase(false, null));
+    }
+}
 
 test "checkpoint patch window ordered posting refill defaults on for Linux and sampling stays opt-in" {
     const perf = @import("dense_perf_experiments.zig");
@@ -3736,7 +3776,7 @@ const ExperimentalPostingReadState = struct {
             }
             var directory = try vectorindex_quantized_directory.VerifiedReader.init(self.alloc, item.bytes);
             errdefer directory.deinit();
-            self.posting_policy.configure(&directory, mapped);
+            self.posting_policy.configureDelta(&directory, mapped);
             if (directory.reader.dims != dims or directory.reader.metric != metric or
                 directory.reader.posting_count != 1 or directory.resolveIndex(item.id) != 0)
                 return error.InvalidQuantizedDirectory;
@@ -3770,7 +3810,7 @@ const ExperimentalPostingReadState = struct {
                 return error.InvalidQuantizedDirectory;
             var directory = try old.directory.reopenPinned(self.alloc);
             errdefer directory.deinit();
-            self.posting_policy.configure(&directory, self.retained_segments[old.segment_index].isMapped());
+            self.posting_policy.configureDelta(&directory, self.retained_segments[old.segment_index].isMapped());
             if (directory.mapped_checksum_reads) {
                 _ = directory.inheritHotLeaves(&old.directory);
             }
@@ -5056,6 +5096,10 @@ const RewriteWindow = @import("posting_rewrite_window.zig");
 const RowCheckpointSchedule = struct {
     const quiet_ns = 2 * std.time.ns_per_s;
     const Phase = enum { ingest, idle };
+    // One fixed backstop per WAL generation, never a delay on required
+    // checkpoints. The next quiet maintenance turn can run immediately.
+    const max_reader_hold_ns = 5 * std.time.ns_per_min;
+    reader_hold: struct { generation: u64 = 0, until_ns: u64 = 0 } = .{},
     last_commit: AtomicU64 = .init(0),
     last_checkpoint_activity: AtomicU64 = .init(0),
 
@@ -6885,14 +6929,65 @@ const PendingPostingRead = struct {
         return a.offset < b.offset;
     }
 
-    fn resolve(batch: []@This(), reader: *vectorindex_posting_segment.VerifiedReader, latest: *ExperimentalPostingLatestValues, scan: *PostingCheckpointScan) !void {
+    fn resolve(batch: []@This(), root: *ExperimentalPostingReadState, segment: usize, latest: *ExperimentalPostingLatestValues, scan: *PostingCheckpointScan) !void {
+        const reader = &root.segments[segment];
         if (!std.sort.isSorted(@This(), batch, {}, less)) std.mem.sortUnstable(@This(), batch, {}, less);
-        for (batch) |item| {
+        var next: usize = 0;
+        for (batch, 0..) |item, i| {
             try scan.visit();
+            if (scan.plan_overlay and i == next)
+                next += prime(batch[i..], root, segment, scan);
             latest.getPtr(item.key).?.* = try reader.valueAt(item.index);
         }
     }
+
+    fn extend(start: usize, end: usize, offset: usize, len: usize, limit: usize, page: usize) ?usize {
+        if (len == 0 or offset < start or offset > limit or len > limit - offset) return null;
+        const first_page = std.mem.alignBackward(usize, offset, page);
+        if (first_page > end and first_page - end >= page) return null;
+        const stop = offset + len;
+        if (stop - start > PostingPagePlan.max_span) return null;
+        return @max(end, stop);
+    }
+
+    // The sorted winners are already in physical order. Advise one extent
+    // at a time and release the shared planner before any demand read.
+    fn prime(batch: []const @This(), root: *ExperimentalPostingReadState, segment: usize, scan: *PostingCheckpointScan) usize {
+        if (comptime builtin.os.tag != .linux) return batch.len;
+        const window = batch[0..@min(batch.len, 4096)];
+        if (root.retained_segments.len != root.segments.len or !PostingPagePlan.tryBegin(root)) return window.len;
+        defer PostingPagePlan.active.unlock();
+        const reader = &root.segments[segment];
+        const page = std.heap.pageSize();
+        const start = std.mem.alignBackward(usize, window[0].offset, page);
+        const limit = reader.payloadBytes().len;
+        var end = start;
+        var n: usize = 0;
+        for (window) |item| {
+            const len = reader.payloadLengthAt(item.index) catch break;
+            end = extend(start, end, item.offset, len, limit, page) orelse break;
+            n += 1;
+        }
+        const index = std.math.cast(u32, segment) orelse return window.len;
+        const stats = PostingPagePlan.issue(root, &.{.{ .segment = index, .start = start, .end = end }}, PostingPagePlan.max_span, scan, 0, false);
+        scan.overlay_calls += stats.calls;
+        scan.overlay_bytes += stats.bytes;
+        return @max(n, 1);
+    }
 };
+
+test "checkpoint patch window overlay hints respect gaps, bounds and overlapping pages" {
+    const limit = PostingPagePlan.max_span;
+    const extend = PendingPostingRead.extend;
+    try std.testing.expectEqual(@as(?usize, 4112), extend(0, 1, 4096, 16, limit, 4096));
+    try std.testing.expectEqual(@as(?usize, 4112), extend(0, 4112, 4097, 4, limit, 4096));
+    try std.testing.expectEqual(@as(?usize, 8193), extend(0, 8192, 8192, 1, limit, 4096));
+    try std.testing.expectEqual(@as(?usize, limit), extend(0, 0, 0, limit, limit, 4096));
+    try std.testing.expect(extend(0, 4096, 8192, 1, limit, 4096) == null);
+    try std.testing.expect(extend(0, 0, 0, limit + 1, limit + 2, 4096) == null);
+    try std.testing.expect(extend(0, 0, 32, std.math.maxInt(usize), limit, 4096) == null);
+    try std.testing.expect(extend(0, 0, 0, 0, limit, 4096) == null);
+}
 
 /// Streaming full publication records replacement patches as lightweight
 /// keys. Each patched value is reconstructed immediately before its one use
@@ -6909,7 +7004,9 @@ fn collectExperimentalPostingStreamingCompactionValues(
     try collectExperimentalPostingLatestValues(alloc, generation, latest, scan);
     const root = experimentalPostingRootState(generation) orelse return error.Corrupted;
     var segment_index = root.segments.len;
-    while (segment_index > 1) {
+    // Only collect changes above the retained prefix. Deferred patches
+    // still resolve through the entire pinned chain, including that prefix.
+    while (segment_index > 1 + scan.retainedDeltas()) {
         segment_index -= 1;
         const reader = &root.segments[segment_index];
         const pending = try alloc.alloc(PendingPostingRead, @min(reader.reader.entry_count, (8 * 1024 * 1024) / @sizeOf(PendingPostingRead)));
@@ -6937,12 +7034,12 @@ fn collectExperimentalPostingStreamingCompactionValues(
                 pending[used] = .{ .key = key, .index = entry.index, .offset = entry.payload_offset };
                 used += 1;
                 if (used == pending.len) {
-                    try PendingPostingRead.resolve(pending, reader, latest, scan);
+                    try PendingPostingRead.resolve(pending, root, segment_index, latest, scan);
                     used = 0;
                 }
             }
         }
-        try PendingPostingRead.resolve(pending[0..used], reader, latest, scan);
+        try PendingPostingRead.resolve(pending[0..used], root, segment_index, latest, scan);
     }
 }
 
@@ -7426,6 +7523,30 @@ const PostingPagePlan = struct {
             count += 1;
         }
         return ranges[0..count];
+    }
+
+    /// Only for the query experiment. WAL replay and checkpoint reads
+    /// continue to join strictly adjacent pages. Compute a separate gap
+    /// allowance from the union of selected ranges, after deduplication.
+    fn joinNearby(plan: *@This(), gap_limit: usize) []const Range {
+        const exact = plan.coalesce();
+        if (gap_limit == 0 or exact.len < 2) return exact;
+        var selected: usize = 0;
+        for (exact) |r| selected +|= r.end - r.start;
+        var remaining = selected / 8;
+        var n: usize = 1;
+        for (exact[1..]) |r| {
+            const last = &plan.ranges.items[n - 1];
+            const gap = r.start -| last.end;
+            if (last.segment == r.segment and gap <= @min(remaining, gap_limit) and r.end - last.start <= max_span) {
+                remaining -= gap;
+                last.end = @max(last.end, r.end);
+                continue;
+            }
+            plan.ranges.items[n] = r;
+            n += 1;
+        }
+        return plan.ranges.items[0..n];
     }
 
     fn prime(root: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record, owners: []const ExperimentalPostingReadState) usize {
@@ -8398,6 +8519,8 @@ const CheckpointPatchStats = struct {
     deferred_patches: usize = 0,
     page_plan_calls: usize = 0,
     page_plan_bytes: usize = 0,
+    overlay_plan_calls: usize = 0,
+    overlay_plan_bytes: usize = 0,
     directory_plan_calls: usize = 0,
     directory_plan_bytes: usize = 0,
     direct_node_bytes: usize = 0,
@@ -9198,7 +9321,8 @@ const ExperimentalPostingCheckpointBuild = struct {
             .manager = self.resource_manager,
             .pacing = &self.pacing,
         });
-        const staged = try staged_writer.finish(finish.admission_checksum);
+        var staged = try staged_writer.finish(finish.admission_checksum);
+        staged.prefix = self.pacing.prefix;
         self.delta_finish_ns = elapsedSince(finish_start);
         if (staged.bytes != finish.bytes) return error.InvalidStagedPostingSegment;
         result.segment_len = staged.bytes;
@@ -9247,6 +9371,7 @@ const PostingFinishControl = struct {
 // Only the checkpoint builder touches the time slice. The publication owner
 // may force progress at any time, and shutdown has precedence over both.
 const PostingCheckpointPacing = struct {
+    prefix: ?posting_segment_store_mod.RetainedPrefix = null,
     stop: std.atomic.Value(bool) = .init(false),
     pause_for_close: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     // Test-only samples taken by the builder. Capture counters before the
@@ -9291,12 +9416,20 @@ const PostingCheckpointPacing = struct {
 // Map scans can span the entire retained WAL and delta chain before writing
 // the first row. Amortize traffic and clock checks across cheap key visits.
 const PostingCheckpointScan = struct {
+    fn retainedDeltas(self: *const @This()) usize {
+        const pacing = self.pacing orelse return 0;
+        return if (pacing.prefix) |p| p.count else 0;
+    }
+
     manager: ?*resource_manager_mod.ResourceManager = null,
     pacing: ?*PostingCheckpointPacing = null,
     visited: u8 = 0,
 
     adaptive_hints: bool = false,
     hinted_in_window: usize = 0,
+    plan_overlay: bool = false,
+    overlay_calls: usize = 0,
+    overlay_bytes: usize = 0,
 
     fn hintAllowance(self: *const @This()) usize {
         if (self.adaptive_hints) {
@@ -9424,6 +9557,40 @@ fn shouldFoldPostingSuffix(state: ?*const ExperimentalPostingReadState, delta_co
     var suffix_bytes = wal_bytes;
     for (root.retained_segments[1..]) |segment| suffix_bytes +|= segment.len();
     return suffix_bytes <= limit;
+}
+
+/// Merge only a contiguous tier at the tip. A single oversized delta,
+/// too little fan-in, or accumulated retained debt forces a full rewrite.
+/// The next tier cannot repeatedly absorb new rows without growing into
+/// one of these limits. Input bytes are a planning bound, not an estimate
+/// of output size after resolving patches.
+fn postingTierPrefix(base: u64, deltas: []const u64, wal: u64) ?u8 {
+    if (deltas.len != managedPostingMaxDeltaSegments or base == 0 or wal == 0) return null;
+    var debt: u64 = wal;
+    for (deltas) |size| debt +|= size;
+    if (debt > base *| 3) return null;
+    var sum = wal;
+    var smallest: u64 = std.math.maxInt(u64);
+    var largest: u64 = 0;
+    var count: u8 = 0;
+    while (count < 4) : (count += 1) {
+        const size = deltas[deltas.len - 1 - count];
+        smallest = @min(smallest, size);
+        largest = @max(largest, size);
+        sum +|= size;
+        if (smallest == 0 or largest > smallest *| 2 or sum > base) break;
+    }
+    return if (count >= 3) @intCast(deltas.len - count) else null;
+}
+
+test "checkpoint patch window limits the newest posting tier by size, debt and fan-in" {
+    const sizes = [_]u64{ 364, 309, 370, 357, 312, 268, 335, 283 };
+    try std.testing.expectEqual(@as(?u8, 4), postingTierPrefix(1652, &sizes, 207));
+    try std.testing.expectEqual(@as(?u8, 5), postingTierPrefix(1200, &sizes, 207));
+    try std.testing.expectEqual(null, postingTierPrefix(1000, &sizes, 207));
+    try std.testing.expectEqual(null, postingTierPrefix(1652, sizes[1..], 207));
+    try std.testing.expectEqual(null, postingTierPrefix(1652, &.{ 364, 309, 370, 357, 312, 650, 335, 283 }, 207));
+    try std.testing.expectEqual(null, postingTierPrefix(1652, &.{ 4000, 309, 370, 357, 312, 268, 335, 283 }, 207));
 }
 
 /// Check breadth across the complete uncheckpointed prefix. Counting
@@ -9660,6 +9827,7 @@ pub const HBCIndex = struct {
     after_sync_test: if (builtin.is_test) ?PostingFrontier else void = if (builtin.is_test) null else {},
     idle_row_sample_test: if (builtin.is_test) ?struct { now: u64, total: u64, excess: u64 } else void = if (builtin.is_test) null else {},
     compose_checkpoint_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    keep_deltas_test: if (builtin.is_test) ?u8 else void = if (builtin.is_test) null else {},
     hot_logical_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     pause_checkpoint_for_close_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     lifecycle_test: if (builtin.is_test) struct {
@@ -13693,6 +13861,8 @@ pub const HBCIndex = struct {
         };
     }
 
+    pub const BenchmarkSearchIo = @import("benchmark_device_io.zig").SearchIo;
+
     /// Borrows the columnar centroid directory from the same immutable native
     /// generation as `txn`. The retained generation becomes the directory's
     /// backing lease, so checkpoint replacement cannot unmap an active query.
@@ -13709,6 +13879,9 @@ pub const HBCIndex = struct {
             return null;
         }
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return null;
+        const SearchIo = @import("benchmark_device_io.zig").SearchIo;
+        const prior_phase = SearchIo.enter(.centroid_load);
+        defer SearchIo.restore(prior_phase);
         // The hot online path layers only this immutable delta's changed
         // centroids over the parent generation's already-built directory.
         // This avoids rescanning the base segment and the complete delta chain
@@ -13743,6 +13916,13 @@ pub const HBCIndex = struct {
         const encoded = maybe_encoded orelse return null;
         const reader = vectorindex_centroid_directory.Reader.init(encoded) catch return null;
         if (reader.dims != self.config.dims or reader.metric != @backingInt(self.config.metric)) return null;
+        const perf = @import("dense_perf_experiments.zig");
+        if (builtin.os.tag == .linux and root.retained_segments.len != 0 and perf.linuxDefault("ANTFLY_EXPERIMENT_CENTROID_READAHEAD")) {
+            if (root.retained_segments[0].borrowMapping()) |mapping| {
+                const advised = perf.adviseCentroidScan(mapping.bytes, encoded);
+                if (builtin.is_test) SearchIo.noteCentroidAdvice(advised);
+            }
+        }
 
         const shadowed_ids = try experimentalPostingBaseOverrideIdsAlloc(self.alloc, generation);
         var shadowed_ids_owned = true;
@@ -14800,6 +14980,23 @@ pub const HBCIndex = struct {
         return at -| last < wait;
     }
 
+    // A repair on a serving base can exhaust the patch chain and turn a
+    // small maintenance turn into a whole-tree read. Do not start one in
+    // the gap between consecutive queries. Record the first deferral only,
+    // under the builder mutex. New queries cannot move the deadline.
+    fn deferFullForReaders(schedule: *RowCheckpointSchedule, manager: *const resource_manager_mod.ResourceManager, trigger: CheckpointTrigger, generation: u64, wal: u64, depth: usize, at: u64) bool {
+        if ((trigger != .acceleration and trigger != .idle_wal) or
+            depth != managedPostingMaxDeltaSegments or
+            shouldStartExperimentalPostingCheckpoint(wal, depth)) return false;
+        if (!manager.recentReadDemand(at, RowCheckpointSchedule.quiet_ns)) return false;
+        const hold = &schedule.reader_hold;
+        if (hold.until_ns == 0 or hold.generation != generation) {
+            hold.* = .{ .generation = generation, .until_ns = at +| RowCheckpointSchedule.max_reader_hold_ns };
+            std.log.info("dense optional full checkpoint deferred for serving readers trigger={s} depth={} wal_bytes={}", .{ @tagName(trigger), depth, wal });
+        }
+        return at < hold.until_ns;
+    }
+
     fn startPostingCheckpointFor(
         self: *HBCIndex,
         posting_store: *posting_segment_store_mod.Store,
@@ -14916,14 +15113,50 @@ pub const HBCIndex = struct {
             break :choose choice == .bootstrap or choice == .cheaper;
         } else (broad_eligible or (flat_eligible and experiments.enabled("ANTFLY_EXPERIMENT_FLAT_BASE_REWRITE"))) and
             experiments.enabledDefault("ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE", true);
+        const prefix: ?posting_segment_store_mod.RetainedPrefix = plan: {
+            const state = root orelse break :plan null;
+            if (builtin.is_test) if (self.keep_deltas_test) |keep|
+                break :plan posting_segment_store_mod.RetainedPrefix.capture(checkpoint, state.retained_segments, posting_store.root_dir, keep);
+            if (kind_override != null or trigger != .wal or checkpoint.delta_segment_count != managedPostingMaxDeltaSegments or
+                !experiments.enabled("ANTFLY_EXPERIMENT_TIERED_POSTING_DELTAS") or
+                experiments.enabledOverride("ANTFLY_EXPERIMENT_COMPACT_POSTING_DELTAS") != null or
+                compact_obsolete_scans or self.external_vector_projection_build_required or
+                self.generationRepairPending() or self.treeLinkRepairPending() or
+                self.resource_manager == null or self.resource_manager.?.dense_posting_row_deltas or
+                state.row_manifests.count() != 0 or state.vector_directory == null or state.vector_directory.?.entryCount() == 0 or
+                state.retained_segments.len != managedPostingMaxDeltaSegments + 1 or
+                shouldFoldPostingSuffix(state, checkpoint.delta_segment_count, source_wal_bytes)) break :plan null;
+            var sizes: [managedPostingMaxDeltaSegments]u64 = undefined;
+            for (state.retained_segments[1..], &sizes) |segment, *size| size.* = segment.bytes().len;
+            const keep = postingTierPrefix(state.retained_segments[0].bytes().len, &sizes, source_wal_bytes) orelse break :plan null;
+            break :plan posting_segment_store_mod.RetainedPrefix.capture(checkpoint, state.retained_segments, posting_store.root_dir, keep);
+        };
         const kind = kind_override orelse if (broad)
             ExperimentalPostingCheckpointKind.full
         else if (would_append_delta)
             ExperimentalPostingCheckpointKind.delta
-        else if (shouldFoldPostingSuffix(root, checkpoint.delta_segment_count, source_wal_bytes))
+        else if (prefix != null or shouldFoldPostingSuffix(root, checkpoint.delta_segment_count, source_wal_bytes))
             ExperimentalPostingCheckpointKind.compact_deltas
         else
             ExperimentalPostingCheckpointKind.full;
+        // Restrict the experiment to discretionary rewrites of an
+        // already searchable, healthy generation. Use the live WAL,
+        // which can be ahead of the immutable prefix we would capture.
+        if (kind == .full and kind_override == null and
+            (trigger == .acceleration or trigger == .idle_wal) and
+            experiments.enabled("ANTFLY_EXPERIMENT_DEFER_SERVING_REWRITE") and
+            !compact_obsolete_scans and root != null and root.?.vector_directory != null and
+            root.?.vector_directory.?.entryCount() != 0 and
+            !self.external_vector_projection_build_required and
+            !self.generationRepairPending() and !self.treeLinkRepairPending())
+        {
+            if (self.resource_manager) |rm| {
+                if (deferFullForReaders(&self.row_checkpoint_schedule, rm, trigger, source_wal_generation, posting_store.wal_committed_bytes, checkpoint.delta_segment_count, nowNs())) {
+                    source_generation.release();
+                    return false;
+                }
+            }
+        }
         const projection_revision = self.nativeProjectionBuildRevision();
         const scan_only = trigger == .acceleration and kind == .delta and source_wal_bytes == 0;
         // Row debt can mature while the projection revision stays unchanged.
@@ -14980,6 +15213,7 @@ pub const HBCIndex = struct {
             .owner_alloc = self.alloc,
             .bench_arm = self.bench_arm,
             .pacing = .{
+                .prefix = prefix,
                 .compose = if (builtin.is_test) self.compose_checkpoint_test else {},
                 .pause_for_close = if (builtin.is_test) self.pause_checkpoint_for_close_test else {},
                 .pause = .{ .short_writes = kind == .delta and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_WRITE_SLICE") },
@@ -15251,6 +15485,15 @@ pub const HBCIndex = struct {
             self.lifecycle_test.compact_hint_bytes += result.patch_stats.compact_hint_bytes;
             self.lifecycle_test.directory_hint_bytes += result.patch_stats.directory_hint_bytes;
             self.lifecycle_test.window_entries += result.patch_stats.window_entries;
+            // ReleaseFast strips info logs. Emit one compact record at the
+            // publication fence so a configured planner cannot get credit
+            // for an attempted, abandoned or delta-only checkpoint.
+            if (platform.env.getenv("ANTFLY_BENCH_PASSAGE_SCHEDULE") != null) {
+                const published_advice = &result.patch_stats;
+                std.debug.print("passage_publication kind={s} bytes={} page_plan_calls={} page_plan_bytes={} scan_plan_calls={} scan_plan_bytes={} directory_plan_calls={} directory_plan_bytes={}\n", .{
+                    @tagName(build.kind), result.segment_len, published_advice.page_plan_calls, published_advice.page_plan_bytes, published_advice.scan_plan_calls, published_advice.scan_plan_bytes, published_advice.directory_plan_calls, published_advice.directory_plan_bytes,
+                });
+            }
             if (self.lifecycle_test.periods) |periods| periods.record(build.admitted_test_ns.load(.acquire), build.completed_ns);
         }
         // The staged root is retained until build teardown. Report the
@@ -17218,7 +17461,12 @@ pub const HBCIndex = struct {
         const root = experimentalPostingRootState(generation) orelse return error.MissingPostingCheckpoint;
         const base_directory = root.vector_directory orelse return error.MissingPostingCheckpoint;
 
-        var scan: PostingCheckpointScan = .{ .manager = foreground_manager, .pacing = pacing };
+        var scan: PostingCheckpointScan = .{
+            .manager = foreground_manager,
+            .pacing = pacing,
+            .plan_overlay = builtin.os.tag == .linux and pacing != null and
+                @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_OVERLAY_PLAN"),
+        };
         var latest: ExperimentalPostingLatestValues = .empty;
         defer latest.deinit(alloc);
         var deferred_patches: ExperimentalPostingDeferredPatches = .empty;
@@ -17231,6 +17479,7 @@ pub const HBCIndex = struct {
             &scan,
         );
         root.discardDeltaPayloadResidency();
+        if (scan.plan_overlay) std.log.info("dense_flatten_overlay sequence={} calls={} hint_bytes={}", .{ covered_source_sequence, scan.overlay_calls, scan.overlay_bytes });
         const overlay_finished_ns = nowNs();
         const pause_overlay = if (pacing) |worker| worker.waited_ns else 0;
         if (builtin.is_test) if (pacing) |worker| worker.sampleFlattenPhase(0);
@@ -17280,7 +17529,7 @@ pub const HBCIndex = struct {
         var row_lookup = CheckpointRowLookup{ .generation = generation, .latest = &latest, .base = &root.segments[0] };
         const use_lookup = builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_CHECKPOINT_ROW_LOOKUP");
         const row_cursor = try generation.value(0, .row_chunk);
-        const defer_nonroot = row_cursor == null and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES");
+        const defer_nonroot = row_cursor == null and @import("dense_perf_experiments.zig").linuxDefault("ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES");
         var deferred_count: usize = 0;
         if (row_cursor) |cursor|
             try writer.appendValueAt(sink, 0, .row_chunk, covered_source_sequence, cursor);
@@ -17316,7 +17565,7 @@ pub const HBCIndex = struct {
         }
         defer pages.plan.ranges.deinit(alloc);
         const plan_topology = builtin.os.tag == .linux and root.retained_segments.len == root.segments.len and
-            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN");
+            @import("dense_perf_experiments.zig").linuxDefault("ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN");
         var posting_count: u64 = 0;
         var node_id: u64 = 1;
         while (node_id <= metadata.node_count) : (node_id = std.math.add(u64, node_id, 1) catch break) {
@@ -17548,7 +17797,7 @@ pub const HBCIndex = struct {
         scan_pages.scan_inputs = defer_nonroot and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_SCAN_INPUTS");
         const plan_scans = scan_window == null and builtin.os.tag == .linux and pacing != null and (deferred_count != 0 or scan_pages.scan_inputs) and
             root.retained_segments.len == root.segments.len and
-            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN");
+            @import("dense_perf_experiments.zig").linuxDefault("ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN");
         node_id = 1;
         while (node_id <= metadata.node_count) : (node_id = std.math.add(u64, node_id, 1) catch break) {
             var leaf_lease: PostingLeaseSlot = null;
@@ -17720,6 +17969,7 @@ pub const HBCIndex = struct {
         }
         base_reclaimer.reclaimObserved();
         const quantized_finish = try quantized_directory.finish(sink);
+        sink.retainCompletedRange(quantized_finish.offset, quantized_finish.len, foreground_manager, .postings);
         if (test_replica) std.debug.print("checkpoint_replica sequence={} attempts={} hits={} encoded={} hinted={}\n", .{ covered_source_sequence, replica.attempts, replica.hits, replica.encoded, replica.hinted });
         std.log.info("dense checkpoint encoded row reuse sequence={} enabled={} reused_rows={} reused_bytes={} scan_bytes={}", .{
             covered_source_sequence, reuse_rows, reused_rows, reused_bytes, quantized_finish.len,
@@ -17778,7 +18028,7 @@ pub const HBCIndex = struct {
         var rows = ExperimentalVectorRowIterator.init(base_directory, vector_overrides.items);
         defer rows.deinit();
         var directory_plan: ?FlattenDirectoryPlan = if (base_directory.range == null and builtin.os.tag == .linux and
-            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN"))
+            @import("dense_perf_experiments.zig").linuxDefault("ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN"))
             FlattenDirectoryPlan.init(root.segments[0].payloadBytes(), base_directory.data)
         else
             null;
@@ -17798,6 +18048,7 @@ pub const HBCIndex = struct {
         }
         if (directory_plan) |plan| std.log.info("dense_flatten_directory sequence={} calls={} hint_bytes={}", .{ covered_source_sequence, plan.calls, plan.bytes });
         const vector_directory_finish = try directory_writer.finish(&directory_sink);
+        sink.retainCompletedRange(vector_directory_finish.offset, vector_directory_finish.len, foreground_manager, .vector_directory);
         std.log.info(
             "dense vector directory staged format=v2 rows={} leaves={} metadata={} blocks={} bytes={} values={} index={} root={}",
             .{
@@ -17894,6 +18145,8 @@ pub const HBCIndex = struct {
                     .deferred_patches = deferred_count,
                     .page_plan_calls = pages.hints.calls,
                     .page_plan_bytes = pages.hints.bytes,
+                    .overlay_plan_calls = scan.overlay_calls,
+                    .overlay_plan_bytes = scan.overlay_bytes,
                     .directory_plan_calls = if (directory_plan) |p| p.calls else 0,
                     .directory_plan_bytes = if (directory_plan) |p| p.bytes else 0,
                 },
@@ -17954,10 +18207,11 @@ pub const HBCIndex = struct {
             if (reuse_delta_rows) {
                 // Acceleration-only deltas need not contain a logical state
                 // record, so their rows are absent from `latest`.
-                var rows = root.delta_scan_blocks.keyIterator();
-                while (rows.next()) |id| {
+                var rows = root.delta_scan_blocks.iterator();
+                while (rows.next()) |row| {
                     try scan.visit();
-                    try changed.put(alloc, id.*, {});
+                    if (row.value_ptr.segment_index <= scan.retainedDeltas()) continue;
+                    try changed.put(alloc, row.key_ptr.*, {});
                 }
             }
             var payload_checks: u64 = 0;
@@ -18372,6 +18626,10 @@ pub const HBCIndex = struct {
                 if (if (posting_rows.isManifest(value_bytes)) null else experimentalPostingSegmentPatchKind(record_kind)) |patch_kind| {
                     const lookup_start = nowNs();
                     const patch = encode: {
+                        // An all-delta fold can diff against the original base.
+                        // With a retained prefix the base may be shadowed, so
+                        // emit the complete resolved value instead.
+                        if (scan.retainedDeltas() != 0) break :encode null;
                         if (builtin.is_test) if (pacing) |worker| if (worker.fixture_wal) |wal| {
                             // Only skip the optional diff. The pinned value is
                             // authoritative even when a later mutation exists.
@@ -18784,6 +19042,7 @@ pub const HBCIndex = struct {
                 }
             }
             const quantized_finish = try quantized.finish(sink);
+            sink.retainCompletedRange(quantized_finish.offset, quantized_finish.len, self.resource_manager, .postings);
             try writer.appendWrittenValueAt(sink, 0, .quantized_directory, sequence, quantized_finish.offset, quantized_finish.len, quantized_finish.outer_checksum);
         }
 
@@ -18819,6 +19078,7 @@ pub const HBCIndex = struct {
             }
         }
         const directory_finish = try directory.finish(sink);
+        sink.retainCompletedRange(directory_finish.offset, directory_finish.len, self.resource_manager, .vector_directory);
         try writer.appendWrittenValueAt(sink, 0, .vector_directory, sequence, directory_finish.offset, directory_finish.len, directory_finish.outer_checksum);
         const finish = try writer.finishChecked(sink, PostingFinishControl{
             .callback = check,
@@ -19191,10 +19451,15 @@ pub const HBCIndex = struct {
             null;
         const posting_policy = PostingReadPolicy.current();
         if (opened.segments[0].isMapped()) {
-            if (vector_directory) |*directory| directory.mapped_checksum_reads = true;
+            if (vector_directory) |*directory| {
+                directory.mapped_checksum_reads = true;
+                directory.compact_metadata_reads = builtin.os.tag == .linux and
+                    @import("dense_perf_experiments.zig").linuxDefault("ANTFLY_EXPERIMENT_COMPACT_METADATA_READS");
+            }
             if (quantized_directory) |*directory| {
                 posting_policy.configure(directory, true);
-                if (builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_EXPERIMENT_ORDERED_POSTING_READS", true)) {
+                const ordered = @import("dense_perf_experiments.zig").enabledOverride("ANTFLY_EXPERIMENT_ORDERED_POSTING_READS");
+                if (posting_policy.useOrderedBase(builtin.os.tag == .linux, ordered)) {
                     // Only reserve claims for mappings that support positional reads.
                     // Optional acceleration must never fail generation open.
                     if (opened.segments[0].borrowMapping()) |mapping| {
@@ -25372,10 +25637,24 @@ pub const HBCIndex = struct {
         return self.loadPlannedLeafScanView(txn, node_id, handle, false);
     }
 
+    fn selectedMapping(root: *ExperimentalPostingReadState, directory: *vectorindex_quantized_directory.VerifiedReader, node_id: u64) ?@import("../segment_source.zig").MappedArtifact {
+        if (root.retained_segments.len == 0) return null;
+        if (builtin.is_test) {
+            if (root.quantized_directory == null or &root.quantized_directory.? != directory) {
+                const block = root.delta_scan_blocks.getPtr(node_id) orelse return null;
+                if (&block.directory != directory or block.segment_index >= root.retained_segments.len) return null;
+                return root.retained_segments[block.segment_index].borrowMapping();
+            }
+        }
+        return root.retained_segments[0].borrowMapping();
+    }
+
     pub fn loadPlannedLeafScanView(self: *HBCIndex, txn: anytype, node_id: u64, handle: vectorindex_search_types.NativeLeafScanHandle, refill_checked: bool) !?vectorindex_hbc_runtime.NativeLeafScanView {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.Corrupted;
         if (handle.generation != @as(*const anyopaque, generation)) return error.StalePublishedSnapshot;
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
+        const lookup = @import("benchmark_device_io.zig").SearchIo.beginLookup(directory.reader.posting_count == 1);
+        defer if (lookup) |sample| sample.finish();
         var lease: vectorindex_hbc_runtime.NativeLeafLease = .{};
         errdefer lease.release();
         var reused = true;
@@ -25387,6 +25666,20 @@ pub const HBCIndex = struct {
             reused = false;
             var permit = try resource_manager_mod.StorageIo.acquireFor(self.resource_manager, resource_manager_mod.StorageIo.current, self.runtimeIo());
             defer permit.release();
+            var selected = directory.selected_reads and !refill_checked and directory.pending.len != 0;
+            if (comptime @TypeOf(txn) == *vectorindex_store.NamespaceReadTxn) {
+                if (selected and directory.adaptive_reads)
+                    selected = vectorindex_quantized_directory.VerifiedReader.clusteredSelection(&txn.posting_density, handle.entry_index);
+            }
+            if (selected) {
+                const root = experimentalPostingRootState(generation) orelse return error.Corrupted;
+                if (selectedMapping(root, directory, node_id)) |mapping| {
+                    const bytes = try directory.readSelected(self.alloc, handle.entry_index, mapping, self.runtimeIo());
+                    if (lookup) |sample| sample.recordRead(bytes);
+                    if (builtin.is_test and bytes != 0 and platform.env.getenvBool("ANTFLY_BENCH_MAINTENANCE_IO"))
+                        std.debug.print("passage_selected_read bytes={d}\n", .{bytes});
+                }
+            }
             const probe = RefillProbe.init(txn, directory.sample_refill, false);
             var hint = if (!refill_checked and probe.sample()) directory.adviseEvicted(handle.entry_index) else @as(vectorindex_quantized_directory.ReadHint, .{});
             if (hint.bytes != 0) probe.miss();
@@ -25398,6 +25691,8 @@ pub const HBCIndex = struct {
         var view = try self.nativeLeafScanView(raw);
         view.lease = lease;
         view.directory_reused = reused;
+        if (builtin.is_test) if (lookup) |sample|
+            sample.recordView(view.quantized.rabit.getCount(), reused);
         if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
             if (@import("antfly_vectorindex").hbc_index.refinement_trace_ordinal != null) {
                 const set = &view.quantized.rabit;
@@ -26969,6 +27264,11 @@ pub const HBCIndex = struct {
         return experimentalPostingGenerationFromTxn(txn);
     }
 
+    pub fn benchmarkPostingWindow() usize {
+        if (comptime !builtin.is_test or builtin.os.tag != .linux) return 0;
+        return if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_WINDOW_POSTING_READS")) 256 else 0;
+    }
+
     /// Called only after exact selected-byte admission, while the transaction
     /// pins both the selected handles and their immutable backing mapping.
     /// Read-only frontiers keep the original advice path. Mutable search
@@ -26978,10 +27278,16 @@ pub const HBCIndex = struct {
         const writable = !@typeInfo(@TypeOf(frontier)).pointer.attrs.@"const";
         const probes: if (writable) []Probe else []const Probe = frontier;
         if (builtin.os.tag != .linux or !lease.ordered_flat_reads) return;
+        const SearchIo = @import("benchmark_device_io.zig").SearchIo;
+        const prior_phase = SearchIo.enter(.ordered_postings);
+        defer SearchIo.restore(prior_phase);
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.PostingWalMutationStoreUnavailable;
         if (lease.deferred_flat_bandwidth or lease.generation_identity != generation) return error.StalePublishedSnapshot;
         const root = experimentalPostingRootState(generation) orelse return;
         const dir = if (root.quantized_directory) |*q| q else return;
+        if (root.posting_policy.physical_spans and probes.len >= 16) {
+            return self.primeSelectedSpans(lease, generation, root, dir, probes, req);
+        }
         const count = dir.pending.len;
         if (root.retained_segments.len == 0 or
             !vectorindex_quantized_directory.VerifiedReader.acceptsFlatPlan(count, probes.len, dir.refill_evicted)) return;
@@ -27040,10 +27346,96 @@ pub const HBCIndex = struct {
                 try s.artifact.readAllAt(out, s.start + offset);
             }
         };
-        const span = @import("dense_perf_experiments.zig").orderedPostingSpan();
+        const maximum = @import("dense_perf_experiments.zig").orderedPostingSpan();
+        const span = if (dir.adaptive_reads)
+            vectorindex_quantized_directory.VerifiedReader.selectedSpan(maximum, count, selected.?.count())
+        else
+            maximum;
         const source = Source{ .artifact = mapping, .start = base - origin, .request = &req, .manager = self.resource_manager, .io = self.runtimeIo() };
         const ordered = try self.readPostingExtents(lease, dir, &selected.?, req, source, span);
         if (builtin.is_test) std.debug.print("passage_ordered_reads calls={d} bytes={d} span={d}\n", .{ ordered.calls, ordered.bytes, span });
+    }
+
+    /// Prime the file cache only. Ordinary getAt still verifies each entry
+    /// and scoring still consumes the original handles in original order.
+    /// A singleton belongs to its own directory, even if the same logical
+    /// posting also exists in the base. Never resolve by pathname or by ID
+    /// alone. A missing mapping or optional reservation is a normal miss.
+    fn primeSelectedSpans(
+        self: *HBCIndex,
+        lease: *SearchAdmissionLease,
+        generation: *ExperimentalPostingReadGeneration,
+        root: *ExperimentalPostingReadState,
+        base: *vectorindex_quantized_directory.VerifiedReader,
+        probes: []const vectorindex_search_types.FlatCentroidProbe,
+        req: SearchRequest,
+    ) !void {
+        const manager = self.resource_manager orelse return;
+        if (root.retained_segments.len != root.segments.len or probes.len > PostingPagePlan.max_ranges) return;
+        // The physical planner never bypasses an active scan window.
+        if (lease.scan_credit_bytes < lease.selected_scan_bytes) return;
+        var plan = PostingPagePlan{ .worker_alloc = self.alloc };
+        var credit: ?resource_manager_mod.Reservation = null;
+        defer if (credit) |*c| c.release();
+        defer plan.ranges.deinit(self.alloc);
+        for (probes, 0..) |probe, i| {
+            if (i % 64 == 0) try vectorindex_search_types.checkCancelled(req);
+            const handle = probe.native_scan_handle orelse continue;
+            if (handle.generation != @as(*const anyopaque, generation)) continue;
+            const dir: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
+            const segment: usize = if (dir == base) 0 else blk: {
+                const block = root.delta_scan_blocks.getPtr(probe.posting_id) orelse continue;
+                if (&block.directory != dir) continue;
+                break :blk block.segment_index;
+            };
+            if (segment >= root.segments.len or !dir.canGroupColdEntry(handle.entry_index)) continue;
+            const loc = dir.entryLocation(probe.posting_id) orelse continue;
+            const payload = root.segments[segment].payloadBytes();
+            const origin = @intFromPtr(dir.reader.data.ptr) -% @intFromPtr(payload.ptr);
+            if (origin > payload.len or dir.reader.data.len > payload.len - origin or loc.offset > dir.reader.data.len) continue;
+            const offset = origin + @as(usize, @intCast(loc.offset));
+            if (loc.len == 0 or loc.len > payload.len - offset or loc.len + offset % std.heap.pageSize() > PostingPagePlan.max_span) continue;
+            if (credit == null) {
+                credit = manager.tryReserveOptional(.dense_search_working_set, PostingPagePlan.max_span + probes.len * @sizeOf(PostingPagePlan.Range)) orelse return;
+                plan.ranges.ensureTotalCapacityPrecise(self.alloc, probes.len) catch return;
+            }
+            plan.add(root, segment, offset, loc.len) catch return;
+        }
+        if (plan.ranges.items.len < 2) return;
+        const gap_kib: usize = if (builtin.is_test) @intCast(@min(128, platform.env.getenvU64("ANTFLY_BENCH_POSTING_SPAN_GAP_KIB") orelse 64)) else 64;
+        const spans = plan.joinNearby(gap_kib * 1024);
+        const scratch = self.alloc.alloc(u8, PostingPagePlan.max_span) catch return;
+        defer self.alloc.free(scratch);
+        var calls: usize = 0;
+        var bytes: usize = 0;
+        for (spans) |span| {
+            try vectorindex_search_types.checkCancelled(req);
+            const mapped = root.retained_segments[span.segment].borrowMapping() orelse continue;
+            if (mapped.try_read_into == null or mapped.bytes.ptr != root.segments[span.segment].payloadBytes().ptr or span.end > mapped.bytes.len) continue;
+            const data = mapped.bytes[span.start..span.end];
+            const prefix = PatchReadWindow.warmPrefix(data, 0);
+            if (prefix == data.len) continue;
+            if (manager.dense_timed_scan_rotation and manager.dense_search_queued_queries.load(.acquire) != 0 and
+                lease.scan_slice_start_ns != 0 and elapsedSince(lease.scan_slice_start_ns) >= std.time.ns_per_ms)
+            {
+                try self.reserveSelectedScanBandwidth(lease, lease.scan_credit_bytes, req);
+                lease.timed_scan_yields +|= 1;
+            }
+            var slot = try resource_manager_mod.StorageIo.acquireFor(manager, resource_manager_mod.StorageIo.current, self.runtimeIo());
+            defer slot.release();
+            try vectorindex_search_types.checkCancelled(req);
+            // Gaps can contain unrelated data. A failed hint cannot stand
+            // in for a checked lookup of any selected entry.
+            const issued = mapped.tryReadAllAt(scratch[0 .. data.len - prefix], span.start + prefix) catch |err| switch (err) {
+                error.Canceled, error.Cancelled => return err,
+                else => return,
+            };
+            if (issued) {
+                calls += 1;
+                bytes += data.len - prefix;
+            }
+        }
+        if (builtin.is_test) std.debug.print("passage_ordered_reads calls={d} bytes={d} span={d}\n", .{ calls, bytes, PostingPagePlan.max_span });
     }
 
     fn readPostingExtents(
@@ -27137,6 +27529,11 @@ pub const HBCIndex = struct {
         req: SearchRequest,
     ) !void {
         if (!lease.deferred_flat_bandwidth) return;
+        // Sample once per frontier. Per-leaf cgroup polling would dominate
+        // warm requests and distort the scan being measured.
+        const SearchIo = @import("benchmark_device_io.zig").SearchIo;
+        const prior_phase = SearchIo.enter(.scan_admission);
+        defer SearchIo.restore(prior_phase);
         const generation = experimentalPostingGenerationFromTxn(txn) orelse
             return error.PostingWalMutationStoreUnavailable;
         if (lease.generation_identity != generation) return error.StalePublishedSnapshot;
@@ -27166,7 +27563,7 @@ pub const HBCIndex = struct {
         try self.reserveSelectedScanBandwidth(lease, self.scanWindowCharge(lease, req, selected_bytes), req);
         if (builtin.os.tag == .linux) {
             if (experimentalPostingRootState(generation)) |root| {
-                if (root.quantized_directory) |*dir| lease.ordered_flat_reads = dir.pending.len != 0;
+                if (root.quantized_directory) |*dir| lease.ordered_flat_reads = dir.pending.len != 0 or root.posting_policy.physical_spans;
             }
         }
         lease.deferred_flat_bandwidth = false;
@@ -34464,6 +34861,34 @@ test "posting WAL restart replays repeated base and quantized patches across com
     try std.testing.expectEqual(@as(u64, 0), state.patch_cache_accounting.current());
 }
 
+test "partitioned posting WAL recovery keeps gap coalescing exclusive to search" {
+    const page = std.heap.pageSize();
+    const Span = PostingPagePlan.Range;
+    var plan: PostingPagePlan = .{};
+    defer plan.ranges.deinit(std.testing.allocator);
+    try plan.ranges.appendSlice(std.testing.allocator, &[_]Span{
+        .{ .segment = 1, .start = 0, .end = 2 * page },
+        .{ .segment = 0, .start = 6 * page, .end = 10 * page },
+        .{ .segment = 0, .start = 12 * page, .end = 14 * page },
+        .{ .segment = 0, .start = 0, .end = 4 * page },
+        .{ .segment = 0, .start = 0, .end = 4 * page },
+        .{ .segment = 0, .start = 4 * page, .end = 5 * page },
+    });
+    try std.testing.expectEqual(@as(usize, 4), plan.coalesce().len);
+    plan.ranges.items.len = 4;
+    const spans = plan.joinNearby(2 * page);
+    try std.testing.expectEqual(@as(usize, 3), spans.len);
+    try std.testing.expectEqual(@as(usize, 10 * page), spans[0].end);
+    try std.testing.expectEqual(@as(usize, 12 * page), spans[1].start);
+    try std.testing.expectEqual(@as(u32, 1), spans[2].segment);
+    plan.ranges.clearRetainingCapacity();
+    try plan.ranges.appendSlice(std.testing.allocator, &[_]Span{
+        .{ .segment = 0, .start = 0, .end = PostingPagePlan.max_span },
+        .{ .segment = 0, .start = PostingPagePlan.max_span, .end = PostingPagePlan.max_span + page },
+    });
+    try std.testing.expectEqual(@as(usize, 2), plan.joinNearby(page).len);
+}
+
 test "partitioned posting WAL recovery plans only first-touch dependencies and contiguous pages" {
     const alloc = std.testing.allocator;
     const base = try buildTestExperimentalPostingSegment(alloc, 1, .base, 1, &.{1});
@@ -36176,6 +36601,28 @@ test "immutable posting delta embeds exact centroid replacements and checkpoint 
     try reopened.loadDeltaScanBlocks(metadata.dims, metadata.metric);
     try std.testing.expect(!reopened.delta_scan_blocks.getPtr(id).?.directory.mapped_checksum_reads);
     {
+        // A singleton ordinal is relative to the delta's mapping, even
+        // when the base has an entry at that same ordinal. A cloned reader
+        // does not own this handle and must not select either mapping.
+        const delta_dir = &reopened.delta_scan_blocks.getPtr(id).?.directory;
+        try std.testing.expect(HBCIndex.selectedMapping(reopened, delta_dir, id) == null);
+        var other = try delta_dir.reopenPinned(alloc);
+        defer other.deinit();
+        var base_page: [1]u8 align(std.heap.page_size_min) = .{0};
+        var delta_page: [1]u8 align(std.heap.page_size_min) = .{1};
+        const original = reopened.retained_segments;
+        var mapped = [_]posting_segment_store_mod.RetainedSegment{
+            .{ .mapped = .{ .bytes = &base_page } },
+            .{ .mapped = .{ .bytes = &delta_page } },
+        };
+        reopened.retained_segments = &mapped;
+        defer reopened.retained_segments = original;
+        const actual = HBCIndex.selectedMapping(reopened, delta_dir, id) orelse return error.MissingDeltaScan;
+        try std.testing.expect(actual.bytes.ptr == delta_page[0..].ptr);
+        try std.testing.expect(HBCIndex.selectedMapping(reopened, delta_dir, id + 1) == null);
+        try std.testing.expect(HBCIndex.selectedMapping(reopened, &other, id) == null);
+    }
+    {
         // Simulate inaccessible cold directory bytes after validation. The
         // control reads both charges from the original compact on-disk index.
         const singleton = &reopened.delta_scan_blocks.getPtr(id).?.directory;
@@ -36478,6 +36925,9 @@ fn testNativeSubgroupLifecycleMode(directory_mode: HBCConfig.CentroidDirectoryMo
         try std.testing.expect(ann.profile.subgroup_leaves_scored > 0);
         try std.testing.expect(ann.profile.subgroup_vectors_skipped > 0);
         if (idx.nativeCertifiedSubgroupsEnabled()) {
+            try std.testing.expectEqual(@as(u8, 4), idx.config.quantization_bits);
+            try std.testing.expect(ann.profile.ex_refined_vectors > 0);
+            try std.testing.expect(ann.profile.reranked_vectors >= 10);
             try std.testing.expect(ann.profile.traversal_bound_resolutions > 0);
             try std.testing.expect(ann.profile.traversal_bound_stops > 0);
             // Certificates, unlike hints, must preserve ordering and public
@@ -37176,6 +37626,11 @@ fn testCheckpointDuringCapture(commit: bool) !void {
 }
 
 test "native suffix checkpoint preserves pinned readers tombstones and a concurrent WAL tail across restart" {
+    try exerciseSuffixCheckpoint(0);
+    try exerciseSuffixCheckpoint(4);
+}
+
+fn exerciseSuffixCheckpoint(keep: u8) !void {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
     const alloc = allocator_state.allocator();
@@ -37313,7 +37768,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         try Fixture.checkpoint(&idx, .full);
         try std.testing.expect(idx.nativePostingBaseHasVectors());
         const fold_override = @import("dense_perf_experiments.zig").enabledOverride("ANTFLY_EXPERIMENT_COMPACT_POSTING_DELTAS");
-        const expect_fold = fold_override orelse true;
+        const expect_fold = keep != 0 or (fold_override orelse true);
         {
             // Simulate eight small physical updates at one applied sequence.
             const original = idx.retainCurrentExperimentalPostingReadGeneration().?;
@@ -37324,6 +37779,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
                 var txn = try idx.beginWriteTxn();
                 defer txn.abort();
                 try idx.putMetadata(&txn, 1, if (i % 2 == 0) "first" else "latest");
+                if (keep != 0 and i == 1) try idx.putMetadata(&txn, 2, "prefix-only");
                 try idx.finishWriteTxn(&txn);
                 try idx.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
                 try Fixture.checkpoint(&idx, .delta);
@@ -37336,7 +37792,26 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
             // delta files put the combined input over the limit.
             const wal_budget = root.retained_segments[0].len() / 8;
             try std.testing.expectEqual(fold_override orelse false, shouldFoldPostingSuffix(root, managedPostingMaxDeltaSegments, wal_budget));
+            if (keep != 0) {
+                idx.keep_deltas_test = keep;
+                const store = &idx.experimental_posting_write_store.?;
+                const current = store.checkpoint.?;
+                var stale = posting_segment_store_mod.RetainedPrefix.capture(current, root.retained_segments, store.root_dir, keep) orelse return error.MissingTier;
+                // Even a change in a segment selected for retirement invalidates
+                // the prepared output. Reject before changing any WAL or file.
+                stale.source[current.delta_segment_count].checksum ^= 1;
+                const next = current.latestSegmentGeneration() + 1;
+                const receipt: posting_segment_store_mod.StagedCheckpointSegment = .{
+                    .generation = next,
+                    .bytes = 1,
+                    .checksum = 0,
+                    .admission_checksum = 0,
+                    .prefix = stale,
+                };
+                try std.testing.expectError(error.InvalidStagedPostingSegment, store.prepareStagedReceiptPreservingWalTail(next, 2, 0, receipt, .compact_deltas));
+            }
             try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, null));
+            idx.keep_deltas_test = null;
             const build = idx.experimental_posting_checkpoint_build.?;
             try std.testing.expectEqual(if (expect_fold) ExperimentalPostingCheckpointKind.compact_deltas else .full, build.kind);
             build.awaitCompletion();
@@ -37345,8 +37820,17 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
             const installed = idx.retainCurrentExperimentalPostingReadGeneration().?;
             defer installed.release();
             try std.testing.expectEqual(expect_fold, base_bytes == experimentalPostingRootState(installed).?.retained_segments[0].bytes().ptr);
-            try std.testing.expectEqual(@as(usize, @intFromBool(expect_fold)), idx.experimental_posting_write_store.?.deltaSegmentCount());
+            try std.testing.expectEqual(@as(usize, @intFromBool(expect_fold)) + keep, idx.experimental_posting_write_store.?.deltaSegmentCount());
+            const retained = experimentalPostingRootState(installed).?.retained_segments;
+            var sum: u64 = 0;
+            for (retained, 0..) |segment, i| {
+                sum += segment.bytes().len;
+                if (i < @as(usize, keep) + 1 and expect_fold)
+                    try std.testing.expectEqual(root.retained_segments[i].bytes().ptr, segment.bytes().ptr);
+            }
+            try std.testing.expectEqual(sum, idx.experimental_posting_write_store.?.segment_bytes);
             try std.testing.expectEqualStrings("latest", (try installed.value(1, .vector_metadata)).?);
+            if (keep != 0) try std.testing.expectEqualStrings("prefix-only", (try installed.value(2, .vector_metadata)).?);
             try std.testing.expectEqualStrings("document", (try original.value(1, .vector_metadata)).?);
         }
 
@@ -37359,7 +37843,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         try Fixture.insert(&idx, 4);
         try idx.persistExperimentalPostingSidecarAtAppliedSequence(4, .{});
         try Fixture.checkpoint(&idx, .delta);
-        try std.testing.expectEqual(@as(usize, if (expect_fold) 3 else 2), idx.experimental_posting_write_store.?.deltaSegmentCount());
+        try std.testing.expectEqual(@as(usize, if (expect_fold) 3 else 2) + keep, idx.experimental_posting_write_store.?.deltaSegmentCount());
 
         // Give the fold real WAL debt. A scan-only build cannot free WAL
         // capacity and must not enter the replay handoff lane.
@@ -37376,7 +37860,11 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         const before = idx.retainCurrentExperimentalPostingReadGeneration().?;
         defer before.release();
         const retained_base = experimentalPostingRootState(before).?.retained_segments[0].bytes().ptr;
+        // The retained prefix still contains vector 1. Its tombstone must
+        // survive a second suffix fold and an independently appended tail.
+        if (keep != 0) idx.keep_deltas_test = keep;
         try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, .compact_deltas));
+        idx.keep_deltas_test = null;
         // Deterministic handoff gate: the source commit below must not race
         // publication and accidentally skip the staged-reader/rebase checks.
         idx.experimental_posting_checkpoint_build.?.awaitCompletion();
@@ -37472,7 +37960,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
             manager.dense_checkpoint_yield = false;
             manager.dense_checkpoint_during_capture = false;
         }
-        try std.testing.expectEqual(@as(usize, 1), idx.experimental_posting_write_store.?.deltaSegmentCount());
+        try std.testing.expectEqual(@as(usize, 1) + keep, idx.experimental_posting_write_store.?.deltaSegmentCount());
         try std.testing.expectEqual(@as(u64, 4), idx.experimental_posting_write_store.?.checkpoint.?.covered_source_sequence);
         try std.testing.expect(idx.experimental_posting_write_store.?.wal_committed_bytes > 0);
         const after = idx.retainCurrentExperimentalPostingReadGeneration().?;
@@ -37570,6 +38058,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
     defer txn.abort();
     try std.testing.expect((try reopened.getMetadataInTxn(&txn, 1)) == null);
     try std.testing.expectEqualStrings("document", (try reopened.getMetadataInTxn(&txn, 5)).?);
+    if (keep != 0) try std.testing.expectEqualStrings("prefix-only", (try reopened.getMetadataInTxn(&txn, 2)).?);
 
     // Hold a prepared fold in the slot until the stable-tip owner requests a
     // full checkpoint. The join must finish with a flat, readable generation.
@@ -38103,6 +38592,39 @@ test "checkpoint patch window coalesces a late obsolete threshold crossing once"
     try std.testing.expect(!schedule.deferRewriteLocked(54, prefix, .obsolete, crossed + 62 * sec));
 }
 
+test "checkpoint patch window waits for a real query gap before optional full scan repair" {
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    const deferFull = HBCIndex.deferFullForReaders;
+    const wal = managedPostingFullCheckpointWalBytes - 1;
+    const depth = managedPostingMaxDeltaSegments;
+    const quiet = RowCheckpointSchedule.quiet_ns;
+    var schedule: RowCheckpointSchedule = .{};
+    try std.testing.expect(!deferFull(&schedule, &manager, .acceleration, 1, wal, depth, nowNs()));
+    manager.beginForegroundQuery();
+    const start = nowNs();
+    const deadline = start + RowCheckpointSchedule.max_reader_hold_ns;
+    try std.testing.expect(!deferFull(&schedule, &manager, .acceleration, 1, wal, depth - 1, start));
+    try std.testing.expect(!deferFull(&schedule, &manager, .idle_wal, 1, wal + 1, depth, start));
+    try std.testing.expectEqual(0, schedule.reader_hold.until_ns);
+    try std.testing.expect(deferFull(&schedule, &manager, .acceleration, 1, wal, depth, start));
+    manager.finishForegroundQuery();
+    const after = nowNs();
+    try std.testing.expect(deferFull(&schedule, &manager, .idle_wal, 1, wal, depth, after + quiet / 2));
+    try std.testing.expect(!deferFull(&schedule, &manager, .acceleration, 1, wal, depth, after + quiet));
+
+    manager.beginForegroundQuery();
+    defer manager.finishForegroundQuery();
+    for (std.meta.tags(HBCIndex.CheckpointTrigger)) |trigger| {
+        const optional = trigger == .acceleration or trigger == .idle_wal;
+        try std.testing.expectEqual(optional, deferFull(&schedule, &manager, trigger, 1, wal, depth, deadline - 1));
+        try std.testing.expect(!deferFull(&schedule, &manager, trigger, 1, wal + 1, depth, deadline - 1));
+        try std.testing.expect(!deferFull(&schedule, &manager, trigger, 1, wal, depth, deadline));
+    }
+    try std.testing.expectEqual(deadline, schedule.reader_hold.until_ns);
+    try std.testing.expect(deferFull(&schedule, &manager, .acceleration, 2, wal, depth, deadline + 1));
+}
+
 test "checkpoint patch window defers only optional wide seals between source batches" {
     const sec = std.time.ns_per_s;
     const wal = managedPostingIdleCheckpointWalBytes;
@@ -38223,8 +38745,9 @@ test "independent maintenance stops before another cold compaction value between
     const alloc = std.testing.allocator;
     const bytes = try buildTestExperimentalPostingSegment(alloc, 41, .base, 1, "base");
     defer alloc.free(bytes);
-    var reader = try vectorindex_posting_segment.VerifiedReader.init(alloc, bytes);
-    defer reader.deinit();
+    const state = try createTestExperimentalPostingReadState(alloc, &.{bytes});
+    const root = try ExperimentalPostingReadGeneration.createRoot(alloc, state);
+    defer root.release();
     const key = experimentalPostingValueKey(41, .base);
     var latest: ExperimentalPostingLatestValues = .empty;
     defer latest.deinit(alloc);
@@ -38233,16 +38756,16 @@ test "independent maintenance stops before another cold compaction value between
     var manager = resource_manager_mod.ResourceManager.init(.{});
     defer manager.deinit(alloc);
     var worker: PostingCheckpointPacing = .{ .forced = .init(true) };
-    var scan: PostingCheckpointScan = .{ .manager = &manager, .pacing = &worker, .visited = 1 };
+    var scan: PostingCheckpointScan = .{ .manager = &manager, .pacing = &worker, .visited = 1, .plan_overlay = true };
     for ([_]*std.atomic.Value(bool){ &worker.stop, &manager.physical_maintenance_stopping }) |flag| {
         flag.store(true, .release);
         defer flag.store(false, .release);
-        try std.testing.expectError(error.Canceled, PendingPostingRead.resolve(&batch, &reader, &latest, &scan));
+        try std.testing.expectError(error.Canceled, PendingPostingRead.resolve(&batch, state, 0, &latest, &scan));
         const finish: PostingFinishControl = .{ .manager = &manager, .pacing = &worker };
         try std.testing.expectError(error.Canceled, finish.check());
         try std.testing.expect(latest.get(key).? == null);
     }
-    try PendingPostingRead.resolve(&batch, &reader, &latest, &scan);
+    try PendingPostingRead.resolve(&batch, state, 0, &latest, &scan);
     try std.testing.expectEqualStrings("base", latest.get(key).?.?);
 }
 
@@ -39125,6 +39648,26 @@ test "native posting initial acceleration is distinct from later consolidation" 
     }
     try std.testing.expect(!idx.servingCheckpointDue());
     try std.testing.expect(!try idx.advanceServingCheckpoint());
+    if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_SERVING_REWRITE") and
+        !@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_COMPACT_POSTING_DELTAS"))
+    {
+        // Model a full patch chain on the serving base. No worker or
+        // capture owns it. Deferral must happen before sealing the WAL.
+        const store = &idx.experimental_posting_write_store.?;
+        const prior_depth = store.checkpoint.?.delta_segment_count;
+        const wal = store.wal_generation;
+        const committed = store.wal_committed_bytes;
+        store.checkpoint.?.delta_segment_count = managedPostingMaxDeltaSegments;
+        defer store.checkpoint.?.delta_segment_count = prior_depth;
+        defer idx.row_checkpoint_schedule.reader_hold = .{};
+        manager.beginForegroundQuery();
+        defer manager.finishForegroundQuery();
+        try std.testing.expect(!try idx.requestNativePostingAcceleration());
+        try std.testing.expect(idx.row_checkpoint_schedule.reader_hold.until_ns != 0);
+        try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
+        try std.testing.expectEqual(wal, store.wal_generation);
+        try std.testing.expectEqual(committed, store.wal_committed_bytes);
+    }
     {
         // Exercise the real admission path at a broad WAL boundary.
         // No worker owns this generation. Restore the synthetic accounting
@@ -49371,7 +49914,11 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
         }
 
         pub fn publish(idx: *HBCIndex, layout: Layout, through: usize, collapse: bool) !fixture.CheckpointCost {
-            if (collapse and idx.experimental_posting_write_store.?.deltaSegmentCount() != 3) return error.MissingDeltaChain;
+            const tier = collapse and platform.env.getenvBool("ANTFLY_BENCH_TIER_BOUNDARY");
+            if (collapse and idx.experimental_posting_write_store.?.deltaSegmentCount() != @as(usize, if (tier) 8 else 3)) return error.MissingDeltaChain;
+            const partial = tier and platform.env.getenvBool("ANTFLY_BENCH_FORCE_TIER");
+            if (partial) idx.keep_deltas_test = 4;
+            defer idx.keep_deltas_test = null;
             const kind: ExperimentalPostingCheckpointKind = if (layout == .full) .full else .delta;
             const cold_chain = layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN");
             const transition = layout == .rows and platform.env.getenvBool("ANTFLY_BENCH_ROW_TRANSITION") and idx.experimental_posting_write_store.?.deltaSegmentCount() == 3;
@@ -49392,9 +49939,11 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             else
                 null;
             const started = nowNs();
-            const trigger: HBCIndex.CheckpointTrigger = if (layout == .rows) .wal else .explicit;
-            if (!try idx.startPostingCheckpointFor(&idx.experimental_posting_write_store.?, kind, trigger)) return error.BuildNotStarted;
+            const trigger: HBCIndex.CheckpointTrigger = if (layout == .rows or tier) .wal else .explicit;
+            if (!try idx.startPostingCheckpointFor(&idx.experimental_posting_write_store.?, if (tier) null else kind, trigger)) return error.BuildNotStarted;
             const build = idx.experimental_posting_checkpoint_build.?;
+            const retained = if (build.pacing.prefix) |p| p.count else 0;
+            const folded = build.kind == .compact_deltas;
             build.awaitCompletion();
             if (build.build_error) |err| return err;
             const prepared = nowNs();
@@ -49429,7 +49978,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 const last_io = try device_io.Device.sample() orelse return error.MissingBenchmarkDevice;
                 const delta = try last_io.difference(first);
                 if (!cold_suffix and (delta.reads == 0 or delta.bytes == 0)) return error.MissingColdBaseReads;
-                if (collapse) {
+                if (collapse and !tier) {
                     var prior = first;
                     for (phase_io ++ [_]?device_io.Device{last_io}, [_][]const u8{ "overlay", "topology", "scans", "directory", "seal_readers_publish" }) |sample, name| {
                         const boundary = sample orelse return error.MissingPhaseCounter;
@@ -49537,7 +50086,14 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                     through, result.scan_build.pending_checked, patches.member_hints, result.scan_build.discovery_ns, patches.scan_padding_bytes, platform.env.getenvBool("ANTFLY_BENCH_TIGHT_SCAN_EDGES"),
                 });
             }
-            if (collapse) {
+            if (tier) {
+                if (partial and retained != 4) return error.IncompleteFold;
+                if (segments.len != 1 + @as(usize, @intFromBool(folded)) + retained) return error.IncompleteFold;
+                var retained_bytes: u64 = 0;
+                for (gen.root.?.retained_segments) |segment| retained_bytes += segment.bytes().len;
+                if (retained_bytes != idx.experimental_posting_write_store.?.segment_bytes) return error.BadSegmentAccounting;
+                std.debug.print("checkpoint_tier through={} kept={} depth={} retained_bytes={} wal={} written={} build_ns={} publish_ns={}\n", .{ through, retained, segments.len - 1, retained_bytes, wal, result.segment_len, prepared - started, installed - prepared });
+            } else if (collapse) {
                 if (segments.len != 1) return error.IncompleteFlatten;
                 if (platform.env.getenvBool("ANTFLY_BENCH_FLATTEN_HASH")) {
                     const bytes_on_disk = gen.root.?.retained_segments[0].bytes();
@@ -49546,7 +50102,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                     std.crypto.hash.sha2.Sha256.hash(bytes_on_disk, &hash, .{});
                     std.debug.print("checkpoint_flatten_hash through={} bytes={} sha256={s}\n", .{ through, bytes_on_disk.len, std.fmt.bytesToHex(hash, .lower) });
                 }
-                std.debug.print("checkpoint_flatten_advice through={} topology_calls={} topology_bytes={} directory_calls={} directory_bytes={}\n", .{ through, patches.page_plan_calls, patches.page_plan_bytes, patches.directory_plan_calls, patches.directory_plan_bytes });
+                std.debug.print("checkpoint_flatten_advice through={} topology_calls={} topology_bytes={} directory_calls={} directory_bytes={} overlay_calls={} overlay_bytes={}\n", .{ through, patches.page_plan_calls, patches.page_plan_bytes, patches.directory_plan_calls, patches.directory_plan_bytes, patches.overlay_plan_calls, patches.overlay_plan_bytes });
                 std.debug.print("checkpoint_flatten through={} wal={} written={} build_ns={} publish_ns={} node_reuse_hits={} node_reuse_peak_bytes={} deferred_patches={} scan_plan_calls={} scan_plan_bytes={} window_calls={} window_entries={} window_bytes={}\n", .{ through, wal, result.segment_len, prepared - started, installed - prepared, patches.node_reuse_hits, patches.node_reuse_peak_bytes, patches.deferred_patches, patches.scan_plan_calls, patches.scan_plan_bytes, patches.window_calls, patches.window_entries, patches.window_bytes });
                 if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_NODES") and patches.node_reuse_hits == 0) return error.MissingNodeReuse;
                 if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES") and patches.deferred_patches == 0) return error.MissingPatchDeferral;

@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const count_trace = @import("primary_count_trace.zig");
 const db_core = @import("core.zig");
 const docstore_mod = @import("../docstore.zig");
 const internal_keys = @import("../internal_keys.zig");
@@ -39,6 +40,7 @@ pub fn resolveTextIndexEstimate(
     const chunk_backed = try core.textIndexIsChunkBacked(alloc, entry.config.name);
     const persistent = core.textIndex(entry.config.name) orelse return error.IndexNotFound;
     const indexed_doc_count = persistent.snapshot().liveDocCount();
+    if (indexed_doc_count > 0) count_trace.text(.planner);
     return .{
         .name = try alloc.dupe(u8, entry.config.name),
         .doc_count = if (indexed_doc_count > 0) indexed_doc_count else try scanPrimaryDocCount(core),
@@ -67,7 +69,10 @@ fn scanPrimaryDocCount(core: *db_core.DBCore) !u64 {
     };
 
     var state = CountState{ .doc_count = &doc_count };
+    const timer = count_trace.Timer.start(.planner);
+    errdefer timer.scan(.empty_text, false);
     try core.store.scanWithContext(lower, if (upper) |buf| buf else "", .{}, &state, CountState.scanEntry);
+    timer.scan(.empty_text, true);
     return doc_count;
 }
 

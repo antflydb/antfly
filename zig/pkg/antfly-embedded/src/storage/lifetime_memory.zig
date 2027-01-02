@@ -90,6 +90,149 @@ pub const RecentBlocks = struct {
     tags: [64]std.atomic.Value(u32) = @splat(.init(0)),
 };
 
+/// Limit how quickly streaming writers can leave clean pages behind. This
+/// is an advisory rate, never a reservation of memory. The kernel can evict
+/// the pages immediately. Use one counter per output class across all DBs.
+/// The counter represents the time at which the charged bytes have drained.
+pub const output_burst = 16 * MiB;
+const OutputBudget = struct {
+    const burst = output_burst;
+    const refill = 2 * MiB; // bytes per second
+    until_ns: Atomic = .init(0),
+
+    fn take(self: *@This(), now: u64, bytes: usize) bool {
+        return self.claim(now, bytes, null) != 0;
+    }
+
+    // Optional partial grants use only whole pages of residual credit.
+    fn claim(self: *@This(), now: u64, bytes: usize, page: ?usize) usize {
+        return self.claimLeaving(now, bytes, page, 0);
+    }
+
+    // Both directories draw from one process-wide token bucket. Restrict
+    // the earlier writer inside the CAS loop so concurrent checkpoints
+    // cannot all spend the same residual allowance.
+    fn claimLeaving(self: *@This(), now: u64, bytes: usize, page: ?usize, reserve: usize) usize {
+        if (bytes == 0 or bytes > burst) return 0;
+        const limit = now +| (@as(u64, burst -| reserve) * std.time.ns_per_s / refill);
+        var seen = self.until_ns.load(.monotonic);
+        while (true) {
+            const start = @max(now, seen);
+            const room = limit -| start;
+            const grant = if (page) |unit|
+                std.mem.alignBackward(usize, @min(bytes, room * refill / std.time.ns_per_s), unit)
+            else
+                bytes;
+            if (grant == 0) return 0;
+            const cost = (@as(u64, grant) * std.time.ns_per_s + refill - 1) / refill;
+            if (room < cost) return 0;
+            seen = self.until_ns.cmpxchgWeak(seen, start + cost, .monotonic, .monotonic) orelse return grant;
+        }
+    }
+};
+
+pub const Output = enum {
+    postings,
+    tables,
+    leveled_tables,
+    vector_directory,
+
+    fn budget(self: Output) *OutputBudget {
+        return switch (self) {
+            .postings, .vector_directory => &output_budgets[0],
+            .tables => &output_budgets[1],
+            .leveled_tables => &output_budgets[2],
+        };
+    }
+};
+var output_budgets: [3]OutputBudget = @splat(.{});
+
+// Flushes can exhaust the general budget just before compaction replaces
+// their runs. Only leveled output can draw on the separate reserve. Spend
+// any available shared credit first, without charging the same pages twice.
+fn claimLeveled(shared: ?*OutputBudget, reserve: *OutputBudget, now: u64, bytes: usize, page: usize) usize {
+    if (bytes > output_burst) return 0;
+    const common = if (shared) |b| b.claim(now, bytes, page) else 0;
+    return common + reserve.claim(now, bytes - common, page);
+}
+
+test "lifetime pressure leveled output has bounded credit independent of flushes" {
+    try std.testing.expect(Output.leveled_tables.budget() != Output.tables.budget());
+    try std.testing.expect(Output.leveled_tables.budget() != Output.postings.budget());
+    var shared: OutputBudget = .{};
+    var reserve: OutputBudget = .{};
+    const t = std.time.ns_per_s;
+    try std.testing.expect(shared.take(t, 15 * MiB));
+    try std.testing.expectEqual(4 * MiB, claimLeveled(&shared, &reserve, t, 4 * MiB, 4096));
+    try std.testing.expect(!shared.take(t, 4096));
+    try std.testing.expectEqual(13 * MiB, claimLeveled(&shared, &reserve, t, output_burst, 4096));
+    try std.testing.expectEqual(0, claimLeveled(&shared, &reserve, t, 4096, 4096));
+    try std.testing.expectEqual(2 * MiB, claimLeveled(null, &reserve, 2 * t, 3 * MiB, 4096));
+    try std.testing.expect(shared.take(2 * t, 2 * MiB));
+    try std.testing.expectEqual(0, claimLeveled(null, &reserve, 3 * t, output_burst + 4096, 4096));
+    try std.testing.expectEqual(0, claimLeveled(null, &reserve, 3 * t, 4095, 4096));
+    try std.testing.expectEqual(4096, claimLeveled(null, &reserve, 3 * t, 4097, 4096));
+}
+
+test "lifetime pressure posting reserve leaves credit for following vector directories" {
+    var budget: OutputBudget = .{};
+    const t = std.time.ns_per_s;
+    const reserve = output_burst / 2;
+    try std.testing.expectEqual(reserve, budget.claimLeaving(t, output_burst, 4096, reserve));
+    try std.testing.expectEqual(0, budget.claimLeaving(t, 4096, 4096, reserve));
+    try std.testing.expectEqual(6 * MiB, budget.claim(t, 6 * MiB, 4096));
+    try std.testing.expectEqual(0, budget.claimLeaving(t, 4096, 4096, reserve));
+    try std.testing.expectEqual(2 * MiB, budget.claim(t, reserve, 4096));
+    try std.testing.expectEqual(0, budget.claim(t, 4096, 4096));
+    try std.testing.expectEqual(0, budget.claimLeaving(t + 4 * t, 4096, 4096, reserve));
+    try std.testing.expectEqual(4096, budget.claimLeaving(t + 4 * t + 2 * std.time.ns_per_ms, 8192, 4096, reserve));
+}
+
+test "lifetime pressure directory retention uses residual posting credit in whole pages" {
+    try std.testing.expect(Output.postings.budget() == Output.vector_directory.budget());
+    try std.testing.expect(Output.tables.budget() != Output.vector_directory.budget());
+    var budget: OutputBudget = .{};
+    const now = std.time.ns_per_s;
+    try std.testing.expect(budget.take(now, 15 * MiB));
+    try std.testing.expectEqual(MiB, budget.claim(now, 4 * MiB, 4096));
+    try std.testing.expectEqual(0, budget.claim(now, 4096, 4096));
+    try std.testing.expectEqual(0, budget.claim(now + std.time.ns_per_ms, 4096, 4096));
+    try std.testing.expectEqual(4096, budget.claim(now + 2 * std.time.ns_per_ms, 8192, 4096));
+    var ledger = Ledger{};
+    try std.testing.expectEqual(0, ledger.claimOutput(.vector_directory, 4096));
+    ledger.retain_vector_directory = true;
+    ledger.pressured.store(true, .release);
+    try std.testing.expectEqual(0, ledger.claimOutput(.vector_directory, 4096));
+}
+
+test "lifetime pressure output admission declines both writers under pressure" {
+    var ledger = Ledger{};
+    try std.testing.expectEqual(0, ledger.claimOutput(.tables, 4096));
+    try std.testing.expectEqual(0, ledger.claimOutput(.postings, 4096));
+    try std.testing.expectEqual(0, ledger.claimOutput(.leveled_tables, 4096));
+    ledger.retain_postings = true;
+    ledger.retain_tables = true;
+    ledger.retain_leveled_tables = true;
+    ledger.pressured.store(true, .release);
+    try std.testing.expectEqual(0, ledger.claimOutput(.leveled_tables, 4096));
+    try std.testing.expectEqual(0, ledger.claimOutput(.tables, 4096));
+    try std.testing.expectEqual(0, ledger.claimOutput(.postings, 4096));
+}
+
+test "lifetime pressure output admission limits bursts and recovers without timers" {
+    var budget: OutputBudget = .{};
+    const now = std.time.ns_per_s;
+    try std.testing.expect(!budget.take(now, 0));
+    try std.testing.expect(!budget.take(now, OutputBudget.burst + 1));
+    try std.testing.expect(budget.take(now, 12 * MiB));
+    try std.testing.expect(!budget.take(now, 5 * MiB));
+    try std.testing.expect(budget.take(now, 4 * MiB));
+    try std.testing.expect(!budget.take(now, 1));
+    try std.testing.expect(budget.take(2 * now, 2 * MiB));
+    try std.testing.expect(!budget.take(now, 1));
+    try std.testing.expect(budget.take(60 * now, OutputBudget.burst));
+}
+
 pub const Ledger = struct {
     events: [events_len]Atomic = @splat(.init(0)),
     // Only the sampler writes this timestamp. Expiry never mutates a
@@ -97,6 +240,16 @@ pub const Ledger = struct {
     sampled_ns: Atomic = .init(0),
     admission_level: Atomic = .init(0),
     adaptive_blocks: bool = false,
+    ingest_cache_guard: bool = false,
+    merge_scratch: bool = false,
+    retain_postings: bool = false,
+    retain_vector_directory: bool = false,
+    reserve_vector_directory: bool = false,
+    retain_tables: bool = false,
+    retain_leveled_tables: bool = false,
+    // Only the synthetic observer can opt its counting wrapper into the
+    // separate page ledger. Never bypass a quota or failing allocator.
+    test_merge_parent: if (builtin.is_test) ?Allocator else void = if (builtin.is_test) null else {},
     flex_windows: bool = false,
     io_signal: bool = false,
     enabled: [3]bool = @splat(false),
@@ -113,6 +266,13 @@ pub const Ledger = struct {
         return .{
             .io_signal = perf.enabled("ANTFLY_EXPERIMENT_IO_PRESSURE"),
             .adaptive_blocks = perf.enabled("ANTFLY_EXPERIMENT_TRANSIENT_ADMISSION"),
+            .ingest_cache_guard = perf.enabled("ANTFLY_EXPERIMENT_INGEST_CACHE_GUARD"),
+            .merge_scratch = perf.enabled("ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH"),
+            .retain_postings = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_POSTING_PAGES"),
+            .retain_vector_directory = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY"),
+            .reserve_vector_directory = perf.enabled("ANTFLY_EXPERIMENT_RESERVE_VECTOR_DIRECTORY"),
+            .retain_tables = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES"),
+            .retain_leveled_tables = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_LEVELED_PAGES"),
             .flex_windows = perf.enabled("ANTFLY_EXPERIMENT_FLEX_REPLAY"),
             .enabled = .{
                 perf.enabledOverride("ANTFLY_EXPERIMENT_CONSTRUCTION_SCRATCH") orelse all,
@@ -134,6 +294,25 @@ pub const Ledger = struct {
 
     pub fn underPressure(self: *const Ledger) bool {
         return self.pressured.load(.monotonic) and self.freshAt(@import("antfly_platform").time.monotonicNs());
+    }
+
+    pub fn claimOutput(self: *const Ledger, kind: Output, bytes: usize) usize {
+        if (builtin.os.tag != .linux or self.underPressure()) return 0;
+        if (!(switch (kind) {
+            .postings => self.retain_postings,
+            .tables => self.retain_tables,
+            .leveled_tables => self.retain_leveled_tables,
+            .vector_directory => self.retain_vector_directory,
+        })) return 0;
+        const now = @import("antfly_platform").time.monotonicNs();
+        if (kind == .leveled_tables)
+            return claimLeveled(if (self.retain_tables) Output.tables.budget() else null, kind.budget(), now, bytes, std.heap.pageSize());
+        // Quantized postings finish first and can otherwise exhaust the
+        // burst just before the exact-vector directory is published.
+        if (kind == .postings and self.retain_vector_directory and self.reserve_vector_directory)
+            return kind.budget().claimLeaving(now, bytes, std.heap.pageSize(), output_burst / 2);
+        const unit = if (kind == .vector_directory) std.heap.pageSize() else null;
+        return kind.budget().claim(now, bytes, unit);
     }
 
     pub fn blockAdmissionLevel(self: *const Ledger) u64 {
@@ -189,6 +368,10 @@ pub const Ledger = struct {
             self.observeEvent(.transient_scan);
             return true;
         }
+        return self.bypassFirstUse(recent, hash);
+    }
+
+    pub fn bypassFirstUse(self: *Ledger, recent: *RecentBlocks, hash: u64) bool {
         const tag: u32 = @truncate((hash >> 10) | 1);
         const slot = &recent.tags[@intCast((hash >> 4) % recent.tags.len)];
         if (slot.swap(tag, .monotonic) == tag) {
@@ -286,11 +469,43 @@ pub const Region = struct {
     }
 
     pub fn init(manager: ?*rm.ResourceManager, domain: Domain, parent: Allocator, requested: usize) Region {
+        if (manager == null or !manager.?.lifetimes.enabled[@backingInt(domain)]) return .{ .fallback = parent };
+        return acquire(manager.?, domain, parent, requested);
+    }
+
+    /// One reservation per merge. Each input keeps a decoded block alive while
+    /// the heap advances its peers, so a single shared bump pointer is unsafe.
+    pub fn forMerge(manager: ?*rm.ResourceManager, parent: Allocator, streams: usize) Region {
         const ordinary: Region = .{ .fallback = parent };
         const m = manager orelse return ordinary;
+        if (!m.lifetimes.merge_scratch or streams == 0) return ordinary;
+        if (!canRedirect(parent)) {
+            if (!builtin.is_test) return ordinary;
+            const observer = m.lifetimes.test_merge_parent orelse return ordinary;
+            if (observer.vtable != parent.vtable or observer.ptr != parent.ptr) return ordinary;
+        }
+        return acquire(m, .checkpoint, parent, streams *| (128 * KiB));
+    }
+
+    /// A view borrows the parent's pages and spill counters. It owns no
+    /// reservation. The parent must outlive all views and cannot allocate
+    /// from or reset the buffer while the views are in use.
+    pub fn mergeStream(self: *const Region, index: usize, streams: usize) ?Region {
+        if (self.usage == null) return null;
+        std.debug.assert(index < streams);
+        const stride = self.buffer.buffer.len / streams;
+        return .{
+            .fallback = self.fallback,
+            .buffer = .init(self.buffer.buffer[index * stride ..][0..stride]),
+            .usage = self.usage,
+        };
+    }
+
+    fn acquire(m: *rm.ResourceManager, domain: Domain, parent: Allocator, requested: usize) Region {
+        const ordinary: Region = .{ .fallback = parent };
         const ledger = &m.lifetimes;
         const i = @backingInt(domain);
-        if (!ledger.enabled[i] or requested == 0) return ordinary;
+        if (requested == 0) return ordinary;
         const usage = &ledger.usage[i];
         var accepted = false;
         defer if (!accepted) {

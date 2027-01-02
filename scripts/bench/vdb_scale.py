@@ -1041,7 +1041,11 @@ POLICY_FLAGS["paired_members"] = (*POLICY_FLAGS["delta_paired"], "DELTA_MEMBER_H
 POLICY_FLAGS["row_io"] = (*POLICY_FLAGS["row_edges"], "PATCH_WINDOW")
 
 
-def arm_args(arm):
+def arm_args(arm, *, prior_linux_defaults=False):
+    if prior_linux_defaults:
+        # Keep the original planner crossover reproducible on new binaries.
+        # Explicit treatment flags override the common reference bundle.
+        return ["-e", "ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS=0", *arm_args(arm)]
     if arm == "adaptive_protected":
         return arm_args("adaptive_isolated") + [
             "-e",
@@ -1688,7 +1692,8 @@ def run(a):
             digest(MANIFEST),
             replay_probe=replay_probe,
         )
-    args = arm_args(a.arm)
+    prior_defaults = getattr(a, "prior_linux_defaults", False)
+    args = arm_args(a.arm, prior_linux_defaults=prior_defaults)
     trace_inserts = getattr(a, "trace_inserts", None)
     tokens = []
     if trace_inserts:
@@ -1702,6 +1707,7 @@ def run(a):
         "container": name,
         "binary_sha256": digest(binary),
         "arm": a.arm,
+        "prior_linux_defaults": prior_defaults,
         "profile_scans": profile_scans,
         "flags": args,
         "rows": a.rows,
@@ -2626,6 +2632,11 @@ def parse_args(argv=None):
     for arg in ("dataset", "binary", "output"):
         p.add_argument("--" + arg, type=Path, required=True)
     p.add_argument(
+        "--prior-linux-defaults",
+        action="store_true",
+        help="Pin every arm, including shipping, to the pre-rollout Linux storage defaults",
+    )
+    p.add_argument(
         "--arm",
         choices=[
             "shipping",
@@ -2716,6 +2727,10 @@ def parse_args(argv=None):
         )
     if a.read_iops is not None and not a.read_iops_device:
         p.error("--read-iops requires --read-iops-device")
+    if a.prior_linux_defaults and (
+        a.native_macos or a.scan_interference or a.replay_probe or a.trace_inserts
+    ):
+        p.error("--prior-linux-defaults requires a Linux ingestion comparison")
     if a.native_macos and (
         a.snapshot
         or a.seed_only

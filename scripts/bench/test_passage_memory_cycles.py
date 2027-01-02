@@ -20,16 +20,23 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from passage_memory_cycles import (
+    POSTING_CASES,
+    POSTING_SWITCHES,
     SCRATCH_FIELDS,
     check_capacity,
     check_order,
     cycle_progress,
     effort_sweep,
     exact_matches,
+    glibc_summary,
     history_summary,
     main,
+    merge_environment,
+    merge_scratch_coverage,
     ordinal_environment,
     paired_admission,
+    posting_activity,
+    posting_environment,
     pressure_counts,
     scratch_coverage,
     scratch_environment,
@@ -68,6 +75,174 @@ def receipt(purge=False):
 
 
 class MemoryCycles(unittest.TestCase):
+    def test_merge_scratch_distinguishes_no_work_from_denied_admission(self):
+        data = dict(scratch_admitted=[[2, 0, 1]], scratch_denied=[[0, 0, 1]])
+        self.assertEqual(merge_scratch_coverage("collect", data), "disabled")
+        self.assertEqual(merge_scratch_coverage("merge_scratch", data), "unexercised")
+        data["scratch_denied"][0][1] = 1
+        self.assertEqual(merge_scratch_coverage("merge_scratch", data), "denied")
+        data["scratch_admitted"][0][1] = 1
+        self.assertEqual(merge_scratch_coverage("merge_both", data), "admitted")
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            merge_scratch_coverage("merge_reads", data)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            merge_scratch_coverage("merge_both", None)
+
+    def test_posting_cases_clear_inherited_controls(self):
+        prefix = "ANTFLY_EXPERIMENT_"
+        base = {prefix + key: "1" for key in POSTING_SWITCHES}
+        base["ANTFLY_BENCH_RETAIN_SST_PAGES"] = "1"
+        base["ANTFLY_BENCH_PRIME_VECTOR_DIRECTORY"] = "1"
+        base["ANTFLY_BENCH_WIDE_POSTINGS"] = "0"
+        for name, active in POSTING_CASES.items():
+            env = posting_environment(base, name)
+            self.assertEqual(env[prefix + "LSM_MERGE_READS"], "1")
+            self.assertEqual(env[prefix + "LSM_MERGE_SCRATCH"], "0")
+            self.assertEqual(env[prefix + "COMPACT_METADATA_READS"], "1")
+            self.assertNotIn("ANTFLY_BENCH_RETAIN_SST_PAGES", env)
+            self.assertNotIn("ANTFLY_BENCH_PRIME_VECTOR_DIRECTORY", env)
+            self.assertNotIn("ANTFLY_BENCH_WIDE_POSTINGS", env)
+            self.assertEqual(
+                {k for k in POSTING_SWITCHES if env[prefix + k] == "1"}, set(active)
+            )
+        self.assertEqual(posting_environment(base, "other"), base)
+        self.assertEqual(base["ANTFLY_BENCH_RETAIN_SST_PAGES"], "1")
+
+    def test_leveled_reserve_arms_hold_vector_options_fixed(self):
+        shared = posting_environment({}, "keep_with_directory")
+        leveled = posting_environment({}, "leveled_keep")
+        both = posting_environment({}, "keep_with_reserve")
+        ordinary_key = "ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES"
+        leveled_key = "ANTFLY_EXPERIMENT_RETAIN_LEVELED_PAGES"
+        self.assertEqual((shared[ordinary_key], shared[leveled_key]), ("1", "0"))
+        self.assertEqual(leveled, shared | {ordinary_key: "0", leveled_key: "1"})
+        self.assertEqual(both, shared | {leveled_key: "1"})
+
+    def test_glibc_receipt_requires_one_matching_policy(self):
+        marker = "memory_glibc_policy startup"
+        row = dict(
+            phase="idle", cycle=1, anon=123, malloc_used=210, malloc_reserved=340
+        )
+        report = glibc_summary(["running... " + marker], [row], "startup")
+        self.assertEqual(report, {"policy": "startup", "samples": [row]})
+        for lines in ([], [marker, marker], ["memory_glibc_policy off"]):
+            with self.assertRaises(ValueError):
+                glibc_summary(lines, [row], "startup")
+
+    def test_glibc_crossover_uses_fresh_processes_and_preserves_other_settings(self):
+        policies = ["off", "startup", "startup", "off"]
+        args = [
+            "cycles",
+            "bench",
+            "--cycles",
+            "2",
+            "--cases",
+            "collect",
+            "--cache-mib",
+            "64",
+            "--glibc-policy",
+        ]
+        key = "ANTFLY_BENCH_MEMORY_GLIBC_POLICY"
+        samples = [dict(s, malloc_reserved=60) for s in receipt()]
+        output = "\n".join("memory_cycle " + json.dumps(s) for s in samples)
+
+        def run(cmd, *, env, **kwargs):
+            lines = f"memory_glibc_policy {env[key]}\n{output}"
+            return subprocess.CompletedProcess(cmd, 0, stdout=lines)
+
+        with (
+            patch.dict("os.environ", {key: "unrelated"}),
+            patch("sys.argv", args + policies),
+            patch(
+                "shutil.disk_usage",
+                return_value=SimpleNamespace(total=1 << 36, free=1 << 35),
+            ),
+            patch("builtins.print"),
+            patch("subprocess.run", side_effect=run) as invoked,
+        ):
+            main()
+        envs = [call.kwargs["env"].copy() for call in invoked.call_args_list]
+        self.assertEqual([env.pop(key) for env in envs], policies)
+        self.assertEqual(envs[0]["ANTFLY_BENCH_MEMORY_CACHE_MIB"], "64")
+        self.assertTrue(all(env == envs[0] for env in envs))
+
+    def test_coverage_probe_arms_only_change_marker_reads(self):
+        switch = "ANTFLY_EXPERIMENT_COVERAGE_BATCH_READS"
+        for name in (
+            "keep_with_directory",
+            "keep_with_reserve",
+            "leveled_keep",
+            "keep_vector_pair",
+        ):
+            baseline = posting_environment({switch: "1"}, name)
+            self.assertEqual(baseline[switch], "0")
+            self.assertEqual(
+                posting_environment({}, name + "_batched"), baseline | {switch: "1"}
+            )
+            reserve = "ANTFLY_EXPERIMENT_RESERVE_VECTOR_DIRECTORY"
+            self.assertEqual(posting_environment({reserve: "1"}, name)[reserve], "0")
+            self.assertEqual(
+                posting_environment({}, name + "_reserved_directory"),
+                baseline | {switch: "1", reserve: "1"},
+            )
+
+    def test_posting_activity_counts_reads_separately_from_clean_page_advice(self):
+        self.assertFalse(any(posting_activity([]).values()))
+        result = posting_activity(
+            [
+                "passage_selected_read bytes=41",
+                "passage_output_admission kind=tables bytes=4096",
+                "passage_output_admission kind=leveled_tables bytes=8192",
+                "passage_table_output level=0 bytes=7011 advised=4096",
+                "passage_table_output level=1 bytes=7259 advised=8192",
+                "passage_table_output level=2 bytes=22577 advised=0",
+                "passage_output_admission kind=postings bytes=8192",
+                "passage_output_admission kind=vector_directory bytes=12288",
+                "passage_ordered_reads calls=3 bytes=159 span=262144",
+                "passage_selected_read bytes=7",
+            ]
+        )
+        self.assertEqual(
+            result,
+            {
+                "selected_reads": 2,
+                "selected_bytes": 48,
+                "ordered_reads": 3,
+                "ordered_bytes": 159,
+                "tables_bytes": 4096,
+                "leveled_tables_bytes": 8192,
+                "l0_output_bytes": 7011,
+                "l0_advised_bytes": 4096,
+                "leveled_output_bytes": 29836,
+                "leveled_advised_bytes": 8192,
+                "postings_bytes": 8192,
+                "vector_directory_bytes": 12288,
+            },
+        )
+
+    def test_merge_flags_are_independent_in_all_cases(self):
+        reads = "ANTFLY_EXPERIMENT_LSM_MERGE_READS"
+        scratch = "ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH"
+        pacing = "ANTFLY_EXPERIMENT_LSM_MERGE_PACING"
+        inherited = {reads: "1", scratch: "1", pacing: "1", "other": "keep"}
+        for name, x, y in (
+            ("collect", "0", "0"),
+            ("merge_reads", "1", "0"),
+            ("merge_paced", "1", "0"),
+            ("merge_scratch", "0", "1"),
+            ("merge_both", "1", "1"),
+        ):
+            self.assertEqual(
+                merge_environment(inherited, name),
+                {
+                    reads: x,
+                    scratch: y,
+                    pacing: str(int(name == "merge_paced")),
+                    "other": "keep",
+                },
+            )
+        self.assertEqual(inherited[scratch], "1")
+
     def test_order_check_skips_non_dense_cases_and_compares_all_dense_cases(self):
         def response(order, held_out=None):
             samples = receipt()
@@ -229,7 +404,15 @@ class MemoryCycles(unittest.TestCase):
             "ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS": "0",
             "OTHER": "1",
         }
-        switches = ("EXPAND", "FIRST_FILL", "INTERLEAVED", "WINDOW_PREFIX")
+        switches = (
+            "EXPAND",
+            "FIRST_FILL",
+            "INTERLEAVED",
+            "WINDOW_PREFIX",
+            "SCOPE",
+            "COMPACTION",
+        )
+        base[prefix + "COMPACTION"] = "1"
         cases = ("control", "expand", "fill", "cursor", "prefix")
         for enabled, case in enumerate(cases):
             with self.subTest(case=case):
@@ -246,6 +429,11 @@ class MemoryCycles(unittest.TestCase):
                     },
                 )
         self.assertIs(ordinal_environment(base, "collect"), base)
+        control = ordinal_environment(base, "ordinal_fill")
+        scoped = ordinal_environment(base, "ordinal_scoped")
+        merged = ordinal_environment(base, "ordinal_preserved")
+        self.assertEqual(scoped, control | {prefix + "SCOPE": "1"})
+        self.assertEqual(merged, scoped | {prefix + "COMPACTION": "1"})
 
     def test_filtered_transition_requires_complete_counter_and_reference_evidence(self):
         phases = ("indexed", "idle", "intervention", "reopened", "warm")
@@ -274,9 +462,10 @@ class MemoryCycles(unittest.TestCase):
             hbc_ns=100,
         )
 
-        def records(**overrides):
+        def records(primary=None, **overrides):
             return [
-                "memory_filtered " + json.dumps(dict(phase=p, work=work | overrides))
+                "memory_filtered "
+                + json.dumps(dict(phase=p, work=work | overrides, primary=primary))
                 for p in phases
             ]
 
@@ -318,6 +507,34 @@ class MemoryCycles(unittest.TestCase):
         )
         report = transition_summary(lines, 6, False, interleaved_rows=5120)
         self.assertEqual(report["passes"][-1]["ordinal_work"], work)
+        primary = dict(loads=7, bytes=4000, decodes=2, hits=31, misses=4)
+        for sample in (primary, primary | {"loads": -1}, primary | {"hits": False}):
+            run = passes + records(primary=sample) + intervals + lines[-1:]
+            if sample is primary:
+                report = transition_summary(run, 6, False, interleaved_rows=5120)
+                self.assertEqual(report["passes"][-1]["primary"], sample)
+            else:
+                with self.assertRaisesRegex(ValueError, "primary read"):
+                    transition_summary(run, 6, False, interleaved_rows=5120)
+        events = [
+            "passage_table_output level=0 bytes=5000 advised=0",
+            "passage_table_output level=1 bytes=7000 advised=4096",
+            "passage_table_output level=2 bytes=1000 advised=4096",
+            'memory_progress {"cycle":0}',
+            "passage_table_output level=1 bytes=6000 advised=8192",
+        ]
+        summary = transition_summary(events + lines, 6, False, interleaved_rows=5120)[
+            "table_output"
+        ]
+        self.assertEqual(summary["before_progress"]["l0"]["files"], 1)
+        self.assertEqual(
+            summary["before_progress"]["leveled"],
+            {"files": 2, "bytes": 8000, "advised": 8192},
+        )
+        self.assertEqual(summary["after_progress"]["leveled"]["bytes"], 6000)
+        for invalid in [events[:1], events * 2, ["passage_table_output level=?"]]:
+            with self.assertRaises(ValueError):
+                transition_summary(invalid + lines, 6, False, interleaved_rows=5120)
 
     def test_effort_sweep_requires_complete_pairs(self):
         def sample(q, hits=9, ids=range(10)):

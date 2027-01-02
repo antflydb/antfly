@@ -3386,6 +3386,7 @@ pub const IndexManager = struct {
     const DenseVectorLoadContext = struct {
         manager: *IndexManager,
         index_name: []u8,
+        subgroup_training_only: bool = false,
 
         pub fn deinit(self: *DenseVectorLoadContext, alloc: Allocator) void {
             alloc.free(self.index_name);
@@ -22571,6 +22572,7 @@ pub const IndexManager = struct {
         // Subgroup training can borrow projections without persisting a
         // duplicate plane or making that optional plane a readiness dependency.
         configureDensePostingProjectionBuildWithPolicy(index, ctx, retain or subgroups, encoding);
+        ctx.subgroup_training_only = subgroups and !retain;
         index.external_vector_projection_build_retain = retain;
         index.external_vector_projection_build_required = retain and encoding == .float16;
     }
@@ -28833,6 +28835,7 @@ pub const IndexManager = struct {
                     });
                 }
                 if (restart_trace) |*trace| trace.mark("text_merge_check");
+                @import("../open_memory.zig").mark("text");
                 return .{ .full_text = entry };
             },
             .dense_vector => {
@@ -28970,6 +28973,7 @@ pub const IndexManager = struct {
                     .require_native_posting_authority = native_physical_v2,
                 });
                 index_open = true;
+                @import("../open_memory.zig").mark("hbc");
                 index.setIo(self.io);
                 index.setRetainedVectorCacheEnabled(self.retainedVectorCacheEnabled());
                 if (self.hbc_cache) |cache| index.attachSharedCache(cache);
@@ -29205,6 +29209,7 @@ pub const IndexManager = struct {
                         .backfill_ns = backfill_ns,
                     });
                 }
+                @import("../open_memory.zig").mark("dense");
                 return .{ .dense_vector = entry };
             },
             .sparse_vector => {
@@ -37097,6 +37102,7 @@ pub const IndexManager = struct {
         pending: []PendingDenseVectorMapping,
     ) !void {
         errdefer self.rollbackPendingDenseVectors(entry, pending);
+        var mapping_io = @import("../../benchmark_device_io.zig").CatchUp.begin();
         // Resolve each identity once. Keep the proof on the pending row
         // through commit so publication needs no second lookup or buffer.
         for (pending) |*mapping| {
@@ -37105,6 +37111,7 @@ pub const IndexManager = struct {
             }
             try self.writeDenseVectorMappingTxnOptionalOrdinal(txn, index_name, mapping.doc_key, mapping.vector_id, mapping.vector_fingerprint, mapping.ordinal);
         }
+        if (mapping_io) |*span| span.mark("bookkeeping", "mappings");
         const trace_scope = wal_trace.scope(.hbc_metadata_commit);
         defer trace_scope.end();
         batch.commit() catch |err| {
@@ -37113,8 +37120,10 @@ pub const IndexManager = struct {
             }
             return err;
         };
+        if (mapping_io) |*span| span.mark("bookkeeping", "commit");
         if (!entry.memberBacked() and entry.embedding_names.len == 0)
             applyDenseOrdinalVectorCacheUpdates(self.alloc, entry, pending);
+        if (mapping_io) |*span| span.mark("bookkeeping", "cache");
     }
 
     fn applyDenseOrdinalVectorCacheUpdates(
@@ -38851,6 +38860,12 @@ pub const IndexManager = struct {
         return supported;
     }
 
+    fn subgroupTrainingSource(loader: *const DenseVectorLoadContext, generation: *const SharedVectorBlockGeneration) bool {
+        if (!loader.subgroup_training_only) return false;
+        const resources = loader.manager.resource_manager orelse return false;
+        return resources.dense_subgroup_count != 0 and generation.opened.scorePrecision() == .authoritative_float32;
+    }
+
     fn beginDenseVectorProjectionBuild(ctx: *anyopaque, source_sequence: u64) !void {
         if (active_dense_projection_build_session != null)
             return error.DenseProjectionBuildAlreadyActive;
@@ -38858,10 +38873,16 @@ pub const IndexManager = struct {
         const generation = loader.manager.acquireVectorBlockGenerationForRead() orelse return error.Unsupported;
         errdefer generation.release();
         if (generation.source_snapshot) |*snapshot| {
-            if (snapshot.store.wal_has_mutations) return error.Unsupported;
+            // A training-only build consumes exact values from this pinned
+            // source snapshot and never persists a WAL locator. Keep the
+            // original fence for every retained projection build.
+            if (snapshot.store.wal_has_mutations and
+                (!subgroupTrainingSource(loader, generation) or generation.opened.external_payloads != snapshot))
+                return error.Unsupported;
         }
         if (!vectorBlockGenerationExactAtSequence(generation, source_sequence) or
-            generation.opened.scorePrecision() != .authoritative_float32_with_bounded_float16)
+            (generation.opened.scorePrecision() != .authoritative_float32_with_bounded_float16 and
+                !subgroupTrainingSource(loader, generation)))
             return error.Unsupported;
 
         // Descriptor admission is an optimization boundary, not a correctness
@@ -38950,8 +38971,9 @@ pub const IndexManager = struct {
             break :blk acquired;
         };
         defer if (release_generation) generation.release();
+        const train_from_source = subgroupTrainingSource(loader, generation) and !entry.index.external_vector_projection_build_retain;
         if (!vectorBlockGenerationExactAtSequence(generation, source_sequence) or
-            generation.opened.scorePrecision() != .authoritative_float32_with_bounded_float16)
+            (generation.opened.scorePrecision() != .authoritative_float32_with_bounded_float16 and !train_from_source))
             return error.Unsupported;
 
         const lookup_started = platform_time.monotonicNs();
@@ -38973,13 +38995,24 @@ pub const IndexManager = struct {
         stable_sort.sort(DenseArtifactReadKey, reads, shard_count, DenseArtifactReadKey.blockLessThan);
         const requests = try read_alloc.alloc(vector_block_store_mod.ProjectionReadRequest, reads.len);
         defer read_alloc.free(requests);
+        // For subgroup training only, gather the original float32 values
+        // using the same generation-fenced, checksum-verifying reader. The
+        // temporary half plane never becomes part of the serving directory.
+        const source_stride = if (train_from_source) try std.math.mul(usize, dims, @sizeOf(f32)) else row_bytes;
+        const source_len = try std.math.mul(usize, source_stride, reads.len);
+        if (train_from_source and source_len > 8 * 1024 * 1024) return error.Unsupported;
+        const source_bytes = if (train_from_source)
+            read_alloc.alloc(u8, source_len) catch return error.Unsupported
+        else
+            payload_scratch;
+        defer if (train_from_source) read_alloc.free(source_bytes);
         for (reads, 0..) |read, i| {
             const found = try generation.opened.locateHashed(read.key, read.block_hash, source_sequence, null);
             const located = switch (found) {
                 .vector => |vector| vector,
                 .missing, .tombstone => return error.NotFound,
             };
-            const destination = payload_scratch[read.position * row_bytes ..][0..row_bytes];
+            const destination = source_bytes[read.position * source_stride ..][0..source_stride];
             requests[i] = .{ .located = located, .scratch = destination };
         }
         const read_started = platform_time.monotonicNs();
@@ -39015,9 +39048,12 @@ pub const IndexManager = struct {
         for (reads, requests) |read, request| {
             if (request.err) |err| return err;
             const value = request.value orelse return error.NotFound;
-            if (request.located == .wal and value.encoding == .float32) {
+            // Training reads own only temporary scratch. Convert into the
+            // caller's buffer before the batch arena is reset.
+            if (train_from_source and value.encoding != .float32) return error.Unsupported;
+            if ((train_from_source or request.located == .wal) and value.encoding == .float32) {
                 if (decode_scratch.len == 0) decode_scratch = try read_alloc.alloc(f32, dims);
-                values[read.position] = try nativePostingProjectionFromWal(
+                values[read.position] = try nativePostingProjectionFromFloat32(
                     value,
                     payload_scratch[read.position * row_bytes ..][0..row_bytes],
                     decode_scratch,
@@ -39053,7 +39089,7 @@ pub const IndexManager = struct {
         }
     }
 
-    fn nativePostingProjectionFromWal(
+    fn nativePostingProjectionFromFloat32(
         value: vector_block_mod.Value,
         destination: []u8,
         decode_scratch: []f32,
@@ -39156,7 +39192,7 @@ pub const IndexManager = struct {
                 requests[request_count] = .{ .serving = true, .located = location, .scratch = payload[pos * stride ..][0..stride], .result_position = pos };
                 request_count += 1;
             }
-            if (resources.dense_physical_rerank_order and request_count > 1) {
+            if ((resources.exact_locality or resources.dense_physical_rerank_order) and request_count > 1) {
                 generation.opened.orderExactReadsByLocation(requests[0..request_count]);
                 resources.notePhysicallyOrderedReads(request_count);
             }
@@ -39435,7 +39471,7 @@ pub const IndexManager = struct {
                 };
                 request_count += 1;
             }
-            if (loader.manager.resource_manager) |resources| if (resources.dense_physical_rerank_order and request_count > 1) {
+            if (loader.manager.resource_manager) |resources| if ((resources.exact_locality or resources.dense_physical_rerank_order) and request_count > 1) {
                 generation.opened.orderExactReadsByLocation(requests[0..request_count]);
                 resources.notePhysicallyOrderedReads(request_count);
             };
@@ -39555,6 +39591,11 @@ pub const IndexManager = struct {
         profile: ?*hbc_mod.SearchProfile,
     ) !void {
         const loader: *DenseVectorLoadContext = @ptrCast(@alignCast(ctx));
+        const SearchIo = @import("../../benchmark_device_io.zig").SearchIo;
+        const previous_phase = SearchIo.enter(.rerank);
+        defer if (previous_phase) |phase| {
+            _ = SearchIo.enter(phase);
+        };
         const pooled = if (active_dense_vector_load_session) |session|
             if (session.context == loader and session.working_slice == .dense_search_working_set)
                 try loader.manager.native_read_scratch.acquire()
@@ -39883,46 +39924,53 @@ pub const IndexManager = struct {
             // Resolve mmap metadata first, then issue unrelated payload reads
             // in bounded waves. This retains shard-aware lookup locality while
             // allowing the shared runtime to overlap positional I/O latency.
-            for (artifact_reads[0..key_count], 0..) |artifact_read, artifact_pos| {
-                const source_sequence = scratch.source_sequence.?;
-                const location = if (sequence_mismatch)
-                    (generation.opened.locateUnchanged(artifact_read.key, artifact_read.block_hash, source_sequence, generation.opened.store.covered_source_sequence) catch continue) orelse continue
-                else switch (generation.opened.locateHashed(artifact_read.key, artifact_read.block_hash, source_sequence, null) catch continue) {
-                    .vector => |vector| vector,
-                    .missing, .tombstone => continue,
-                };
-                locations[artifact_pos] = location;
-                const payload_start = std.math.mul(usize, artifact_pos, vector_block_payload_stride) catch return error.BufferTooSmall;
-                const payload = vector_block_payload_scratch[payload_start..][0..vector_block_payload_stride];
-                if (error_bounds != null) {
-                    projection_requests[request_count] = .{ .located = location, .scratch = payload, .result_position = artifact_pos };
-                } else {
-                    const slot = artifact_read.position;
-                    if (location.residualBytes() != 0 and scratch.bounded_projections.len == vector_ids.len) {
-                        if (scratch.bounded_projections[slot]) |borrowed| {
-                            const projection = generation.opened.bindBorrowedProjection(
-                                location,
-                                std.mem.sliceAsBytes(borrowed.values),
-                                borrowed.scale,
-                                borrowed.error_norm,
-                                borrowed.decoded_norm_lower_bound,
-                                borrowed.checksum,
-                            ) catch null;
-                            if (projection) |bound| {
-                                residual_requests[residual_request_count] = .{
-                                    .projection = bound,
-                                    .scratch = payload[0..location.residualBytes()],
-                                };
-                                residual_request_positions[residual_request_count] = artifact_pos;
-                                used_borrowed_projection[artifact_pos] = true;
-                                residual_request_count += 1;
-                                continue;
+            {
+                // One device interval per batch, including location checks and
+                // request preparation. Do not sample the cgroup per vector.
+                const SearchIo = @import("../../benchmark_device_io.zig").SearchIo;
+                const previous = if (key_count == 0) null else SearchIo.enter(.vector_location);
+                defer SearchIo.restore(previous);
+                for (artifact_reads[0..key_count], 0..) |artifact_read, artifact_pos| {
+                    const source_sequence = scratch.source_sequence.?;
+                    const location = if (sequence_mismatch)
+                        (generation.opened.locateUnchanged(artifact_read.key, artifact_read.block_hash, source_sequence, generation.opened.store.covered_source_sequence) catch continue) orelse continue
+                    else switch (generation.opened.locateHashed(artifact_read.key, artifact_read.block_hash, source_sequence, null) catch continue) {
+                        .vector => |vector| vector,
+                        .missing, .tombstone => continue,
+                    };
+                    locations[artifact_pos] = location;
+                    const payload_start = std.math.mul(usize, artifact_pos, vector_block_payload_stride) catch return error.BufferTooSmall;
+                    const payload = vector_block_payload_scratch[payload_start..][0..vector_block_payload_stride];
+                    if (error_bounds != null) {
+                        projection_requests[request_count] = .{ .located = location, .scratch = payload, .result_position = artifact_pos };
+                    } else {
+                        const slot = artifact_read.position;
+                        if (location.residualBytes() != 0 and scratch.bounded_projections.len == vector_ids.len) {
+                            if (scratch.bounded_projections[slot]) |borrowed| {
+                                const projection = generation.opened.bindBorrowedProjection(
+                                    location,
+                                    std.mem.sliceAsBytes(borrowed.values),
+                                    borrowed.scale,
+                                    borrowed.error_norm,
+                                    borrowed.decoded_norm_lower_bound,
+                                    borrowed.checksum,
+                                ) catch null;
+                                if (projection) |bound| {
+                                    residual_requests[residual_request_count] = .{
+                                        .projection = bound,
+                                        .scratch = payload[0..location.residualBytes()],
+                                    };
+                                    residual_request_positions[residual_request_count] = artifact_pos;
+                                    used_borrowed_projection[artifact_pos] = true;
+                                    residual_request_count += 1;
+                                    continue;
+                                }
                             }
                         }
+                        exact_requests[request_count] = .{ .serving = true, .located = location, .scratch = payload, .result_position = artifact_pos };
                     }
-                    exact_requests[request_count] = .{ .serving = true, .located = location, .scratch = payload, .result_position = artifact_pos };
+                    request_count += 1;
                 }
-                request_count += 1;
             }
             if (error_bounds != null) {
                 if (generation.opened.external_payloads != null and request_count > 1) {
@@ -39950,8 +39998,12 @@ pub const IndexManager = struct {
                     projections[artifact_pos] = .{ .located = request.located, .value = value, .borrowed = request.borrowed };
                 }
             } else {
-                if (generation.opened.external_payloads != null and request_count > 1) {
-                    if (manager.resource_manager) |resources| if (resources.dense_physical_rerank_order) {
+                if (request_count > 1) {
+                    // Sort only after visibility and version resolution. The
+                    // result position and scratch slice travel with the read.
+                    if (manager.resource_manager) |resources| if (resources.exact_locality or
+                        (generation.opened.external_payloads != null and resources.dense_physical_rerank_order))
+                    {
                         generation.opened.orderExactReadsByLocation(exact_requests[0..request_count]);
                         resources.notePhysicallyOrderedReads(request_count);
                     };
@@ -41475,16 +41527,39 @@ pub const IndexManager = struct {
 
     const snapshot_ordinal_batch = 256;
 
-    fn snapshotOrdinalRun(ordinals: []const doc_identity.DocOrdinal, interleaved: bool) bool {
-        return ordinals.len == snapshot_ordinal_batch and snapshotOrdinalSpan(ordinals, interleaved);
+    const OrdinalCursor = enum {
+        ordinary,
+        wide,
+        adaptive,
+
+        fn policy(rm: ?*resource_manager_mod.ResourceManager) OrdinalCursor {
+            const manager = rm orelse return .ordinary;
+            if (manager.ordinal_interleaved) return .wide;
+            return if (manager.ordinal_adaptive) .adaptive else .ordinary;
+        }
+    };
+
+    fn snapshotOrdinalRun(ordinals: []const doc_identity.DocOrdinal, policy: OrdinalCursor) bool {
+        return ordinals.len == snapshot_ordinal_batch and snapshotOrdinalSpan(ordinals, policy);
     }
 
-    // A selection can be sparse across the index but locally interleaved
-    // with other views. Charge the span of each batch, including gaps.
-    // At most 256 requested IDs and 768 ordinal positions per permit.
-    fn snapshotOrdinalSpan(ordinals: []const doc_identity.DocOrdinal, interleaved: bool) bool {
-        const stride: usize = if (interleaved) 3 else 2;
-        if (ordinals.len < 2 or ordinals.len > snapshot_ordinal_batch or ordinals[ordinals.len - 1] -| ordinals[0] >= stride * ordinals.len) return false;
+    // At most 256 IDs and 768 positions per permit, including gaps. Keep
+    // the ordinary two-position decision even in a mixed or partial batch.
+    fn snapshotOrdinalSpan(ordinals: []const doc_identity.DocOrdinal, policy: OrdinalCursor) bool {
+        if (ordinals.len < 2 or ordinals.len > snapshot_ordinal_batch) return false;
+        const distance = ordinals[ordinals.len - 1] -| ordinals[0];
+        if (distance >= 3 * ordinals.len) return false;
+        const wider = distance >= 2 * ordinals.len;
+        if (wider and policy == .ordinary) return false;
+        if (wider and policy == .adaptive) {
+            // Only widen on a sustained local interleave. A sparse miss
+            // list can have the same average density but large gaps.
+            if (ordinals.len < 32) return false;
+            for (ordinals[1..], ordinals[0 .. ordinals.len - 1]) |next, prev| {
+                if (next -| prev != 3) return false;
+            }
+            return true;
+        }
         for (ordinals[1..], ordinals[0 .. ordinals.len - 1]) |next, prev| {
             if (next <= prev) return false;
         }
@@ -41522,7 +41597,7 @@ pub const IndexManager = struct {
 
         fn cacheContext(self: *@This(), rm: *resource_manager_mod.ResourceManager, ordinals: []const u32, dst: []u8) ?Pages.MappingScan {
             const txn = if (self.txn.read) |*t| t else return null;
-            const scoped = if (rm.ordinal_scope) self.ordinalProof(txn, dst[2..]) else null;
+            const scoped = if (rm.ordinal_scope or rm.ordinal_compaction) self.ordinalProof(txn, dst[2..]) else null;
             const version = scoped orelse txn.snapshotCacheKey(dst[2..]) orelse return null;
             if (self.index_name.len > dst.len - 2 - version.len) return null;
             std.mem.writeInt(u16, dst[0..2], @intCast(version.len), .little);
@@ -41537,15 +41612,19 @@ pub const IndexManager = struct {
             try self.control.check();
             const StorageIo = resource_manager_mod.StorageIo;
             var source: [512]u8 = undefined;
+            const hits_before = self.cache_hits;
+            const partial_before = self.partial_hits;
+            const ranges_before = self.range_lookups;
             const share = allow_ranges and rm != null and rm.?.dense_snapshot_ordinal_windows;
-            const interleaved = allow_ranges and rm != null and rm.?.ordinal_interleaved;
+            const policy = OrdinalCursor.policy(rm);
             var cached = if (allow_ranges and rm != null and ordinals.len >= snapshot_ordinal_batch and
-                (share or snapshotOrdinalRun(ordinals[0..snapshot_ordinal_batch], interleaved)))
+                (share or snapshotOrdinalRun(ordinals[0..snapshot_ordinal_batch], policy)))
                 self.cacheContext(rm.?, ordinals, &source)
             else
                 null;
             defer if (cached) |*scan| scan.finish();
             const aligned = if (cached) |scan| scan.windows else false;
+            const proof_changed = if (cached) |scan| scan.cache.observeProof(scan.source, self.index_name) else null;
             var page: usize = 0;
             var start: usize = 0;
             while (start < ids.len) : (page += 1) {
@@ -41604,12 +41683,24 @@ pub const IndexManager = struct {
                     const batch = ordinals[start..stop];
                     // A sparse batch uses point probes. It still proves
                     // the same pinned mappings and can share the page.
-                    const stream = allow_ranges and (if (windows) snapshotOrdinalSpan(batch, interleaved) else snapshotOrdinalRun(batch, interleaved));
+                    const stream = allow_ranges and (if (windows) snapshotOrdinalSpan(batch, policy) else snapshotOrdinalRun(batch, policy));
                     if (!stream and !share) admit = null;
                     try self.read(batch, ids[start..stop], stream);
                     start = stop;
                 }
                 if (admit) |key| cached.?.cache.putMapping(key, ids[pos..end]);
+            }
+            if (rm != null and rm.?.trace_ordinal_io and ordinals.len >= snapshot_ordinal_batch) {
+                std.debug.print("ordinal_io {f}\n", .{std.json.fmt(.{
+                    .end_unix_ns = platform_time.realtimeNs(),
+                    .requested = ordinals.len,
+                    .proof_changed = proof_changed,
+                    .aligned = aligned,
+                    .positions = if (cached) |scan| scan.positions else null,
+                    .partial = self.partial_hits - partial_before,
+                    .hits = self.cache_hits - hits_before,
+                    .ranges = self.range_lookups - ranges_before,
+                }, .{})});
             }
         }
 
@@ -41632,7 +41723,7 @@ pub const IndexManager = struct {
                 var permit = try StorageIo.acquireFor(rm, StorageIo.current, io);
                 defer permit.release();
                 defer if (permit.owner != null) self.close();
-                try self.read(keys[0..batch_len], values[0..batch_len], snapshotOrdinalSpan(keys[0..batch_len], rm != null and rm.?.ordinal_interleaved));
+                try self.read(keys[0..batch_len], values[0..batch_len], snapshotOrdinalSpan(keys[0..batch_len], OrdinalCursor.policy(rm)));
                 for (rows[0..batch_len], values[0..batch_len]) |row, value| ids[row] = value;
             }
         }
@@ -54314,8 +54405,8 @@ test "dense bulk-ingest populates primary ordinal mappings for bounded snapshot 
         write.* = .{ .key = try denseOrdinalMappingKey(a, "snapshot", @intCast(i + 1)), .value = bytes };
     }
     try store.putBatchWithReplay(null, &writes, &.{}, null);
-    try std.testing.expect(IndexManager.snapshotOrdinalRun(&ordinals, false));
-    try std.testing.expect(!IndexManager.snapshotOrdinalRun(ordinals[0 .. n - 1], false));
+    try std.testing.expect(IndexManager.snapshotOrdinalRun(&ordinals, .ordinary));
+    try std.testing.expect(!IndexManager.snapshotOrdinalRun(ordinals[0 .. n - 1], .ordinary));
     var points: [n]u64 = undefined;
     var ranges: [n]u64 = undefined;
     {
@@ -54343,17 +54434,17 @@ test "dense bulk-ingest populates primary ordinal mappings for bounded snapshot 
         try store.put(writes[n + 20].key, writes[n + 20].value);
         var repeated = ordinals;
         repeated[21] = repeated[20];
-        try std.testing.expect(!IndexManager.snapshotOrdinalRun(&repeated, false));
-        try reader.read(&repeated, &ranges, IndexManager.snapshotOrdinalRun(&repeated, false));
+        try std.testing.expect(!IndexManager.snapshotOrdinalRun(&repeated, .ordinary));
+        try reader.read(&repeated, &ranges, IndexManager.snapshotOrdinalRun(&repeated, .ordinary));
         try std.testing.expect(reader.stream == null);
         try std.testing.expectEqual(points[20], ranges[21]);
         var sparse = ordinals;
         sparse[n - 1] = sparse[0] + 2 * n - 1;
-        try std.testing.expect(IndexManager.snapshotOrdinalRun(&sparse, false));
+        try std.testing.expect(IndexManager.snapshotOrdinalRun(&sparse, .ordinary));
         try reader.read(&sparse, &ranges, true);
         try std.testing.expectEqual(3 * (2 * n - 1) + 7, ranges[n - 1]);
         sparse[n - 1] = sparse[0] + 2 * n;
-        try std.testing.expect(!IndexManager.snapshotOrdinalRun(&sparse, false));
+        try std.testing.expect(!IndexManager.snapshotOrdinalRun(&sparse, .ordinary));
     }
     // An earlier missing mapping takes precedence over a later malformed
     // value, just as it does in the positional point-read decoder.
@@ -54374,7 +54465,7 @@ test "dense bulk-ingest populates primary ordinal mappings for bounded snapshot 
     // Even ordinals are outside this predicate. The malformed value at
     // ordinal 56 must neither be decoded nor occupy a result position.
     for (&ordinals, 0..) |*ordinal, i| ordinal.* = @intCast(2 * i + 1);
-    try std.testing.expect(IndexManager.snapshotOrdinalRun(&ordinals, false));
+    try std.testing.expect(IndexManager.snapshotOrdinalRun(&ordinals, .ordinary));
     try reader.read(&ordinals, &points, false);
     try reader.read(&ordinals, &ranges, true);
     try std.testing.expectEqualSlices(u64, &points, &ranges);
@@ -54586,6 +54677,30 @@ test "dense bulk-ingest populates primary ordinal pages for scattered filters wi
     try std.testing.expectEqualSlices(u64, &reference, &ids);
 }
 
+test "adaptive ordinal cursor widens only sustained interleaving and keeps ordinary decisions" {
+    const span = IndexManager.snapshotOrdinalSpan;
+    const n = IndexManager.snapshot_ordinal_batch;
+    var keys: [n]u32 = undefined;
+    for (&keys, 0..) |*key, i| key.* = std.math.maxInt(u32) - @as(u32, @intCast(3 * (n - i - 1)));
+    try std.testing.expect(!span(&keys, .ordinary));
+    try std.testing.expect(span(&keys, .adaptive));
+    try std.testing.expect(span(keys[0..32], .adaptive));
+    try std.testing.expect(!span(keys[0..31], .adaptive));
+    try std.testing.expect(!span(keys[0..1], .adaptive));
+    keys[40] += 1; // Same span and average density, irregular local gaps.
+    try std.testing.expect(span(&keys, .wide));
+    try std.testing.expect(!span(&keys, .adaptive));
+    for (&keys, 0..) |*key, i| key.* = @intCast(2 * i);
+    for (2..n + 1) |size| {
+        try std.testing.expect(span(keys[0..size], .adaptive));
+        try std.testing.expectEqual(span(keys[0..size], .ordinary), span(keys[0..size], .adaptive));
+    }
+    keys[100] = keys[99];
+    try std.testing.expect(!span(&keys, .adaptive));
+    keys[100] -= 1;
+    try std.testing.expect(!span(&keys, .adaptive));
+}
+
 test "dense bulk-ingest populates primary ordinal interleaved batches under a pinned transaction" {
     const Reader = IndexManager.SnapshotOrdinalReader;
     const alloc = std.testing.allocator;
@@ -54608,23 +54723,24 @@ test "dense bulk-ingest populates primary ordinal interleaved batches under a pi
         // decode or return, another scope's mappings.
         write.* = .{ .key = try denseOrdinalMappingKey(arena.allocator(), "vec", @intCast(i)), .value = if (i % 3 == 0) bytes else "x" };
     }
-    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&ordinals, false));
-    try std.testing.expect(IndexManager.snapshotOrdinalSpan(&ordinals, true));
+    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&ordinals, .ordinary));
+    try std.testing.expect(IndexManager.snapshotOrdinalSpan(&ordinals, .wide));
     var other = ordinals;
     other[n - 1] = 3 * n;
-    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&other, true));
+    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&other, .wide));
     other[n - 1] -= 1;
-    try std.testing.expect(IndexManager.snapshotOrdinalSpan(&other, true));
+    try std.testing.expect(IndexManager.snapshotOrdinalSpan(&other, .wide));
     other[4] = other[3];
-    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&other, true));
+    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&other, .wide));
     other[4] -= 1;
-    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&other, true));
+    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&other, .wide));
     try store.putBatchWithReplay(null, &writes, &.{}, null);
     try store.sync(true);
     var resources = resource_manager_mod.ResourceManager.init(.{});
     defer resources.deinit(alloc);
     resources.dense_snapshot_ordinal_windows = false;
-    resources.ordinal_interleaved = true;
+    resources.ordinal_interleaved = false;
+    resources.ordinal_adaptive = true;
     var pinned = try store.beginReadTxn();
     defer pinned.abort();
     try store.delete(writes[21].key);
@@ -54708,6 +54824,86 @@ test "dense bulk-ingest populates primary ordinal mixed density benchmark" {
     }
 }
 
+test "dense bulk-ingest populates primary ordinal windows across a bounded LSM consolidation" {
+    const Cache = resource_manager_mod.ProjectionPageCache.Cache;
+    if (std.heap.pageSize() > resource_manager_mod.ProjectionPageCache.page_size) return error.SkipZigTest;
+    const groups = platform.env.getenvU64("ANTFLY_BENCH_ORDINAL_MERGE_GROUPS") orelse 1;
+    if (groups == 0 or groups > 1024) return error.InvalidGroupCount;
+    const alloc = if (groups == 1) std.testing.allocator else std.heap.smp_allocator;
+    const stride = platform.env.getenvUsize("ANTFLY_BENCH_ORDINAL_MERGE_STRIDE") orelse 2;
+    if (stride != 2 and stride != 10) return error.InvalidOrdinalStride;
+    const n = 2 * Cache.Mapping.width * @as(usize, @intCast(groups)) / stride;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const selected = try a.alloc(u32, n);
+    const ids = try a.alloc(u64, n);
+    for ([_]enum { full, scoped, preserved }{ .full, .scoped, .preserved }) |mode| {
+        var rm = resource_manager_mod.ResourceManager.init(.{});
+        defer rm.deinit(alloc);
+        rm.dense_snapshot_ordinal_ranges = true;
+        rm.dense_snapshot_ordinal_windows = true;
+        rm.ordinal_first_fill = true;
+        rm.ordinal_expand = true;
+        rm.ordinal_mib = 32;
+        rm.ordinal_scope = mode == .scoped;
+        rm.ordinal_compaction = mode == .preserved;
+        rm.lsm_merge_reads = true;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        var backend = try lsm_backend_mod.Backend.open(alloc, path, .{
+            .resource_manager = &rm,
+            .flush_threshold = 64 * 1024,
+            .compact_threshold_runs = 32,
+            .foreground_soft_compaction = false,
+        });
+        defer backend.close();
+        var runtime = try backend.runtimeStore(alloc, .{});
+        defer runtime.deinit();
+        var store = try docstore_mod.DocStore.openRuntime(alloc, &runtime);
+        defer store.close();
+        // Two interleaved sources. Every window includes both disjoint filters.
+        for (0..2) |tenant| {
+            for (0..groups) |group| {
+                var batch = std.heap.ArenaAllocator.init(alloc);
+                defer batch.deinit();
+                const b = batch.allocator();
+                const writes = try b.alloc(docstore_mod.KVPair, Cache.Mapping.width);
+                for (writes, 0..) |*write, i| {
+                    const row: u32 = @intCast(2 * (group * Cache.Mapping.width + i) + tenant);
+                    const value = try b.create([8]u8);
+                    std.mem.writeInt(u64, value, 7 * row + 1, .little);
+                    write.* = .{ .key = try denseOrdinalMappingKey(b, "vec", row), .value = value };
+                }
+                try store.putBatchWithReplay(null, writes, &.{}, null);
+            }
+            try backend.flushBufferedWritesWithOptions(.{ .compact = false });
+        }
+        for (0..3) |wave| {
+            if (wave == 2) {
+                const start = platform_time.monotonicNs();
+                try std.testing.expect(try backend.consolidateFreshSnapshot());
+                std.debug.print("ordinal_merge mode={s} merge_ns={} input={} output={}\n", .{ @tagName(mode), platform_time.monotonicNs() -| start, backend.compaction_stats.input_bytes, backend.compaction_stats.output_bytes });
+            }
+            var txn = try store.beginReadTxn();
+            defer txn.abort();
+            for (0..2) |tenant| {
+                for (selected, 0..) |*row, i| row.* = @intCast(i * stride + tenant);
+                var reader = IndexManager.SnapshotOrdinalReader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+                defer reader.close();
+                const start = platform_time.monotonicNs();
+                try reader.readAll(selected, ids, true, &rm, std.testing.io);
+                const elapsed = platform_time.monotonicNs() -| start;
+                for (selected, ids) |row, id| try std.testing.expectEqual(7 * row + 1, id);
+                std.debug.print("ordinal_merge mode={s} wave={} rows={} hits={} ns={}\n", .{ @tagName(mode), wave, n, reader.cache_hits, elapsed });
+                const warm = wave == 1 or (wave == 2 and mode == .preserved);
+                try std.testing.expectEqual(if (warm) n else 0, reader.cache_hits);
+            }
+        }
+    }
+}
+
 test "dense bulk-ingest populates primary ordinal windows through unrelated writes only with scoped proof" {
     const Reader = IndexManager.SnapshotOrdinalReader;
     if (std.heap.pageSize() > resource_manager_mod.ProjectionPageCache.page_size) return error.SkipZigTest;
@@ -54739,6 +54935,9 @@ test "dense bulk-ingest populates primary ordinal windows through unrelated writ
         resources.dense_snapshot_ordinal_ranges = true;
         resources.dense_snapshot_ordinal_windows = true;
         resources.ordinal_first_fill = true;
+        // This is a full-key versus scoped-key control. The compaction
+        // experiment also requests the scoped key, even before the first merge.
+        resources.ordinal_compaction = false;
         resources.ordinal_scope = scoped;
         for (0..5) |round| {
             try store.put("maintenance", &.{ @intFromBool(scoped), @intCast(round) });
@@ -54789,7 +54988,7 @@ test "dense bulk-ingest populates primary ordinal windows across filters and sna
     defer pinned.abort();
     var reader = Reader{ .alloc = alloc, .txn = &pinned, .index_name = "vec" };
     defer reader.close();
-    try std.testing.expect(!IndexManager.snapshotOrdinalRun(ordinals[0..256], false));
+    try std.testing.expect(!IndexManager.snapshotOrdinalRun(ordinals[0..256], .ordinary));
     // The first sparse selection spans two windows. A second selection
     // proves other positions, with no negative lookup filled in the gaps.
     for (0..2) |_| try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
@@ -54869,6 +55068,7 @@ test "dense bulk-ingest populates primary ordinal windows keep pinned mappings a
         defer resources.deinit(alloc);
         resources.dense_snapshot_ordinal_ranges = true;
         resources.dense_snapshot_ordinal_windows = true;
+        resources.ordinal_compaction = false;
         resources.ordinal_scope = scoped;
         try store.putBatchWithReplay(null, writes, &.{}, null);
         try store.sync(true);
@@ -60270,6 +60470,7 @@ test "posting locality defaults to no copy and preserves explicit opt in and tra
     index.setExternalVectorBatchLocatedDistanceLoader(&context, IndexManager.scoreDenseVectorsFromNativeLocations);
     for ([_]vector_block_store_mod.Encoding{ .float16, .float32 }) |encoding| {
         IndexManager.configureDensePostingProjectionLayout(&index, &context, true, false, encoding);
+        try std.testing.expect(!context.subgroup_training_only);
         try std.testing.expect(index.external_vector_projection_build_loader != null);
         try std.testing.expect(index.external_vector_projection_build_retain);
         try std.testing.expectEqual(encoding == .float16, index.external_vector_projection_build_required);
@@ -60279,10 +60480,12 @@ test "posting locality defaults to no copy and preserves explicit opt in and tra
         try std.testing.expect(!index.external_vector_projection_build_retain);
         try std.testing.expect(!index.external_vector_projection_build_required);
         IndexManager.configureDensePostingProjectionLayout(&index, &context, null, true, encoding);
+        try std.testing.expect(context.subgroup_training_only);
         try std.testing.expect(index.external_vector_projection_build_loader != null);
         try std.testing.expect(!index.external_vector_projection_build_retain);
         try std.testing.expect(!index.external_vector_projection_build_required);
         IndexManager.configureDensePostingProjectionLayout(&index, &context, false, false, encoding);
+        try std.testing.expect(!context.subgroup_training_only);
         try std.testing.expect(index.external_vector_projection_build_loader == null);
         try std.testing.expect(index.hasExternalVectorLoader());
         try std.testing.expect(index.external_vector_batch_bounded_distance_loader != null);
@@ -60302,7 +60505,7 @@ test "native posting projection builds bounded planes from float32 WAL rows" {
     };
     var destination: [source.len * 2]u8 = undefined;
     var scratch: [source.len]f32 = undefined;
-    const projection = try IndexManager.nativePostingProjectionFromWal(value, &destination, &scratch, source.len);
+    const projection = try IndexManager.nativePostingProjectionFromFloat32(value, &destination, &scratch, source.len);
     // Use the very same encoder/metadata as immutable float16 blocks, not an
     // unchecked cast or a new approximation contract for the WAL path.
     var expected: [source.len * 2]u8 = undefined;
@@ -60318,8 +60521,8 @@ test "native posting projection builds bounded planes from float32 WAL rows" {
     // zero; generating the candidate plane must never mutate the leased WAL.
     const exact = try value.decodeExactInto(&scratch);
     for (source, exact) |a, b| try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
-    try std.testing.expectError(error.Unsupported, IndexManager.nativePostingProjectionFromWal(value, &destination, &scratch, source.len - 1));
-    try std.testing.expectError(error.BufferTooSmall, IndexManager.nativePostingProjectionFromWal(value, &destination, scratch[0..1], source.len));
+    try std.testing.expectError(error.Unsupported, IndexManager.nativePostingProjectionFromFloat32(value, &destination, &scratch, source.len - 1));
+    try std.testing.expectError(error.BufferTooSmall, IndexManager.nativePostingProjectionFromFloat32(value, &destination, scratch[0..1], source.len));
 }
 
 test "native posting projection rejects nonfinite WAL rows" {
@@ -60329,7 +60532,7 @@ test "native posting projection rejects nonfinite WAL rows" {
     const value: vector_block_mod.Value = .{ .source_sequence = 1, .revision = 1, .dims = 2, .bytes = &encoded };
     var destination: [4]u8 = undefined;
     var scratch: [2]f32 = undefined;
-    try std.testing.expectError(error.InvalidVectorComponent, IndexManager.nativePostingProjectionFromWal(value, &destination, &scratch, 2));
+    try std.testing.expectError(error.InvalidVectorComponent, IndexManager.nativePostingProjectionFromFloat32(value, &destination, &scratch, 2));
 }
 
 test "native float16 residual rerank returns authoritative float32 score" {
