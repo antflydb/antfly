@@ -23805,9 +23805,11 @@ deleted.
 - The distillation teacher encodes through `boundary_engine_device.encodeRouted`
   (the planned encoder with its own plan cache, routed states read back to
   host memory) on its native backend.
-- Fixed on the way: the wasm32 and wasm64 builds failed at 1d870da8da on
-  the native repack's `raw_file_fd`, which the freestanding tensor store's
-  mapping stub lacked.
+- Fixed on the way: the wasm32 and wasm64 builds failed at 1d870da8da (and
+  on main) on native round 11's `QuantizedStorage.raw_file_fd`, which the
+  freestanding tensor store's mapping stub lacks. The tensor store now
+  hands the repack no descriptor on freestanding targets (`rawFileFd`), so
+  the `pread` path stays off where there are no mappings or descriptors.
 
 ### Deleted
 
