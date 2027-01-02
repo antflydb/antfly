@@ -18732,6 +18732,43 @@ class DatabaseFilePolicy(unittest.TestCase):
             expected[path, "keep", "createFile"] += 1
             self.assertEqual(Counter(storage_io_sites(root)), expected)
 
+    def test_new_mappings_reopen_the_pinned_snapshot_before_replay(self):
+        base = ROOT / "antfly/src"
+        shared = (base / "storage/snapshot_files.zig").read_text()
+        reopen = function_flow(shared, "reopenForMapping")
+        sequence = [
+            "trypublished.requireCurrent(io,dir)",
+            "tryPublished.openFile(io,dir,published.path,null,error.SourceFileChanged)",
+            "errdeferreader.file.close(io)",
+            "if(!sameVersion(published.before,reader.before))returnerror.SourceFileChanged",
+            "tryreader.requireCurrent(io,dir)",
+            "returnreader",
+        ]
+        positions = [reopen.index(step) for step in sequence]
+        self.assertEqual(positions, sorted(positions))
+        # A fresh upload must never be mapped through its writable descriptor.
+        # A retry already selected the read-only committed publication.
+        raft = (base / "raft/storage/file_snapshot_store.zig").read_text()
+        commit = function_flow(raft, "commitSelected")
+        self.assertIn(
+            "constreader=if(publish)trysnapshot_files.reopenForMapping("
+            "io(self),.cwd(),publication)elsepublication;",
+            commit,
+        )
+        self.assertIn(
+            "reader.file.handle,",
+            commit.split("std.posix.mmap(", 1)[1].split(");", 1)[0],
+        )
+        quepaxa = (base / "data/quepaxa_replica.zig").read_text()
+        install = function_flow(quepaxa, "restoreSuccessorApplication")
+        replay = install.split(
+            "constreader=trysnapshot_files.reopenForMapping(io,dir,publication);", 1
+        )[1]
+        self.assertIn(
+            "observer,reader.file,image,",
+            replay.split("Checkpoint.openNativeSnapshotFile(", 1)[1].split(");", 1)[0],
+        )
+
     def test_replica_cursor_publication_preserves_the_uncertain_outcome_boundary(self):
         base = ROOT / "antfly/src"
         shared = (base / "storage/snapshot_files.zig").read_text()

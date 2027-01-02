@@ -1584,6 +1584,7 @@
   ],
   "antfly/src/storage/snapshot_files.zig": [
     [null, "createFile", "snapshot_files.retain", "snapshot_files.createFile"],
+    ["reopenForMapping", "openFile"],
     ["moveStaging", "rename", "renamePreserve"],
     ["replaceControl", "createFileAtomic", "writeStreamingAll"]
   ],
