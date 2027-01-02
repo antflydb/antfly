@@ -121,8 +121,8 @@ for a CLI without explicit disk opt-in. All 22 plan, selection and
 evidence checks passed (`3491319b110f`). This verifies scheduling
 and prerequisites. It does not count as a Linux recovery result.
 
-[The updated runner](https://github.com/antflydb/antfly/commit/cf5df81f4fcf07834ea275008065f920858e520f)
-pins 671 inputs (`479213035455`), including eight public proof fixtures
+[The updated runner](https://github.com/antflydb/antfly/commit/be0b2e5e0a7d5aaefca143e4ae35c068d6e4876b)
+pins 671 inputs (`c9b9ade395f4`), including eight public proof fixtures
 from v0.3.12. Both Macs reproduced this inventory. The packaged release
 requires 151 cases in 14 ordered drills. A 12-drill report cannot
 satisfy the current contract.
@@ -145,7 +145,8 @@ inode on the same device in the original directory. Stopped voters
 keep their original pins. In-place changes, malformed checkpoints,
 cancellation and repeated churn fail the check. The recovery suites
 passed 689 tests (`b57da61983fe`). Three cases skipped without packaged
-binaries and one packaged control was excluded. The separate APFS
+binaries and one packaged control was excluded. All four then passed
+with packaged inputs in 7.76 s (`95947567db84`). The separate APFS
 capacity check passed again with the updated disk helper
 (`a4518020ae37`).
 
@@ -192,6 +193,14 @@ in 330.99 s (`edd5142b725d`). The relational transfer also passed
 after an APFS remount in 56.79 s (`207de9b6cc0a`). These subsets
 used CLI `f30633e83de7` and the v0.3.12 writer. The full runs and
 managed checkpoint checks still need the new build.
+
+The [tenant restore fixture](../../zig/e2e/antfly/test_tenant_failover.py)
+stopped at an unknown commit followed by a missing session while
+seeding the large database. A session can be retired after a confirmed
+precommit abort. A new transaction now requires an explicit retryable
+abort for the original ID. Lost replies stay on that ID and a missing
+session still fails the run. All 34 focused tests passed (`1cac7fb5d041`).
+The original run did not record the commit response.
 
 The last direct-pod run on Linux arm64 restored the six voter volumes
 and checked all 48 envelopes (`b1c3ce300cf7`). The disposable cluster
@@ -353,11 +362,13 @@ overlap the focused tests below.
 The [native Linux upgrade job](../../.github/workflows/qualify-release-archives.yml)
 uses the same candidate archives as release qualification. It selects
 the runner from the archive architecture and checks Python's loader
-before running all three writer cases. Both workflows passed
-`actionlint` locally. All 19 [pairing and evidence tests](../../scripts/test_local_embedded_upgrade.py)
-passed without Linux binaries (`e2ebf47a50a1`). The broader release and
-dependency checks passed 81 tests and 55 subtests with one skip
-(`4b984a9edd45`), including those 19 cases. All four local copies of
+before running all three writer cases. The workflow revision selects
+the Python version. Each native job installs its interpreter before
+checking out the candidate and disables shared caching. Both workflows
+passed `actionlint` locally. Release, dependency and shard checks passed
+93 tests and 55 subtests (`48354f62e1ba`), including all 20
+[pairing and evidence tests](../../scripts/test_local_embedded_upgrade.py).
+The opt-in real compiler cache test skipped. All four local copies of
 the released Linux archives and their libraries matched the pinned
 digests. Execution against the four current libraries awaits native CI.
 
