@@ -343,11 +343,18 @@ fn featureRowsAcrossExamples(a: @import("std").mem.Allocator, session: @import("
     for (other, 0..) |*id, i| {
         if (id.* != decider.marker_id and i > 8 and i % 3 == 0) id.* = 1000 + @as(i32, @intCast(i % 500));
     }
+    // The same length with every marker one token earlier: the same shape,
+    // other readout positions (the LoRA trainer's frozen features diverged
+    // on these while the plan key ignored the positions).
+    const shifted = try a.dupe(i32, first);
+    for (1..shifted.len) |i| {
+        if (shifted[i] == decider.marker_id and shifted[i - 1] != decider.marker_id) std.mem.swap(i32, &shifted[i], &shifted[i - 1]);
+    }
     for ([_]bool{ true, false }) |last_ffn_input| {
-        const rows = [_][]const i32{ first, other, last, first };
+        const rows = [_][]const i32{ first, other, shifted, last, first };
         var outputs: [rows.len][]f32 = undefined;
         for (rows, &outputs) |row, *out| out.* = try factory.deciderTrainingFeatureRows(session, &cb, a, &.{row}, 0, last_ffn_input);
-        try std.testing.expectEqualSlices(f32, outputs[0], outputs[3]);
+        try std.testing.expectEqualSlices(f32, outputs[0], outputs[4]);
         try std.testing.expect(!std.mem.eql(f32, outputs[0], outputs[1]));
     }
 }

@@ -8617,6 +8617,19 @@ fn runPlannedDecoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std
     return result;
 }
 
+/// The host layout a Decider forward's call sequence reads beyond its
+/// shape: the packed rows (the mask) and the marker positions. The readout
+/// gather (`takeRows`) and the pruned layer's query visibility carry the
+/// marker positions in their signatures, so two requests of one shape with
+/// markers elsewhere are different forwards; keying them apart keeps a
+/// guided forward from diverging on the other's positions.
+fn deciderLayoutHash(mask: []const i64, readout_index: []const i64) usize {
+    var hasher = std.hash.Wyhash.init(0x64656369);
+    hasher.update(std.mem.sliceAsBytes(mask));
+    hasher.update(std.mem.sliceAsBytes(readout_index));
+    return @truncate(hasher.final());
+}
+
 fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, head: *const decider_mod.Head, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64) ![]f32 {
     const batch, const seq_len, const rows = shape;
     const Forward = struct {
@@ -8639,7 +8652,7 @@ fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.m
     };
     if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
     const forward = Forward{ .config = self.arch_config.gpt, .allocator = allocator, .ids = input_ids, .mask = attention_mask, .batch = batch, .seq_len = seq_len, .markers = readout_index, .readout = head.readout };
-    return runPlannedDecoder(self, cb, allocator, plan_mod.key("decider-joint", &.{ batch, seq_len, rows }), Forward, forward);
+    return runPlannedDecoder(self, cb, allocator, plan_mod.key("decider-joint", &.{ batch, seq_len, rows, deciderLayoutHash(attention_mask, readout_index) }), Forward, forward);
 }
 
 /// Extract one frozen feature per decision with the same padded layout and
@@ -8707,7 +8720,7 @@ fn deciderReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
                 }
             };
             const forward = Forward{ .config = cfg, .allocator = allocator, .ids = input_ids, .mask = attention_mask, .batch = batch, .seq_len = seq_len, .readout = readout_index, .last_ffn_input = last_ffn_input };
-            const key = plan_mod.key("decider-readout", &.{ batch, seq_len, readout_index.len, @intFromBool(last_ffn_input) });
+            const key = plan_mod.key("decider-readout", &.{ batch, seq_len, readout_index.len, @intFromBool(last_ffn_input), deciderLayoutHash(attention_mask, readout_index) });
             return runPlannedDecoder(self, cb, allocator, key, Forward, forward);
         },
         else => return error.UnsupportedDeciderBackbone,
