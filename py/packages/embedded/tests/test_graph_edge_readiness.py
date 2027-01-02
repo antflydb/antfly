@@ -1128,7 +1128,7 @@ struct.pack_into("=I", options, 12, 1)  # hosted; default storage is directory
 """
 
 
-def _stage_directory_replacement_with_live_writer(previous, live, target):
+def _stage_directory_replacement_with_live_writer(previous, live, target, *, extra_rows=0):
     # A live historical directory writer owns its generation. Current code
     # must reject the transition until that owner closes, before it can expose
     # a new catalog feature to the old writer.
@@ -1153,6 +1153,10 @@ def invoke(name, payload):
     assert code == 0, (name, code)
 invoke("antfly_db_add_index_json", {"name":"old", "type":"graph", "edge_types":[{"name":"R", "field":"links"}]})
 invoke("antfly_db_batch_json", {"inserts":{"source":{"links":["before"]}}})
+count = int(sys.argv[4])
+if count:
+    invoke("antfly_db_batch_json", {"inserts":{f"row-{i}":{"ordinal":i} for i in range(count)}})
+    invoke("antfly_db_batch_json", {"deletes":["row-0"]})
 assert lib.antfly_db_run_until_idle(handle) == 0
 print("ready", flush=True)
 assert sys.stdin.readline().strip() == "write"
@@ -1162,7 +1166,7 @@ lib.antfly_db_close(handle)
 """
     )
     writer = subprocess.Popen(
-        [sys.executable, "-c", writer_script, previous, str(live), target],
+        [sys.executable, "-c", writer_script, previous, str(live), target, str(extra_rows)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1241,7 +1245,8 @@ def test_v0312_directory_graph_encrypted_upgrade(tmp_path):
     live = tmp_path / "released"
     original = "releasedgraphmarigold0312"
     updated = "currentgraphcerulean"
-    options = _stage_directory_replacement_with_live_writer(previous, live, original)
+    # Force at least two conversion commits and retain a released tombstone.
+    options = _stage_directory_replacement_with_live_writer(previous, live, original, extra_rows=257)
     # v0.3.12 understands graph replacement, but writes a separate v1
     # counter. The permanent floor must also survive the end of the job.
     released_writer = (
@@ -1265,6 +1270,9 @@ assert detail == b"UnsupportedDatabaseReaderVersion", (code, detail)
     def verify(db, target):
         db.run_until_idle()
         assert db.lookup("source") == {"links": [target]}
+        assert db.lookup("row-256") == {"ordinal": 256}
+        with pytest.raises(antfly_embedded.NotFoundError):
+            db.lookup("row-0")
         edges = db.edges("new", "source", "R", antfly_embedded.GraphDirection.OUT)
         assert [base64.b64decode(edge["target_b64"]).decode() for edge in edges] == [target]
         reverse = db.edges("new", target, "R", antfly_embedded.GraphDirection.IN)
@@ -1291,6 +1299,10 @@ assert detail == b"UnsupportedDatabaseReaderVersion", (code, detail)
         directory_keyring=write_ring(tmp_path / "directory.json"),
     )
     with antfly_embedded.open(restored, **target) as db:
+        with pytest.raises(antfly_embedded.InvalidArgumentError, match="encrypted archive or wrapping key is invalid"):
+            db.import_encrypted_file(archive, keyring=target["directory_keyring"])
+        with pytest.raises(antfly_embedded.NotFoundError):
+            db.lookup("source")
         db.import_encrypted_file(archive, keyring=transfer)
     transfer.unlink()
     archive.unlink()
@@ -1298,9 +1310,12 @@ assert detail == b"UnsupportedDatabaseReaderVersion", (code, detail)
         verify(db, original)
         db.batch_json({"inserts": {"source": {"links": [updated]}}})
         verify(db, updated)
-    wrong = dict(target, directory_keyring=write_ring(tmp_path / "wrong.json"))
-    with pytest.raises(antfly_embedded.errors.AntflyError), antfly_embedded.open(restored, **wrong):
-        pytest.fail("directory accepted a different wrapping key")
+    for wrong in (
+        dict(target, directory_keyring=write_ring(tmp_path / "wrong.json")),
+        dict(target, directory_owner="other-owner"),
+    ):
+        with pytest.raises(antfly_embedded.InvalidArgumentError, match="InvalidDirectoryCredentials"):
+            antfly_embedded.open(restored, **wrong).close()
     with antfly_embedded.open(restored, **target) as db:
         verify(db, updated)
         assert not db.edges("new", original, "R", antfly_embedded.GraphDirection.IN)
