@@ -29,12 +29,50 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def consensus_id(engine):
+def backend_id(name):
     """Compute the stable backend ID independently of the CLI's registry."""
     value = 0xCBF29CE484222325
-    for byte in f"backend\0{engine}.memory".encode("ascii"):
+    for byte in f"backend\0{name}".encode("ascii"):
         value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
     return value
+
+
+def consensus_id(engine):
+    return backend_id(f"{engine}.memory")
+
+
+def record_and_replay(binary, output, scenario, workload, timeout=120):
+    trace = output / f"{scenario}.voprtrace"
+    with (output / f"{scenario}.log").open("w") as log:
+        for args in (
+            (
+                "run",
+                "--scenario",
+                scenario,
+                "--seed",
+                "42",
+                "--trace-out",
+                str(trace),
+            ),
+            ("replay", "--trace", str(trace)),
+        ):
+            result = soak.run_process([str(binary), *args], stdout=log, timeout=timeout)
+            require(result.returncode == 0, f"{scenario} {args[0]} failed")
+    records = [json.loads(line) for line in trace.read_text().splitlines()]
+    transitions = sum(row["type"] == "transition" for row in records)
+    require(
+        transitions > 0
+        and records[0]["type"] == "header"
+        and records[0]["scenario"] == workload
+        and records[1]["type"] == "config"
+        and records[1]["seed"] == 42
+        and records[-1]["type"] == "summary"
+        and records[-1]["transitions"] == transitions
+        and records[-1]["property_failures"] == 0
+        and all(item["type"] != "failure" for item in records),
+        f"{scenario} did not complete a clean history",
+    )
+    return records
 
 
 def qualify_replicated(binary, output):
@@ -42,37 +80,8 @@ def qualify_replicated(binary, output):
     output.mkdir(parents=True, exist_ok=False)
     pairs = {}
     for scenario in soak.REPLICATED_SCENARIOS:
-        trace = output / f"{scenario}.voprtrace"
-        with (output / f"{scenario}.log").open("w") as log:
-            for args in (
-                (
-                    "run",
-                    "--scenario",
-                    scenario,
-                    "--seed",
-                    "42",
-                    "--trace-out",
-                    str(trace),
-                ),
-                ("replay", "--trace", str(trace)),
-            ):
-                result = soak.run_process([str(binary), *args], stdout=log, timeout=120)
-                require(result.returncode == 0, f"{scenario} {args[0]} failed")
-        records = [json.loads(line) for line in trace.read_text().splitlines()]
         workload, engine = scenario.rsplit("-", 1)
-        transitions = sum(row["type"] == "transition" for row in records)
-        require(
-            transitions > 0
-            and records[0]["type"] == "header"
-            and records[0]["scenario"] == workload
-            and records[1]["type"] == "config"
-            and records[1]["seed"] == 42
-            and records[-1]["type"] == "summary"
-            and records[-1]["transitions"] == transitions
-            and records[-1]["property_failures"] == 0
-            and all(item["type"] != "failure" for item in records),
-            f"{scenario} did not complete a clean history",
-        )
+        records = record_and_replay(binary, output, scenario, workload)
         ids = records[1]["backend_ids"]
         expected = consensus_id(engine)
         require(
@@ -92,11 +101,39 @@ def qualify_replicated(binary, output):
             engines["raft"] == engines["quepaxa"],
             f"{workload} diverged across engines",
         )
+    return pairs["replicated-topology"]["raft"]
+
+
+def verify_public_topology(reference, hosted):
+    # Only the site namespace changes when this schedule runs over HTTP.
+    # Preserve enabled sets, transitions, events, observations and properties.
+    def history(records):
+        for record in records[2:]:
+            if record["type"] == "choice":
+                record = record.copy()
+                record.pop("site_id")
+                record.pop("site_name")
+            yield record
+
+    expected = sorted(
+        reference[1]["backend_ids"]
+        + [backend_id("raft.file_image"), backend_id("storage.vopr_files")]
+    )
+    require(
+        hosted[1]["backend_ids"] == expected
+        and hosted[-1]["transitions"] == 4
+        and list(history(hosted)) == list(history(reference)),
+        "distributed-data diverged from the paired split and merge campaign",
+    )
 
 
 def qualify(binary, output):
     output.mkdir(parents=True, exist_ok=False)
-    qualify_replicated(binary, output / "replicated")
+    reference = qualify_replicated(binary, output / "replicated")
+    hosted = record_and_replay(
+        binary, output, "distributed-data", "distributed-data-vopr", timeout=180
+    )
+    verify_public_topology(reference, hosted)
     first, merged, retained = (
         output / name for name in ("first", "merged", "retained")
     )

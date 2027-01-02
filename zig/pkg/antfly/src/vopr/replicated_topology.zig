@@ -17,6 +17,7 @@
 //! transitions to three independent projections of each replicated group.
 //! The HTTP/LSM campaign additionally checks text indexing and process I/O.
 const std = @import("std");
+const vopr = @import("vopr");
 const local = @import("antfly_local_sources");
 const cluster = @import("replicated_cluster.zig");
 const distributed = @import("distributed_data.zig");
@@ -43,7 +44,7 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
             return seed;
         }
 
-        pub fn run(a: Allocator, seed: Context, schedule: distributed.Schedule) !void {
+        pub fn run(a: Allocator, seed: Context, _: *vopr.event.Sink, schedule: distributed.Schedule) !void {
             try runHistory(a, engine, seed, schedule);
         }
     });

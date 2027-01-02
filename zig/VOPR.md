@@ -693,9 +693,24 @@ zig-out/bin/vopr run --scenario replicated-recovery-quepaxa --seed 947 --trace-o
 zig-out/bin/vopr replay --trace zig-out/recovery.voprtrace
 ```
 
+For a paired workload, CLI replay first verifies the producing engine.
+It then runs the same choices through the other engine. This applies to
+mutations and splices whose seed alone cannot reconstruct the history.
+The saved trace keeps the identity of its producer. A rejected mutation
+or incompatible splice remains a search decision. An execution error must
+repeat with the same attempted transition, events and failure.
+
 The paired topology driver uses the production table manager, range routing,
-batch decoder and in-memory document stores. The existing distributed-data
-HTTP driver retains its modeled LSM, public text-index and query assertions.
+batch decoder and in-memory document stores. The additional `distributed-data` HTTP
+scenario uses the same fault schedule on three hosted Raft data servers
+and the metadata quorum. The CLI links the production consumer separately
+so the server installs its statement timeline before the first public write.
+After the split, the fixture stops one voter, rolls its simulated volume
+back to durable state and reopens it. The other voters keep their volatile
+state. The oracle checks all five documents through public lookups, text
+search and shard counts across merge and healing. The driver rejects traces
+from the former fixture which mirrored local writes.
+
 Keep real server tests for filesystem faults, TLS, upgrades, cross-process
 ownership and performance. A successful in-memory replay alone cannot
 qualify those behaviors.
@@ -1148,7 +1163,8 @@ Kubernetes autoscaler.
 ### Scheduled retained-corpus soaks
 
 [zig-vopr-soak.yml](../.github/workflows/zig-vopr-soak.yml) runs daily at 10:00
-UTC on the default branch and on manual dispatch.
+UTC on the default branch and on manual dispatch. The runtime qualification
+step runs both focused consensus suites before the retained-corpus shards.
 
 | Setting | Value |
 | --- | --- |

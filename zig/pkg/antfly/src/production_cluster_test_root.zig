@@ -34,6 +34,11 @@ pub const linked_owner_fixture = @import("api/linked_owner_test_fixture.zig");
 /// Server fixtures retain this compilation root's source and type identity.
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
 
+comptime {
+    if (@hasDecl(@import("root"), "exportHostedData"))
+        @import("root").exportHostedData(@import("metadata/vopr_harness.zig").DistributedDataCampaign);
+}
+
 test {
     _ = @import("vopr/full_cluster.zig");
     _ = @import("metadata/vopr_harness.zig");

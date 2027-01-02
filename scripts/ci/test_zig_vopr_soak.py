@@ -95,6 +95,42 @@ class SoakTests(unittest.TestCase):
                         with self.assertRaises(RuntimeError):
                             qualification.qualify_replicated(Path("vopr"), output)
 
+    def test_http_topology_keeps_the_paired_schedule_and_oracle(self):
+        reference = [
+            {"type": "header"},
+            {"type": "config", "backend_ids": [1]},
+            {
+                "type": "choice",
+                "site_name": "paired",
+                "site_id": 11,
+                "enabled_ids": [2, 3],
+                "selected_id": 2,
+            },
+            {"type": "observation", "digest": 8},
+            {"type": "summary", "transitions": 4},
+        ]
+        hosted = [row.copy() for row in reference]
+        hosted[1]["backend_ids"] = sorted(
+            [
+                1,
+                qualification.backend_id("raft.file_image"),
+                qualification.backend_id("storage.vopr_files"),
+            ]
+        )
+        hosted[2].update(site_name="hosted", site_id=12)
+        qualification.verify_public_topology(reference, hosted)
+        for index, key, replacement in (
+            (1, "backend_ids", [1]),
+            (2, "enabled_ids", [2]),
+            (2, "selected_id", 3),
+            (3, "digest", 9),
+            (4, "transitions", 3),
+        ):
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                changed = [row.copy() for row in hosted]
+                changed[index][key] = replacement
+                qualification.verify_public_topology(reference, changed)
+
     def test_batched_campaign_runs_both_shards_after_a_failure(self):
         workflow = (
             Path(__file__).resolve().parents[2] / ".github/workflows/zig-vopr-soak.yml"

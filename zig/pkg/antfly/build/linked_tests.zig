@@ -30,6 +30,21 @@ pub const Artifact = struct {
 };
 
 pub fn add(b: *std.Build, options: std.Build.TestOptions) Artifact {
+    const module = b.createModule(.{
+        .target = options.root_module.resolved_target.?,
+        .optimize = options.root_module.optimize.?,
+        .link_libc = options.root_module.link_libc,
+        .strip = false,
+    });
+    const object = addObject(b, options, module);
+    module.addObject(object);
+    const executable = b.addExecutable(.{ .name = options.name, .root_module = module, .use_llvm = object.use_llvm });
+    return .{ .object = object, .executable = executable };
+}
+
+/// Compile a test-only owner into another test image. Keep its sources
+/// isolated and attach native dependencies at the final link boundary.
+pub fn addObject(b: *std.Build, options: std.Build.TestOptions, module: *std.Build.Module) *std.Build.Step.Compile {
     var object_options = options;
     object_options.use_llvm = @import("../../../build_support/embedded/source_owner.zig").llvmBackend(options.root_module.resolved_target.?.result);
     // Only default closures match the measured stripped profile. A caller's
@@ -42,12 +57,6 @@ pub fn add(b: *std.Build, options: std.Build.TestOptions) Artifact {
         .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
         .mode = .simple,
     };
-    const module = b.createModule(.{
-        .target = options.root_module.resolved_target.?,
-        .optimize = options.root_module.optimize.?,
-        .link_libc = options.root_module.link_libc,
-        .strip = false,
-    });
     var clones = std.AutoHashMap(*std.Build.Module, *std.Build.Module).init(b.allocator);
     object_options.root_module = splitNativeSources(b, options.root_module, module, options.name, &clones);
     const object = b.addTest(object_options);
@@ -58,9 +67,7 @@ pub fn add(b: *std.Build, options: std.Build.TestOptions) Artifact {
         object.bundle_compiler_rt = false;
         object.bundle_ubsan_rt = false;
     }
-    module.addObject(object);
-    const executable = b.addExecutable(.{ .name = options.name, .root_module = module, .use_llvm = object_options.use_llvm });
-    return .{ .object = object, .executable = executable };
+    return object;
 }
 
 pub const Pair = struct {

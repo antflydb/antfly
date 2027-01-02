@@ -25,9 +25,6 @@ pub const split_seed_batch_body =
 pub const split_left_cutover_body =
     \\{"deletes":["doc:m","doc:z"],"sync_level":"full_index"}
 ;
-pub const split_right_cutover_body =
-    \\{"inserts":{"doc:m":{"title":"mid","body":"hello middle side","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}},"sync_level":"full_index"}
-;
 pub const split_post_batch_body =
     \\{"inserts":{"doc:b":{"title":"beta","body":"hello left beta","status":"published"},"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"}},"sync_level":"full_text"}
 ;
@@ -38,7 +35,7 @@ pub const split_right_post_batch_body =
     \\{"inserts":{"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"}},"sync_level":"full_index"}
 ;
 
-pub const AutomaticSplitPublicTrafficFailureMode = enum {
+pub const AutomaticSplitPublicTrafficFailureMode = enum(u8) {
     none,
     restart_metadata_leader,
     restart_source_group_leader,
@@ -46,14 +43,14 @@ pub const AutomaticSplitPublicTrafficFailureMode = enum {
     partition_then_restart_source_with_storage_crash,
 };
 
-pub const AutomaticMergePublicTrafficFailureMode = enum {
+pub const AutomaticMergePublicTrafficFailureMode = enum(u8) {
     none,
     restart_metadata_leader,
     restart_donor_group_leader,
     partition_metadata_leader,
 };
 
-pub const Schedule = struct {
+pub const Schedule = extern struct {
     delayed_transport: bool,
     split_failure: AutomaticSplitPublicTrafficFailureMode,
     merge_failure: AutomaticMergePublicTrafficFailureMode,
@@ -62,7 +59,7 @@ pub const Schedule = struct {
 pub fn Scenario(comptime Driver: type) type {
     return struct {
         pub const name: []const u8 = if (@hasDecl(Driver, "name")) Driver.name else "distributed-data-vopr";
-        pub const version: u32 = 2;
+        pub const version: u32 = if (@hasDecl(Driver, "version")) Driver.version else 2;
 
         const completed_property = vopr.id.stable("property", "distributed_data.split_merge_completed");
         const acknowledged_property = vopr.id.stable("property", "distributed_data.acknowledged_data_survives");
@@ -82,6 +79,11 @@ pub fn Scenario(comptime Driver: type) type {
         const merge_restart_donor_id = vopr.id.stable("transition", "distributed_data.merge.restart_donor_leader");
         const merge_partition_metadata_id = vopr.id.stable("transition", "distributed_data.merge.partition_metadata_leader");
         const execute_id = vopr.id.stable("transition", "distributed_data.execute_split_merge_history");
+
+        /// Regression schedule from base seed 0xa17f5500, history 1.
+        pub const partition_both = [_]vopr.id.StableId{
+            delayed_on_id, split_partition_metadata_id, merge_partition_metadata_id, execute_id,
+        };
 
         pub const World = struct {
             context: Driver.Context,
@@ -162,7 +164,7 @@ pub fn Scenario(comptime Driver: type) type {
                 },
                 .execute => {
                     if (selected.id != execute_id) return error.InvalidDistributedDataExecuteChoice;
-                    try Driver.run(alloc, world.context, .{
+                    try Driver.run(alloc, world.context, events, .{
                         .delayed_transport = world.delayed_transport,
                         .split_failure = world.split_failure,
                         .merge_failure = world.merge_failure,

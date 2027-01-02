@@ -18,6 +18,31 @@ const antfly = @import("antfly");
 const vopr = @import("vopr");
 
 const StandbyScaling = antfly.full_cluster_vopr.StandbyScalingScenario;
+const PublicData = antfly.metadata_vopr_harness.DistributedDataCampaign;
+const public_data_campaign: PublicData = .{ .execute = runPublicData };
+extern fn antflyVoprPublicData(request: *const PublicData.Request) ?[*:0]const u8;
+
+var public_data_lock: std.Io.Mutex = .init;
+
+fn runPublicData(request: *const PublicData.Request, events: *vopr.event.Sink, alloc: std.mem.Allocator) !void {
+    // The hosted test object has one test allocator and IO instance.
+    // Keep independent campaign workers from resetting each other's world.
+    try public_data_lock.lock(std.testing.io);
+    defer public_data_lock.unlock(std.testing.io);
+    if (antflyVoprPublicData(request)) |failure| {
+        const name = std.mem.span(failure);
+        std.debug.print("VOPR hosted data failed seed={d} error={s}\n", .{ request.seed, name });
+        // Each compilation has its own error set numbering. Include the
+        // original error name in the interrupted execution evidence.
+        try events.emit(alloc, .{
+            .id = vopr.id.stable("event", "distributed_data.hosted_failure"),
+            .name = "distributed_data.hosted_failure",
+            .kind = .domain,
+            .payload_digest = vopr.id.digest(name),
+        });
+        return error.HostedDataCampaignFailed;
+    }
+}
 
 // Production histories retain hundreds of thousands of IO choices and
 // property evaluations. The CLI must be able to reload its own artifacts.
@@ -114,7 +139,7 @@ fn runCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     } else if (std.mem.eql(u8, scenario, "distributed-data")) blk: {
         if (transition_budget != 4) return error.DistributedDataScenarioRequiresFourTransitions;
         const table_id = 10_000 + seed % 100_000;
-        break :blk try antfly.metadata_vopr_harness.recordDistributedDataVoprCampaign(alloc, .{
+        break :blk try public_data_campaign.record(alloc, .{
             .seed = seed,
             .table_id = table_id,
         });
@@ -724,7 +749,7 @@ fn replayKnownScenario(alloc: std.mem.Allocator, recorded: *const vopr.trace.Tra
     if (std.mem.eql(u8, recorded.header.scenario, "metadata-vopr"))
         return antfly.metadata_vopr_harness.replayMetadataVoprCampaign(alloc, recorded);
     if (std.mem.eql(u8, recorded.header.scenario, antfly.metadata_vopr_harness.DistributedDataVoprScenario.name))
-        return antfly.metadata_vopr_harness.replayDistributedDataVoprCampaign(alloc, recorded);
+        return public_data_campaign.replay(alloc, recorded);
     if (std.mem.eql(u8, recorded.header.scenario, antfly.transaction_vopr.Scenario.name))
         return antfly.transaction_vopr.replay(alloc, recorded);
     if (std.mem.eql(u8, recorded.header.scenario, antfly.wal_vopr.CliScenario.name))
@@ -800,7 +825,7 @@ fn runKnownScenarioWithChoicesAndRecorder(
     }
     if (std.mem.eql(u8, recorded.header.scenario, antfly.metadata_vopr_harness.DistributedDataVoprScenario.name)) {
         const cfg = try antfly.metadata_vopr_harness.DistributedDataVoprCampaignConfig.fromTrace(recorded);
-        return antfly.metadata_vopr_harness.runDistributedDataVoprCampaignWithChoices(alloc, cfg, source, recorder);
+        return public_data_campaign.runWithChoices(alloc, cfg, source, recorder);
     }
     if (std.mem.eql(u8, recorded.header.scenario, antfly.transaction_vopr.Scenario.name))
         return runContextFreeWithChoicesAndRecorder(antfly.transaction_vopr.Scenario, alloc, recorded, source, recorder);
@@ -986,7 +1011,7 @@ fn recordCampaignScenario(
         });
     }
     if (std.mem.eql(u8, scenario, "distributed-data"))
-        return antfly.metadata_vopr_harness.recordDistributedDataVoprCampaign(alloc, .{ .seed = seed, .table_id = 10_000 + campaign_seed % 100_000 });
+        return public_data_campaign.record(alloc, .{ .seed = seed, .table_id = 10_000 + campaign_seed % 100_000 });
     if (std.mem.eql(u8, scenario, "transaction")) return antfly.transaction_vopr.record(alloc, seed);
     if (std.mem.eql(u8, scenario, "wal")) return antfly.wal_vopr.record(alloc, seed);
     if (std.mem.eql(u8, scenario, "persistent")) return antfly.persistent_vopr.record(alloc, seed);
@@ -1594,7 +1619,7 @@ fn reduceCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8)
         );
     }
     if (std.mem.eql(u8, recorded.header.scenario, antfly.metadata_vopr_harness.DistributedDataVoprScenario.name)) {
-        var reduced = try antfly.metadata_vopr_harness.reduceDistributedDataVoprCampaign(alloc, &recorded, attempts);
+        var reduced = try public_data_campaign.reduce(alloc, &recorded, attempts);
         defer reduced.deinit();
         return writeReducedArtifact(
             alloc,

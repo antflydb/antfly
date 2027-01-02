@@ -6582,6 +6582,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     vopr_cli_mod.addImport("antfly", antfly_test_mod);
     vopr_cli_mod.addImport("vopr", vopr_mod);
     vopr_cli_mod.link_libc = true;
+    // The CLI also owns physical storage scenarios. Link the public driver
+    // as a consumer just like the direct production-cluster regression.
+    const hosted_data = @import("linked_tests.zig").addObject(b, .{
+        .name = "vopr-hosted-data",
+        .root_module = production_cluster_mod,
+        .test_runner = .{ .path = b.path("pkg/antfly/src/vopr/hosted_data_runner.zig"), .mode = .simple },
+        .filters = &.{"VOPR hosted data adapter only"},
+        .max_rss = production_vopr_compile_max_rss,
+    }, vopr_cli_mod);
+    vopr_cli_mod.addObject(hosted_data);
     // Antfly's VOPR scenarios deliberately use std.testing facilities.
     // A custom runner makes the test artifact behave as a normal command-line
     // program while retaining the harness-only compilation contract.
@@ -6892,7 +6902,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const vopr_runtime_regression_tests = b.addTest(.{
         .root_module = full_cluster_vopr_consumer_mod,
         .filters = &.{
-            "metadata VOPR distributed data survives split partition node restart and modeled storage crash",
             "metadata VOPR split runtime preserves source identity namespace",
             "metadata VOPR source seeding preserves arbitrary keys and open range bounds",
             "public api linearizable read driver ignores a delayed earlier generation",
@@ -6925,7 +6934,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const run_vopr_runtime_regressions = b.addRunArtifact(vopr_runtime_regression_tests);
     run_vopr_runtime_regressions.addPassthruArgs();
-    b.step("vopr-runtime-regression-test", "Run VOPR runtime ownership, clock, snapshot, and replay regressions").dependOn(&run_vopr_runtime_regressions.step);
+    const runtime_regressions = b.step("vopr-runtime-regression-test", "Run VOPR runtime ownership, clock, snapshot, and replay regressions");
+    runtime_regressions.dependOn(&run_lib_metadata_vopr_data_tests.step);
+    runtime_regressions.dependOn(&run_vopr_runtime_regressions.step);
 
     const standby_production_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },

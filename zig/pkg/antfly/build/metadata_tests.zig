@@ -434,7 +434,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // histories. Keep Linux's separately measured 7 GiB reservation.
     const production_vopr_compile_max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target);
     const lib_metadata_vopr_data_tests = b.addTest(.{
-        .root_module = antfly_test_mod,
+        // The public campaign must run the same linked DataServer profile
+        // as the focused statement activation and handoff regressions.
+        .root_module = options.public_document_vopr_tests.root_module,
         .max_rss = production_vopr_compile_max_rss,
         .filters = &.{"metadata VOPR distributed data survives split partition node restart and modeled storage crash"},
         .test_runner = .{
