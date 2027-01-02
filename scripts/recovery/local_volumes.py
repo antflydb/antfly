@@ -29,7 +29,7 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .authority import digest_pinned, pin_file
+from .authority import digest_pinned, open_pinned, pin_file
 from .evidence import (
     bounded_recovery_chunks,
     canonical_json_sha256,
@@ -170,20 +170,17 @@ def _decrypt(source, key, identity, size, receipt):
     if len(tag) != 16:
         raise RuntimeError("physical archive changed")
     digest.update(tag)
-    if receipt is not None and (
-        size != receipt["archive_bytes"] or digest.hexdigest() != receipt["sha256"]
-    ):
+    if size != receipt["archive_bytes"] or digest.hexdigest() != receipt["sha256"]:
         raise RuntimeError("physical archive changed")
     decryptor.finalize_with_tag(tag)
 
 
-def verify_capture(key, path, identity, receipt, expected_digest):
+def verify_capture(key, pins, identity, receipt, expected_digest):
     # Only a local digest sees provisional bytes. Exhaust the decoder to
     # validate the receipt and GCM tag before accepting the stream. Restore
     # requires a rewindable, fully authenticated reader and uses unseal.
     observed = hashlib.sha256()
-    with path.open("rb") as source:
-        size = os.fstat(source.fileno()).st_size
+    with open_pinned(pins) as (source, size):
         if size != receipt["archive_bytes"] or not (
             VOLUME_OVERHEAD < size <= LIMIT + VOLUME_OVERHEAD
         ):
@@ -196,12 +193,12 @@ def verify_capture(key, path, identity, receipt, expected_digest):
 
 
 @contextmanager
-def unseal(key, path, identity, receipt=None):
+def unseal(key, pins, identity, receipt):
     # Do not expose provisional GCM plaintext to the restore. The spool encrypts
     # every block with a fresh temporary key and exhausts _decrypt, including
     # the final tag and receipt checks, before it exposes a reader.
-    with path.open("rb") as source:
-        size = os.fstat(source.fileno()).st_size
+    path, _ = pins[-1]
+    with open_pinned(pins) as (source, size):
         if not VOLUME_OVERHEAD < size <= LIMIT + VOLUME_OVERHEAD:
             raise ValueError("invalid sealed fixture size")
         chunks = _decrypt(source, key, identity, size, receipt)
@@ -419,13 +416,13 @@ def _verify_restored(root, expected):
     observed = hashlib.sha256()
     for chunk in _archive(root, members):
         observed.update(chunk)
-    if observed.digest() != expected or _inventory(root) != members:
+    if observed.digest() != expected:
         raise RuntimeError("restored voter differs from captured volume")
+    return members
 
 
 @dataclass(frozen=True, repr=False)
 class _Capture:
-    path: Path
     key: bytes
     members: dict
     receipt: dict
@@ -530,10 +527,9 @@ class VoterVolumes:
                     archive_bytes=size,
                     sha256=digest,
                 )
-                captures[voter] = _Capture(
-                    path, key, members, receipt, original, pin_file(path)
-                )
-                verify_capture(key, path, associated[voter], receipt, original)
+                pins = pin_file(path)
+                verify_capture(key, pins, associated[voter], receipt, original)
+                captures[voter] = _Capture(key, members, receipt, original, pins)
 
             # A late failure must leave *all* original mounts in place. Check
             # every archive and stopped source again after the final capture.
@@ -559,7 +555,7 @@ class VoterVolumes:
                     if volume.path in previous or volume.identity in sources.values():
                         raise RuntimeError("reused source voter volume")
                     with unseal(
-                        capture.key, capture.path, associated[voter], capture.receipt
+                        capture.key, capture.pins, associated[voter], capture.receipt
                     ) as reader:
                         _restore(volume.path, capture.members, reader)
                     receipt = dict(capture.receipt, restored_sha256=volume.identity)
@@ -568,9 +564,17 @@ class VoterVolumes:
                     )
                     rows.append(receipt)
                 verify_captures(rows, sources, bindings)
+                verified = {
+                    voter: _verify_restored(volume.path, captures[voter].original)
+                    for voter, volume in replacements.items()
+                }
+                # The first voter may change during the last archive read.
+                # Reconcile all six generations and mounts before publishing.
                 for voter, volume in replacements.items():
-                    _verify_restored(volume.path, captures[voter].original)
-                    if _observe(volume.path) != volume:
+                    if (
+                        _observe(volume.path) != volume
+                        or _inventory(volume.path) != verified[voter]
+                    ):
                         raise RuntimeError("replacement voter volume changed")
                 self._publish(replacements, stack)
                 return rows

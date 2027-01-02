@@ -158,9 +158,9 @@ def test_failure_at_final_capture_keeps_all_sources(fleet, disks, monkeypatch, c
     original = volumes.verify_capture
     paths = []
 
-    def verify(*args):
-        original(*args)
-        paths.append(args[1])
+    def verify(key, pins, *args):
+        original(key, pins, *args)
+        paths.append(pins[-1][0])
         if len(paths) == 6:
             if change == "capture":
                 raise OSError("capture transfer failed")
@@ -231,6 +231,55 @@ def test_failed_restore_never_publishes_partial_fleet(
     assert not fleet.paths and not fleet.identities
     with pytest.raises(RuntimeError, match="incomplete"):
         fleet.check()
+
+
+def test_unseal_requires_the_archive_verified_before_detach(fleet, disks, monkeypatch):
+    mount = fleet._mount
+
+    def replace_archive(stack):
+        replacements = mount(stack)
+        archive = next(fleet.workspace.glob("physical-*/1"))
+        replacement = archive.with_suffix(".new")
+        replacement.write_bytes(archive.read_bytes())
+        replacement.replace(archive)
+        return replacements
+
+    monkeypatch.setattr(fleet, "_mount", replace_archive)
+    monkeypatch.setattr(
+        volumes, "_restore", lambda *_: pytest.fail("installed a replaced archive")
+    )
+    with pytest.raises(ValueError, match="recovery file changed before reading"):
+        fleet.replace(bindings(), verify_stopped=fleet.check)
+    assert len(disks[1]) == 12 and not disks[0]
+    assert not fleet.paths and not fleet.identities
+
+
+@pytest.mark.parametrize("change", ["generation", "mount"])
+def test_last_verification_rechecks_first_replacement(
+    fleet, disks, monkeypatch, change
+):
+    verify = volumes._verify_restored
+    checked = []
+
+    def verify_then_change(root, expected):
+        members = verify(root, expected)
+        checked.append(root)
+        if len(checked) == len(VOTERS):
+            first = checked[0]
+            if change == "generation":
+                path = first / "db" / "CURRENT"
+                replacement = path.with_suffix(".new")
+                replacement.write_bytes(path.read_bytes())
+                replacement.replace(path)
+            else:
+                disks[0][first.parent] += 100
+        return members
+
+    monkeypatch.setattr(volumes, "_verify_restored", verify_then_change)
+    with pytest.raises(RuntimeError, match="replacement voter volume changed"):
+        fleet.replace(bindings(), verify_stopped=fleet.check)
+    assert len(checked) == 6 and not disks[0]
+    assert not fleet.paths and not fleet.identities
 
 
 @pytest.mark.parametrize("component", ["device", "backing"])
@@ -431,14 +480,15 @@ def test_archive_framing_and_bounded_authentication(tmp_path, monkeypatch):
             "encrypted_spool",
             lambda *_: pytest.fail("capture must use a streaming digest"),
         )
-        volumes.verify_capture(key, archive, identity, receipt, plain)
+        pins = volumes.pin_file(archive)
+        volumes.verify_capture(key, pins, identity, receipt, plain)
     with pytest.raises(InvalidTag):
-        with volumes.unseal(key, archive, bindings()[4], receipt):
+        with volumes.unseal(key, pins, bindings()[4], receipt):
             pytest.fail("accepted the wrong voter")
     archive.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
     receipt["sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
     with pytest.raises(InvalidTag):
-        with volumes.unseal(key, archive, identity, receipt):
+        with volumes.unseal(key, volumes.pin_file(archive), identity, receipt):
             pytest.fail("exposed provisional plaintext")
     monkeypatch.setattr(volumes, "LIMIT", 3)
     with pytest.raises(ValueError, match="fixture size"):
