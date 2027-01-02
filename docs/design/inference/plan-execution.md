@@ -31313,6 +31313,8 @@ image 0.999999963 (largest element difference 8.5e-5).
 | The audio tape calls and their arena lease (`tryAudioExecutionRange`, `audioExecutionEligible`, the retained-schedule preparation, `beginAudioCache`, grouped and pipelined audio frames) | `architectures/gemma4_projector.zig` |
 | The `ProjectorStore.sandwich_tower` arm and the dev CLI's `--tower source` | `architectures/gemma4_projector.zig`, `dev/gemma4_vision.zig` |
 | Server qualification blocks for the deleted routes | `server/server.zig` |
+| The audio tape's backend halves: Metal's `audioExecutionOp`, the 14 `audioTape*` op wrappers and the `audio_capture` recording in the ops they wrapped, the tape's arena bank, prepared bindings, frame trials and scratch funding; the provider's retained audio schedules; CUDA's audio graph (`ops/cuda/audio_execution_plan.zig`), its prepared-cache `audio_learning` requests, retained audio plans and staged inputs, `appendAudioCacheWorkload`; the stage's `audio_cache_fn` / `audio_scratch_fn` hooks and the recipe's `.audio` arm; `supportsAudioExecution` / `audioExecution*`, `GroupedAudioGeometry`, `AudioWorkspaceDeclaration`, `AudioDispatch`, the `audioNodeInto` / `audioPreparedLinear` / `audioArenaView` vtable entries; the tape's plan, capture, history and selection types in `execution/audio_schedule.zig` and their tests (about 6,700 lines) | `ops/metal_compute.zig`, `ops/metal/families/gemma4.zig`, `backends/metal_native_provider.zig`, `ops/cuda/*.zig`, `ops/ops.zig`, `execution/architecture_session.zig`, `execution/audio_schedule.zig`, `pipelines/embedding_gemma2.zig` |
+| Test-only helpers of the deleted eager tower: `rmsNormHeadChunksAnd2dRope`, `rmsNormHeadChunksNoScale` and the video normalization test that compared them | `architectures/gemma4_projector.zig` |
 
 Switches deleted: `ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN`,
 `_DISABLE_VISION_WORKSPACE`, `_DISABLE_VISION_FOLLOWUP`,
@@ -31320,22 +31322,22 @@ Switches deleted: `ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN`,
 `_DISABLE_PIPELINED_AUDIO`, `_DISABLE_PACKED_VISION_HEADS`,
 `_DISABLE_STREAMED_VISION_FFN`, `_BENCH_VISION_TILES`,
 `_QUALIFY_VISION_PLAN`, `_QUALIFY_PIPELINED_VISION`,
-`_QUALIFY_VISION_FOLLOWUP`, `_QUALIFY_IMAGE_PREPARATION`, and
+`_QUALIFY_VISION_FOLLOWUP`, `_QUALIFY_IMAGE_PREPARATION`,
+`_QUALIFY_AUDIO_PLAN`, `..._METAL_DISABLE_AUDIO_PLAN`,
+`ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_GRAPH` (and the policy's
+`audio_graph` bit in the model identity), and
 `ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP`.
 
 ### Not done
 
-- The audio tape's backend halves are no longer reached but not deleted: Metal's
-  `audioExecutionOp` and the `audio_tape` recording hooks in about 40 ops
-  (`ops/metal_compute.zig`), the provider's retained audio schedules, CUDA's
-  audio graph (`ops/cuda/audio_execution_plan.zig`, the stage's
-  `audio_cache_fn` / `audio_scratch_fn` hooks), `GroupedAudioDeclaration` /
-  `F32AudioDeclaration`, and their switches (`..._METAL_DISABLE_AUDIO_PLAN`,
-  `..._QUALIFY_AUDIO_PLAN`, `ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_GRAPH`).
-- Metal planned audio is 1.5 to 3% slower than the retained schedules (above).
-  The plan encodes the whole forward on the host and submits once (2 ms of
-  host encoding for the encoder, 5 ms for the backbone at 30 s); streaming
-  segments as they are encoded would overlap it.
+- Metal planned audio is still 2 to 3% slower than the retained schedules
+  (above). The plan encodes the whole forward on the host and submits once
+  (2 ms of host encoding for the encoder, 5 ms for the backbone at 30 s).
+  Handing the subsample frame to the device before the audio plan
+  (`deferSubmittedFrameWait`, so the plan's host encoding overlaps it) made
+  it worse: the encoder plan took 66 ms of GPU time against 55, and the 5 s
+  and 30 s clips 29.3 and 108.8 ms against 26.1 and 101.9; it was reverted.
+  The plan already streams a framed plan every 32 calls (`streamInterval`).
 - EmbeddingGemma 2's Metal model-frame code (`metalStreamLayers`,
   `..._METAL_STREAM_LAYERS`, `..._METAL_FRAME_ROWS`) stays: eager text callers
   still reach it (`preparedText` without a plan cache, the browser build's
