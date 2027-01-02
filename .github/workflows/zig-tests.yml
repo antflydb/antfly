@@ -1049,7 +1049,16 @@ jobs:
           checks=(
             # Physical index files, split, merge and voter rejoin
             test_encrypted_indexes.py
-            test_encrypted_volumes.py
+            test_encrypted_volumes.py::test_apfs_detach_retries_only_transient_busy_mounts
+            test_encrypted_volumes.py::test_apfs_rechecks_encryption_on_reopen
+            test_encrypted_volumes.py::test_apfs_rejects_unencrypted_image
+            test_encrypted_volumes.py::test_apfs_preserves_partial_create
+            test_encrypted_volumes.py::test_apfs_releases_owned_mount_after_failed_attach
+            test_encrypted_volumes.py::test_apfs_cleans_up_confirmed_unattached_image
+            test_encrypted_volumes.py::test_apfs_refuses_ambiguous_partial_attachment
+            test_encrypted_volumes.py::test_apfs_preserves_image_when_release_is_uncertain
+            test_encrypted_volumes.py::test_apfs_rechecks_owner_before_detach_retry
+            test_encrypted_volumes.py::test_apfs_rejects_writes_while_offline
             test_encrypted_mixed_split.py::test_split_rankings_share_one_deadline_across_independent_voter_sessions
             test_encrypted_mixed_split.py::test_split_posting_diagnostics
             test_encrypted_mixed_split.py::test_split_topology_progress_keeps_only_current_owner_signals
