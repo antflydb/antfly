@@ -32424,9 +32424,9 @@ Switches deleted: `ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN`,
 | the same with `-Dcuda=true`, and plain `check` | Linux (glowworm), final head | pass |
 | `scripts/check_pruned_builds.sh --jobs 2` | Linux, final head | 68 builds, 0 failed |
 | `zig build wasm -Dwasm=true -Dstrip=true` | Linux, final head | pass (the browser tensor store fix came in with `plan-followups`) |
-| Filtered Metal tests (`embeddinggemma2`, `gemma4`, `Gemma 4`, `Gemma4`, `projector`, `sandwich`, `vision tower`, `audio`) | stinkbug, test binary of the head before the last merge | 910 passed, 144 skipped, 0 failed |
+| Filtered Metal tests (`embeddinggemma2`, `gemma4`, `Gemma 4`, `Gemma4`, `projector`, `sandwich`, `vision tower`, `audio`) | stinkbug, final head | 908 passed, 144 skipped, 0 failed |
 | "embeddinggemma2 ordered media matches official F32 oracle" | stinkbug, Metal | pass (above) |
-| The same filters and `planned media` on CUDA | glowworm, final head | 882 passed, 176 skipped, 0 failed |
+| The same filters and `planned media` on CUDA | glowworm, final head | 881 passed, 176 skipped; one failure, "embeddinggemma2 CUDA packed audio reuses all 144 clamp scalars", whose CUDA context creation hit `CUDA_ERROR_OUT_OF_MEMORY` in the shared lane; it passes alone (the head before the last merge: 882 passed, 0 failed) |
 
 ## Native CPU kernels, round 12, 2027-01-01
 
