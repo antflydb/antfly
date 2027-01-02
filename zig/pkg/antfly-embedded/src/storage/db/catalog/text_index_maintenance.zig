@@ -27,7 +27,9 @@ pub fn needsMerge(
     index: *persistent_mod.PersistentIndex,
     policy: merger_mod.MergePolicy,
 ) !bool {
-    const snap = index.snapshot();
+    // Replay can replace the writer tip while the scheduler evaluates the policy.
+    const snap = index.acquireSnapshot();
+    defer snap.release();
     if (snap.segments.len < 2) return false;
     // Scheduling and planning must agree about force-drain debt. A policy
     // miss above the tier target still needs a task, including after reopen.

@@ -65,7 +65,21 @@ pub const CanAdvanceToTargetFn = *const fn (ctx: *anyopaque, index_ref: index_ma
 /// Lifecycle callbacks still require the new live watermark. Neither hook
 /// may run under the scheduler lock or wait for DB apply admission.
 pub const AppliedSequenceObserver = struct {
-    pub const Preparation = enum { done, busy };
+    pub const Preparation = union(enum) {
+        done,
+        busy,
+        // Only the owner of the completion edge may retry this exact
+        // primary. The catalog may change or disappear after the watermark.
+        reserved: *index_manager_mod.IndexManager.TextIndex.PendingCut,
+
+        pub fn reservation(self: Preparation) ?*index_manager_mod.IndexManager.TextIndex.PendingCut {
+            return if (self == .reserved) self.reserved else null;
+        }
+
+        pub fn finish(self: Preparation) void {
+            if (self.reservation()) |pin| pin.finish();
+        }
+    };
     publish_text: *const fn (*anyopaque, []const u8, u64) Preparation,
     advanced: *const fn (*anyopaque, []const u8, u64, Preparation) void,
 

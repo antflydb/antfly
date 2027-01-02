@@ -28,7 +28,7 @@ const read_projection = @import("read_projection.zig");
 // entry points, and pointers to live cache and fault-injection state.
 const DBModule = @This();
 const MutationDependencies = struct {
-    pub const refreshTextCutLocked = DBModule.DB.refreshTextCutLocked;
+    pub const publishInlineTextCutLocked = DBModule.DB.publishInlineTextCutLocked;
     pub const OpenOptions = DBModule.OpenOptions;
     pub const appendDocumentChildRangeOutboxWrites = DBModule.appendDocumentChildRangeOutboxWrites;
     pub const appendJsonString = DBModule.appendJsonString;
@@ -6701,28 +6701,68 @@ pub const DB = struct {
 
     const TextPublication = derived_executor_mod.AppliedSequenceObserver.Preparation;
 
+    const ReplayHandoffTest = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        released: std.atomic.Value(bool) = .init(false),
+
+        fn pause(self: *@This()) void {
+            self.entered.store(true, .release);
+            while (!self.released.load(.acquire)) sleepNs(100 * std.time.ns_per_us);
+        }
+    };
+    var test_replay_handoff: ?*ReplayHandoffTest = null;
+
     // Replay has dropped its scheduler, persistence and index writer locks.
     // Pin the catalog just as when opening the replay input. Cleanup of an
     // unrelated index can briefly hold it exclusively. Losing this edge can
     // strand a pending primary forever if the writer now goes idle.
     fn publishReplayedTextCut(ptr: *anyopaque, name: []const u8, revision: u64) TextPublication {
         const ctx: *AsyncContext = @ptrCast(@alignCast(ptr));
+        defer {
+            if (builtin.is_test and revision == 1) if (test_replay_handoff) |gate| gate.pause();
+        }
         ctx.index_manager.catalog_mutex.lockShared();
         defer ctx.index_manager.catalog_mutex.unlockShared();
-        return refreshTextCutLocked(ctx, name, revision);
+        return prepareTextCutLocked(ctx, name, revision, .worker);
+    }
+
+    // Each path proves the writer tip in a different ordering window.
+    const TextCutSource = enum { worker, checkpoint, retry };
+
+    fn prepareTextCutLocked(ctx: *AsyncContext, name: []const u8, revision: u64, source: TextCutSource) TextPublication {
+        const manager = ctx.index_manager;
+        const entry = manager.textIndexEntry(name) orelse return .done;
+        const schema = if (manager.schema_registry) |registry| registry.namespace_generation.load(.acquire) else null;
+        const pin = entry.claimReplayCompletion(ctx.publication_root_generation, schema, revision);
+        // Carry only the original claim through the watermark. A retry
+        // without a claim may seed a current reader, never take a later pin.
+        if (refreshTextCutLocked(ctx, entry, revision, pin, source) == .busy)
+            return if (pin) |pending| .{ .reserved = pending } else .busy;
+        if (pin) |pending| pending.finish();
+        return .done;
+    }
+
+    // Inline installs and manual replay have no post-watermark observer.
+    fn publishInlineTextCutLocked(ctx: *AsyncContext, name: []const u8, revision: u64) void {
+        const prepared = prepareTextCutLocked(ctx, name, revision, .checkpoint);
+        defer prepared.finish();
+        if (prepared != .done) {
+            const entry = ctx.index_manager.textIndexEntry(name) orelse return;
+            _ = refreshTextCutLocked(ctx, entry, revision, prepared.reservation(), .checkpoint);
+        }
     }
 
     // A caller draining its own replay may already hold other locks.
     // Never wait for catalog admission here, or for database apply.
-    fn refreshTextCut(ctx: *AsyncContext, name: []const u8, revision: u64) TextPublication {
+    fn refreshTextCut(ctx: *AsyncContext, name: []const u8, revision: u64, preparation: TextPublication) TextPublication {
         if (!ctx.index_manager.catalog_mutex.tryLockShared()) return .busy;
         defer ctx.index_manager.catalog_mutex.unlockShared();
-        return refreshTextCutLocked(ctx, name, revision);
+        const entry = ctx.index_manager.textIndexEntry(name) orelse return .done;
+        return refreshTextCutLocked(ctx, entry, revision, preparation.reservation(), .retry);
     }
 
-    fn refreshTextCutLocked(ctx: *AsyncContext, name: []const u8, revision: u64) TextPublication {
+    fn refreshTextCutLocked(ctx: *AsyncContext, entry: *index_manager_mod.IndexManager.TextIndex, revision: u64, claim: ?*index_manager_mod.IndexManager.TextIndex.PendingCut, source: TextCutSource) TextPublication {
         const manager = ctx.index_manager;
-        const entry = manager.textIndexEntry(name) orelse return .done;
         // An inline Lite install can be the only replay edge, and precedes
         // the writer's target notification. Select the same cached plan
         // before either participant decides whether to seed a reader.
@@ -6730,19 +6770,12 @@ pub const DB = struct {
             manager.primeScopedTextPlan(revision);
         defer manager.refreshScopedCuts(entry, revision);
         defer if (entry.text_requested.load(.acquire) == revision) manager.refreshTextCohort(revision, entry.text_group.load(.acquire));
-        if ((entry.pendingRevision() orelse std.math.maxInt(u64)) > revision) {
-            seedPrimaryCut(ctx, entry, revision) catch {};
-            return .done;
-        }
-        // A missed try-lock is not a consumed replay boundary. Leave the
-        // primary in the single coalescing slot until both locks are held.
+        const pin = claim orelse return seedPrimaryCut(ctx, entry, revision) catch .done;
         // Never wait here for a writer that may be waiting on this worker.
         if (!entry.apply_mutex.tryLock()) return .busy;
         defer entry.apply_mutex.unlock();
         if (!entry.analysis_mutex.tryLockShared()) return .busy;
         defer entry.analysis_mutex.unlockShared();
-        const pin = entry.takePendingThrough(revision) orelse return .done;
-        defer pin.finish();
         // Never combine a skipped primary boundary with later postings.
         const registry = manager.schema_registry orelse return .done;
         if (pin.revision != revision or entry.backfill_active.load(.acquire) != 0 or
@@ -6751,6 +6784,29 @@ pub const DB = struct {
             manager.activeSchemaVersion() != pin.binding.version or
             entry.projection_revision != pin.binding.projection or entry.instance_id != pin.binding.instance or
             manager.textCutPressure()) return .done;
+        if (entry.persistent.inlinePublicationsPending()) return .busy;
+        switch (source) {
+            // Only native-catalog indexes allow concurrent inline installs.
+            // A fast-forward across an empty replay window can let a later
+            // install overtake even a worker's pre-watermark callback.
+            .worker, .checkpoint => if (source == .checkpoint or entry.persistent.main_backend == .native_catalog) {
+                var probe = ctx.store.beginProbeTxn() catch return .done;
+                defer probe.abort();
+                const checkpoint = apply_state.loadProjectionCheckpointTxn(&probe, entry.config.name) catch return .done;
+                if (checkpoint.status != .clean or checkpoint.applied_sequence > revision) return .done;
+                // Caller and inline notifications follow durable progress.
+                // Workers can precede it. The primary can lead either path.
+                if (source == .checkpoint and checkpoint.applied_sequence != revision) return .done;
+            },
+            .retry => {
+                // A worker retry runs after its live watermark, which can
+                // precede durable progress. Require the original primary.
+                var probe = ctx.store.beginProbeTxn() catch return .done;
+                defer probe.abort();
+                const actual = ctx.store.lastReplaySequenceFromTxn(&probe, 0) catch return .done;
+                if (actual != revision) return .done;
+            },
+        }
         const view = entry.persistent.writer.acquireStatementSnapshot() catch return .done;
         defer view.release();
         // The consuming statement checks schema, root and current visibility.
@@ -6762,16 +6818,17 @@ pub const DB = struct {
     // Replay is outside its watermark mutex. Never wait for apply here:
     // the writer may be waiting for this worker. The text writer fence and
     // journal sequence prove that an independently opened txn is compatible.
-    fn seedPrimaryCut(ctx: *AsyncContext, entry: *index_manager_mod.IndexManager.TextIndex, revision: u64) !void {
-        const root = ctx.publication_root_generation orelse return;
+    fn seedPrimaryCut(ctx: *AsyncContext, entry: *index_manager_mod.IndexManager.TextIndex, revision: u64) !TextPublication {
+        const root = ctx.publication_root_generation orelse return .done;
         const manager = ctx.index_manager;
-        const registry = manager.schema_registry orelse return;
+        const registry = manager.schema_registry orelse return .done;
         if (revision == 0 or ctx.projection_only or ctx.relational_base_rows or entry.backfill_active.load(.acquire) != 0 or
-            !entry.canSeedCut(revision)) return;
-        if (!entry.apply_mutex.tryLock()) return;
+            !entry.canSeedCut(revision)) return .done;
+        if (!entry.apply_mutex.tryLock()) return .busy;
         defer entry.apply_mutex.unlock();
-        if (!entry.analysis_mutex.tryLockShared()) return;
+        if (!entry.analysis_mutex.tryLockShared()) return .busy;
         defer entry.analysis_mutex.unlockShared();
+        if (entry.persistent.inlinePublicationsPending()) return .busy;
         const binding: index_manager_mod.IndexManager.TextCut.Binding = .{
             .root = root,
             .schema = registry.namespace_generation.load(.acquire),
@@ -6784,18 +6841,19 @@ pub const DB = struct {
         if (entry.acquireCut()) |cut| {
             defer cut.release();
             if (std.meta.eql(binding, cut.binding) and revision -| cut.revision < index_manager_mod.IndexManager.text_cut_interval and
-                entry.text_requested.load(.acquire) != revision and !entry.wantsScopeCut(revision)) return;
+                entry.text_requested.load(.acquire) != revision and !entry.wantsScopeCut(revision)) return .done;
         }
-        if (manager.textCutPressure()) return;
+        if (manager.textCutPressure()) return .done;
         var primary = try ctx.store.beginReadTxn();
         defer primary.abort();
-        if (try ctx.store.lastReplaySequenceFromTxn(&primary, 0) != revision) return;
-        const summary = try doc_identity.readVisibilitySummaryTxn(&primary) orelse return;
+        if (try ctx.store.lastReplaySequenceFromTxn(&primary, 0) != revision) return .done;
+        const summary = try doc_identity.readVisibilitySummaryTxn(&primary) orelse return .done;
         const identity = @max(revision, doc_identity.latestGenerationFromSummary(summary));
         // Primary statements resolve tombstones through this pinned txn.
         const view = try entry.persistent.writer.acquireStatementSnapshot();
         defer view.release();
         entry.publishCut(manager.alloc, &primary, view, revision, identity, binding);
+        return .done;
     }
 
     // A shared payload rebuild can finish after every posting worker
@@ -6910,13 +6968,13 @@ pub const DB = struct {
 
     fn notifyDerivedAppliedSequenceAdvanced(ptr: *anyopaque, index_name: []const u8, applied_sequence: u64, preparation: TextPublication) void {
         const ctx: *AsyncContext = @ptrCast(@alignCast(ptr));
-        const retry_text = preparation == .busy and refreshTextCut(ctx, index_name, applied_sequence) == .busy;
+        const retry_text = preparation != .done and refreshTextCut(ctx, index_name, applied_sequence, preparation) == .busy;
         // A try-lock miss must not silently consume the only completion
         // edge. Retry after status publication with all leases released.
         // Never park a worker behind a writer waiting for this watermark.
         const attempt = refreshHybridCut(ctx, index_name, applied_sequence);
         defer {
-            if (retry_text) _ = refreshTextCut(ctx, index_name, applied_sequence);
+            if (retry_text) _ = refreshTextCut(ctx, index_name, applied_sequence, preparation);
             if (attempt == .busy or retry_text) _ = refreshHybridCut(ctx, index_name, applied_sequence);
         }
         // The executor invokes this only after persistence, publishing its live
@@ -74475,8 +74533,9 @@ pub const DB = struct {
         try self.failIfIndexQuarantined(name);
 
         var seq = self.core.nextDerivedSequence();
-        // Pin first. The worker advances its watermark before publishing
-        // the pair. Reading these in reverse can reject a newer valid pair.
+        // A published pair carries its own coverage proof. Replay can
+        // install it before advertising progress to synchronous writers.
+        // The live cursor is needed only to certify a fresh primary read.
         const cached = if (frontier == .hybrid) frontier.hybrid else entry.acquireCut();
         defer if (frontier != .hybrid) {
             if (cached) |cut| cut.release();
@@ -74568,7 +74627,8 @@ pub const DB = struct {
         fresh = null;
         errdefer txn.abort();
         if (previous) |cut| {
-            if (!try textCutCovered(entry, &txn, applied, cut.revision)) return error.IndexRebuilding;
+            // Publication proved the text snapshot against this exact
+            // primary. Generated payloads have a separate checkpoint.
             if ((frontier == .asset or frontier == .mixed) and !try assetCutCovered(a, &txn, cut.revision)) return error.IndexRebuilding;
         }
         const source: db_query_search.PinnedTextSource = blk: {
@@ -88853,7 +88913,12 @@ fn callerPublicationBoundary(ctx: ?*AsyncContext, ref: index_manager_mod.Managed
 // Caller replay owns the lane. Only publish the native cut here, never
 // invoke the threaded post-watermark observer under caller ownership.
 fn publishCallerTextCut(ctx: *AsyncContext, name: []const u8, sequence: u64) void {
-    if (DB.refreshTextCut(ctx, name, sequence) == .busy) _ = DB.refreshTextCut(ctx, name, sequence);
+    // Checkpointing this same index has released the catalog and
+    // sequence locks. As in that step, wait for catalog admission.
+    // No later worker is guaranteed to deliver a missed notification.
+    ctx.index_manager.catalog_mutex.lockShared();
+    defer ctx.index_manager.catalog_mutex.unlockShared();
+    DB.publishInlineTextCutLocked(ctx, name, sequence);
 }
 
 fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through: u64, names: []const []const u8, policy: ReplayPublicationPolicy) !void {
@@ -88868,6 +88933,7 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through
     if (managed_indexes.len == 0) return;
 
     var saw_entries = false;
+    var has_text_update = false;
     var updates = std.ArrayListUnmanaged(apply_state.AppliedSequenceUpdate).empty;
     defer updates.deinit(ctx.alloc);
     var replay_ctx = ReplayApplyContextBatch{
@@ -88922,15 +88988,22 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through
                     try saveAppliedSequencesBatchContext(ctx, &.{update}, false);
                     publishCallerTextCut(ctx.async_context.?, index_ref.name, sequence);
                     applied = sequence;
-                } else try updates.append(ctx.alloc, update);
+                } else {
+                    try updates.append(ctx.alloc, update);
+                    has_text_update = has_text_update or index_ref.kind == .full_text;
+                }
             } else try abortReplayCaptureContext(&replay_ctx, index_ref);
         }
     }
     // There is no worker to flush deferred progress after this wait.
     try saveAppliedSequencesBatchContext(ctx, updates.items, false);
-    if (ctx.async_context) |owner| {
-        for (updates.items) |update| publishCallerTextCut(owner, update.index_name, update.sequence);
-    }
+    if (has_text_update) if (ctx.async_context) |owner| {
+        // Share one lease across this checkpoint. Batches without text
+        // need no publication lease at all.
+        owner.index_manager.catalog_mutex.lockShared();
+        defer owner.index_manager.catalog_mutex.unlockShared();
+        for (updates.items) |update| DB.publishInlineTextCutLocked(owner, update.index_name, update.sequence);
+    };
     lease.release();
     try truncateReplayJournalIfSafeContext(ctx);
     // Replay persisted LEANN graphs at each window; stub what they cover.
@@ -166009,7 +166082,9 @@ test "published text query pins isolate reservations across a schema namespace r
         .projection = entry.projection_revision,
         .instance = entry.instance_id,
     };
-    // Start with an empty slot even if the initial write auto-published.
+    // With the worker paused, replay the final notification from an
+    // empty publication slot, including the pre-watermark enqueue window.
+    entry.replay_closed = null;
     entry.retireCutBefore(null);
     const Foreground = struct {
         db: *DB,
@@ -166049,7 +166124,11 @@ test "published text query pins isolate reservations across a schema namespace r
     try std.testing.expect(current.schema != previous.schema);
 
     // Completion for the old primary must not wake the old reservation.
-    try std.testing.expect(DB.refreshTextCut(database.async_context, "text", revision) == .done);
+    {
+        const claim = entry.claimReplayCompletion(null, null, revision) orelse return error.MissingReservation;
+        defer claim.finish();
+        try std.testing.expect(DB.refreshTextCut(database.async_context, "text", revision, .{ .reserved = claim }) == .done);
+    }
     try std.testing.expect(stale.ready.load(.acquire) == null);
 
     // Race two requests at exactly the same replay sequence. The first
@@ -166063,7 +166142,11 @@ test "published text query pins isolate reservations across a schema namespace r
     defer snapshot.release();
     entry.publishCut(a, &stale.primary, snapshot, revision, revision, previous);
     try std.testing.expectEqual(@as(?u64, revision), entry.pendingRevision());
-    try std.testing.expect(DB.refreshTextCut(database.async_context, "text", revision) == .done);
+    {
+        const claim = entry.claimReplayCompletion(null, null, revision) orelse return error.MissingReservation;
+        defer claim.finish();
+        try std.testing.expect(DB.refreshTextCut(database.async_context, "text", revision, .{ .reserved = claim }) == .done);
+    }
     try std.testing.expect(valid.ready.load(.acquire) != null);
     entry.publishCut(a, &stale.primary, snapshot, revision, revision, previous);
     const published = entry.acquireCut() orelse return error.MissingReplayCut;
@@ -166102,7 +166185,7 @@ test "published text query pins reject a primary overtaken by replay before enqu
     const revision = database.core.nextDerivedSequence();
     // Exercise a racing *query* reservation without borrowing the write's
     // cold pin. The second write must retain its own newer primary.
-    const cold = entry.takePendingThrough(revision) orelse return error.MissingColdPrimary;
+    const cold = entry.claimReplayCompletion(null, null, revision) orelse return error.MissingColdPrimary;
     cold.release();
     const Advance = struct {
         db: *DB,
@@ -166129,6 +166212,254 @@ test "published text query pins reject a primary overtaken by replay before enqu
     }, revision, revision, 0);
     try std.testing.expectEqual(revision + 1, advance.observed);
     try std.testing.expectEqual(@as(?u64, revision + 1), entry.pendingRevision());
+}
+
+test "published text query pins a caller replay boundary across catalog contention" {
+    const t = std.testing;
+    var tmp = try TestDirectory.init("caller-replay-publish");
+    defer tmp.cleanup();
+    var db = try DB.open(t.allocator, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"state\":\"active\"}" }}, .sync_level = .full_index });
+    try t.expect(try db.executor.pauseWorker("text"));
+    defer db.executor.resumeWorker("text");
+
+    const entry = db.core.textIndexEntry("text").?;
+    const revision = db.core.nextDerivedSequence();
+    entry.retireCutBefore(null);
+    const Caller = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This(), ctx: *AsyncContext, sequence: u64) void {
+            publishCallerTextCut(ctx, "text", sequence);
+            self.done.store(true, .release);
+        }
+    };
+    var caller: Caller = .{};
+    const catalog = &db.core.index_manager.catalog_mutex;
+    {
+        catalog.lockExclusive();
+        const thread = std.Thread.spawn(.{}, Caller.run, .{ &caller, db.async_context, revision }) catch |err| {
+            catalog.unlockExclusive();
+            return err;
+        };
+        defer thread.join();
+        defer catalog.unlockExclusive();
+        const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+        while (catalog.shared_waiters.load(.acquire) == 0 and !caller.done.load(.acquire)) {
+            if (platform_time.monotonicNs() >= deadline) return error.CallerReplayTimeout;
+            sleepNs(100 * std.time.ns_per_us);
+        }
+        try t.expect(!caller.done.load(.acquire));
+    }
+    const cut = entry.acquireCut() orelse return error.MissingCallerCut;
+    defer cut.release();
+    try t.expectEqual(revision, cut.revision);
+}
+
+test "published text query pins reject replay overtaken by a Lite inline install" {
+    for ([_]bool{ false, true }) |via_worker| {
+        try expectLateLiteTextCut(via_worker, true);
+        try expectLateLiteTextCut(via_worker, false);
+    }
+}
+
+fn expectLateLiteTextCut(via_worker: bool, install_next: bool) !void {
+    const t = std.testing;
+    const a = t.allocator;
+    var dir = try TestDirectory.init("caller-replay-inline.aflite");
+    defer dir.cleanup();
+    var handle = try @import("../lite/backend.zig").Handle.createWithOptions(a, dir.path(), .{ .no_sync = true, .io = t.io, .reclamation = .{ .enabled = false } });
+    defer handle.deinit();
+    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false }, .start_index_workers = false, .start_optional_runtimes = false, .start_independent_maintenance = false };
+    try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(a, dir.path(), opts);
+    defer db.close();
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "same", .value = "{\"content\":\"bamboo\"}" }}, .sync_level = .full_index });
+    const entry = db.core.textIndexEntry("ft").?;
+    const first = db.core.nextDerivedSequence();
+    const binding: index_manager_mod.IndexManager.TextCut.Binding = .{
+        .root = db.core.root_generation,
+        .schema = db.core.schemaNamespaceGeneration(),
+        .version = db.core.index_manager.activeSchemaVersion(),
+        .projection = entry.projection_revision,
+        .instance = entry.instance_id,
+    };
+    // Save the actual first primary. With workers off we can restore
+    // only the notification state after the second commit, simulating
+    // a ticket waiter delayed between installing and publishing its tip.
+    entry.retireCutBefore(null);
+    entry.replay_closed = null;
+    entry.requestCut(a, db.core.store, binding, first, first, 0);
+    const waiter = entry.reservePending(first, binding) orelse return error.MissingReservation;
+    defer waiter.release();
+    const pending = entry.claimReplayCompletion(null, null, first) orelse return error.MissingPrimary;
+    var detached = true;
+    defer if (detached) pending.finish();
+    var completion: execution_resources.BatchVisibilityCompletion = .{};
+    defer completion.deinit(a);
+    try db.batchInternal(.{
+        .writes = &.{.{ .key = "same", .value = "{\"content\":\"cedar\"}" }},
+        .sync_level = if (install_next) .full_index else .write,
+    }, null, .{ .visibility_completion = &completion });
+    try t.expect(!db.executor.hasWorkers());
+    try t.expectEqual(install_next, completion.targets.served_inline);
+    try t.expect(db.core.nextDerivedSequence() > first);
+    const progress = try db.core.loadAppliedSequence(a, "ft");
+    try t.expectEqual(install_next, progress > first);
+    entry.retireCutBefore(null);
+    try t.expectEqual(@as(?u64, null), entry.pendingRevision());
+    entry.replay_closed = null;
+    entry.pending_cut = pending;
+    detached = false;
+    if (via_worker) {
+        // A worker may still be preparing its earlier completion
+        // after an inline writer fast-forwarded a no-text window.
+        const result = DB.publishReplayedTextCut(db.async_context, "ft", first);
+        defer result.finish();
+        try t.expect(result == .done);
+    } else publishCallerTextCut(db.async_context, "ft", first);
+    try t.expectEqual(@as(?u64, null), entry.pendingRevision());
+    try t.expectEqual(install_next, waiter.abandoned.load(.acquire));
+    try t.expectEqual(!install_next, waiter.ready.load(.acquire) != null);
+    const cut = entry.acquireCut();
+    defer if (cut) |reader| reader.release();
+    try t.expectEqual(!install_next, cut != null);
+    if (cut) |reader| try t.expectEqual(first, reader.revision);
+}
+
+test "published text query pins settle a reservation when replay goes idle under contention" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = try TestDirectory.init("idle-replay-reservation");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"state\":\"active\"}" }}, .sync_level = .full_index });
+    try t.expect(try db.executor.pauseWorker("text"));
+    defer db.executor.resumeWorker("text");
+    const entry = db.core.textIndexEntry("text").?;
+    const revision = db.core.nextDerivedSequence();
+    const binding: index_manager_mod.IndexManager.TextCut.Binding = .{
+        .root = db.core.root_generation,
+        .schema = db.core.schemaNamespaceGeneration(),
+        .version = db.core.index_manager.activeSchemaVersion(),
+        .projection = entry.projection_revision,
+        .instance = entry.instance_id,
+    };
+    // A short conflict can be recovered after the watermark. With a
+    // persistent conflict, release the waiter's reservation even when
+    // there will be no second notification or subsequent write.
+    for ([_]bool{ true, false }) |hold_through_notification| {
+        entry.retireCutBefore(null);
+        entry.replay_closed = null; // Simulate the instant before this worker's notification.
+        entry.requestCut(a, db.core.store, binding, revision, revision, 0);
+        const pin = entry.reservePending(revision, binding) orelse return error.MissingReservation;
+        defer pin.release();
+        {
+            try t.expect(entry.apply_mutex.tryLock());
+            const prepared = DB.publishReplayedTextCut(db.async_context, "text", revision);
+            if (!hold_through_notification) entry.apply_mutex.unlock();
+            defer if (hold_through_notification) entry.apply_mutex.unlock();
+            defer prepared.finish();
+            try t.expect(prepared == .reserved);
+            // A second foreground capture sampled the pre-notification
+            // cursor. It must not wait for another replay of this revision.
+            entry.requestCut(a, db.core.store, binding, revision, revision, 0);
+            try t.expectEqual(@as(?u64, null), entry.pendingRevision());
+            try t.expect(!pin.abandoned.load(.acquire));
+            try t.expect(pin.ready.load(.acquire) == null);
+            DB.notifyDerivedAppliedSequenceAdvanced(db.async_context, "text", revision, prepared);
+        }
+        try t.expectEqual(hold_through_notification, pin.abandoned.load(.acquire));
+        try t.expectEqual(!hold_through_notification, pin.ready.load(.acquire) != null);
+        try t.expectEqual(@as(?u64, null), entry.pendingRevision());
+    }
+    // Without a pin, the retry may only seed from the current primary.
+    entry.retireCutBefore(null);
+    entry.replay_closed = null;
+    {
+        try t.expect(entry.apply_mutex.tryLock());
+        const seed = DB.publishReplayedTextCut(db.async_context, "text", revision);
+        entry.apply_mutex.unlock();
+        defer seed.finish();
+        try t.expect(seed == .busy);
+        entry.requestCut(a, db.core.store, binding, revision, revision, 0);
+        try t.expectEqual(@as(?u64, null), entry.pendingRevision());
+        DB.notifyDerivedAppliedSequenceAdvanced(db.async_context, "text", revision, seed);
+        const cut = entry.acquireCut() orelse return error.MissingIdleReader;
+        defer cut.release();
+        try t.expectEqual(revision, cut.revision);
+    }
+    // Once the primary advances, a late callback cannot use the newer
+    // writer tip to complete the previous reservation or retire its successor.
+    entry.retireCutBefore(null);
+    entry.replay_closed = null;
+    entry.requestCut(a, db.core.store, binding, revision, revision, 0);
+    const old = entry.reservePending(revision, binding) orelse return error.MissingReservation;
+    defer old.release();
+    {
+        try t.expect(entry.apply_mutex.tryLock());
+        const prepared = DB.publishReplayedTextCut(db.async_context, "text", revision);
+        entry.apply_mutex.unlock();
+        defer prepared.finish();
+        try t.expect(prepared == .reserved);
+        try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"state\":\"updated\"}" }}, .sync_level = .write });
+        const next = db.core.nextDerivedSequence();
+        try t.expect(next > revision);
+        entry.requestCut(a, db.core.store, binding, next, next, revision);
+        DB.notifyDerivedAppliedSequenceAdvanced(db.async_context, "text", revision, prepared);
+        try t.expectEqual(@as(?u64, next), entry.pendingRevision());
+    }
+    try t.expect(old.abandoned.load(.acquire));
+    try t.expect(old.ready.load(.acquire) == null);
+}
+
+test "published text query pins a completed reader before worker progress becomes visible" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = try TestDirectory.init("text-watermark-handoff");
+    defer tmp.cleanup();
+    var gate: DB.ReplayHandoffTest = .{};
+    DB.test_replay_handoff = &gate;
+    defer DB.test_replay_handoff = null;
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    defer gate.released.store(true, .release);
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try t.expect(try db.executor.pauseWorker("text"));
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"state\":\"selected\"}" }}, .sync_level = .write });
+    // Hold the optional flush lane so a durable cursor cannot mask the
+    // interval between publishing the reader and notifying progress.
+    const ctx = db.async_context;
+    const io = ctx.io orelse std.Options.debug_io;
+    ctx.applied_sequence_flush_mutex.lockUncancelable(io);
+    defer ctx.applied_sequence_flush_mutex.unlock(io);
+    db.executor.resumeWorker("text");
+    const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (!gate.entered.load(.acquire)) {
+        if (platform_time.monotonicNs() >= deadline) return error.TextHandoffTimeout;
+        sleepNs(100 * std.time.ns_per_us);
+    }
+    try t.expectEqual(0, db.executor.appliedSequence("text").?);
+    try t.expectEqual(0, try db.core.loadAppliedSequence(a, "text"));
+    const cut = db.core.textIndexEntry("text").?.acquireCut() orelse return error.MissingTextCut;
+    defer cut.release();
+    try t.expectEqual(1, cut.revision);
+    var result = try db.search(a, .{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "state", .text = "selected" } },
+        .limit = 2,
+    });
+    defer result.deinit();
+    try t.expectEqual(@as(?u64, 1), result.read_revision);
+    try t.expectEqual(1, result.hits.len);
+    try t.expectEqualStrings("a", result.hits[0].id);
 }
 
 test "published text query pins one document generation under continuous replay" {
@@ -167773,7 +168104,7 @@ test "published text query pins the routed primary scope before ranking direct f
         // A discarded slot must not sleep until the request deadline or
         // consume the scorer alone. A fresh admission can reserve it again.
         const primary = db.core.textIndexEntry("primary").?;
-        const retired = primary.takePendingThrough(2) orelse return error.MissingScopedReservation;
+        const retired = primary.claimReplayCompletion(null, null, 2) orelse return error.MissingScopedReservation;
         retired.finish();
         try t.expectError(error.IndexRebuilding, aligning.?.alignReserved());
         try t.expectEqual(1, aligning.?.revision());
@@ -169919,7 +170250,7 @@ test "published text query pins primary while a writer replaces it" {
             const entry = db.core.textIndexEntry("text").?;
             try std.testing.expect(entry.apply_mutex.tryLock());
             defer entry.apply_mutex.unlock();
-            try std.testing.expect(DB.refreshTextCut(db.async_context, "text", requested) == .busy);
+            try std.testing.expect(DB.refreshTextCut(db.async_context, "text", requested, .busy) == .busy);
             try std.testing.expectEqual(@as(?u64, requested), entry.pendingRevision());
         }
         // Move the primary past the requested boundary before the worker

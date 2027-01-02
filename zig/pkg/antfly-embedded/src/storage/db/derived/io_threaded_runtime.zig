@@ -1493,7 +1493,7 @@ fn workerMain(worker: *Worker) void {
             });
         }
 
-        const preparation = if (caught_up_sequence > window.applied)
+        const preparation: AppliedSequenceObserver.Preparation = if (caught_up_sequence > window.applied)
             AppliedSequenceObserver.prepare(runtime.applied_observer, runtime.ctx, worker.kind, caught_up_sequence)
         else
             .done;
@@ -1528,6 +1528,9 @@ fn workerMain(worker: *Worker) void {
         if (applied_sequence_advanced) if (runtime.applied_observer) |observer| {
             observer.advanced(runtime.ctx, worker.name, caught_up_sequence, preparation);
         };
+        // Another publisher can advance the watermark during preparation.
+        // Resolve its reservation even when this notification was superseded.
+        preparation.finish();
 
         if (shouldRefreshReplayCursor(worker, caught_up_sequence)) {
             closeWorkerReplayCursor(runtime, worker);

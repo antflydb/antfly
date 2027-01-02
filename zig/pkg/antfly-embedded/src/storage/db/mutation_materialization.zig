@@ -3359,7 +3359,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // There is no later replay edge for an inline install. Reuse
                 // this shared lease rather than reacquiring it behind a queued
                 // catalog writer while a sibling still holds its own lease.
-                if (publish) |ctx| _ = D.refreshTextCutLocked(ctx, self.entry.config.name, self.progress.sequence);
+                if (publish) |ctx| D.publishInlineTextCutLocked(ctx, self.entry.config.name, self.progress.sequence);
                 self.apply_guard.unlockCatalog();
                 self.resolution.deinit();
                 if (self.merge_permit) |*permit| permit.release();

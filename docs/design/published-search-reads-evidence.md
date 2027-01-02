@@ -389,6 +389,46 @@ RC.11 repeated the 6,400-key field-removal control and found no stale
 top hits, including after restart. That result concerns field removal
 only. The RC still lacks the paired published read.
 
+### Replay publication during active writes
+
+On `db52689e24`, the continuous-write test returned `IndexRebuilding`
+in 28 of 30 runs. In one failure the query had a published reader at
+revision 16, the worker reported 15, and the primary was at 18.
+Pausing a real worker between reader publication and progress notification
+made the rejection deterministic at revision 1 with both cursors at 0.
+
+After using the text coverage proof carried by the retained reader,
+the forced handoff passed 500 times. In the companion continuous-write
+test 497 runs passed and three crashed. All three crash reports placed
+the background merge worker in `buildSegmentInfosAlloc` while checking
+whether to schedule another merge. Replay can replace the index tip
+during that check. The merge worker now holds a reference to the tip
+through policy evaluation and releases it on every return.
+
+With the merge tip pinned, all 1,000 paired repetitions passed. Each
+pair ran the forced handoff and the concurrent replay check. Across
+2,000 executions the runner reported no failures, skips or leaks.
+A separate allocation-failure regression checks the tip reference
+during policy evaluation and after cleanup.
+
+A different test held the index busy until the last replay callback
+returned. Before the fix, the original primary could stay pending with
+no writer left to trigger publication. The regression now checks that
+the original claim is settled, that a late reservation cannot miss
+completion, and that an intervening write cannot pair an older primary
+with newer postings. A caller-replay test separately holds the catalog
+exclusive through the last checkpoint notification.
+
+The workerless Lite control saves a primary reservation, commits a
+replacement, then delivers the earlier checkpoint notification. In one
+case only the primary advanced and the old pair must remain usable.
+In the other, the replacement's postings also landed and the earlier
+reservation must be released without a result.
+Run the same ordering through the worker callback to model an empty
+text interval that a foreground writer fast-forwarded. The overtake
+case failed first for the caller and again for the worker when the
+guard covered only caller notifications.
+
 ### Reproduction
 
 Reproduce the deterministic admission tests and the local HTTP check
@@ -397,6 +437,13 @@ cases. The loopback workloads above are separate from that ladder.
 
 ```sh
 python3 tools/run_bounded_zig_build.py -- build antfly-query-capture-test \
+  -Dtest-filter="text merge policy pins the writer tip" \
+  -Dtest-filter="published text query pins a completed reader" \
+  -Dtest-filter="published text query pins one document generation under continuous replay" \
+  -Dtest-filter="published text query pins settle a reservation" \
+  -Dtest-filter="published text query pins a caller replay boundary" \
+  -Dtest-filter="published text query pins reject replay overtaken" \
+  -Dtest-filter="io threaded applied callback observes" \
   -Dtest-filter="published text query pins the routed primary scope" \
   -Dtest-filter="published text query pins public source projection" \
   -Dtest-filter="published text query pins multiple text indexes" \

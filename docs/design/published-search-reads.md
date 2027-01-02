@@ -576,9 +576,38 @@ The text worker offers its immutable reader after replay and checkpoint
 processing, before making the applied sequence visible to a synchronous
 writer. It takes the same shared catalog lease as replay input. It has
 already released the scheduler and index writer locks and never waits
-for database apply admission. On contention for an individual index,
-keep the primary reservation for a retry. Dense lifecycle notification
-still runs after the watermark, outside the scheduler lock.
+for database apply admission. Caller-driven replay takes a shared
+catalog lease after checkpointing, even for its last batch. Inline commits
+reuse the lease they already hold.
+
+Under the index's publication mutex, completion closes the revision in
+the current root and schema namespace and takes the pending primary, if
+any. Reservation checks that boundary both before opening the primary
+and when installing it. Closing a revision prevents a late reservation
+from waiting for a callback that already ran. It proves no index coverage.
+
+If the index is busy, the replay worker owns the claimed primary through
+its bounded retries. A retry checks the actual primary sequence under
+the index guard before pairing it with postings. A worker without a claim
+can seed a current pair but cannot take another worker's reservation.
+Finish or release the original claim even if another publisher advances
+the watermark first. A waiter whose reservation was released can then
+reacquire a compatible statement without waiting for another write.
+Dense lifecycle notification runs after the watermark, outside the
+scheduler lock.
+
+Background merge planning also needs a live reader. After it releases
+apply ownership, it pins the writer tip while inspecting segment sizes
+and deletion masks, including when allocation fails. Replay can replace
+the tip during this work.
+
+The replay cursor reports progress to waiters. A newly opened primary
+read must prove text coverage against that cursor or the replay journal.
+A published pair already proved coverage at its own revision. During
+handoff its revision can lead both the reported and persisted cursors.
+Keep enforcing the binding, identity, lag, pressure, quarantine and
+minimum revision checks on that pair. Generated payloads still require
+an independent coverage check.
 
 Lite can install a text update inside the primary commit. The staged
 checkpoint borrows the consumer name from the pinned catalog entry
@@ -588,6 +617,19 @@ index lock and offers the reader under that same catalog lease. This
 path can precede the target notification, so it also consults the
 cached scope plan. Neither abort nor failed installation publishes a
 reader. Retention remains bounded after the write completes.
+
+Caller-driven replay and Lite can make a checkpoint durable before
+the completion callback runs. A later writer may have installed a
+different tip by then. Under the index guard, verify that no inline
+install is pending and the durable checkpoint still names the claimed
+revision. The document store may already be ahead.
+
+Even a replay worker can be overtaken if a writer advances its cursor
+across a journal interval with no text changes. Only native-catalog
+indexes support this inline path. For these workers reject a durable
+checkpoint newer than the claim, but allow deferred checkpointing
+behind it. A seed without a reserved primary always requires the
+current primary at the exact publication revision.
 
 A physical multi-range read can require the exact primary revision
 selected under overlapping fences. Moving a predicate out of the

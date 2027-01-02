@@ -2103,6 +2103,12 @@ pub const IndexManager = struct {
         // primary while a candidate transaction is being opened.
         replay_read_epoch: u64 = 0,
 
+        // The worker claims its final publication opportunity before
+        // updating the applied watermark. A reader with the old cursor
+        // must not enqueue a second primary behind that claim. This only
+        // closes reservations. It never certifies index coverage.
+        replay_closed: ?struct { root: u64, schema: u64, revision: u64 } = null,
+
         /// Monotonic catalog identity. Admission planning may release the
         /// catalog lock while it waits, then reject a delete/recreate ABA
         /// before publishing a plan derived from the old schema.
@@ -2243,6 +2249,11 @@ pub const IndexManager = struct {
             }
         };
 
+        fn reservationClosed(self: *const TextIndex, binding: TextCut.Binding, revision: u64) bool {
+            const closed = self.replay_closed orelse return false;
+            return binding.root == closed.root and binding.schema == closed.schema and revision <= closed.revision;
+        }
+
         fn coalesces(pin: *const PendingCut, binding: TextCut.Binding, revision: u64, applied: u64) bool {
             // Registry replacement advances the namespace even when a
             // schema version and the physical text writer are reused.
@@ -2258,6 +2269,7 @@ pub const IndexManager = struct {
             const epoch = blk: {
                 while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
                 defer self.cut_mutex.unlock();
+                if (self.reservationClosed(binding, revision)) return;
                 if (identity == null) if (self.cut) |cut| {
                     if (std.meta.eql(cut.binding, binding) and
                         (cut.revision >= revision or (revision - cut.revision <= max_text_cut_lag and !self.wantsScopeCut(revision)))) return;
@@ -2301,7 +2313,7 @@ pub const IndexManager = struct {
             // A foreground reader can publish while beginReadTxn runs.
             // No replay callback will complete a reservation for that cut.
             const covered = if (self.cut) |cut| cut.revision >= revision and std.meta.eql(cut.binding, binding) else false;
-            const install = !covered and self.replay_read_epoch == epoch and
+            const install = !covered and !self.reservationClosed(binding, revision) and self.replay_read_epoch == epoch and
                 (old == null or !coalesces(old.?, binding, revision, applied));
             if (install) self.pending_cut = pin;
             self.cut_mutex.unlock();
@@ -2338,9 +2350,15 @@ pub const IndexManager = struct {
             return if (self.pending_cut) |pin| pin.revision else null;
         }
 
-        pub fn takePendingThrough(self: *TextIndex, revision: u64) ?*PendingCut {
+        pub fn claimReplayCompletion(self: *TextIndex, root: ?u64, schema: ?u64, revision: u64) ?*PendingCut {
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             defer self.cut_mutex.unlock();
+            if (root) |r| if (schema) |ns| {
+                if (self.replay_closed) |closed| {
+                    if (closed.root == r and (closed.schema > ns or (closed.schema == ns and closed.revision >= revision))) return null;
+                }
+                self.replay_closed = .{ .root = r, .schema = ns, .revision = revision };
+            };
             const pin = self.pending_cut orelse return null;
             if (pin.revision > revision) return null;
             self.pending_cut = null;
@@ -59431,6 +59449,44 @@ const StaleTextMergeFixture = struct {
         for (ours.segments, theirs.segments) |a, b| try std.testing.expectEqual(b.id, a.id);
     }
 };
+
+test "text merge policy pins the writer tip through allocation failure" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.init(t.allocator, &tmp);
+    defer fixture.deinit();
+    const index = &fixture.textEntry().persistent;
+    const tip = index.acquireSnapshot();
+    defer tip.release();
+    const refs = @atomicLoad(u32, &tip.ref_count, .acquire);
+    // The allocation immediately before traversing the segments is a
+    // point at which replay could drop the writer's reference. Observe
+    // the scheduler's own pin here without relying on thread timing.
+    const Probe = struct {
+        snapshot: *index_mod.IndexSnapshot,
+        observed: u32 = 0,
+
+        fn fail(ctx: *anyopaque, _: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.observed = @atomicLoad(u32, &self.snapshot.ref_count, .acquire);
+            return null;
+        }
+    };
+    var probe = Probe{ .snapshot = tip };
+    const failing = Allocator{ .ptr = &probe, .vtable = &.{
+        .alloc = Probe.fail,
+        .resize = Allocator.noResize,
+        .remap = Allocator.noRemap,
+        .free = Allocator.noFree,
+    } };
+    try t.expectError(error.OutOfMemory, text_index_maintenance.needsMerge(failing, index, .{}));
+    try t.expect(probe.observed > refs);
+    try t.expectEqual(refs, @atomicLoad(u32, &tip.ref_count, .acquire));
+    _ = try text_index_maintenance.needsMerge(t.allocator, index, .{});
+    try t.expectEqual(refs, @atomicLoad(u32, &tip.ref_count, .acquire));
+}
 
 // A merge whose inputs a peer retired is refused at the tip. Its completion,
 // which may hold the database-wide apply lock, only records that the index

@@ -615,6 +615,7 @@ const ManualRuntime = struct {
                     manager.noteDenseReplayAdvance(caught_up_sequence, worker.target_sequence);
             }
             if (self.applied_observer) |observer| observer.advanced(self.ctx, worker.name, caught_up_sequence, preparation);
+            preparation.finish();
         }
     }
 
