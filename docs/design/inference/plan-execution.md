@@ -32143,7 +32143,8 @@ source arithmetic.
   (`embedding_gemma2_media_weights.zig`) as the shared block's RMS sandwich
   layers; its tower has no clamp bounds and no standardization. The
   attention schedule is the backend's reduced one (Metal has none and takes
-  F32, native its BLAS tiles); on CUDA EmbeddingGemma 2 keeps F32 operands.
+  F32, native its BLAS tiles, CUDA its F16 tiles with F32 softmax and
+  accumulation).
   EmbeddingGemma 2's CUDA image rows are F32 now: the BF16 "source"
   rounding (`sourcePixelStorage`, the padded source rows) only fed the
   resident tower.
@@ -32197,6 +32198,12 @@ slower than the retained schedules it replaces; not attributed yet (the
 schedules skipped the plan's per-request host encoding). Both arms are well
 ahead of PyTorch.
 
+Re-measured after the tape's backend halves were deleted and `plan-followups`
+merged (same harness, medians of passes 1 to 7): 5 s 25.97 base, 26.60
+before the deletion, 26.47 after; 30 s 102.05, 103.47, 103.39; the 896 image
+158.3, 147.9, 147.9. The deletion changed nothing measurable; the audio vectors
+are still bit-identical to base.
+
 ### CUDA (glowworm, GB10)
 
 Agreement with PyTorch (transformers 5.27.1, CUDA, F32 weights and
@@ -32214,22 +32221,31 @@ CLI on the shared GPU lane (correctness runs, not timings):
 Before, on the resident engine, the 896 image agreed at 0.999804 and the 5,600
 image at 0.999530 with PyTorch f32 (the GB10 row of the 2026-12-27
 qualification). The device patch producer still rounds pixels to BF16, as
-before; the tower and its projections are now F32 with BF16 weights.
+before; the tower's activations are now F32, its projections BF16 GEMMs over
+the weights' BF16 mirrors and its attention the F16 tiles. (These cosines
+are from the mirror build, before the attention change; the final build's are
+in the timing table below.)
 
-CUDA time, shared lane, before the BF16-mirror fix (indicative only: the
-shared lane admits other correctness jobs, so these are not timings),
-passes 1 to 5 of one process each:
+CUDA time, exclusive (`~/eg2m-work/gtime2.sh` on glowworm: the priority
+lane, the GPU quiet before the first run, builds held outside the lock),
+ReleaseFast pruned dev CLI, eight passes in one process, medians of passes
+1 to 7. Base is the resident engine (non-plan tower and encoder, 1d870da8da);
+new is this branch's final head (planned tower with BF16-mirror projections
+and F16-tile attention, planned audio encoder, planned backbone). PyTorch
+(transformers 5.27.1, CUDA) from the same harness's earlier exclusive run on
+the same files.
 
-| Case | base (resident engine, non-plan) | new before the fix (plan) |
-|---|---|---|
-| image 896 x 896 | 74-76 ms | 414-429 ms |
-| audio 30 s | 50-53 ms | 38-43 ms |
+| Case | base ms (resident) | new ms (plan) | PyTorch f32 | PyTorch bf16 | peak RSS base / new MiB | cosine vs PyTorch f32, base / new |
+|---|---|---|---|---|---|---|
+| image 896 x 896 | 66.8 | 53.6 | 173.6 | 88.7 | 735 / 745 | 0.999804 / 0.999987 |
+| image 2,048 x 2,048 | 73.7 | 62.7 | 198.3 | 125.2 | 775 / 787 | 0.998864 / 0.999939 |
+| image 5,600 x 5,600 | 179.7 | 168.0 | 467.5 | 374.2 | 909 / 918 | 0.999530 / 0.999900 |
+| audio 5 s | 15.4 | 12.1 | 71.8 | 54.6 | 829 / 860 | 0.999985 / 0.999997 |
+| audio 30 s | 43.0 | 34.2 | 118.9 | 64.2 | 837 / 868 | 0.999926 / 0.999984 |
 
-The image gap is the F32 `linearNoBias` route described below; the fix gives
-the tower's weights their BF16 mirror. The exclusive timing of the fixed build
-(base, new, PyTorch f32 and bf16 on all five cases, `~/eg2m-work/gtime.sh` on
-glowworm under the priority lane) was still queued behind the GPU lane when
-this was written.
+The planned build before the attention change (BF16 mirror only) took
+360.7, 375.7 and 493.1 ms on the three images in the same harness; the
+attention route below was the difference.
 
 The ordered-media test against the official F32 oracle ("embeddinggemma2
 ordered media matches official F32 oracle", Metal, regenerated with the
@@ -32249,6 +32265,19 @@ image 0.999999963 (largest element difference 8.5e-5).
   (`CudaCompute.ensureEmbeddingGemma2Bf16Mirror`, once per model, the same
   copy the resident tower made), so `linearNoBias` over several rows takes
   the BF16 cuBLASLt GEMM.
+- **CUDA image, still 5 times slower with the mirror.** The exclusive timing
+  of the mirror build gave 360.7 ms against the resident tower's 68.7 at 896
+  x 896. The rest was attention: EmbeddingGemma 2's tower asked for F32
+  attention on CUDA, and over 3,136 patches `sdpaUnmaskedAttention` fell to
+  the one-row-per-CTA F32 kernel (`launchWindowRowsAttentionF32`). The F32
+  vendor score and value products (`tryUnmaskedTiledF32Attention`) took it
+  to 150 ms (cosine against PyTorch F32 0.999979). The tower now asks for the
+  reduced schedule on CUDA as on the other backends: the F16 register tiles
+  (F16 operands, F32 softmax and accumulation; three more mantissa bits than
+  the BF16 attention the resident tower ran), 54 ms, cosine 0.999987 at 896
+  and 0.999900 at 5,600 (the resident tower: 0.999804 and 0.999530). Shapes
+  past the tiles (more than 3,136 patches or four images) take the F32
+  vendor tiles.
 - **Tests of the deleted routes.** The BF16 "source" pixel and pooling tests,
   the Metal vision-workspace test, the eager-layer view test and the
   pipelined-frame half of the Metal conformer cohort test exercised routes
@@ -32304,12 +32333,11 @@ Switches deleted: `ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN`,
 |---|---|---|
 | `zig build check check-inference-tests -Dstrip=true -Dtest-architectures=embedding_gemma2,gpt` | macOS (stinkbug), final head | pass |
 | the same with `-Dcuda=true`, and plain `check` | Linux (glowworm), final head | pass |
-| `scripts/check_pruned_builds.sh --jobs 2` | Linux | 68 builds, 0 failed |
-| `zig build wasm -Dwasm=true` | Linux | fails at `models/tensor_store.zig:884` (`MmapRegion.fd`), the same on the base 1d870da8da |
-| Filtered Metal tests (`embeddinggemma2`, `gemma4`, `Gemma 4`, `Gemma4`, `projector`, `sandwich`, `vision tower`, `audio`) | stinkbug, test binary of the branch before its last test fixes | 960 passed, 152 skipped, 3 failed: the two BF16 source-pixel tests (deleted since) and the Metal conformer cohort test's pipelined-frame half (removed since) |
+| `scripts/check_pruned_builds.sh --jobs 2` | Linux, final head | 68 builds, 0 failed |
+| `zig build wasm -Dwasm=true -Dstrip=true` | Linux, final head | pass (the browser tensor store fix came in with `plan-followups`) |
+| Filtered Metal tests (`embeddinggemma2`, `gemma4`, `Gemma 4`, `Gemma4`, `projector`, `sandwich`, `vision tower`, `audio`) | stinkbug, test binary of the head before the last merge | 910 passed, 144 skipped, 0 failed |
 | "embeddinggemma2 ordered media matches official F32 oracle" | stinkbug, Metal | pass (above) |
-| The same CUDA filters | glowworm, test binary before the source-pixel deletion | 929 passed, 191 skipped, 3 failed: the three BF16 source-pixel tests, deleted since |
-| The same CUDA filters | glowworm, test binary after it (before the BF16-mirror fix) | 927 passed, 190 skipped; one failure, an NVDEC video fixture whose CUDA context creation hit `CUDA_ERROR_OUT_OF_MEMORY` in the shared lane |
+| The same filters and `planned media` on CUDA | glowworm, final head | 882 passed, 176 skipped, 0 failed |
 
 ## Native CPU kernels, round 12, 2027-01-01
 
