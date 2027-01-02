@@ -78,6 +78,8 @@ pub const Rejection = enum(u8) {
     sql_lock_plan_limit_exceeded = 38,
 
     unique_constraint_violation = 39,
+    // The ordinary row failed history admission in the primary write.
+    history_full = 40,
 
     const LockFailure = @import("pessimistic_lock/control.zig").Rejection;
     const LockMapping = struct { tag: Rejection, cause: LockFailure };
@@ -256,6 +258,7 @@ pub const Rejection = enum(u8) {
             24 => .row_policy_mutation_unsupported,
             25 => .row_policy_unsupported,
             39 => .unique_constraint_violation,
+            40 => .history_full,
             else => {
                 inline for (lock_failures) |row| if (@backingInt(row.tag) == bytes[16]) return row.tag;
                 return error.InvalidTimelineRecord;
@@ -281,7 +284,11 @@ test "statement lock denials preserve the exact outcome through receipt replay" 
     const unique = try Rejection.decode(Rejection.unique_constraint_violation.encode(entry, &bytes));
     try std.testing.expectEqual(Rejection.unique_constraint_violation, unique);
     try std.testing.expect(unique.lockFailure() == null);
-    bytes[16] = 40;
+    const pressure = try Rejection.decode(Rejection.history_full.encode(entry, &bytes));
+    try std.testing.expectEqual(@as(u8, 40), bytes[16]);
+    try std.testing.expectEqual(Rejection.history_full, pressure);
+    try std.testing.expect(pressure.lockFailure() == null);
+    bytes[16] = 41;
     try std.testing.expectError(error.InvalidTimelineRecord, Rejection.decode(&bytes));
 }
 

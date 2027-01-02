@@ -352,12 +352,12 @@ def unknown_stateless_conflict(status, body):
     return unknown_batch_conflict(status, body, identified=False)
 
 
-def unknown_batch_conflict(status, body, *, identified):
+def unknown_batch_conflict(status, body, *, identified, allow_legacy=True):
     """Only a retained batch identity can reconcile an unknown outcome."""
     if status != 409:
         return False
     if body == b"write outcome unknown":
-        return True
+        return allow_legacy
     try:
         problem = json.loads(body)
     except ValueError:
@@ -468,6 +468,7 @@ def read_mixed_document(
     label=None,
     counter=None,
     timeout=8,
+    server_attempt_ms=None,
 ):
     started = time.monotonic()
     deadline = started + timeout
@@ -486,7 +487,24 @@ def read_mixed_document(
             try:
                 remaining = deadline - time.monotonic()
                 assert remaining > 0, (key, count, retries)
-                status, body, headers = json_response(uri, "GET", timeout=remaining)
+                if server_attempt_ms is None:
+                    status, body, headers = json_response(uri, "GET", timeout=remaining)
+                else:
+                    # A sealed voter can spend a whole request waiting on
+                    # its old route. Bound the server's work so an explicit
+                    # refusal leaves time to resolve the successor. Reserve
+                    # 100 ms for delivery as the caller deadline approaches.
+                    budget_ms = min(
+                        server_attempt_ms, max(1, int(remaining * 1000) - 100)
+                    )
+                    status, body, headers = json_response(
+                        uri,
+                        "GET",
+                        headers={"X-Antfly-Timeout-Ms": str(budget_ms)},
+                        timeout=remaining,
+                    )
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("ReadIndex reply arrived after the deadline")
             except TimeoutError as err:
                 err.add_note(
                     f"ReadIndex GET key={key} count={count} reader={reader} "
@@ -725,6 +743,39 @@ def verify_identified_delete(left, right, group, read_path):
     assert status == 200 and json.loads(body)["count"] == 1, (status, body)
 
 
+def submit_receipt_batch(batch_url, payload, headers, retries):
+    """Run one identified batch under the original eight-second request budget."""
+    key = headers["Idempotency-Key"]
+    assert key
+    encoded = json.dumps(payload).encode()
+    deadline = time.monotonic() + 8
+    while (remaining := deadline - time.monotonic()) > 0:
+        status, body = json_request(
+            batch_url, "POST", encoded, headers=headers, timeout=remaining
+        )
+        if status == 201:
+            result = json.loads(body)
+            assert result["status"] == "committed", (key, result)
+            if time.monotonic() >= deadline:
+                break
+            return result
+        # Keep explicit refusals separate from identified receipt lookups.
+        # A generic 409, mismatched payload or unkeyed unknown must fail.
+        if unknown_batch_conflict(status, body, identified=True, allow_legacy=False):
+            retries["outcome_unknown"] += 1
+        elif (reason := definite_write_rejection(status, body)) is not None:
+            retries[reason] += 1
+        else:
+            raise AssertionError((key, status, body))
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+    raise TimeoutError(f"Receipt deadline expired for {key} with retries {retries}")
+
+
+def verify_identified_receipt(batch_url, payload, headers, expected, retries):
+    result = submit_receipt_batch(batch_url, payload, headers, retries)
+    assert result == expected, (headers["Idempotency-Key"], result, expected)
+
+
 def write_identified_batch(batch_url, group, key, count, payload, attempts, retries):
     deadline = time.monotonic() + 35
     # Every retry retains the same public identity and exact request bytes.
@@ -734,9 +785,7 @@ def write_identified_batch(batch_url, group, key, count, payload, attempts, retr
         "Content-Type": "application/json",
         "Idempotency-Key": f"{group}:{key}-{count}",
     }
-    while True:
-        remaining = deadline - time.monotonic()
-        assert remaining > 0, (key, count, retries)
+    while (remaining := deadline - time.monotonic()) > 0:
         attempts.append(time.monotonic_ns())
         try:
             status, body = json_request(
@@ -752,6 +801,8 @@ def write_identified_batch(batch_url, group, key, count, payload, attempts, retr
             if status == 201:
                 result = json.loads(body)
                 assert result["status"] == "committed", result
+                if time.monotonic() >= deadline:
+                    break
                 return result
             # Cutover can surface a batch conflict. Keep the key if
             # any earlier attempt had an ambiguous outcome.
@@ -769,6 +820,19 @@ def write_identified_batch(batch_url, group, key, count, payload, attempts, retr
             else:
                 raise AssertionError((key, count, status, body))
         time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+    raise TimeoutError(
+        f"Cutover deadline expired for {headers['Idempotency-Key']} with retries {retries}"
+    )
+
+
+@contextmanager
+def measure_cutover_stage(durations_ms, stage):
+    """Include all admission waits and retries within the control operation."""
+    start = time.monotonic_ns()
+    try:
+        yield
+    finally:
+        durations_ms[stage] = round((time.monotonic_ns() - start) / 1e6, 3)
 
 
 def exercise_public_cutover_traffic(
@@ -781,6 +845,7 @@ def exercise_public_cutover_traffic(
     clients=4,
     warm_seconds=0,
     receipts=None,
+    control_ms=None,
 ):
     batch_url = writer + "/db/v1/tables/placed/batch"
     keys = [f"{operation}-{client}" for client in range(clients)]
@@ -833,7 +898,7 @@ def exercise_public_cutover_traffic(
             first_ack.set()
             began = time.monotonic_ns()
             read_retries = assert_mixed_document(
-                reader, key, count, indexed=False, cold=True
+                reader, key, count, indexed=False, cold=True, server_attempt_ms=2500
             )
             read_windows.append((began, time.monotonic_ns()))
             retries["read_unavailable"] += sum(read_retries.values())
@@ -860,10 +925,20 @@ def exercise_public_cutover_traffic(
             if warm_seconds:
                 time.sleep(warm_seconds)
             start = time.monotonic_ns()
-            active = cutover()
-            observed = time.monotonic_ns()
-            completed.set()
-            results = [future.result() for future in futures]
+            observed = None
+            try:
+                active = cutover()
+                observed = time.monotonic_ns()
+                completed.set()
+                results = [future.result() for future in futures]
+            except Exception as exc:
+                # Compare a failed GET's start and budget with the actual
+                # control interval, even when no summary can be emitted.
+                exc.add_note(
+                    f"cutover={operation} start_ns={start} observed_ns={observed} "
+                    f"control_ms={control_ms or {}}"
+                )
+                raise
         finally:
             stop.set()
 
@@ -926,6 +1001,7 @@ def exercise_public_cutover_traffic(
                     end - began for began, end in reads if start <= began < observed
                 ),
                 "retries": dict(retries),
+                **({"control_ms": control_ms} if control_ms is not None else {}),
                 **warm_metrics,
             }
         ),
@@ -9336,24 +9412,22 @@ def assert_initial_placement(
             (selector,) = selectors(candidate)
             generation = selector.read_bytes()
             assert generation[:4] in (b"QWG1", b"QWG3"), generation
-        scheduled_retries = []
+        scheduled_receipts = []
+        receipt_retries = Counter()
         if scheduled:
             prior_reopens = logs[local].read_text().count(reopened_message)
             # Cross the threshold again without restarting the process or
             # issuing a manual compaction request.
             for sequence in range(threshold * 2):
                 identity = {"Idempotency-Key": f"{group}:scheduled-next-{sequence}"}
-                status, body = json_request(
+                result = submit_receipt_batch(
                     restarted[witness]["api_url"] + batch_path,
-                    "POST",
                     increment,
-                    headers=identity,
+                    identity,
+                    receipt_retries,
                 )
-                assert status == 201 and json.loads(body)["transformed"] == 1, (
-                    status,
-                    body,
-                )
-                scheduled_retries.append(identity)
+                assert result["transformed"] == 1, result
+                scheduled_receipts.append((identity, result))
             log = await_log(local, reopened_message, occurrences=prior_reopens + 1)
             print(
                 [line for line in log.splitlines() if reopened_message in line][-1],
@@ -9416,7 +9490,7 @@ def assert_initial_placement(
                     assert not (selector.parent / "wal").exists()
                 assert selector.read_bytes() == selection
 
-        expected = 2 + len(scheduled_retries)
+        expected = 2 + len(scheduled_receipts)
         recovered = cold_open_data_majority(
             restarted, (local, cold_peer), read_path, expected
         )
@@ -9460,17 +9534,16 @@ def assert_initial_placement(
             status,
             body,
         )
-        for identity in scheduled_retries:
-            status, body = json_request(
+        for identity, result in scheduled_receipts:
+            verify_identified_receipt(
                 recovered[local]["api_url"] + batch_path,
-                "POST",
                 increment,
-                headers=identity,
+                identity,
+                result,
+                receipt_retries,
             )
-            assert status == 201 and json.loads(body)["transformed"] == 1, (
-                status,
-                body,
-            )
+        if scheduled:
+            print(f"Scheduled receipt retries: {dict(receipt_retries)}", flush=True)
         for voter in (local, cold_peer):
             assert_mixed_document(
                 recovered[voter]["api_url"], "first", expected, False, cold=True
@@ -9620,13 +9693,15 @@ def assert_initial_placement(
 
         batch_path = "/db/v1/tables/placed/batch"
 
+        receipt_retries = Counter()
+
         def assert_original_receipt(writer):
-            status, body = json_request(
-                writer + batch_path, "POST", batch, headers=write_headers
-            )
-            assert status == 201 and json.loads(body) == original_receipt, (
-                status,
-                body,
+            verify_identified_receipt(
+                writer + batch_path,
+                batch,
+                write_headers,
+                original_receipt,
+                receipt_retries,
             )
             status, body = json_request(
                 writer + batch_path,
@@ -12338,12 +12413,12 @@ def assert_initial_placement(
 
                 def check_cold_history(api, retry_count):
                     assert_original_receipt(api)
-                    status, body = json_request(
-                        api + batch_path, "POST", retry_batch, headers=retry_headers
-                    )
-                    assert status == 201 and json.loads(body) == replayed_receipts[0], (
-                        status,
-                        body,
+                    verify_identified_receipt(
+                        api + batch_path,
+                        retry_batch,
+                        retry_headers,
+                        replayed_receipts[0],
+                        receipt_retries,
                     )
                     assert_mixed_document(
                         api, retry_key, retry_count, indexed=False, cold=True
@@ -12355,20 +12430,15 @@ def assert_initial_placement(
                         for sequence, (payload, expected) in enumerate(
                             cutover_receipts[key]
                         ):
-                            status, body = json_request(
+                            verify_identified_receipt(
                                 api + batch_path,
-                                "POST",
                                 payload,
-                                headers={
-                                    "Idempotency-Key": f"{group}:{key}-{sequence}"
+                                {
+                                    "Content-Type": "application/json",
+                                    "Idempotency-Key": f"{group}:{key}-{sequence}",
                                 },
-                            )
-                            assert status == 201 and json.loads(body) == expected, (
-                                key,
-                                sequence,
-                                status,
-                                body,
                                 expected,
+                                receipt_retries,
                             )
                         assert_mixed_document(api, key, count, indexed=False, cold=True)
 
@@ -12386,32 +12456,40 @@ def assert_initial_placement(
                         "successor": [physical_root(voter) for voter in next_roster],
                     }
 
-                    def replace_voter():
-                        approval = catalog_call(
-                            cluster, node, {"reserve_quepaxa_successor": candidate}
-                        )
-                        cut = control(
-                            donor_voter, {"seal": {}}, epoch=epoch, approval=approval
-                        )
+                    control_ms = {}
+
+                    def replace_voter(*, control_ms=control_ms):
+                        with measure_cutover_stage(control_ms, "reserve"):
+                            approval = catalog_call(
+                                cluster, node, {"reserve_quepaxa_successor": candidate}
+                            )
+                        with measure_cutover_stage(control_ms, "seal"):
+                            cut = control(
+                                donor_voter,
+                                {"seal": {}},
+                                epoch=epoch,
+                                approval=approval,
+                            )
                         assert cut["cut"]["index"] > activations[-1]["cut"]["index"], (
                             cut
                         )
                         stage = {"donor_node": donor_voter, "cut": cut["cut"]}
-                        receipts = [
-                            control(
+                        with measure_cutover_stage(control_ms, "stage_retained"):
+                            retained = control(
                                 donor_voter,
                                 {"stage": stage},
                                 epoch=epoch,
                                 approval=approval,
-                            ),
-                            control(
+                            )
+                        with measure_cutover_stage(control_ms, "stage_incoming"):
+                            joined = control(
                                 incoming,
                                 {"stage": {**stage, "compacted_history": True}},
                                 epoch=epoch,
                                 approval=approval,
-                            ),
-                        ]
-                        activate_replacement(cut, receipts)
+                            )
+                        with measure_cutover_stage(control_ms, "activate"):
+                            activate_replacement(cut, [retained, joined])
                         return cut
 
                     cut, counts = exercise_public_cutover_traffic(
@@ -12421,6 +12499,7 @@ def assert_initial_placement(
                         replace_voter,
                         operation=f"placement-churn-{epoch}",
                         receipts=cutover_receipts,
+                        control_ms=control_ms,
                     )
                     activations.append(cut)
                     acknowledged.update(counts)
@@ -12508,18 +12587,22 @@ def assert_initial_placement(
                 for voter in (other, returning):
                     api = final[voter]["api_url"]
                     check_cold_history(api, 2)
-                    status, payload = json_request(
-                        api + batch_path, "POST", retry_batch, headers=fresh_headers
-                    )
-                    assert status == 201 and json.loads(payload) == fresh_receipt, (
-                        status,
-                        payload,
+                    verify_identified_receipt(
+                        api + batch_path,
+                        retry_batch,
+                        fresh_headers,
+                        fresh_receipt,
+                        receipt_retries,
                     )
                     assert_mixed_document(api, retry_key, 2, indexed=False, cold=True)
                 print(
                     f"Returning voter {returning} formed a cold quorum with "
                     f"{donor_voter} after missing {replacement_count - 2} live cutovers "
                     f"and recovered its next write with {other} after donor loss",
+                    flush=True,
+                )
+                print(
+                    f"Replacement receipt retries: {dict(receipt_retries)}",
                     flush=True,
                 )
                 print(

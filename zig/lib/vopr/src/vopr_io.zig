@@ -25,6 +25,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const choices = @import("choice.zig");
 const event = @import("event.zig");
 const health_mod = @import("health.zig");
 const ids = @import("id.zig");
@@ -445,6 +446,16 @@ pub const VoprIo = struct {
         self.first_violation = null;
     }
 
+    /// Borrow this world's deterministic entropy for APIs taking std.Random.
+    /// The returned interface has the same lifetime as io().
+    pub fn randomSource(self: *VoprIo) std.Random {
+        return std.Random.init(self, struct {
+            fn fill(world: *VoprIo, bytes: []u8) void {
+                world.io().random(bytes);
+            }
+        }.fill);
+    }
+
     pub fn entropyCallCount(self: *const VoprIo) u64 {
         return self.random_calls;
     }
@@ -477,6 +488,42 @@ pub const VoprIo = struct {
         any_future: *std.Io.AnyFuture,
     ) ?task_mod.TaskSnapshot {
         return self.tasks.futureSnapshot(any_future);
+    }
+
+    /// Drive the virtual OS from the harness until a specific task
+    /// finishes. Leave the future and sibling tasks with their caller.
+    /// This also permits inspecting or cancelling a stalled world.
+    pub fn driveUntilFinished(
+        self: *VoprIo,
+        a: std.mem.Allocator,
+        future: *std.Io.AnyFuture,
+        source: choices.Source,
+        comptime site: []const u8,
+        budget: usize,
+    ) !void {
+        var enabled: transition.List = .{};
+        defer enabled.deinit(a);
+        var events: event.Sink = .{};
+        defer events.deinit(a);
+        const port = self.scheduler();
+        var step: usize = 0;
+        while (true) : (step += 1) {
+            const snapshot = self.futureTaskSnapshot(future) orelse return error.VoprIoTaskMissing;
+            if (snapshot.status == .finished) return;
+            if (step == budget) return error.VoprIoTaskBudgetExceeded;
+            enabled.items.clearRetainingCapacity();
+            events.deinit(a);
+            try port.enumerateReady(&enabled, a);
+            try enabled.canonicalize();
+            if (enabled.items.items.len == 0) return error.VoprIoTaskStalled;
+            const next = try source.choose(.{
+                .site_id = ids.stable("choice", site),
+                .site_name = site,
+                .occurrence = step,
+                .enabled = enabled.items.items,
+            });
+            try port.executeReady(next, &events, a);
+        }
     }
 
     pub fn taskSnapshotAt(self: *const VoprIo, index: usize) ?task_mod.TaskSnapshot {
@@ -686,6 +733,10 @@ pub const VoprIo = struct {
 
     pub fn crashFileSystem(self: *VoprIo) !void {
         try self.files.crash();
+    }
+
+    pub fn crashStorageUnderPrefix(self: *VoprIo, prefix: []const u8) !void {
+        try self.files.crashUnderPrefix(prefix);
     }
 
     /// Injects a connection-reset style close rather than an orderly FIN.
@@ -1770,6 +1821,27 @@ test "VoprIo constructs configured instrumentation identity directly" {
     const baseline = artifactBackendIds();
     try std.testing.expectEqualSlices(ids.StableId, &expected, &configured);
     try std.testing.expect(!std.mem.eql(ids.StableId, &baseline, &configured));
+}
+
+test "VoprIo targeted drive leaves the task future owned and enforces the exact step budget" {
+    const Task = struct {
+        fn value() u64 {
+            return 71;
+        }
+    };
+    const a = std.testing.allocator;
+    var sim = try VoprIo.init(.{ .task_allocator = a });
+    defer sim.deinit();
+    var task = try sim.io().concurrent(Task.value, .{});
+    const future = task.any_future.?;
+    var seeded = choices.Seeded.init(947);
+    try std.testing.expectError(error.VoprIoTaskBudgetExceeded, sim.driveUntilFinished(a, future, seeded.source(), "drive.test", 0));
+    try std.testing.expectEqual(1, sim.resourceSnapshot().active_tasks);
+    try sim.driveUntilFinished(a, future, seeded.source(), "drive.test", 1);
+    try sim.driveUntilFinished(a, future, seeded.source(), "drive.test", 0);
+    try std.testing.expectEqual(71, task.await(sim.io()));
+    try std.testing.expectEqual(0, sim.resourceSnapshot().active_tasks);
+    try sim.ensureNoCapabilityViolation();
 }
 
 test "VoprIo composes atomic executor work into its scheduler" {

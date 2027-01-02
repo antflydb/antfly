@@ -1740,7 +1740,7 @@ def _create_cluster_table_when_admitted(
             cluster.table_ids[table_name] = int(table["table_id"])
         return table
 
-    def canonical_schema(value):
+    def canonical_schema(value, *, request=False):
         # Only backend-managed generation and documented omitted defaults are
         # normalized. Do not use a subset match: an unexpected FK, default,
         # generated expression, or document property changes the contract.
@@ -1763,6 +1763,11 @@ def _create_cluster_table_when_admitted(
             }
         )
         result.pop("version", None)
+        source = result.get("base_source")
+        if request and isinstance(source, dict) and source.get("kind") == "external":
+            # New attachments bind identity epoch 2 in lake_schema_detection.
+            # A missing or older epoch in a response is not evidence of that bind.
+            result["base_source"] = {"row_identity_version": 2, **source}
         mode = result.setdefault("storage_mode", "document")
         result.setdefault("enforce_types", mode == "relational")
         for field in (
@@ -1818,8 +1823,21 @@ def _create_cluster_table_when_admitted(
             "schema",
             "tablespace_name",
             "indexes",
+            "storage",
         }, "cannot reconcile unknown table create with unsupported definition fields"
         assert table.get("name") == table_name, "observed table name mismatch"
+        if "storage" in definition or "storage" in table:
+            # Replicated tables default to local primary LSM. Compare each
+            # setting, including any policy, before accepting a lost reply.
+            defaults = {"engine": "local", "dense_embeddings": "primary_lsm"}
+            actual = table.get("storage")
+            requested = definition.get("storage", {})
+            assert isinstance(actual, dict) and isinstance(requested, dict), (
+                "observed table storage missing"
+            )
+            assert {**defaults, **actual} == {**defaults, **requested}, (
+                "observed table storage mismatch"
+            )
         if "num_shards" in definition:
             assert (
                 isinstance(table.get("shards"), dict)
@@ -1846,7 +1864,7 @@ def _create_cluster_table_when_admitted(
             "observed table description mismatch"
         )
         assert canonical_schema(table.get("schema")) == canonical_schema(
-            definition.get("schema")
+            definition.get("schema"), request=True
         ), "observed table schema mismatch"
 
     def observe_table():
@@ -6229,11 +6247,12 @@ def _admit_metadata_transition(
                 ).lower()
                 == "true"
             )
-            # A gateway can expire after delivering the request. An
-            # unmarked deadline gives no proof about admission. As on
-            # disconnect, only the exact transition can resolve it.
+            # The metadata handler marks the outcome unknown before
+            # dispatch. Its deadline preserves that header. An upstream
+            # gateway can time out without any header at all. Both require
+            # observing the nominated transition without resubmitting.
             if not not_admitted and (
-                (response.status_code == 503 and outcome == "unknown-v1")
+                (response.status_code in (503, 504) and outcome == "unknown-v1")
                 or (response.status_code == 504 and outcome is None)
             ):
                 observation_only = True

@@ -21,6 +21,7 @@ const record_reader = @import("antfly-json").records;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const batch_api = @import("antfly_local_sources").api_internal_batch;
 const distributed_txn = @import("distributed_txn.zig");
+const write_outcome = @import("../replication/write_outcome.zig");
 const distributed_graph = @import("distributed_graph.zig");
 const db_mod = @import("antfly_source_root").antfly_sources.selected_db;
 const internal_keys = @import("antfly_local_sources").storage_internal_keys;
@@ -108,7 +109,6 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     OnlineMergeArtifactCatalogUncoordinated,
     DecisionConflict,
     DecisionNotProposed,
-    TransactionConflict,
     TransactionTooLarge,
     EnrichmentWaitCanceled,
     EnrichmentWaitTimeout,
@@ -351,6 +351,28 @@ test "hidden generation handoff identity requires exact scoped read-index reques
     try std.testing.expectError(error.InvalidArgument, validateHandoffReceiptLookup(invalid, .{ .catalog_route_fence_json = "{}" }));
 }
 
+test "distributed txn internal operations preserve the receiving clock until terminal publication" {
+    const ms = std.time.ns_per_ms;
+    var ingress = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 20 * std.time.ns_per_s });
+    defer ingress.deinit();
+    var earlier = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 4 * std.time.ns_per_s });
+    defer earlier.deinit();
+    const request = operation.RequestContext{
+        .deadline_ns = @intCast(ingress.monotonic_ns + 2000 * ms),
+        .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&ingress.io()),
+    };
+    const ctx = try Operations.terminalContext(request, .{
+        .admission_deadline_ns = @as(u64, @intCast(earlier.monotonic_ns)) + 1234 * ms,
+        .admission_deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&earlier.io()),
+    });
+    try std.testing.expectEqual(@as(u64, @intCast(ingress.monotonic_ns)) + 1234 * ms, ctx.deadline_ns.?);
+    try std.testing.expectEqual(request.deadline_io.?.userdata, ctx.deadline_io.?.userdata);
+    ingress.monotonic_ns += 1233 * ms;
+    try std.testing.expectEqual(@as(u32, 1), (try ctx.remainingTimeoutMs()).?);
+    ingress.monotonic_ns += ms;
+    try std.testing.expectError(error.DeadlineExceeded, ctx.ensureActive());
+}
+
 test "participant resolution separates admission from ambiguous delivery across the owner deadline" {
     const Fixture = struct {
         observed: ?u64 = null,
@@ -450,23 +472,32 @@ test "participant resolution separates admission from ambiguous delivery across 
     try std.testing.expectEqual(native, fixture.observed.?);
 }
 
-test "participant resolution separates admission from ambiguous delivery on status denial" {
+test "distributed txn participant resolution separates admission from ambiguous delivery on status denial and connection failure" {
     const Fixture = struct {
         calls: usize = 0,
-        fn denied(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64) anyerror!?db_mod.types.TxnStatus {
+        failure: anyerror = error.RowPolicyDenied,
+        fn status(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64) anyerror!?db_mod.types.TxnStatus {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
-            return error.RowPolicyDenied;
+            return self.failure;
         }
     };
     var fixture: Fixture = .{};
     const local = Operations{
         .reads = null,
         .shard_db_adapter = null,
-        .writes = .{ .ptr = &fixture, .vtable = &.{ .batch = undefined, .txn_status_group_authoritative_local_until = Fixture.denied } },
+        .writes = .{ .ptr = &fixture, .vtable = &.{ .batch = undefined, .txn_status_group_authoritative_local_until = Fixture.status } },
     };
     try std.testing.expectError(error.Forbidden, local.txnStatus(std.testing.allocator, .{ .deadline_ns = std.math.maxInt(u64) }, 7, "docs", @splat(1)));
     try std.testing.expectEqual(1, fixture.calls);
+    for ([_]anyerror{ error.AddressUnavailable, error.ConnectionResetByPeer, error.BrokenPipe }) |failure| {
+        fixture.failure = failure;
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, local.txnStatus(std.testing.allocator, .{ .deadline_ns = std.math.maxInt(u64) }, 7, "docs", @splat(1)));
+        for ([_]bool{ false, true }) |committed|
+            try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, Operations.resolutionFailure(failure, committed));
+        try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, Operations.acknowledgementFailure(failure));
+    }
+    try std.testing.expectEqual(4, fixture.calls);
     try std.testing.expectEqual(error.Forbidden, Operations.resolutionFailure(error.AccessDenied, true));
     try std.testing.expectEqual(error.Forbidden, Operations.acknowledgementFailure(error.Unauthorized));
 }
@@ -1131,6 +1162,9 @@ pub const Operations = struct {
         }) catch |err| switch (distributed_txn.preDecisionCallbackError(err, supports_pre_decision_context)) {
             error.RetainedEffectsFull, error.HistoryFull => return error.RetainedEffectsFull,
             error.OnlineSourcePinPending => return error.TransactionPreDecisionOutcomeUnknown,
+            // A raw storage refusal does not certify non-delivery. Use
+            // the same unmarked 503 as a PREPARE callback failure.
+            error.StorageReadTemporarilyUnavailable => return error.StorageReadTemporarilyUnavailable,
             error.InvalidBatchRequest => return error.InvalidArgument,
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.Canceled, error.Cancelled => return error.Canceled,
@@ -1219,7 +1253,8 @@ pub const Operations = struct {
                 return error.PreDecisionDeadlineExceeded;
             },
             error.TopologyChanged => return error.TopologyChanged,
-            error.VersionConflict, error.IntentConflict => return error.TransactionConflict,
+            error.VersionConflict => return error.VersionConflict,
+            error.IntentConflict => return error.IntentConflict,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
@@ -1249,6 +1284,9 @@ pub const Operations = struct {
 
     fn resolutionFailure(err: anyerror, committed: bool) Error {
         if (@import("antfly_local_sources").api_query_response.permissionFailure(err)) return error.Forbidden;
+        // The caller cannot tell which hop failed or whether the decision
+        // was already durable. Require a status proof before resubmission.
+        if (write_outcome.isPeerConnectionFailure(err)) return error.RaftBatchWriteOutcomeUnknown;
         return switch (err) {
             error.OnlineSourcePinPending => error.EnrichmentRetryInProgress,
             error.RetainedEffectsFull, error.HistoryFull => if (committed) error.EnrichmentRetryInProgress else error.Unavailable,
@@ -1290,11 +1328,24 @@ pub const Operations = struct {
         return ctx;
     }
 
+    // Terminal delivery may still perform remote routing and statement
+    // observations. Intersect local limits on the receiving request clock.
+    fn terminalContext(request: operation.RequestContext, input: anytype) Error!operation.RequestContext {
+        const Budget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
+        var ctx = request;
+        const clock = Budget{ .io = request.deadline_io };
+        if (clock.deadlineFrom(.{ .deadline_ns = input.admission_deadline_ns, .io = input.admission_deadline_io })) |limit|
+            ctx.deadline_ns = @min(ctx.deadline_ns orelse limit, limit);
+        try ctx.ensureActive();
+        return ctx;
+    }
+
     pub fn txnResolve(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnResolveRequest) Error!void {
-        const ctx = try boundedContext(request, input.admission_deadline_ns);
+        const ctx = try terminalContext(request, input);
         const writes = self.writes orelse return error.NotFound;
         var bounded = input;
         bounded.admission_deadline_ns = ctx.deadline_ns;
+        bounded.admission_deadline_io = ctx.deadline_io;
         _ = (distributed_txn.resolveGroupLocalWithRequest(writes, alloc, group_id, table_name, bounded, ctx.deadlineCancellation()) catch |err| {
             const mapped = resolutionFailure(err, input.status == .committed);
             if ((mapped == error.Internal or mapped == error.DeadlineExceeded or mapped == error.RaftBatchWriteOutcomeUnknown) and diagnosticDue(&next_resolution_log_ns))
@@ -1331,7 +1382,11 @@ pub const Operations = struct {
             error.Canceled, error.Cancelled => return error.Canceled,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
-            else => return if (@import("antfly_local_sources").api_query_response.permissionFailure(err)) error.Forbidden else error.Internal,
+            else => {
+                // A status probe is read-only, even if its response was lost.
+                if (write_outcome.isPeerConnectionFailure(err)) return error.StorageReadTemporarilyUnavailable;
+                return if (@import("antfly_local_sources").api_query_response.permissionFailure(err)) error.Forbidden else error.Internal;
+            },
         }) orelse error.NotFound;
     }
 
@@ -1344,18 +1399,20 @@ pub const Operations = struct {
     }
 
     pub fn txnAcknowledge(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnAcknowledgeRequest) Error!void {
-        const ctx = try boundedContext(request, input.admission_deadline_ns);
+        const ctx = try terminalContext(request, input);
         var bounded = input;
         bounded.admission_deadline_ns = ctx.deadline_ns;
+        bounded.admission_deadline_io = ctx.deadline_io;
         const writes = self.writes orelse return error.NotFound;
         _ = (distributed_txn.acknowledgeGroupLocalWithRequest(writes, alloc, group_id, table_name, bounded, ctx.deadlineCancellation()) catch |err|
             return acknowledgementFailure(err)) orelse return error.NotFound;
     }
 
     pub fn txnAcknowledgeMany(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnAcknowledgeManyRequest) Error!void {
-        const ctx = try boundedContext(request, input.admission_deadline_ns);
+        const ctx = try terminalContext(request, input);
         var bounded = input;
         bounded.admission_deadline_ns = ctx.deadline_ns;
+        bounded.admission_deadline_io = ctx.deadline_io;
         const writes = self.writes orelse return error.NotFound;
         _ = (distributed_txn.acknowledgeManyGroupLocalWithRequest(writes, alloc, group_id, table_name, bounded, ctx.deadlineCancellation()) catch |err|
             return acknowledgementFailure(err)) orelse return error.NotFound;
@@ -2350,16 +2407,20 @@ fn consumerTests() type {
                 .txn_validator = .{ .ptr = undefined, .validate_fn = Validator.validate },
             };
             const active_deadline = operation.RequestContext{ .deadline_ns = std.math.maxInt(u64) };
-            for ([_]anyerror{ error.Timeout, error.DeadlineExceeded, error.RaftBatchWriteOutcomeUnknown }) |failure| {
+            for ([_]anyerror{ error.Timeout, error.DeadlineExceeded, error.RaftBatchWriteOutcomeUnknown, error.StorageReadTemporarilyUnavailable }) |failure| {
                 context_deadline_source.failure = failure;
-                try std.testing.expectError(error.TransactionPreDecisionOutcomeUnknown, context_deadline_operations.txnBegin(
+                const expected = if (failure == error.StorageReadTemporarilyUnavailable)
+                    error.StorageReadTemporarilyUnavailable
+                else
+                    error.TransactionPreDecisionOutcomeUnknown;
+                try std.testing.expectError(expected, context_deadline_operations.txnBegin(
                     std.testing.allocator,
                     active_deadline,
                     7,
                     "docs",
                     .{ .txn_id = txn_id, .begin_timestamp = 1, .participants = &.{"table2:docs:group:7"} },
                 ));
-                try std.testing.expectError(error.TransactionPreDecisionOutcomeUnknown, context_deadline_operations.txnPrepare(
+                try std.testing.expectError(expected, context_deadline_operations.txnPrepare(
                     std.testing.allocator,
                     active_deadline,
                     7,

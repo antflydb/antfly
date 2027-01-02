@@ -77,6 +77,60 @@ pub const Source = struct {
     }
 };
 
+/// Bind a nested deterministic scheduler to the outer replay artifact
+/// without retaining every runnable set. The caller emits the digest even
+/// if execution stops before the outer transition has completed.
+pub const Digesting = struct {
+    inner: Source,
+    digest: u64 = ids.stable("choice", "nested"),
+
+    pub fn source(self: *@This()) Source {
+        return .{ .ptr = self, .choose_fn = choose, .finish_fn = finish };
+    }
+
+    fn choose(ptr: *anyopaque, request: Request) !ids.StableId {
+        const self: *Digesting = @ptrCast(@alignCast(ptr));
+        self.digest = ids.derive("site", self.digest, request.site_id);
+        self.digest = ids.derive("step", self.digest, request.occurrence);
+        self.digest = ids.derive("count", self.digest, request.enabled.len);
+        for (request.enabled) |option| {
+            self.digest = ids.derive("id", self.digest, option.id);
+            self.digest = ids.derive("payload", self.digest, option.payloadDigest());
+        }
+        const selected = try self.inner.choose(request);
+        self.digest = ids.derive("chosen", self.digest, selected);
+        return selected;
+    }
+
+    fn finish(ptr: *anyopaque) !void {
+        const self: *Digesting = @ptrCast(@alignCast(ptr));
+        try self.inner.finish();
+    }
+};
+
+test "nested scheduler evidence binds the runnable set and the selection" {
+    var options = [_]transition.Transition{
+        .{ .id = 7, .name = "left", .kind = .workload },
+        .{ .id = 8, .name = "right", .kind = .workload },
+    };
+    var results: [5]u64 = undefined;
+    for (&results, 0..) |*result, i| {
+        var script = Scripted{ .selections = &.{if (i == 2) 8 else 7} };
+        var history = Digesting{ .inner = script.source() };
+        if (i == 4) options[1].semantic_digest = 11;
+        _ = try history.source().choose(.{
+            .site_name = "nested",
+            .site_id = ids.stable("choice", "nested"),
+            .occurrence = 0,
+            .enabled = if (i == 3) options[0..1] else &options,
+        });
+        try history.source().finish();
+        result.* = history.digest;
+    }
+    try std.testing.expectEqual(results[0], results[1]);
+    for (results[2..]) |other| try std.testing.expect(results[0] != other);
+}
+
 pub const Seeded = struct {
     prng: std.Random.DefaultPrng,
 

@@ -14,7 +14,12 @@
 // limitations under the License.
 
 const std = @import("std");
+pub const std_options = @import("runtime_library_options.zig").options;
 const bridge = @import("antfly_runtime_abi").io_abi;
+
+export fn runtime_io_abi_test_signal_stack_size() callconv(.c) u64 {
+    return std.options.signal_stack_size orelse 0;
+}
 
 export fn runtime_io_abi_test_connect_borrow(output: *bridge.Borrow, custom: bool) callconv(.c) void {
     const Override = struct {

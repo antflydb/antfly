@@ -1335,46 +1335,23 @@ fn finishHostedIndexRepair(
     return error.VoprIndexMaterializationIncomplete;
 }
 
-const split_seed_batch_body =
-    \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left side","status":"published"},"doc:m":{"title":"mid","body":"hello middle side","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}}}
-;
-const split_left_cutover_body =
-    \\{"deletes":["doc:m","doc:z"],"sync_level":"full_index"}
-;
-const split_right_cutover_body =
-    \\{"inserts":{"doc:m":{"title":"mid","body":"hello middle side","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}},"sync_level":"full_index"}
-;
+const distributed_data = @import("../vopr/distributed_data.zig");
+const split_seed_batch_body = distributed_data.split_seed_batch_body;
 // These scenarios assert that the just-written text is searchable. The
 // VOPR manual executor only queues work at write durability. Ask the actual
 // transaction coordinator for text visibility before testing its readers.
-const split_post_batch_body =
-    \\{"inserts":{"doc:b":{"title":"beta","body":"hello left beta","status":"published"},"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"}},"sync_level":"full_text"}
-;
-const split_left_post_batch_body =
-    \\{"inserts":{"doc:b":{"title":"beta","body":"hello left beta","status":"published"}},"sync_level":"full_index"}
-;
-const split_right_post_batch_body =
-    \\{"inserts":{"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"}},"sync_level":"full_index"}
-;
+const split_post_batch_body = distributed_data.split_post_batch_body;
 const merge_seed_batch_body =
     \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left side","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}},"sync_level":"full_text"}
 ;
 const merge_post_batch_body =
     \\{"inserts":{"doc:y":{"title":"gamma","body":"hello merged gamma","status":"published"}},"sync_level":"full_text"}
 ;
-const shared_hello_query_body =
-    \\{"full_text_search":{"match":{"field":"body","text":"hello"}},"fields":["title","body"],"limit":10}
-;
+const shared_hello_query_body = distributed_data.text_search_body;
 
 const split_query_needles = [_][]const u8{
     "\"_id\":\"doc:a\"",
     "\"_id\":\"doc:m\"",
-    "\"_id\":\"doc:z\"",
-    "\"_id\":\"doc:b\"",
-    "\"_id\":\"doc:y\"",
-};
-const split_query_needles_without_mid = [_][]const u8{
-    "\"_id\":\"doc:a\"",
     "\"_id\":\"doc:z\"",
     "\"_id\":\"doc:b\"",
     "\"_id\":\"doc:y\"",
@@ -1443,13 +1420,9 @@ const SplitResolvedGroups = struct {
 
 const SplitPublicVerificationConfig = struct {
     route_rounds: usize,
-    active_rounds: usize,
     leader_rounds: usize,
     lookup_rounds: usize,
     count_profile_rounds: ?usize = null,
-    left_active_count: usize = 3,
-    right_active_count: usize = 3,
-    expect_mid_doc: bool = true,
 };
 
 const MergePublicVerificationConfig = struct {
@@ -1463,38 +1436,23 @@ const MergePublicVerificationConfig = struct {
     expect_profile: bool = false,
 };
 
-const AutomaticSplitPublicTrafficFailureMode = enum {
-    none,
-    restart_metadata_leader,
-    restart_source_group_leader,
-    partition_metadata_leader,
-    partition_then_restart_source_with_storage_crash,
-};
+const AutomaticSplitPublicTrafficFailureMode = distributed_data.AutomaticSplitPublicTrafficFailureMode;
 
 const AutomaticSplitPublicTrafficScenario = struct {
     table_id: u64,
-    path_prefix: []const u8,
     description: []const u8,
     delayed_transport: bool,
-    bootstrap_rounds: usize,
-    range_create_rounds: usize,
     projected_index_rounds: usize,
     finalize_rounds: usize,
     post_failure_leader_wait_rounds: usize = 0,
     ensure_source_group_text_index_before_transition: bool = false,
-    modeled_storage: bool = false,
     failure_mode: AutomaticSplitPublicTrafficFailureMode = .none,
     storage_crash_after_split: bool = false,
     verify: SplitPublicVerificationConfig,
     compose_merge: ?ComposedMergePublicTrafficConfig = null,
 };
 
-const AutomaticMergePublicTrafficFailureMode = enum {
-    none,
-    restart_metadata_leader,
-    restart_donor_group_leader,
-    partition_metadata_leader,
-};
+const AutomaticMergePublicTrafficFailureMode = distributed_data.AutomaticMergePublicTrafficFailureMode;
 
 const AutomaticMergePublicTrafficScenario = struct {
     table_id: u64,
@@ -1521,7 +1479,6 @@ const AutomaticMergePublicTrafficScenario = struct {
 };
 
 const ComposedMergePublicTrafficConfig = struct {
-    transition_id: u64,
     finalize_rounds: usize,
     post_failure_leader_wait_rounds: usize = 0,
     failure_mode: AutomaticMergePublicTrafficFailureMode = .none,
@@ -1536,10 +1493,20 @@ pub const DistributedDataVoprCampaignConfig = struct {
         if (self.table_id == 0 or self.table_id > std.math.maxInt(i64) / 10_000) return error.InvalidDistributedDataVoprTableId;
     }
 
+    fn backendIds() [6]vopr.id.StableId {
+        var ids = vopr.vopr_io.artifactBackendIds() ++ [_]vopr.id.StableId{
+            vopr.id.stable("backend", "raft.file_image"),
+            vopr.id.stable("backend", "storage.vopr_files"),
+        };
+        vopr.id.sort(&ids);
+        return ids;
+    }
+
     pub fn fromTrace(artifact: *const vopr.trace.Trace) !@This() {
         if (!std.mem.eql(u8, artifact.header.system, "antfly") or
             !std.mem.eql(u8, artifact.header.scenario, DistributedDataVoprScenario.name) or
-            artifact.header.scenario_version != DistributedDataVoprScenario.version)
+            artifact.header.scenario_version != DistributedDataVoprScenario.version or
+            !std.mem.eql(vopr.id.StableId, artifact.config.backend_ids, &backendIds()))
             return error.IncompatibleDistributedDataVoprTrace;
         const table_parameter_id = vopr.id.stable("parameter", "distributed_data.table_id");
         const table_id = for (artifact.config.scenario_parameters) |parameter| {
@@ -1558,181 +1525,162 @@ pub const DistributedDataVoprCampaignConfig = struct {
 
 const DistributedDataVoprContext = struct {
     config: DistributedDataVoprCampaignConfig,
+    campaign: DistributedDataCampaign,
 };
 
-pub const DistributedDataVoprScenario = struct {
-    pub const name: []const u8 = "distributed-data-vopr";
-    pub const version: u32 = 2;
+const PublicDataDriver = struct {
+    // Bind the inner HTTP scheduler to the public trace. A matching split
+    // and merge result alone cannot establish deterministic replay.
+    pub const version = 4;
+    pub const Context = *DistributedDataVoprContext;
 
-    const completed_property = vopr.id.stable("property", "distributed_data.split_merge_completed");
-    const acknowledged_property = vopr.id.stable("property", "distributed_data.acknowledged_data_survives");
-    pub const properties = &[_]vopr.property.Declaration{
-        .{ .id = completed_property, .name = "distributed_data.split_merge_completed", .kind = .reachable },
-        .{ .id = acknowledged_property, .name = "distributed_data.acknowledged_data_survives", .kind = .always },
-    };
-
-    const Stage = enum { transport, split_fault, merge_fault, execute, done };
-    const delayed_off_id = vopr.id.stable("transition", "distributed_data.transport.immediate");
-    const delayed_on_id = vopr.id.stable("transition", "distributed_data.transport.delayed");
-    const split_restart_metadata_id = vopr.id.stable("transition", "distributed_data.split.restart_metadata_leader");
-    const split_restart_source_id = vopr.id.stable("transition", "distributed_data.split.restart_source_leader");
-    const split_partition_metadata_id = vopr.id.stable("transition", "distributed_data.split.partition_metadata_leader");
-    const merge_none_id = vopr.id.stable("transition", "distributed_data.merge.no_additional_fault");
-    const merge_restart_metadata_id = vopr.id.stable("transition", "distributed_data.merge.restart_metadata_leader");
-    const merge_restart_donor_id = vopr.id.stable("transition", "distributed_data.merge.restart_donor_leader");
-    const merge_partition_metadata_id = vopr.id.stable("transition", "distributed_data.merge.partition_metadata_leader");
-    const execute_id = vopr.id.stable("transition", "distributed_data.execute_split_merge_history");
-
-    pub const World = struct {
-        context: *DistributedDataVoprContext,
-        stage: Stage = .transport,
-        delayed_transport: bool = false,
-        split_failure: AutomaticSplitPublicTrafficFailureMode = .partition_metadata_leader,
-        merge_failure: AutomaticMergePublicTrafficFailureMode = .none,
-        completed: bool = false,
-    };
-
-    pub fn init(_: std.mem.Allocator) !World {
-        return error.DistributedDataVoprContextRequired;
-    }
-
-    pub fn initWithContext(_: std.mem.Allocator, context_ptr: ?*anyopaque) !World {
-        const context: *DistributedDataVoprContext = @ptrCast(@alignCast(context_ptr orelse return error.DistributedDataVoprContextRequired));
+    pub fn bind(ptr: ?*anyopaque) !Context {
+        const context: Context = @ptrCast(@alignCast(ptr orelse return error.DistributedDataVoprContextRequired));
         try context.config.validate();
-        return .{ .context = context };
+        return context;
     }
 
-    pub fn deinit(_: *World, _: std.mem.Allocator) void {}
-
-    pub fn enumerate(world: *World, list: *vopr.transition.List, alloc: std.mem.Allocator) !void {
-        switch (world.stage) {
-            .transport => {
-                try list.append(alloc, .{ .id = delayed_off_id, .name = "distributed_data.transport.immediate", .kind = .scheduler });
-                try list.append(alloc, .{ .id = delayed_on_id, .name = "distributed_data.transport.delayed", .kind = .scheduler, .weight = 3 });
-            },
-            .split_fault => {
-                try list.append(alloc, .{ .id = split_restart_metadata_id, .name = "distributed_data.split.restart_metadata_leader", .kind = .fault });
-                try list.append(alloc, .{ .id = split_restart_source_id, .name = "distributed_data.split.restart_source_leader", .kind = .fault });
-                try list.append(alloc, .{ .id = split_partition_metadata_id, .name = "distributed_data.split.partition_metadata_leader", .kind = .fault, .weight = 2 });
-            },
-            .merge_fault => {
-                try list.append(alloc, .{ .id = merge_none_id, .name = "distributed_data.merge.no_additional_fault", .kind = .fault, .weight = 3 });
-                try list.append(alloc, .{ .id = merge_restart_metadata_id, .name = "distributed_data.merge.restart_metadata_leader", .kind = .fault });
-                try list.append(alloc, .{ .id = merge_restart_donor_id, .name = "distributed_data.merge.restart_donor_leader", .kind = .fault });
-                try list.append(alloc, .{ .id = merge_partition_metadata_id, .name = "distributed_data.merge.partition_metadata_leader", .kind = .fault });
-            },
-            .execute => try list.append(alloc, .{ .id = execute_id, .name = "distributed_data.execute_split_merge_history", .kind = .workload }),
-            .done => {},
-        }
-    }
-
-    pub fn execute(world: *World, selected: vopr.transition.Transition, events: *vopr.event.Sink, alloc: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
-        switch (world.stage) {
-            .transport => {
-                world.delayed_transport = selected.id == delayed_on_id;
-                if (!world.delayed_transport and selected.id != delayed_off_id) return error.InvalidDistributedDataTransportChoice;
-                world.stage = .split_fault;
-            },
-            .split_fault => {
-                world.split_failure = if (selected.id == split_restart_metadata_id)
-                    .restart_metadata_leader
-                else if (selected.id == split_restart_source_id)
-                    .restart_source_group_leader
-                else if (selected.id == split_partition_metadata_id)
-                    .partition_metadata_leader
-                else
-                    return error.InvalidDistributedDataSplitFaultChoice;
-                world.stage = .merge_fault;
-            },
-            .merge_fault => {
-                world.merge_failure = if (selected.id == merge_none_id)
-                    .none
-                else if (selected.id == merge_restart_metadata_id)
-                    .restart_metadata_leader
-                else if (selected.id == merge_restart_donor_id)
-                    .restart_donor_group_leader
-                else if (selected.id == merge_partition_metadata_id)
-                    .partition_metadata_leader
-                else
-                    return error.InvalidDistributedDataMergeFaultChoice;
-                world.stage = .execute;
-            },
-            .execute => {
-                if (selected.id != execute_id) return error.InvalidDistributedDataExecuteChoice;
-                const table_id = world.context.config.table_id;
-                try runAutomaticSplitPublicTrafficScenario(.{
-                    .table_id = table_id,
-                    .path_prefix = "metadata-vopr-distributed-generated",
-                    .description = "generated VOPR distributed data durability docs",
-                    .delayed_transport = world.delayed_transport,
-                    .bootstrap_rounds = 48,
-                    .range_create_rounds = 64,
-                    .projected_index_rounds = 96,
-                    .finalize_rounds = 160,
-                    .post_failure_leader_wait_rounds = 96,
-                    .ensure_source_group_text_index_before_transition = true,
-                    .modeled_storage = true,
-                    .failure_mode = world.split_failure,
-                    .storage_crash_after_split = true,
-                    .verify = .{
-                        .route_rounds = 96,
-                        .active_rounds = 96,
-                        .leader_rounds = 192,
-                        .lookup_rounds = 192,
-                        .count_profile_rounds = 192,
-                    },
-                    .compose_merge = .{
-                        .transition_id = table_id * 10_000 + 2,
-                        .finalize_rounds = 192,
-                        .post_failure_leader_wait_rounds = 96,
-                        .failure_mode = world.merge_failure,
-                        .verify = .{
-                            .active_rounds = 128,
-                            .absent_rounds = 128,
-                            .route_rounds = 128,
-                            .leader_rounds = 192,
-                            .lookup_rounds = 192,
-                            .expect_profile = true,
-                        },
-                    },
-                });
-                world.completed = true;
-                world.stage = .done;
-            },
-            .done => return error.DistributedDataVoprAlreadyDone,
-        }
+    pub fn run(alloc: std.mem.Allocator, context: Context, events: *vopr.event.Sink, schedule: distributed_data.Schedule) !void {
+        var scheduler_digest: u64 = 0;
+        const outcome = context.campaign.execute(&.{
+            .seed = context.config.seed,
+            .table_id = context.config.table_id,
+            .schedule = schedule,
+            .scheduler_digest = &scheduler_digest,
+        }, events, alloc);
+        // Also bind interrupted executions checked by recordChoices.
         try events.emit(alloc, .{
-            .id = vopr.id.stable("event", "distributed_data.phase_completed"),
-            .name = "distributed_data.phase_completed",
-            .kind = if (world.completed) .client_response else .state_change,
-            .payload_digest = @backingInt(world.stage),
+            .id = vopr.id.stable("event", "distributed_data.scheduler"),
+            .name = "distributed_data.scheduler",
+            .kind = .domain,
+            .payload_digest = scheduler_digest,
         });
-        return if (world.completed)
-            vopr.outcome.TransitionOutcome.targetReached("distributed_data.split_merge_completed", @backingInt(world.stage))
-        else
-            vopr.outcome.TransitionOutcome.applied();
+        try outcome;
+        if (scheduler_digest == 0) return error.PublicSchedulerEvidenceMissing;
     }
 
-    pub fn observe(world: *World, builder: *vopr.observation.Builder, alloc: std.mem.Allocator) !void {
-        try builder.addNamed(alloc, "distributed_data.stage", @backingInt(world.stage));
-        try builder.addNamed(alloc, "distributed_data.transport_delayed", @intFromBool(world.delayed_transport));
-        try builder.addNamed(alloc, "distributed_data.split_fault", @backingInt(world.split_failure));
-        try builder.addNamed(alloc, "distributed_data.merge_fault", @backingInt(world.merge_failure));
-        try builder.addNamed(alloc, "distributed_data.storage_crash_required", 1);
-        try builder.addNamed(alloc, "distributed_data.acknowledged_documents", if (world.completed) 5 else 0);
-    }
-
-    pub fn evaluate(world: *World, sink: *vopr.property.Sink, alloc: std.mem.Allocator) !void {
-        try sink.check(alloc, completed_property, world.completed);
-        // The terminal physical transition returns only after the public
-        // five-document reference model and single-shard profile pass.
-        try sink.check(alloc, acknowledged_property, !world.completed or world.stage == .done);
-    }
-
-    pub fn done(world: *World) bool {
-        return world.stage == .done;
+    pub fn hosted(request: *const DistributedDataCampaign.Request, _: *vopr.event.Sink, _: std.mem.Allocator) !void {
+        try DistributedDataCampaign.runHosted(request);
     }
 };
+
+/// Both the linked CLI and the direct regression use this same server
+/// fixture. Only scalar inputs and evidence cross the storage boundary.
+pub const DistributedDataCampaign = struct {
+    pub const Request = extern struct {
+        seed: u64,
+        table_id: u64,
+        schedule: distributed_data.Schedule,
+        scheduler_digest: *u64,
+    };
+
+    execute: *const fn (*const Request, *vopr.event.Sink, std.mem.Allocator) anyerror!void,
+
+    pub fn runHosted(request: *const Request) !void {
+        const table_id = request.table_id;
+        const schedule = request.schedule;
+        try PublicDocumentScenario.runCase(.{ .generated = .{
+            .table_id = table_id,
+            .description = "generated VOPR distributed data durability docs",
+            .delayed_transport = schedule.delayed_transport,
+            .projected_index_rounds = 96,
+            .finalize_rounds = 160,
+            .post_failure_leader_wait_rounds = 96,
+            .ensure_source_group_text_index_before_transition = true,
+            .failure_mode = schedule.split_failure,
+            .storage_crash_after_split = true,
+            .verify = .{
+                .route_rounds = 96,
+                .leader_rounds = 192,
+                .lookup_rounds = 192,
+                .count_profile_rounds = 192,
+            },
+            .compose_merge = .{
+                .finalize_rounds = 192,
+                .post_failure_leader_wait_rounds = 96,
+                .failure_mode = schedule.merge_failure,
+                .verify = .{
+                    .active_rounds = 128,
+                    .absent_rounds = 128,
+                    .route_rounds = 128,
+                    .leader_rounds = 192,
+                    .lookup_rounds = 192,
+                    .expect_profile = true,
+                },
+            },
+        } }, request.seed, request.scheduler_digest);
+    }
+
+    pub fn runWithChoices(
+        self: @This(),
+        alloc: std.mem.Allocator,
+        config: DistributedDataVoprCampaignConfig,
+        source: ?vopr.choice.Source,
+        flight_recorder: ?*vopr.flight_recorder.Recorder,
+    ) !vopr.trace.Trace {
+        try config.validate();
+        var context = DistributedDataVoprContext{ .config = config, .campaign = self };
+        const parameters = [_]vopr.trace.Parameter{.named("distributed_data.table_id", @intCast(config.table_id))};
+        const backend_ids = DistributedDataVoprCampaignConfig.backendIds();
+        const run_config: vopr.runner.Config = .{
+            .system = "antfly",
+            .seed = config.seed,
+            .transition_budget = 4,
+            .resource_budget = 3,
+            .backend_ids = &backend_ids,
+            .scenario_parameters = &parameters,
+            .source_revision = "distributed-data-vopr-v4",
+            .target = "native",
+            .optimize = "test",
+            .scenario_context = &context,
+            .flight_recorder = flight_recorder,
+        };
+        if (source) |choices| return vopr.replay.recordChoices(DistributedDataVoprScenario, alloc, choices, run_config);
+        return vopr.replay.recordSeed(DistributedDataVoprScenario, alloc, run_config);
+    }
+
+    pub fn record(
+        self: @This(),
+        alloc: std.mem.Allocator,
+        config: DistributedDataVoprCampaignConfig,
+    ) !vopr.trace.Trace {
+        return self.runWithChoices(alloc, config, null, null);
+    }
+
+    pub fn replay(
+        self: @This(),
+        alloc: std.mem.Allocator,
+        recorded: *const vopr.trace.Trace,
+    ) !vopr.trace.Trace {
+        const config = try DistributedDataVoprCampaignConfig.fromTrace(recorded);
+        var context = DistributedDataVoprContext{ .config = config, .campaign = self };
+        return try vopr.replay.exactWithContext(DistributedDataVoprScenario, alloc, recorded, &context);
+    }
+
+    pub fn reduce(
+        self: @This(),
+        alloc: std.mem.Allocator,
+        recorded: *const vopr.trace.Trace,
+        max_attempts: u64,
+    ) !vopr.reducer.Result {
+        const target = if (recorded.failures.items.len > 0)
+            recorded.failures.items[0].fingerprint
+        else
+            return error.FailingTraceRequired;
+        const config = try DistributedDataVoprCampaignConfig.fromTrace(recorded);
+        var context = DistributedDataVoprContext{ .config = config, .campaign = self };
+        return vopr.reducer.reduceWithContext(
+            DistributedDataVoprScenario,
+            alloc,
+            recorded,
+            target,
+            .{ .max_attempts = max_attempts },
+            &context,
+        );
+    }
+};
+
+pub const DistributedDataVoprScenario = distributed_data.Scenario(PublicDataDriver);
 
 fn expectBodyContainsAll(body: []const u8, needles: []const []const u8) !void {
     for (needles) |needle| {
@@ -1786,8 +1734,15 @@ const ResolvedGroupForKeyProgressContext = struct {
 fn resolvedGroupForKeyProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
     _ = cluster;
     const ctx: *ResolvedGroupForKeyProgressContext = @ptrCast(@alignCast(ptr));
-    ctx.resolved_group_id = try api_table_catalog.resolveGroupForKey(std.testing.allocator, ctx.catalog, ctx.table_name, ctx.key);
-    return ctx.resolved_group_id == ctx.expected_group_id;
+    // The isolated pre-merge leader can still return a positive route to
+    // the retired donor. Check publication at a quorum, as we do for a
+    // split, then exercise public reads while that partition is still live.
+    const alloc = std.testing.allocator;
+    var published = (try api_table_catalog.authoritativeTableRoutingSnapshot(alloc, ctx.catalog, ctx.table_name, null)) orelse return false;
+    defer published.deinit(alloc);
+    const route = published.resolveRouteForKey(ctx.key) orelse return false;
+    ctx.resolved_group_id = route.group_id;
+    return route.group_id == ctx.expected_group_id;
 }
 
 fn waitForResolvedGroupForKey(
@@ -1804,7 +1759,10 @@ fn waitForResolvedGroupForKey(
         .key = key,
         .expected_group_id = expected_group_id,
     };
-    try std.testing.expect(try cluster.runUntil(route_rounds, &ctx, resolvedGroupForKeyProgressPredicate));
+    if (!try cluster.runUntil(route_rounds, &ctx, resolvedGroupForKeyProgressPredicate)) {
+        std.debug.print("VOPR route expected group={d}, last published group={?d}\n", .{ expected_group_id, ctx.resolved_group_id });
+        return error.PublicScenarioRouteUnavailable;
+    }
     return ctx.resolved_group_id orelse return error.TestExpectedEqual;
 }
 
@@ -1936,484 +1894,6 @@ fn waitForSingleActiveGroupHost(
     var ctx = SingleActiveGroupHostProgressContext{ .group_id = group_id };
     try std.testing.expect(try cluster.runUntil(max_rounds, &ctx, singleActiveGroupHostProgressPredicate));
     return ctx.host_index orelse return error.TestExpectedEqual;
-}
-
-fn verifySplitPublicTraffic(
-    cluster: *MetadataHttpClusterVopr,
-    client: *api_http_client.ApiHttpClient,
-    api_base_uris: []const []const u8,
-    catalog: api_table_catalog.CatalogSource,
-    client_base: []const u8,
-    table_name: []const u8,
-    roots: []const []const u8,
-    cfg: SplitPublicVerificationConfig,
-    acknowledged_model: ?*AcknowledgedPublicDataModel,
-) !void {
-    const groups = try waitForSplitResolvedGroups(cluster, catalog, table_name, cfg.route_rounds);
-    try std.testing.expect(try cluster.waitForGroupStatusCountAtLeast(groups.left_group, .active, cfg.left_active_count, cfg.active_rounds));
-    try std.testing.expect(try cluster.waitForGroupStatusCountAtLeast(groups.right_group, .active, cfg.right_active_count, cfg.active_rounds));
-
-    // The public batch is forwarded through the pre-split route map, so repair the per-group mirrors
-    // before validating post-split reads.
-    try mirrorGroupBatchToActiveReplicas(cluster, client, api_base_uris, groups.left_group, table_name, split_left_cutover_body);
-    try mirrorGroupBatchToActiveReplicas(cluster, client, api_base_uris, groups.right_group, table_name, split_right_cutover_body);
-
-    _ = (try waitForGroupLeaderIndex(cluster, groups.left_group, cfg.leader_rounds)) orelse return error.TestExpectedEqual;
-    _ = (try waitForGroupLeaderIndex(cluster, groups.right_group, cfg.leader_rounds)) orelse return error.TestExpectedEqual;
-    try ensureGroupTextIndexOnActiveReplicas(cluster, roots, groups.left_group, api_tables.default_full_text_index_name, 40);
-    try ensureGroupTextIndexOnActiveReplicas(cluster, roots, groups.right_group, api_tables.default_full_text_index_name, 40);
-    const status_index = currentMetadataLeaderIndex(cluster) orelse 0;
-    const split_groups = [_]u64{ groups.left_group, groups.right_group };
-    try reportRuntimeDocIdentityForActiveReplicas(cluster, cluster.node(status_index), roots, table_name, split_groups[0..], null);
-    try cluster.stepAll();
-
-    try std.testing.expect(try waitForLookupContains(cluster, client, client_base, table_name, "doc:a", "\"alpha\"", cfg.lookup_rounds));
-    try std.testing.expect(try waitForLookupContains(cluster, client, client_base, table_name, "doc:z", "\"zeta\"", cfg.lookup_rounds));
-
-    var post_split_batch = try client.fetchBatch(client_base, table_name, split_post_batch_body);
-    defer post_split_batch.deinit(std.heap.page_allocator);
-    try expectBodyContainsAll(post_split_batch.body, &.{"\"inserted\":2"});
-    if (acknowledged_model) |model| {
-        try model.acknowledge(.{ .key = "doc:b", .value_needle = "\"beta\"", .query_needle = "\"_id\":\"doc:b\"" });
-        try model.acknowledge(.{ .key = "doc:y", .value_needle = "\"gamma\"", .query_needle = "\"_id\":\"doc:y\"" });
-    }
-    try mirrorGroupBatchToActiveReplicas(cluster, client, api_base_uris, groups.left_group, table_name, split_left_post_batch_body);
-    try mirrorGroupBatchToActiveReplicas(cluster, client, api_base_uris, groups.right_group, table_name, split_right_post_batch_body);
-
-    try std.testing.expect(try waitForQueryContainsAll(
-        cluster,
-        client,
-        client_base,
-        table_name,
-        shared_hello_query_body,
-        if (cfg.expect_mid_doc) split_query_needles[0..] else split_query_needles_without_mid[0..],
-        cfg.lookup_rounds,
-    ));
-
-    if (cfg.count_profile_rounds) |count_rounds| {
-        try std.testing.expect(try waitForHelloCountProfile(cluster, client, client_base, table_name, 5, 2, true, count_rounds));
-    }
-    if (acknowledged_model) |model| try model.verify(cluster, client, client_base, table_name, cfg.lookup_rounds);
-}
-
-fn verifyComposedMergePublicTraffic(
-    cluster: *MetadataHttpClusterVopr,
-    client: *api_http_client.ApiHttpClient,
-    api_base_uris: []const []const u8,
-    catalog: api_table_catalog.CatalogSource,
-    table_name: []const u8,
-    roots: []const []const u8,
-    merged_group: u64,
-    removed_group: u64,
-    cfg: MergePublicVerificationConfig,
-    acknowledged_model: *AcknowledgedPublicDataModel,
-) !void {
-    try std.testing.expect(try cluster.waitForGroupStatusCount(merged_group, .active, cfg.merged_active_count, cfg.active_rounds));
-    try std.testing.expect(try cluster.waitForGroupStatusCount(removed_group, .absent, cfg.removed_absent_count, cfg.absent_rounds));
-    _ = try waitForResolvedGroupForKey(cluster, catalog, table_name, "doc:z", merged_group, cfg.route_rounds);
-    const merged_leader_index = (try waitForGroupLeaderIndex(cluster, merged_group, cfg.leader_rounds)) orelse return error.TestExpectedEqual;
-    const client_base = api_base_uris[merged_leader_index];
-    try ensureGroupTextIndexOnActiveReplicas(cluster, roots, merged_group, api_tables.default_full_text_index_name, 40);
-    const status_index = currentMetadataLeaderIndex(cluster) orelse 0;
-    const merge_groups = [_]u64{merged_group};
-    try reportRuntimeDocIdentityForActiveReplicas(cluster, cluster.node(status_index), roots, table_name, merge_groups[0..], null);
-    try cluster.stepAll();
-
-    try acknowledged_model.verify(cluster, client, client_base, table_name, cfg.lookup_rounds);
-    if (cfg.expect_profile) {
-        // The merged table now routes to one shard, so query execution has
-        // no cross-shard merge stage even though a range merge preceded it.
-        try std.testing.expect(try waitForHelloCountProfile(cluster, client, client_base, table_name, @intCast(acknowledged_model.len), 1, false, cfg.lookup_rounds));
-    }
-}
-
-fn runAutomaticSplitPublicTrafficScenario(cfg: AutomaticSplitPublicTrafficScenario) !void {
-    var tmp = std.testing.tmpDir(.{}); // vopr-audit: allow(host_filesystem) modeled distributed-data scheduling retains a native storage differential root
-    defer tmp.cleanup();
-
-    const initial_group_id = cfg.table_id * 10 + 1;
-
-    var store_a = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_c.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_a, .peers = &.{ 1, 2, 3 } };
-    var factory_b = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_b, .peers = &.{ 1, 2, 3 } };
-    var factory_c = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_c, .peers = &.{ 1, 2, 3 } };
-
-    var modeled_devices: [3]storage_sim.ModeledDevice = undefined;
-    var modeled_device_count: usize = 0;
-    defer for (modeled_devices[0..modeled_device_count]) |*device| device.deinit();
-    var modeled_configurators: [3]ModeledDbOpenConfigurator = undefined;
-    if (cfg.modeled_storage) {
-        for (&modeled_devices, &modeled_configurators) |*device, *configurator| {
-            device.* = storage_sim.ModeledDevice.init(std.testing.allocator);
-            modeled_device_count += 1;
-            configurator.* = .{
-                .device = device,
-                .device_incarnation = modeled_device_count,
-            };
-        }
-    }
-
-    const root_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}-a", .{ tmp.sub_path, cfg.path_prefix });
-    defer std.testing.allocator.free(root_a);
-    const root_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}-b", .{ tmp.sub_path, cfg.path_prefix });
-    defer std.testing.allocator.free(root_b);
-    const root_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}-c", .{ tmp.sub_path, cfg.path_prefix });
-    defer std.testing.allocator.free(root_c);
-    factory_a.split_runtime.replica_root_dir = root_a;
-    factory_b.split_runtime.replica_root_dir = root_b;
-    factory_c.split_runtime.replica_root_dir = root_c;
-    const cat_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}-a.txt", .{ tmp.sub_path, cfg.path_prefix });
-    defer std.testing.allocator.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}-b.txt", .{ tmp.sub_path, cfg.path_prefix });
-    defer std.testing.allocator.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}-c.txt", .{ tmp.sub_path, cfg.path_prefix });
-    defer std.testing.allocator.free(cat_c);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, cfg.table_id, root_a, cat_a),
-        makeHostVoprConfig(2, cfg.table_id, root_b, cat_b),
-        makeHostVoprConfig(3, cfg.table_id, root_c, cat_c),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, cfg.table_id, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    defer cluster.stopAll();
-    const factories = [_]*TestDescriptorFactory{ &factory_a, &factory_b, &factory_c };
-    if (cfg.modeled_storage) for (0..3) |index| {
-        cluster.backendRuntime(index).setDbOpenConfigurator(modeled_configurators[index].iface());
-        factories[index].split_runtime.backend_runtime = cluster.backendRuntime(index);
-    };
-    const leader_index = try startBootstrappedMetadataCluster(&cluster, cfg.bootstrap_rounds, true);
-
-    var workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
-    defer workflow.deinit();
-    const initial_ranges = [_]metadata_table_manager.RangeRecord{.{
-        .group_id = initial_group_id,
-        .table_id = cfg.table_id,
-        .start_key = "doc:a",
-        .end_key = null,
-    }};
-    try createActiveTableRanges(&workflow, &cluster, leader_index, .{
-        .table_id = cfg.table_id,
-        .name = "docs",
-        .description = cfg.description,
-        .indexes_json = api_tables.default_indexes_json,
-        .desired_replica_count = 3,
-        .min_ranges = 1,
-    }, initial_ranges[0..], cfg.range_create_rounds);
-
-    var auto_loop = metadata_control_loop.MetadataControlLoop.initWithConfig(std.testing.allocator, .{
-        .max_shard_size_bytes = 100,
-    });
-    defer auto_loop.deinit();
-    try bootstrapDesiredLoop(cluster.node(leader_index), &auto_loop);
-
-    const roots = [_][]const u8{ root_a, root_b, root_c };
-    var public_api: PublicApiTestRig(3) = undefined;
-    try public_api.initLeaderBackedInPlace(std.testing.allocator, &cluster, roots);
-    var public_api_open = true;
-    defer if (public_api_open) public_api.deinit();
-    var client = public_api.client;
-    const client_index = (try waitForGroupLeaderIndex(&cluster, initial_group_id, 64)) orelse return error.TestExpectedEqual;
-    var client_base = public_api.api_base_uris[client_index];
-    try ensureGroupTextIndex(&cluster, roots[client_index], initial_group_id, api_tables.default_full_text_index_name, 40);
-    try std.testing.expect(try waitForNodeProjectedTableFieldContains(&cluster, client_index, "docs", .indexes_json, "\"full_text_index_v0\"", true, cfg.projected_index_rounds));
-
-    // Cluster setup owns the transport executor. Inject delay into that
-    // virtual network so this choice actually changes message eligibility.
-    if (cfg.delayed_transport) cluster.virtual_network.delayNextTicks(2);
-    var pre_split_batch = try client.fetchBatch(client_base, "docs", split_seed_batch_body);
-    defer pre_split_batch.deinit(std.heap.page_allocator);
-    if (cfg.delayed_transport) try std.testing.expect(cluster.virtual_network.delayed_count > 0);
-    try std.testing.expect(std.mem.indexOf(u8, pre_split_batch.body, "\"inserted\":3") != null);
-    var acknowledged_model = AcknowledgedPublicDataModel{};
-    if (cfg.modeled_storage) {
-        try acknowledged_model.acknowledge(.{ .key = "doc:a", .value_needle = "\"alpha\"", .query_needle = "\"_id\":\"doc:a\"" });
-        try acknowledged_model.acknowledge(.{ .key = "doc:m", .value_needle = "\"mid\"", .query_needle = "\"_id\":\"doc:m\"" });
-        try acknowledged_model.acknowledge(.{ .key = "doc:z", .value_needle = "\"zeta\"", .query_needle = "\"_id\":\"doc:z\"" });
-    }
-    try mirrorGroupBatchToActiveReplicas(&cluster, &client, public_api.api_base_uris[0..], initial_group_id, "docs", split_seed_batch_body);
-    try std.testing.expect(try waitForMedianKeyEquals(&cluster, cluster.node(leader_index), initial_group_id, "doc:m", 64));
-
-    const source_leader = switch (cfg.failure_mode) {
-        .restart_source_group_leader, .restart_metadata_leader, .partition_then_restart_source_with_storage_crash => (try waitForGroupLeaderIndex(&cluster, initial_group_id, 64)) orelse return error.TestExpectedEqual,
-        else => if (cfg.storage_crash_after_split)
-            (try waitForGroupLeaderIndex(&cluster, initial_group_id, 64)) orelse return error.TestExpectedEqual
-        else
-            null,
-    };
-    if (cfg.ensure_source_group_text_index_before_transition) {
-        const source_leader_index = source_leader orelse return error.TestExpectedEqual;
-        try ensureGroupTextIndex(&cluster, roots[source_leader_index], initial_group_id, api_tables.default_full_text_index_name, 40);
-    }
-    if (cfg.modeled_storage) {
-        const source_groups = [_]u64{initial_group_id};
-        try reportRuntimeDocIdentityForActiveReplicas(
-            &cluster,
-            cluster.node(leader_index),
-            roots[0..],
-            "docs",
-            source_groups[0..],
-            .{ .doc_count = 256, .disk_bytes = 180 },
-        );
-        try cluster.stepAll();
-    }
-
-    if (!cfg.modeled_storage) try reportSplitCandidateStatus(cluster.node(leader_index), initial_group_id, 256, 180, "doc:m");
-    try cluster.stepAll();
-
-    const split_summary = try requireLeasedReconcile(cluster.node(leader_index), &auto_loop);
-    try std.testing.expectEqual(@as(usize, 1), split_summary.split_admissions);
-
-    const query_index = currentMetadataLeaderIndex(&cluster) orelse leader_index;
-    const transitions = try cluster.node(query_index).listProjectedSplitTransitions(std.testing.allocator);
-    defer cluster.node(query_index).freeProjectedSplitTransitions(std.testing.allocator, transitions);
-    try std.testing.expectEqual(@as(usize, 1), transitions.len);
-    const transition_id = transitions[0].transition_id;
-
-    const transition_observer_index: ?usize = switch (cfg.failure_mode) {
-        .none => null,
-        .restart_metadata_leader => blk: {
-            try cluster.restartNode(query_index);
-            break :blk (try cluster.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
-        },
-        .restart_source_group_leader => blk: {
-            try cluster.restartNode(source_leader orelse return error.TestExpectedEqual);
-            break :blk (try cluster.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
-        },
-        .partition_metadata_leader, .partition_then_restart_source_with_storage_crash => blk: {
-            try isolateMetadataNode(&cluster, query_index);
-            break :blk (try waitForMetadataLeaderExcluding(&cluster, query_index, cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
-        },
-    };
-
-    try std.testing.expect(try waitForSplitTransitionFinalized(&cluster, transition_id, transition_observer_index, query_index, cfg.finalize_rounds));
-
-    const verification_index = transition_observer_index orelse (currentMetadataLeaderIndex(&cluster) orelse query_index);
-    const retirement = try retireFinalizedSplitTransition(cluster.node(verification_index), &auto_loop);
-    try std.testing.expectEqual(@as(usize, 2), retirement.removal.range_upserts);
-
-    if (cfg.failure_mode == .partition_then_restart_source_with_storage_crash or cfg.storage_crash_after_split) {
-        if (!cfg.modeled_storage) return error.ModeledStorageRequired;
-        try healMetadataFaults(&cluster);
-        const restart_index = source_leader orelse return error.TestExpectedEqual;
-        public_api.deinit();
-        public_api_open = false;
-        try modeled_devices[restart_index].device().crash();
-        try cluster.restartNode(restart_index);
-        try healMetadataFaults(&cluster);
-        _ = (try cluster.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
-        _ = try waitForMetadataReadAuthority(&cluster, cfg.post_failure_leader_wait_rounds);
-        try public_api.initLeaderBackedInPlace(std.testing.allocator, &cluster, roots);
-        public_api_open = true;
-        client = public_api.client;
-        client_base = public_api.api_base_uris[restart_index];
-    }
-
-    try verifySplitPublicTraffic(
-        &cluster,
-        &client,
-        public_api.api_base_uris[0..],
-        public_api.catalog_sources[verification_index].iface(),
-        client_base,
-        "docs",
-        roots[0..],
-        cfg.verify,
-        if (cfg.modeled_storage) &acknowledged_model else null,
-    );
-
-    if (cfg.compose_merge) |merge_cfg| {
-        if (!cfg.modeled_storage) return error.ModeledStorageRequired;
-        try healMetadataFaults(&cluster);
-        try cluster.stepAll();
-
-        const merge_leader_index = currentMetadataLeaderIndex(&cluster) orelse
-            ((try cluster.waitForMetadataLeader(merge_cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual);
-        const merge_catalog = public_api.catalog_sources[merge_leader_index].iface();
-        const groups = try waitForSplitResolvedGroups(&cluster, merge_catalog, "docs", merge_cfg.verify.route_rounds);
-        try reportMergeCandidateStatuses(cluster.node(merge_leader_index), groups.left_group, 16, 10, groups.right_group, 12, 12);
-        try cluster.stepAll();
-
-        // Split assigns distinct document-identity namespaces to the two
-        // children. Their deliberate recombination therefore uses the public
-        // merge workflow's explicit reassignment opt-in; automatic admission
-        // correctly refuses to infer that policy decision.
-        const merge_summary = try workflow.requestMerge(&cluster.node(merge_leader_index), .{
-            .transition_id = merge_cfg.transition_id,
-            .table_id = cfg.table_id,
-            .donor_group_id = groups.right_group,
-            .receiver_group_id = groups.left_group,
-            .allow_doc_identity_reassignment = true,
-        });
-        try std.testing.expectEqual(@as(usize, 1), merge_summary.merge_upserts);
-        const merge_query_index = currentMetadataLeaderIndex(&cluster) orelse merge_leader_index;
-        const merge_transitions = try cluster.node(merge_query_index).listProjectedMergeTransitions(std.testing.allocator);
-        defer cluster.node(merge_query_index).freeProjectedMergeTransitions(std.testing.allocator, merge_transitions);
-        try std.testing.expectEqual(@as(usize, 1), merge_transitions.len);
-        const merge_transition_id = merge_transitions[0].transition_id;
-        const donor_leader_index = (try waitForGroupLeaderIndex(&cluster, groups.right_group, merge_cfg.verify.leader_rounds)) orelse return error.TestExpectedEqual;
-
-        const merge_observer_index: ?usize = switch (merge_cfg.failure_mode) {
-            .none => null,
-            .restart_metadata_leader => blk: {
-                try cluster.restartNode(merge_query_index);
-                break :blk (try cluster.waitForMetadataLeader(merge_cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
-            },
-            .restart_donor_group_leader => blk: {
-                try cluster.restartNode(donor_leader_index);
-                break :blk (try cluster.waitForMetadataLeader(merge_cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
-            },
-            .partition_metadata_leader => blk: {
-                try isolateMetadataNode(&cluster, merge_query_index);
-                break :blk (try waitForMetadataLeaderExcluding(&cluster, merge_query_index, merge_cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
-            },
-        };
-
-        try std.testing.expect(try waitForMergeTransitionFinalized(
-            &cluster,
-            merge_transition_id,
-            merge_observer_index,
-            merge_query_index,
-            merge_cfg.finalize_rounds,
-        ));
-        // This HTTP topology rig models transition progress in
-        // `VoprMergeRuntime`; it does not own the data server's borrowed DB
-        // leases. Materialize the modeled bootstrap on every active receiver
-        // replica before retiring the donor. The production-path regression
-        // for the same split->merge handoff lives beside DataServer's local
-        // merge fallback and exercises the real coordinator and leases.
-        try mirrorGroupBatchToActiveReplicas(
-            &cluster,
-            &client,
-            public_api.api_base_uris[0..],
-            groups.left_group,
-            "docs",
-            split_right_cutover_body,
-        );
-        try mirrorGroupBatchToActiveReplicas(
-            &cluster,
-            &client,
-            public_api.api_base_uris[0..],
-            groups.left_group,
-            "docs",
-            split_right_post_batch_body,
-        );
-        const merge_verification_index = merge_observer_index orelse (currentMetadataLeaderIndex(&cluster) orelse merge_query_index);
-        const merge_retirement = try retireFinalizedMergeTransition(cluster.node(merge_verification_index), workflow.controlLoop());
-        try std.testing.expectEqual(@as(usize, 1), merge_retirement.removal.range_upserts);
-        try std.testing.expectEqual(@as(usize, 1), merge_retirement.removal.range_removals);
-        // A partitioned former leader cannot observe donor retirement. First
-        // prove public recovery on the surviving quorum, then explicitly heal
-        // before requiring the all-replica quiet-suffix oracle below.
-        if (merge_cfg.failure_mode == .partition_metadata_leader) {
-            var degraded_verify = merge_cfg.verify;
-            degraded_verify.removed_absent_count = 2;
-            try verifyComposedMergePublicTraffic(
-                &cluster,
-                &client,
-                public_api.api_base_uris[0..],
-                public_api.catalog_sources[merge_verification_index].iface(),
-                "docs",
-                roots[0..],
-                groups.left_group,
-                groups.right_group,
-                degraded_verify,
-                &acknowledged_model,
-            );
-        }
-        try healMetadataFaults(&cluster);
-        try cluster.stepAll();
-        try verifyComposedMergePublicTraffic(
-            &cluster,
-            &client,
-            public_api.api_base_uris[0..],
-            public_api.catalog_sources[merge_verification_index].iface(),
-            "docs",
-            roots[0..],
-            groups.left_group,
-            groups.right_group,
-            merge_cfg.verify,
-            &acknowledged_model,
-        );
-    }
-}
-
-pub fn runDistributedDataVoprCampaignWithChoices(
-    alloc: std.mem.Allocator,
-    config: DistributedDataVoprCampaignConfig,
-    source: vopr.choice.Source,
-    flight_recorder: ?*vopr.flight_recorder.Recorder,
-) !vopr.trace.Trace {
-    try config.validate();
-    var context = DistributedDataVoprContext{ .config = config };
-    const parameters = [_]vopr.trace.Parameter{.named("distributed_data.table_id", @intCast(config.table_id))};
-    var backend_ids = [_]u64{
-        vopr.id.stable("backend", "raft.memory"),
-        vopr.id.stable("backend", "storage.modeled_lsm"),
-    };
-    std.mem.sort(u64, &backend_ids, {}, std.sort.asc(u64));
-    return try vopr.runner.run(DistributedDataVoprScenario, alloc, source, .{
-        .system = "antfly",
-        .seed = config.seed,
-        .transition_budget = 4,
-        .resource_budget = 3,
-        .backend_ids = &backend_ids,
-        .scenario_parameters = &parameters,
-        .source_revision = "distributed-data-vopr-v1",
-        .target = "native",
-        .optimize = "test",
-        .scenario_context = &context,
-        .flight_recorder = flight_recorder,
-    });
-}
-
-pub fn recordDistributedDataVoprCampaign(
-    alloc: std.mem.Allocator,
-    config: DistributedDataVoprCampaignConfig,
-) !vopr.trace.Trace {
-    var seeded = vopr.choice.Seeded.init(config.seed);
-    return try runDistributedDataVoprCampaignWithChoices(alloc, config, seeded.source(), null);
-}
-
-pub fn replayDistributedDataVoprCampaign(
-    alloc: std.mem.Allocator,
-    recorded: *const vopr.trace.Trace,
-) !vopr.trace.Trace {
-    const config = try DistributedDataVoprCampaignConfig.fromTrace(recorded);
-    var context = DistributedDataVoprContext{ .config = config };
-    return try vopr.replay.exactWithContext(DistributedDataVoprScenario, alloc, recorded, &context);
-}
-
-pub fn reduceDistributedDataVoprCampaign(
-    alloc: std.mem.Allocator,
-    recorded: *const vopr.trace.Trace,
-    max_attempts: u64,
-) !vopr.reducer.Result {
-    const target = if (recorded.failures.items.len > 0)
-        recorded.failures.items[0].fingerprint
-    else
-        return error.FailingTraceRequired;
-    const config = try DistributedDataVoprCampaignConfig.fromTrace(recorded);
-    var context = DistributedDataVoprContext{ .config = config };
-    return vopr.reducer.reduceWithContext(
-        DistributedDataVoprScenario,
-        alloc,
-        recorded,
-        target,
-        .{ .max_attempts = max_attempts },
-        &context,
-    );
 }
 
 fn runAutomaticMergePublicTrafficScenario(comptime cfg: AutomaticMergePublicTrafficScenario) !void {
@@ -3790,6 +3270,13 @@ const StatementOwner = struct {
         return version;
     }
 
+    // The fixture activates the complete decoder roster before connecting
+    // its data servers. requireDecoder reads that durable activation and
+    // verifies the owner and roster on each request.
+    pub fn ensureCatalogDecoderActivation(self: *StatementOwner, request: StatementRequest, version: u16) !void {
+        _ = try self.ensureTableTopologyProtocolReadyWithContext(request, version);
+    }
+
     pub fn validateTableTopologyProtocolReadinessWithContext(self: *StatementOwner, request: StatementRequest, version: u16) !void {
         _ = try self.ensureTableTopologyProtocolReadyWithContext(request, version);
     }
@@ -3821,7 +3308,10 @@ const StatementOwner = struct {
     // proposeInTerm already waits for the exact proposed index to commit and
     // apply. Recheck the owner before the workflow verifies the command hash.
     pub fn proposeTransitionCommandWithReceipt(self: *StatementOwner, command: metadata_storage.TransitionCommand) anyerror!void {
-        if (command != .apply_system_catalog) return error.UnsupportedOperation;
+        switch (command) {
+            .apply_system_catalog, .apply_sql_relation_boot => {},
+            else => return error.UnsupportedOperation,
+        }
         return self.submitStatement(self.term, command, self.catalog_request orelse return error.UnsupportedOperation);
     }
 
@@ -7338,9 +6828,13 @@ pub const MetadataAdminVoprSource = struct {
         };
     }
 
-    fn systemCatalog(ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+    fn systemCatalog(ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         try context.ensureActive();
+        const ops = @import("../system_catalog/operations.zig");
+        const reads = @import("../system_catalog/replicated_reads.zig");
+        const input = try unbound.requireCommandFence(context.sql_command_fence);
         if (input == .mutate) {
+            try input.authorizeDelegation(context);
             const mutation = input.mutate.mutation;
             if (mutation.kind != .table or (mutation.action != .create and mutation.action != .drop) or
                 mutation.sql_owner != null or mutation.sql_temporary_owner != null or mutation.native_service != null)
@@ -7348,272 +6842,62 @@ pub const MetadataAdminVoprSource = struct {
             var owner = try statementOwner(ptr, context);
             defer owner.close();
             owner.catalog_request = context;
-            return @import("../system_catalog/operations.zig").mutate(&owner, alloc, context, input.mutate);
+            return ops.mutate(&owner, alloc, context, input.mutate);
         }
-        // Gateway index lists and detail reads include catalog annotations
-        // even when no descriptions have been installed.
-        if (input == .sql_index_annotations)
-            try @import("../system_catalog/replicated_reads.zig").authorize(context, input);
+        // These are the maintenance calls made by an idle data server
+        // as well as by a populated one. Use the service handlers with a
+        // term-bound owner and the same decoder and admission checks.
+        switch (input) {
+            .sql_prepared_read,
+            .sql_prepared_outcome,
+            .sql_relation_boot_read,
+            .sql_relation_lifetime_page,
+            .sql_relation_boot_submit,
+            .policy_publication_work,
+            .fk_initial_retirement_signed_page,
+            .store_root_enrollment_status,
+            .store_root_pq_pins,
+            => {
+                try input.authorizeDelegation(context);
+                var owner = try statementOwner(ptr, context);
+                defer owner.close();
+                owner.catalog_request = context;
+                const roots = @import("catalog_store_root.zig");
+                return switch (input) {
+                    .sql_prepared_read, .sql_prepared_outcome => ops.callSqlPrepared(&owner, alloc, context, input),
+                    .sql_relation_boot_read, .sql_relation_lifetime_page, .sql_relation_boot_submit => ops.callSqlRelationLifecycle(&owner, alloc, context, input),
+                    .policy_publication_work => |after| ops.policyPublicationWorkJson(&owner, alloc, context, after),
+                    .fk_initial_retirement_signed_page => |page| roots.storeRootPage(&owner, alloc, context, page),
+                    .store_root_enrollment_status => |identity| roots.storeRootEnrollmentStatus(&owner, alloc, context, identity),
+                    .store_root_pq_pins => |identities| roots.storeRootPqPins(&owner, alloc, context, identities),
+                    else => unreachable,
+                };
+            },
+            .setting_mutate, .shuffle_join_lease_upsert, .shuffle_join_lease_remove => return error.Forbidden,
+            .snapshot, .setting_snapshot, .shuffle_join_lease_read, .policy_definition_read, .policy_snapshot, .published_table_listing, .resolver_catalog_read => try input.authorizeDelegation(context),
+            // All other supported reads have one authorization and projection
+            // contract. Private transitions cannot fall through as reads.
+            else => try reads.authorize(context, input),
+        }
         const target = try readAuthority(ptr, context);
         const store = target.sim().runtime.svc.host.owned_metadata_store orelse return error.MissingMetadataStore;
         const group_id = target.cluster.metadata_group_id;
         const result = switch (input) {
             .setting_snapshot => |scope| try store.sqlSettingSnapshotJson(alloc, group_id, scope),
-            .sql_index_annotations => |request| try store.getSqlIndexAnnotations(alloc, group_id, request),
             .shuffle_join_lease_read => |job| blk: {
                 if (job == 0) return error.InvalidRequest;
                 break :blk try std.json.Stringify.valueAlloc(alloc, try store.getShuffleJoinLease(group_id, job), .{});
             },
             .policy_definition_read => |request| try store.policyDefinitionRead(alloc, group_id, request),
             .policy_snapshot => |request| try store.sqlPolicySnapshotJson(alloc, group_id, request.table_id, request.principal, request.database, request.roles),
-            // Public lookups use this stamp for the row-policy proof.
-            .policy_publication_status => |table_id| blk: {
-                if (!context.row_policy_install_authority or table_id == 0) return error.Forbidden;
-                break :blk try store.sqlPolicyPublicationStatusJson(alloc, group_id, table_id);
-            },
-            .setting_mutate, .shuffle_join_lease_upsert, .shuffle_join_lease_remove => return error.Forbidden,
-            // VOPR's public catalog façade does not own the private
-            // publication/coordination protocols. Keep these explicit so a
-            // newly added Call remains visible to exhaustive compilation.
-            .managed_table_file,
-            .advance_managed_table,
-            .reserve_managed_cohort_files,
-            .managed_file_offer_assignment,
-            .assemble_managed_replica_cohort,
-            .managed_cohort_attestation_scope,
-            .native_primary_preparation_cut,
-            .native_primary_writer_cut,
-            .native_primary_writer_resume_cut,
-            .native_primary_reclaim_cut,
-            .native_primary_canceled_restore_reclaim_cut,
-            .prepare_native_primary_mounts,
-            .publish_native_primary_routes,
-            .advance_native_canceled_restore_range,
-            .confirm_native_canceled_restore_drained_voter,
-            .confirm_native_restore_range,
-            .publish_native_restore_table,
-            .observe_native_restore_publication,
-            .native_primary_point_route,
-            .native_primary_backup_route,
-            .native_primary_backup_plan,
-            .native_primary_restore_route,
-            .native_primary_drop_target,
-            .begin_native_primary_retirement,
-            .native_primary_retirement_route,
-            .native_primary_canceled_restore_range,
-            .native_primary_canceled_restore_mount,
-            .native_primary_drain_scope,
-            .verify_native_primary_retirement_support,
-            .fence_native_primary_range,
-            .advance_native_primary_retirement,
-            .drain_native_primary_table,
-            .release_native_primary_name,
-            .drop_native_primary_table,
-            .prepare_native_primary_create,
-            .managed_file_provision_ticket,
-            .managed_file_work_page,
-            .managed_table_readiness,
-            .managed_table_enrollment_status,
-            .managed_table_point_route,
-            .managed_table_range_plan,
-            .seal_managed_table,
-            .publish_managed_table,
-            .advance_managed_table_grants,
-            .reserve_managed_table,
-            .admit_managed_replica_cohort,
-            .managed_raft_bootstrap_ticket,
-            .resolver_authority_mutate,
-            .transaction_session_read,
-            .transaction_session_compare,
-            .restore_coordinator_read,
-            .restore_coordinator_progress,
-            .restore_coordinator_receipt,
-            .restore_coordinator_apply,
-            .restore_coordinator_ack,
-            .restore_worker_apply,
-            .backup_cohort_read,
-            .backup_cohort_first,
-            .backup_cohort_write,
-            .lake_source_owner_read,
-            .lake_index_lifecycle_read,
-            .sql_population_lineage,
-            .sql_snapshot_cohort,
-            .scope_retirement_prepare,
-            .store_report_basis,
-            .quepaxa_replica_admission,
-            .native_raft_return_cutover,
-            .reserve_quepaxa_successor,
-            .quepaxa_successor_plan,
-            .record_quepaxa_successor_readiness,
-            .quepaxa_successor_ready_cut,
-            .quepaxa_replacement_candidate,
-            .activate_quepaxa_successor,
-            .sql_relation_boot_read,
-            .sql_relation_lifetime_page,
-            .sql_relation_boot_submit,
-            .scope_retirement_work,
-            .scope_retirement_manifest,
-            .scope_retirement_submit,
-            .scope_retirement_observation,
-            .table_retirement_prepare,
-            .table_retirement_submit,
-            .table_retirement_receipt,
-            .table_retirement_queue,
-            .table_retirement_effects,
-            .table_retirement_owner_work,
-            .relational_index_status,
-            .relational_index_prepare,
-            .relational_index_begin,
-            .relational_index_admission_status,
-            .relational_index_publish_decide,
-            .relational_index_publish_status,
-            .relational_index_cancel,
-            .relational_index_cancel_status,
-            .sql_catalog_prepare,
-            .sql_catalog_mutate,
-            .sql_catalog_outcome,
-            .sql_native_index_prepare,
-            .sql_native_index_mutate,
-            .sql_native_index_outcome,
-            .relation_description_mutate,
-            .native_memory_create,
-            .native_memory_drop,
-            .schema_validation_discover,
-            .schema_validation_work,
-            .schema_validation_prepare,
-            .schema_validation_status,
-            .sql_view_mutate,
-            .sql_lock_read,
-            .sql_lock_mutate,
-            .sql_lock_outcome,
-            .sql_prepared_read,
-            .sql_prepared_mutate,
-            .sql_prepared_outcome,
-            .sql_restore_progress,
-            .sql_restore_reserve,
-            .sql_collation_snapshot,
-            .sql_publication_capture_work,
-            .sql_publication_advance,
-            .sql_publication_slot_control,
-            .sql_publication_collection_ack,
-            .sql_authorization_read,
-            .sql_authorization_mutate,
-            .sql_authorization_outcome,
-            .sql_type_mutate,
-            .sql_type_snapshot,
-            .sql_type_bindings,
-            .sql_type_outcome,
-            .sql_cast_mutate,
-            .sql_cast_snapshot,
-            .sql_cast_outcome,
-            .sql_extension_snapshot,
-            .sql_extension_mutate,
-            .sql_extension_outcome,
-            .sql_routine_mutate,
-            .sql_graph_preparation_read,
-            .sql_graph_preparation_admit,
-            .sql_graph_preparation_outcome,
-            .sql_trigger_snapshot,
-            .sql_routine_snapshot,
-            .sql_routine_outcome,
-            .sql_sequence_admission_head,
-            .sql_sequence_snapshot,
-            .sql_column_sequence_handoffs,
-            .sql_sequence_mutate,
-            .sql_sequence_outcome,
-            .sql_sequence_counter_mutate,
-            .sql_sequence_prepare,
-            .sql_sequence_counter_outcome,
-            .lake_index_lifecycle_work,
-            .lake_index_lifecycle_mutate,
-            .relation_replace,
-            .relation_schema_mutate,
-            .policy_install_snapshot,
-            .policy_publication_work,
-            .policy_publication_begin,
-            .policy_definition_mutate,
-            .policy_publication_mutate,
-            .fk_generation_publication_begin,
-            .fk_generation_publication_mutate,
-            .sql_completion_ready,
-            .sql_completion_reference,
-            .sql_completion_reference_mutate,
-            .fk_publication_completion,
-            .fk_generation_publication_status,
-            .fk_generation_publication_work,
-            .fk_generation_publication_decision,
-            .fk_generation_publication_source_decision,
-            .relational_index_owner_decision,
-            .schema_validation_owner_read,
-            .schema_validation_receipt_read,
-            .schema_validation_submit,
-            .relational_index_owner_ack,
-            .relational_index_owner_ack_status,
-            .relational_index_source_accept,
-            .relational_index_source_complete,
-            .relational_index_source_accept_status,
-            .fk_initial_create_prepare,
-            .query_population_prepare,
-            .query_population_job,
-            .constraint_name_prepare,
-            .constraint_name_check,
-            .fk_initial_child_decision,
-            .fk_initial_create_begin,
-            .fk_initial_create_mutate,
-            .fk_initial_create_status,
-            .fk_generation_table_locked,
-            .fk_initial_create_work,
-            .fk_initial_retirement_page,
-            .store_root_enroll,
-            .store_root_enrollment_status,
-            .store_root_pq_pins,
-            .managed_checkpoint_authority,
-            .start_managed_checkpoint_policy,
-            .activate_managed_checkpoint_policy,
-            .change_managed_checkpoint,
-            .fk_initial_retirement_signed_page,
-            .fk_initial_retirement_ack,
-            .fk_initial_parent_decision,
-            => return error.UnsupportedOperation,
-            .write_validation_revision => try std.json.Stringify.valueAlloc(alloc, metadata_api.MetadataHead{
-                .metadata_group_id = group_id,
-                .metadata_incarnation = try target.metadataIncarnation(),
-                .metadata_epoch = try store.writeValidationRevision(group_id),
-            }, .{}),
-            .write_validation => |name| try store.tableWriteValidation(alloc, group_id, name),
-            .table_record_read => |name| blk: {
-                const table = try store.tableByName(alloc, group_id, name);
-                defer if (table) |value| metadata_table_manager.freeTable(alloc, value);
-                break :blk try std.json.Stringify.valueAlloc(alloc, table, .{});
-            },
-            .query_definition => |name| blk: {
-                const definition = try store.queryTableDefinition(alloc, group_id, name);
-                defer if (definition) |value| value.deinit(alloc);
-                break :blk try std.json.Stringify.valueAlloc(alloc, definition, .{});
-            },
-            .resolve => |name| blk: {
-                const value = try store.resolveSystemCatalogIdentity(alloc, group_id, name);
-                defer if (value) |record| record.deinit(alloc);
-                break :blk try std.json.Stringify.valueAlloc(alloc, value, .{});
-            },
-            .resolve_many => |request| blk: {
-                const value = try store.resolveSystemCatalogIdentities(alloc, group_id, request);
-                defer value.deinit(alloc);
-                break :blk try std.json.Stringify.valueAlloc(alloc, value, .{});
-            },
             .snapshot => blk: {
                 var value = try store.systemCatalogSnapshot(alloc, group_id);
                 defer value.deinit();
                 break :blk try std.json.Stringify.valueAlloc(alloc, value.value, .{});
             },
-            .export_snapshot => try store.exportSystemCatalog(alloc, group_id),
-            .graph_authority => |request| try std.json.Stringify.valueAlloc(alloc, try store.graphAuthority(alloc, group_id, request), .{}),
-            .read => |request| try store.systemCatalogRead(alloc, group_id, request),
-            .list_tables => |request| try store.listSystemCatalogTables(alloc, group_id, request),
             .published_table_listing => |request| try store.listPublishedSystemCatalogTables(alloc, group_id, request),
-            .table_status => |request| try store.listSystemCatalogTables(alloc, group_id, request.listing()),
             .resolver_catalog_read => |request| try store.resolverCatalogRead(alloc, group_id, request),
-            .mutate => unreachable,
+            else => return reads.project(store, alloc, group_id, if (input == .write_validation_revision) try target.metadataIncarnation() else null, context, input),
         };
         errdefer alloc.free(result);
         try context.ensureActive();
@@ -12690,7 +11974,7 @@ fn publicDocumentMerge(scenario: *PublicDocumentScenario) !void {
         .leader_rounds = 160,
         .lookup_rounds = 160,
     };
-    try scenario.finishMerge(created.table_id, left, 486202, 160, verify);
+    try scenario.finishMerge(created.table_id, left, left + 1, 486202, 160, verify);
     try gateway.expectAbsent(left);
     try gateway.expectAbsent(right);
     try scenario.verifyMergedDocuments(&gateway.server.?, base, created.physical_name, left, verify);
@@ -14097,16 +13381,12 @@ fn runNativeSplitTraffic(comptime cfg: AutomaticSplitPublicTrafficScenario) !voi
 test "metadata VOPR http cluster serves public traffic across automatic split under delayed raft transport" {
     try runNativeSplitTraffic(.{
         .table_id = 4518,
-        .path_prefix = "metadata-vopr-auto-split-public-delay",
         .description = "automatic split public delay docs",
         .delayed_transport = true,
-        .bootstrap_rounds = 48,
-        .range_create_rounds = 64,
         .projected_index_rounds = 64,
         .finalize_rounds = 128,
         .verify = .{
             .route_rounds = 64,
-            .active_rounds = 64,
             .leader_rounds = 192,
             .lookup_rounds = 160,
             .count_profile_rounds = 160,
@@ -14117,11 +13397,8 @@ test "metadata VOPR http cluster serves public traffic across automatic split un
 test "metadata VOPR http cluster serves public traffic across automatic split after leader restart under delayed raft transport" {
     try runNativeSplitTraffic(.{
         .table_id = 4523,
-        .path_prefix = "metadata-vopr-auto-split-public-delay-restart",
         .description = "automatic split public delay restart docs",
         .delayed_transport = true,
-        .bootstrap_rounds = 48,
-        .range_create_rounds = 64,
         .projected_index_rounds = 96,
         .finalize_rounds = 160,
         .post_failure_leader_wait_rounds = 96,
@@ -14129,7 +13406,6 @@ test "metadata VOPR http cluster serves public traffic across automatic split af
         .failure_mode = .restart_metadata_leader,
         .verify = .{
             .route_rounds = 96,
-            .active_rounds = 96,
             .leader_rounds = 192,
             .lookup_rounds = 160,
             .count_profile_rounds = 160,
@@ -14140,21 +13416,16 @@ test "metadata VOPR http cluster serves public traffic across automatic split af
 test "metadata VOPR http cluster serves public traffic across automatic split after source leader restart under delayed raft transport" {
     try runNativeSplitTraffic(.{
         .table_id = 4548,
-        .path_prefix = "metadata-vopr-auto-split-public-source-restart",
         .description = "automatic split public source restart docs",
         .delayed_transport = true,
-        .bootstrap_rounds = 48,
-        .range_create_rounds = 64,
         .projected_index_rounds = 96,
         .finalize_rounds = 160,
         .post_failure_leader_wait_rounds = 96,
         .failure_mode = .restart_source_group_leader,
         .verify = .{
             .route_rounds = 96,
-            .active_rounds = 96,
             .leader_rounds = 192,
             .lookup_rounds = 160,
-            .expect_mid_doc = false,
         },
     });
 }
@@ -14162,21 +13433,16 @@ test "metadata VOPR http cluster serves public traffic across automatic split af
 test "metadata VOPR http cluster serves public traffic across automatic split after leader partition under delayed raft transport" {
     try runNativeSplitTraffic(.{
         .table_id = 4522,
-        .path_prefix = "metadata-vopr-auto-split-public-delay-partition",
         .description = "automatic split public delay partition docs",
         .delayed_transport = true,
-        .bootstrap_rounds = 48,
-        .range_create_rounds = 64,
         .projected_index_rounds = 96,
         .finalize_rounds = 160,
         .post_failure_leader_wait_rounds = 96,
         .failure_mode = .partition_metadata_leader,
         .verify = .{
             .route_rounds = 96,
-            .active_rounds = 96,
             .leader_rounds = 192,
             .lookup_rounds = 160,
-            .right_active_count = 2,
             .count_profile_rounds = 160,
         },
     });
@@ -14185,54 +13451,103 @@ test "metadata VOPR http cluster serves public traffic across automatic split af
 test "metadata VOPR http cluster serves public traffic across automatic split after metadata leader partition" {
     try runNativeSplitTraffic(.{
         .table_id = 4527,
-        .path_prefix = "metadata-vopr-auto-split-public-partition",
         .description = "automatic split public partition docs",
         .delayed_transport = false,
-        .bootstrap_rounds = 24,
-        .range_create_rounds = 32,
         .projected_index_rounds = 96,
         .finalize_rounds = 64,
         .post_failure_leader_wait_rounds = 64,
         .failure_mode = .partition_metadata_leader,
         .verify = .{
             .route_rounds = 48,
-            .active_rounds = 48,
             .leader_rounds = 160,
             .lookup_rounds = 160,
-            .right_active_count = 2,
             .count_profile_rounds = 160,
         },
     });
 }
 
+test "metadata VOPR distributed data binds interrupted executions to the inner schedule" {
+    const Driver = struct {
+        threadlocal var attempts: usize = 0;
+
+        fn run(request: *const DistributedDataCampaign.Request, _: *vopr.event.Sink, _: std.mem.Allocator) !void {
+            attempts += 1;
+            if (request.seed == 1) return;
+            request.scheduler_digest.* = if (request.seed == 2) 17 else attempts;
+            return error.InterruptedPublication;
+        }
+    };
+    const campaign: DistributedDataCampaign = .{ .execute = Driver.run };
+    for ([_]anyerror{
+        error.PublicSchedulerEvidenceMissing,
+        error.InterruptedPublication,
+        error.ReplayFailureDiverged,
+    }, 1..) |expected, case| {
+        Driver.attempts = 0;
+        try std.testing.expectError(expected, campaign.record(std.testing.allocator, .{ .seed = case }));
+        try std.testing.expectEqual(@as(usize, 2), Driver.attempts);
+    }
+}
+
+test "metadata VOPR distributed data keeps deadlines and profiling on the modeled clocks" {
+    var sim = try vopr.vopr_io.VoprIo.init(.{ .monotonic_ns = 8, .realtime_ns = 30, .thread_cpu_ns = 4 });
+    defer sim.deinit();
+    try std.testing.expect(platform_time.simulatedIo() == null);
+    {
+        const scope = platform_time.Simulation.enter(sim.io());
+        defer scope.leave();
+        try std.testing.expectEqual(@as(u64, 8), platform_time.monotonicNs());
+        try std.testing.expectEqual(@as(u64, 8), platform_time.authorityNs());
+        try std.testing.expectEqual(@as(?u64, 4), platform_time.threadCpuNs());
+        try sim.advance(5);
+        try sim.jumpRealtime(-7);
+        sim.setCpuTime(12, 6);
+        try std.testing.expectEqual(@as(u64, 13), platform_time.monotonicNs());
+        try std.testing.expectEqual(@as(u64, 28), platform_time.realtimeNs());
+        try std.testing.expectEqual(@as(u64, 28), platform_clock.Clock.real().nowRealtimeNs());
+        try std.testing.expectEqual(@as(?u64, 6), platform_time.threadCpuNs());
+        try sim.ensureNoCapabilityViolation();
+    }
+    try std.testing.expect(platform_time.simulatedIo() == null);
+}
+
 test "metadata VOPR distributed data survives split partition node restart and modeled storage crash" {
-    var recorded = try recordDistributedDataVoprCampaign(std.testing.allocator, .{
-        .seed = 0xd157_71b0_7ed0_0001,
-        .table_id = 4553,
-    });
-    defer recorded.deinit();
-    try std.testing.expectEqual(@as(u64, 4), recorded.summary.?.transitions);
-    try std.testing.expectEqual(@as(usize, 0), recorded.failures.items.len);
-    var replayed = try replayDistributedDataVoprCampaign(std.testing.allocator, &recorded);
-    replayed.deinit();
+    const campaign: DistributedDataCampaign = .{ .execute = PublicDataDriver.hosted };
+    // Seed 2709476105 lost the unpublished destination by consulting
+    // a second catalog view during linearizable placement admission.
+    for ([_]DistributedDataVoprCampaignConfig{
+        .{ .seed = 0xd157_71b0_7ed0_0001, .table_id = 4553 },
+        .{ .seed = 2709476105, .table_id = 86105 },
+        // A positive eventual route still named the retired donor during
+        // merge isolation. The quorum had already published its successor.
+        .{ .seed = 2709476119, .table_id = 86119 },
+    }) |config| {
+        var recorded = try campaign.record(std.testing.allocator, config);
+        defer recorded.deinit();
+        try std.testing.expectEqual(@as(u64, 4), recorded.summary.?.transitions);
+        try std.testing.expectEqual(@as(usize, 0), recorded.failures.items.len);
+        const scheduler_digest = for (recorded.events.items) |event| {
+            if (std.mem.eql(u8, event.name, "distributed_data.scheduler")) break event.payload_digest;
+        } else return error.PublicSchedulerEvidenceMissing;
+        try std.testing.expect(scheduler_digest != 0);
+        // Replacing the storage or consensus binding must fail before a server starts.
+        var mislabeled = recorded;
+        mislabeled.config.backend_ids = &vopr.vopr_io.artifactBackendIds();
+        try std.testing.expectError(error.IncompatibleDistributedDataVoprTrace, DistributedDataVoprCampaignConfig.fromTrace(&mislabeled));
+        var replayed = try campaign.replay(std.testing.allocator, &recorded);
+        replayed.deinit();
+    }
 
     // Search history 1 at base seed 0xa17f5500 exposed the missing healing
     // suffix after merge-leader isolation. Force both partition boundaries.
-    const Scenario = DistributedDataVoprScenario;
-    const selections = [_]vopr.id.StableId{
-        Scenario.delayed_on_id,
-        Scenario.split_partition_metadata_id,
-        Scenario.merge_partition_metadata_id,
-        Scenario.execute_id,
-    };
-    var scripted = vopr.choice.Scripted{ .selections = &selections };
-    var partitioned = try runDistributedDataVoprCampaignWithChoices(std.testing.allocator, .{
+    var scripted = vopr.choice.Scripted{ .selections = &DistributedDataVoprScenario.partition_both };
+    var partitioned = try campaign.runWithChoices(std.testing.allocator, .{
         .seed = 0xa17f5500,
         .table_id = 86608,
     }, scripted.source(), null);
     defer partitioned.deinit();
     try std.testing.expectEqual(@as(usize, 0), partitioned.failures.items.len);
-    var partitioned_replay = try replayDistributedDataVoprCampaign(std.testing.allocator, &partitioned);
+    var partitioned_replay = try campaign.replay(std.testing.allocator, &partitioned);
     partitioned_replay.deinit();
 }
 
@@ -15860,26 +15175,40 @@ const PublicDocumentScenario = struct {
         return non_host;
     }
 
+    const Case = union(enum) {
+        callback: Scenario,
+        generated: AutomaticSplitPublicTrafficScenario,
+    };
+
     fn run(scenario: Scenario, seed: u64) !void {
+        return runCase(.{ .callback = scenario }, seed, null);
+    }
+
+    fn runCase(scenario: Case, seed: u64, scheduler_digest: ?*u64) !void {
         var allocator = LeanVoprAllocator.init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
         // The scenario allocator is separate from std.testing.allocator.
         // Preserve the original failure, and also fail successful runs
         // when RPC buffers or statement readers outlive fixture teardown.
-        const result = runWithAllocator(scenario, seed, allocator.allocator());
+        const result = runWithAllocator(scenario, seed, allocator.allocator(), scheduler_digest);
         const leaks = allocator.deinit();
         try result;
         try std.testing.expectEqual(@as(usize, 0), leaks);
     }
 
-    fn runWithAllocator(scenario: Scenario, seed: u64, alloc: std.mem.Allocator) !void {
+    fn runWithAllocator(scenario: Case, seed: u64, alloc: std.mem.Allocator, scheduler_digest: ?*u64) !void {
         var sim = try vopr.vopr_io.VoprIo.init(.{
             .seed = seed,
-            .tasks = .{ .stack_size = 32 * 1024 * 1024 },
+            // Positive epochs keep zero available as an absent timestamp.
+            .monotonic_ns = if (scheduler_digest != null) 10 * std.time.ns_per_s else 0,
+            .realtime_ns = if (scheduler_digest != null) 1_700_000_000 * std.time.ns_per_s else 0,
+            .tasks = .{ .stack_size = 32 * 1024 * 1024, .identity = .spawn_order },
             .network = .{ .max_sockets = 96, .stream_capacity = 256 * 1024 },
             .files = .{ .capacity_bytes = 64 * 1024 * 1024 },
             .instrumentation = .{ .enabled = false, .map_digest = seed },
         });
         defer sim.deinit();
+        const clocks = if (scheduler_digest != null) platform_time.Simulation.enter(sim.io()) else null;
+        defer if (clocks) |scope| scope.leave();
         {
             const fixture = try Fixture.create(alloc, &sim);
             defer fixture.deinit();
@@ -15894,27 +15223,13 @@ const PublicDocumentScenario = struct {
                 if (task.any_future != null) task.cancel(sim.io()) catch {};
             }
             var choices = vopr.choice.PrefixedCooperativeSeeded.init(&.{}, seed);
-            var enabled: vopr.transition.List = .{};
-            defer enabled.deinit(alloc);
-            var events: vopr.event.Sink = .{};
-            defer events.deinit(alloc);
-            const scheduler = sim.scheduler();
-            for (0..1_000_000) |step| {
-                const snapshot = sim.futureTaskSnapshot(task.any_future orelse break) orelse return error.PublicScenarioTaskMissing;
-                if (snapshot.status == .finished) break;
-                enabled.items.clearRetainingCapacity();
-                events.deinit(alloc);
-                try scheduler.enumerateReady(&enabled, alloc);
-                try enabled.canonicalize();
-                if (enabled.items.items.len == 0) return error.PublicScenarioDeadlock;
-                const selected = try choices.source().choose(.{
-                    .site_id = vopr.id.stable("choice", "metadata.public-document.scheduler"),
-                    .site_name = "metadata.public-document.scheduler",
-                    .occurrence = step,
-                    .enabled = enabled.items.items,
-                });
-                try scheduler.executeReady(selected, &events, alloc);
-            } else return error.PublicScenarioTransitionBudgetExceeded;
+            var history = vopr.choice.Digesting{ .inner = choices.source() };
+            defer if (scheduler_digest) |out| {
+                out.* = history.digest;
+            };
+            const source = if (scheduler_digest != null) history.source() else choices.source();
+            if (task.any_future) |future| try sim.driveUntilFinished(alloc, future, source, "metadata.public-document.scheduler", 1_000_000);
+            try source.finish();
             try task.await(sim.io());
         }
         if (sim.firstCapabilityViolation()) |failure|
@@ -15923,14 +15238,17 @@ const PublicDocumentScenario = struct {
         try std.testing.expect(sim.scheduler().quiescent());
     }
 
-    fn execute(self: *PublicDocumentScenario, scenario: Scenario) anyerror!void {
+    fn execute(self: *PublicDocumentScenario, scenario: Case) anyerror!void {
         try self.fixture.startPublicScenario();
         for (&self.fixture.data_servers) |*server| {
             const http = if (server.http_server) |*value| value else return error.PublicScenarioServerMissing;
             if (http.cfg.statement_install == null or http.cfg.statement_participant == null)
                 return error.PublicScenarioStatementTransportMissing;
         }
-        try scenario(self);
+        switch (scenario) {
+            .callback => |callback| try callback(self),
+            .generated => |cfg| try self.automaticSplit(cfg),
+        }
         if (self.fixture.driver_failure) |err| return err;
 
         // Finish normally while the scheduler can still service waits. The
@@ -16340,6 +15658,12 @@ const PublicDocumentScenario = struct {
         try std.testing.expectEqual(@as(u16, 201), seed.status);
         if (cfg.delayed_transport) try std.testing.expect(quorum.virtual_network.delayed_count > previous_delays);
         try std.testing.expect(std.mem.indexOf(u8, seed.body, "\"inserted\":3") != null);
+        var acknowledged: AcknowledgedPublicDataModel = .{};
+        if (cfg.compose_merge != null) {
+            try acknowledged.acknowledge(.{ .key = "doc:a", .value_needle = "\"alpha\"", .query_needle = "\"_id\":\"doc:a\"" });
+            try acknowledged.acknowledge(.{ .key = "doc:m", .value_needle = "\"mid\"", .query_needle = "\"_id\":\"doc:m\"" });
+            try acknowledged.acknowledge(.{ .key = "doc:z", .value_needle = "\"zeta\"", .query_needle = "\"_id\":\"doc:z\"" });
+        }
         if (cfg.ensure_source_group_text_index_before_transition) try self.maintainAll();
         const before = try self.captureSplitFence(fixture.data_servers[source].read_source.catalog, "docs", cfg.table_id, group);
         var ingress = source;
@@ -16362,19 +15686,29 @@ const PublicDocumentScenario = struct {
                 ingress = live_source;
                 _ = (try quorum.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
             },
-            .partition_metadata_leader => {
+            .partition_metadata_leader, .partition_then_restart_source_with_storage_crash => {
                 try isolateMetadataNode(quorum, owner);
                 _ = (try waitForMetadataLeaderExcluding(quorum, owner, cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
             },
-            .partition_then_restart_source_with_storage_crash => return error.ModeledStorageRequired,
         }
         if (cfg.failure_mode != .none) {
             const proof = try waitForMetadataReadAuthority(quorum, cfg.post_failure_leader_wait_rounds);
             if (cfg.failure_mode == .partition_metadata_leader) try std.testing.expect(proof.node_index != owner);
         }
         try self.finishSplitWithin(cfg.table_id, transition, cfg.finalize_rounds);
-        if (cfg.failure_mode == .partition_metadata_leader) try self.verifyIsolatedCatalog(owner, 1, 2);
-        var stage: enum { lookup_route, membership, publication, report, lookup, write, maintenance, query, count, owners } = .lookup_route;
+        if (cfg.failure_mode == .partition_metadata_leader or cfg.failure_mode == .partition_then_restart_source_with_storage_crash)
+            try self.verifyIsolatedCatalog(owner, 1, 2);
+        if (cfg.storage_crash_after_split or cfg.failure_mode == .partition_then_restart_source_with_storage_crash) {
+            // Losing volatile storage is scoped to the original source. Do
+            // not reconstruct any document from the seed or the oracle.
+            try healMetadataFaults(quorum);
+            _ = try waitForMetadataReadAuthority(quorum, cfg.post_failure_leader_wait_rounds);
+            try fixture.restartPublicReplica(source, .storage);
+            ingress = source;
+            try fixture.runOneControlRound();
+            try self.refreshCatalogs();
+        }
+        var stage: enum { lookup_route, membership, publication, report, lookup, write, maintenance, query, count, owners, merge } = .lookup_route;
         errdefer std.log.warn("post-split verification stage={s}", .{@tagName(stage)});
 
         // The statement decision publishes both ranges atomically, before
@@ -16393,14 +15727,9 @@ const PublicDocumentScenario = struct {
             self.traceSplitGroup(groups.right_group);
         }
         stage = .membership;
-        for ([_]u64{ groups.left_group, groups.right_group }, [_]usize{ verify.left_active_count, verify.right_active_count }) |id, required| {
+        // groupLeader checks all three active voters and their membership.
+        for ([_]u64{ groups.left_group, groups.right_group }) |id| {
             _ = try self.waitGroupLeaderWithin(id, 3, verify.leader_rounds);
-            var active: usize = 0;
-            for (&fixture.data_servers) |*server| {
-                const raft = server.data_raft orelse return error.MissingDataRaft;
-                if (raft.host.http_host.host.status(id) == .active) active += 1;
-            }
-            try std.testing.expect(active >= required);
         }
         stage = .publication;
         try self.maintainAll();
@@ -16427,6 +15756,26 @@ const PublicDocumentScenario = struct {
         try std.testing.expect(try waitForHelloCountProfile(quorum, &client, base, "docs", 5, 2, true, verify.count_profile_rounds orelse verify.lookup_rounds));
         stage = .owners;
         try self.verifySplitOwners(fixture.data_servers[ingress].read_source.catalog, "docs", before, groups, verify.route_rounds);
+
+        if (cfg.compose_merge) |merge| {
+            try acknowledged.acknowledge(.{ .key = "doc:b", .value_needle = "\"beta\"", .query_needle = "\"_id\":\"doc:b\"" });
+            try acknowledged.acknowledge(.{ .key = "doc:y", .value_needle = "\"gamma\"", .query_needle = "\"_id\":\"doc:y\"" });
+            try acknowledged.verify(quorum, &client, base, "docs", verify.lookup_rounds);
+            stage = .merge;
+            try self.mergeExisting(.{
+                .table_id = cfg.table_id,
+                .description = cfg.description,
+                .finalize_rounds = merge.finalize_rounds,
+                .post_failure_leader_wait_rounds = merge.post_failure_leader_wait_rounds,
+                .failure_mode = switch (merge.failure_mode) {
+                    .none => .none,
+                    .restart_metadata_leader => .restart_metadata_leader,
+                    .restart_donor_group_leader => .restart_donor_group_leader,
+                    .partition_metadata_leader => .partition_metadata_leader,
+                },
+                .verify = merge.verify,
+            }, groups, ingress, &acknowledged);
+        }
     }
 
     // Run the ordinary authenticated successor RPC. Discard its first
@@ -16659,7 +16008,7 @@ const PublicDocumentScenario = struct {
         return source;
     }
 
-    fn nominateMerge(self: *PublicDocumentScenario, table: u64, left: u64) !u64 {
+    fn nominateMerge(self: *PublicDocumentScenario, table: u64, left: u64, right: u64) !u64 {
         const fixture = self.fixture;
         var loop = metadata_control_loop.MetadataControlLoop.initWithConfig(fixture.alloc, .{
             .max_shard_size_bytes = 256 * 1024 * 1024,
@@ -16685,7 +16034,7 @@ const PublicDocumentScenario = struct {
                 try std.testing.expect(record.phase == .prepare and record.online == null);
                 try std.testing.expectEqual(table, record.table_contract.table_id);
                 try std.testing.expectEqual(left, record.receiver_group_id);
-                try std.testing.expectEqual(left + 1, record.donor_group_id);
+                try std.testing.expectEqual(right, record.donor_group_id);
                 return record.transition_id;
             }
             try fixture.runOneControlRound();
@@ -16693,10 +16042,9 @@ const PublicDocumentScenario = struct {
         return error.PublicScenarioAutomaticMergeAdmissionTimeout;
     }
 
-    fn finishMerge(self: *PublicDocumentScenario, table: u64, left: u64, transition: u64, rounds: usize, verify: MergePublicVerificationConfig) !void {
+    fn finishMerge(self: *PublicDocumentScenario, table: u64, left: u64, right: u64, transition: u64, rounds: usize, verify: MergePublicVerificationConfig) !void {
         const fixture = self.fixture;
         const quorum = self.cluster();
-        const right = left + 1;
         for (0..rounds) |_| {
             const node = try self.leader();
             const records = try node.listProjectedMergeTransitions(fixture.alloc);
@@ -16784,7 +16132,21 @@ const PublicDocumentScenario = struct {
             try expectHelloCountProfile(&client, fixture.data_api_uris[source], "docs", 2, 2, true);
         }
 
-        const transition = try self.nominateMerge(cfg.table_id, left);
+        try self.mergeExisting(cfg, .{ .left_group = left, .right_group = right }, source, null);
+    }
+
+    fn mergeExisting(
+        self: *PublicDocumentScenario,
+        cfg: AutomaticMergePublicTrafficScenario,
+        groups: SplitResolvedGroups,
+        source: usize,
+        acknowledged: ?*const AcknowledgedPublicDataModel,
+    ) !void {
+        const fixture = self.fixture;
+        const quorum = self.cluster();
+        const left = groups.left_group;
+        const right = groups.right_group;
+        const transition = try self.nominateMerge(cfg.table_id, left, right);
         const owner = (try self.leader()).index;
         var loss = MergeReplyLoss{ .scenario = self, .receiver = left, .transition = transition };
         defer if (cfg.failure_mode == .replace_after_lost_reply) {
@@ -16815,8 +16177,19 @@ const PublicDocumentScenario = struct {
             const proof = try waitForMetadataReadAuthority(quorum, cfg.post_failure_leader_wait_rounds);
             if (cfg.failure_mode == .partition_metadata_leader) try std.testing.expect(proof.node_index != owner);
         }
-        try self.finishMerge(cfg.table_id, left, transition, cfg.finalize_rounds, cfg.verify);
+        try self.finishMerge(cfg.table_id, left, right, transition, cfg.finalize_rounds, cfg.verify);
         if (cfg.failure_mode == .partition_metadata_leader) try self.verifyIsolatedCatalog(owner, 2, 1);
+        if (acknowledged) |model| {
+            try self.verifyComposedMerge(source, left, cfg.verify, model);
+            if (cfg.failure_mode == .partition_metadata_leader) {
+                try healMetadataFaults(quorum);
+                _ = try waitForMetadataReadAuthority(quorum, cfg.post_failure_leader_wait_rounds);
+                try fixture.runOneControlRound();
+                try self.refreshCatalogs();
+                try self.verifyComposedMerge(source, left, cfg.verify, model);
+            }
+            return;
+        }
         const replace = cfg.failure_mode == .replace_after_lost_reply;
         const writer = if (replace) try loss.verify(cfg.table_id) else source;
         if (replace and writer == source) return error.MergeWriteCoordinatorUnchanged;
@@ -16835,6 +16208,19 @@ const PublicDocumentScenario = struct {
         try self.publishAfterBatch();
         try std.testing.expect(try waitForQueryContainsAll(quorum, &client, base, "docs", shared_hello_query_body, &merge_query_needles, cfg.verify.lookup_rounds));
         try std.testing.expect(try waitForHelloCountProfile(quorum, &client, base, "docs", 3, 1, false, cfg.verify.lookup_rounds));
+    }
+
+    fn verifyComposedMerge(self: *PublicDocumentScenario, ingress: usize, group: u64, verify: MergePublicVerificationConfig, model: *const AcknowledgedPublicDataModel) !void {
+        const quorum = self.cluster();
+        const server = &self.fixture.data_servers[ingress];
+        const resolved = try waitForResolvedGroupForKey(quorum, server.read_source.catalog, "docs", "doc:z", group, verify.route_rounds);
+        try std.testing.expectEqual(group, resolved);
+        const base = self.fixture.data_api_uris[ingress];
+        var client = self.publicClient();
+        try model.verify(quorum, &client, base, "docs", verify.lookup_rounds);
+        if (verify.expect_profile) {
+            try std.testing.expect(try waitForHelloCountProfile(quorum, &client, base, "docs", @intCast(model.len), 1, false, verify.lookup_rounds));
+        }
     }
 
     fn verifyIsolatedCatalog(self: *PublicDocumentScenario, isolated: usize, prior_count: usize, published_count: usize) !void {
@@ -17254,7 +16640,7 @@ fn runIndependentDocumentMerge(scenario: *PublicDocumentScenario, partition: boo
         .merged_active_count = 1,
     };
     checkpoint = "finalized";
-    try scenario.finishMerge(485, 4851, 48501, 160, verify);
+    try scenario.finishMerge(485, 4851, 4852, 48501, 160, verify);
     try scenario.expectNonHost(client_index, 4851);
     try scenario.expectNonHost(client_index, 4852);
     try scenario.verifyMergedDocuments(&fixture.data_servers[client_index], base, "docs", 4851, verify);

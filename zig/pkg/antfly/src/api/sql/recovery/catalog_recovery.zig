@@ -28,13 +28,23 @@ const Context = sources.api_operation.RequestContext;
 pub const Receipt = catalog.CatalogOperationReceipt;
 pub const max_token_bytes = 8192;
 
-/// Return a proven rejection to the SQL executor. After possible submission
-/// the caller must consult its exact journal entry and retain an unknown
-/// receipt when the entry cannot be observed. Never resubmit here.
-pub fn journaledReply(result: anyerror![]u8) error{MetadataMutationNotApplied}!?[]u8 {
-    return result catch |err| switch (err) {
+/// Submit a journaled mutation once. StatusSource marks submission before
+/// calling an untracked backend. A tracking owner records the first possible
+/// dispatch, including an interrupted RPC without a non-admission proof.
+/// Only a decoder refusal before that point can bypass receipt recovery.
+pub fn submitJournaled(
+    source: http.StatusSource,
+    alloc: A,
+    context: Context,
+    input: @import("../../../system_catalog/server_call.zig").Call,
+) error{ MetadataMutationNotApplied, TableTopologyProtocolUpgradeRequired }!?[]u8 {
+    var submitted = false;
+    var observed = context;
+    if (observed.sql_completion_submission == null) observed.sql_completion_submission = &submitted;
+    return source.systemCatalog(alloc, observed, input) catch |err| switch (err) {
         error.MetadataMutationNotApplied => return error.MetadataMutationNotApplied,
-        else => return null,
+        error.TableTopologyProtocolUpgradeRequired => if (observed.sql_completion_submission.?.*) null else error.TableTopologyProtocolUpgradeRequired,
+        else => null,
     };
 }
 

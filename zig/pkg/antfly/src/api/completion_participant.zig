@@ -30,7 +30,6 @@ const group_ops = @import("internal_group_operations.zig");
 const forwarding_mod = @import("internal_batch_forwarding.zig");
 const http = @import("../raft/transport/http_common.zig");
 const client_mod = @import("http_client.zig");
-const time = @import("antfly_platform").time;
 const A = std.mem.Allocator;
 
 pub const Phase = union(enum) {
@@ -95,7 +94,7 @@ pub const Port = struct {
                 break :blk .{ .sync_level = .write, .transaction = .{ .publish_completion = .{ .txn_id = plan.admission.transaction_id, .completion_owner = owner, .certificate = bytes } } };
             },
         };
-        return self.writeRequest(a, fence, owner, locator.table_name, request, context, scope.deadline_ns);
+        return self.writeRequest(a, fence, owner, locator.table_name, request, context);
     }
     /// Recovery submits only the already durable terminal decision or its full
     /// certificate. It never reconstructs BEGIN/PREPARE from current rows.
@@ -137,7 +136,7 @@ pub const Port = struct {
                 break :blk .{ .sync_level = .write, .transaction = .{ .publish_completion = .{ .txn_id = admission.transaction_id, .completion_owner = owner, .certificate = bytes } } };
             },
         };
-        return self.writeRequest(a, fence, owner, locator.table_name, request, context, scope.deadline_ns);
+        return self.writeRequest(a, fence, owner, locator.table_name, request, context);
     }
 
     /// Execute a phase owned by the durable metadata transaction.
@@ -154,7 +153,7 @@ pub const Port = struct {
             routed.topology_epoch = fence.topology_epoch;
         };
         try validateParticipantFence(routed, locator.group_id, fence);
-        return self.writeRequest(a, fence, owner, locator.table_name, request, context, scope.deadline_ns);
+        return self.writeRequest(a, fence, owner, locator.table_name, request, context);
     }
 
     pub fn releaseOrdinary(self: Port, a: A, member: completion.Participant, fence: metadata.CatalogRouteFence, transaction_id: types.TxnId, release: completion.OrdinaryRelease, original: operation.RequestContext) !void {
@@ -170,7 +169,7 @@ pub const Port = struct {
             .completion_owner = owner,
             .ordinary_release = release,
         } } };
-        try self.writeRequest(a, fence, owner, locator.table_name, request, scope.context(), scope.deadline_ns);
+        try self.writeRequest(a, fence, owner, locator.table_name, request, scope.context());
     }
 
     pub fn acknowledgeResolved(self: Port, a: A, lookup: @import("history_decision_operations.zig").wire.Query, observation: @import("history_decision_operations.zig").wire.Reply, fence: metadata.CatalogRouteFence, original: operation.RequestContext) !void {
@@ -195,7 +194,7 @@ pub const Port = struct {
             pending[count] = member.locator;
             count += 1;
             if (count == pending.len) {
-                try self.acknowledgeParticipants(a, owner, fence, locator.table_name, admission.transaction_id, pending[0..count], context, scope.deadline_ns);
+                try self.acknowledgeParticipants(a, owner, fence, locator.table_name, admission.transaction_id, pending[0..count], context);
                 count = 0;
             }
         }
@@ -204,14 +203,14 @@ pub const Port = struct {
             pending[count] = coordinator.locator;
             count += 1;
         }
-        if (count != 0) try self.acknowledgeParticipants(a, owner, fence, locator.table_name, admission.transaction_id, pending[0..count], context, scope.deadline_ns);
+        if (count != 0) try self.acknowledgeParticipants(a, owner, fence, locator.table_name, admission.transaction_id, pending[0..count], context);
     }
 
     pub fn acknowledgeRetainedCoordinator(self: Port, a: A, owner: completion.RoutedOwner, fence: metadata.CatalogRouteFence, locator_bytes: []const u8, transaction_id: types.TxnId, original: operation.RequestContext) !void {
         const locator = local.api_local_transaction_contract.parseParticipantRef(locator_bytes) orelse return error.InvalidParticipant;
         try validateParticipantFence(owner, locator.group_id, fence);
         var scope = try @import("history_publication_operations.zig").Scope.init(fence, original);
-        try self.acknowledgeParticipants(a, owner, fence, locator.table_name, transaction_id, &.{locator_bytes}, scope.context(), scope.deadline_ns);
+        try self.acknowledgeParticipants(a, owner, fence, locator.table_name, transaction_id, &.{locator_bytes}, scope.context());
     }
 
     /// A displaced source can release retained members through the current
@@ -224,11 +223,11 @@ pub const Port = struct {
         routed.topology_epoch = fence.topology_epoch;
         try validateParticipantFence(routed, coordinator.group_id, fence);
         var scope = try @import("history_publication_operations.zig").Scope.init(fence, original);
-        try self.acknowledgeParticipants(a, owner, fence, coordinator.table_name, txn_id, &.{follower orelse coordinator_locator}, scope.context(), scope.deadline_ns);
+        try self.acknowledgeParticipants(a, owner, fence, coordinator.table_name, txn_id, &.{follower orelse coordinator_locator}, scope.context());
     }
 
-    fn acknowledgeParticipants(self: Port, a: A, owner: completion.RoutedOwner, fence: metadata.CatalogRouteFence, table: []const u8, txn_id: types.TxnId, participants: []const []const u8, context: operation.RequestContext, deadline_ns: u64) !void {
-        return self.writeRequest(a, fence, owner, table, .{ .sync_level = .write, .transaction = .{ .acknowledge_many = .{ .completion_owner = if (fence.statement_timeline != null) owner else null, .txn_id = txn_id, .participants = participants } } }, context, deadline_ns);
+    fn acknowledgeParticipants(self: Port, a: A, owner: completion.RoutedOwner, fence: metadata.CatalogRouteFence, table: []const u8, txn_id: types.TxnId, participants: []const []const u8, context: operation.RequestContext) !void {
+        return self.writeRequest(a, fence, owner, table, .{ .sync_level = .write, .transaction = .{ .acknowledge_many = .{ .completion_owner = if (fence.statement_timeline != null) owner else null, .txn_id = txn_id, .participants = participants } } }, context);
     }
 
     /// The caller has qualified all original physical participants and
@@ -255,7 +254,7 @@ pub const Port = struct {
             .status = .aborted,
             .commit_version = timestamp_ns,
         } } };
-        try self.writeRequest(a, fence, owner, locator.table_name, request, lease.context(), lease.deadline_ns);
+        try self.writeRequest(a, fence, owner, locator.table_name, request, lease.context());
     }
 
     /// Only the original coordinator can win the first terminal decision.
@@ -274,17 +273,15 @@ pub const Port = struct {
         const locator = local.api_local_transaction_contract.parseParticipantRef(member.locator) orelse return error.InvalidParticipant;
         try validateParticipantFence(owner, locator.group_id, fence);
         const request: types.BatchRequest = .{ .sync_level = .write, .transaction = .{ .resolve = .{ .completion_owner = owner, .source_purpose = decision.record.source_purpose, .source_scope = decision.record.source_scope, .txn_id = admission.transaction_id, .status = .aborted, .commit_version = timestamp_ns } } };
-        return self.writeRequest(a, fence, owner, locator.table_name, request, context, scope.deadline_ns);
+        return self.writeRequest(a, fence, owner, locator.table_name, request, context);
     }
 
-    fn writeRequest(self: Port, a: A, fence: metadata.CatalogRouteFence, owner: completion.RoutedOwner, table: []const u8, request: types.BatchRequest, context: operation.RequestContext, deadline_ns: u64) !void {
-        try context.ensureActive();
-        const remaining = deadline_ns -| time.monotonicNs();
-        if (remaining == 0) return error.DeadlineExceeded;
-        const budget_ms: u32 = @intCast(@min(@as(u64, forwarding_mod.max_remaining_ms), std.math.divCeil(u64, remaining, std.time.ns_per_ms) catch unreachable));
+    fn writeRequest(self: Port, a: A, fence: metadata.CatalogRouteFence, owner: completion.RoutedOwner, table: []const u8, request: types.BatchRequest, context: operation.RequestContext) !void {
+        const remaining = try context.remainingTimeoutMs() orelse return error.DeadlineExceeded;
+        const budget_ms: u32 = @min(forwarding_mod.max_remaining_ms, remaining);
         var bounded_fence = fence;
-        bounded_fence.admission_deadline_ns = deadline_ns;
-        bounded_fence.admission_deadline_io = null;
+        bounded_fence.admission_deadline_ns = context.deadline_ns;
+        bounded_fence.admission_deadline_io = context.deadline_io;
         bounded_fence.admission_cancellation = context.cancellation;
         const writer = if (self.owned_prepare) |scope| selected: {
             const transaction = request.transaction orelse break :selected self.writer;

@@ -42,10 +42,12 @@ const Source = struct {
     prepares: usize = 0,
     observations: usize = 0,
     unavailable_reads: usize = 0,
+    missing_reads: usize = 0,
+    malformed_read: bool = false,
     lost_reply_pending: bool = false,
     journal_reads_after_loss: usize = 0,
     locked: bool = false,
-    lose: enum { none, before, after, superseded } = .none,
+    lose: enum { none, before, after, superseded, decoder_before, decoder_after } = .none,
     hide: bool = false,
     fail_result_after_apply: ?*std.testing.FailingAllocator = null,
     forge_relation_placement: bool = false,
@@ -70,7 +72,7 @@ const Source = struct {
         try std.testing.expect(!self.locked);
         self.lost_reply_pending = false;
         self.journal_reads_after_loss += 1;
-        if (self.hide or self.unavailable_reads != 0) return error.ReadUnavailable;
+        if (self.hide or self.unavailable_reads != 0 or self.missing_reads != 0 or self.malformed_read) return error.ReadUnavailable;
     }
     pub fn lockCatalogMutation(self: *@This()) void {
         std.debug.assert(!self.locked);
@@ -124,6 +126,7 @@ const Source = struct {
         if (loss == .superseded) return error.MetadataMutationNotApplied;
         try self.apply(a, command);
         self.applied += 1;
+        if (loss == .decoder_after) return error.TableTopologyProtocolUpgradeRequired;
         if (self.fail_result_after_apply) |allocator| {
             allocator.fail_index = allocator.alloc_index;
             allocator.resize_fail_index = allocator.resize_index;
@@ -152,13 +155,24 @@ const Source = struct {
                 parsed.value.sql_relation.?.change.definition.table.placement_role = "forged-role";
                 break :blk std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
             },
-            .sql_catalog_mutate => |command| @import("../../../system_catalog/operations.zig").mutateSqlCatalog(self, alloc, context, command),
+            .sql_catalog_mutate => |command| blk: {
+                if (self.lose == .decoder_before) {
+                    self.lose = .none;
+                    return error.TableTopologyProtocolUpgradeRequired;
+                }
+                break :blk @import("../../../system_catalog/operations.zig").mutateSqlCatalog(self, alloc, context, command);
+            },
             .sql_catalog_outcome => |request| blk: {
                 self.observations += 1;
                 if (self.unavailable_reads != 0) {
                     self.unavailable_reads -= 1;
                     return error.ReadUnavailable;
                 }
+                if (self.missing_reads != 0) {
+                    self.missing_reads -= 1;
+                    break :blk alloc.dupe(u8, "null");
+                }
+                if (self.malformed_read) break :blk alloc.dupe(u8, "null!");
                 if (self.hide) return error.MetadataMutationOutcomeUnknown;
                 break :blk self.store.sqlCatalogOutcome(alloc, group, request);
             },
@@ -426,6 +440,98 @@ test "SQL catalog ordinary constrained create preserves activation receipts with
             try std.testing.expectEqual(catalog.MutationOutcome.committed_pending, outcome.mutation_outcome.?);
         }
     }
+}
+
+test "SQL catalog ordinary decoder rejection requires a submission witness" {
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try storage.RaftApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/decoder-rejection", .{tmp.sub_path}) });
+    defer store.deinit();
+    var source: Source = .{ .store = &store, .replicated = true };
+    const fence = try source.setup(alloc);
+    const context: Context = .{ .sql_command_fence = &fence };
+    var server = source.server();
+    defer server.deinit();
+    const create = "CREATE SCHEMA decoder_rejection";
+
+    // Without submission tracking even a familiar error cannot rule out
+    // delivery. Look up the exact request and never send another proposal.
+    source.lose = .decoder_before;
+    const uncertain = try executeSql(&server, alloc, context, create);
+    try std.testing.expectEqual(.unknown, uncertain.catalog_receipt.?.state);
+    try std.testing.expectEqual(@as(usize, 3), source.observations);
+
+    var tracked = server.source.vtable.*;
+    tracked.tracks_sql_submission = true;
+    server.source.vtable = &tracked;
+    try std.testing.expect(server.source.supports(.tracks_sql_submission));
+    source.lose = .decoder_before;
+    source.observations = 0;
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, executeSql(&server, alloc, context, create));
+    try std.testing.expectEqual(@as(usize, 0), source.attempts);
+    try std.testing.expectEqual(@as(usize, 0), source.observations);
+
+    // A matching error after possible submission is still ambiguous.
+    // Only the journal establishes that the namespace was created.
+    source.lose = .decoder_after;
+    var submitted = false;
+    var observed = context;
+    observed.sql_completion_submission = &submitted;
+    const recovered = try executeSql(&server, alloc, observed, create);
+    try std.testing.expect(submitted);
+    try std.testing.expectEqual(.committed, recovered.catalog_receipt.?.state);
+    try std.testing.expectEqual(@as(usize, 1), source.attempts);
+    try std.testing.expectEqual(@as(usize, 1), source.observations);
+}
+
+test "SQL catalog ordinary interrupted submission polls only a missing exact receipt within the read budget" {
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try storage.RaftApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/receipt-race", .{tmp.sub_path}) });
+    defer store.deinit();
+    var source: Source = .{ .store = &store, .replicated = true };
+    const fence = try source.setup(alloc);
+    var server = source.server();
+    defer server.deinit();
+    const context: Context = .{ .sql_command_fence = &fence };
+
+    source.lose = .after;
+    source.unavailable_reads = 1;
+    source.missing_reads = 1;
+    const created = (try executeSql(&server, alloc, context, "CREATE SCHEMA racing_receipt")).catalog_receipt.?;
+    try std.testing.expectEqual(.committed, created.state);
+    try std.testing.expectEqual(@as(usize, 3), source.observations);
+    try std.testing.expectEqual(@as(usize, 1), source.attempts);
+
+    source.lose = .after;
+    source.missing_reads = 5;
+    const changed = (try executeSql(&server, alloc, context, "COMMENT ON SCHEMA racing_receipt IS 'retained'")).catalog_receipt.?;
+    try std.testing.expectEqual(.unknown, changed.state);
+    try std.testing.expectEqual(@as(usize, 2), source.missing_reads);
+    const recovery = @import("../recovery/catalog_recovery.zig");
+    const absent = try recovery.recover(&server, null, .{}, alloc, changed.recovery_token);
+    try std.testing.expectEqual(.unknown, absent.state);
+    try std.testing.expectEqual(@as(usize, 1), source.missing_reads);
+    source.missing_reads = 0;
+    const resolved = try recovery.recover(&server, null, .{}, alloc, changed.recovery_token);
+    try std.testing.expectEqual(.committed, resolved.state);
+    try std.testing.expectEqual(created.object_id, resolved.object_id);
+    try std.testing.expectEqualStrings(changed.recovery_token, resolved.recovery_token);
+
+    source.lose = .after;
+    source.malformed_read = true;
+    const before = source.observations;
+    const invalid = (try executeSql(&server, alloc, context, "ALTER SCHEMA racing_receipt RENAME TO renamed_receipt")).catalog_receipt.?;
+    try std.testing.expectEqual(.unknown, invalid.state);
+    try std.testing.expectEqual(before + 1, source.observations);
+    try std.testing.expectEqual(@as(usize, 3), source.attempts);
+    try std.testing.expectEqual(source.attempts, source.applied);
 }
 
 test "SQL catalog ordinary uncertain nonsend becomes definite rejection only after native executor fencing" {

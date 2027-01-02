@@ -15,6 +15,8 @@
 
 //! Compiled owner of the storage_kernel runtime entry points.
 
+// Only the VOPR archive variant imports the driver's hidden clock.
+pub const vopr_scheduler_clock = @hasDecl(@import("capi_build_options"), "vopr_scheduler_clock") and @import("capi_build_options").vopr_scheduler_clock;
 pub const antfly_tables = @import("antfly_runtime_tables").native;
 pub const antfly_sources = @import("source_owner_storage.zig");
 
@@ -24,6 +26,7 @@ pub const trace_ordered_projection = @hasDecl(build_options, "statement_terminal
 pub const statement_test_faults = @hasDecl(build_options, "statement_test_faults") and build_options.statement_test_faults;
 
 const std = @import("std");
+pub const std_options = @import("runtime_library_options.zig").options;
 
 const bridge = @import("runtime_bridge.zig");
 

@@ -3190,6 +3190,7 @@ test "distributed txn preparation pins one routing view and releases it" {
         view: reads.JoinReadView = undefined,
         acquisitions: usize = 0,
         lookups: usize = 0,
+        observation_lookups: usize = 0,
         releases: usize = 0,
         fn acquire(ptr: *anyopaque, _: Allocator, budget: @import("antfly_server_test_sources").local_test_sources.api_table_router.RouteBudget) !*reads.JoinReadView {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -3204,10 +3205,19 @@ test "distributed txn preparation pins one routing view and releases it" {
         fn original(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: types.LookupOptions, _: @import("../storage/read_consistency.zig").ReadConsistency) !?reads.LookupResponse {
             return error.TestUnexpectedResult;
         }
-        fn lookup(ptr: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: types.LookupOptions, consistency: @import("../storage/read_consistency.zig").ReadConsistency) !?reads.LookupResponse {
+        fn lookup(ptr: *anyopaque, _: Allocator, _: []const u8, key: []const u8, opts: types.LookupOptions, consistency: @import("../storage/read_consistency.zig").ReadConsistency) !?reads.LookupResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqual(.read_index, consistency);
             self.lookups += 1;
+            if (opts.relational_integrity_jobs_json.len != 0) {
+                if (std.mem.eql(u8, key, "job")) {
+                    try std.testing.expect(!opts.privacy_original);
+                    return error.StorageReadTemporarilyUnavailable;
+                }
+                try std.testing.expect(opts.privacy_original and !opts.include_primary_digest);
+                self.observation_lookups += 1;
+                if (self.observation_lookups == 1) return error.StorageReadTemporarilyUnavailable;
+            }
             return null;
         }
     };
@@ -3218,8 +3228,17 @@ test "distributed txn preparation pins one routing view and releases it" {
         defer builder.deinit();
         try std.testing.expect(try builder.lookup("rows", "a", .{}) == null);
         try std.testing.expect(try builder.lookup("rows", "b", .{}) == null);
-        try std.testing.expectEqual(@as(usize, 1), fixture.acquisitions);
-        try std.testing.expectEqual(@as(usize, 2), fixture.lookups);
+        // Observation batches share a wire field with metadata controls.
+        // Only the trusted preimage path gets to spend a recovery retry.
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, builder.lookup("rows", "job", .{ .relational_integrity_jobs_json = "{}" }));
+        try std.testing.expectEqual(0, builder.owner_read_retries);
+        const query = try observationQuery(std.testing.allocator, &.{ "a", "b" }, 1, @splat(1));
+        defer std.testing.allocator.free(query);
+        try std.testing.expect(try builder.lookupCaptured("rows", "a", .{ .relational_integrity_jobs_json = query }, true) == null);
+        try std.testing.expectEqual(1, builder.owner_read_retries);
+        try std.testing.expectEqual(2, fixture.observation_lookups);
+        try std.testing.expectEqual(1, fixture.acquisitions);
+        try std.testing.expectEqual(5, fixture.lookups);
     }
     try std.testing.expectEqual(@as(usize, 1), fixture.releases);
 }

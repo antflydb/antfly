@@ -578,17 +578,21 @@ pub const Client = struct {
         rejection_deadline_ns: ?u64 = null,
 
         fn failure(self: SqlAdmission, route: metadata.CatalogRouteFence, err: anyerror) anyerror {
-            if (err != error.NotLeader) return err;
+            if (err != error.NotLeader and err != error.StorageReadTemporarilyUnavailable) return err;
             const deadline = self.rejection_deadline_ns orelse return error.RetainedReadRestartRequired;
             if (route.route.execution != .replicated) return error.RetainedReadRestartRequired;
             // Scoped connection cleanup can itself consume the remaining
             // admission budget or overlap a cancellation.
             route.admission_cancellation.check() catch |reason| return switch (reason) {
-                error.NotLeader, error.ReadUnavailable, error.SqlStatementReadUnavailable => error.RetainedReadRestartRequired,
+                error.NotLeader, error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.SqlStatementReadUnavailable => error.RetainedReadRestartRequired,
                 else => reason,
             };
             if (time.monotonicNs() >= deadline) return error.DeadlineExceeded;
-            return error.NotLeader;
+            // While the replacement owner is catching up it can decline
+            // the first capture without ever issuing a token. Let SQL
+            // release all sibling fences and retry under its original
+            // budget. Only NotLeader should exclude this voter.
+            return if (err == error.StorageReadTemporarilyUnavailable) error.ReadUnavailable else error.NotLeader;
         }
     };
 
@@ -847,11 +851,15 @@ pub const Client = struct {
             // rejection can redirect admission. Never replay an ambiguous RPC.
             if (response.status == 503 and acknowledged and std.mem.eql(u8, response.body, "PublishedOwnerDisplaced") and
                 rpc.requestsPublishedProof(request)) return error.PublishedOwnerDisplaced;
-            if (phase == .sql_admission and (request.operation == .admit or request.operation == .capture) and request.token == null and
-                response.status == 503 and acknowledged and std.mem.eql(u8, response.body, "NotLeader"))
+            if (phase == .sql_admission and (request.operation == .admit or request.operation == .capture) and
+                request.token == null and response.status == 503 and acknowledged)
             {
-                phase.sql_admission.rejection_deadline_ns = deadline;
-                return error.NotLeader;
+                inline for (.{ error.NotLeader, error.StorageReadTemporarilyUnavailable }) |failure| {
+                    if (std.mem.eql(u8, response.body, @errorName(failure))) {
+                        phase.sql_admission.rejection_deadline_ns = deadline;
+                        return failure;
+                    }
+                }
             }
             if (response.status == 503 and acknowledged and std.mem.eql(u8, response.body, "TopologyChanged")) {
                 switch (request.operation) {
@@ -1599,6 +1607,14 @@ fn consumerTests() type {
                 .{ .body = "NotLeader\n" },
                 .{ .body = "RetainedReadScopeChanged" },
                 .{ .body = "ReadUnavailable", .expected = error.ReadUnavailable },
+                .{ .body = "StorageReadTemporarilyUnavailable", .expected = error.ReadUnavailable },
+                .{ .body = "StorageReadTemporarilyUnavailable", .ack = null },
+                .{ .body = "StorageReadTemporarilyUnavailable", .ack = "wrong" },
+                .{ .body = "StorageReadTemporarilyUnavailable", .status = 409 },
+                .{ .body = "StorageReadTemporarilyUnavailable\n" },
+                .{ .body = "StorageReadTemporarilyUnavailable", .native = true },
+                .{ .body = "StorageReadTemporarilyUnavailable", .interrupt = true, .expected = error.Canceled },
+                .{ .transport_error = error.StorageReadTemporarilyUnavailable },
                 .{ .transport_error = error.NotLeader },
                 .{ .transport_error = error.ReadUnavailable },
                 .{ .transport_error = error.SqlStatementReadUnavailable },
@@ -2310,6 +2326,9 @@ fn consumerTests() type {
             const Case = struct { mode: ?Client.Ranked.Mode = null, phase: Client.CallPhase = .ordinary, operation: @FieldType(rpc.Request, "operation") = .normalize, status: u16 = 400, body: []const u8 = "RelationalCheckViolation", ack: bool = true, vector: bool = false, expected: anyerror = error.RetainedReadRestartRequired };
             for ([_]Case{
                 .{ .operation = .capture, .status = 503, .body = "NotLeader" },
+                .{ .operation = .capture, .status = 503, .body = "StorageReadTemporarilyUnavailable" },
+                .{ .operation = .capture, .phase = .ranked_admission, .status = 503, .body = "StorageReadTemporarilyUnavailable" },
+                .{ .operation = .next, .status = 503, .body = "StorageReadTemporarilyUnavailable" },
                 .{ .operation = .capture, .phase = .ranked_admission, .status = 503, .body = "NotLeader" },
                 .{ .operation = .validate, .status = 503, .body = "NotLeader" },
                 .{ .operation = .open, .status = 503, .body = "NotLeader" },

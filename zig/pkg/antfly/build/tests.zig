@@ -51,6 +51,7 @@ pub const AddTestsOptions = struct {
     inference_enable_cuda: bool,
     apple_bridge: ?std.Build.LazyPath = null,
     vopr: *std.Build.Module,
+    consensus_vopr_options: *std.Build.Step.Options,
     optimize: std.lang.Optimize,
     standalone_runtime_build_options: *std.Build.Step.Options,
     openapi_root_check: *std.Build.Step.Run,
@@ -73,6 +74,7 @@ pub const AddTestsOptions = struct {
 pub const AddTestsResult = struct {
     native_return_live: [3]*std.Build.Step.Run,
     linked_consumer_tests: []const *std.Build.Step.Compile,
+    vopr_storage_modules: [2]*std.Build.Module,
     storage_test_step: *std.Build.Step,
     vopr_soak_test_step: *std.Build.Step,
     storage_workload_soak_step: *std.Build.Step,
@@ -1409,10 +1411,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     ordinary_catalog_audit.addFileArg2(b.path("tools/audit_test_selection.py"), .{ .make_absolute = true });
     for ([_][]const u8{
         "SQL catalog ordinary scoped evolution observes lost replies without replaying mutations",
+        "SQL catalog ordinary decoder rejection requires a submission witness",
         "SQL catalog ordinary connectionless database creation returns a recoverable receipt",
         "SQL catalog ordinary typed table unknown admission recovers after cold reopen and executor fencing",
         "SQL catalog ordinary recovery rejects label substitution and current authorization revocation",
         "SQL catalog ordinary constrained create preserves activation receipts without result allocation after admission",
+        "SQL catalog ordinary interrupted submission polls only a missing exact receipt within the read budget",
         "SQL catalog ordinary uncertain nonsend becomes definite rejection only after native executor fencing",
         "SQL catalog ordinary view lifecycle retains exact lost replies dependency closure and cold recovery",
         "SQL catalog ordinary view post effect failures abort publication and journal together",
@@ -3795,6 +3799,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "httpx antfly reads preserve availability and terminal failures",
         "typed routed batch preserves forwarding cancellation and identity conflicts",
         "db graph search filters result nodes and hidden traversal intermediates",
+        "internal transaction prepare preserves the version conflict without proving non-admission",
+        "internal transaction prepare requires unambiguous conflict and non-admission evidence",
         "internal transaction HTTP responses prove not-proposed only before decision",
         "internal transaction ingress establishes and validates pre-decision deadline",
         "retained read ingress translates transport deadlines into the native owner clock",
@@ -6556,6 +6562,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_source_file = b.path("lib/vopr/src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.strip,
     });
     const vopr_contract_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = vopr_contract_test_mod });
     const run_vopr_contract_tests = b.addRunArtifact(vopr_contract_tests);
@@ -6578,10 +6585,21 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_source_file = b.path("pkg/antfly/src/vopr/cli.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.strip,
     });
     vopr_cli_mod.addImport("antfly", antfly_test_mod);
     vopr_cli_mod.addImport("vopr", vopr_mod);
     vopr_cli_mod.link_libc = true;
+    // The CLI also owns physical storage scenarios. Link the public driver
+    // as a consumer just like the direct production-cluster regression.
+    const hosted_data = @import("linked_tests.zig").addObject(b, .{
+        .name = "vopr-hosted-data",
+        .root_module = production_cluster_mod,
+        .test_runner = .{ .path = b.path("pkg/antfly/src/vopr/hosted_data_runner.zig"), .mode = .simple },
+        .filters = &.{"VOPR hosted data adapter only"},
+        .max_rss = production_vopr_compile_max_rss,
+    }, vopr_cli_mod);
+    vopr_cli_mod.addObject(hosted_data);
     // Antfly's VOPR scenarios deliberately use std.testing facilities.
     // A custom runner makes the test artifact behave as a normal command-line
     // program while retaining the harness-only compilation contract.
@@ -6640,6 +6658,29 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const transaction_vopr_test_step = b.step("transaction-vopr-test", "Run deterministic transaction VOPR and formal trace export tests");
     transaction_vopr_test_step.dependOn(&run_transaction_vopr_tests.step);
 
+    const replicated_vopr = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/replicated_vopr_test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = options.strip,
+    });
+    test_imports.configure(b, replicated_vopr, true);
+    replicated_vopr.addOptions("consensus_vopr_options", options.consensus_vopr_options);
+    const replicated_vopr_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = replicated_vopr,
+        .filters = &.{
+            "paired cluster VOPR",
+            "distributed transaction lifecycle VOPR records and exact replays",
+            "replayable Antfly VOPR sources pass the fail-closed determinism audit",
+            "determinism manifest covers every exported Antfly VOPR source",
+        },
+    });
+    const run_replicated_vopr_tests = b.addRunArtifact(replicated_vopr_tests);
+    run_replicated_vopr_tests.addArg("--require-no-skips");
+    const replicated_vopr_step = b.step("replicated-cluster-vopr-test", "Replay the same distributed campaigns through Raft and QuePaxa");
+    replicated_vopr_step.dependOn(&run_replicated_vopr_tests.step);
+
     const distributed_transaction_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
@@ -6648,6 +6689,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_distributed_transaction_vopr_tests = b.addRunArtifact(distributed_transaction_vopr_tests);
     const distributed_transaction_vopr_test_step = b.step("distributed-transaction-vopr-test", "Run distributed transaction lifecycle VOPR campaigns");
     distributed_transaction_vopr_test_step.dependOn(&run_distributed_transaction_vopr_tests.step);
+    distributed_transaction_vopr_test_step.dependOn(replicated_vopr_step);
     distributed_transaction_vopr_test_step.dependOn(&run_transaction_vopr_tests.step);
     distributed_transaction_vopr_test_step.dependOn(&run_lib_db_txn_tests.step);
     distributed_transaction_vopr_test_step.dependOn(&run_api_transactions_docid_tests.step);
@@ -6660,6 +6702,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_data_plane_vopr_tests = b.addRunArtifact(data_plane_vopr_tests);
     const data_plane_vopr_test_step = b.step("data-plane-vopr-test", "Run data-plane routing, persistence, apply, split, and read VOPR campaigns");
     data_plane_vopr_test_step.dependOn(&run_data_plane_vopr_tests.step);
+    data_plane_vopr_test_step.dependOn(replicated_vopr_step);
     data_plane_vopr_test_step.dependOn(&run_lib_metadata_vopr_data_tests.step);
     data_plane_vopr_test_step.dependOn(&run_lib_raft_vopr_tests.step);
 
@@ -6867,7 +6910,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const vopr_runtime_regression_tests = b.addTest(.{
         .root_module = full_cluster_vopr_consumer_mod,
         .filters = &.{
-            "metadata VOPR distributed data survives split partition node restart and modeled storage crash",
             "metadata VOPR split runtime preserves source identity namespace",
             "metadata VOPR source seeding preserves arbitrary keys and open range bounds",
             "public api linearizable read driver ignores a delayed earlier generation",
@@ -6900,7 +6942,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const run_vopr_runtime_regressions = b.addRunArtifact(vopr_runtime_regression_tests);
     run_vopr_runtime_regressions.addPassthruArgs();
-    b.step("vopr-runtime-regression-test", "Run VOPR runtime ownership, clock, snapshot, and replay regressions").dependOn(&run_vopr_runtime_regressions.step);
+    const runtime_regressions = b.step("vopr-runtime-regression-test", "Run VOPR runtime ownership, clock, snapshot, and replay regressions");
+    runtime_regressions.dependOn(&run_lib_metadata_vopr_data_tests.step);
+    runtime_regressions.dependOn(&run_vopr_runtime_regressions.step);
 
     const standby_production_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -6940,6 +6984,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "Run one shared-scheduler metadata, data, serverless, HTTP, and client deployment history",
     );
     full_cluster_vopr_test_step.dependOn(&run_full_cluster_vopr_tests.step);
+    full_cluster_vopr_test_step.dependOn(replicated_vopr_step);
 
     const full_cluster_graph_replay_soak_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -7851,6 +7896,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const domain_vopr_test_step = b.step("domain-vopr-test", "Run all cross-domain Antfly VOPR protocol campaigns");
     domain_vopr_test_step.dependOn(&run_distributed_transaction_vopr_tests.step);
+    domain_vopr_test_step.dependOn(replicated_vopr_step);
     domain_vopr_test_step.dependOn(&run_data_plane_vopr_tests.step);
     domain_vopr_test_step.dependOn(&run_derived_workflow_vopr_tests.step);
     domain_vopr_test_step.dependOn(&run_backup_restore_vopr_tests.step);
@@ -7975,6 +8021,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     vopr_test_step.dependOn(&run_vopr_contract_tests.step);
     vopr_test_step.dependOn(&run_transaction_vopr_tests.step);
     vopr_test_step.dependOn(&run_distributed_transaction_vopr_tests.step);
+    vopr_test_step.dependOn(replicated_vopr_step);
     vopr_test_step.dependOn(&run_data_plane_vopr_tests.step);
     vopr_test_step.dependOn(&run_request_lifecycle_vopr_tests.step);
     vopr_test_step.dependOn(&run_replication_backfill_vopr_tests.step);
@@ -8063,7 +8110,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     var vopr_soak_progress_tail: ?*std.Build.Step = null;
     // One worker makes corpus-guided selection reproducible as a campaign,
     // in addition to each history's independent exact-replay guarantee.
-    for ([_][]const u8{ "standby", "raft", "distributed-data", "standby-scaling" }) |scenario| {
+    for ([_][]const u8{
+        "standby",                     "raft",                           "distributed-data",         "standby-scaling",
+        "replicated-transaction-raft", "replicated-transaction-quepaxa", "replicated-topology-raft", "replicated-topology-quepaxa",
+        "replicated-recovery-raft",    "replicated-recovery-quepaxa",    "replicated-worker-raft",   "replicated-worker-quepaxa",
+    }) |scenario| {
         const histories = if (std.mem.eql(u8, scenario, "standby-scaling")) vopr_soak_production_histories else vopr_soak_histories;
         const campaign = b.addRunArtifact(vopr_cli);
         campaign.addArgs(&.{
@@ -12069,7 +12120,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // a dedicated source profile. Register one executable per module.
         // The metadata storage rotation test opens a checkpoint through the
         // kernel ABI. Both lane A and its storage inventory need the providers.
-        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ unit_metadata_tests[0], unit_metadata_baseline_tests[8], lib_metadata_logic_tests.executable, catalog_remote_tests.executable, managed_raft_recovery_tests, quepaxa_mounted_tests.executable, mounted_batch_tests.executable, leann_replication_consumer_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests, production_cluster_baseline_vopr_tests } }) catch @panic("OOM"),
+        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ unit_metadata_tests[0], unit_metadata_baseline_tests[8], lib_metadata_logic_tests.executable, catalog_remote_tests.executable, managed_raft_recovery_tests, quepaxa_mounted_tests.executable, mounted_batch_tests.executable, leann_replication_consumer_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_runtime_regression_tests } }) catch @panic("OOM"),
+        .vopr_storage_modules = .{ vopr_cli_mod, production_cluster_baseline_vopr_tests.root_module },
     };
 }
 

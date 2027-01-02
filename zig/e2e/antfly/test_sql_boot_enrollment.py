@@ -24,6 +24,7 @@ import re
 import signal
 import subprocess
 import time
+from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -1663,21 +1664,38 @@ def _reject_fk_mutations(cluster, writer, parent_api, insert, delete):
         )
 
 
-def _public_fk_table_id(writer, name, *, timeout_s=5, replacement=None):
-    response = requests.get(
-        writer + "/tables/" + name,
-        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-        timeout=timeout_s,
-        allow_redirects=False,
-    )
+def _public_fk_table_id(
+    writer, name, *, timeout_s=5, replacement=None, observations=None
+):
+    # Count only observation categories. Do not retain response bodies,
+    # session tokens, signed receipts or transport exception messages.
+    if observations is None:
+        observations = Counter()
+    try:
+        response = requests.get(
+            writer + "/tables/" + name,
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=timeout_s,
+            allow_redirects=False,
+        )
+    except requests.RequestException as error:
+        observations[type(error).__name__] += 1
+        raise
+    if response.status_code != 200:
+        observations[f"http_{response.status_code}"] += 1
     response.raise_for_status()
     assert response.status_code == 200
     table_id = int(response.json()["table_id"])
     assert table_id > 0
     if replacement is not None:
         original, constraint = replacement
-        if table_id == original or constraint not in response.text:
+        if table_id == original:
+            observations["retired_table"] += 1
             return None
+        if constraint not in response.text:
+            observations["missing_constraint"] += 1
+            return None
+    observations["published"] += 1
     return table_id
 
 
@@ -1703,12 +1721,18 @@ def _wait_for_fk_read(read, *, timeout_s, request_limit, retry_not_found=False):
     return wait_until(observe, timeout_s=timeout_s, retry_not_found=retry_not_found)
 
 
-def _wait_for_public_fk_table_id(writer, name, *, timeout_s=45, replacement=None):
+def _wait_for_public_fk_table_id(
+    writer, name, *, timeout_s=45, replacement=None, observations=None
+):
     # CREATE already returned. Only repeat the read proving publication.
     # The recovery check without a new CREATE uses a single direct read.
     return _wait_for_fk_read(
         lambda budget: _public_fk_table_id(
-            writer, name, timeout_s=budget, replacement=replacement
+            writer,
+            name,
+            timeout_s=budget,
+            replacement=replacement,
+            observations=observations,
         ),
         timeout_s=timeout_s,
         request_limit=5,
@@ -1797,12 +1821,22 @@ def test_fk_publication_poll_respects_read_deadline(monkeypatch, case):
             _wait_for_public_fk_table_id(writer, "remote_child", timeout_s=9)
         assert calls == [5, 3]
         return
+    observations = Counter()
     result = _wait_for_public_fk_table_id(
         writer,
         "remote_child",
         timeout_s=9,
         replacement=(18, "lost_fk") if case == "stale" else None,
+        observations=observations,
     )
+    assert sum(observations.values()) == len(calls)
+    assert observations["ReadTimeout"] == (2 if case == "expired" else 1)
+    if case == "stale":
+        assert observations["retired_table"] == observations["missing_constraint"] == 1
+    if case == "published":
+        assert observations["http_404"] == observations["http_503"] == 1
+    if case == "late":
+        assert observations["published"] == 1 and result is None
     if case == "no-address":
         assert result == 19 and calls == [5, 3, 2]
     elif case in ("published", "stale"):
@@ -2601,11 +2635,19 @@ def test_encrypted_private_fk_owner_loss(
             ["31"]
         ]
         _sql(cluster, "INSERT INTO lost_parent VALUES (21)", api_url=writer)
-    _sql(cluster, statement, api_url=writer)
-
-    assert _wait_for_public_fk_table_id(
-        writer, "lost_child", replacement=(child, "lost_fk")
-    ), cluster.debug_logs()
+    creation = _sql(cluster, statement, api_url=writer)
+    receipt = creation.get("ddl_receipt") or creation.get("catalog_receipt") or {}
+    observations = Counter()
+    replacement = _wait_for_public_fk_table_id(
+        writer,
+        "lost_child",
+        replacement=(child, "lost_fk"),
+        observations=observations,
+    )
+    assert replacement, (
+        f"replacement publication timed out, receipt={receipt.get('state')}, "
+        f"reads={dict(observations)}\n{cluster.debug_logs()}"
+    )
     if remote or replicated:
         assert wait_until(
             lambda: _single_range_enforced(writer, "lost_child"), timeout_s=30

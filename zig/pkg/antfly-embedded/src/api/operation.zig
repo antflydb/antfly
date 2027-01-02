@@ -377,23 +377,27 @@ pub const RequestContext = struct {
         };
     }
 
+    fn deadlineNowNs(self: RequestContext) ApiError!u64 {
+        const borrow = self.deadline_io orelse return platform_time.monotonicNs();
+        var receiver = borrow.receive() catch return error.Internal;
+        return @intCast(@max(0, std.Io.Clock.now(.awake, receiver.io()).nanoseconds));
+    }
+
     /// Check time without calling a fallible cancellation callback.
     pub fn ensureDeadlineActive(self: RequestContext) ApiError!void {
         if (self.deadline_ns) |deadline| {
-            const now_ns = if (self.deadline_io) |borrow| blk: {
-                var receiver = borrow.receive() catch return error.Internal;
-                break :blk @as(u64, @intCast(@max(0, std.Io.Clock.now(.awake, receiver.io()).nanoseconds)));
-            } else platform_time.monotonicNs();
-            if (now_ns >= deadline) return error.DeadlineExceeded;
+            if (try self.deadlineNowNs() >= deadline) return error.DeadlineExceeded;
         }
     }
 
     /// Remaining request budget for transports with relative millisecond timeouts.
     /// Round up so a live sub-millisecond budget never becomes an unbounded zero.
     pub fn remainingTimeoutMs(self: RequestContext) !?u32 {
-        const normalized = try self.platformDeadline();
-        const deadline = normalized.deadline_ns orelse return null;
-        const now = platform_time.monotonicNs();
+        // A relative timeout needs no conversion to a different epoch.
+        // In particular, host scheduling cannot spend a borrowed IO budget.
+        try self.ensureActive();
+        const deadline = self.deadline_ns orelse return null;
+        const now = try self.deadlineNowNs();
         if (now >= deadline) return error.DeadlineExceeded;
         const millis = std.math.divCeil(u64, deadline - now, std.time.ns_per_ms) catch unreachable;
         return @intCast(@min(millis, std.math.maxInt(u32)));

@@ -167,28 +167,46 @@ fn complete(receipt: *common.Receipt, request: native.Observation, outcome: nati
         receipt.generation = outcome.success.revision;
     }
 }
+var receipt_diagnostics: local.api_bounded_diagnostic_gate.Gate = .{};
+
+/// A reply can be lost while the submitted command is still in flight.
+/// Poll only its exact journal identity. A missing entry is never a
+/// rejection, even after all observation attempts have been used.
 pub fn observe(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentity, context: Context, a: A, request: native.Observation) ?native.Outcome {
+    return readReceipt(server, identity, context, a, request, .after_submission) catch |err| {
+        if (receipt_diagnostics.admit(@import("antfly_platform").time.monotonicNs()))
+            std.log.warn("SQL catalog receipt unresolved kind={s} action={s} err={s}", .{ @tagName(request.target.kind), @tagName(request.target.action), @errorName(err) });
+        return null;
+    };
+}
+
+fn readReceipt(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentity, context: Context, a: A, request: native.Observation, mode: enum { after_submission, status }) !native.Outcome {
     const ddl_read = @import("ddl_read.zig");
     var private = context;
     private.setting_admin = true;
-    // A lost reply can coincide with an election. Recheck permission
-    // and the original journal identity under the same caller deadline.
-    // Absence, malformed evidence and permanent errors stay unknown.
+    // Absence and transient read failures share a single caller budget.
+    // Explicit status requests return the first authoritative absence.
     const max_attempts = 3;
     for (0..max_attempts) |attempt| {
-        context.ensureActive() catch return null;
-        authorizeInContext(server, identity, context, a, request.target) catch return null;
-        const bytes = server.source.systemCatalog(a, private, .{ .sql_catalog_outcome = request }) catch |err| {
-            if (attempt + 1 == max_attempts or !ddl_read.retryable(err)) return null;
-            if (context.remainingTimeoutMs() catch return null) |ms| if (ms <= ddl_read.pause_ms) return null;
-            ddl_read.pause(server, context) catch return null;
-            continue;
+        try context.ensureActive();
+        try authorizeInContext(server, identity, context, a, request.target);
+        const failure = if (server.source.systemCatalog(a, private, .{ .sql_catalog_outcome = request })) |bytes| blk: {
+            defer a.free(bytes);
+            if (!std.mem.eql(u8, bytes, "null"))
+                return decodeOutcome(a, bytes, request) orelse error.InvalidCatalogReceipt;
+            if (mode == .status) return error.CatalogReceiptAbsent;
+            break :blk error.CatalogReceiptAbsent;
+        } else |err| blk: {
+            if (!ddl_read.retryable(err)) return err;
+            break :blk err;
         };
-        defer a.free(bytes);
-        return decodeOutcome(a, bytes, request);
+        if (attempt + 1 == max_attempts) return failure;
+        if (try context.remainingTimeoutMs()) |ms| if (ms <= ddl_read.pause_ms) return failure;
+        try ddl_read.pause(server, context);
     }
     unreachable;
 }
+
 pub fn recoverIfOrdinary(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentity, context: Context, a: A, encoded: []const u8) !?common.Receipt {
     if (encoded.len == 0 or encoded.len > common.max_token_bytes) return error.InvalidSqlRecoveryToken;
     var region: std.heap.ArenaAllocator = .init(a);
@@ -206,7 +224,7 @@ pub fn recoverIfOrdinary(server: *http.ApiHttpServer, identity: ?http.Authentica
     const owned = try a.dupe(u8, encoded);
     errdefer a.free(owned);
     var receipt = try withToken(a, token.request, owned);
-    if (observe(server, identity, context, scratch, token.request)) |outcome| complete(&receipt, token.request, outcome);
+    if (readReceipt(server, identity, context, scratch, token.request, .status) catch null) |outcome| complete(&receipt, token.request, outcome);
     return receipt;
 }
 
@@ -320,7 +338,7 @@ fn submitIntent(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
     const table_id_text = if (request.mutation.kind == .table and request.mutation.action == .create) try std.fmt.allocPrint(allocators.result, "{d}", .{observation.target.table_id}) else null;
     errdefer if (table_id_text) |text| allocators.result.free(text);
     try context.ensureActive();
-    const reply = try common.journaledReply(server.source.systemCatalog(scratch, private, .{ .sql_catalog_mutate = command }));
+    const reply = try common.submitJournaled(server.source, scratch, private, .{ .sql_catalog_mutate = command });
     var outcome = if (reply) |value| decodeOutcome(scratch, value, observation) else null;
     if (outcome == null) outcome = observe(server, identity, context, scratch, observation);
     if (outcome) |known| {

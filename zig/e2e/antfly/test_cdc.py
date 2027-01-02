@@ -4647,6 +4647,7 @@ def _exercise_changefeed_pressure(
     path = f"{feeds}/{stalled['id']}"
     payload = "x" * (9 * 1024**2)
     submitted = {}
+    refused = {}
 
     def write(index):
         def reconcile(reason):
@@ -4658,8 +4659,10 @@ def _exercise_changefeed_pressure(
             "inserts": {f"row-{index}": {"payload": payload, "ordinal": index}},
             "sync_level": "write",
         }
+        attempt = refused.get(index, 0)
+        uncertain = False
         headers = (
-            {"Idempotency-Key": f"{write_group}:pressure-{index}"}
+            {"Idempotency-Key": f"{write_group}:pressure-{index}-{attempt}"}
             if write_group is not None
             else None
         )
@@ -4712,6 +4715,7 @@ def _exercise_changefeed_pressure(
                     break
                 if headers is None:
                     return reconcile(response.text)
+            uncertain = True
             # An ambiguous write can already be durable. Check this row's
             # marker first and retry only with the original shard identity.
             if _pressure_row_observation(client, table, index, 5) is None:
@@ -4726,6 +4730,13 @@ def _exercise_changefeed_pressure(
                 and refusal.get("retryable") is True
                 and refusal.keys() <= {"code", "message", "retryable", "retry_after_ms"}
             ), f"Unrecognized write backpressure for row {index}"
+            if headers is not None:
+                # A rejected ordered write can have a durable negative receipt.
+                # Only a fresh, definite rejection permits a new identity. A
+                # throttled retry cannot rule out an earlier lost success.
+                if uncertain:
+                    return reconcile("backpressure after uncertain delivery")
+                refused[index] = attempt + 1
             return False
         if response.status_code == 409 and response.text == "write outcome unknown":
             return reconcile(response.text)

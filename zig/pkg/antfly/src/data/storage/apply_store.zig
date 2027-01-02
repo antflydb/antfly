@@ -1277,6 +1277,50 @@ pub const ApplyStore = struct {
         try shard_state_store.stageOrderedSuccessor(&tx, a, &cut.plan, &cut.parents, &install.record, &scratch);
     }
 
+    /// Called only after the storage owner has persisted a no-effect
+    /// decision at this exact entry. The raw projection can be ahead of
+    /// native apply. Never roll it back over a newer committed document.
+    /// Remove its root proof so handoff must reconcile the native cut.
+    pub fn rejectStatementRows(self: *ApplyStore, group: u64, term: u64, index: u64, bytes: []const u8) !void {
+        const ordered = @import("../statement_entry.zig");
+        if (!self.native_source_delegate) return error.StorageKernelOwnerUnavailable;
+        if (group == 0 or term == 0 or index == 0 or bytes.len > ordered.max_bytes or !ordered.looksLikeEntry(bytes))
+            return error.InvalidDataApplyBatch;
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group);
+        const mounted = prepare: {
+            shard.mutex.lockUncancelable(io);
+            defer shard.mutex.unlock(io);
+            try self.requireTransitionReadyLocked(shard, group);
+            const latest = (try self.ensureLoaded(shard, group)) orelse return error.MissingTimelineBaseline;
+            if (latest.last_entry_index < index) return error.InvalidTimelinePosition;
+            try shard.reservePreparation(self.alloc);
+            const store = try self.writableGroupStoreLocked(shard, group);
+            shard.generation_preparations.putAssumeCapacity(group, .replace);
+            break :prepare store;
+        };
+        defer self.cancelGenerationPreparation(group);
+        const store = &mounted.store;
+        if (!try persistedEntryIdentityMatches(store, self.alloc, group, 0, .{
+            .term = term,
+            .index = index,
+            .entry_type = .normal,
+            .data = bytes,
+        })) return error.ConflictingDataApplyBatch;
+        const current = try shard_state_store.statementRouteBytes(store, self.alloc, group);
+        defer self.alloc.free(current);
+        const route = try statement_control.decode(self.alloc, group, current);
+        defer route.deinit();
+        const target = try route.value.forEntry(group, .{ .term = term, .index = index });
+        var command = try ordered.decode(self.alloc, target, bytes);
+        defer command.deinit(self.alloc);
+        const rows = command.rows orelse return error.InvalidTimelineRecord;
+        if (!ordered.canRejectHistory(rows.req)) return error.InvalidTimelineRecord;
+        const proof = try projectionRootIncarnationKeyAlloc(self.alloc, group);
+        defer self.alloc.free(proof);
+        try shard_state_store.rejectProjectedStatementRows(store, self.alloc, group, index, proof);
+    }
+
     pub fn statementRouteBytesForEntry(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, bytes: []const u8) ![]u8 {
         return self.projectStatementEntry(alloc, group_id, term, index, bytes, .route);
     }
@@ -4159,10 +4203,7 @@ pub const ApplyStore = struct {
                 key = try workAssignmentKey(&key_buf, group_id);
                 next = try loadWorkAssignment(store, alloc, key.?);
             }
-            const previous = if (next) |old| old.generation else 0;
-            if (previous != claim.previous) continue;
-            if (entry.index <= previous or entry.term == 0) return error.InvalidShardWorkClaim;
-            next = .{ .claim = claim, .generation = entry.index, .configuration = entry.term };
+            next = try shard_work.Assignment.advance(next, claim, entry.index, entry.term);
         }
         const assignment = next orelse return;
         if (assignment.generation <= applied) return;
@@ -7045,6 +7086,32 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         const repaired = try replica.groupState(alloc, 91);
         defer shard_state_store.freeGroupStateEntries(alloc, repaired);
         try std.testing.expectEqual(0, repaired.len);
+
+        // History admission can reject a literal put without any later
+        // participant decision to retire the projection. The exact entry
+        // must lose its proof before split handoff can trust this root.
+        const refused: receipts.OrderedApplyReceipt = .{ .term = 4, .index = 42 };
+        const pending_rows = try replication_apply.encodeCommittedEntries(alloc, &.{
+            .{ .term = refused.term, .index = refused.index, .entry_type = .normal, .data = rhs },
+        });
+        defer alloc.free(pending_rows);
+        try replica.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = refused.index, .entries_bytes = pending_rows });
+        const projected_rows = try replica.groupState(alloc, 91);
+        defer shard_state_store.freeGroupStateEntries(alloc, projected_rows);
+        try std.testing.expectEqual(1, projected_rows.len);
+        const current = (try replica.latestBatchForTransition(91)).?;
+        try std.testing.expectError(error.ConflictingDataApplyBatch, replica.rejectStatementRows(91, 3, refused.index, rhs));
+        try std.testing.expectError(error.ConflictingDataApplyBatch, replica.rejectStatementRows(91, refused.term, refused.index, remove_rhs));
+        try std.testing.expectError(error.InvalidTimelinePosition, replica.rejectStatementRows(91, refused.term, refused.index + 1, rhs));
+        var no_effect: receipts.visibility.MetadataReceipt = .{};
+        const progress = (try no_effect.prepareAt(native, refused, .metadata, binding)).?;
+        try native.tryPutOrderedMarkers(&.{ progress[0], progress[1], .{ .key = &receipts.visibility.rejection_key, .value = receipts.visibility.Rejection.history_full.encode(refused, &reason) } });
+        for (0..2) |_| try replica.rejectStatementRows(91, refused.term, refused.index, rhs);
+        try std.testing.expect(try replica.captureVerifiedSplitHandoffAtRootIncarnation(alloc, 91, current, binding.root) == null);
+        try std.testing.expect(try replica.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, current, binding.root, full, native, 1, 1));
+        const after_refusal = try replica.groupState(alloc, 91);
+        defer shard_state_store.freeGroupStateEntries(alloc, after_refusal);
+        try std.testing.expectEqual(0, after_refusal.len);
     }
 }
 

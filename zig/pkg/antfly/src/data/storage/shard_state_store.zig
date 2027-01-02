@@ -4113,6 +4113,35 @@ fn appendSplitAcknowledgementClear(
     try deletes.append(alloc, try alloc.dupe(u8, key));
 }
 
+/// A speculative literal write can already be in the split log when the
+/// native owner declines it. The delta sequence is its ordered index.
+/// Preserve that sequence as an empty barrier and retire the proof for
+/// the document projection in the same write. Never synthesize a delta.
+pub fn rejectProjectedStatementRows(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64, index: u64, proof_key: []const u8) !void {
+    const key = try groupSplitDeltaKeyAlloc(alloc, group_id, index);
+    defer alloc.free(key);
+    const replace = check: {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        const delta = txn.get(key) catch |err| switch (err) {
+            error.NotFound => {
+                _ = txn.get(proof_key) catch |proof_err| switch (proof_err) {
+                    error.NotFound => return,
+                    else => return proof_err,
+                };
+                break :check false;
+            },
+            else => return err,
+        };
+        try shard_mod.validateSplitDelta(delta);
+        break :check true;
+    };
+    if (!replace) return store.tryPutOrderedBatch(&.{}, &.{proof_key});
+    const empty = try shard_mod.encodeSplitDeltaAlloc(alloc, 0, &.{}, &.{});
+    defer alloc.free(empty);
+    try store.tryPutOrderedBatch(&.{.{ .key = key, .value = empty }}, &.{proof_key});
+}
+
 fn appendPendingSplitDelta(
     alloc: std.mem.Allocator,
     group_id: u64,
@@ -7208,6 +7237,50 @@ test "shard state snapshot recovers the installed statement route after owner re
         try std.testing.expectError(error.InvalidGroupStateSnapshot, inspect(&frozen, a));
     }
     try @import("apply_store.zig").checkStatementSuffix(&target, snapshot, &primary, &recovered.value, intent);
+}
+
+test "shard state snapshot suppresses only the rejected statement delta across reopen" {
+    const a = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/rejected", .{temp.sub_path}, 0);
+    defer a.free(path);
+    const proof = "proof";
+    const key = try groupSplitDeltaKeyAlloc(a, 91, 38);
+    defer a.free(key);
+    const later = try groupSplitDeltaKeyAlloc(a, 91, 39);
+    defer a.free(later);
+    const rows = try shard_mod.encodeSplitDeltaAlloc(a, 0, &.{.{ .key = "doc:t", .value = "row" }}, &.{"doc:v"});
+    defer a.free(rows);
+    {
+        var store = try docstore.DocStore.open(a, path.ptr, .{});
+        defer store.close();
+        try store.putBatch(&.{
+            .{ .key = key, .value = rows },
+            .{ .key = later, .value = rows },
+            .{ .key = proof, .value = "trusted" },
+        }, &.{});
+        try rejectProjectedStatementRows(&store, a, 91, 38, proof);
+    }
+    var restored = try docstore.DocStore.open(a, path.ptr, .{});
+    defer restored.close();
+    try std.testing.expectError(error.NotFound, restored.get(a, proof));
+    try rejectProjectedStatementRows(&restored, a, 91, 38, proof);
+    try rejectProjectedStatementRows(&restored, a, 91, 37, proof);
+    const deltas = try listDeltasAfter(&restored, a, 91, 0);
+    defer {
+        for (deltas) |*delta| shard_mod.freeDelta(a, delta);
+        a.free(deltas);
+    }
+    try std.testing.expectEqual(2, deltas.len);
+    try std.testing.expectEqual(38, deltas[0].sequence);
+    try std.testing.expectEqual(0, deltas[0].writes.len + deltas[0].deletes.len);
+    try std.testing.expectEqual(39, deltas[1].sequence);
+    try std.testing.expectEqualStrings("row", deltas[1].writes[0].value);
+    try std.testing.expectEqualStrings("doc:v", deltas[1].deletes[0]);
+    try restored.put(proof, "repaired");
+    try rejectProjectedStatementRows(&restored, a, 91, 40, proof);
+    try std.testing.expectError(error.NotFound, restored.get(a, proof));
 }
 
 test "shard state snapshot validates large split delta controls without allocating" {

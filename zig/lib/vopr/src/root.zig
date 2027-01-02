@@ -218,10 +218,147 @@ test "logical checkpoint resumes a mutated suffix with exact property history" {
     defer checkpoint.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, ToyScenario.properties.len), checkpoint.property_statuses.len);
     var mutating = choice.Mutating.initAt(parent.choices.items, mutation_index, replacement, 0x55aa, mutation_index);
-    var resumed = try runner.resumeFromCheckpoint(ToyScenario, std.testing.allocator, &parent, checkpoint, mutating.source());
+    var resumed = try replay.recordSuffix(ToyScenario, std.testing.allocator, &parent, checkpoint, mutating.source(), null);
     defer resumed.deinit();
     var replayed = try replay.exact(ToyScenario, std.testing.allocator, &resumed);
     replayed.deinit();
+}
+
+test "checkpoint interruption must reproduce from an empty world with the original prefix" {
+    const Case = struct {
+        pub const name = ToyScenario.name;
+        pub const version = ToyScenario.version;
+        pub const World = ToyScenario.World;
+        pub const properties = ToyScenario.properties;
+        pub const init = ToyScenario.init;
+        pub const deinit = ToyScenario.deinit;
+        pub const enumerate = ToyScenario.enumerate;
+        pub const observe = ToyScenario.observe;
+        pub const evaluate = ToyScenario.evaluate;
+        pub const done = ToyScenario.done;
+        pub const snapshotAlloc = ToyScenario.snapshotAlloc;
+        pub fn restoreSnapshot(world: *World, bytes: []const u8, a: std.mem.Allocator) !void {
+            try ToyScenario.restoreSnapshot(world, bytes, a);
+            // Inject a restoration bug only at the second checkpoint.
+            if (world.steps == 2) world.counter += 1;
+        }
+        pub fn execute(world: *World, selected: transition.Transition, events: *event.Sink, a: std.mem.Allocator) !outcome.TransitionOutcome {
+            if (selected.id == ToyScenario.decrement_id) {
+                if (world.counter != world.steps) return error.RestoreOnlyFailure;
+                return error.InjectedExecutionFailure;
+            }
+            return ToyScenario.execute(world, selected, events, a);
+        }
+    };
+    const a = std.testing.allocator;
+    const increments: [4]u64 = @splat(ToyScenario.increment_id);
+    var script = choice.Scripted{ .selections = &increments };
+    var parent = try replay.replayedChoices(Case, a, script.source(), .{ .seed = 44, .transition_budget = 4 }, 1);
+    defer parent.deinit();
+    var checkpoint = try runner.captureCheckpoint(Case, a, &parent, 1);
+    defer checkpoint.deinit(a);
+
+    // Decrement is only enabled after a prior increment. The original
+    // prefix must be replayed even though the script is suffix-only.
+    var suffix = choice.Scripted{ .selections = &.{ToyScenario.decrement_id} };
+    try std.testing.expectError(error.InjectedExecutionFailure, replay.recordSuffix(Case, a, &parent, checkpoint, suffix.source(), null));
+    try std.testing.expectEqual(@as(usize, 1), suffix.cursor);
+
+    // Restoring the same bytes twice would hide this divergence.
+    var broken = try runner.captureCheckpoint(Case, a, &parent, 2);
+    defer broken.deinit(a);
+    suffix = .{ .selections = &.{ToyScenario.decrement_id} };
+    try std.testing.expectError(error.ReplayFailureDiverged, replay.recordSuffix(Case, a, &parent, broken, suffix.source(), null));
+    try std.testing.expectEqual(@as(usize, 1), suffix.cursor);
+}
+
+test "checked seed replays property violations and interrupted executions before reporting them" {
+    const Probe = struct {
+        starts: u8 = 0,
+        mode: enum { violation, interrupted, changed_prefix, changed_payload, changed_event, changed_error, unexpected_success },
+    };
+    const Case = struct {
+        pub const name: []const u8 = "checked-seed-failure";
+        pub const version: u32 = 1;
+        pub const properties = FailingScenario.properties;
+        pub const World = struct { probe: *Probe, step: u8 = 0 };
+
+        pub fn init(_: std.mem.Allocator) !World {
+            return error.MissingProbe;
+        }
+        pub fn initWithContext(_: std.mem.Allocator, ctx: ?*anyopaque) !World {
+            const probe: *Probe = @ptrCast(@alignCast(ctx orelse return error.MissingProbe));
+            probe.starts += 1;
+            return .{ .probe = probe };
+        }
+        pub fn deinit(_: *World, _: std.mem.Allocator) void {}
+        pub fn enumerate(w: *World, list: *transition.List, a: std.mem.Allocator) !void {
+            const drift = w.step == 1 and w.probe.mode == .changed_payload and w.probe.starts == 2;
+            try list.append(a, .{ .id = FailingScenario.fault_id, .name = "toy.injected_fault", .kind = .fault, .parameter = @intFromBool(drift) });
+        }
+        pub fn execute(w: *World, _: transition.Transition, events: *event.Sink, a: std.mem.Allocator) !outcome.TransitionOutcome {
+            w.step += 1;
+            const drift = w.step == 2 and w.probe.mode == .changed_event and w.probe.starts == 2;
+            try events.emitNamed(a, .domain, "toy.submit", @intFromBool(drift));
+            if (w.step == 2 and w.probe.mode != .violation) {
+                if (w.probe.starts == 2 and w.probe.mode == .unexpected_success) return .applied();
+                if (w.probe.starts == 2 and w.probe.mode == .changed_error) return error.DifferentFailure;
+                return error.InjectedExecutionFailure;
+            }
+            return .applied();
+        }
+        pub fn observe(w: *World, builder: *observation.Builder, a: std.mem.Allocator) !void {
+            const drift = w.step == 1 and w.probe.mode == .changed_prefix and w.probe.starts == 2;
+            try builder.addNamed(a, "toy.step", if (drift) 99 else w.step);
+        }
+        pub fn evaluate(w: *World, sink: *property.Sink, a: std.mem.Allocator) !void {
+            try sink.check(a, FailingScenario.failure_id, w.probe.mode != .violation);
+        }
+        pub fn done(w: *World) bool {
+            return w.step == 2;
+        }
+    };
+    for (std.meta.tags(@FieldType(Probe, "mode"))) |mode| {
+        var probe: Probe = .{ .mode = mode };
+        const expected = switch (mode) {
+            .violation => error.ReplayedScenarioFailure,
+            .interrupted => error.InjectedExecutionFailure,
+            else => error.ReplayFailureDiverged,
+        };
+        try std.testing.expectError(expected, replay.checkedSeed(Case, std.testing.allocator, .{
+            .seed = 5,
+            .transition_budget = 4,
+            .scenario_context = &probe,
+        }));
+        try std.testing.expectEqual(@as(u8, 2), probe.starts);
+    }
+
+    // The presented choice stream may have come from search. Its cursor
+    // must advance only once, including when execution fails.
+    const injected_id = FailingScenario.fault_id;
+    var probe: Probe = .{ .mode = .interrupted };
+    const config: runner.Config = .{ .seed = 5, .transition_budget = 4, .scenario_context = &probe };
+    var script = choice.Scripted{ .selections = &.{ injected_id, injected_id } };
+    try std.testing.expectError(error.InjectedExecutionFailure, replay.recordChoices(Case, std.testing.allocator, script.source(), config));
+    try std.testing.expectEqual(@as(usize, 2), script.cursor);
+    try std.testing.expectEqual(@as(u8, 2), probe.starts);
+
+    probe = .{ .mode = .violation };
+    script = .{ .selections = &.{ injected_id, injected_id } };
+    var failed = try replay.replayedChoices(Case, std.testing.allocator, script.source(), config, 3);
+    defer failed.deinit();
+    try std.testing.expect(failed.summary.?.property_failures != 0);
+    try std.testing.expectEqual(@as(u8, 4), probe.starts);
+    try std.testing.expectEqual(@as(usize, 2), script.cursor);
+
+    probe = .{ .mode = .interrupted };
+    script = .{ .selections = &.{injected_id} };
+    try std.testing.expectError(error.ScriptExhausted, replay.recordChoices(Case, std.testing.allocator, script.source(), config));
+    try std.testing.expectEqual(@as(u8, 1), probe.starts);
+    probe = .{ .mode = .violation };
+    script = .{ .selections = &.{ injected_id, injected_id, injected_id } };
+    try std.testing.expectError(error.UnusedScriptChoices, replay.recordChoices(Case, std.testing.allocator, script.source(), config));
+    try std.testing.expectEqual(@as(u8, 1), probe.starts);
 }
 
 test "property violations are recorded with stable failure fingerprints" {

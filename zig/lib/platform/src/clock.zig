@@ -85,6 +85,8 @@ pub const ManualClock = struct {
 };
 
 fn realNowRealtimeNs(_: ?*anyopaque) u64 {
+    const time = @import("time.zig");
+    if (comptime time.supports_simulation) if (time.simulatedTime(.real)) |ns| return ns;
     var ts: std.posix.timespec = undefined;
     switch (std.posix.errno(std.posix.system.clock_gettime(.REALTIME, &ts))) {
         .SUCCESS => {},
@@ -94,6 +96,8 @@ fn realNowRealtimeNs(_: ?*anyopaque) u64 {
 }
 
 fn realSleepMs(_: ?*anyopaque, ms: u64) void {
+    const time = @import("time.zig");
+    if (comptime time.supports_simulation) if (time.simulatedSleep(@max(1, ms) *| std.time.ns_per_ms, false)) return;
     var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer io_impl.deinit();
     const sleep_ms = if (ms == 0) @as(u64, 1) else ms;

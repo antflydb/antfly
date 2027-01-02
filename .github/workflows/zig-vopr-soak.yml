@@ -168,6 +168,7 @@ jobs:
     timeout-minutes: 90
     outputs:
       binary_sha256: ${{ steps.binary.outputs.sha256 }}
+      campaigns: ${{ steps.binary.outputs.campaigns }}
     env:
       VOPR_LOCAL_CACHE_DIR: /mnt/cache/antfly/zig/vopr-soak/${{ github.run_id }}-${{ github.run_attempt }}-build
       VOPR_GLOBAL_CACHE_DIR: /mnt/cache/antfly/zig/zig-global
@@ -223,7 +224,7 @@ jobs:
         run: |
           export ZIG_GLOBAL_CACHE_DIR="$VOPR_GLOBAL_CACHE_DIR"
           python3 "$GITHUB_WORKSPACE/scripts/ci/measure_disk_usage.py" --output "$RUNNER_TEMP/vopr-build-disk.json" --path /mnt/cache --path "$GITHUB_WORKSPACE" -- \
-            python3 tools/run_bounded_zig_build.py --max-rss-cap 23622320128 -- build vopr-build -Doptimize=safe --summary all \
+            python3 tools/run_bounded_zig_build.py --max-rss-cap 23622320128 -- build vopr-build -Doptimize=safe -Dstrip=true -Dlocal-inference=false --summary all \
             --cache-dir "$VOPR_LOCAL_CACHE_DIR"
       - name: Retain runner build disk measurements
         if: always()
@@ -243,8 +244,10 @@ jobs:
         run: |
           digest="$(sha256sum zig/zig-out/bin/vopr)"
           echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+          campaigns="$(python3 scripts/ci/zig_vopr_soak.py matrix)"
+          echo "campaigns=$campaigns" >> "$GITHUB_OUTPUT"
       - name: Exercise campaign merge restore and reuse
-        run: python3 scripts/ci/zig_vopr_qualification.py --binary zig/zig-out/bin/vopr --output "$RUNNER_TEMP/vopr-qualification"
+        run: python3 scripts/ci/zig_vopr_qualification.py --all-topology-schedules --binary zig/zig-out/bin/vopr --output "$RUNNER_TEMP/vopr-qualification"
       - name: Retain qualification diagnostics
         if: always()
         timeout-minutes: 5
@@ -289,19 +292,7 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 2
-      matrix:
-        scenario: [standby, raft, distributed-data, standby-scaling, secrets]
-        include:
-          - scenario: standby
-            histories: 1000
-          - scenario: raft
-            histories: 1000
-          - scenario: distributed-data
-            histories: 12
-          - scenario: standby-scaling
-            histories: 2
-          - scenario: secrets
-            histories: 1000
+      matrix: ${{ fromJSON(needs.build.outputs.campaigns) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -471,7 +462,7 @@ jobs:
         working-directory: zig
         run: |
           python3 "$GITHUB_WORKSPACE/scripts/ci/measure_disk_usage.py" --output "$RUNNER_TEMP/production-e2e-soak/build-disk.json" --path /mnt/cache --path "$GITHUB_WORKSPACE" -- \
-            python3 tools/run_bounded_zig_build.py --max-rss-cap 23622320128 -- build antfly antfly-storage-owner-source-test -Doptimize=safe --summary all \
+            python3 tools/run_bounded_zig_build.py --max-rss-cap 23622320128 -- build antfly antfly-storage-owner-source-test -Doptimize=safe -Dstrip=true -Dlocal-inference=false --summary all \
             2>&1 | tee "$RUNNER_TEMP/production-e2e-soak/build.log"
           sha256sum zig-out/bin/antfly > "$RUNNER_TEMP/production-e2e-soak/binary.sha256"
           tar -C zig-out/bin -czf "$RUNNER_TEMP/production-e2e-soak/antfly.tar.gz" antfly
@@ -479,7 +470,7 @@ jobs:
         working-directory: zig
         run: |
           for iteration in $(seq 1 20); do
-            python3 tools/run_bounded_zig_build.py --max-rss-cap 23622320128 -- build antfly-storage-owner-source-test -Doptimize=safe --summary all \
+            python3 tools/run_bounded_zig_build.py --max-rss-cap 23622320128 -- build antfly-storage-owner-source-test -Doptimize=safe -Dstrip=true -Dlocal-inference=false --summary all \
               > "$RUNNER_TEMP/production-e2e-soak/owner-$iteration.log" 2>&1
           done
       - name: Retain production binary and build evidence
@@ -734,7 +725,11 @@ jobs:
     needs: [build, qualify, campaign]
     if: always() && needs.build.result == 'success' && needs.qualify.result == 'success' && inputs.qualification_only != true
     runs-on: arc-antfly-heavy-runtime
-    timeout-minutes: 600
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.build.outputs.campaigns) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -760,243 +755,50 @@ jobs:
           name: vopr-runner
           path: ${{ runner.temp }}/runner
       - run: tar -C "$RUNNER_TEMP/runner" -xzf "$RUNNER_TEMP/runner/vopr.tar.gz"
-      - name: Download standby shards
+      - name: Download ${{ matrix.scenario }} shards
         if: always() && !cancelled()
         uses: ./ci-storage-controller/.github/actions/download-ci-artifact
         with:
           namespace: vopr
-          pattern: vopr-run-standby--*
-          path: ${{ runner.temp }}/vopr-shards/standby
-      - name: Replay and merge standby corpus
-        id: merge_standby
+          pattern: vopr-run-${{ matrix.scenario }}--*
+          path: ${{ runner.temp }}/vopr-shards/${{ matrix.scenario }}
+      - name: Replay and merge ${{ matrix.scenario }} corpus
+        id: merge
         if: always() && !cancelled()
         timeout-minutes: 120
         working-directory: zig
+        env:
+          SCENARIO: ${{ matrix.scenario }}
         run: |
           python3 ../scripts/ci/zig_vopr_soak.py --binary "$RUNNER_TEMP/runner/vopr" merge \
-            --inputs "$RUNNER_TEMP/vopr-shards/standby" --output "$RUNNER_TEMP/vopr-corpus/standby" \
+            --inputs "$RUNNER_TEMP/vopr-shards/$SCENARIO" --output "$RUNNER_TEMP/vopr-corpus/$SCENARIO" \
             --retained "$RUNNER_TEMP/vopr-corpus-retained"
-      - name: Retain standby corpus diagnostics
+      - name: Retain ${{ matrix.scenario }} corpus diagnostics
         if: always()
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vopr-corpus-diagnostics-standby
+          name: vopr-corpus-diagnostics-${{ matrix.scenario }}
           path: |
-            ${{ runner.temp }}/vopr-corpus/standby/*.json
-            ${{ runner.temp }}/vopr-corpus/standby/*.log
+            ${{ runner.temp }}/vopr-corpus/${{ matrix.scenario }}/*.json
+            ${{ runner.temp }}/vopr-corpus/${{ matrix.scenario }}/*.log
           retention-days: 90
           overwrite: true
           if-no-files-found: error
-      - name: Retain standby merged corpus
+      - name: Retain ${{ matrix.scenario }} merged corpus
         if: always()
         timeout-minutes: 40
         uses: ./ci-storage-controller/.github/actions/upload-ci-artifact
         with:
           gcs-enabled: ${{ vars.CI_ARTIFACT_GCS == 'true' }}
           namespace: vopr
-          name: vopr-corpus-standby
-          path: ${{ runner.temp }}/vopr-corpus/standby
+          name: vopr-corpus-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/vopr-corpus/${{ matrix.scenario }}
           retention-days: 90
           overwrite: true
-      - name: Publish standby corpus for the next scheduled run
-        if: always() && steps.merge_standby.outcome == 'success'
+      - name: Publish ${{ matrix.scenario }} corpus for the next scheduled run
+        if: always() && steps.merge.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/vopr-corpus-retained
-          key: vopr-corpus-v2-${{ github.ref_name }}--standby--${{ needs.build.outputs.binary_sha256 }}--${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Clear standby corpus before the next scenario
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/vopr-corpus-retained"
-      - name: Download raft shards
-        if: always() && !cancelled()
-        uses: ./ci-storage-controller/.github/actions/download-ci-artifact
-        with:
-          namespace: vopr
-          pattern: vopr-run-raft--*
-          path: ${{ runner.temp }}/vopr-shards/raft
-      - name: Replay and merge raft corpus
-        id: merge_raft
-        if: always() && !cancelled()
-        timeout-minutes: 120
-        working-directory: zig
-        run: |
-          python3 ../scripts/ci/zig_vopr_soak.py --binary "$RUNNER_TEMP/runner/vopr" merge \
-            --inputs "$RUNNER_TEMP/vopr-shards/raft" --output "$RUNNER_TEMP/vopr-corpus/raft" \
-            --retained "$RUNNER_TEMP/vopr-corpus-retained"
-      - name: Retain raft corpus diagnostics
-        if: always()
-        timeout-minutes: 5
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: vopr-corpus-diagnostics-raft
-          path: |
-            ${{ runner.temp }}/vopr-corpus/raft/*.json
-            ${{ runner.temp }}/vopr-corpus/raft/*.log
-          retention-days: 90
-          overwrite: true
-          if-no-files-found: error
-      - name: Retain raft merged corpus
-        if: always()
-        timeout-minutes: 40
-        uses: ./ci-storage-controller/.github/actions/upload-ci-artifact
-        with:
-          gcs-enabled: ${{ vars.CI_ARTIFACT_GCS == 'true' }}
-          namespace: vopr
-          name: vopr-corpus-raft
-          path: ${{ runner.temp }}/vopr-corpus/raft
-          retention-days: 90
-          overwrite: true
-      - name: Publish raft corpus for the next scheduled run
-        if: always() && steps.merge_raft.outcome == 'success'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/vopr-corpus-retained
-          key: vopr-corpus-v2-${{ github.ref_name }}--raft--${{ needs.build.outputs.binary_sha256 }}--${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Clear raft corpus before the next scenario
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/vopr-corpus-retained"
-      - name: Download distributed-data shards
-        if: always() && !cancelled()
-        uses: ./ci-storage-controller/.github/actions/download-ci-artifact
-        with:
-          namespace: vopr
-          pattern: vopr-run-distributed-data--*
-          path: ${{ runner.temp }}/vopr-shards/distributed-data
-      - name: Replay and merge distributed-data corpus
-        id: merge_distributed_data
-        if: always() && !cancelled()
-        timeout-minutes: 120
-        working-directory: zig
-        run: |
-          python3 ../scripts/ci/zig_vopr_soak.py --binary "$RUNNER_TEMP/runner/vopr" merge \
-            --inputs "$RUNNER_TEMP/vopr-shards/distributed-data" --output "$RUNNER_TEMP/vopr-corpus/distributed-data" \
-            --retained "$RUNNER_TEMP/vopr-corpus-retained"
-      - name: Retain distributed-data corpus diagnostics
-        if: always()
-        timeout-minutes: 5
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: vopr-corpus-diagnostics-distributed-data
-          path: |
-            ${{ runner.temp }}/vopr-corpus/distributed-data/*.json
-            ${{ runner.temp }}/vopr-corpus/distributed-data/*.log
-          retention-days: 90
-          overwrite: true
-          if-no-files-found: error
-      - name: Retain distributed-data merged corpus
-        if: always()
-        timeout-minutes: 40
-        uses: ./ci-storage-controller/.github/actions/upload-ci-artifact
-        with:
-          gcs-enabled: ${{ vars.CI_ARTIFACT_GCS == 'true' }}
-          namespace: vopr
-          name: vopr-corpus-distributed-data
-          path: ${{ runner.temp }}/vopr-corpus/distributed-data
-          retention-days: 90
-          overwrite: true
-      - name: Publish distributed-data corpus for the next scheduled run
-        if: always() && steps.merge_distributed_data.outcome == 'success'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/vopr-corpus-retained
-          key: vopr-corpus-v2-${{ github.ref_name }}--distributed-data--${{ needs.build.outputs.binary_sha256 }}--${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Clear distributed-data corpus before the next scenario
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/vopr-corpus-retained"
-      - name: Download standby-scaling shards
-        if: always() && !cancelled()
-        uses: ./ci-storage-controller/.github/actions/download-ci-artifact
-        with:
-          namespace: vopr
-          pattern: vopr-run-standby-scaling--*
-          path: ${{ runner.temp }}/vopr-shards/standby-scaling
-      - name: Replay and merge standby-scaling corpus
-        id: merge_standby_scaling
-        if: always() && !cancelled()
-        timeout-minutes: 120
-        working-directory: zig
-        run: |
-          python3 ../scripts/ci/zig_vopr_soak.py --binary "$RUNNER_TEMP/runner/vopr" merge \
-            --inputs "$RUNNER_TEMP/vopr-shards/standby-scaling" --output "$RUNNER_TEMP/vopr-corpus/standby-scaling" \
-            --retained "$RUNNER_TEMP/vopr-corpus-retained"
-      - name: Retain standby-scaling corpus diagnostics
-        if: always()
-        timeout-minutes: 5
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: vopr-corpus-diagnostics-standby-scaling
-          path: |
-            ${{ runner.temp }}/vopr-corpus/standby-scaling/*.json
-            ${{ runner.temp }}/vopr-corpus/standby-scaling/*.log
-          retention-days: 90
-          overwrite: true
-          if-no-files-found: error
-      - name: Retain standby-scaling merged corpus
-        if: always()
-        timeout-minutes: 40
-        uses: ./ci-storage-controller/.github/actions/upload-ci-artifact
-        with:
-          gcs-enabled: ${{ vars.CI_ARTIFACT_GCS == 'true' }}
-          namespace: vopr
-          name: vopr-corpus-standby-scaling
-          path: ${{ runner.temp }}/vopr-corpus/standby-scaling
-          retention-days: 90
-          overwrite: true
-      - name: Publish standby-scaling corpus for the next scheduled run
-        if: always() && steps.merge_standby_scaling.outcome == 'success'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/vopr-corpus-retained
-          key: vopr-corpus-v2-${{ github.ref_name }}--standby-scaling--${{ needs.build.outputs.binary_sha256 }}--${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Clear standby-scaling corpus before the next scenario
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/vopr-corpus-retained"
-      - name: Download secrets shards
-        if: always() && !cancelled()
-        uses: ./ci-storage-controller/.github/actions/download-ci-artifact
-        with:
-          namespace: vopr
-          pattern: vopr-run-secrets--*
-          path: ${{ runner.temp }}/vopr-shards/secrets
-      - name: Replay and merge secrets corpus
-        id: merge_secrets
-        if: always() && !cancelled()
-        timeout-minutes: 120
-        working-directory: zig
-        run: |
-          python3 ../scripts/ci/zig_vopr_soak.py --binary "$RUNNER_TEMP/runner/vopr" merge \
-            --inputs "$RUNNER_TEMP/vopr-shards/secrets" --output "$RUNNER_TEMP/vopr-corpus/secrets" \
-            --retained "$RUNNER_TEMP/vopr-corpus-retained"
-      - name: Retain secrets corpus diagnostics
-        if: always()
-        timeout-minutes: 5
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: vopr-corpus-diagnostics-secrets
-          path: |
-            ${{ runner.temp }}/vopr-corpus/secrets/*.json
-            ${{ runner.temp }}/vopr-corpus/secrets/*.log
-          retention-days: 90
-          overwrite: true
-          if-no-files-found: error
-      - name: Retain secrets merged corpus
-        if: always()
-        timeout-minutes: 40
-        uses: ./ci-storage-controller/.github/actions/upload-ci-artifact
-        with:
-          gcs-enabled: ${{ vars.CI_ARTIFACT_GCS == 'true' }}
-          namespace: vopr
-          name: vopr-corpus-secrets
-          path: ${{ runner.temp }}/vopr-corpus/secrets
-          retention-days: 90
-          overwrite: true
-      - name: Publish secrets corpus for the next scheduled run
-        if: always() && steps.merge_secrets.outcome == 'success'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/vopr-corpus-retained
-          key: vopr-corpus-v2-${{ github.ref_name }}--secrets--${{ needs.build.outputs.binary_sha256 }}--${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Clear secrets corpus before the next scenario
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/vopr-corpus-retained"
+          key: vopr-corpus-v2-${{ github.ref_name }}--${{ matrix.scenario }}--${{ needs.build.outputs.binary_sha256 }}--${{ github.run_id }}-${{ github.run_attempt }}

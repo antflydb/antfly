@@ -9,6 +9,7 @@ import signal
 import tempfile
 import unittest
 import urllib.error
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPMessage
 from pathlib import Path
@@ -34,9 +35,11 @@ from hosted_catalog_recovery import (
     crash_payload,
     create_mixed_catalog_objects,
     drive_wal_fault,
+    exercise_public_cutover_traffic,
     journal_counters,
     journal_deltas,
     longest_ack_gap_ms,
+    measure_cutover_stage,
     measure_public_mixed_rows,
     measure_public_voter_crash,
     placement_intents_complete,
@@ -47,8 +50,10 @@ from hosted_catalog_recovery import (
     restart_catalog_majority,
     stop_catalog_writer,
     submit_relocation_transaction,
+    verify_identified_receipt,
     verify_relocated_transactions,
     write_failure_evidence,
+    write_identified_batch,
 )
 from hosted_failover_comparison import (
     PROFILES,
@@ -896,6 +901,203 @@ class ComparisonTests(unittest.TestCase):
         reader.close()
         second.close.assert_called_once()
         self.assertEqual(first.close.call_count, 2)
+
+    def test_cold_identified_receipt_retries_only_the_same_key_and_bytes(self):
+        headers = {"Idempotency-Key": "42:counter-1"}
+        increment = {"transforms": ["increment"]}
+        receipt = {"status": "committed", "transformed": 1}
+        unknown = b'{"code":"transaction_outcome_unknown","retryable":true}'
+        with (
+            patch("hosted_catalog_recovery.time.sleep"),
+            patch(
+                "hosted_catalog_recovery.time.monotonic", side_effect=[0, 1, 2, 3, 5]
+            ),
+            patch(
+                "hosted_catalog_recovery.json_request",
+                side_effect=[(409, unknown), (201, json.dumps(receipt).encode())],
+            ) as post,
+        ):
+            retries = Counter()
+            verify_identified_receipt("url", increment, headers, receipt, retries)
+        self.assertEqual(retries, {"outcome_unknown": 1})
+        self.assertEqual(
+            post.call_args_list,
+            [
+                expected_call(
+                    "url",
+                    "POST",
+                    json.dumps(increment).encode(),
+                    headers=headers,
+                    timeout=t,
+                )
+                for t in (7, 5)
+            ],
+        )
+
+    def test_compacting_voter_preserves_uncertainty_across_later_precommit_refusal(
+        self,
+    ):
+        headers = {"Idempotency-Key": "42:scheduled-next-2"}
+        receipt = {"status": "committed", "transformed": 1}
+        retries = Counter()
+        with (
+            patch("hosted_catalog_recovery.time.sleep"),
+            patch(
+                "hosted_catalog_recovery.json_request",
+                side_effect=[
+                    (409, b'{"code":"transaction_outcome_unknown","retryable":true}'),
+                    (
+                        503,
+                        b'{"code":"transaction_precommit_read_unavailable","retryable":true}',
+                    ),
+                    (201, json.dumps(receipt).encode()),
+                ],
+            ) as post,
+        ):
+            verify_identified_receipt("url", {}, headers, receipt, retries)
+        self.assertEqual(retries, {"outcome_unknown": 1, "precommit": 1})
+        self.assertEqual(
+            [c.kwargs["headers"] for c in post.call_args_list], [headers] * 3
+        )
+
+    def test_cold_receipt_refuses_wrong_results_and_ambiguous_or_late_replies(self):
+        headers = {"Idempotency-Key": "42:counter-1"}
+        receipt = {"status": "committed", "transformed": 1}
+        for response in (
+            (409, b"already used"),
+            (409, b"write outcome unknown"),
+            (409, b'{"code":"transaction_outcome_unknown","retryable":false}'),
+            (503, b"unavailable"),
+            (201, b'{"status":"committed","transformed":2}'),
+        ):
+            with (
+                self.subTest(response=response),
+                patch(
+                    "hosted_catalog_recovery.json_request", return_value=response
+                ) as post,
+                self.assertRaises(AssertionError),
+            ):
+                verify_identified_receipt("url", {}, headers, receipt, Counter())
+            post.assert_called_once()
+        with (
+            patch("hosted_catalog_recovery.time.monotonic", side_effect=[0, 1, 8]),
+            patch(
+                "hosted_catalog_recovery.json_request",
+                return_value=(201, json.dumps(receipt).encode()),
+            ),
+            self.assertRaises(TimeoutError),
+        ):
+            verify_identified_receipt("url", {}, headers, receipt, Counter())
+
+    def test_cutover_rejects_a_late_acknowledgement_without_another_attempt(self):
+        # A transport timeout bounds inactivity, not elapsed time. Even a
+        # complete receipt cannot make an over-budget cutover look healthy.
+        for arrived in (35, 35.1):
+            with (
+                self.subTest(arrived=arrived),
+                patch(
+                    "hosted_catalog_recovery.time.monotonic",
+                    side_effect=[0, 30, arrived],
+                ),
+                patch(
+                    "hosted_catalog_recovery.json_request",
+                    return_value=(201, b'{"status":"committed"}'),
+                ) as post,
+                self.assertRaisesRegex(TimeoutError, "42:counter-1"),
+            ):
+                write_identified_batch("url", 42, "counter", 1, {}, [], Counter())
+            post.assert_called_once()
+            self.assertEqual(post.call_args.kwargs["timeout"], 5)
+
+    def test_cutover_stage_includes_failed_control_time(self):
+        control_ms = {}
+        failure = TimeoutError("incoming voter unavailable")
+        with (
+            patch(
+                "hosted_catalog_recovery.time.monotonic_ns",
+                side_effect=[0, 7_500_000, 7_500_000, 28_000_000],
+            ),
+            self.assertRaises(TimeoutError) as caught,
+        ):
+            with measure_cutover_stage(control_ms, "seal"):
+                pass
+            with measure_cutover_stage(control_ms, "stage_incoming"):
+                raise failure
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(control_ms, {"seal": 7.5, "stage_incoming": 20.5})
+
+    def test_cutover_preserves_client_failure_and_reports_activation(self):
+        failure = TimeoutError("read deadline")
+        failure.add_note("original GET budget")
+        control_ms = {}
+
+        def cutover():
+            control_ms["activate"] = 13.25
+
+        with (
+            patch(
+                "hosted_catalog_recovery.write_identified_batch",
+                side_effect=[{"inserted": 1}, {"transformed": 1}],
+            ) as write,
+            patch(
+                "hosted_catalog_recovery.assert_mixed_document",
+                side_effect=[{}, failure],
+            ) as read,
+            self.assertRaises(TimeoutError) as caught,
+        ):
+            exercise_public_cutover_traffic(
+                7, "writer", "reader", cutover, clients=1, control_ms=control_ms
+            )
+        self.assertIs(caught.exception, failure)
+        self.assertEqual((write.call_count, read.call_count), (2, 2))
+        self.assertEqual(failure.__notes__[0], "original GET budget")
+        self.assertRegex(
+            failure.__notes__[1], r"cutover=relocation start_ns=\d+ observed_ns=\d+"
+        )
+        self.assertIn("'activate': 13.25", failure.__notes__[1])
+
+    def test_cutover_read_reacquires_a_route_under_one_caller_deadline(self):
+        with (
+            patch(
+                "hosted_catalog_recovery.time.monotonic",
+                side_effect=[0, 0, 2.5, 2.75, 3.5],
+            ),
+            patch("hosted_catalog_recovery.time.sleep"),
+            patch(
+                "hosted_catalog_recovery.json_response",
+                side_effect=[
+                    (504, b"request deadline exceeded", {}),
+                    (200, b'{"count":2}', {}),
+                ],
+            ) as get,
+        ):
+            self.assertEqual(
+                read_mixed_document(
+                    "peer", "row", 2, False, timeout=4, server_attempt_ms=2500
+                ),
+                (True, {"deadline": 1}),
+            )
+        first, second = get.call_args_list
+        self.assertEqual(first.args, second.args)
+        self.assertEqual(first.kwargs["headers"], {"X-Antfly-Timeout-Ms": "2500"})
+        self.assertEqual(second.kwargs["headers"], {"X-Antfly-Timeout-Ms": "1150"})
+        self.assertEqual((first.kwargs["timeout"], second.kwargs["timeout"]), (4, 1.25))
+
+    def test_cutover_read_rejects_late_success_and_wrong_value(self):
+        for end, count, failure in [(8.1, 2, TimeoutError), (1, 1, AssertionError)]:
+            with (
+                self.subTest(end=end, count=count),
+                patch(
+                    "hosted_catalog_recovery.time.monotonic", side_effect=[0, 0, end]
+                ),
+                patch(
+                    "hosted_catalog_recovery.json_response",
+                    return_value=(200, json.dumps({"count": count}).encode(), {}),
+                ) as get,
+                self.assertRaises(failure),
+            ):
+                read_mixed_document("peer", "row", 2, False, server_attempt_ms=2500)
+            get.assert_called_once()
 
     def test_read_timeout_reports_budget_without_issuing_another_read(self):
         failure = TimeoutError("timed out")

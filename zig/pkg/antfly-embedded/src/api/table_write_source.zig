@@ -1445,7 +1445,7 @@ pub const TableWriteSource = struct {
 
     pub fn txnResolveGroupLocalWithRequest(self: TableWriteSource, alloc: std.mem.Allocator, group: u64, table: []const u8, req: distributed_txn.TxnResolveRequest, cancellation: db_mod.types.CancellationToken) !?void {
         try cancellation.check();
-        try (operation.RequestContext{ .deadline_ns = req.admission_deadline_ns }).ensureDeadlineActive();
+        try (operation.RequestContext{ .deadline_ns = req.admission_deadline_ns, .deadline_io = req.admission_deadline_io }).ensureDeadlineActive();
         if (self.vtable.txn_resolve_group_local_with_request) |callback|
             return try BoundaryAbi.call("txn_resolve_group_local_with_request", self.boundary_dispatch, callback, .{ self.ptr, alloc, group, table, req, cancellation });
         if (req.external_decision_owner != null) return error.ExternalTransactionDecisionRequired;

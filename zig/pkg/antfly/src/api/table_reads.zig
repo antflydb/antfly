@@ -5713,6 +5713,7 @@ pub const ProvisionedTableReadSource = struct {
             } catch |err| {
                 if (err == error.NotLeader) if (redirects) |retry| return retry.refusal(self.distributed_router, route_fence, participant.route, err);
                 if (err == error.ReadUnavailable) return false;
+                if (redirects != null and participant.route == .local and localSqlOwnerPending(route_fence, err)) return false;
                 return err;
             }) orelse return false;
             slot.* = fence;
@@ -5756,6 +5757,12 @@ pub const ProvisionedTableReadSource = struct {
     /// Resolve the entire participant set again when a leader refuses
     /// readiness. No cursor has opened and no statement rows have been
     /// evaluated. An ambiguous remote call remains a hard restart.
+    // Only before a local fence is issued. A remote owner must instead
+    // acknowledge this refusal on the initial SQL admission RPC.
+    fn localSqlOwnerPending(fence: metadata_api.CatalogRouteFence, err: anyerror) bool {
+        return fence.route.execution == .replicated and err == error.StorageReadTemporarilyUnavailable;
+    }
+
     fn admitStatementParticipant(
         self: *ProvisionedTableReadSource,
         alloc: std.mem.Allocator,
@@ -5770,7 +5777,7 @@ pub const ProvisionedTableReadSource = struct {
         switch (route) {
             .local => admitRoutedStatementGroupWithRequest(alloc, self.catalog, self.read_safety_barrier, fence, group, table, request) catch |err| switch (err) {
                 error.NotLeader => return if (self.distributed_router != null and fence.route.execution == .replicated) error.NotLeader else error.ReadUnavailable,
-                else => return err,
+                else => return if (localSqlOwnerPending(fence, err)) error.ReadUnavailable else err,
             },
             .remote => |remote| try @import("retained_read_client.zig").Client.admitStatement(alloc, self.distributedInternalExecutor(), remote.base_uri, table, fence, schema_version, deadline_ns),
         }
@@ -6031,7 +6038,7 @@ pub const ProvisionedTableReadSource = struct {
                     // contention is worth retrying against the same owner.
                     if (err == error.NotLeader and consistency != .stale)
                         return redirects.refusal(self.distributed_router, route_fence, owner_route, err);
-                    if (err != error.ReadUnavailable or owner_route == .remote) return err;
+                    if (owner_route == .remote or (err != error.ReadUnavailable and !localSqlOwnerPending(route_fence, err))) return err;
                     // A frozen read-index capture can lose a tryLock or lag
                     // apply briefly. It has published no rows; release the
                     // already held fences and retry within this statement's
@@ -26475,6 +26482,7 @@ fn consumerTests() type {
                 held: bool = false,
                 captures: usize = 0,
                 transient_unavailable: bool = true,
+                transient_cause: anyerror = error.ReadUnavailable,
                 capture_failure: ?anyerror = null,
                 persistently_unavailable: bool = false,
                 opens: usize = 0,
@@ -26506,7 +26514,7 @@ fn consumerTests() type {
                     if (self.capture_failure) |failure| return failure;
                     if (self.transient_unavailable or self.persistently_unavailable) {
                         self.transient_unavailable = false;
-                        return error.ReadUnavailable;
+                        return self.transient_cause;
                     }
                     self.held = true;
                     self.opens_since_capture = 0;
@@ -26641,6 +26649,7 @@ fn consumerTests() type {
             // short admission cut. Both aliases then own the earliest caller
             // deadline, including the alias that supplied a longer lifetime.
             fixture.transient_unavailable = true;
+            fixture.transient_cause = error.StorageReadTemporarilyUnavailable;
             fixture.short_admission = true;
             fixture.expected_execution_deadline = platform_time.monotonicNs() +| 15 * std.time.ns_per_s;
             timed_input.opts.execution_deadline_ns = fixture.expected_execution_deadline;
@@ -26694,6 +26703,7 @@ fn consumerTests() type {
         test "relational statement retries unavailable capture with fresh remote ownership before evaluation" {
             const Probe = struct {
                 admission: *TopologyReadAdmissionTracker,
+                refusal: anyerror,
                 resolutions: usize = 0,
                 requests: usize = 0,
                 connection: u128 = 0,
@@ -26742,12 +26752,12 @@ fn consumerTests() type {
                         .name = try a.dupe(u8, metadata_api.catalog_route_fence_ack_header),
                         .value = try a.dupe(u8, metadata_api.catalog_route_fence_ack_value),
                     };
-                    return .{ .status = 503, .body = try a.dupe(u8, "ReadUnavailable"), .headers = headers };
+                    return .{ .status = 503, .body = try a.dupe(u8, @errorName(self.refusal)), .headers = headers };
                 }
             };
             var catalog: MutableReadTopologyCatalog = .{};
             var admission: TopologyReadAdmissionTracker = .{ .catalog = &catalog };
-            var probe: Probe = .{ .admission = &admission };
+            var probe: Probe = undefined;
             var routed: ProvisionedTableReadSource = .{
                 .replica_root_dir = "unused",
                 .catalog = catalog.iface(),
@@ -26769,12 +26779,15 @@ fn consumerTests() type {
                 .table = "docs",
                 .opts = .{ .relational_query = .{ .fields = &.{}, .schema_version = 1 }, .include_range_proofs = true },
             };
-            try std.testing.expectError(error.Forbidden, routed.source().openRelationalStatement(std.testing.allocator, &.{ input, input }, .stale));
-            try std.testing.expectEqual(@as(usize, 2), probe.resolutions);
-            try std.testing.expectEqual(@as(usize, 2), probe.requests);
-            try std.testing.expect(probe.retired);
-            try std.testing.expectEqual(admission.begins, admission.ends);
-            try std.testing.expectEqual(@as(usize, 0), admission.active);
+            for ([_]anyerror{ error.ReadUnavailable, error.StorageReadTemporarilyUnavailable }) |failure| {
+                probe = .{ .admission = &admission, .refusal = failure };
+                try std.testing.expectError(error.Forbidden, routed.source().openRelationalStatement(std.testing.allocator, &.{ input, input }, .stale));
+                try std.testing.expectEqual(@as(usize, 2), probe.resolutions);
+                try std.testing.expectEqual(@as(usize, 2), probe.requests);
+                try std.testing.expect(probe.retired);
+                try std.testing.expectEqual(admission.begins, admission.ends);
+                try std.testing.expectEqual(@as(usize, 0), admission.active);
+            }
         }
 
         test "relational row query full-key index proof requires every routed owner" {

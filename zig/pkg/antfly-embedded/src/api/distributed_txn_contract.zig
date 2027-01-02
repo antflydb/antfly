@@ -24,6 +24,12 @@ const db_types = @import("../storage/db/types.zig");
 /// and lets clients fail closed across proxies and rolling upgrades.
 pub const pre_decision_outcome_header = "X-Antfly-Txn-Pre-Decision-Outcome";
 pub const pre_decision_not_proposed_v1 = "not-proposed-v1";
+/// Keep the existing prepare rejection body for rolling upgrades. A version
+/// predicate mismatch carries extra detail so the coordinator can identify
+/// the failed guard. Neither signal authorizes retry before a proven abort.
+pub const prepare_conflict_body = "transaction conflict";
+pub const prepare_conflict_header = "X-Antfly-Txn-Prepare-Conflict";
+pub const prepare_version_conflict_v1 = "version-v1";
 /// Relative server-side budget. Monotonic clocks are process-local, so the
 /// coordinator sends a duration and ingress establishes the absolute deadline
 /// before authentication and request dispatch consume it.
@@ -96,9 +102,11 @@ pub const TxnResolveRequest = struct {
     /// Optional in-process output, never supplied by request JSON. Only a
     /// confirmed coordinator commit can populate the response.
     decision_receipt: ?*?DecisionReceipt = null,
-    /// Process-local monotonic admission limit. Never encode on the wire
-    /// or include in the replicated decision.
+    /// Borrowed through synchronous delivery only. A null clock denotes
+    /// platform monotonic time. Neither field belongs on the wire or in the
+    /// replicated decision.
     admission_deadline_ns: ?u64 = null,
+    admission_deadline_io: ?@import("antfly_runtime_abi").io_abi.Borrow = null,
     /// Routing hint only. A missing follower re-reads the sealed roster
     /// and terminal abort from this group's authenticated leader.
     statement_abort_group: u64 = 0,

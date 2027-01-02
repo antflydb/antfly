@@ -30,7 +30,12 @@ from conftest import (
     internal_service_headers,
     setting_authority_header,
 )
-from helpers import execute_distributed_sql, retryable_catalog_rebind, wait_until
+from helpers import (
+    assert_unknown_ddl,
+    execute_distributed_sql,
+    retryable_catalog_rebind,
+    wait_until,
+)
 from replication_coverage import assert_catalog_outcome
 from test_graph import _add_taxonomy_to_hosted_table
 from test_system_catalog import _cold_routine_backends, _committed_sql_catalog_receipt
@@ -40,6 +45,9 @@ DDL_REPLY_TARGETS = {
     "sequence_reply": "sequence",
     "role_reply": "authorization",
     "type_reply": "type",
+    "label_reply": "catalog",
+    "label_denied": "catalog",
+    "label_unproven": "catalog",
     "routine_reply": "routine",
     "cast_reply": "cast",
 }
@@ -58,6 +66,19 @@ class CatalogReply:
     def matches_outcome(self, operation, request):
         # Sequences echo the mutation. Other DDL uses an observation
         # bound to the same admission nonce, caller and target.
+        if operation == "sql_catalog_outcome":
+            # SECURITY LABEL uses the ordinary journal. A metadata read
+            # for a concurrent DDL in this schema must pass through.
+            target = request["target"]
+            mutation = self.mutation["mutation"]
+            return (
+                request["admission"] == self.mutation["sql_catalog_admission"]
+                and request["expected_revision"] == self.mutation["expected_revision"]
+                and all(
+                    target[key] == mutation[key]
+                    for key in ("kind", "action", "database", "namespace", "name")
+                )
+            )
         if operation == "sql_authorization_outcome":
             scope = ("actor", "label")
         elif operation == "sql_type_outcome":
@@ -120,6 +141,7 @@ def metadata_transport_fault(monkeypatch, request):
     elif mode == "prepared_abort_unconfirmed":
         withheld_outcome = "sql_prepared_outcome"
     committed_reply = []
+    refused_labels = []
     decoder_prepared = threading.Event()
     handoff_operation = None
     exact_outcome = threading.Event()
@@ -243,18 +265,40 @@ def metadata_transport_fault(monkeypatch, request):
             if drop_ddl and "sql_sequence_prepare" in call:
                 decoder_prepared.set()
             ddl = call.get(f"sql_{ddl_target}_mutate", {}) if drop_ddl else {}
+            if mode in ("label_denied", "label_unproven") and enabled.is_set():
+                if "sql_catalog_outcome" in call:
+                    exact_outcome.set()
+                if ddl.get("sql_security_label"):
+                    # An upgrade response can also come from a proxy after
+                    # forwarding the POST. Only an owner proof rules that out.
+                    with fault_lock:
+                        refused_labels.append(ddl["mutation"]["name"])
+                    observed.set()
+                    refusal = b"TableTopologyProtocolUpgradeRequired"
+                    self.send_response(426)
+                    if mode == "label_denied":
+                        self.send_header(
+                            "X-Antfly-Raft-Mutation-Outcome", "not-proposed-v1"
+                        )
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(refusal)))
+                    self.end_headers()
+                    self.wfile.write(refusal)
+                    return
             mutation = call.get("sql_prepared_mutate", {})
             operation = mutation.get("operation", {})
             advance = operation.get("advance", {})
             # Only one statement is sent while the fault is armed. Count
             # even a replay that regenerates its admission nonce.
-            target_create = enabled.is_set() and bool(ddl)
+            target_ddl = enabled.is_set() and bool(ddl)
+            if mode == "label_reply" and not ddl.get("sql_security_label"):
+                target_ddl = False
             with fault_lock:
                 if committed_reply and (
                     create_request
                     or schema_request
                     or drop_request
-                    or target_create
+                    or target_ddl
                     or (ddl and ddl == committed_reply[0].mutation)
                     or mutation == committed_reply[0].mutation
                 ):
@@ -338,7 +382,7 @@ def metadata_transport_fault(monkeypatch, request):
                             and "success" in (response.json() or {})
                         ):
                             handoff_operation = admitted["operation_id"]
-                        if drop_ddl and target_create and not committed_reply:
+                        if drop_ddl and target_ddl and not committed_reply:
                             success = (response.json() or {}).get("success")
                             if success is not None:
                                 committed_reply.append(
@@ -444,7 +488,10 @@ def metadata_transport_fault(monkeypatch, request):
         command_with_metadata_proxy,
     )
     try:
-        yield enabled, observed, exact_outcome, committed_reply
+        if mode in ("label_denied", "label_unproven"):
+            yield enabled, observed, exact_outcome, refused_labels
+        else:
+            yield enabled, observed, exact_outcome, committed_reply
     finally:
         stopped.set()
         for proxy in proxies:
@@ -1137,6 +1184,56 @@ def test_journaled_ddl_recovers_lost_reply_on_cold_metadata_quorum(
     )
 
 
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.parametrize(
+    "metadata_transport_fault,proven",
+    [
+        pytest.param("label_denied", True, id="denied"),
+        pytest.param("label_unproven", False, id="unproven"),
+    ],
+    indirect=["metadata_transport_fault"],
+)
+def test_label_decoder_refusal_requires_owner_proof(
+    metadata_transport_fault, proven, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    enabled, refused, observed, attempts = metadata_transport_fault
+    writer = cluster.data_api_urls[0]
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        execute_distributed_sql(cluster, session, writer, "CREATE SCHEMA label_gate")
+        enabled.set()
+        response = session.post(
+            writer + "/sql",
+            json={
+                "statement": "SECURITY LABEL FOR antfly ON SCHEMA label_gate IS 'internal'"
+            },
+            timeout=30,
+            allow_redirects=False,
+        )
+        assert refused.is_set() and attempts == ["label_gate"], attempts
+        if proven:
+            assert_catalog_outcome(response, "ddl_decoder_unavailable")
+            assert not observed.is_set()
+        else:
+            pending = assert_unknown_ddl(response)["catalog_receipt"]
+            assert pending["name"] == "label_gate" and pending["operation"] == "alter"
+            assert observed.is_set()
+
+
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.parametrize("metadata_transport_fault", ["label_reply"], indirect=True)
+def test_schema_label_recovers_lost_reply_on_cold_metadata_quorum(
+    metadata_transport_fault, three_by_three_backup_cluster
+):
+    _recover_cold_catalog_reply(
+        three_by_three_backup_cluster,
+        metadata_transport_fault,
+        "namespace",
+        "SECURITY LABEL FOR antfly ON SCHEMA {} IS 'internal'",
+    )
+
+
 @_cold_routine_backends
 @pytest.mark.parametrize(
     "metadata_transport_fault,kind,template",
@@ -1174,7 +1271,14 @@ def _recover_cold_catalog_reply(cluster, fault, kind, template):
         if kind == "cast"
         else template.format("warmup")
     )
+    next_name = "after_lost_reply"
     with requests.Session() as session:
+        if kind == "namespace":
+            session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+            for schema in ("warmup", name, next_name):
+                execute_distributed_sql(
+                    cluster, session, writer, f"CREATE SCHEMA {schema}"
+                )
         execute_distributed_sql(
             cluster,
             session,
@@ -1194,7 +1298,12 @@ def _recover_cold_catalog_reply(cluster, fault, kind, template):
             cluster.debug_logs(),
         )
         assert response.status_code == 409, response.text
-        unknown = response.json()["catalog_receipt"]
+        result = (
+            assert_unknown_ddl(response) if kind == "namespace" else response.json()
+        )
+        unknown = result["catalog_receipt"]
+        if kind == "namespace":
+            assert unknown["operation"] == "alter"
         assert unknown["kind"] == kind
         assert unknown["name"] == name and unknown["state"] == "unknown"
         (original,) = committed_reply
@@ -1220,7 +1329,6 @@ def _recover_cold_catalog_reply(cluster, fault, kind, template):
         assert int(recovered["catalog_revision"]) == original.success["revision"]
         assert not original.replayed
         enabled.clear()
-        next_name = "after_lost_reply"
         if kind == "cast":
             # Cast names identify a type pair. Reuse it with a new identity.
             execute_distributed_sql(cluster, session, observer, f"DROP CAST {name}")

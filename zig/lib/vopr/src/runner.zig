@@ -68,15 +68,31 @@ pub fn run(
     choice_source: choice.Source,
     config: Config,
 ) !trace.Trace {
+    return runCapturingFailure(Scenario, allocator, choice_source, config, null);
+}
+
+/// When execution returns an error the caller may request ownership of the
+/// incomplete trace. Only the in-memory failure replay path consumes it.
+/// Initialization can fail before any trace has been allocated.
+pub fn runCapturingFailure(
+    comptime Scenario: type,
+    allocator: std.mem.Allocator,
+    choice_source: choice.Source,
+    config: Config,
+    interrupted: ?*?trace.Trace,
+) !trace.Trace {
     comptime scenario_contract.assertContract(Scenario);
+    if (interrupted) |out| out.* = null;
     if (config.transition_budget == 0) return error.InvalidTransitionBudget;
 
-    var world = try initWorld(Scenario, allocator, config.scenario_context);
+    var world = try initWorld(Scenario, allocator, config);
     defer Scenario.deinit(&world, allocator);
     var tracker = try property.Tracker.init(allocator, Scenario.properties);
     defer tracker.deinit();
     var result = try initTrace(Scenario, allocator, config);
-    errdefer result.deinit();
+    errdefer if (interrupted) |out| {
+        out.* = result;
+    } else result.deinit();
 
     const last_digest = try recordObservation(Scenario, allocator, &world, &result, 0);
     var health_recorder = health.Recorder{};
@@ -100,7 +116,7 @@ pub fn captureCheckpoint(
     if (prefix_len > artifact.choices.items.len) return error.InvalidSnapshotPrefix;
 
     const config = configFromTrace(artifact);
-    var world = try initWorld(Scenario, allocator, config.scenario_context);
+    var world = try initWorld(Scenario, allocator, config);
     defer Scenario.deinit(&world, allocator);
     var tracker = try property.Tracker.init(allocator, Scenario.properties);
     defer tracker.deinit();
@@ -160,7 +176,7 @@ pub fn collectAt(
     if (prefix_len > artifact.choices.items.len or sink.choice_prefix != prefix_len)
         return error.InvalidCollectorPrefix;
     const config = configFromTrace(artifact);
-    var world = try initWorld(Scenario, allocator, config.scenario_context);
+    var world = try initWorld(Scenario, allocator, config);
     defer Scenario.deinit(&world, allocator);
     var tracker = try property.Tracker.init(allocator, Scenario.properties);
     defer tracker.deinit();
@@ -214,6 +230,21 @@ pub fn resumeFromCheckpointWithRecorder(
     suffix_source: choice.Source,
     recorder: ?*flight_recorder.Recorder,
 ) !trace.Trace {
+    return resumeCapturingFailure(Scenario, allocator, artifact, checkpoint, suffix_source, recorder, null);
+}
+
+/// Only transfer a prefix after checkpoint validation, restoration and
+/// prefix copying. A rejected checkpoint is not a failed execution.
+pub fn resumeCapturingFailure(
+    comptime Scenario: type,
+    allocator: std.mem.Allocator,
+    artifact: *const trace.Trace,
+    checkpoint: snapshot.Logical,
+    suffix_source: choice.Source,
+    recorder: ?*flight_recorder.Recorder,
+    interrupted: ?*?trace.Trace,
+) !trace.Trace {
+    if (interrupted) |out| out.* = null;
     comptime scenario_contract.assertContract(Scenario);
     comptime snapshot.assertContract(Scenario);
     try artifact.validate();
@@ -225,15 +256,20 @@ pub fn resumeFromCheckpointWithRecorder(
         return error.CheckpointPrefixObservationDiverged;
 
     const config = configFromTrace(artifact);
-    var world = try initWorld(Scenario, allocator, config.scenario_context);
+    var world = try initWorld(Scenario, allocator, config);
     defer Scenario.deinit(&world, allocator);
     try snapshot.restore(Scenario, &world, checkpoint, allocator);
     var tracker = try property.Tracker.init(allocator, Scenario.properties);
     defer tracker.deinit();
     try snapshot.restorePropertyTracker(checkpoint, &tracker);
     var result = try initTraceFromArtifact(allocator, artifact);
-    errdefer result.deinit();
-    try copyPrefix(&result, artifact, prefix_len);
+    copyPrefix(&result, artifact, prefix_len) catch |err| {
+        result.deinit();
+        return err;
+    };
+    errdefer if (interrupted) |out| {
+        out.* = result;
+    } else result.deinit();
     var health_recorder = checkpoint.health_recorder orelse health.Recorder{};
     // Scenario-created checkpoints do not carry diagnostic prefix state.
     // Captured execution checkpoints already include this exact sample and
@@ -410,10 +446,8 @@ fn executeStep(
     transition_index.* += 1;
     const selected_transition = selected orelse return error.ChoiceSourceSelectedDisabledAlternative;
     try scheduler.verifyStillEnabled(Scenario, world, allocator, enabled.items.items, selected_transition);
-    var events = event.Sink{};
-    defer events.deinit(allocator);
-    var transition_outcome: outcome.TransitionOutcome = try Scenario.execute(world, selected_transition, &events, allocator);
-    try transition_outcome.validate();
+    // Preserve the attempted transition before running it. A failed step
+    // can have the same choice ID and error with a different payload.
     try result.addTransition(.{
         .index = transition_index.*,
         .id = selected_transition.id,
@@ -424,6 +458,15 @@ fn executeStep(
         .parameter = selected_transition.parameter,
         .payload_digest = selected_transition.payloadDigest(),
     });
+    var events = event.Sink{};
+    defer events.deinit(allocator);
+    var transition_outcome: outcome.TransitionOutcome = Scenario.execute(world, selected_transition, &events, allocator) catch |err| {
+        // Keep failure evidence local to the interrupted trace. Publishing
+        // the partial step to observers would change the live event stream.
+        try recordStepEvents(result, transition_index.*, &events, null, null);
+        return err;
+    };
+    try transition_outcome.validate();
     var has_explicit_fault_lifecycle = false;
     for (events.events.items) |emitted| {
         const phase: ?trace.FaultPhase = switch (emitted.kind) {
@@ -449,21 +492,7 @@ fn executeStep(
             .phase = selected_transition.fault_phase orelse .pulse,
         });
     }
-    for (events.events.items, 0..) |emitted, ordinal| {
-        const record: trace.EventRecord = .{
-            .index = transition_index.*,
-            .ordinal = @intCast(ordinal),
-            .id = emitted.id,
-            .name = emitted.name,
-            .kind = emitted.kind,
-            .actor_id = emitted.actor_id,
-            .resource_id = emitted.resource_id,
-            .payload_digest = emitted.payload_digest,
-        };
-        try result.addEvent(record);
-        if (observer) |live| live.publish(record);
-        if (recorder) |flight| try flight.recordEvent(transition_index.*, @intCast(ordinal), emitted);
-    }
+    try recordStepEvents(result, transition_index.*, &events, observer, recorder);
     last_digest.* = try recordObservation(Scenario, allocator, world, result, transition_index.*);
     const prior_failure_count = tracker.failureCount();
     try evaluateProperties(Scenario, allocator, world, result, tracker, transition_index.*);
@@ -515,6 +544,30 @@ fn executeStep(
     return .executed;
 }
 
+fn recordStepEvents(
+    result: *trace.Trace,
+    index: u64,
+    events: *const event.Sink,
+    observer: ?event_stream.Observer,
+    recorder: ?*flight_recorder.Recorder,
+) !void {
+    for (events.events.items, 0..) |emitted, ordinal| {
+        const record: trace.EventRecord = .{
+            .index = index,
+            .ordinal = @intCast(ordinal),
+            .id = emitted.id,
+            .name = emitted.name,
+            .kind = emitted.kind,
+            .actor_id = emitted.actor_id,
+            .resource_id = emitted.resource_id,
+            .payload_digest = emitted.payload_digest,
+        };
+        try result.addEvent(record);
+        if (observer) |live| live.publish(record);
+        if (recorder) |flight| try flight.recordEvent(index, @intCast(ordinal), emitted);
+    }
+}
+
 fn recordHealth(comptime Scenario: type, world: *Scenario.World, transition_index: u64, recorder: *health.Recorder) void {
     const phase: health.Phase = if (comptime @hasDecl(Scenario, "validationPhase"))
         Scenario.validationPhase(world)
@@ -554,9 +607,16 @@ fn initTrace(comptime Scenario: type, allocator: std.mem.Allocator, config: Conf
     });
 }
 
-fn initWorld(comptime Scenario: type, allocator: std.mem.Allocator, context: ?*anyopaque) !Scenario.World {
-    if (comptime @hasDecl(Scenario, "initWithContext")) return Scenario.initWithContext(allocator, context);
-    if (context != null) return error.ScenarioDoesNotAcceptContext;
+fn initWorld(comptime Scenario: type, allocator: std.mem.Allocator, config: Config) !Scenario.World {
+    // Reconstruct seeded world parameters (e.g. virtual link latency) from
+    // the artifact itself. Never pass behavior through a diagnostic context.
+    if (comptime @hasDecl(Scenario, "initWithSeed")) {
+        if (config.scenario_context == null) {
+            if (config.seed) |seed| return Scenario.initWithSeed(allocator, seed);
+        }
+    }
+    if (comptime @hasDecl(Scenario, "initWithContext")) return Scenario.initWithContext(allocator, config.scenario_context);
+    if (config.scenario_context != null) return error.ScenarioDoesNotAcceptContext;
     return Scenario.init(allocator);
 }
 
@@ -564,7 +624,9 @@ fn initTraceFromArtifact(allocator: std.mem.Allocator, artifact: *const trace.Tr
     return trace.Trace.init(allocator, artifact.header, artifact.config);
 }
 
-fn configFromTrace(artifact: *const trace.Trace) Config {
+/// Recover exactly the replayable configuration. Diagnostic sinks and
+/// borrowed scenario context always belong to the new run.
+pub fn configFromTrace(artifact: *const trace.Trace) Config {
     return .{
         .system = artifact.header.system,
         .seed = artifact.config.seed,

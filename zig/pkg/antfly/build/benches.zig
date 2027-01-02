@@ -28,6 +28,7 @@ const AntflyRootImports = @import("../../../build_support/antfly/imports.zig").A
 pub const AddBenchmarksOptions = struct {
     quepaxa: *std.Build.Module,
     vopr: *std.Build.Module,
+    consensus_vopr_options: *std.Build.Step.Options,
     api_bench_standalone: bool,
     optimize: std.lang.Optimize,
     strip: bool,
@@ -42,6 +43,7 @@ pub const AddBenchmarksOptions = struct {
 };
 pub const AddBenchmarksResult = struct {
     recall_ci_test_step: *std.Build.Step,
+    quepaxa_vopr_test_step: *std.Build.Step,
 };
 
 fn addQuePaxaReplica(b: *std.Build, options: AddBenchmarksOptions, voter_count: usize, name: []const u8) *std.Build.Step.Compile {
@@ -116,10 +118,28 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     shard_comparison.addImport("quepaxa", quepaxa_mod);
     shard_comparison.addImport("raft_engine", raft_engine_mod);
     shard_comparison.addImport("vopr", options.vopr);
+    shard_comparison.addOptions("consensus_vopr_options", options.consensus_vopr_options);
     const shard_comparison_tests = b.addTest(.{
         .root_module = shard_comparison,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    // Reuse the same executable. The aggregate runs only the safety cases,
+    // without the benchmark's timed workload or its report on stdout.
+    const protocol_vopr = b.addRunArtifact(shard_comparison_tests);
+    protocol_vopr.addArgs(&.{
+        "--require-no-skips",
+        "--test-filter",
+        "timed independent proposer agreement replays every seed",
+        "--test-filter",
+        "competing proposals replay exactly under arbitrary VOPR packet order",
+        "--test-filter",
+        "survivors recover a fast decision after the proposer crashes before announcing it",
+        "--test-filter",
+        "ordered prefixes and request deduplication replay across minority loss",
+    });
+    const quepaxa_vopr_test_step = b.step("quepaxa-vopr-test", "Replay QuePaxa proposer races and ordered three- and five-voter recovery");
+    quepaxa_vopr_test_step.dependOn(&protocol_vopr.step);
+
     const run_shard_comparison = b.addRunArtifact(shard_comparison_tests);
     run_shard_comparison.stdio = .inherit;
     run_shard_comparison.step.dependOn(&quepaxa_tests.step);
@@ -1237,6 +1257,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
 
     return .{
         .recall_ci_test_step = recall_ci_test_step,
+        .quepaxa_vopr_test_step = quepaxa_vopr_test_step,
     };
 }
 

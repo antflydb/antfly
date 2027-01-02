@@ -442,13 +442,24 @@ pub const Trace = struct {
     ) !bool {
         try self.validate();
         try other.validate();
+        return self.sameRecords(other, allocator, true);
+    }
 
+    /// Compare the captured prefixes of two interrupted executions. The
+    /// runner can fail during final validation after emitting its summary.
+    /// Compare that record too, without admitting partial traces for replay.
+    pub fn interruptedEqual(self: *const Trace, other: *const Trace, allocator: std.mem.Allocator) !bool {
+        return self.sameRecords(other, allocator, false);
+    }
+
+    fn sameRecords(self: *const Trace, other: *const Trace, allocator: std.mem.Allocator, comptime diagnostics: bool) !bool {
         var expected_line: std.ArrayListUnmanaged(u8) = .empty;
         defer expected_line.deinit(allocator);
         var actual_line: std.ArrayListUnmanaged(u8) = .empty;
         defer actual_line.deinit(allocator);
 
         if (!try canonicalLineEqual(
+            diagnostics,
             allocator,
             &expected_line,
             &actual_line,
@@ -472,6 +483,7 @@ pub const Trace = struct {
             },
         )) return false;
         if (!try canonicalLineEqual(
+            diagnostics,
             allocator,
             &expected_line,
             &actual_line,
@@ -497,35 +509,37 @@ pub const Trace = struct {
             },
         )) return false;
 
-        if (!canonicalLengthEqual("choice", self.choices.items.len, other.choices.items.len)) return false;
+        if (!canonicalLengthEqual(diagnostics, "choice", self.choices.items.len, other.choices.items.len)) return false;
         for (self.choices.items, other.choices.items, 0..) |expected, actual, index|
-            if (!try canonicalLineEqual(allocator, &expected_line, &actual_line, "choice", index, ChoiceWire.from(expected), ChoiceWire.from(actual))) return false;
+            if (!try canonicalLineEqual(diagnostics, allocator, &expected_line, &actual_line, "choice", index, ChoiceWire.from(expected), ChoiceWire.from(actual))) return false;
 
-        if (!canonicalLengthEqual("transition", self.transitions.items.len, other.transitions.items.len)) return false;
+        if (!canonicalLengthEqual(diagnostics, "transition", self.transitions.items.len, other.transitions.items.len)) return false;
         for (self.transitions.items, other.transitions.items, 0..) |expected, actual, index|
-            if (!try canonicalLineEqual(allocator, &expected_line, &actual_line, "transition", index, TransitionWire.from(expected), TransitionWire.from(actual))) return false;
+            if (!try canonicalLineEqual(diagnostics, allocator, &expected_line, &actual_line, "transition", index, TransitionWire.from(expected), TransitionWire.from(actual))) return false;
 
-        if (!canonicalLengthEqual("fault", self.faults.items.len, other.faults.items.len)) return false;
+        if (!canonicalLengthEqual(diagnostics, "fault", self.faults.items.len, other.faults.items.len)) return false;
         for (self.faults.items, other.faults.items, 0..) |expected, actual, index|
-            if (!try canonicalLineEqual(allocator, &expected_line, &actual_line, "fault", index, FaultWire.from(expected), FaultWire.from(actual))) return false;
+            if (!try canonicalLineEqual(diagnostics, allocator, &expected_line, &actual_line, "fault", index, FaultWire.from(expected), FaultWire.from(actual))) return false;
 
-        if (!canonicalLengthEqual("event", self.events.items.len, other.events.items.len)) return false;
+        if (!canonicalLengthEqual(diagnostics, "event", self.events.items.len, other.events.items.len)) return false;
         for (self.events.items, other.events.items, 0..) |expected, actual, index|
-            if (!try canonicalLineEqual(allocator, &expected_line, &actual_line, "event", index, EventWire.from(expected), EventWire.from(actual))) return false;
+            if (!try canonicalLineEqual(diagnostics, allocator, &expected_line, &actual_line, "event", index, EventWire.from(expected), EventWire.from(actual))) return false;
 
-        if (!canonicalLengthEqual("observation", self.observations.items.len, other.observations.items.len)) return false;
+        if (!canonicalLengthEqual(diagnostics, "observation", self.observations.items.len, other.observations.items.len)) return false;
         for (self.observations.items, other.observations.items, 0..) |expected, actual, index|
-            if (!try canonicalLineEqual(allocator, &expected_line, &actual_line, "observation", index, ObservationWire.from(expected), ObservationWire.from(actual))) return false;
+            if (!try canonicalLineEqual(diagnostics, allocator, &expected_line, &actual_line, "observation", index, ObservationWire.from(expected), ObservationWire.from(actual))) return false;
 
-        if (!canonicalLengthEqual("property", self.properties.items.len, other.properties.items.len)) return false;
+        if (!canonicalLengthEqual(diagnostics, "property", self.properties.items.len, other.properties.items.len)) return false;
         for (self.properties.items, other.properties.items, 0..) |expected, actual, index|
-            if (!try canonicalLineEqual(allocator, &expected_line, &actual_line, "property", index, PropertyWire.from(expected), PropertyWire.from(actual))) return false;
+            if (!try canonicalLineEqual(diagnostics, allocator, &expected_line, &actual_line, "property", index, PropertyWire.from(expected), PropertyWire.from(actual))) return false;
 
-        if (!canonicalLengthEqual("failure", self.failures.items.len, other.failures.items.len)) return false;
+        if (!canonicalLengthEqual(diagnostics, "failure", self.failures.items.len, other.failures.items.len)) return false;
         for (self.failures.items, other.failures.items, 0..) |expected, actual, index|
-            if (!try canonicalLineEqual(allocator, &expected_line, &actual_line, "failure", index, FailureWire.from(expected), FailureWire.from(actual))) return false;
+            if (!try canonicalLineEqual(diagnostics, allocator, &expected_line, &actual_line, "failure", index, FailureWire.from(expected), FailureWire.from(actual))) return false;
 
+        if (self.summary == null or other.summary == null) return self.summary == null and other.summary == null;
         return try canonicalLineEqual(
+            diagnostics,
             allocator,
             &expected_line,
             &actual_line,
@@ -666,8 +680,9 @@ fn appendJsonLine(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)
     try out.append(allocator, '\n');
 }
 
-fn canonicalLengthEqual(section: []const u8, expected: usize, actual: usize) bool {
+fn canonicalLengthEqual(comptime diagnostics: bool, section: []const u8, expected: usize, actual: usize) bool {
     if (expected == actual) return true;
+    if (!diagnostics) return false;
     std.log.err("exact replay canonical {s} count diverged expected={d} actual={d}", .{
         section,
         expected,
@@ -677,6 +692,7 @@ fn canonicalLengthEqual(section: []const u8, expected: usize, actual: usize) boo
 }
 
 fn canonicalLineEqual(
+    comptime diagnostics: bool,
     allocator: std.mem.Allocator,
     expected_line: *std.ArrayListUnmanaged(u8),
     actual_line: *std.ArrayListUnmanaged(u8),
@@ -686,6 +702,7 @@ fn canonicalLineEqual(
     actual: @TypeOf(expected),
 ) !bool {
     if (canonicalValueEqual(expected, actual)) return true;
+    if (!diagnostics) return false;
 
     expected_line.clearRetainingCapacity();
     actual_line.clearRetainingCapacity();

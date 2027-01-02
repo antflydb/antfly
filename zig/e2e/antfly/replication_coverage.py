@@ -66,6 +66,13 @@ def assert_catalog_outcome(response, expected):
         assert response.status_code == 503, response.status_code
         assert response.text.strip() == expected, response.text
         assert "X-Antfly-Raft-Mutation-Outcome" not in response.headers
+    elif expected == "ddl_decoder_unavailable":
+        assert response.status_code == 503, response.status_code
+        result = response.json()
+        assert result["code"] == "53300" and result["retryable"] is True
+        assert result["transaction_status"] == "idle"
+        assert "No schema change was admitted." in result["message"]
+        assert result.get("catalog_receipt") is None
     elif expected == "unknown-v1":
         assert response.status_code == 409, response.text
         assert response.headers.get("X-Antfly-Raft-Mutation-Outcome") == expected
@@ -83,9 +90,34 @@ def assert_catalog_outcome(response, expected):
         assert result["code"] == expected and result["retryable"] is False, result
     else:
         raise ValueError("Unknown catalog outcome")
-    record = getattr(response, "_record_catalog_outcome", None)
+    _record_gateway_outcome(response, expected)
+
+
+def _record_gateway_outcome(response, outcome):
+    record = getattr(response, "_record_gateway_outcome", None)
     if record is not None:
-        record(expected)
+        record(outcome)
+
+
+def assert_stateless_commit_outcome(response, *, conflict):
+    """A lost status reply cannot prove that a conflicting write aborted."""
+    if conflict is None:
+        assert response.status_code == 500, response.status_code
+        assert response.text == (
+            "transaction outcome is unknown; do not retry this stateless request "
+            "because it may already have committed; use a transaction session "
+            "for retryable commits"
+        )
+        _record_gateway_outcome(response, "stateless_outcome_unknown")
+    else:
+        assert response.status_code == 409, response.status_code
+        result = response.json()
+        assert result["status"] == "aborted"
+        detail = result["conflict"]
+        assert (detail["table"], detail["key"]) == conflict
+        assert detail["kind"] == "version_conflict"
+        assert detail["participant"]["phase"] == "prepare"
+        _record_gateway_outcome(response, "stateless_aborted")
 
 
 class Coverage:
@@ -358,8 +390,8 @@ class Recorder:
                     response._record_replication_rejection = lambda: rejections.add(
                         (role, operation, status)
                     )
-                if operation and status in (409, 503):
-                    response._record_catalog_outcome = lambda outcome: outcomes.add(
+                if operation and status in (409, 500, 503):
+                    response._record_gateway_outcome = lambda outcome: outcomes.add(
                         (role, operation, status, outcome)
                     )
             return response

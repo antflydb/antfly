@@ -91,6 +91,15 @@ _INTEGRITY = "test_relational_integrity_recovery.py::"
 MANAGED_ENROLLMENT = "test_managed_enrollment.py::test_managed_enrollment_publishes_after_pgwire_client_disconnect"
 _MANAGED_HANDOFF = MANAGED_ENROLLMENT + "[relational-handoff-{engine}]"
 _ABORT_REPLY = _DISCOVERY + "test_dag_abort_recovers_lost_metadata_reply"
+_LABEL_REPLY = (
+    _DISCOVERY
+    + "test_schema_label_recovers_lost_reply_on_cold_metadata_quorum[label_reply-{engine}]"
+)
+_LABEL_REFUSAL = _DISCOVERY + "test_label_decoder_refusal_requires_owner_proof"
+_OCC_ABORT = (
+    "test_transactions.py::test_replicated_stale_occ_recovers_lost_abort_and_status"
+)
+_COMMIT = "POST /db/v1/transactions/commit"
 _COHORT_REPLY = (
     _DISCOVERY + "test_backup_observes_admitted_cohort_after_reply_and_read_loss"
 )
@@ -100,6 +109,23 @@ _BATCH = f"POST {_TABLE}/batch"
 # A setup request can use the same route as the failed mutation. Require
 # the outcome the test explicitly asserted on its own gateway response.
 GATEWAY_OUTCOMES = {
+    _LABEL_REPLY: ("POST /db/v1/sql", 409, "ddl_outcome_unknown"),
+    _LABEL_REFUSAL + "[denied-{engine}]": (
+        "POST /db/v1/sql",
+        503,
+        "ddl_decoder_unavailable",
+    ),
+    _LABEL_REFUSAL + "[unproven-{engine}]": (
+        "POST /db/v1/sql",
+        409,
+        "ddl_outcome_unknown",
+    ),
+    _OCC_ABORT + "[lost-abort-status-{engine}]": (_COMMIT, 409, "stateless_aborted"),
+    _OCC_ABORT + "[lost-abort-all-status-{engine}]": (
+        _COMMIT,
+        500,
+        "stateless_outcome_unknown",
+    ),
     _GROUPED_GRAPH: (f"PUT {_ENRICHMENT}", 409, "artifact_producer_in_use"),
     _STORE_ROOT: (_ENROLLMENT_STATUS, 503, "MetadataMutationOutcomeUnknown"),
     _CREATE_REPLY + "[create_unconfirmed-{engine}]": (
@@ -240,6 +266,7 @@ RECOVERY_ROLES = {
             "connected_subscription_recovers_with_credential_issuer",
             "connected_subscription_resumes_after_cold_majorities",
             "disabled_subscription_survives_cold_majorities",
+            "sql_security_labels_survive_cold_majority",
         )
     },
     **{
@@ -295,6 +322,9 @@ RECOVERY_ROLES = {
         for case in _RECOVERY_CASES
         if case.startswith("test_sql_boot_enrollment.py::")
     },
+    "test_scaling.py::test_vopr_topology_survives_cold_quorums[{engine}]": {
+        "data": (_BATCH, _READ_DOCUMENT, f"POST {_TABLE}/query"),
+    },
     "test_joins.py::test_replicated_joins_preserve_multiplicity_after_cold_quorum[{engine}]": {
         "data": (_BATCH, f"POST {_TABLE}/query", _READ_DOCUMENT),
     },
@@ -325,6 +355,10 @@ RECOVERY_ROLES = {
             "test_statement_merge.py::test_statement_merge_survives_cold_quorums[split-receiver-{engine}]",
             "test_statement_merge.py::test_statement_merge_survives_cold_quorums[split-donor-lost-ack-{engine}]",
         )
+    },
+    **{
+        _OCC_ABORT + f"[{mode}-{{engine}}]": {"data": (_BATCH, _COMMIT, _READ_DOCUMENT)}
+        for mode in ("lost-abort-status", "lost-abort-all-status")
     },
     "test_online_merge_recovery.py::test_pending_coordinator_begin_confirms_original_batch"
     "[pending_coordinator-{engine}]": {"data": (_BATCH, _READ_DOCUMENT)},
@@ -380,6 +414,9 @@ RECOVERY_ROLES = {
     },
     _CREATE_REPLY + "[create_unconfirmed-{engine}]": {"data": (f"GET {_TABLE}",)},
     _SCHEMA_REPLY: {"data": (f"GET {_TABLE}",)},
+    _LABEL_REPLY: {"data": ("POST /db/v1/sql", "POST /db/v1/sql/operations/status")},
+    _LABEL_REFUSAL + "[denied-{engine}]": {"data": ("POST /db/v1/sql",)},
+    _LABEL_REFUSAL + "[unproven-{engine}]": {"data": ("POST /db/v1/sql",)},
     _DROP_REPLY: {"data": (f"POST {_TABLE}", f"GET {_TABLE}")},
     _MANAGED_HANDOFF: {
         "metadata": (

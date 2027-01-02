@@ -14,6 +14,8 @@
 // limitations under the License.
 
 //! Apache physical engine and public C API, compiled once for native consumers.
+// Only the VOPR archive variant imports the driver's hidden clock.
+pub const vopr_scheduler_clock = @hasDecl(@import("capi_build_options"), "vopr_scheduler_clock") and @import("capi_build_options").vopr_scheduler_clock;
 pub const antfly_tables = @import("antfly_runtime_tables").native;
 pub const antfly_sources = @import("source_owner_storage.zig");
 pub const runtime_impl = @import("capi_embedded_root.zig");

@@ -1018,16 +1018,19 @@ pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: loc
         .intent_conflict => return error.IntentConflict,
         .version_conflict => return if (frozen) error.TimelineVersionConflict else error.InvalidTimelineRecord,
         .topology_busy => return error.TimelineTopologyBusy,
+        .history_full => return if (canRejectHistory(rows.?)) error.TimelineHistoryFull else error.InvalidTimelineRecord,
         else => return error.InvalidTimelineRecord,
     };
     return Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, order) catch |err| {
-        // Only a frozen precondition failure can consume the position
-        // without its postimages. Never classify a storage failure or
-        // an unknown outcome as a failed condition.
+        // History admission runs inside the primary transaction. Its
+        // bounded consumer floor cannot move until later ordered controls
+        // apply. Record the no-effect decision before reporting pressure.
+        // Never convert a disk failure or an unknown commit into a refusal.
         const rejected: visibility.Rejection = switch (err) {
             error.IntentConflict => .intent_conflict,
             error.StalePreparedTimelineVote => if (frozen) .version_conflict else return err,
             error.TimelineTopologyBusy => .topology_busy,
+            error.HistoryFull => if (canRejectHistory(rows.?)) .history_full else return err,
             else => return err,
         };
         try db.recordTimelineRejectionWithAdmission(receipt, lineage, rejected, order);
@@ -1035,9 +1038,16 @@ pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: loc
             .version_conflict => error.TimelineVersionConflict,
             .intent_conflict => error.IntentConflict,
             .topology_busy => error.TimelineTopologyBusy,
+            .history_full => error.TimelineHistoryFull,
             else => unreachable,
         };
     };
+}
+
+// Only standalone effects of ordinary rows qualify. Participant decisions,
+// frozen postimages and internal writes have their own outcome contracts.
+pub fn canRejectHistory(rows: Request) bool {
+    return rows.source_producer == .ordinary and rows.hasOnlyOrdinaryDocumentEffects();
 }
 
 /// Replicated logical identity only. Each follower resolves its own
@@ -1606,7 +1616,7 @@ pub const Owned = struct {
     seal_body: ?[]u8 = null,
     // A validated control can lose its admission epoch while queued in Raft.
     // Only deterministic fence decisions may advance the no-effect checkpoint.
-    control_rejection: ?(error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged, ArtifactCatalogEpochChanged, ArtifactCatalogScopeChanged, InvalidArtifactCatalogCommand } || @import("../api/dag_errors.zig").Error || visibility.Rejection.PolicyRejection || sql_locks.Rejection || error{UniqueConstraintViolation}) = null,
+    control_rejection: ?(error{ HistoryFull, IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged, ArtifactCatalogEpochChanged, ArtifactCatalogScopeChanged, InvalidArtifactCatalogCommand } || @import("../api/dag_errors.zig").Error || visibility.Rejection.PolicyRejection || sql_locks.Rejection || error{UniqueConstraintViolation}) = null,
     topology_body: ?[]u8 = null,
     owner_control_body: ?[]u8 = null,
     permits_history_drain: bool = false,
@@ -4313,6 +4323,7 @@ pub fn checkOrderedEnvelope() !void {
     try checkOrderedOwnerControl(a, target);
     try checkMergeCopy(a, target);
     try checkOrderedRows(a, target);
+    try checkHistoryRefusal(target);
 }
 
 fn checkMergeCheckpoints(temp: std.mem.Allocator, target: Target, prior: visibility.Progress, bounds: [32]u8, context: MergeCopy.types.MergeReplicationContext) !void {
@@ -4550,6 +4561,71 @@ fn checkGraphReservation(a: std.mem.Allocator, target: Target, ordinary: []const
     const wrapped = try std.mem.concat(a, u8, &.{ bytes[0..offset], bytes, "}" });
     defer a.free(wrapped);
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, wrapped));
+}
+
+fn checkHistoryRefusal(target: Target) !void {
+    const Receipt = local.storage_db_apply_receipts.OrderedApplyReceipt;
+    const Ordered = local.storage_db_types.mutation_admission.Ordered;
+    const Owner = struct {
+        order: Ordered,
+        attempts: usize = 0,
+        failure: anyerror = error.HistoryFull,
+        fail_marker: bool = false,
+        bytes: [17]u8 = @splat(0),
+        size: usize = 0,
+
+        pub fn statementBinding(_: *const @This()) visibility.Binding {
+            return .{ .root = 1, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } };
+        }
+        pub fn get(self: *@This(), key: []const u8) ![]const u8 {
+            try std.testing.expectEqualSlices(u8, &visibility.rejection_key, key);
+            if (self.size == 0) return error.NotFound;
+            return self.bytes[0..self.size];
+        }
+        pub fn timelineRejection(self: *@This(), position: Receipt, _: [16]u8) !?visibility.Rejection {
+            return visibility.rejection(self, position);
+        }
+        pub fn recordTimelineRejectionWithAdmission(self: *@This(), position: Receipt, _: [16]u8, reason: visibility.Rejection, order: Ordered) !void {
+            try std.testing.expectEqualDeep(self.order, order);
+            try std.testing.expectEqual(visibility.Rejection.history_full, reason);
+            try std.testing.expectEqual(0, self.size);
+            if (self.fail_marker) return error.NoSpaceLeft;
+            self.size = reason.encode(position, &self.bytes).len;
+        }
+        pub fn applyOrderedTimelineMutationWithAdmission(self: *@This(), _: Request, _: Receipt, _: visibility.RowClock, _: bool, order: Ordered) anyerror!?[16]u8 {
+            try std.testing.expectEqualDeep(self.order, order);
+            self.attempts += 1;
+            return self.failure;
+        }
+        pub fn applyOrderedTimelineCloseWithAdmission(_: *@This(), _: Receipt, _: anytype, _: anytype, _: Ordered) !void {
+            return error.InvalidTimelineRecord;
+        }
+    };
+    const fence = target.fence;
+    const receipt: Receipt = .{ .index = 38, .term = 1 };
+    const stamp = try Stamp.encode(fence, .{ .rows = .{ .lineage = fence.statement_timeline.?.lineage, .physical = 93 } });
+    const rows: Request = .{ .source_producer = .ordinary, .deletes = &.{"doc"} };
+    for ([_]Ordered{ .{}, .{ .worker = true, .client = .{ .key = @splat(2), .digest = @splat(3) } } }) |order| {
+        var owner: Owner = .{ .order = order, .fail_marker = true };
+        try std.testing.expectError(error.NoSpaceLeft, applyMutationWithAdmission(&owner, fence, receipt, &stamp, rows, false, order));
+        try std.testing.expectEqual(0, owner.size);
+        owner.fail_marker = false;
+        try std.testing.expectError(error.TimelineHistoryFull, applyMutationWithAdmission(&owner, fence, receipt, &stamp, rows, false, order));
+        // The consumer may have drained before delivery of the reply.
+        // Replay the marker instead of evaluating the row again.
+        owner.failure = error.UnexpectedReplay;
+        try std.testing.expectError(error.TimelineHistoryFull, applyMutationWithAdmission(&owner, fence, receipt, &stamp, rows, false, order));
+        try std.testing.expectEqual(2, owner.attempts);
+    }
+    var owner: Owner = .{ .order = .{} };
+    var control = rows;
+    control.activate_range_tracking = true;
+    try std.testing.expectError(error.HistoryFull, applyMutation(&owner, fence, receipt, &stamp, control, false));
+    for ([_]anyerror{ error.NoSpaceLeft, error.DiskQuota, error.RaftApplyWriterUnavailable, error.DurabilityOutcomeUnknown }) |failure| {
+        owner.failure = failure;
+        try std.testing.expectError(failure, applyMutation(&owner, fence, receipt, &stamp, rows, false));
+    }
+    try std.testing.expectEqual(0, owner.size);
 }
 
 fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {

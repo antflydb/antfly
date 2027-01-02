@@ -1698,15 +1698,14 @@ pub const Fixture = struct {
             self.backend_runtime_owners_started += 1;
             self.data_roots[index] = try std.fmt.allocPrint(
                 alloc,
-                ".zig-cache/tmp/{s}/production-data-{d}",
+                if (mode == .public_scenario) ".zig-cache/tmp/{s}/public-device-{d}/replica" else ".zig-cache/tmp/{s}/production-data-{d}",
                 .{ self.metadata.?.tmp.sub_path, index + 1 },
             );
             self.data_root_count += 1;
-            self.data_catalogs[index] = try std.fmt.allocPrint(
-                alloc,
-                ".zig-cache/tmp/{s}/production-data-{d}.catalog",
-                .{ self.metadata.?.tmp.sub_path, index + 1 },
-            );
+            // A public voter owns the WALs, LSM, local catalog and pending
+            // atomic renames on a single independently crashable volume.
+            if (mode == .public_scenario) try std.Io.Dir.cwd().createDirPath(self.sim.io(), std.fs.path.dirname(self.data_roots[index]).?);
+            self.data_catalogs[index] = try std.fmt.allocPrint(alloc, "{s}.catalog", .{self.data_roots[index]});
             self.data_catalog_count += 1;
             self.capacity_sources[index] = .{
                 .sim = self.sim,
@@ -3245,8 +3244,18 @@ pub const Fixture = struct {
     }
 
     pub fn restartPublicScenarioDataServer(self: *Fixture, index: usize) !void {
+        return self.restartPublicReplica(index, .process);
+    }
+
+    pub fn restartPublicReplica(self: *Fixture, index: usize, failure: enum { process, storage }) !void {
         try self.stopDataServerForRestart(index);
         errdefer self.data_server_paused[index] = false;
+        if (failure == .storage) {
+            const root = self.data_roots[index];
+            if (try self.sim.storageBytesUnderPrefix(root) == 0) return error.EmptyModeledStorage;
+            try self.sim.crashStorageUnderPrefix(std.fs.path.dirname(root).?);
+            if (try self.sim.storageBytesUnderPrefix(root) == 0) return error.NoDurableReplicaBytes;
+        }
         try self.restartDataServerFor(index, .public_scenario);
         // This scenario starts a new verification client after the process
         // fault. Invalidate pooled sockets to the retired listener even if

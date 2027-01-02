@@ -215,7 +215,7 @@ const Slot = struct {
 };
 const QuePaxa = struct {
     alloc: std.mem.Allocator,
-    rng: std.Random.DefaultPrng,
+    entropy: vopr.vopr_io.VoprIo,
     slots: [count][3]Slot = @splat(@splat(.{})),
     pending: std.ArrayList(Packet) = .empty,
     started_at: [count]u64 = undefined,
@@ -224,10 +224,11 @@ const QuePaxa = struct {
     // contender must independently derive its decision from quorum replies.
     independent: bool = false,
 
-    fn init(a: std.mem.Allocator, seed: u64) QuePaxa {
-        return .{ .alloc = a, .rng = .init(seed) };
+    fn init(a: std.mem.Allocator, seed: u64) !QuePaxa {
+        return .{ .alloc = a, .entropy = try .init(.{ .required = .of(&.{.deterministic_entropy}), .seed = seed }) };
     }
     fn deinit(self: *QuePaxa) void {
+        self.entropy.deinit();
         self.pending.deinit(self.alloc);
     }
     fn send(self: *QuePaxa, links: *Links, now: u64, slot: usize, from: usize, to: usize, message: QMessage) !void {
@@ -236,7 +237,7 @@ const QuePaxa = struct {
     }
     fn broadcast(self: *QuePaxa, links: *Links, now: u64, slot: usize, from: usize) !void {
         for (0..3) |to| {
-            const req = try self.slots[slot][from].proposer.?.request(to, self.rng.random());
+            const req = try self.slots[slot][from].proposer.?.request(to, self.entropy.randomSource());
             try self.send(links, now, slot, from, to, .{ .record = req });
         }
     }
@@ -304,7 +305,7 @@ fn run(a: std.mem.Allocator, comptime protocol: Protocol, fault: Fault, seed: u6
     defer clock.deinit();
     var links = Links{ .fault = fault, .seed = seed };
     var work = Workload{};
-    var group = if (protocol == .quepaxa) QuePaxa.init(a, seed) else try Raft.init(a, seed, protocol == .raft_short);
+    var group = if (protocol == .quepaxa) try QuePaxa.init(a, seed) else try Raft.init(a, seed, protocol == .raft_short);
     defer group.deinit();
     while (clock.globalNow() < 30 * std.time.ns_per_s) {
         const now = clock.globalNow() / std.time.ns_per_ms;
@@ -317,34 +318,68 @@ fn run(a: std.mem.Allocator, comptime protocol: Protocol, fault: Fault, seed: u6
     return .{ .latencies = work.latencies, .longest_gap = work.longest_gap, .messages = links.sent };
 }
 
-fn agreementProbe(a: std.mem.Allocator, seed: u64) !void {
-    var group = QuePaxa.init(a, seed);
-    defer group.deinit();
-    group.independent = true;
-    var links = Links{ .fault = .healthy, .seed = seed };
-    // Three competing values, no decision broadcast. Vary proposer start
-    // order relative to the preferred proposer's fast path across seeds.
-    for (0..500) |now| {
-        for (0..3) |node| {
-            const start = (seed >> @intCast(2 * node)) % 6;
-            if (now != start) continue;
-            group.slots[0][node].proposer = try .init(slotId(0), @intCast(node), @intCast(node + 1), &group.slots[0][node].stable);
-            try group.broadcast(&links, now, 0, node);
-        }
-        try group.drain(&links, now);
-        const first = group.slots[0][0].learned orelse continue;
-        if (first < 1 or first > 3) return error.UnsubmittedValue;
-        for (group.slots[0]) |slot| {
-            const value = slot.learned orelse break;
-            if (value != first) return error.ConflictingDecision;
-        } else return;
+// Each virtual millisecond is a replayable step. The original seed
+// determines proposer start times and endpoint-specific link jitter.
+const TimedAgreement = struct {
+    pub const name: []const u8 = "quepaxa-timed-proposers";
+    pub const version: u32 = 1;
+    pub const World = Agreement.World;
+    pub const properties = Agreement.properties;
+    pub const deinit = Agreement.deinit;
+    pub const evaluate = Agreement.evaluate;
+    pub const done = Agreement.done;
+
+    pub fn init(a: std.mem.Allocator) !World {
+        return initWithSeed(a, 0);
     }
-    return error.AgreementProbeStalled;
+
+    pub fn initWithSeed(a: std.mem.Allocator, seed: u64) !World {
+        var w = World{ .group = try QuePaxa.init(a, seed), .links = .{ .fault = .healthy, .seed = seed } };
+        w.group.independent = true;
+        return w;
+    }
+
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        try list.append(a, .{
+            .id = vopr.id.stable("transition", "quepaxa.tick"),
+            .name = "quepaxa.tick",
+            .kind = .scheduler,
+            .parameter = @intCast(w.now),
+        });
+    }
+
+    pub fn execute(w: *World, _: vopr.transition.Transition, _: *vopr.event.Sink, _: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        for (0..3) |node| {
+            const start = (w.links.seed >> @intCast(2 * node)) % 6;
+            if (w.now != start) continue;
+            const slot = &w.group.slots[0][node];
+            slot.proposer = try .init(slotId(0), @intCast(node), @intCast(node + 1), &slot.stable);
+            try w.group.broadcast(&w.links, w.now, 0, node);
+        }
+        try w.group.drain(&w.links, w.now);
+        w.now += 1;
+        return .applied();
+    }
+
+    pub fn observe(w: *World, obs: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try Agreement.observe(w, obs, a);
+        try obs.addNamed(a, "sent", @intCast(w.links.sent));
+        try obs.addNamed(a, "in_flight", @intCast(w.group.pending.items.len));
+    }
+};
+
+test "timed independent proposer agreement replays every seed" {
+    const single = @import("consensus_vopr_options").seed;
+    for (0..if (single != null) @as(usize, 1) else 256) |offset| {
+        const seed = single orelse @as(u64, offset);
+        errdefer std.debug.print("replay {s} with zig build quepaxa-vopr-test -Dconsensus-vopr-seed={d} -Dstrip=true -Dlocal-inference=false\n", .{ TimedAgreement.name, seed });
+        var trace = try vopr.replay.checkedSeed(TimedAgreement, std.testing.allocator, .{ .seed = seed, .transition_budget = 500 });
+        defer trace.deinit();
+    }
 }
 
-test "shard consensus fault schedules and independent proposer agreement" {
+test "shard consensus fault schedules" {
     const a = std.testing.allocator;
-    for (0..256) |seed| try agreementProbe(a, seed);
     const seeds = 16;
     std.debug.print("\nprotocol,fault,writes,p99_ms,max_commit_gap_ms,peer_messages_per_write\n", .{});
     inline for (comptime std.meta.tags(Protocol)) |protocol| {
@@ -374,10 +409,14 @@ const Agreement = struct {
         .named(.always, "quepaxa.valid_agreement"),
         .named(.reachable, "quepaxa.all_decided"),
     };
-    pub const World = struct { group: QuePaxa, links: Links };
+    pub const World = struct { group: QuePaxa, links: Links, now: u64 = 0 };
 
     pub fn init(a: std.mem.Allocator) !World {
-        var w = World{ .group = QuePaxa.init(a, 17), .links = .{ .fault = .healthy, .seed = 41 } };
+        return initWithSeed(a, 17);
+    }
+
+    pub fn initWithSeed(a: std.mem.Allocator, seed: u64) !World {
+        var w = World{ .group = try QuePaxa.init(a, seed), .links = .{ .fault = .healthy, .seed = seed } };
         errdefer w.group.deinit();
         w.group.independent = true;
         for (0..3) |node| {
@@ -439,46 +478,131 @@ const Agreement = struct {
 
 test "competing proposals replay exactly under arbitrary VOPR packet order" {
     const a = std.testing.allocator;
-    for (0..16) |seed| {
-        var choices = vopr.choice.Seeded.init(seed);
-        var trace = try vopr.runner.run(Agreement, a, choices.source(), .{ .seed = seed, .transition_budget = 1024 });
+    const single = @import("consensus_vopr_options").seed;
+    for (0..if (single != null) @as(usize, 1) else 16) |offset| {
+        const seed = single orelse @as(u64, offset);
+        errdefer std.debug.print("replay {s} with zig build quepaxa-vopr-test -Dconsensus-vopr-seed={d} -Dstrip=true -Dlocal-inference=false\n", .{ Agreement.name, seed });
+        var trace = try vopr.replay.checkedSeed(Agreement, a, .{ .seed = seed, .transition_budget = 1024 });
         defer trace.deinit();
         try std.testing.expect(trace.summary.?.transitions < 1024);
-        try std.testing.expectEqual(@as(u64, 0), trace.summary.?.property_failures);
-        try std.testing.expectEqual(@as(usize, 0), trace.failures.items.len);
-        var replay = try vopr.replay.exact(Agreement, a, &trace);
-        defer replay.deinit();
     }
 }
 
-test "survivors recover a fast decision after the proposer crashes before announcing it" {
-    var group = QuePaxa.init(std.testing.allocator, 19);
-    defer group.deinit();
-    group.independent = true;
-    var links = Links{ .fault = .healthy, .seed = 19 };
-    group.slots[0][0].proposer = try .init(slotId(0), 0, 17, &group.slots[0][0].stable);
-    try group.broadcast(&links, 0, 0, 0);
-    // Only one remote recorder has the proposal when the leader acknowledges.
-    for (0..20) |now| {
-        var i: usize = 0;
-        while (i < group.pending.items.len) {
-            const p = group.pending.items[i];
-            if (p.to == 2 or p.due > now) {
-                i += 1;
-                continue;
+// A client can receive an acknowledgement before either other voter
+// learns the decision. Persist exactly one remote copy, discard queued
+// packets and the proposer's volatile state, then require each survivor
+// to rediscover the value from records despite proposing a different one.
+const Unannounced = struct {
+    pub const name: []const u8 = "quepaxa-unannounced-decision";
+    pub const version: u32 = 1;
+    pub const World = Agreement.World;
+    pub const init = TimedAgreement.init;
+    pub const initWithSeed = TimedAgreement.initWithSeed;
+    pub const deinit = Agreement.deinit;
+    pub const properties = &[_]vopr.property.Declaration{
+        .named(.always, "quepaxa.acknowledgement_preserved"),
+        .named(.reachable, "quepaxa.both_survivors_decided"),
+    };
+    const acknowledged = 17;
+
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        if (w.now == 0) {
+            for (1..3) |peer| try list.append(a, .{
+                .id = vopr.id.derive("quepaxa.recorder", 1, peer),
+                .name = "quepaxa.record_and_acknowledge",
+                .kind = .scheduler,
+                .actor_id = peer + 1,
+                .parameter = @intCast(peer),
+            });
+        } else if (w.links.fault == .healthy) {
+            try list.append(a, .{
+                .id = vopr.id.stable("transition", "quepaxa.lose_proposer"),
+                .name = "quepaxa.lose_proposer",
+                .kind = .fault,
+                .actor_id = 1,
+            });
+        } else try TimedAgreement.enumerate(w, list, a);
+    }
+
+    pub fn execute(w: *World, choice: vopr.transition.Transition, _: *vopr.event.Sink, _: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        const slots = &w.group.slots[0];
+        if (w.now == 0) {
+            const peer: usize = @intCast(choice.parameter);
+            slots[0].proposer = try .init(slotId(0), 0, acknowledged, &slots[0].stable);
+            try w.group.broadcast(&w.links, 0, 0, 0);
+            while (w.now < 20 and slots[0].learned == null) : (w.now += 1) {
+                var i: usize = 0;
+                while (i < w.group.pending.items.len) {
+                    const p = w.group.pending.items[i];
+                    if ((p.to != 0 and p.to != peer) or p.due > w.now) {
+                        i += 1;
+                        continue;
+                    }
+                    try w.group.deliver(&w.links, w.now, w.group.pending.orderedRemove(i));
+                }
             }
-            try group.deliver(&links, now, group.pending.orderedRemove(i));
+            if (slots[0].learned != acknowledged or
+                slots[0].stable.recorder.current.value != acknowledged or
+                slots[peer].stable.recorder.current.value != acknowledged or
+                slots[3 - peer].stable.recorder.step != 0 or
+                slots[1].learned != null or slots[2].learned != null) return error.InvalidAcknowledgementCut;
+        } else if (w.links.fault == .healthy) {
+            w.group.pending.clearRetainingCapacity();
+            slots[0].proposer = null;
+            slots[0].learned = null;
+            w.links.fault = .crash;
+            w.now = fault_at;
+        } else {
+            for (1..3) |peer| {
+                const start = fault_at + ((w.links.seed >> @intCast(2 * (peer - 1))) & 3);
+                if (w.now != start) continue;
+                slots[peer].proposer = try .init(slotId(0), @intCast(peer), @intCast(peer), &slots[peer].stable);
+                try w.group.broadcast(&w.links, w.now, 0, peer);
+            }
+            try w.group.drain(&w.links, w.now);
+            w.now += 1;
+        }
+        return .applied();
+    }
+
+    pub fn observe(w: *World, obs: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try obs.addNamed(a, "time", @intCast(w.now));
+        try obs.addNamed(a, "sent", @intCast(w.links.sent));
+        try obs.addNamed(a, "in_flight", @intCast(w.group.pending.items.len));
+        inline for (w.group.slots[0], 0..) |slot, peer| {
+            const prefix = std.fmt.comptimePrint("recorder.{d}.", .{peer});
+            try obs.addNamed(a, prefix ++ "step", @intCast(slot.stable.recorder.step));
+            try obs.addNamed(a, prefix ++ "value", slot.stable.recorder.current.value);
+            try obs.addNamed(a, prefix ++ "learned", slot.learned orelse 0);
         }
     }
-    try std.testing.expectEqual(@as(?u24, 17), group.slots[0][0].learned);
-    group.pending.clearRetainingCapacity();
-    links.fault = .crash;
-    for (1..3) |node| {
-        group.slots[0][node].proposer = try .init(slotId(0), @intCast(node), @intCast(node), &group.slots[0][node].stable);
-        try group.broadcast(&links, fault_at, 0, node);
+
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        var valid = w.group.independent;
+        for (w.group.slots[0]) |slot| {
+            if (slot.learned) |v| valid = valid and v == acknowledged;
+        }
+        try sink.check(a, properties[0].id, valid);
+        try sink.check(a, properties[1].id, done(w));
     }
-    for (fault_at..fault_at + 500) |now| try group.drain(&links, now);
-    for (group.slots[0][1..]) |survivor| try std.testing.expectEqual(@as(?u24, 17), survivor.learned);
+
+    pub fn done(w: *World) bool {
+        const slots = &w.group.slots[0];
+        return w.links.fault == .crash and slots[1].learned == acknowledged and slots[2].learned == acknowledged;
+    }
+};
+
+test "survivors recover a fast decision after the proposer crashes before announcing it" {
+    const single = @import("consensus_vopr_options").seed;
+    var witnesses = [_]bool{ false, false };
+    for (0..if (single != null) @as(usize, 1) else 32) |offset| {
+        const seed = single orelse @as(u64, offset);
+        errdefer std.debug.print("replay {s} with zig build quepaxa-vopr-test -Dconsensus-vopr-seed={d} -Dstrip=true -Dlocal-inference=false\n", .{ Unannounced.name, seed });
+        var trace = try vopr.replay.checkedSeed(Unannounced, std.testing.allocator, .{ .seed = seed, .transition_budget = 502 });
+        defer trace.deinit();
+        witnesses[@intCast(trace.transitions.items[0].parameter - 1)] = true;
+    }
+    if (single == null) try std.testing.expect(witnesses[0] and witnesses[1]);
 }
 
 test {

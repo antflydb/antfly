@@ -26,6 +26,7 @@ from replication_coverage import (
     Recorder,
     assert_catalog_outcome,
     assert_distributed_rejection,
+    assert_stateless_commit_outcome,
 )
 
 DOCUMENT = "/db/v1/tables/{name}/documents/{key}"
@@ -384,12 +385,79 @@ def test_catalog_outcomes_require_matching_role_and_exact_result_for_each_fault(
             assert list(matrix.gateway_outcome_failures(routes, [case]))
 
 
+def test_stateless_commit_requires_the_precise_abort_or_unknown_response():
+    recorded = []
+    response = SimpleNamespace(
+        _record_gateway_outcome=recorded.append,
+        status_code=500,
+        text="internal error",
+    )
+    with pytest.raises(AssertionError):
+        assert_stateless_commit_outcome(response, conflict=None)
+    response.text = (
+        "transaction outcome is unknown; do not retry this stateless request "
+        "because it may already have committed; use a transaction session "
+        "for retryable commits"
+    )
+    assert_stateless_commit_outcome(response, conflict=None)
+    response.status_code = 409
+    response.json = lambda: {
+        "status": "aborted",
+        "conflict": {
+            "table": "users",
+            "key": "account",
+            "kind": "version_conflict",
+            "participant": {"phase": "prepare"},
+        },
+    }
+    with pytest.raises(AssertionError):
+        assert_stateless_commit_outcome(response, conflict=None)
+    with pytest.raises(AssertionError):
+        assert_stateless_commit_outcome(response, conflict=("users", "other"))
+    assert_stateless_commit_outcome(response, conflict=("users", "account"))
+    result = response.json()
+    response.json = lambda: result
+    result["conflict"]["kind"] = "intent_conflict"
+    with pytest.raises(AssertionError):
+        assert_stateless_commit_outcome(response, conflict=("users", "account"))
+    result["conflict"]["kind"] = "version_conflict"
+    result["conflict"]["participant"]["phase"] = "begin"
+    with pytest.raises(AssertionError):
+        assert_stateless_commit_outcome(response, conflict=("users", "account"))
+    assert recorded == ["stateless_outcome_unknown", "stateless_aborted"]
+
+
+def test_decoder_rejection_evidence_excludes_pending_or_unrelated_responses():
+    recorded = []
+    result = {
+        "code": "53300",
+        "retryable": True,
+        "transaction_status": "idle",
+        "message": "No schema change was admitted.",
+    }
+    response = SimpleNamespace(
+        status_code=503, json=lambda: result, _record_gateway_outcome=recorded.append
+    )
+    assert_catalog_outcome(response, "ddl_decoder_unavailable")
+    for invalid in (
+        {"code": "55P03"},
+        {"message": "Unrelated failure"},
+        {"transaction_status": "aborted"},
+        {"retryable": False},
+        {"catalog_receipt": {"state": "unknown"}},
+    ):
+        response.json = lambda invalid=invalid: result | invalid
+        with pytest.raises(AssertionError):
+            assert_catalog_outcome(response, "ddl_decoder_unavailable")
+    assert recorded == ["ddl_decoder_unavailable"]
+
+
 def test_catalog_outcome_assertions_distinguish_unknown_reads_and_writes():
     pending = SimpleNamespace(
         status_code=503, text="MetadataMutationOutcomeUnknown", headers={}
     )
     record = []
-    pending._record_catalog_outcome = record.append
+    pending._record_gateway_outcome = record.append
     assert_catalog_outcome(pending, pending.text)
     pending.headers["X-Antfly-Raft-Mutation-Outcome"] = "unknown-v1"
     with pytest.raises(AssertionError):
@@ -560,9 +628,9 @@ def test_release_matrix_requires_one_candidate_and_all_matched_cases():
                     row["matched_by_role"].setdefault(role, []).append(case)
     for case, (operation, status, outcome) in matrix.GATEWAY_OUTCOMES.items():
         if case in cases:
-            routes[operation]["matched_outcomes"] = [
+            routes[operation].setdefault("matched_outcomes", []).append(
                 {"test": case, "role": "data", "status": status, "outcome": outcome}
-            ]
+            )
     routes[DOCUMENT] = {"matched": list(cases)}
     report = {"routes": routes, "builds": [build], "excluded_binary_changes": []}
 
@@ -734,6 +802,7 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
             "requested_split_preserves_rows_on_both_ranges",
             "autoscaling_finalizes_shard_split_from_size_threshold",
             "requested_reallocation_merges_undersized_ranges",
+            "vopr_topology_survives_cold_quorums",
             "autoscaling_adds_data_node_and_assigns_placements",
             "autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads",
         ):

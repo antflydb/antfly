@@ -25465,7 +25465,7 @@ pub const ProvisionedTableWriteSource = struct {
                 budget.deadline_ns = budget.nowNs() +| @as(u64, metadata_api.catalog_route_default_deadline_ms) * std.time.ns_per_ms;
                 // Translate the recovery clock before handing off to Raft.
                 // Routing and peer observations must share the retry budget.
-                if (budget.deadlineFrom(.{ .deadline_ns = request.admission_deadline_ns })) |limit|
+                if (budget.deadlineFrom(.{ .deadline_ns = request.admission_deadline_ns, .io = request.admission_deadline_io })) |limit|
                     budget.deadline_ns = @min(budget.deadline_ns.?, limit);
                 budget.cancellation = cancellation;
                 var fence = route: {
@@ -48384,7 +48384,7 @@ fn implementationTests() type {
             defer source.deinit();
             const writes = source.source();
             const alloc = std.testing.allocator;
-            for ([_]anyerror{ error.TopologyChanged, error.CatalogRoutingSnapshotTimeout }) |err| {
+            for ([_]anyerror{ error.TopologyChanged, error.CatalogRoutingSnapshotTimeout, error.StorageReadTemporarilyUnavailable }) |err| {
                 failure = err;
                 try std.testing.expectError(error.GroupLeaderUnavailable, writes.txnBeginGroupLocalWithPreDecisionContext(alloc, 7, "docs", @splat(1), 1, 2, false, &.{"participant"}, .{ .source_producer = .ordinary }));
                 try std.testing.expectError(err, writes.txnPrepareGroupLocal(alloc, 7, "docs", @splat(1), 2, .{

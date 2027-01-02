@@ -18,6 +18,7 @@
 pub const antfly_sources = @import("source_owner_common.zig");
 
 const std = @import("std");
+pub const std_options = @import("runtime_library_options.zig").options;
 
 const bridge = @import("runtime_bridge.zig");
 

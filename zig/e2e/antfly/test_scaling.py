@@ -1015,6 +1015,9 @@ class MultiNodeScalingCluster:
         if self.manual_merges:
             config["disable_shard_alloc"] = True
             config["min_shard_merge_age_millis"] = 0
+            # A forced scan must observe both post-split and post-merge cooldowns
+            # before it acknowledges the request. Exercise both within the test.
+            config["shard_cooldown_millis"] = 250
         self.config_path.write_text(json.dumps(config), encoding="utf-8")
 
     def _open_log(self, name: str) -> Any:
@@ -3457,6 +3460,155 @@ def test_reallocation_waits_for_each_voter_to_observe_request(
     _assert_docs_readable(cluster, table, docs, consistency="read_index")
 
 
+def _merge_to_receiver(
+    cluster: MultiNodeScalingCluster, table: str, receiver_group_id: int
+) -> None:
+    cluster.trigger_reallocate()
+
+    def completed() -> bool:
+        snapshot = cluster.metadata_snapshot()
+        return (
+            not snapshot.get("reallocation_request")
+            and not snapshot.get("merge_transitions")
+            and _table_group_ids_from_snapshot(snapshot, table) == {receiver_group_id}
+        )
+
+    assert wait_until(completed, timeout_s=120, interval_s=0.5), (
+        cluster.metadata_snapshot_diagnostic()
+    )
+
+
+def test_vopr_topology_survives_cold_quorums(
+    manual_merge_cluster: MultiNodeScalingCluster,
+) -> None:
+    """Run the deterministic split/merge workload on both real server stacks."""
+    from test_backup_restore import _batch_cluster_docs_when_writable
+
+    cluster = manual_merge_cluster
+    table = f"vopr_topology_{time.time_ns()}"
+    fixtures = REPO_ROOT / "pkg/antfly/src/vopr/fixtures"
+    before = json.loads((fixtures / "before_split.json").read_text())
+    after = json.loads((fixtures / "after_split.json").read_text())
+    query = json.loads((fixtures / "text_search.json").read_text())
+    docs = before["inserts"] | after["inserts"]
+    boundary = "doc:m"
+    assert boundary in before["inserts"] and len(docs) == 5
+
+    def publish(batch: dict[str, Any], shards: int) -> None:
+        endpoint = wait_until(
+            lambda: _data_api_url_for_table(
+                cluster,
+                table,
+                min_group_count=shards,
+                require_all_group_leaders=cluster.backend == "raft",
+            ),
+            timeout_s=90,
+            interval_s=0.5,
+        )
+        assert endpoint, cluster.metadata_snapshot_diagnostic()
+        # Preserve the batch helper's admission and unknown-outcome policy.
+        with requests.Session() as session:
+            _batch_cluster_docs_when_writable(
+                cluster, session, table, api_url=endpoint, require_ack=True, **batch
+            )
+
+    def verify(shards: int, *, voters: int = 3) -> None:
+        _assert_docs_readable(cluster, table, docs, consistency="read_index")
+        count = dict(
+            full_text_search=query["full_text_search"],
+            count=True,
+            profile=True,
+            limit=10,
+        )
+        # A healthy peer must not hide a stale gateway after cold restart.
+        pending = set(cluster.live_data_api_urls)
+        assert len(pending) == voters
+        observed: dict[str, Any] = {}
+
+        def searchable() -> bool:
+            for url in sorted(pending):
+                for body in (query, count):
+                    try:
+                        response = requests.post(
+                            f"{url}/tables/{table}/query", json=body, timeout=5
+                        )
+                    except (requests.ConnectionError, requests.Timeout) as exc:
+                        observed[url] = type(exc).__name__
+                        break
+                    if response.status_code in {404, 409, 503, 504}:
+                        observed[url] = response.status_code
+                        break
+                    response.raise_for_status()
+                    (result,) = response.json()["responses"]
+                    assert result.get("status", 200) == 200
+                    hits = result["hits"]
+                    ids = [item["_id"] for item in hits["hits"]]
+                    total = hits["total"]["value"]
+                    observed[url] = (total, ids)
+                    assert len(ids) == len(set(ids)) and set(ids) <= docs.keys()
+                    assert total <= len(docs)
+                    if total != len(docs):
+                        break
+                    if body is query:
+                        assert set(ids) == docs.keys()
+                        for hit in hits["hits"]:
+                            expected = docs[hit["_id"]]
+                            assert hit["_source"] == {
+                                field: expected[field] for field in query["fields"]
+                            }
+                    else:
+                        assert not ids
+                        assert result["profile"]["shards"]["total"] == shards
+                else:
+                    pending.remove(url)
+            return not pending
+
+        assert wait_until(searchable, timeout_s=60, interval_s=0.25), observed
+
+    cluster.create_table(table, num_shards=1)
+    publish(before, 1)
+    _assert_docs_readable(cluster, table, before["inserts"], consistency="read_index")
+    cluster.request_split(table, boundary)
+    groups = _wait_for_group_count(cluster, table, min_count=2, timeout_s=90)
+    left, right = sorted(
+        (
+            r
+            for r in cluster.metadata_snapshot()["ranges"]
+            if int(r["group_id"]) in groups
+        ),
+        key=lambda r: r["start_key"],
+    )
+    assert left["end_key"] == right["start_key"] == boundary
+
+    # Kill a data voter at the same boundary as the hosted VOPR storage crash.
+    node, *others = sorted(cluster.data_proc_by_node_id)
+    voter = cluster.data_proc_by_node_id[node]
+    voter.kill()
+    voter.wait(timeout=10)
+    cluster.recover_data_nodes({node})
+    _assert_docs_readable(cluster, table, before["inserts"], consistency="read_index")
+    publish(after, 2)
+    verify(2)
+    _merge_to_receiver(cluster, table, int(left["group_id"]))
+    verify(1)
+
+    # The two surviving data voters must recover without the first restarted
+    # voter. Keep a catalog voter down too until the read and search proofs pass.
+    cluster.assert_processes_alive()
+    processes = [*cluster.metadata_procs, *cluster.data_proc_by_node_id.values()]
+    for process in processes:
+        process.kill()
+    for process in processes:
+        process.wait(timeout=10)
+    cluster.recover_metadata_nodes((0, 1))
+    cluster.recover_data_nodes(set(others))
+    verify(1, voters=2)
+    cluster.recover_metadata_nodes((2,))
+    cluster.recover_data_nodes({node})
+    verify(1)
+    cluster.assert_processes_alive()
+
+
 def test_requested_reallocation_merges_undersized_ranges(
     manual_merge_cluster: MultiNodeScalingCluster,
 ) -> None:
@@ -3477,20 +3629,7 @@ def test_requested_reallocation_merges_undersized_ranges(
     _insert_docs(cluster, table, original, min_group_count=2)
     _assert_docs_readable(cluster, table, original, consistency="read_index")
     assert _table_group_ids(cluster, table) == groups
-    cluster.trigger_reallocate()
-
-    def completed() -> bool:
-        snapshot = cluster.metadata_snapshot()
-        return (
-            not snapshot.get("reallocation_request")
-            and not snapshot.get("merge_transitions")
-            and _table_group_ids_from_snapshot(snapshot, table)
-            == {int(receiver["group_id"])}
-        )
-
-    assert wait_until(completed, timeout_s=120, interval_s=0.5), (
-        cluster.metadata_snapshot_diagnostic()
-    )
+    _merge_to_receiver(cluster, table, int(receiver["group_id"]))
     fresh = {donor["start_key"] + "after": {"rank": 2}}
     _insert_docs(cluster, table, fresh)
     _assert_docs_readable(cluster, table, original | fresh, consistency="read_index")

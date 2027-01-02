@@ -43397,6 +43397,9 @@ test "api http hierarchy traversal preserves policy and cursor across remote hyd
                     .admin_snapshot = adminSnapshot,
                     .linearizable_snapshot = linearizableSnapshot,
                     .free_admin_snapshot = freeAdminSnapshot,
+                    .routing_snapshot = routing,
+                    .linearizable_routing_snapshot = routing,
+                    .free_routing_snapshot = freeRouting,
                 },
             };
         }
@@ -43415,7 +43418,7 @@ test "api http hierarchy traversal preserves policy and cursor across remote hyd
                     .indexes_json = "{}",
                     .placement_role = "data",
                 }})[0..]),
-                .ranges = @constCast((&[_]metadata_table_manager.RangeRecord{.{ .group_id = 10, .table_id = 1, .start_key = "", .end_key = null }})[0..]),
+                .ranges = @constCast((&[_]metadata_table_manager.RangeRecord{.{ .group_id = 10, .range_id = 10, .table_id = 1, .start_key = "", .end_key = null }})[0..]),
                 .stores = @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
                 .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
                 .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
@@ -43428,13 +43431,36 @@ test "api http hierarchy traversal preserves policy and cursor across remote hyd
         }
 
         fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+
+        fn routing(ptr: *anyopaque, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const snapshot = try adminSnapshot(ptr);
+            return .{
+                .metadata_group_id = snapshot.status.metadata_group_id,
+                .metadata_incarnation = @splat(1),
+                .catalog_revision = 1,
+                .tables = snapshot.tables,
+                .ranges = snapshot.ranges,
+            };
+        }
+
+        fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
     };
 
     const FakeReads = struct {
         calls: usize = 0,
 
         fn source(self: *@This()) table_reads.TableReadSource {
-            return .{ .ptr = self, .vtable = &.{ .lookup = lookup, .scan = scan, .query = query } };
+            return .{ .ptr = self, .vtable = &.{ .lookup = lookup, .lookup_group_local_routed = evidence, .scan = scan, .query = query } };
+        }
+
+        fn evidence(_: *anyopaque, a: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group: u64, table: []const u8, key: []const u8, _: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqualStrings("", key);
+            try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
+            try std.testing.expectEqual(@as(u64, 1), fence.table_id);
+            try std.testing.expectEqual(@as(u64, 10), group);
+            try std.testing.expectEqual(group, fence.route.group_id);
+            return .{ .version = 1, .json = try a.dupe(u8, "[]") };
         }
 
         fn lookup(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: db_mod.types.LookupOptions, _: raft_mod.ReadConsistency) anyerror!?table_reads.LookupResponse {
@@ -43456,6 +43482,7 @@ test "api http hierarchy traversal preserves policy and cursor across remote hyd
             try std.testing.expectEqualStrings("docs", table_name);
             try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
             try std.testing.expect(req.hierarchy_children != null);
+            try std.testing.expect(req.recorded_context_audience != null);
             try std.testing.expectEqualStrings("doc:a", req.hierarchy_children.?.parent_id);
             try std.testing.expectEqualStrings(row_filter, req.filter_query_json);
             // A page cursor is fenced by the source hierarchy revision. It
@@ -43480,6 +43507,7 @@ test "api http hierarchy traversal preserves policy and cursor across remote hyd
             var remote = try query_contract.parseQueryRequest(inner_alloc, null, table_name, encoded);
             defer remote.deinit(inner_alloc);
             try std.testing.expect(remote.req.hierarchy_children != null);
+            try std.testing.expectEqualDeep(req.recorded_context_audience, remote.req.recorded_context_audience);
             try std.testing.expectEqualStrings(row_filter, remote.req.filter_query_json);
             try std.testing.expectEqual(req.search_after.len, remote.req.search_after.len);
 
@@ -43526,13 +43554,33 @@ test "api http hierarchy traversal preserves policy and cursor across remote hyd
     var reads = FakeReads{};
     var server = ApiHttpServer.init(alloc, .{ .deployment_mode = .standalone, .native_lake_artifact_base_dir = artifact_base }, FakeSource.iface(), reads.source(), null);
     defer server.deinit();
-    var first = try server.executePlainPublicTableQuery(
+    // A scoped traversal has to bind its artifact audience before the
+    // first page and again on continuation, even for an empty ledger.
+    var permission = try usermgr.Permission.initOwned(alloc, .table, "docs", .read);
+    defer permission.deinit(alloc);
+    var permissions = [_]usermgr.Permission{permission};
+    const reader: AuthenticatedIdentity = .{ .username = @constCast("reader"), .permissions = &permissions };
+    try std.testing.expectError(error.Forbidden, server.executePlainPublicTableQuery(
         alloc,
         reads.source(),
         "docs",
         first_body,
         row_filter,
         null,
+        null,
+        .{ .domain = .internal, .value = "test" },
+        null,
+        null,
+        null,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), reads.calls);
+    var first = try server.executePlainPublicTableQuery(
+        alloc,
+        reads.source(),
+        "docs",
+        first_body,
+        row_filter,
+        reader,
         null,
         .{ .domain = .internal, .value = "test" },
         null,
@@ -43554,7 +43602,7 @@ test "api http hierarchy traversal preserves policy and cursor across remote hyd
         "docs",
         replay_template,
         row_filter,
-        null,
+        reader,
         null,
         .{ .domain = .internal, .value = "test" },
         null,
@@ -43570,7 +43618,7 @@ test "api http hierarchy traversal preserves policy and cursor across remote hyd
         "docs",
         "{\"fields\":[],\"order_by\":[{\"field\":\"_id\"}],\"search_after\":[\"doc:a\"]}",
         row_filter,
-        null,
+        reader,
         null,
         .{ .domain = .internal, .value = "test" },
         null,
@@ -73793,6 +73841,9 @@ test "system catalog plain retries and joined graph reads reuse request identity
                 defer if (logical) |key| a.free(key);
                 return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 1, .tables = &.{}, .logical_names = &.{logical} }, .{});
             }
+            // Only the initial resolution may select a revision. Every
+            // retry and release check has to stay on the admitted cut.
+            try std.testing.expectEqual(@as(?u64, if (self.bindings == 0) null else 1), input.resolve_many.expected_revision);
             self.bindings += 1;
             const revision: u64 = if (self.replace and self.bindings > 1) 2 else 1;
             const tables = [_]?system_catalog.ResolvedTable{.{ .table_id = revision, .name = if (revision == 1) "table:original" else "table:replacement" }};
@@ -73853,9 +73904,9 @@ test "system catalog plain retries and joined graph reads reuse request identity
         var response = try server.executePublicTableQueryDispatchWithReadinessRetry(alloc, reads, "docs", body, null, null, null, null, null, &resolver);
         defer response.deinit(alloc);
         try std.testing.expectEqual(@as(usize, if (joined) 1 else 2), fake.queries);
-        // Retries reuse the original binding. Delivery does one fresh
-        // forward lookup, which must reject a replacement generation.
-        try std.testing.expectEqual(@as(usize, 2), fake.bindings);
+        // Both paths revalidate the returned page and final delivery.
+        // The failed plain attempt also revalidates before its retry.
+        try std.testing.expectEqual(@as(usize, if (joined) 3 else 4), fake.bindings);
         fake.replace = true;
         try std.testing.expectError(error.CatalogGenerationChanged, server.executePublicTableQueryDispatchWithReadinessRetry(alloc, reads, "docs", body, null, null, null, null, null, &resolver));
         fake.denied = true;

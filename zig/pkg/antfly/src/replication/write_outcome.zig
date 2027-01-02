@@ -60,6 +60,7 @@ pub const RowDispatch = enum {
 /// identifies a transport failure without establishing a delivery state.
 pub fn isPeerConnectionFailure(err: anyerror) bool {
     return switch (err) {
+        error.AddressUnavailable,
         error.ConnectionRefused,
         error.ConnectionFailed,
         error.ConnectionReset,
@@ -91,7 +92,7 @@ pub fn transportFailure(delivery: @import("antfly_local_sources").common_http_ht
 }
 
 test "transport failure preserves possible delivery even on connection refusal" {
-    for ([_]anyerror{ error.Timeout, error.ConnectionRefused, error.ConnectionResetByPeer, error.HttpConnectionClosing, error.UpstreamResponseTruncated, error.Canceled }) |err| {
+    for ([_]anyerror{ error.Timeout, error.AddressUnavailable, error.ConnectionRefused, error.ConnectionResetByPeer, error.HttpConnectionClosing, error.UpstreamResponseTruncated, error.Canceled }) |err| {
         try std.testing.expect(transportFailure(.not_sent, err).mayResubmit());
         try std.testing.expectEqual(Outcome.unknown, transportFailure(.may_have_been_sent, err));
         try std.testing.expectEqual(err == error.ConnectionRefused, transportFailure(.unknown, err).mayResubmit());
@@ -144,7 +145,6 @@ pub fn classifyBatchFailure(err: anyerror) ?Outcome {
         error.DeadlineExceeded,
         error.Canceled,
         error.Cancelled,
-        error.AddressUnavailable,
         error.ClientShuttingDown,
         => .unknown,
         else => null,
@@ -180,7 +180,7 @@ pub fn preDispatchRoutingError(err: anyerror, fresh: bool) anyerror {
 }
 
 test "stateless retry requires evidence of rejection" {
-    for ([_]anyerror{ error.Timeout, error.DeadlineExceeded, error.QuorumUnavailable, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.CatalogOccupancyNotReady, error.HttpConnectionClosing, error.ConnectionResetByPeer }) |err| {
+    for ([_]anyerror{ error.Timeout, error.DeadlineExceeded, error.QuorumUnavailable, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.CatalogOccupancyNotReady, error.AddressUnavailable, error.HttpConnectionClosing, error.ConnectionResetByPeer }) |err| {
         try std.testing.expect(batchFailure(preDispatchRoutingError(err, true)).mayResubmit());
         try std.testing.expectEqual(@as(?Outcome, .unknown), classifyBatchFailure(preDispatchRoutingError(err, false)));
         try std.testing.expect(!batchFailure(err).mayResubmit());

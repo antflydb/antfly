@@ -44,6 +44,10 @@ const stack_guard_pattern: [16]u8 = .{ 0xc0, 0xff, 0xee, 0xba, 0xdf, 0x00, 0xd0,
 pub const Config = struct {
     stack_size: usize = 1024 * 1024,
     max_tasks: usize = 4096,
+    /// Callsite scope preserves sibling IDs across local schedule edits in
+    /// one executable. A scenario shared by differently linked runners can
+    /// instead keep each parent's child order stable across those images.
+    identity: enum { callsite, spawn_order } = .callsite,
 };
 
 pub const Status = enum {
@@ -1071,7 +1075,14 @@ pub const Kernel = struct {
         // Both addresses move by the same ASLR slide. The wrapping relative
         // offset is stable for one pinned target/source revision and therefore
         // suitable for replay identity without serializing a process address.
-        const callsite = taskCallsite(start);
+        const callsite = switch (self.config.identity) {
+            .callsite => taskCallsite(start),
+            .spawn_order => 0,
+        };
+        const scope = switch (self.config.identity) {
+            .callsite => taskIdentityScope(parent, start),
+            .spawn_order => ids.derive("vopr-io.task-spawn", parent, 0),
+        };
         for (self.task_identity_sequences.items) |*identity| {
             if (identity.parent != parent or identity.callsite != callsite) continue;
             if (identity.next_sequence == std.math.maxInt(u64))
@@ -1079,7 +1090,7 @@ pub const Kernel = struct {
             const sequence = identity.next_sequence;
             identity.next_sequence += 1;
             return .{
-                .parent = taskIdentityScope(parent, start),
+                .parent = scope,
                 .sequence = sequence,
             };
         }
@@ -1089,7 +1100,7 @@ pub const Kernel = struct {
             .next_sequence = 2,
         });
         return .{
-            .parent = taskIdentityScope(parent, start),
+            .parent = scope,
             .sequence = 1,
         };
     }
@@ -1476,6 +1487,36 @@ test "task identities are scoped by callsite before creation order" {
     try std.testing.expectEqual(first_b.id, second_b.id);
     try std.testing.expect(first_a.creation_sequence != second_a.creation_sequence);
     try std.testing.expect(first_b.creation_sequence != second_b.creation_sequence);
+}
+
+test "spawn order replays across callback layouts and scopes children to their parent" {
+    const callbacks = struct {
+        noinline fn a(context: *const anyopaque, _: *anyopaque) void {
+            std.mem.doNotOptimizeAway(context);
+        }
+        noinline fn b(_: *const anyopaque, result: *anyopaque) void {
+            std.mem.doNotOptimizeAway(result);
+        }
+    };
+    var first = try Kernel.init(std.testing.allocator, .{ .identity = .spawn_order });
+    defer first.deinit();
+    const root = try first.createTask(0, .@"1", &.{}, .@"1", callbacks.a, null);
+    first.current = root;
+    const child = try first.createTask(0, .@"1", &.{}, .@"1", callbacks.b, null);
+    first.current = null;
+    const sibling = try first.createTask(0, .@"1", &.{}, .@"1", callbacks.a, null);
+
+    var other = try Kernel.init(std.testing.allocator, .{ .identity = .spawn_order });
+    defer other.deinit();
+    const other_root = try other.createTask(0, .@"1", &.{}, .@"1", callbacks.b, null);
+    const other_sibling = try other.createTask(0, .@"1", &.{}, .@"1", callbacks.a, null);
+    other.current = other_root;
+    const other_child = try other.createTask(0, .@"1", &.{}, .@"1", callbacks.a, null);
+    other.current = null;
+    try std.testing.expect(root.id != sibling.id and child.id != root.id and child.id != sibling.id);
+    try std.testing.expectEqual(root.id, other_root.id);
+    try std.testing.expectEqual(sibling.id, other_sibling.id);
+    try std.testing.expectEqual(child.id, other_child.id);
 }
 
 test "first external wait binds a task to the logical resource epoch" {

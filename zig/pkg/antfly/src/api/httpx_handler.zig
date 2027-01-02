@@ -7378,7 +7378,12 @@ pub const AntflyApiHandler = struct {
             error.TransactionTooLarge => textResponse(ctx, 413, "transaction exceeds preparation capacity; reduce the write set or split it into smaller transactions"),
             error.DecisionNotProposed => textResponse(ctx, 409, "decision not proposed"),
             error.DecisionConflict => textResponse(ctx, 409, "decision conflict"),
-            error.TransactionConflict => textResponse(ctx, 409, "transaction conflict"),
+            error.VersionConflict, error.IntentConflict => blk: {
+                if (phase != .prepare) break :blk textResponse(ctx, 500, "internal server error");
+                if (err == error.VersionConflict)
+                    try ctx.setHeader(distributed_txn_contract.prepare_conflict_header, distributed_txn_contract.prepare_version_conflict_v1);
+                break :blk textResponse(ctx, 409, distributed_txn_contract.prepare_conflict_body);
+            },
             error.TopologyChanged => textResponse(ctx, 409, "topology changed"),
             error.DocIdentityNamespaceMismatch => textResponse(ctx, 409, "doc identity namespace mismatch"),
             error.Unsupported => textResponse(ctx, 405, "method not allowed"),
@@ -7544,13 +7549,13 @@ pub const AntflyApiHandler = struct {
             if ((!handoff and !clock_sample and !std.mem.eql(u8, version, "1")) or ctx.application_deadline_invalid or
                 ctx.header(distributed_txn_contract.status_remaining_ms_header) == null)
                 return textResponse(ctx, 400, "invalid participant request");
-            const deadline_ns = @import("../request_deadline.zig").platformDeadline(ctx) orelse
+            if (ctx.application_deadline_ns == null)
                 return textResponse(ctx, 400, "missing participant deadline");
             const reader = self.api_server.cfg.statement_participant orelse
                 return textResponse(ctx, 503, "statement participant unavailable");
             if (clock_sample) {
                 const cancellation = requestCancellation(ctx);
-                const sample = distributed_txn.readStatementClock(reader, ctx.allocator, params.group_id, params.table_name, body, deadline_ns, cancellation.token()) catch |err| switch (err) {
+                const sample = distributed_txn.readStatementClock(reader, ctx.allocator, params.group_id, params.table_name, body, @import("../request_deadline.zig").platformDeadline(ctx).?, cancellation.token()) catch |err| switch (err) {
                     error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid assignment request"),
                     else => return statementStatusFailure(ctx, err, "assignment unavailable"),
                 };
@@ -7558,13 +7563,18 @@ pub const AntflyApiHandler = struct {
             }
             if (handoff) {
                 const port = reader.handoff orelse return textResponse(ctx, 503, "decision delivery unavailable");
-                const ack = distributed_txn.acceptDecisionHandoff(port, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| switch (err) {
+                const ack = distributed_txn.acceptDecisionHandoff(port, ctx.allocator, params.group_id, params.table_name, body, @import("../request_deadline.zig").platformDeadline(ctx).?) catch |err| switch (err) {
                     error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid handoff request"),
                     else => return statementStatusFailure(ctx, err, "decision delivery unavailable"),
                 };
                 return ctx.json(ack);
             }
-            const result = distributed_txn.readStatementParticipant(reader, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| switch (err) {
+            const request = operationContext(ctx, null);
+            const result = distributed_txn.readStatementParticipant(reader, ctx.allocator, params.group_id, params.table_name, body, .{
+                .deadline_ns = request.deadline_ns,
+                .io = request.deadline_io,
+                .cancellation = request.cancellation,
+            }) catch |err| switch (err) {
                 error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid participant request"),
                 error.TopologyChanged, error.CatalogGenerationChanged => return textResponse(ctx, 409, "topology changed"),
                 error.RaftApplyWriterUnavailable, error.StorageBusy, error.ReadUnavailable => return textResponse(ctx, 503, @import("http_client.zig").ApiHttpClient.statement_participant_busy),
@@ -19107,6 +19117,24 @@ test "public transaction preparation generation transition is retryable without 
     try std.testing.expect(unknown.header(distributed_txn_contract.pre_decision_outcome_header) == null);
 }
 
+test "internal transaction prepare preserves the version conflict without proving non-admission" {
+    var request = try httpx.Request.init(std.testing.allocator, .POST, "http://127.0.0.1/internal/txn/prepare");
+    defer request.deinit();
+    inline for (.{ error.VersionConflict, error.IntentConflict }) |failure| {
+        var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try AntflyApiHandler.internalTxnErrorResponse(&ctx, failure, .prepare);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 409), response.status.code);
+        try std.testing.expectEqualStrings("transaction conflict", response.body.?);
+        try std.testing.expect(response.headers.get(distributed_txn_contract.pre_decision_outcome_header) == null);
+        const detail = response.headers.get(distributed_txn_contract.prepare_conflict_header);
+        if (failure == error.VersionConflict) {
+            try std.testing.expectEqualStrings(distributed_txn_contract.prepare_version_conflict_v1, detail.?);
+        } else try std.testing.expect(detail == null);
+    }
+}
+
 test "internal transaction HTTP size rejection is actionable without claiming not proposed" {
     var request = try httpx.Request.init(std.testing.allocator, .POST, "http://127.0.0.1/internal/txn/prepare");
     defer request.deinit();
@@ -19207,12 +19235,12 @@ test "internal transaction HTTP responses prove not-proposed only before decisio
         try std.testing.expect(response.headers.get(distributed_txn_contract.pre_decision_outcome_header) == null);
     }
 
-    {
-        var request = try httpx.Request.init(std.testing.allocator, .POST, "http://127.0.0.1/internal/txn/prepare");
+    inline for (.{ AntflyApiHandler.InternalTxnPhase.begin, AntflyApiHandler.InternalTxnPhase.prepare }) |phase| {
+        var request = try httpx.Request.init(std.testing.allocator, .POST, "http://127.0.0.1/internal/txn/" ++ @tagName(phase));
         defer request.deinit();
         var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
         defer ctx.deinit();
-        var response = try AntflyApiHandler.internalTxnErrorResponse(&ctx, error.StorageReadTemporarilyUnavailable, .prepare);
+        var response = try AntflyApiHandler.internalTxnErrorResponse(&ctx, error.StorageReadTemporarilyUnavailable, phase);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 503), response.status.code);
         try std.testing.expectEqualStrings("storage read temporarily unavailable", response.body.?);

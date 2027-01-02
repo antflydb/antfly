@@ -41,6 +41,7 @@ pub fn cloneModule(b: *std.Build, original: *std.Build.Module) *std.Build.Module
 const Binding = struct { consumer: *std.Build.Module, local: *std.Build.Module };
 var bindings: std.ArrayList(Binding) = .empty;
 var storage_provider: ?*std.Build.Step.Compile = null;
+var vopr_provider: ?*std.Build.Step.Compile = null;
 var storage_dependencies: []const *std.Build.Step.Compile = &.{};
 const StorageVisit = struct { module: *std.Build.Module, testing: bool };
 const LocalProvider = struct { consumer: *std.Build.Module, provider: *std.Build.Step.Compile };
@@ -72,6 +73,12 @@ pub fn registerLocalProvider(consumer: *std.Build.Module, provider: *std.Build.S
 fn providesLocally(consumer: *std.Build.Module, provider: *std.Build.Step.Compile) bool {
     for (local_providers.items) |local| if (local.consumer == consumer and local.provider == provider) return true;
     return false;
+}
+
+/// Track the selected artifact, since source binding can clone a final
+/// consumer module between the two build graph finalization passes.
+pub fn registerVoprStorageProvider(provider: *std.Build.Step.Compile) void {
+    vopr_provider = provider;
 }
 
 pub fn registerStorageProvider(provider: *std.Build.Step.Compile, dependencies: []const *std.Build.Step.Compile) void {
@@ -169,10 +176,15 @@ fn attachStorageFinalLinks(b: *std.Build, step: *std.Build.Step, provider: *std.
             consumer_target.os.tag == provider_target.os.tag and
             consumer_target.abi == provider_target.abi and consumer_target.ofmt == provider_target.ofmt;
         if (same_target and (artifact.kind == .exe or artifact.kind == .@"test" or (artifact.kind == .lib and artifact.linkage == .dynamic))) {
-            var linked = false;
-            for (artifact.root_module.link_objects.items) |input| if (input == .other_step and input.other_step == provider) {
-                linked = true;
-            };
+            var selected: ?*std.Build.Step.Compile = null;
+            for (artifact.root_module.link_objects.items) |input| {
+                if (input != .other_step) continue;
+                if (input.other_step != provider and input.other_step != vopr_provider) continue;
+                if (selected != null and selected != input.other_step)
+                    @panic("cannot link both native and simulated storage clocks");
+                selected = input.other_step;
+            }
+            var linked = selected != null;
             if (!linked) {
                 var modules: std.AutoHashMap(StorageVisit, void) = .init(b.allocator);
                 if (needsStorageProvider(b, artifact.root_module, provider, artifact.kind == .@"test", &modules)) {

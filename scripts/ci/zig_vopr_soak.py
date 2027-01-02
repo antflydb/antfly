@@ -129,6 +129,28 @@ def result_status(result, report):
     return "process_failure" if result.returncode else "passed"
 
 
+def complete_replay(report, scenario, seed, count):
+    """A clean exit must account for the entire requested shard."""
+    histories = report.get("histories", {})
+    budget = report.get("budget", {})
+    if (
+        report.get("format") != "vopr-run-results-v1"
+        or report.get("scenario") != scenario
+    ):
+        return False
+    expected = (
+        (report.get("base_seed"), seed),
+        (budget.get("histories_limit"), count),
+        (budget.get("histories_consumed"), count),
+        (histories.get("clean"), count),
+        (histories.get("exact_replays"), count),
+        (histories.get("failed"), 0),
+        (histories.get("replay_divergences"), 0),
+        (histories.get("harness_errors"), 0),
+    )
+    return all(type(actual) is int and actual == target for actual, target in expected)
+
+
 def traces(directory):
     return sorted(
         path
@@ -256,6 +278,10 @@ def run_shard(
         report_path = output / "results.json"
         report = json.loads(report_path.read_text()) if report_path.is_file() else None
         status = result_status(result, report)
+        if status == "passed" and not complete_replay(
+            report, scenario, seed, histories
+        ):
+            status = "incomplete_replay"
         consumed = report.get("corpus", {}).get("seeded", 0) if report else 0
         if require_seed and status == "passed" and not consumed:
             status = "corpus_not_consumed"
@@ -370,16 +396,35 @@ def merge_corpus(binary, inputs, output, retained=None, *, timeout=6600):
         write_json(output / "merge.json", progress)
 
 
+# Keep one corpus per engine. Each pair receives the same starting seeds
+# and history budget, even after their mutation corpora diverge.
+REPLICATED_SCENARIOS = {
+    f"replicated-{workload}-{engine}": histories
+    for workload, histories in (
+        ("transaction", 1024),
+        ("topology", 512),
+        ("recovery", 64),
+        ("worker", 1024),
+    )
+    for engine in ("raft", "quepaxa")
+}
+SCENARIOS = {
+    "standby": 1000,
+    "raft": 1000,
+    "distributed-data": 12,
+    "standby-scaling": 2,
+    "secrets": 1000,
+    **REPLICATED_SCENARIOS,
+}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--binary", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("matrix", help="emit the shared campaign and corpus matrix")
     run = commands.add_parser("run")
-    run.add_argument(
-        "--scenario",
-        choices=("standby", "raft", "distributed-data", "standby-scaling", "secrets"),
-        required=True,
-    )
+    run.add_argument("--scenario", choices=SCENARIOS, required=True)
     run.add_argument("--seed", type=lambda value: int(value, 0), required=True)
     run.add_argument("--histories", type=int, required=True)
     run.add_argument("--corpus", type=Path, required=True)
@@ -397,6 +442,15 @@ def main():
     merge.add_argument("--retained", type=Path)
     merge.add_argument("--timeout", type=float, default=6600)
     args = parser.parse_args()
+    if args.command == "matrix":
+        rows = [
+            {"scenario": scenario, "histories": count}
+            for scenario, count in SCENARIOS.items()
+        ]
+        print(json.dumps({"include": rows}))
+        return 0
+    if args.binary is None:
+        parser.error("--binary is required for run and merge")
     binary = args.binary.resolve(strict=True)
     if args.timeout <= 0:
         parser.error("timeout must be positive")

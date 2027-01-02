@@ -2339,6 +2339,104 @@ def test_distributed_sql_login_defaults_survive_cold_catalog(
         assert timeout(reader, connect(reader)) == "0"
 
 
+def _schema_catalog_ddl(cluster, session, origin, statement, tag, name, operation):
+    result = _execute_distributed_sql(
+        cluster, session, origin, statement, allow_unknown_catalog=True
+    )
+    receipt = result["catalog_receipt"]
+    assert receipt["kind"] == "namespace"
+    assert receipt["operation"] == operation
+    assert receipt["name"] == name
+    if result["command_tag"] == "DDL PENDING":
+        assert receipt["state"] == "unknown"
+        token = receipt["recovery_token"]
+        observed = _committed_sql_catalog_receipt(cluster, session, origin, token)
+        for key in (
+            "kind",
+            "operation",
+            "database",
+            "namespace",
+            "name",
+            "recovery_token",
+        ):
+            assert observed[key] == receipt[key], key
+        receipt = observed
+    else:
+        assert result["command_tag"] == tag
+    assert receipt["state"] == "committed"
+    assert int(receipt["object_id"]) > 0
+    return receipt
+
+
+@pytest.mark.parametrize(
+    "outcome", ["committed", "rejected", "foreign", "malformed", "wrong_type"]
+)
+def test_schema_catalog_ddl_never_resubmits_unknown_security_label(outcome):
+    origin = "http://gateway"
+    statement = "SECURITY LABEL FOR antfly ON SCHEMA reports IS 'internal'"
+    calls = []
+    outcomes = []
+    receipt = {
+        "kind": "namespace",
+        "operation": "alter",
+        "database": "default",
+        "namespace": "",
+        "name": "reports",
+        "recovery_token": "original",
+    }
+
+    class Session:
+        @staticmethod
+        def post(url, **kwargs):
+            calls.append((url, kwargs["json"]))
+            response = requests.Response()
+            if len(calls) == 1:
+                response.status_code = 409
+                response._record_gateway_outcome = outcomes.append
+                payload = {
+                    "command_tag": "DDL PENDING",
+                    "transaction_status": "idle",
+                    "catalog_receipt": {
+                        **receipt,
+                        "state": "unknown",
+                        "diagnostic": {"code": "40003", "retryable": False},
+                    },
+                }
+                if outcome == "malformed":
+                    payload["catalog_receipt"]["recovery_token"] = ""
+                elif outcome == "wrong_type":
+                    payload["catalog_receipt"]["recovery_token"] = 7
+            else:
+                assert len(calls) == 2
+                response.status_code = 200
+                payload = {**receipt, "state": "committed", "object_id": 7}
+                if outcome == "rejected":
+                    payload["state"] = "rejected"
+                if outcome == "foreign":
+                    payload["recovery_token"] = "other"
+            response._content = json.dumps(payload).encode()
+            return response
+
+    def submit():
+        return _schema_catalog_ddl(
+            None, Session(), origin, statement, "SECURITY LABEL", "reports", "alter"
+        )
+
+    if outcome == "committed":
+        assert submit()["object_id"] == 7
+    else:
+        with pytest.raises(AssertionError):
+            submit()
+    expected = [(origin + "/sql", {"statement": statement})]
+    valid = outcome not in ("malformed", "wrong_type")
+    assert outcomes == (["ddl_outcome_unknown"] if valid else [])
+    if valid:
+        expected.append(
+            (origin + "/sql/operations/status", {"recovery_token": "original"})
+        )
+    assert calls == expected
+
+
 @_replication_backends(auth_enabled=True)
 def test_distributed_sql_security_labels_survive_cold_majority(
     three_by_three_backup_cluster,
@@ -2351,10 +2449,10 @@ def test_distributed_sql_security_labels_survive_cold_majority(
         session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         origin = cluster.data_api_urls[0]
 
-        def sql(statement, tag):
-            result = _execute_distributed_sql(cluster, session, origin, statement)
-            assert result["command_tag"] == tag, result
-            return result
+        def sql(statement, tag, schema, operation):
+            return _schema_catalog_ddl(
+                cluster, session, origin, statement, tag, schema, operation
+            )
 
         def schema_record(voters, schema):
             body = b'{"snapshot":{}}'
@@ -2385,26 +2483,49 @@ def test_distributed_sql_security_labels_survive_cold_majority(
                         return resource
             return None
 
-        sql(f"CREATE SCHEMA {name}", "CREATE SCHEMA")
+        # Schema creation and rename use the ordinary namespace route.
+        # Only the journaled label operation has a recovery token.
+        created = _execute_distributed_sql(
+            cluster, session, origin, f"CREATE SCHEMA {name}"
+        )
+        assert created["command_tag"] == "CREATE SCHEMA", created
+        initial = wait_until(lambda: schema_record(range(3), name), timeout_s=30)
+        assert initial, cluster.debug_logs()
+        schema_id = str(initial["id"])
         applied = sql(
             f"SECURITY LABEL FOR antfly ON SCHEMA {name} IS 'internal'",
             "SECURITY LABEL",
-        )["catalog_receipt"]
-        assert applied["state"] == "committed"
-        sql(f"ALTER SCHEMA {name} RENAME TO {renamed}", "ALTER SCHEMA")
+            name,
+            "alter",
+        )
+        assert str(applied["object_id"]) == schema_id
+        moved = _execute_distributed_sql(
+            cluster, session, origin, f"ALTER SCHEMA {name} RENAME TO {renamed}"
+        )
+        assert moved["command_tag"] == "ALTER SCHEMA", moved
+        renamed_record = wait_until(
+            lambda: schema_record(range(3), renamed), timeout_s=30
+        )
+        assert renamed_record and str(renamed_record["id"]) == schema_id
         cluster.restart_cold_majority(metadata=True, voters=survivors)
         origin = cluster.data_api_urls[survivors[0]]
         recovered = _committed_sql_catalog_receipt(
             cluster, session, origin, applied["recovery_token"]
         )
-        assert recovered["object_id"] == applied["object_id"]
+        assert recovered == applied
         record = wait_until(lambda: schema_record(survivors, renamed), timeout_s=45)
         assert record, cluster.debug_logs()
         (label,) = record["sql_security_labels"]
         assert (label["provider"], label["label"]) == ("antfly", "internal")
         assert str(record["id"]) == str(recovered["object_id"])
 
-        sql(f"SECURITY LABEL FOR antfly ON SCHEMA {renamed} IS NULL", "SECURITY LABEL")
+        removed = sql(
+            f"SECURITY LABEL FOR antfly ON SCHEMA {renamed} IS NULL",
+            "SECURITY LABEL",
+            renamed,
+            "alter",
+        )
+        assert removed["object_id"] == recovered["object_id"]
         cleared = schema_record(survivors, renamed)
         assert cleared and not cleared.get("sql_security_labels"), cleared
 

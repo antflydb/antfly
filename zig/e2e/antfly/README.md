@@ -698,6 +698,13 @@ recovery matrix covers manual and size-triggered splits, requested merges,
 scale-out with live or cold-restarted metadata, and node drain through final
 removal on three-replica clusters. It tracks the data listeners as membership
 changes. Single-replica runs are excluded.
+The topology pair also runs the [VOPR split and merge workload](../../VOPR.md#paired-raft-and-quepaxa-campaigns)
+on real processes. It checks the document at the split boundary, writes to
+both ranges and requires the forced merge to finish on its original receiver.
+It repeats strong reads and checks search results on every live gateway
+with one voter from each quorum offline after a cold restart, then again
+after both voters rejoin.
+
 The managed relational pair moves metadata ownership with two DELETE tickets
 on one pgwire connection. One has been acknowledged and the other has only
 been prepared. The original connection must recover the first receipt and

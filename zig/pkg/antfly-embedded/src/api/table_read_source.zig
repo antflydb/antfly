@@ -906,6 +906,9 @@ pub const TableReadSource = struct {
         return BoundaryAbi.call("open_relational_statement_snapshot", self.boundary_dispatch, callback, .{ self.ptr, alloc, table, schema_version, consistency, cancellation, deadline_ns });
     }
 
+    /// deadline_ns is an absolute platform monotonic deadline for the
+    /// snapshot. The route fence may borrow a different clock for admission.
+    /// Both limits apply during capture.
     pub fn openRelationalStatementSnapshotGroupLocal(self: TableReadSource, alloc: std.mem.Allocator, group: u64, table: []const u8, consistency: read_gate.ReadConsistency, cancellation: ?CancellationToken, deadline_ns: ?u64) !RelationalStatementSnapshot {
         try self.rejectProtectedOpaqueRead(alloc, table, .{ .deadline_ns = deadline_ns, .cancellation = cancellation orelse .none });
         const fence = self.route_fence orelse return error.CatalogRouteFenceRequired;
