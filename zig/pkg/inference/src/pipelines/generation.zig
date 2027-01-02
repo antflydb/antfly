@@ -840,6 +840,34 @@ test "native checkpoint exact host plan sizes Gemma4 E4B and preserves the relea
     std.debug.print("native_checkpoint_host_plan_fixture tokens=32752 source_bytes={d} head_workspace_bytes={d} fit_bytes={d} reservation_bytes={d} workers={d}\n", .{ large.source_bytes, large.head_workspace_bytes, large.fit_bytes, large.reservation_bytes, large.workers });
 }
 
+test "native checkpoint host plan reserves the A4B query capture its five global layers need" {
+    if (comptime !build_options.enable_cuda and !runtime.kv.attention_match_host_fit.available) return error.SkipZigTest;
+    // Gemma 4 26B-A4B: five global layers of 16 query heads at 512, whose
+    // 320-sample capture exceeds the collector's 64 MiB default.
+    const config: gpt_mod.Config = .{
+        .family = .gemma,
+        .gemma4_channel_protocol = true,
+        .hidden_size = 2816,
+        .num_hidden_layers = 30,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .num_global_key_value_heads = 2,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .vocab_size = 262144,
+        .max_position_embeddings = 262144,
+    };
+    const plan = try decoder_checkpoint.PrepareRequest.hostPlan(config, 8189, .f16);
+    try std.testing.expect(plan.query_bytes > decoder_checkpoint.PrepareRequest.query_floor_bytes);
+    try std.testing.expect(plan.query_bytes <= decoder_checkpoint.PrepareRequest.max_query_host_bytes);
+    try std.testing.expectEqual(plan.fit_bytes + decoder_checkpoint.PrepareRequest.transfer_host_bytes + plan.query_bytes, plan.reservation_bytes);
+    // Five consumers x 16 heads x 512 values x 320 samples, plus one
+    // 512-row capture materialization, dominate the peak.
+    try std.testing.expect(plan.query_bytes >= 5 * 16 * 512 * 320 * 4 + 16 * 512 * 512 * 4);
+}
+
 /// The pipeline retires decoded host arrays after successful GPU restoration.
 /// On failure the request scope still owns and releases them.
 pub const NativeCheckpointResume = struct {
@@ -5368,6 +5396,8 @@ pub const NativeGenerationPipeline = struct {
         return self.prefill_logits_out != null or self.checkpoint_prepare != null or config.token_observer != null or
             config.qwen3vl_parity_json_path != null or config.qwen3vl_parity_logits_path != null or
             firstTokenTopKTraceCount() > 0 or platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_PROBE") or
+            (platform.env.getenvUsize("ANTFLY_INFERENCE_ATTENTION_MATCH_CYCLES") orelse 0) != 0 or
+            platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_VERIFY_RESTORE") or
             platform.env.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") != null or
             @import("../backends/decoder_tail_runtime.zig").repackQualityRawLogitsEnabled();
     }
@@ -5381,7 +5411,10 @@ pub const NativeGenerationPipeline = struct {
             .allow_resident_greedy = allow_resident_greedy_token and !self.prefillNeedsHostLogits(config),
             .capture_hidden = capture_last_hidden,
             .selected_kv = config.kv_cache_mode == .select_v1,
-            .checkpoint = self.checkpoint_prepare != null or self.checkpoint_resume != null,
+            // The diagnostic reference probe clones this request's rows at
+            // their logical positions, as a checkpoint's snapshot does.
+            .checkpoint = self.checkpoint_prepare != null or self.checkpoint_resume != null or
+                platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_REFERENCE_PROBE"),
             .has_draft = self.draft_cb != null,
             .has_prompt_cache = self.prompt_cache != null,
             .scheduler_peers = if (self.scheduler) |scheduler| scheduler.shouldCoordinateCurrentRequests() else false,

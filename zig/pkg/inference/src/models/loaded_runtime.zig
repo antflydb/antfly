@@ -909,7 +909,7 @@ pub const Runtime = struct {
             .weights = artifacts_digest,
             .tokenizer = native_kv_identity.tokenizer(artifacts_digest, tokenizer_contract.route, tokenizer_contract.preserve_inline_specials),
             .template = native_kv_identity.template(if (self.chat_tmpl != null) self.manifest.chat_template orelse return error.UnsupportedKvIdentity else "", self.manifest.bos_token, self.manifest.eos_token, self.manifest.unk_token, self.manifest.pad_token),
-            .layout = try native_kv_identity.layout(config, @tagName(dtype)),
+            .layout = try native_kv_identity.layout(config.portableKvLayout(), @tagName(dtype)),
         };
         std.log.info("native_kv_identity cache_hit={d} elapsed_ns={d} weights_sha256={s} tokenizer_sha256={s} template_sha256={s} layout_sha256={s}", .{
             @intFromBool(identity_cache_hit),              identity_started.untilNow(self.executor_io orelse std.Options.debug_io, .awake).nanoseconds,
@@ -2828,4 +2828,15 @@ pub fn imagePreprocessingRevision(manifest: manifest_mod.ModelManifest, artifact
     if (manifest.isColqwenBundle() or std.mem.eql(u8, manifest.config_model_arch, "qwen2_vl"))
         return @import("../architectures/qwen2vl_types.zig").preprocessingRevision(shared);
     return shared;
+}
+
+test "portable KV layout ignores the loader's expert residency" {
+    const gpt = @import("gpt.zig");
+    const base: gpt.Config = .{ .family = .gemma, .num_hidden_layers = 30, .num_attention_heads = 16, .num_key_value_heads = 8 };
+    var resident = base;
+    resident.resident_experts = true;
+    try std.testing.expectEqualSlices(u8, &try native_kv_identity.layout(base.portableKvLayout(), "f16"), &try native_kv_identity.layout(resident.portableKvLayout(), "f16"));
+    var wider = base;
+    wider.num_key_value_heads = 4;
+    try std.testing.expect(!std.mem.eql(u8, &try native_kv_identity.layout(base.portableKvLayout(), "f16"), &try native_kv_identity.layout(wider.portableKvLayout(), "f16")));
 }

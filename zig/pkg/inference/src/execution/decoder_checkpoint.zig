@@ -141,6 +141,28 @@ const Receiver = union(enum) {
         };
     }
 
+    /// Clone a fitted cache of `source` into the empty shadow `destination`;
+    /// null when `source` holds exact paged rows. A fitted source needs a
+    /// bias-aware consumer (`allow_fitted`).
+    fn cloneInstalled(self: Receiver, destination: *runtime.kv.storage_runtime.KvStorageRuntime, source: *runtime.kv.storage_runtime.KvStorageRuntime, request: runtime.kv.device_clone.Request, allow_fitted: bool) !?runtime.kv.device_clone.Result {
+        return switch (self) {
+            .cuda => |compute| if (comptime !build_options.enable_cuda) unreachable else try cuda_compute.cloneInstalledAttentionMatch(compute, destination, source, request, if (allow_fitted) .bias_aware else .exact_only),
+            .metal => blk: {
+                if (comptime !build_options.enable_metal) unreachable;
+                if (!allow_fitted and metal_attention_match.bindingFor(source) != null) return error.UnsupportedCompactionQueryRoute;
+                break :blk try metal_attention_match.cloneInstalled(destination, source, request);
+            },
+        };
+    }
+
+    /// The fitted cache of `storage` as a checkpoint, or null for exact rows.
+    fn snapshotInstalled(self: Receiver, storage: *runtime.kv.storage_runtime.KvStorageRuntime, allocator: std.mem.Allocator, request: runtime.kv.attention_match_snapshot.Request) !?native_kv_checkpoint.Owned {
+        return switch (self) {
+            .cuda => |compute| if (comptime !build_options.enable_cuda) unreachable else try cuda_compute.snapshotInstalledAttentionMatch(compute, storage, allocator, request),
+            .metal => if (comptime !build_options.enable_metal) unreachable else try metal_attention_match.snapshotInstalled(storage, allocator, request),
+        };
+    }
+
     /// Upload `saved` and install it on the fresh owner of `sequence`.
     /// `append_tokens` bounds the request's appends (prompt suffix and
     /// generated tokens), which sizes a backend with fixed capacity.
@@ -212,6 +234,25 @@ fn resolveDonorGeometry(model: *const gpt_mod.Config, donors: anytype, layer_don
     return count;
 }
 
+/// The query capture's consumers: every global-attention layer, reading
+/// its donor's heads.
+fn queryConsumers(model: *const gpt_mod.Config, donors: []const runtime.kv.device_clone.Donor, layer_donors: []const u32, consumers: *[256]runtime.kv.attention_match_queries.Consumer) usize {
+    var count: usize = 0;
+    for (layer_donors, 0..) |donor_index, layer| {
+        if (model.layerUsesSlidingAttention(layer)) continue;
+        const donor = donors[donor_index];
+        consumers[count] = .{
+            .layer = @intCast(layer),
+            .donor = donor.layer,
+            .query_heads = model.num_attention_heads,
+            .kv_heads = donor.heads,
+            .dim = donor.dim,
+        };
+        count += 1;
+    }
+    return count;
+}
+
 pub fn validateAppendCapacity(prompt_tokens: usize, append_tokens: usize) !void {
     if (prompt_tokens > native_kv_checkpoint.max_context_tokens or
         append_tokens > native_kv_checkpoint.max_context_tokens - prompt_tokens)
@@ -225,12 +266,28 @@ pub const PrepareRequest = struct {
     // with this ceiling above the request-specific geometry plan. Query capture
     // and transfer buffers remain separately reserved. Process RSS is also gated.
     pub const max_transient_host_bytes: usize = 3840 * 1024 * 1024;
-    pub const auxiliary_host_bytes: usize = 128 * 1024 * 1024;
+    /// Transfer buffers plus the query capture's floor. A model whose
+    /// capture needs more than the floor reserves its geometry's peak
+    /// (`queryHostBytes`) instead.
+    pub const auxiliary_host_bytes: usize = transfer_host_bytes + query_floor_bytes;
+    pub const transfer_host_bytes: usize = 64 * 1024 * 1024;
+    pub const query_floor_bytes: usize = 64 * 1024 * 1024;
+    /// Hard ceiling on one capture's host peak.
+    pub const max_query_host_bytes: usize = 512 * 1024 * 1024;
+
+    /// Host peak of capturing queries for `consumers` (their values, batch
+    /// records and one backend capture materialization), bounded by the
+    /// hard ceiling rather than the collector's default.
+    pub fn queryHostBytes(consumers: []const runtime.kv.attention_match_queries.Consumer, source_tokens: usize, repeat_tokens: usize, options: runtime.kv.attention_match_queries.Options) !usize {
+        var unbounded = options;
+        unbounded.max_bytes = max_query_host_bytes;
+        return runtime.kv.attention_match_queries.peakBytes(consumers, source_tokens, repeat_tokens, unbounded);
+    }
     pub const fit_workers: usize = 4;
     pub const collection_options: runtime.kv.attention_match_queries.Options = .{ .samples_per_consumer = 320 };
     pub const max_repeat_tokens: usize = 512;
 
-    pub const HostPlan = struct { fit_bytes: usize, reservation_bytes: usize, source_bytes: usize, head_workspace_bytes: usize, workers: usize };
+    pub const HostPlan = struct { fit_bytes: usize, reservation_bytes: usize, source_bytes: usize, head_workspace_bytes: usize, workers: usize, query_bytes: usize = 0 };
 
     pub fn fittingOptions() runtime.kv.attention_match_engine.Options {
         return .{
@@ -298,7 +355,14 @@ pub const PrepareRequest = struct {
         if (workers == 0) return error.CompactionWorkspaceLimit;
         const fit_bytes = try engine.parallelHostBytes(source_bytes, heads, maximum, workers);
         if (fit_bytes > max_transient_host_bytes) return error.CompactionWorkspaceLimit;
-        return .{ .fit_bytes = fit_bytes, .reservation_bytes = try std.math.add(usize, fit_bytes, auxiliary_host_bytes), .source_bytes = source_bytes, .head_workspace_bytes = maximum, .workers = workers };
+        var consumers: [256]runtime.kv.attention_match_queries.Consumer = undefined;
+        var clone_donors: [256]runtime.kv.device_clone.Donor = undefined;
+        var clone_mapping: [256]u32 = undefined;
+        const clone_count = try resolveDonorGeometry(&config, &clone_donors, &clone_mapping);
+        const consumer_count = queryConsumers(&config, clone_donors[0..clone_count], clone_mapping[0..config.num_hidden_layers], &consumers);
+        const query_bytes = try queryHostBytes(consumers[0..consumer_count], tokens, @min(tokens, max_repeat_tokens), collection_options);
+        const reservation = try std.math.add(usize, try std.math.add(usize, fit_bytes, transfer_host_bytes), @max(query_floor_bytes, query_bytes));
+        return .{ .fit_bytes = fit_bytes, .reservation_bytes = reservation, .source_bytes = source_bytes, .head_workspace_bytes = maximum, .workers = workers, .query_bytes = query_bytes };
     }
 
     planned_fit_host_bytes: ?usize = null,
@@ -369,6 +433,9 @@ pub const FitOptions = struct {
     minimum_savings: ?f64 = null,
     checkpoint_roundtrip: bool = false,
     prepare_request: ?*PrepareRequest = null,
+    /// Appends a diagnostic install must admit after it (a backend with
+    /// fixed capacity sizes the installed cache from it).
+    install_append_tokens: ?usize = null,
 };
 
 /// Address-stable private cache owner. Initialize only at its final address:
@@ -435,12 +502,9 @@ pub const Shadow = struct {
     ) !CloneResult {
         const destination = &self.storage.?;
         const hook = destination.device_write_hook orelse return error.UnsupportedCompactionQueryRoute;
-        if (comptime build_options.enable_cuda) {
-            if (cuda_compute.CudaCompute.attentionMatchReceiver(runner.context.backend)) |compute| {
-                const mode: cuda_compute.AttentionMatchCloneMode = if (allow_fitted) .bias_aware else .exact_only;
-                if (try cuda_compute.cloneInstalledAttentionMatch(compute, destination, source, request, mode)) |result|
-                    return .{ .result = result, .fitted = true };
-            }
+        if (Receiver.of(runner.context.backend)) |receiver| {
+            if (try receiver.cloneInstalled(destination, source, request, allow_fitted)) |result|
+                return .{ .result = result, .fitted = true };
         }
         const result = try hook.cloneExactPrefix(source.device_write_hook orelse return missing_source_hook, request);
         return .{ .result = result, .fitted = false };
@@ -903,7 +967,7 @@ pub const Runtime = struct {
         const export_ns = mtpProfileElapsedNs(true, self.context.io, export_started);
         phase = "upload";
         const upload_started = mtpProfileTimestamp(true, self.context.io);
-        // The diagnostic upload and install measure the CUDA owner only.
+        // The diagnostic upload and install measure the backend's owner.
         const install = platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_INSTALL");
         var install_ns: u64 = 0;
         var candidate_device_bytes: usize = 0;
@@ -924,7 +988,21 @@ pub const Runtime = struct {
                 install_ns = mtpProfileElapsedNs(true, self.context.io, install_started);
             }
         };
-        if (install and receiver != .cuda) return error.UnsupportedAttentionMatchRoute;
+        if (comptime build_options.enable_metal) if (receiver == .metal) {
+            const raw = receiver.metal.provider_impl.raw_decode_runtime orelse return error.UnsupportedAttentionMatchRoute;
+            const append_tokens = @min(probe_options.install_append_tokens orelse 8192, native_kv_checkpoint.max_context_tokens - @min(native_kv_checkpoint.max_context_tokens, source.total_tokens));
+            var uploaded: ?metal_attention_match.DeviceState = try metal_attention_match.DeviceState.upload(self.context.allocator, raw, candidate.state, .f16, limits, append_tokens, control);
+            defer if (uploaded) |*device| device.deinit();
+            candidate_device_bytes = uploaded.?.allocated_bytes;
+            upload_ns = mtpProfileElapsedNs(true, self.context.io, upload_started);
+            if (install) {
+                if (!residual_fit) return error.UnsupportedAttentionMatchRoute;
+                phase = "install";
+                const install_started = mtpProfileTimestamp(true, self.context.io);
+                try metal_attention_match.install(source_storage, source.sequence_id orelse return error.UnsupportedAttentionMatchRoute, &uploaded, source.total_tokens, source_revision, control, probe_options.cycle != null);
+                install_ns = mtpProfileElapsedNs(true, self.context.io, install_started);
+            }
+        };
         const digest = exported.file_sha256;
         // Keep the complete diagnostic on one line without exceeding the
         // standard formatter's 32-argument limit.
@@ -1006,19 +1084,26 @@ pub const Runtime = struct {
     /// Identical appended and teacher-forced answer tokens keep comparisons at
     /// the same logical positions, even when a candidate's greedy choice differs.
     pub fn probeAttentionMatchCycles(self: *Runtime, tokens: []const i64, logits: []const f32, source: *const NativeDecodeState, cycles: usize, append_tokens: usize, answer_tokens: usize, minimum_savings: f64) !void {
-        if (comptime !build_options.enable_cuda) return error.UnsupportedCompactionQueryRoute;
-        if (!platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_INSTALL") or
-            !platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_CUDA") or
+        const receiver = Receiver.of(self.context.backend) orelse return error.UnsupportedCompactionQueryRoute;
+        if (!receiver.prepares()) return error.UnsupportedCompactionQueryRoute;
+        // CUDA cycles fit on the device cooperatively; Metal fits on the host.
+        // (A comparison with the tag whose payload is `noreturn` in a build
+        // without that backend is not reliable, so ask for the live tag.)
+        const device_fit = receiver == .metal or (platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_CUDA") and
+            platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_COOPERATIVE"));
+        if (!platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_INSTALL") or !device_fit or
             !platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_RESIDUAL") or
-            !platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_COOPERATIVE") or
             cycles == 0 or cycles > 20 or append_tokens < 512 or append_tokens > 2048 or append_tokens > tokens.len or
             answer_tokens == 0 or answer_tokens > 32 or !std.math.isFinite(minimum_savings) or minimum_savings <= 1 or
-            logits.len != self.context.model.vocab_size) return error.InvalidCompactionProbe;
+            logits.len != self.context.model.vocab_size)
+        {
+            std.log.err("attention_match_cycles_refused cycles={d} append_tokens={d} answer_tokens={d} source_tokens={d} logits={d} vocab={d} device_fit={d}", .{ cycles, append_tokens, answer_tokens, tokens.len, logits.len, self.context.model.vocab_size, @intFromBool(device_fit) });
+            return error.InvalidCompactionProbe;
+        }
         const capacity = tokens.len + cycles * (append_tokens + answer_tokens);
         if (capacity > native_kv_checkpoint.max_context_tokens) return error.CompactionQueryLimit;
-        const compute = cuda_compute.CudaCompute.attentionMatchReceiver(self.context.backend) orelse return error.UnsupportedCompactionQueryRoute;
         const source_storage = source.kv_storage orelse return error.UnsupportedCompactionQueryRoute;
-        const source_revision = try cuda_compute.attentionMatchRevision(compute, source_storage);
+        const source_revision = try receiver.revision(source_storage);
         const source_length = source.total_tokens;
         const source_sequence = source.sequence_id;
         var exact: Shadow = .{};
@@ -1050,7 +1135,7 @@ pub const Runtime = struct {
                 @memcpy(history[length..][0..suffix.len], suffix);
                 length += suffix.len;
             }
-            const before_revision = try cuda_compute.attentionMatchRevision(compute, &compacted.storage.?);
+            const before_revision = try receiver.revision(&compacted.storage.?);
             var query_stats: QueryStats = .{};
             const started = mtpProfileTimestamp(true, self.context.io);
             var queries = try self.collectAttentionMatchQueries(history[0..length], &compacted.state.?, .{
@@ -1067,8 +1152,9 @@ pub const Runtime = struct {
                 .cycle = cycle + 1,
                 .minimum_savings = if (cycle == 0) null else minimum_savings,
                 .checkpoint_roundtrip = true,
+                .install_append_tokens = capacity - length,
             });
-            const after_revision = try cuda_compute.attentionMatchRevision(compute, &compacted.storage.?);
+            const after_revision = try receiver.revision(&compacted.storage.?);
             if (after_revision != before_revision + 1 or stats.completed_chunks == 0 or stats.candidate_global_bytes >= stats.source_global_bytes) return error.CompactionCycleDidNotCompact;
             const answer_start = length;
             var matches: usize = 0;
@@ -1100,10 +1186,10 @@ pub const Runtime = struct {
                 history[length] = @intCast(expected);
                 length += 1;
             }
-            const activity = (try cuda_compute.installedAttentionMatchActivity(compute, &compacted.storage.?, compacted.state.?.sequence_id.?)) orelse return error.InvalidCompactionProbe;
+            const activity = (try receiver.activity(&compacted.storage.?, compacted.state.?.sequence_id.?)) orelse return error.InvalidCompactionProbe;
             if (activity.invalid or exact.state.?.total_tokens != length or compacted.state.?.total_tokens != length or
                 source.total_tokens != source_length or source.sequence_id != source_sequence or
-                try cuda_compute.attentionMatchRevision(compute, source_storage) != source_revision) return error.CompactionSourceChanged;
+                try receiver.revision(source_storage) != source_revision) return error.CompactionSourceChanged;
             all_matches += matches;
             all_comparisons += comparisons;
             std.log.info("attention_match_cycle cycle={d} logical_tokens={d} completed_chunks={d} greedy_matches={d} greedy_comparisons={d} answer_appends={d} max_logit_relative_l2={d} ragged_repeat_calls={d} installed_revision={d} checkpoint_roundtrip=1 source_unchanged=1 invalid=0 incremental_savings_ratio={d}", .{
@@ -1152,9 +1238,8 @@ pub const Runtime = struct {
             .max_host_bytes = max_host_bytes,
             .control = .{ .context = self, .check_fn = checkAttentionMatchQueryWork },
         };
-        if (comptime build_options.enable_cuda) {
-            if (cuda_compute.CudaCompute.attentionMatchReceiver(self.context.backend)) |compute|
-                if (try cuda_compute.snapshotInstalledAttentionMatch(compute, storage, self.context.allocator, request)) |snapshot| return snapshot;
+        if (Receiver.of(self.context.backend)) |receiver| {
+            if (try receiver.snapshotInstalled(storage, self.context.allocator, request)) |snapshot| return snapshot;
         }
         return runtime.kv.attention_match_snapshot.capture(self.context.allocator, request, try hook.attentionMatchReader());
     }
@@ -1227,25 +1312,18 @@ pub const Runtime = struct {
         for (donors[0..donor_count]) |donor| {
             kv_row_bytes = try std.math.add(usize, kv_row_bytes, try dtype.bytesForTokenPairChecked(donor.heads, donor.dim));
         }
-        var count: usize = 0;
-        for (layer_donors[0..model.num_hidden_layers], 0..) |donor_index, layer| {
-            if (model.layerUsesSlidingAttention(layer)) continue;
-            const donor = donors[donor_index];
-            consumers[count] = .{
-                .layer = @intCast(layer),
-                .donor = donor.layer,
-                .query_heads = model.num_attention_heads,
-                .kv_heads = donor.heads,
-                .dim = donor.dim,
-            };
-            count += 1;
-        }
+        const count = queryConsumers(model, donors[0..donor_count], layer_donors[0..model.num_hidden_layers], &consumers);
+        // The capture's host peak follows the model geometry (A4B's five
+        // global layers need more than the default floor). A prepare request
+        // reserved exactly this peak in `PrepareRequest.hostPlan`.
+        var collection = options.collection;
+        collection.max_bytes = @max(collection.max_bytes, try PrepareRequest.queryHostBytes(consumers[0..count], source_tokens.len, repeat_tokens.len, collection));
         const shadow_rows = std.mem.alignForward(usize, source_tokens.len + repeat_tokens.len, 16);
         // Doubling capacities plus all prior growth copies are below 4x final
         // required capacity. Page tables/activations are charged by the backend.
         const shadow_kv_bytes = try std.math.mul(usize, try std.math.mul(usize, shadow_rows, 4), kv_row_bytes);
         if (options.prefix_mode == .replay and shadow_kv_bytes > options.max_shadow_kv_bytes) return error.CompactionQueryLimit;
-        var collector = try queries.Collector.init(self.context.allocator, consumers[0..count], source_tokens.len, repeat_tokens.len, options.collection);
+        var collector = try queries.Collector.init(self.context.allocator, consumers[0..count], source_tokens.len, repeat_tokens.len, collection);
         errdefer collector.deinit();
         var execution_scope = try self.context.execution.acquireScope();
         defer if (execution_scope) |*scope| scope.deinit();
@@ -1313,13 +1391,13 @@ pub const Runtime = struct {
                 try gpt_arch.forwardHiddenOnly(self.context.backend, self.context.allocator, self.context.model.*, pass_tokens[offset..end], 1, shadow.total_tokens, &context);
                 offset = end;
             }
+            if (ragged_shadow) {
+                const owner = Receiver.of(self.context.backend) orelse return error.UnsupportedCompactionQueryRoute;
+                const activity = (try owner.activity(storage, shadow.sequence_id.?)) orelse return error.UnsupportedCompactionQueryRoute;
+                if (activity.invalid or activity.attention_calls == 0 or activity.donor_appends == 0) return error.UnsupportedCompactionQueryRoute;
+                if (options.stats) |stats| stats.ragged_repeat_calls = activity.attention_calls;
+            }
             if (comptime build_options.enable_cuda) {
-                if (ragged_shadow) {
-                    const compute = receiver orelse return error.UnsupportedCompactionQueryRoute;
-                    const activity = (try cuda_compute.installedAttentionMatchActivity(compute, storage, shadow.sequence_id.?)) orelse return error.UnsupportedCompactionQueryRoute;
-                    if (activity.invalid or activity.attention_calls == 0 or activity.donor_appends == 0) return error.UnsupportedCompactionQueryRoute;
-                    if (options.stats) |stats| stats.ragged_repeat_calls = activity.attention_calls;
-                }
                 if (repeat_scope) |scope| {
                     const measured = scope.counts();
                     if (measured.launches == 0) return error.UnsupportedCompactionQueryRoute;
