@@ -28635,8 +28635,97 @@ tree. The grouped flash image was regenerated with
 `regen_cuda_standalone.py --family unmasked_gqa_flash --write` (NVCC 13.0.88)
 after tile codegen; its check passes.
 
+### The rows round 5 left queued, and E2B/E4B at the window, 2027-01-02
+
+No code change; every row is the planned path of the round 5 build
+(`new` = `efe9b12838` code, ReleaseFast full install; `base` = plan-2106
+`be7344dd2b`), glowworm, exclusive priority lane, quiet GPU and no other
+tenant (`others=0`) on every request, vLLM 0.35 and llama.cpp v1.2.0.
+
+**Why the queued jobs had not run.** They were waiting in the GPU lock, not
+skipping: the wrapper serves the oldest waiter first (priority jobs count
+30 minutes older), and older shared and priority work kept them behind for
+about two hours. What would have lost them is their quiet-GPU check: inside
+the hold it waited up to 30 minutes and then skipped the whole job. The
+job scripts now wait at most 10 minutes and run anyway, marking the log
+(no row below needed it).
+
+**DiffusionGemma at 259,930 prompt tokens** (`dgfinal.sh`, 512 tokens,
+one request an arm after the 121-token warm-up, nonce 1000):
+
+| Arm | Request, s | Prefill, s | Passes | Pass, ms (median) | Device MiB |
+|---|---:|---:|---:|---:|---:|
+| new | **214.5** | 199.1 | 26 | 545 | 61,765 |
+| vLLM | 332.9 (first token 330.5) | | | | 64,883 (pool) |
+
+The whole request is 0.64 of vLLM's, at 95% of its device memory. Both
+answers start with the history of Paris.
+
+**DiffusionGemma images and video** (`dgmedia.sh`, 4 requests a case,
+medians, ms; every answer found all its marks):
+
+| Case | Prompt tokens | Base | New | vLLM | New / vLLM | Device MiB: new / vLLM |
+|---|---:|---:|---:|---:|---:|---|
+| 8 images | 2,129 | 2,375 | **2,230** | 3,074 | 0.73 | 51,107 / 61,397 (pool) |
+| 4-frame video | 326 | 824 | **779** | 967 | 0.81 | 51,107 / 61,397 |
+| 16-frame video | 1,202 | 1,525 | **1,432** | 1,814 | 0.79 | 51,418 / 61,401 |
+
+The 4-frame video gap (1,084 against 1,017 ms, before the shared planned
+tower and the 64-row flash entry) is gone.
+
+**E2B and E4B at the window** (`win.sh`: one request after a 122-token
+warm-up, 2,845 paragraphs, 65 tokens; llama.cpp `-c 131200`, measured two
+hours earlier in the same night, also alone on the device):
+
+| Model | Prompt tokens ours / llama.cpp | Prefill, s: ours / llama.cpp | Decode, ms a token | Device MiB | Device / llama.cpp |
+|---|---|---|---|---|---:|
+| E2B | 130,900 / 130,907 | **13.64** / 17.70 | 16.56 / 16.85 | 2,687 / 2,625 | 1.02 |
+| E4B | 130,900 / 130,907 | **26.76** / 31.33 | 31.49 / 30.76 | 5,469 / 5,350 | 1.02 |
+
+Prefill was 20.1 against 17.6 s (E2B) and 34.4 against 32.1 s (E4B) on the
+pre-plan route (d94c9d5212); on the planned prefill with the 64-row
+width-512 flash entry it is 23% (E2B) and 15% (E4B) ahead. Device memory at
+the window was 1.30 and 1.28 times llama.cpp's; it is now 1.02 on both (the
+sliding layers' window stores and the F16 key rows since). E4B's decode
+step at the window is 2.4% behind. The responses differ from llama.cpp's
+because llama-server's chat template (seven more tokens) starts a thinking
+turn; they were not compared. No profile was needed.
+
+**Resumed checkpoint steps.** On A4B `POST /ai/v1/generate/context/checkpoint`
+returns `INVALID_KV_CHECKPOINT` / `CompactionQueryLimit`: the query
+collector's 64 MiB bound (`attention_match_queries.Options.max_bytes`) is
+below what 320 samples of A4B's five global layers need (5 x 16 x 512 F32
+values a sample, 52 MB, plus a 16.8 MB capture of 512 rows), so A4B
+checkpoints are refused before any fit. On E4B (`checkpoint_resume_steps.py`,
+the `fact` fixture, 8,189 tokens, 128 tokens, f16 checkpoint, prepare 30.9
+s, savings 1.83x):
+
+| Request | Prefill, ms | Decode, ms (128 tokens) | ms a token |
+|---|---:|---:|---:|
+| resumed | 160 to 174 | 2,938 to 2,956 | 23.2 |
+| plain | 831 to 847 | 1,933 to 1,935 | 15.2 |
+
+A resumed step is 1.5 times a plain one. A sync-after-launch profile
+(graphs off) puts the difference in `attention_match_partial_word_f16`:
+1,156 ms of the resumed request's 3.3 s of kernels (41 launches a step,
+about 9 ms a step), where the plain request's decode attention
+(`antfly_gqa_attention_decode_f16_staged_group_stage1_f32` and its second
+stage) takes about 1.9 ms a step. The kernel runs one CTA per 256 kept rows
+and query head (24 CTAs on a sliding layer) and walks its rows serially.
+Overlapping the row loads inside that structure (four rows a warp, eight
+rows a batch in the value sum; local tag `wip-fitted-attention-ilp`) was
+0.86 to 1.12 times as fast on the F16 shapes in a standalone harness and
+not bit-identical with a softcap, so it was dropped. The fix is more CTAs
+(shorter splits) or a KV-head-grouped read like the plain decode kernel.
+
 ### Not done
 
+- A4B native KV checkpoints are refused (`CompactionQueryLimit`, above).
+- The resumed-checkpoint decode step on E4B is 1.5 times a plain step: the
+  fitted-cache attention kernel needs more parallelism (above).
+- The DiffusionGemma refinement pass (about 35 ms over vLLM's at short and
+  mid prompts) was not started: the GPU queue did not allow it.
+- E4B's decode step at the window is 2.4% behind llama.cpp.
 - A video oracle, which needs a working video decoder for transformers
   on the host.
 - The A4B Metal lanes are done: one schedule, bit-identical prefill logits
