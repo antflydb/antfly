@@ -1703,6 +1703,50 @@ test "conformer CUDA subsampling and relative attention routes match the generic
     try std.testing.expectEqual(want_pointwise.len, got_pointwise.len);
     for (want_pointwise, got_pointwise) |expected, value| try std.testing.expectApproxEqAbs(expected, value, 1e-4 * @max(1, @abs(expected)));
 
+    // The convolution module's GLU, centered depthwise convolution, bias and
+    // SiLU in one program against the unfused time-major chain.
+    {
+        const rows = 29;
+        const dim = 48;
+        const kernel = 9;
+        const expanded_values = try values.fill(a, rows * 2 * dim, 0.23);
+        defer a.free(expanded_values);
+        const channel_values = try values.fill(a, dim * kernel, 0.41);
+        defer a.free(channel_values);
+        const taps = try a.alloc(f32, kernel * dim);
+        defer a.free(taps);
+        for (0..dim) |c| for (0..kernel) |j| {
+            taps[j * dim + c] = channel_values[c * kernel + j];
+        };
+        const bias_values = try values.fill(a, dim, 0.67);
+        defer a.free(bias_values);
+        const expanded = try cb.fromFloat32Shape(expanded_values, &shapeI32(.{ rows, 2 * dim }));
+        defer cb.free(expanded);
+        const folded = PreparedDepthwise{
+            .time_major = try cb.fromFloat32Shape(taps, &shapeI32(.{ kernel, dim })),
+            .channel_major = try cb.fromFloat32Shape(channel_values, &shapeI32(.{ dim, 1, kernel, 1 })),
+            .bias = try cb.fromFloat32Shape(bias_values, &shapeI32(.{dim})),
+            .kernel = kernel,
+        };
+        defer folded.deinit(&cb);
+        compute.pointwise_conv_vendor = false;
+        try std.testing.expect((try cb.gatedDepthwiseSilu(expanded, folded.channel_major, folded.bias, rows, dim, kernel)) == null);
+        const glu = (try cb.gluRows(expanded, rows, dim)).?;
+        defer cb.free(glu);
+        const padding = try depthwisePadding(&cb, a, kernel, dim);
+        defer cb.free(padding);
+        const chain = (try depthwiseTimeMajor(&cb, a, folded, glu, padding, rows, dim)).?;
+        defer cb.free(chain);
+        compute.pointwise_conv_vendor = true;
+        const one = (try cb.gatedDepthwiseSilu(expanded, folded.channel_major, folded.bias, rows, dim, kernel)).?;
+        defer cb.free(one);
+        const want = try cb.toFloat32(chain, a);
+        defer a.free(want);
+        const got = try cb.toFloat32(one, a);
+        defer a.free(got);
+        try std.testing.expectEqualSlices(f32, want, got);
+    }
+
     // Token-major relative attention against the head-major tiles.
     const heads = 4;
     const head_dim = 32;

@@ -3531,7 +3531,7 @@ pub const CudaCompute = struct {
     ctx: context_mod.CudaContext,
     scalar_clamp_kernel: @import("scalar_clamp.zig").Kernel = .{},
     relative_score_softmax: RelativeScoreSoftmax = .{},
-    conv2d_relu_depthwise: Conv2dReluDepthwise = .{},
+    convolution_fused: ConvolutionFused = .{},
     /// Greedy transducer decoding (`transducer_core.zig`), loaded on first use.
     transducer_step: @import("transducer_core.zig").Program = .{},
     relative_score_softmax_launches: u64 = 0,
@@ -6010,7 +6010,7 @@ pub const CudaCompute = struct {
         self.scalar_clamp_kernel.deinit(&self.ctx);
         self.row_selection_stats.deinit(&self.ctx);
         self.relative_score_softmax.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
-        self.conv2d_relu_depthwise.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
+        self.convolution_fused.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
         self.transducer_step.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
         if (self.capability_profile == .florence2 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("FLORENCE2 cuda_fused_attention_input_calls={d}\nFLORENCE2 cuda_fused_qkv_split_calls={d}\n", .{ self.florence.fused.attention_input_calls, self.florence.fused.split_calls });
@@ -22572,9 +22572,9 @@ const RelativeScoreSoftmax = @import("embedded_module.zig").EmbeddedModule(struc
     pub const image = @import("embedded_module.zig").profile(relative_score_catalog.relative_score_softmax).image;
 }, relative_score_catalog.relative_score_softmax_entries);
 
-const Conv2dReluDepthwise = @import("embedded_module.zig").EmbeddedModule(struct {
-    pub const image = @import("embedded_module.zig").profile(relative_score_catalog.conv2d_relu_depthwise).image;
-}, relative_score_catalog.conv2d_relu_depthwise_entries);
+const ConvolutionFused = @import("embedded_module.zig").EmbeddedModule(struct {
+    pub const image = @import("embedded_module.zig").profile(relative_score_catalog.convolution_fused).image;
+}, relative_score_catalog.convolution_fused_entries);
 
 /// `ComputeBackend.convReluDepthwise2d` (`lib/tile`
 /// `native_convolution.StencilReluDepthwise`): the one-channel dense
@@ -22585,7 +22585,7 @@ fn convReluDepthwise2dOp(ctx: *anyopaque, input_ct: CT, dense_weight_ct: CT, den
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (!self.pointwise_conv_vendor) return null;
     if (self.ctx.info.compute_major * 10 + self.ctx.info.compute_minor < 75) return null;
-    if (self.conv2d_relu_depthwise.module == null and (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active)) return null;
+    if (self.convolution_fused.module == null and (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active)) return null;
     if (channels == 0 or kernel == 0 or stride == 0) return error.InvalidShape;
     const mid_h = (std.math.add(usize, height, 2 * padding) catch return error.InvalidShape) -| (kernel - 1);
     const mid_w = (std.math.add(usize, width, 2 * padding) catch return error.InvalidShape) -| (kernel - 1);
@@ -22607,14 +22607,52 @@ fn convReluDepthwise2dOp(ctx: *anyopaque, input_ct: CT, dense_weight_ct: CT, den
     }
     var output = try OwnedF32Output.alloc(self, &.{ 1, @intCast(channels), @intCast(out_h), @intCast(out_w) }, count);
     defer output.deinit();
-    try self.conv2d_relu_depthwise.init(&self.ctx);
+    try self.convolution_fused.init(&self.ctx);
     var dst = output.buffer.ptr;
     var src = input.buffer.ptr;
     var pointers = [_]driver_mod.CUdeviceptr{ tensors[0].buffer.ptr, tensors[1].buffer.ptr, tensors[2].buffer.ptr, tensors[3].buffer.ptr };
     var dims = [_]u32{ @intCast(channels), @intCast(height), @intCast(width), @intCast(mid_h_out), @intCast(mid_w_out), @intCast(out_h), @intCast(out_w), @intCast(kernel), @intCast(stride), @intCast(padding) };
     var args = [_]?*anyopaque{ &dst, &src, &pointers[0], &pointers[1], &pointers[2], &pointers[3], &dims[0], &dims[1], &dims[2], &dims[3], &dims[4], &dims[5], &dims[6], &dims[7], &dims[8], &dims[9] };
     const threads = @import("antfly_tile").native_convolution.StencilReluDepthwise.threads;
-    try self.conv2d_relu_depthwise.launch(&self.ctx, .fused, @intCast((count + threads - 1) / threads), 1, threads, &args);
+    try self.convolution_fused.launch(&self.ctx, .stencil_relu_depthwise, @intCast((count + threads - 1) / threads), 1, threads, &args);
+    self.stats.launch_elementwise += 1;
+    return output.intoTensor();
+}
+
+/// `ComputeBackend.gatedDepthwiseSilu` (`lib/tile`
+/// `native_convolution.GatedDepthwiseSilu`): GLU, centered depthwise
+/// convolution, bias and SiLU over time-major rows in one program (`weight`
+/// `[dim, kernel_size]`, the op's contract). Taken with
+/// `pointwise_conv_vendor` (the conformer convolution policy); declines
+/// otherwise.
+fn gatedDepthwiseSiluOp(ctx: *anyopaque, input_ct: CT, weight_ct: CT, bias_ct: CT, rows: usize, dim: usize, kernel_size: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!self.pointwise_conv_vendor) return null;
+    if (self.ctx.info.compute_major * 10 + self.ctx.info.compute_minor < 75) return null;
+    if (self.convolution_fused.module == null and (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active)) return null;
+    if (rows == 0 or dim == 0 or kernel_size == 0 or kernel_size % 2 == 0) return error.InvalidShape;
+    const count = try checkedMul(rows, dim);
+    if (count > std.math.maxInt(u32) or rows > std.math.maxInt(i32) / 2) return null;
+    const input = tensorFromCt(input_ct);
+    const weight = tensorFromCt(weight_ct);
+    const bias = tensorFromCt(bias_ct);
+    try ensureF32(input);
+    try ensureF32(weight);
+    try ensureF32(bias);
+    try ensureCount(input, try checkedMul(count, 2));
+    try ensureCount(weight, try checkedMul(kernel_size, dim));
+    try ensureCount(bias, dim);
+    var output = try OwnedF32Output.alloc2(self, rows, dim, count);
+    defer output.deinit();
+    try self.convolution_fused.init(&self.ctx);
+    var dst = output.buffer.ptr;
+    var src = input.buffer.ptr;
+    var weight_ptr = weight.buffer.ptr;
+    var bias_ptr = bias.buffer.ptr;
+    var dims = [_]u32{ @intCast(rows), @intCast(dim), @intCast(kernel_size) };
+    var args = [_]?*anyopaque{ &dst, &src, &weight_ptr, &bias_ptr, &dims[0], &dims[1], &dims[2] };
+    const threads = @import("antfly_tile").native_convolution.GatedDepthwiseSilu.threads;
+    try self.convolution_fused.launch(&self.ctx, .gated_depthwise_silu, @intCast((count + threads - 1) / threads), 1, threads, &args);
     self.stats.launch_elementwise += 1;
     return output.intoTensor();
 }
@@ -37496,6 +37534,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .linearStrictF32 = &linearStrictF32,
     .relativeShiftAttention = &relativeShiftAttentionF32Op,
     .convReluDepthwise2d = &convReluDepthwise2dOp,
+    .gatedDepthwiseSilu = &gatedDepthwiseSiluOp,
     .linearPackedNamed = &embeddingGemma2PackedNamed,
     .linearNoBiasPlanned = &linearNoBiasPlanned,
     .linearNoBiasPair = &linearNoBiasPair,

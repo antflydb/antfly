@@ -210,11 +210,44 @@ pub const StencilReluDepthwise = struct {
         \\                    mid += input[(unsigned int)iy * width + (unsigned int)ix] * dense_weight[(c * kernel + uy) * kernel + ux];
         \\                }
         \\            }
-        \\            mid = mid > 0.0f ? mid : 0.0f;
+        \\            mid = fmaxf(mid, 0.0f);
         \\            acc += mid * depthwise_weight[(c * kernel + ky) * kernel + kx];
         \\        }
         \\    }
         \\    out[idx] = acc;
+        \\}
+        \\
+    ;
+};
+
+/// The Conformer convolution core on time-major rows in one pass: the GLU
+/// over the halves of `[rows, 2 * dim]` (`value / (1 + exp(-gate))`), the
+/// centered depthwise convolution over time (`weight [dim, kernel]`, taps
+/// in order, each product rounded before its sum, as the causal stencil
+/// program `antfly_causal_depthwise` with explicit multiply-add does), the
+/// bias, then SiLU (`x / (1 + exp(-x))`). The GLU rows, the padded copy, the
+/// centered slice and the materialized bias of the unfused chain are never
+/// stored; each output equals that chain's bit for bit.
+pub const GatedDepthwiseSilu = struct {
+    pub const export_name = "antfly_gated_depthwise_silu_f32";
+    pub const threads = 256;
+    pub const cuda_source = "extern \"C\" __global__ void " ++ export_name ++
+        "(float *out, const float *input, const float *weight, const float *bias, unsigned int rows, unsigned int dim, unsigned int kernel) {\n" ++
+        \\    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        \\    if ((size_t)idx >= (size_t)rows * dim) return;
+        \\    unsigned int row = idx / dim;
+        \\    unsigned int c = idx - row * dim;
+        \\    int pad = (int)((kernel - 1u) / 2u);
+        \\    float sum = 0.0f;
+        \\    for (unsigned int k = 0; k < kernel; ++k) {
+        \\        int source = (int)row + (int)k - pad;
+        \\        if (source < 0 || source >= (int)rows) continue;
+        \\        size_t base = (size_t)source * dim * 2u;
+        \\        float gated = input[base + c] / (1.0f + expf(-input[base + dim + c]));
+        \\        sum = __fadd_rn(sum, __fmul_rn(gated, weight[(size_t)c * kernel + k]));
+        \\    }
+        \\    float value = sum + bias[c];
+        \\    out[idx] = value / (1.0f + expf(-value));
         \\}
         \\
     ;
