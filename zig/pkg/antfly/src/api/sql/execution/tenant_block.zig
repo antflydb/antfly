@@ -18,7 +18,7 @@
 //! Only the final, coalesced images enter the document stream.
 const std = @import("std");
 const local = @import("antfly_local_sources");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const Adapter = @import("execution.zig").Adapter;
 const docs = @import("tenant_documents.zig");
 const grants = @import("tenant_grant.zig");

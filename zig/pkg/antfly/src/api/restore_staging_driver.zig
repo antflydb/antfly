@@ -22,27 +22,7 @@ const staging = @import("../metadata/restore_staging.zig");
 const backup = @import("antfly_local_sources").api_backup_contract;
 const group_ids = @import("antfly_local_sources").common_group_ids;
 
-pub const SourceTable = struct {
-    source_table_id: u64,
-    /// Fresh destination allocation from the authenticated target catalog cut,
-    /// never copied from a portable manifest or source Resource.
-    destination_relation_oid: ?u64 = null,
-    manifest: *const backup.TableBackupManifest,
-    trigger_destination_incarnation: ?[16]u8 = null,
-    trigger_routines: []const @import("antfly_local_sources").sql_catalog.trigger_restore.RoutineMove = &.{},
-    catalog_binding: ?@import("antfly_local_sources").system_catalog_domain.Resource = null,
-    existing_name: ?[]const u8 = null,
-    destination_name: ?[]const u8 = null,
-    /// In-memory admission from the durable cluster request, never a
-    /// property of the backup or its destination spelling.
-    schema_only_overwrite: bool = false,
-    /// Exact primary identities from the authenticated cohort, in manifest
-    /// shard order. They are not inferred from potentially historical group IDs.
-    repository_schema_digest: ?[32]u8 = null,
-    native_descriptor: ?@import("antfly_local_sources").system_catalog_domain.RelationPersistence.Descriptor = null,
-    namespaces: []const @import("antfly_local_sources").storage_db_doc_identity.Namespace = &.{},
-    seals: []const @import("antfly_local_sources").storage_db_native_backup_seal.Handle = &.{},
-};
+pub const SourceTable = @import("restore_source_table.zig").SourceTable;
 pub const Selection = struct { plan: ?staging.Plan, skipped: []const []const u8 };
 
 const local_sources = @import("antfly_local_sources");

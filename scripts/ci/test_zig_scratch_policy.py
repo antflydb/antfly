@@ -10240,24 +10240,64 @@ class QueryAuthorizationPolicy(unittest.TestCase):
     def test_owner_failures_and_empty_pages_are_checked_before_retry_and_delivery(self):
         source = (ROOT / "antfly/src/api/table_reads.zig").read_text()
         body = function_flow(source, "runDistributedQuery")
-        attempt = body.index("source.queryAttempt(")
-        denial = body.index(
-            "if(query_authorization.permissionFailure(err))returnerr", attempt
-        )
-        failure = body.index("tryquery_authorization.checkCoordinator(&timed)", denial)
-        retry = body.index("if(attempt+1<limit)continue", failure)
-        guard = body.index("errdeferif(page)|*owned|owned.deinit(alloc)", retry)
-        buffered = body.index("if(page==nullorpage.?.delivered_bytes==null){", guard)
-        policy = body.index("requireLiveStatementPolicy(", buffered)
-        release = body.index("tryquery_authorization.checkCoordinator(&timed)", policy)
-        synchronous = body.index(
-            "}else{if(delivery==nullorpage.?.json.len!=0)"
-            "returnerror.QueryDeliveryFailed;}",
-            release,
-        )
-        self.assertLess(synchronous, body.index("returnpage;"))
+        self.assertIn("constretained=req.native_query_cut!=null;", body)
         self.assertIn("constdelivery=if(retained)nullelseDelivery.forQuery(", body)
-        self.assertNotIn("orelsereturnnull", body[attempt:release])
+        self.assertIn("returnbinding.view.joined_snapshot!=null;", body)
+        self.assertIn("ctx.admit(gate)catch|err|{ctx.failure=err;returnfalse;}", body)
+        self.assertIn(
+            ".grant=>tryquery_authorization.checkCoordinator(ctx.request)", body
+        )
+        self.assertIn(
+            ".retained_policy=>requireLiveStatementPolicy(ctx.allocator,ctx.reader.catalog,"
+            "ctx.table_name,ctx.request.*)catch|err|returnquery_authorization.coordinatorFailure(ctx.request,err)",
+            body,
+        )
+        attempt = body.index("ctx.page=ctx.reader.queryAttempt(")
+        denial = body.index(
+            "ctx.failure=err;if(query_authorization.permissionFailure(err))return.denied;",
+            attempt,
+        )
+        page = body.index(
+            "constpage=ctx.pageorelsereturn.empty;"
+            "if(page.delivered_bytes==null)return.buffered;"
+            "returnif(ctx.sink!=nullandpage.json.len==0).deliveredelse.invalid_delivery;",
+            denial,
+        )
+        guard = body.index("errdeferif(adapter.page)|*owned|owned.deinit(alloc);", page)
+        dispatch = body.index("returnswitch(runtime.run(&.{.ptr=&adapter,", guard)
+        self.assertNotIn("orelsereturnnull", body[attempt:dispatch])
+        self.assertIn(
+            ".request=&timed,.policy=consistency,.sink=delivery", body[page:guard]
+        )
+        self.assertIn(
+            ".retained=retained,.check=Adapter.check,.execute=Adapter.execute,.pinned=Adapter.pinned,",
+            body[dispatch:],
+        )
+        self.assertIn(
+            ".ready=>adapter.page,.failed=>adapter.failureorelse", body[dispatch:]
+        )
+
+        # A synchronous sink has already consumed its grant. Empty and buffered
+        # replies must pass the release gate, including after a topology retry.
+        coordinator = (ROOT / "antfly-embedded/src/query/coordinator.zig").read_text()
+        run = function_flow(coordinator, "run")
+        execute = run.index(
+            "if(!req.check(req.ptr,if(attempt==0).deadlineelse.grant))return.failed;"
+            "constreply=req.execute(req.ptr,attempt);"
+        )
+        release = run.index(
+            ".empty,.buffered=>{"
+            "if(req.retainedandreply==.bufferedand!req.check(req.ptr,.retained_policy))return.failed;"
+            "returnif(req.check(req.ptr,.grant)).readyelse.failed;}",
+            execute,
+        )
+        retry = run.index(
+            "if(!req.check(req.ptr,.grant)orreq.pinned(req.ptr))return.failed;", release
+        )
+        self.assertIn(".denied=>return.failed,", run[execute:retry])
+        self.assertIn(".delivered=>return.ready,", run[execute:retry])
+        self.assertIn(".invalid_delivery=>return.invalid_delivery,", run[execute:retry])
+        self.assertLess(retry, run.index("constexhausted:contract.Outcome="))
 
     def test_standby_query_handoff_checks_the_same_tenure_at_every_sink(self):
         source = (ROOT / "antfly/src/api/table_reads.zig").read_text()

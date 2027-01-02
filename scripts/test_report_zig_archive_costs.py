@@ -103,6 +103,13 @@ class ArchiveCosts(unittest.TestCase):
             self.assertEqual(result["units"]["a"]["unique_text_bytes"], 8)
             self.assertEqual(result["units"]["b"]["repeated_text_bytes"], 4)
             self.assertEqual(result["shared_names"][0]["excess_bytes"], 4)
+            rows = {row["family"]: row for row in result["shared_names"]}
+            self.assertEqual(rows["first"]["matching_bytes"], 4)
+            self.assertEqual(rows["end"]["matching_bytes"], 0)
+            self.assertEqual(result["shared_namespaces"]["first"]["excess_bytes"], 4)
+            # A third owner adds one copy even when the first has two.
+            three = measure({"a": a, "b": b, "c": b}, {})
+            self.assertEqual(three["shared_namespaces"]["first"]["matching_bytes"], 8)
             b.write_bytes(b.read_bytes()[:-1])
             with self.assertRaises(ValueError):
                 list(code_ranges(b))
@@ -184,6 +191,19 @@ class ArchiveCosts(unittest.TestCase):
             self.assertEqual(row["text_bytes"], 0)
             self.assertEqual(row["archive_bytes"], path.stat().st_size)
 
+    def test_exact_peak_overrides_only_the_matching_compiler_summary(self):
+        summary = """
++- compile lib storage fast native failure
+error: memory usage peaked at 19.40GB (19395936256 bytes), exceeding the declared upper bound of 19.32GB (19318486016 bytes)
+Build Summary: 36/36 steps succeeded
++- compile lib storage fast native success 11m MaxRSS:19G
++- compile lib storage debug native success 10s MaxRSS:5G
+"""
+        fast = compile_stats(summary, "fast")
+        debug = compile_stats(summary, "debug")
+        self.assertEqual(fast["storage"]["peak_rss_bytes"], 19_395_936_256)
+        self.assertEqual(debug["storage"]["peak_rss_bytes"], 5_000_000_000)
+
     def test_measurement_precision_and_cache(self):
         stats = compile_stats(
             "compile lib a debug native success 23ms MaxRSS:12M\ncompile lib b debug native cached 8ms MaxRSS:1M\ncompile lib c fast native success 1m MaxRSS:2G",
@@ -227,6 +247,20 @@ class ArchiveCosts(unittest.TestCase):
         after["profile"][0] = "macos"
         with self.assertRaises(ValueError):
             compare(after, before, limits)
+
+    def test_shared_namespace_delta_preserves_removed_families(self):
+        before = {
+            "profile": ["linux", "fast", "strip"],
+            "units": {"api": {"sampled_span_seconds": 70}},
+            "shared_namespaces": {"tls": {"families": 2, "excess_bytes": 100, "matching_bytes": 20}},
+        }
+        after = copy.deepcopy(before)
+        after["units"]["api"]["sampled_span_seconds"] = 63
+        after["shared_namespaces"] = {"sql": {"families": 1, "excess_bytes": 8, "matching_bytes": 0}}
+        self.assertEqual(compare(after, before, {}), [])
+        self.assertEqual(after["shared_namespace_delta"]["tls"]["matching_bytes"], -20)
+        self.assertEqual(after["shared_namespace_delta"]["sql"]["excess_bytes"], 8)
+        self.assertEqual(after["units"]["api"]["delta"]["sampled_span_seconds"], -7)
 
     def test_classification(self):
         self.assertEqual(category("array_list.Aligned(u8,null).append"), "collections")

@@ -17,7 +17,7 @@
 //! The catalog work index survives sender disconnect and process replacement.
 const std = @import("std");
 const record_reader = @import("antfly-json").records;
-const Server = @import("../../http_server.zig").ApiHttpServer;
+const Server = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer;
 const locks = @import("../../../system_catalog/lock_authority.zig");
 const journal = @import("../../../system_catalog/sql_notifications.zig");
 const operation = @import("antfly_local_sources").api_operation;

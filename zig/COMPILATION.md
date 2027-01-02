@@ -103,6 +103,56 @@ not a separate `-Dstrip=true` compilation qualification. No release or functiona
 CI defaults change. Run matched baseline and candidate revisions with the same
 profile before drawing whole-product conclusions.
 
+### Stripped remote Debug memory
+
+To reduce peak compiler memory on native Apple Silicon or baseline x86_64
+GNU/Linux, separate Zig semantic analysis from LLVM machine-code emission
+for the API kernel and storage adapter. This uses the existing bitcode
+pipeline. The final archives keep their link interfaces and native inputs.
+Single-pass compilation remains the default because staging adds serial work.
+
+Run from `zig/` with the pinned Zig 0.17.0 compiler. Omit
+`-Dstage-remote-debug=true` for the control. On Linux add
+`-Dtarget=x86_64-linux-gnu -Dcpu=baseline -Dsystem-blas=false`.
+
+```sh
+bash ../scripts/diagnose-zig-build-memory.sh --command --no-stack-sample \
+  --label staged --interval 0.3 -- \
+  python3 tools/run_bounded_zig_build.py -- build runtime-unit-storage-adapter \
+    runtime-unit-api_kernel runtime-unit-serverless -j1 -Dstrip=true \
+    -Dlocal-inference=false -Doptimize=debug -Dstage-remote-debug=true --summary all
+```
+
+The **Profile Zig compile costs** workflow exposes `remote-units` for Debug
+or Fast and `remote-units-staged` for Debug. Select strip and the native
+GNU target. Both builds use one job and omit the server link. The sampler
+combines the Zig driver and its Clang backend only for the same bitcode
+input in the same poll. Compare the larger of the frontend and combined
+backend peaks and sum their durations. Shared pages can count twice in RSS.
+
+On Apple Silicon, sequential builds of the same sources sampled every 0.3 s
+gave 9.13 → 7.67 GiB for API and 9.39 → 7.83 GiB for storage. Serial spans
+were 76 → 80 s and 75 → 82 s. The two main Mach-O objects had identical
+contents up to their symbol tables, including machine code and relocations.
+Only private anonymous symbol names differed after resolving string offsets.
+The staged archives add 616 and 608 bytes including an empty root object.
+
+The [Linux control](https://github.com/antflydb/antfly/actions/runs/53058209103)
+and [staged run](https://github.com/antflydb/antfly/actions/runs/53059921373)
+measured API at 8.40 → 6.96 GiB and storage at 9.95 → 7.44 GiB.
+Sampled serial spans were 313 → 387 s and 320 → 369 s respectively.
+The unchanged serverless unit took 95 → 119 s on the two runners, so the
+wall-time comparison includes host differences.
+
+Collect timing separately with `scripts/collect_zig_time_report.py`. Pass
+`-Dprofile-compiler-time=true` to the bounded build in this run, as the
+workflow does. Zig 0.17 can reuse the normal build graph when only the
+Maker flag `--time-report` changes.
+Per-declaration timing increases RSS. Timed builds use separate observations
+where available and never supply the ordinary compiler peaks.
+
+### Unstripped Linux Debug
+
 On baseline x86_64 GNU/Linux with CX16, the unstripped Debug API and the
 production physical storage engine and server adapter each emit LLVM bitcode
 and then package machine code and native C inputs in a second process. The
@@ -344,9 +394,25 @@ python3 zig/tools/check_query_owner_cache.py --report .benchmark-results/compile
 
 ### Unit ownership
 
+See the [operation dependency map and cache measurements](../docs/design/compilation/operation-boundaries.md)
+for HTTP, backup, restore, query, mutation, SQL and serverless ownership. Check the
+stripped Debug graph and embedded link with
+`python3 tools/check_query_owner_cache.py --operations --report .zig-cache/operations.json`.
+
+The API and storage kernels use `lib/raft/src/contracts.zig`. Import the
+same record definitions from the full Raft engine and keep private consensus
+code in the distributed owner. The cache probe rebuilds Raft tests as a
+positive control when the engine changes. For restore planning, SQL trigger
+preparation borrows `api/restore_source_table.zig` and the standalone tests
+reach the worker fixture through the API test driver. Editing the planner
+should leave storage and serverless cached.
+
 | Unit | Owns | Must not own |
 |---|---|---|
-| Physical storage | Table/shard lifetime, DB/LSM/index loops, local plans, batches, transactions, snapshots, restore, maintenance, Lite and public CAPI exports | HTTP, auth, cluster routing, remote topology, model execution |
+| Physical storage | Table/shard lifetime, DB/LSM/index loops, local plans, batches, transactions, snapshots, physical restore, maintenance, Lite and public CAPI exports | HTTP, auth, cluster routing, remote topology, model execution |
+| Staged restore coordinator | Bounded work, retry and cancellation decisions, verified progress, publication and reconciliation order | HTTP, Raft, durable records, admission, physical owners or commit authority |
+| Backup coordinator | Preparation retries, table outcomes, publication order and whether rollback is safe | Admission, leases, heartbeat renewal, artifact writes or commit authority |
+| Query coordinator | Page retries, delivery gates, shard budgets and merge window selection | Routing, policy lookup, snapshot ownership, per-row iteration, scoring or transport |
 | Server storage adapter | Server/Raft adaptation over the physical owner, live DB ownership and admission | Complete local-query code generation |
 | Local query dispatcher | Checked whole-operation dispatch through the opaque query ABI | Physical query implementations, storage layouts, DB lifetime or per-record cross-owner callbacks |
 | Distributed/standalone | Table routing, topology, leadership, fanout, merge, distributed transactions, HA control, standalone startup/shutdown | Physical DB, index-manager, LSM, enrichment implementation or a second inference implementation |
@@ -468,21 +534,38 @@ measurement leaves the existing reservation in place.
 
 | Compiler | Mac Debug GiB | Linux Debug GiB | Mac Fast GiB | Linux Fast GiB |
 | --- | ---: | ---: | ---: | ---: |
-| API kernel | 13.29 | 16.76 | 22.75 | — |
-| Storage adapter | 11.59 | 14.53 | 26.63 | — |
+| API kernel | 13.29 | 16.76 | 28.19 | 12.62 |
+| Staged restore coordinator | 0.11 | 0.14 | 0.12 | 0.15 |
+| Backup coordinator | 0.11 | 0.14 | 0.12 | 0.15 |
+| Query coordinator | 0.11 | 0.14 | 0.12 | 0.15 |
+| Storage adapter | 12.57 | 14.53 | 26.63 | 12.56 |
 | Storage engine | 12.29 | 14.53 | 25.01 | 8.94 |
-| Distributed | 9.21 | 11.18 | 17.99 | — |
-| Serverless | 4.86 | 6.71 | 8.63 | — |
+| Distributed | 9.79 | 11.18 | 21.70 | 9.95 |
+| Serverless | 5.34 | 6.71 | 8.63 | 5.06 |
 | CLI | 2.73 | 3.35 | 4.00 | — |
 | Local query | 0.19 | 0.21 | 0.16 | — |
 | Enrichment | 1.48 | 2.24 | 1.63 | 0.79 |
 | Storage ordinals | 0.16 | 0.18 | 0.14 | 0.15 |
+| Unicode slug tables | 0.13 | 0.15 | 0.13 | 0.15 |
+| Runtime tables | 0.26 | 0.25 | 0.27 | 0.25 |
 | PDF fonts | 0.19 | 0.20 | 0.16 | 0.18 |
 | Build info | 0.11 | 0.11 | 0.12 | 0.14 |
 | Debug entry | 0.49 | — | — | — |
 | Mapped Fast entry | — | — | 0.53 | — |
-| Native compiler runtime | 0.19 | — | 0.19 | — |
+| Native compiler runtime | 0.26 | — | 0.26 | — |
 | Zig executable link | — | 4.47 | 2.09 | — |
+
+The [operation unit measurements](../docs/design/compilation/operation-boundaries.md#stripped-operation-unit-builds)
+raised the Apple Silicon Debug peaks for serverless, distributed and
+storage adapter compilers. They also supplied the Linux ReleaseFast
+distributed peak and raised the Linux ReleaseFast API peak to
+11,290,796,032 bytes. The Darwin ReleaseFast distributed compile at
+`bdbd142d48` reported a peak of 19,395,936,256 bytes against its former
+19,318,486,016-byte reservation. The control at `7755b76494` also
+exceeded this limit, peaking at 19,417,579,520 bytes. The table uses
+the larger exact peak from Zig with 20% headroom. Higher historical
+measurements remain in effect. All three coordinators use the same
+rounding policy as staged restore below.
 
 The [Linux Debug job](https://github.com/antflydb/antfly/actions/runs/52357493112/job/161941604148)
 used the baseline GNU target and included local inference. We use its
@@ -491,8 +574,14 @@ truncates MaxRSS to decimal MB or GB, so a reported 12G becomes a 13 GB
 upper bound before adding headroom. The two storage reservations total
 29.06 GiB, down from 38 GiB. The 20 GiB CI job still serializes them.
 The [Linux release job](https://github.com/antflydb/antfly/actions/runs/52242750825/job/161559065997)
-compiled the server with symbols. Only the stripped shared provider and
-asset measurements from the embedded build are used for Linux Fast.
+compiled the server with symbols, so only its stripped embedded providers
+and assets qualify here. The [isolated Linux Fast jobs](https://github.com/antflydb/antfly/actions/runs/53072200036)
+measured API, storage adapter and serverless independently on x86_64 GNU
+with baseline CPU, stripping enabled and local inference disabled at `b1ca546fc4`.
+Each used one worker and a fresh cache. API and storage peaked at 10.51
+and 10.47 GiB. For serverless the process high water mark of 4.22 GiB
+exceeded the 4.20 GiB sample. A 20 GiB scheduler can pair serverless with
+either larger unit. The two larger units still run separately.
 
 The Apple Silicon measurements used a 36 GiB Mac on `d62a26821d` with
 `-Dmetal=false -Dcuda=false`. We recorded per-process RSS at one-second
@@ -513,14 +602,21 @@ at c05aa09e80. This run used `--release=fast -Dstrip=true -j1`,
 `-Dlocal-inference=false` and `-Dstatement-terminal-trace=false` with
 the default link. Both compilers exceeded their reservations even though
 the build reported 83 successful steps. The updated values use the same
-20% headroom. The wrapper still enforces its host budget. This profile
-requires at least 26.63 GiB of scheduler capacity with a single worker.
+20% headroom. The wrapper still enforces its host budget.
+
+The [staged restore measurements](../docs/design/compilation/operation-boundaries.md#staged-restore-coordinator)
+compared `f468048e69` with `3a5df98bd5`. The largest sampled ReleaseFast
+API process peaks across both revisions were 25,219,956,736 bytes on
+Darwin and 11,289,653,248 bytes on Linux. Debug retained its higher
+historical peaks. The new coordinator compiled too quickly for periodic
+sampling. Its reservations use the next decimal MB above Zig's largest
+reported peak in each profile, followed by the same 20% headroom.
 
 The stripped Apple Silicon ReleaseFast link on the encryption follow-up
 (CLI SHA-256 prefix `ce6f01ba6d78`, `-Dlocal-inference=false -j1`) peaked
 at 1,778,221,056 bytes. Zig reported the overrun of the old link budget
-even though all 99 build steps completed. The executable link now reserves
-2,133,865,472 bytes with the same 20% margin and 256-byte rounding.
+even though all 99 build steps completed. The current reservation uses the higher peak at
+`c05aa09e80` with the same 20% margin and 256-byte rounding.
 
 The initial cold Debug comparison used separate empty local caches, a
 shared toolchain, six jobs, and a temporary linker map. The original
@@ -612,6 +708,19 @@ values through independent filter histories and checks both PCM and final
 history. The same native units that share AAC also share MP3 synthesis
 except in Linux Fast builds, where local calls measured 3% faster.
 Callers check dimensions before passing fixed-size sample arrays.
+
+Run `python3 tools/measure_runtime_tables.py --sql --report .zig-cache/sql.json`
+to compare SQL arity rules and volatility lookup across five stripped units.
+The reference uses local rules. The candidate links a single immutable table
+from the provider and keeps the evaluator, callbacks and error identities
+local. The probe compares checksums and archive machine code, and reports
+linked file sizes separately because page alignment can hide small changes.
+All runtime probes accept `--report` for per-round paired elapsed times.
+
+The native server archives use HTTPX for HTTPS, including custom certificate
+authorities and negotiated key exchange policy. Only plain HTTP can reach
+the direct std.http path. Redirects are disabled there. Keep this invariant
+when adding transports because the server archive roots omit std.http TLS.
 
 The following measurements predate compile-time stripping of the server.
 The successful
@@ -835,8 +944,10 @@ python3 scripts/summarize_zig_compile_memory.py /tmp/build.rss.tsv \
   --output /tmp/build.units.json
 ```
 
-The report retains per-unit peak commands, recommends whole-GiB reservations
-with 25% headroom, and reports the sampled aggregate compiler RSS. Legacy
+The report retains per-unit peak commands and the first observed peak time for
+each compiler. It recommends 20% above sampled RSS rounded up to 256 bytes
+and includes the whole-GiB ceiling for display. It also reports the sampled
+aggregate compiler RSS. Legacy
 six-column traces produce an explicitly approximate aggregate upper envelope.
 Sampling can miss short-lived peaks; retain raw traces and build provenance.
 Final reservation qualification still requires fresh cold-build evidence.
@@ -1163,6 +1274,14 @@ for mode in debug fast; do
     --summary "$log" --output ".zig-cache/tables-$mode.json"
 done
 ```
+
+The `shared_namespaces` totals include all repeated symbol families grouped
+by their first path component. `excess_bytes` counts bytes beyond the largest
+owner per family. `matching_bytes` additionally requires identical machine
+code before relocation. Calls and references can still resolve differently.
+Use `shared_namespace_delta` to compare candidates across the entire inventory.
+When both reports include `--memory`, compare `sampled_span_seconds` alongside
+the compiler summary, which rounds long compiles down to whole minutes.
 
 Save each baseline before rerunning. Add `--baseline path/to/before.json` to
 compare the same host, toolchain, features, mode and owner set. The report
@@ -2350,9 +2469,14 @@ The expanded CAPI consumer also exceeded its 14 GiB reservation in observed
 physical footprint: 15,545,119,176 bytes during completed model qualification.
 Its native Darwin Debug floor is 16 GiB, applying the same 10% / 128 MiB rule
 to that kernel high-water observation. Other profiles retain their authored
-reservations. The consumer and API storage-authority claims sum to 28.375 GiB
-and still fit the unchanged 28.8 GiB aggregate budget. The independently
-qualified CAPI physical partition retains its larger 17 GiB floor.
+reservations. The independently qualified CAPI physical partition
+retains its larger 17 GiB floor.
+
+The native Apple Silicon Debug storage-authority test reached
+14,983,462,912 bytes during the stripped backup checks. Its updated
+17,152 MiB floor includes the operation owners' 20% margin, rounded
+up to the test scheduler's 128 MiB unit. This test and the CAPI
+consumer now run separately under a 28.8 GiB aggregate budget.
 
 ### ARM64 Linux release API admission after document jobs
 

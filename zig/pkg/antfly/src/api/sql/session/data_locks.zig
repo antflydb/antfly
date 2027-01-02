@@ -21,7 +21,7 @@ const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const native = local.storage_pessimistic_lock_control;
 const authority = @import("../../../system_catalog/lock_authority.zig");
-const Server = @import("../../http_server.zig").ApiHttpServer;
+const Server = @import("antfly_source_root").antfly_sources.http_server.ApiHttpServer;
 const operation = local.api_operation;
 const A = std.mem.Allocator;
 

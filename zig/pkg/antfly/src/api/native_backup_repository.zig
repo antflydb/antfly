@@ -23,7 +23,7 @@ const local = @import("antfly_local_sources");
 const Context = local.api_operation.RequestContext;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const Source = @import("http_server.zig").StatusSource;
+const Source = @import("status_source.zig").StatusSource;
 
 pub const representation = repository.native_encrypted_portable;
 pub const catalog_path = "catalog.afe";

@@ -25,6 +25,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from report_zig_archive_work import category, family
+from summarize_zig_compile_memory import reservation, reservation_overruns
 from zig_archive_sections import code_ranges
 
 COMPILE = re.compile(
@@ -35,6 +36,11 @@ SECONDS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h"
 
 def compile_stats(summary, mode, owners=None, cli_mode="inherit"):
     stats = {}
+    exact = {}
+    for warning in reservation_overruns(summary):
+        if warning["kind"] == "lib":
+            key = warning["unit"], warning["mode"]
+            exact[key] = max(exact.get(key, 0), warning["peak_rss_bytes"])
     for name, opt, t, scale, rss, unit in COMPILE.findall(summary):
         expected = (
             cli_mode if name == "antfly-runtime-cli" and cli_mode != "inherit" else mode
@@ -43,7 +49,9 @@ def compile_stats(summary, mode, owners=None, cli_mode="inherit"):
             continue
         record = {
             "compile_seconds": float(t) * SECONDS[scale],
-            "peak_rss_bytes": math.ceil(float(rss) * 1000 ** "BKMGT".index(unit)),
+            "peak_rss_bytes": exact.get(
+                (name, opt), math.ceil(float(rss) * 1000 ** "BKMGT".index(unit))
+            ),
         }
         if name in stats and record != stats[name]:
             raise ValueError(f"ambiguous compilation for {name}")
@@ -61,22 +69,22 @@ def add_samples(stats, memory):
         if name in observed:
             raise ValueError(f"multiple samples for compiler name {name}")
         observed[name] = step["peak_rss_bytes"]
-        stats[name]["sampled_peak_bytes"] = step["peak_rss_bytes"]
+        stats[name]["sampled_peak_bytes"] = step.get("peak_with_backend_bytes", step["peak_rss_bytes"])
         stats[name]["sampled_span_seconds"] = step["observed_span_s"]
-
-
-def reservation(peak):
-    # 20% headroom, rounded up to 256 bytes like the Zig scheduler.
-    return ((peak * 6 + 1279) // 1280) * 256
 
 
 def measure(paths, stats):
     units = {}
     hashes = {}
     groups = defaultdict(Counter)
+    # Track the largest owner's multiplicity for each family and pre-link
+    # digest. Repetitions within one owner alone are not cross-unit copies.
+    largest = {}
+    matching = Counter()
     by_category = defaultdict(Counter)
     for name, path in paths.items():
         counts = Counter()
+        bodies = Counter()
         categories = Counter()
         size = 0
         unattributed = 0
@@ -93,6 +101,11 @@ def measure(paths, stats):
             if kind != "other":
                 by_category[kind][re.sub(r"__func_\d+", "__func_#", key)] += length
             counts[digest] += length
+            bodies[key, digest] += length
+        for body, length in bodies.items():
+            prior = largest.get(body, 0)
+            matching[body[0]] += min(length, prior)
+            largest[body] = max(length, prior)
         row = units[name] = {
             "archive_bytes": path.stat().st_size,
             "text_bytes": size,
@@ -121,22 +134,31 @@ def measure(paths, stats):
             - row["unattributed_text_bytes"]
             - row["unique_text_bytes"]
         )
-    top = sorted(
-        (
-            (sum(counts.values()) - max(counts.values()), key)
-            for key, counts in groups.items()
-            if len(counts) > 1
-        ),
+    ranked = sorted(
+        ((sum(v.values()) - max(v.values()), k) for k, v in groups.items() if len(v) > 1),
         reverse=True,
-    )[:50]
+    )
+    # Roll up the complete inventory rather than just the largest 50.
+    namespaces = defaultdict(Counter)
+    for total, key in ranked:
+        prefix = key.partition(".")[0]
+        namespaces[prefix]["families"] += 1
+        namespaces[prefix]["excess_bytes"] += total
+        namespaces[prefix]["matching_bytes"] += matching[key]
     return {
         "units": units,
         "category_leaders": {
             k: counts.most_common(10) for k, counts in by_category.items()
         },
+        "shared_namespaces": dict(namespaces),
         "shared_names": [
-            {"family": key, "excess_bytes": total, "owners": groups[key]}
-            for total, key in top
+            {
+                "family": key,
+                "excess_bytes": total,
+                "matching_bytes": matching[key],
+                "owners": groups[key],
+            }
+            for total, key in ranked[:50]
         ],
     }
 
@@ -149,9 +171,24 @@ def compare(current, baseline, limits):
     ):
         raise ValueError("profile or owner set changed")
     violations = []
+    if "shared_namespaces" in current and "shared_namespaces" in baseline:
+        old, new = baseline["shared_namespaces"], current["shared_namespaces"]
+        current["shared_namespace_delta"] = {
+            prefix: {
+                metric: new.get(prefix, {}).get(metric, 0)
+                - old.get(prefix, {}).get(metric, 0)
+                for metric in ("families", "matching_bytes", "excess_bytes")
+            }
+            for prefix in old.keys() | new.keys()
+        }
     for name, row in current["units"].items():
         before = baseline["units"][name]
         row["delta"] = {}
+        # The observed span resolves sub-minute changes hidden by Zig's
+        # rounded summary. It is a sampling lower bound, not a budget.
+        for key in ("sampled_span_seconds", "reservation_bytes"):
+            if key in row and key in before:
+                row["delta"][key] = row[key] - before[key]
         for field, percent in limits.items():
             if field not in before or field not in row:
                 if field in before or field in row:
@@ -214,7 +251,7 @@ def main():
         result = measure(paths, stats)
         result["format_version"] = 2
         result["limitations"] = (
-            "Pre-link bytes include relocations with unresolved targets. Text includes padding and anonymous ranges. Only named ranges enter duplication estimates. Summary time and RSS are truncated, samples are lower bounds. Missing steps have no compile measurements."
+            "Excess bytes group matching names. Matching bytes also require identical pre-link code. Neither establishes equivalent relocation targets or final link savings. Text includes padding and anonymous ranges. Only named ranges enter duplication estimates. Summary time and RSS are truncated, samples are lower bounds. Missing steps have no compile measurements."
         )
         result["unmeasured"] = sorted(paths.keys() - stats.keys())
         result["profile"] = [args.target, args.mode, args.profile]

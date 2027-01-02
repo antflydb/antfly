@@ -18,7 +18,7 @@
 const std = @import("std");
 const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const domain = local.system_catalog_domain;
 const A = std.mem.Allocator;
 const S = []const u8;

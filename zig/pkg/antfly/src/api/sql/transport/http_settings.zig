@@ -17,7 +17,7 @@
 //! the current scoped catalog remains the authority for every read and write.
 const std = @import("std");
 const execution = @import("../execution/execution.zig");
-const http = @import("../../http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const settings = @import("antfly_local_sources").sql_setting_catalog;
 const runtime = @import("antfly_local_sources").sql_runtime;
 const commands = @import("../../../pgwire/session_commands.zig");

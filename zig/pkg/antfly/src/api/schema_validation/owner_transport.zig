@@ -35,7 +35,7 @@ fn routeUnavailable(err: anyerror) bool {
 }
 
 pub const Transport = struct {
-    server: *@import("../http_server.zig").ApiHttpServer,
+    server: *@import("antfly_source_root").antfly_sources.http_server.ApiHttpServer,
     alloc: std.mem.Allocator,
     groups: []u64 = &.{},
     routes: ?[]router.GroupRoute = null,

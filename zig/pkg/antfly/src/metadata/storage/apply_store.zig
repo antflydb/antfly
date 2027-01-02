@@ -119352,7 +119352,7 @@ const test_data_runtime = if (@import("builtin").is_test) @import("../../data/ru
 
 fn verifyManagedRangeStreamForTest(
     ranges: *test_data_runtime.ManagedRaftRanges,
-    source: @import("../../api/http_server.zig").StatusSource,
+    source: @import("../../api/status_source.zig").StatusSource,
     a: std.mem.Allocator,
     request: @import("../../api/managed_range_operations.zig").Request,
     expected_private: []const u8,
@@ -119363,7 +119363,7 @@ fn verifyManagedRangeStreamForTest(
     const http = @import("../../raft/transport/http_common.zig");
     const Mock = struct {
         ranges: *test_data_runtime.ManagedRaftRanges,
-        source: @import("../../api/http_server.zig").StatusSource,
+        source: @import("../../api/status_source.zig").StatusSource,
         expected_private: []const u8,
         expected_version: u64,
         attempts: usize = 0,
@@ -122112,7 +122112,7 @@ fn runManagedHiddenTableRecovery() !void {
         }
     };
     var point_catalog: PointCatalog = .{ .store = &store, .group_id = group };
-    const source: @import("../../api/http_server.zig").StatusSource = .{ .ptr = &point_catalog, .vtable = &.{ .status = undefined, .system_catalog = PointCatalog.resolve } };
+    const source: @import("../../api/status_source.zig").StatusSource = .{ .ptr = &point_catalog, .vtable = &.{ .status = undefined, .system_catalog = PointCatalog.resolve } };
     recovery_step = "routed point admission";
     var read_request: point_ops.Request = .{ .lookup = point, .expected = point_route.range, .grant = grant, .minimum_index = routed_index.? };
     read_request.expected = left.range;

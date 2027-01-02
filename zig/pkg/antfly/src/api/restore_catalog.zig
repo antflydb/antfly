@@ -227,7 +227,7 @@ pub const ValidationCursor = struct {
 /// Metadata's existing restore scheduler owns this adapter; it is not a new
 /// queue or a public query route. Templates are lightweight hosted sources.
 pub const ValidationPort = struct {
-    status: @import("http_server.zig").StatusSource,
+    status: @import("status_source.zig").StatusSource,
     /// Optional caller-owned benchmark probe. Normal restore paths leave it
     /// null and pay no clock-read or atomic-update cost.
     timings: ?*ValidationTimings = null,

@@ -64,72 +64,7 @@ pub const Step = struct {
         a.free(self.state.pending);
     }
 };
-// Unlike borrowed TopDocs, this owns at most k IDs and deduplicates multiple
-// projections of one document, retaining its best exact distance across steps.
-const Selection = struct {
-    rows: std.ArrayList(indexed.ScoredDoc) = .empty,
-    positions: std.StringHashMapUnmanaged(usize) = .empty,
-    capacity: usize,
-    bytes: usize = 0,
-    fn deinit(self: *@This(), a: A) void {
-        for (self.rows.items) |row| a.free(row.doc_id);
-        self.rows.deinit(a);
-        self.positions.deinit(a);
-    }
-    fn swap(self: *@This(), l: usize, r: usize) void {
-        std.mem.swap(indexed.ScoredDoc, &self.rows.items[l], &self.rows.items[r]);
-        self.positions.getPtr(self.rows.items[l].doc_id).?.* = l;
-        self.positions.getPtr(self.rows.items[r].doc_id).?.* = r;
-    }
-    fn down(self: *@This(), start: usize) void {
-        var i = start;
-        while (i * 2 + 1 < self.rows.items.len) {
-            var child = i * 2 + 1;
-            if (child + 1 < self.rows.items.len and indexed.lessScoredDoc({}, self.rows.items[child], self.rows.items[child + 1])) child += 1;
-            if (!indexed.lessScoredDoc({}, self.rows.items[i], self.rows.items[child])) break;
-            self.swap(i, child);
-            i = child;
-        }
-    }
-    fn add(self: *@This(), a: A, value: indexed.ScoredDoc) !void {
-        if (self.positions.get(value.doc_id)) |i| {
-            if (indexed.lessScoredDoc({}, value, self.rows.items[i])) {
-                self.rows.items[i].score = value.score;
-                self.rows.items[i].distance = value.distance;
-                self.down(i);
-            }
-            return;
-        }
-        const full = self.rows.items.len == self.capacity;
-        if (full and !indexed.lessScoredDoc({}, value, self.rows.items[0])) return;
-        const removed = if (full) self.rows.items[0].doc_id.len else 0;
-        if (self.bytes - removed + value.doc_id.len > max_state_bytes / 2) return error.ExactScanStateTooLarge;
-        try self.positions.ensureUnusedCapacity(a, 1);
-        if (!full) try self.rows.ensureUnusedCapacity(a, 1);
-        const id = try a.dupe(u8, value.doc_id);
-        const row = indexed.ScoredDoc{ .doc_id = id, .score = value.score, .distance = value.distance };
-        if (full) {
-            const old = self.rows.items[0];
-            _ = self.positions.remove(old.doc_id);
-            self.bytes -= old.doc_id.len;
-            a.free(old.doc_id);
-            self.rows.items[0] = row;
-            self.positions.putAssumeCapacity(id, 0);
-            self.down(0);
-        } else {
-            var i = self.rows.items.len;
-            self.rows.appendAssumeCapacity(row);
-            self.positions.putAssumeCapacity(id, i);
-            while (i > 0) {
-                const parent = (i - 1) / 2;
-                if (!indexed.lessScoredDoc({}, self.rows.items[parent], self.rows.items[i])) break;
-                self.swap(parent, i);
-                i = parent;
-            }
-        }
-        self.bytes += id.len;
-    }
-};
+const Selection = @import("top_docs.zig").OwnedTopDocs;
 // A request-local ambiguity window. Its kth upper bound is a certificate:
 // k distinct prefix documents have an exact distance no greater than it. Only
 // intervals strictly above that bound may be dropped. Every remaining interval
@@ -411,7 +346,7 @@ pub fn scan(a: A, session: *runtime.QuerySession, query: []const f32, limit: usi
     var previous_pruned: u64 = 0;
     var after: [36]u8 = undefined;
     var has_after = false;
-    var selection = Selection{ .capacity = limit };
+    var selection = Selection{ .capacity = limit, .max_id_bytes = max_state_bytes / 2 };
     defer selection.deinit(a);
     if (previous) |state| {
         if (state.format != 2 or !std.mem.eql(u8, &state.query, &binding) or try generation(state) != session.version() or try decimal(state.cutoff) != session.manifest.wal_end_lsn or state.top.len > limit) return error.ExactScanBindingMismatch;
@@ -448,7 +383,7 @@ pub fn scan(a: A, session: *runtime.QuerySession, query: []const f32, limit: usi
             if (std.mem.eql(u8, &expected, &root.source_fingerprint)) break descriptor;
         }
     } else null;
-    var refinement = Refinement{ .a = a, .pages = &pages, .meter = &meter, .reader = &source_blocks, .selected = &selection, .session = session, .source = body_source, .upper = .{ .capacity = limit }, .query = normalized, .measure = measure, .query_norm = query_norm, .metric = root.metric, .dims = root.dims };
+    var refinement = Refinement{ .a = a, .pages = &pages, .meter = &meter, .reader = &source_blocks, .selected = &selection, .session = session, .source = body_source, .upper = .{ .capacity = limit, .max_id_bytes = max_state_bytes / 2 }, .query = normalized, .measure = measure, .query_norm = query_norm, .metric = root.metric, .dims = root.dims };
     defer refinement.deinit();
     for (selection.rows.items) |row| try refinement.upper.add(a, .{ .doc_id = row.doc_id, .score = 0, .distance = row.distance });
     var cache = tree.Cache{ .alloc = a, .underlying = meter.store(), .max_bytes = 512 * 1024, .decoded = true };
@@ -689,7 +624,7 @@ test "serverless exact top-k deduplicates improvements and releases failed alloc
     try std.testing.checkAllAllocationFailures(std.testing.allocator, selectionFailure, .{});
 }
 fn selectionFailure(a: A) !void {
-    var selection = Selection{ .capacity = 3 };
+    var selection = Selection{ .capacity = 3, .max_id_bytes = max_state_bytes / 2 };
     defer selection.deinit(a);
     try selection.add(a, .{ .doc_id = "a", .score = 1, .distance = 0.9 });
     try selection.add(a, .{ .doc_id = "b", .score = 2, .distance = 0.8 });

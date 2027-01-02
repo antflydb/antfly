@@ -17,7 +17,7 @@
 //! immutable native seals, scoped owners, and distributed integrity activation.
 const std = @import("std");
 const test_standalone = if (@import("builtin").is_test) @import("../standalone/runtime.zig") else struct {};
-const http = @import("http_server.zig");
+const http = @import("antfly_source_root").antfly_sources.http_server;
 const metadata_service = @import("../metadata/service.zig");
 
 /// Runs metadata rounds until the cluster incarnation the lifecycle driver

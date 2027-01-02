@@ -127,7 +127,7 @@ pub const OrderedAdmission = union(enum) {
     merge: Admission,
     rewrite: struct {
         input: staging.AuthorityRequest,
-        source: @import("../api/http_server.zig").StatusSource,
+        source: @import("../api/status_source.zig").StatusSource,
     },
 };
 

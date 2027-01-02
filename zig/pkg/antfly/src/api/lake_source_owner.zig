@@ -17,7 +17,7 @@
 //! hold immutable bytes only. No TTL or local process state admits fresh reads.
 const std = @import("std");
 const local = @import("antfly_local_sources");
-const server_api = @import("http_server.zig");
+const server_api = @import("antfly_source_root").antfly_sources.http_server;
 const configured = @import("../serverless/configured_object_store_support.zig");
 const lifecycle = @import("../metadata/lake_index_lifecycle.zig");
 pub const admission = lifecycle.source_admission;

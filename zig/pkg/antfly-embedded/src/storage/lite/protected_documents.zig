@@ -1101,7 +1101,7 @@ pub const Table = opaque {
             defer file.close(io);
             const stat = try file.stat(io);
             if (stat.size > 16 * 1024 * 1024 * 1024) return error.StreamTooLong;
-            if (validate_now) try @import("restore_staging.zig").validateLiteRestoreArchive(a, io, source_path, file, stat, expected_sha256, work.cancellation());
+            if (validate_now) try @import("antfly_source_root").antfly_sources.lite_restore_staging.validateLiteRestoreArchive(a, io, source_path, file, stat, expected_sha256, work.cancellation());
             return migrateSource(a, io, source_path, null, file, stat, destination, expected_sha256, config, schema, session, work);
         }
         var source = try db.Connection.open(a, source_path, .query_readonly);
@@ -1182,7 +1182,7 @@ pub const Table = opaque {
 
         fn validate(input: MigrationInput, a: A, io: std.Io) !void {
             if (input.mirror != null) {
-                try @import("restore_staging.zig").validateLiteRestoreArchive(a, io, input.path, input.raw, input.stat, input.expected, input.work.cancellation());
+                try @import("antfly_source_root").antfly_sources.lite_restore_staging.validateLiteRestoreArchive(a, io, input.path, input.raw, input.stat, input.expected, input.work.cancellation());
             } else try verifySource(io, input.raw, input.stat, input.expected, input.work);
         }
 
@@ -5136,7 +5136,7 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     const copy = try tmp.dir.realPathFileAlloc(io, "restored.aflite", scratch);
     try std.testing.expectError(error.LiteFileKeyRequired, db.Connection.open(a, copy, .query_readonly));
     try std.testing.expectError(error.Unavailable, db.Connection.openWithOptions(a, copy, .query_readonly, .{ .file_key_provider = disk.provider() }));
-    const stage = @import("restore_staging.zig");
+    const stage = @import("antfly_source_root").antfly_sources.lite_restore_staging;
     try std.testing.expectError(error.Unavailable, stage.stageAfliteRestoreBackupWithOptions(a, copy, "patients", "retained", "file:///unused", .{ .file_key_provider = disk.provider(), .staging_dir = std.fs.path.dirname(copy) }));
     var wrong = enrolled;
     wrong.policy.decrypt_role = "reader2";
@@ -6626,7 +6626,7 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
     try std.testing.expectError(error.Unavailable, db.Connection.createWithOptions(a, path, false, .{ .file_key_provider = disk.provider() }));
     const other_schema = try std.mem.replaceOwned(u8, scratch, schema, "integer", "keyword");
     try std.testing.expectError(error.Forbidden, ColumnTable.open(a, io, path, enrolled, other_schema, true));
-    try std.testing.expectError(error.Unavailable, @import("restore_staging.zig").stageAfliteRestoreBackupWithOptions(a, path, "vitals", "portable", "file:///unused", .{ .file_key_provider = disk.provider(), .staging_dir = std.fs.path.dirname(path) }));
+    try std.testing.expectError(error.Unavailable, @import("antfly_source_root").antfly_sources.lite_restore_staging.stageAfliteRestoreBackupWithOptions(a, path, "vitals", "portable", "file:///unused", .{ .file_key_provider = disk.provider(), .staging_dir = std.fs.path.dirname(path) }));
     var public_cfg = enrolled;
     public_cfg.field_keys = null;
     {

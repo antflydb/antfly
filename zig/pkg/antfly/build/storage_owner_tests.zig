@@ -224,6 +224,7 @@ pub fn add(
     opaque_module.addImport("kernel_error_identity", imports.storage_boundary.identity);
     opaque_module.addImport("local_query_client", imports.storage_boundary.query_client);
     opaque_module.addImport("antfly_platform", imports.platform);
+    opaque_module.addImport("antfly_cancellation", imports.cancellation);
     const opaque_tests = @import("linked_tests.zig").add(b, .{
         .name = "opaque-query-owner-tests",
         .root_module = opaque_module,

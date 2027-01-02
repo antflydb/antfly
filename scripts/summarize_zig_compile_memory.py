@@ -18,13 +18,39 @@
 
 import argparse
 import json
-import math
 from pathlib import Path
 import re
 import shlex
 import shutil
 
 GIB = 1024**3
+
+
+def reservation(peak):
+    # 20% headroom, rounded up to 256 bytes like the Zig scheduler.
+    return ((peak * 6 + 1279) // 1280) * 256
+
+
+def reservation_overruns(output):
+    # Zig 0.17 can return success after exceeding max_rss. Its diagnostic
+    # includes exact byte counts even when a short spike escaped the sampler.
+    failure = re.compile(r"\bcompile (\S+) (\S+) (\S+) .* failure$")
+    sizes = re.compile(
+        r"memory usage peaked at .*?\((\d+) bytes\), "
+        r"exceeding the declared upper bound of .*?\((\d+) bytes\)"
+    )
+    previous = ""
+    for line in output.splitlines():
+        if match := sizes.search(line):
+            compiler = failure.search(previous)
+            yield {
+                "kind": compiler[1] if compiler else None,
+                "unit": compiler[2] if compiler else None,
+                "mode": compiler[3] if compiler else None,
+                "peak_rss_bytes": int(match[1]),
+                "reservation_bytes": int(match[2]),
+            }
+        previous = line
 
 
 def expand_response_files(command, response_dir=None, cache=None, capture_dir=None):
@@ -72,12 +98,46 @@ def expand_response_files(command, response_dir=None, cache=None, capture_dir=No
     return shlex.join(expand(shlex.split(command)))
 
 
+def include_staged_backends(compilations, samples):
+    """Count a bitcode backend with its driver only during overlapping polls."""
+    inputs = {}
+    for pid, row in compilations.items():
+        if row["kind"] not in ("clang", "build-lib"):
+            continue
+        paths = [arg for arg in shlex.split(row["command"]) if arg.endswith(".bc")]
+        if len(paths) == 1:
+            inputs[pid] = paths[0]
+    if not inputs:
+        return
+    for poll in samples.values():
+        drivers = {}
+        backends = {}
+        for pid, rss in poll.items():
+            path = inputs.get(pid)
+            if path is None:
+                continue
+            if compilations[pid]["kind"] == "build-lib":
+                drivers.setdefault(path, []).append(pid)
+            else:
+                backends[path] = backends.get(path, 0) + rss
+        for path, rss in backends.items():
+            matches = drivers.get(path, [])
+            if len(matches) == 1:
+                pid = matches[0]
+                row = compilations[pid]
+                row["peak_with_backend_bytes"] = max(
+                    row.get("peak_with_backend_bytes", row["peak_rss_bytes"]),
+                    poll[pid] + rss,
+                )
+
+
 def summarize(text, response_dir=None, capture_dir=None):
     units = {}
     compilations = {}
     samples = {}
     precise_samples = True
     response_cache = {}
+    unit_by_pid = {}
     for line in text.splitlines()[1:]:
         fields = line.split("\t")
         if len(fields) not in (6, 7):
@@ -100,7 +160,7 @@ def summarize(text, response_dir=None, capture_dir=None):
             (
                 a
                 for a in arguments
-                if a in ("test", "test-obj", "build-exe", "build-lib", "build-obj")
+                if a in ("test", "test-obj", "build-exe", "build-lib", "build-obj", "clang")
             ),
             None,
         )
@@ -118,7 +178,7 @@ def summarize(text, response_dir=None, capture_dir=None):
                 pid,
                 {
                     "pid": int(pid),
-                    "name": names[0] if names else "test",
+                    "name": names[0] if names else ("clang" if kind == "clang" else "test"),
                     "kind": kind,
                     "command": expanded,
                     "roots": [a for a in arguments if a.startswith("-M")],
@@ -130,7 +190,9 @@ def summarize(text, response_dir=None, capture_dir=None):
                 },
             )
             row["last_observed_s"] = float(elapsed)
-            row["peak_rss_bytes"] = max(row["peak_rss_bytes"], size)
+            if size > row["peak_rss_bytes"] or "peak_observed_s" not in row:
+                row["peak_rss_bytes"] = size
+                row["peak_observed_s"] = float(elapsed)
             row["observed_span_s"] = row["last_observed_s"] - row["first_observed_s"]
         match = re.search(
             r"(?:^|\s)--name\s+(antfly(?:-[\w-]+)?|libantfly)(?:\s|$)",
@@ -147,13 +209,23 @@ def summarize(text, response_dir=None, capture_dir=None):
                 else match[1].removeprefix("antfly-").replace("-", "_")
             )
         )
+        unit_by_pid[pid] = unit
         row = units.setdefault(unit, {"peak_rss_bytes": 0, "command": command})
         if size > row["peak_rss_bytes"]:
             row.update(peak_rss_bytes=size, command=command)
+    if precise_samples:
+        include_staged_backends(compilations, samples)
+        for pid, unit in unit_by_pid.items():
+            peak = compilations.get(pid, {}).get("peak_with_backend_bytes")
+            if peak is not None:
+                row = units[unit]
+                row["peak_with_backend_bytes"] = max(
+                    row.get("peak_with_backend_bytes", row["peak_rss_bytes"]), peak
+                )
     for row in units.values():
-        row["minimum_reservation_gib"] = math.ceil(
-            row["peak_rss_bytes"] * 5 / (4 * GIB)
-        )
+        claim = reservation(row.get("peak_with_backend_bytes", row["peak_rss_bytes"]))
+        row["minimum_reservation_bytes"] = claim
+        row["minimum_reservation_gib"] = (claim + GIB - 1) // GIB
     return {
         "format_version": 1,
         "units": units,
@@ -164,7 +236,7 @@ def summarize(text, response_dir=None, capture_dir=None):
             (sum(p.values()) for p in samples.values()), default=0
         ),
         "aggregate_is_same_poll": precise_samples,
-        "reservation_headroom_percent": 25,
+        "reservation_headroom_percent": 20,
         "qualification": False,
     }
 

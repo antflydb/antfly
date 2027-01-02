@@ -46,6 +46,9 @@ ENTRYPOINTS = (
     "runtime_memory_abi.zig",
     "runtime_failure_abi.zig",
     "runtime_failure_identity.zig",
+    "backup/coordinator.zig",
+    "query/coordinator.zig",
+    "restore/coordinator.zig",
     "storage/kernel_owner_abi.zig",
     "storage/enrichment_compute_abi.zig",
 )
