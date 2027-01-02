@@ -499,6 +499,9 @@ pub const Stats = struct {
     /// running nodes (backend calls included), and freeing their tensors
     /// on the wrapped backend.
     record_ns: u64 = 0,
+    /// Host time of calls run at once (`eager`): translating operands and
+    /// wrapping the result, without the flush before it and the backend call.
+    eager_ns: u64 = 0,
     exec_ns: u64 = 0,
     free_ns: u64 = 0,
     /// Relaunching recorded frames, and opening frames to record.
@@ -4522,6 +4525,10 @@ fn Wrapper(comptime op: Op) type {
                 return zero();
             };
             defer _ = self.scratch.reset(.retain_capacity);
+            var host_start = if (self.options.profile) monotonicNs() else 0;
+            defer if (self.options.profile) {
+                self.stats.eager_ns += monotonicNs() -| host_start;
+            };
             const call_args = translate(self, args) catch |err| {
                 if (fallible) return err;
                 self.deferred_error = err;
@@ -4530,7 +4537,9 @@ fn Wrapper(comptime op: Op) type {
             self.stats.eager_calls += 1;
             if (!settled) self.eager_by_op[@backingInt(op)] += 1;
             if (!settled) self.replayBreak("a call that ran eagerly");
+            if (self.options.profile) self.stats.eager_ns += monotonicNs() -| host_start;
             const raw = @call(.auto, innerFn(self), call_args);
+            if (self.options.profile) host_start = monotonicNs();
             const value = if (fallible) try raw else raw;
             if (comptime Payload(R) == CT or Payload(R) == ?CT) {
                 const tensor: ?CT = value;
@@ -4675,6 +4684,10 @@ fn Wrapper(comptime op: Op) type {
         /// A write into an operand: a node with no result, kept in order and
         /// never dead. Its placeholder result is released once it runs.
         fn effect(self: *PlanCompute, args: *const Args) R {
+            const record_start = if (self.options.profile) monotonicNs() else 0;
+            defer if (self.options.profile) {
+                self.stats.record_ns += monotonicNs() -| record_start;
+            };
             if (self.deferred_error) |err| {
                 self.deferred_error = null;
                 return err;

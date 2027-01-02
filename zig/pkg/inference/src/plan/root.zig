@@ -502,7 +502,7 @@ pub fn logStats(plan: *const PlanCompute) void {
     if (stats.replay_programs != 0 or stats.replays != 0 or stats.replay_misses != 0 or stats.replay_refused != 0)
         std.log.info("plan replay: {d} programs, {d} replays, {d} misses, {d} refused (last: {s})", .{ stats.replay_programs, stats.replays, stats.replay_misses, stats.replay_refused, plan.replay_refusal });
     std.log.info("plan ML IR compiled={d} reused={d} tensor={d} groups={d} opaque={d}", .{ stats.ir_compilations, stats.ir_reuses, stats.ir_tensor_calls, stats.ir_group_calls, stats.ir_backend_calls });
-    if (plan.options.profile) std.log.info("plan host us: forward={d} flush={d} prepare={d} match={d} rewrite={d} (slots {d}) submit={d} record={d} exec={d} free={d} relaunch={d} frame_begin={d} pre={d} post={d}", .{ stats.forward_ns / 1000, stats.flush_ns / 1000, stats.prepare_ns / 1000, stats.match_ns / 1000, stats.rewrite_ns / 1000, stats.slot_ns / 1000, stats.submit_ns / 1000, stats.record_ns / 1000, stats.exec_ns / 1000, stats.free_ns / 1000, stats.relaunch_ns / 1000, stats.frame_begin_ns / 1000, stats.pre_ns / 1000, stats.post_ns / 1000 });
+    if (plan.options.profile) std.log.info("plan host us: forward={d} flush={d} prepare={d} match={d} rewrite={d} (slots {d}) submit={d} record={d} eager={d} exec={d} free={d} relaunch={d} frame_begin={d} pre={d} post={d}", .{ stats.forward_ns / 1000, stats.flush_ns / 1000, stats.prepare_ns / 1000, stats.match_ns / 1000, stats.rewrite_ns / 1000, stats.slot_ns / 1000, stats.submit_ns / 1000, stats.record_ns / 1000, stats.eager_ns / 1000, stats.exec_ns / 1000, stats.free_ns / 1000, stats.relaunch_ns / 1000, stats.frame_begin_ns / 1000, stats.pre_ns / 1000, stats.post_ns / 1000 });
     if (plan.declined_error) |err| {
         std.log.info("plan: last declined frame: {s} at {s}", .{ @errorName(err), if (plan.declined_op) |op| @tagName(op) else "submit" });
     }
@@ -665,7 +665,23 @@ test "plan compute overhead of a small training-shaped step" {
     for (&times) |*arm| std.mem.sort(u64, arm, {}, std.sort.asc(u64));
     const per = [2]f64{ @as(f64, @floatFromInt(times[0][1])) / @as(f64, @floatFromInt(steps)) / 1000, @as(f64, @floatFromInt(times[1][1])) / @as(f64, @floatFromInt(steps)) / 1000 };
     std.debug.print("plan_overhead_bench steps={d} direct_us={d:.2} planned_us={d:.2} overhead_us={d:.2} (11 calls, 4 host reads a step)\n", .{ steps, per[0], per[1], per[1] - per[0] });
-    if (stats_requested()) logStats(plan);
+    if (stats_requested()) printProfile(plan, 3 * steps);
+}
+
+/// The plan's host profile per forward, printed (test runners drop
+/// `std.log.info`).
+pub fn printProfile(plan: *const PlanCompute, forwards: usize) void {
+    const st = plan.stats;
+    const n: f64 = @floatFromInt(@max(forwards, 1));
+    const us = struct {
+        fn of(ns: u64, count: f64) f64 {
+            return @as(f64, @floatFromInt(ns)) / count / 1000;
+        }
+    }.of;
+    std.debug.print("plan_profile per forward (us): forward={d:.2} record={d:.2} eager={d:.2} flush={d:.2} (prepare={d:.2} match={d:.2} pre={d:.2} exec={d:.2} post={d:.2} free={d:.2}) segments={d:.2} nodes={d:.2} eager_calls={d:.2} guided={d}/{d} divergences={d} ir_compilations={d}\n", .{
+        us(st.forward_ns, n),                     us(st.record_ns, n),                   us(st.eager_ns, n),                          us(st.flush_ns, n), us(st.prepare_ns, n), us(st.match_ns, n), us(st.pre_ns, n),   us(st.exec_ns, n), us(st.post_ns, n), us(st.free_ns, n),
+        @as(f64, @floatFromInt(st.segments)) / n, @as(f64, @floatFromInt(st.nodes)) / n, @as(f64, @floatFromInt(st.eager_calls)) / n, st.guided_forwards, st.forwards,          st.divergences,     st.ir_compilations,
+    });
 }
 
 test "plan compute matches eager execution and drops unread work" {

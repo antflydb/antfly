@@ -437,7 +437,7 @@ test "Decider readout update timing planned vs direct" {
     for (0..repetitions) |rep| for (0..2) |arm| {
         var planned: ?adapters.Planned = if (arm == 1) try adapters.Planned.init(a, &raw) else null;
         defer if (planned) |*p| {
-            if (@import("../plan/root.zig").stats_requested()) @import("../plan/root.zig").logStats(p.plan);
+            if (@import("../plan/root.zig").stats_requested()) @import("../plan/root.zig").printProfile(p.plan, updates);
             p.deinit();
         };
         const step = if (planned) |*p| adapters.Step{ .cb = &p.cb, .planned = p } else adapters.Step{ .cb = &raw };
