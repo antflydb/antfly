@@ -1399,25 +1399,22 @@ pub fn Group(comptime Peer: type) type {
             }
         }
 
+        /// Each successor operation makes one conditional attempt. The RPC
+        /// retries its immutable input on a new cut. The reconciler reacquires
+        /// ownership and resumes the durable plan before doing more work.
         /// Reserve one plan per predecessor epoch. The receipt of a catalog
         /// proposal alone is insufficient because a plan can apply as a no-op.
         pub fn reserveSuccessor(self: *Self, plan: successor.Plan) ![32]u8 {
             const digest = try plan.digest();
-            for (0..4) |_| {
-                const cut = try self.readCut();
-                if (plan.metadata_group != cut.group or !std.meta.eql(plan.metadata_incarnation, cut.incarnation))
-                    return error.WrongCatalogCut;
-                if (try self.reservedSuccessorDigest(plan.group, plan.predecessor_epoch)) |existing| {
-                    if (!std.meta.eql(digest, existing)) return error.ConflictingSuccessorPlan;
-                    return digest;
-                }
-                self.commitSuccessorAt(cut, plan, digest) catch |err| switch (err) {
-                    error.PrefixChanged => continue,
-                    else => return err,
-                };
+            const cut = try self.readCut();
+            if (plan.metadata_group != cut.group or !std.meta.eql(plan.metadata_incarnation, cut.incarnation))
+                return error.WrongCatalogCut;
+            if (try self.reservedSuccessorDigest(plan.group, plan.predecessor_epoch)) |existing| {
+                if (!std.meta.eql(digest, existing)) return error.ConflictingSuccessorPlan;
                 return digest;
             }
-            return error.PrefixChanged;
+            try self.commitSuccessorAt(cut, plan, digest);
+            return digest;
         }
 
         /// The planner's caller supplies its ownership-checked catalog cut.
@@ -1472,13 +1469,23 @@ pub fn Group(comptime Peer: type) type {
             try self.applyObservedWork(work, cut, .{ .remove_reallocation_request = .{ .expected_request_id = request_id } });
         }
 
+        fn applySuccessorAt(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !void {
+            const index = try self.commitObservedAfter(cut, command);
+            // A different winning slot proves non-application only during
+            // proposal. Losing a projection after commit cannot prove that.
+            self.applyCommitted(index) catch |err| return switch (err) {
+                error.PrefixChanged => error.MetadataMutationOutcomeUnknown,
+                else => err,
+            };
+        }
+
         fn commitSuccessorAt(self: *Self, cut: ReadCut, plan: successor.Plan, digest: [32]u8) !void {
             if (plan.metadata_group != cut.group or !std.meta.eql(plan.metadata_incarnation, cut.incarnation))
                 return error.WrongCatalogCut;
             const a = self.peer.alloc;
             const bytes = try std.json.Stringify.valueAlloc(a, plan, .{});
             defer a.free(bytes);
-            try self.applyObservedAfter(cut, .{ .reserve_quepaxa_successor = bytes });
+            try self.applySuccessorAt(cut, .{ .reserve_quepaxa_successor = bytes });
             const installed = (try self.reservedSuccessorDigest(plan.group, plan.predecessor_epoch)) orelse
                 return error.SuccessorPlanNotApplied;
             if (!std.meta.eql(digest, installed)) return error.ConflictingSuccessorPlan;
@@ -1496,31 +1503,24 @@ pub fn Group(comptime Peer: type) type {
         pub fn recordSuccessorReadinessWithWork(self: *Self, evidence: successor.Readiness, work: ?jobs.WorkToken) !successor.ReadyCut {
             const a = self.peer.alloc;
             const ready = evidence.ready;
-            for (0..4) |_| {
-                const cut = if (work) |token| try self.readWorkCut(token) else try self.readCut();
-                const plan = (try self.store.getQuePaxaSuccessorPlan(a, cut.group, ready.group, ready.predecessor_epoch)) orelse
-                    return error.SuccessorPlanNotApplied;
-                defer plan.deinit();
-                if (plan.value.metadata_group != cut.group or !std.mem.eql(u8, &plan.value.metadata_incarnation, &cut.incarnation))
-                    return error.WrongCatalogCut;
-                try evidence.verify(plan.value);
-                if (try self.store.quepaxaSuccessorReadyCut(cut.group, ready.group, ready.predecessor_epoch)) |current| {
-                    if (!std.meta.eql(ready, current)) return error.ConflictingSuccessorReadiness;
-                    return current;
-                }
-                const bytes = try std.json.Stringify.valueAlloc(a, evidence, .{});
-                defer a.free(bytes);
-                const index = self.commitObservedAfter(cut, .{ .record_quepaxa_successor_readiness = bytes }) catch |err| switch (err) {
-                    error.PrefixChanged => continue,
-                    else => return err,
-                };
-                try self.applyCommitted(index);
-                const installed = (try self.store.quepaxaSuccessorReadyCut(cut.group, ready.group, ready.predecessor_epoch)) orelse
-                    return error.SuccessorReadinessNotApplied;
-                if (!std.meta.eql(ready, installed)) return error.ConflictingSuccessorReadiness;
-                return installed;
+            const cut = if (work) |token| try self.readWorkCut(token) else try self.readCut();
+            const plan = (try self.store.getQuePaxaSuccessorPlan(a, cut.group, ready.group, ready.predecessor_epoch)) orelse
+                return error.SuccessorPlanNotApplied;
+            defer plan.deinit();
+            if (plan.value.metadata_group != cut.group or !std.mem.eql(u8, &plan.value.metadata_incarnation, &cut.incarnation))
+                return error.WrongCatalogCut;
+            try evidence.verify(plan.value);
+            if (try self.store.quepaxaSuccessorReadyCut(cut.group, ready.group, ready.predecessor_epoch)) |current| {
+                if (!std.meta.eql(ready, current)) return error.ConflictingSuccessorReadiness;
+                return current;
             }
-            return error.PrefixChanged;
+            const bytes = try std.json.Stringify.valueAlloc(a, evidence, .{});
+            defer a.free(bytes);
+            try self.applySuccessorAt(cut, .{ .record_quepaxa_successor_readiness = bytes });
+            const installed = (try self.store.quepaxaSuccessorReadyCut(cut.group, ready.group, ready.predecessor_epoch)) orelse
+                return error.SuccessorReadinessNotApplied;
+            if (!std.meta.eql(ready, installed)) return error.ConflictingSuccessorReadiness;
+            return installed;
         }
 
         pub fn readSuccessorReadyCut(self: *Self, group: u64, epoch: u64) !?successor.ReadyCut {
@@ -1534,28 +1534,21 @@ pub fn Group(comptime Peer: type) type {
 
         pub fn activateSuccessorWithWork(self: *Self, ready: successor.ReadyCut, work: ?jobs.WorkToken) !successor.ReadyCut {
             const a = self.peer.alloc;
-            for (0..4) |_| {
-                const cut = if (work) |token| try self.readWorkCut(token) else try self.readCut();
-                if (try self.store.quepaxaSuccessorActiveCut(cut.group, ready.group, ready.predecessor_epoch)) |current| {
-                    if (!std.meta.eql(ready, current)) return error.ConflictingSuccessorReadiness;
-                    return current;
-                }
-                const recorded = (try self.store.quepaxaSuccessorReadyCut(cut.group, ready.group, ready.predecessor_epoch)) orelse
-                    return error.SuccessorReadinessNotApplied;
-                if (!std.meta.eql(ready, recorded)) return error.ConflictingSuccessorReadiness;
-                const bytes = try std.json.Stringify.valueAlloc(a, ready, .{});
-                defer a.free(bytes);
-                const index = self.commitObservedAfter(cut, .{ .activate_quepaxa_successor = bytes }) catch |err| switch (err) {
-                    error.PrefixChanged => continue,
-                    else => return err,
-                };
-                try self.applyCommitted(index);
-                const installed = (try self.store.quepaxaSuccessorActiveCut(cut.group, ready.group, ready.predecessor_epoch)) orelse
-                    return error.SuccessorPlacementChanged;
-                if (!std.meta.eql(ready, installed)) return error.ConflictingSuccessorReadiness;
-                return installed;
+            const cut = if (work) |token| try self.readWorkCut(token) else try self.readCut();
+            if (try self.store.quepaxaSuccessorActiveCut(cut.group, ready.group, ready.predecessor_epoch)) |current| {
+                if (!std.meta.eql(ready, current)) return error.ConflictingSuccessorReadiness;
+                return current;
             }
-            return error.PrefixChanged;
+            const recorded = (try self.store.quepaxaSuccessorReadyCut(cut.group, ready.group, ready.predecessor_epoch)) orelse
+                return error.SuccessorReadinessNotApplied;
+            if (!std.meta.eql(ready, recorded)) return error.ConflictingSuccessorReadiness;
+            const bytes = try std.json.Stringify.valueAlloc(a, ready, .{});
+            defer a.free(bytes);
+            try self.applySuccessorAt(cut, .{ .activate_quepaxa_successor = bytes });
+            const installed = (try self.store.quepaxaSuccessorActiveCut(cut.group, ready.group, ready.predecessor_epoch)) orelse
+                return error.SuccessorPlacementChanged;
+            if (!std.meta.eql(ready, installed)) return error.ConflictingSuccessorReadiness;
+            return installed;
         }
 
         fn reservedSuccessorDigest(self: *Self, group: u64, epoch: u64) !?[32]u8 {

@@ -48,6 +48,52 @@ test "QuePaxa HTTP journal proposal counters distinguish stale cuts from proposa
     try std.testing.expectEqual(@as(u64, 0), after.proposal_error);
 }
 
+test "QuePaxa HTTP successor admission refreshes lost cuts without replaying uncertain outcomes" {
+    const change = antfly.metadata.quepaxa_catalog_http.TestDriver.changeSuccessor;
+    const request = antfly.public_api.operation.RequestContext{ .setting_admin = true };
+    const Session = struct {
+        const Group = struct {
+            peer: struct { io: std.Io } = .{ .io = std.testing.io },
+            attempts: usize = 0,
+            races: usize = 0,
+            terminal: ?anyerror = null,
+            fresh: bool = true,
+
+            fn submit(self: *@This(), plan: [32]u8) ![32]u8 {
+                try std.testing.expect(self.fresh);
+                try std.testing.expectEqual(@as([32]u8, @splat(0x52)), plan);
+                self.fresh = false;
+                self.attempts += 1;
+                if (self.attempts <= self.races) return error.PrefixChanged;
+                if (self.terminal) |err| return err;
+                return plan;
+            }
+        };
+        group: *Group,
+
+        pub fn discardReadCut(self: *@This()) void {
+            self.group.fresh = true;
+        }
+    };
+    const plan: [32]u8 = @splat(0x52);
+    var group = Session.Group{ .races = 5 };
+    var session = Session{ .group = &group };
+    try std.testing.expectError(error.Forbidden, change([32]u8, &session, .{}, Session.Group.submit, plan));
+    try std.testing.expectEqual(@as(usize, 0), group.attempts);
+    try std.testing.expectEqual(plan, try change([32]u8, &session, request, Session.Group.submit, plan));
+    try std.testing.expectEqual(@as(usize, 6), group.attempts);
+
+    group = .{ .races = 10 };
+    try std.testing.expectError(error.MetadataMutationNotApplied, change([32]u8, &session, request, Session.Group.submit, plan));
+    try std.testing.expectEqual(@as(usize, 8), group.attempts);
+    for ([_]anyerror{ error.MetadataMutationOutcomeUnknown, error.QuorumUnavailable, error.ConflictingSuccessorPlan, error.ConflictingSuccessorReadiness, error.SuccessorPlacementChanged, error.ApplicationDecoderUnavailable }) |err| {
+        group = .{ .races = 1, .terminal = err };
+        const expected = if (err == error.ApplicationDecoderUnavailable) error.TableTopologyProtocolUpgradeRequired else err;
+        try std.testing.expectError(expected, change([32]u8, &session, request, Session.Group.submit, plan));
+        try std.testing.expectEqual(@as(usize, 2), group.attempts);
+    }
+}
+
 test "QuePaxa HTTP catalog retries only proven non-application with the original command" {
     const retryUnapplied = antfly.metadata.quepaxa_catalog_http.TestDriver.retry;
     const Fake = struct {

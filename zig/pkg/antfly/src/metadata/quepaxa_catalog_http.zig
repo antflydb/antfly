@@ -107,6 +107,30 @@ fn retryAtCut(
     unreachable;
 }
 
+// One administrative step owns one retry budget. Only a lost conditional
+// slot can be retried. In particular a quorum timeout or a failed projection
+// must leave outcome recovery to the caller with the original plan.
+fn successorChange(
+    comptime Result: type,
+    session: anytype,
+    request: operation.RequestContext,
+    comptime submit: anytype,
+    input: anytype,
+) anyerror!Result {
+    if (!request.setting_admin) return error.Forbidden;
+    const Attempt = struct {
+        fn run(current: @TypeOf(session), context: operation.RequestContext, command: @TypeOf(input)) !Result {
+            const group = current.group;
+            return AdapterFor(@TypeOf(group.*)).runRequest(Result, group, context, submit, .{ group, command }) catch |err| switch (err) {
+                error.PrefixChanged => error.MetadataMutationNotApplied,
+                error.ApplicationDecoderUnavailable => error.TableTopologyProtocolUpgradeRequired,
+                else => err,
+            };
+        }
+    };
+    return retryAtCut(session, request, Attempt.run, .{ request, input }, session.group.peer.io);
+}
+
 pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const CheckpointCommand = @import("managed_checkpoint_change.zig").Command;
     pub fn readQuorum(group: anytype, request: operation.RequestContext, required: u64) !u64 {
@@ -116,6 +140,7 @@ pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const enrollmentSweep = @import("managed_table_coordinator.zig").Sweep;
     pub const retry = retryUnapplied;
     pub const retryAtPrefix = retryAtCut;
+    pub const changeSuccessor = successorChange;
 
     pub fn definitionAt(group: anytype, name: []const u8, cut: *Catalog.ReadCut) !api.AdminSnapshot {
         var mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation.init(group, .{});
@@ -598,11 +623,7 @@ fn AdapterFor(comptime Group: type) type {
                         return retryUnapplied(session, request, compareTransactionSession, .{ a, request, compare });
                     },
                     .reserve_quepaxa_successor => |plan| {
-                        if (!request.setting_admin) return error.Forbidden;
-                        const digest = runRequest([32]u8, self, request, Group.reserveSuccessor, .{ self, plan }) catch |err| switch (err) {
-                            error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
-                            else => return err,
-                        };
+                        const digest = try successorChange([32]u8, session, request, Group.reserveSuccessor, plan);
                         return std.json.Stringify.valueAlloc(a, .{ .digest = digest }, .{});
                     },
                     .quepaxa_replacement_candidate => |shard| {
@@ -634,11 +655,7 @@ fn AdapterFor(comptime Group: type) type {
                         return std.json.Stringify.valueAlloc(a, found.value, .{});
                     },
                     .record_quepaxa_successor_readiness => |evidence| {
-                        if (!request.setting_admin) return error.Forbidden;
-                        const ready = runRequest(@import("quepaxa_successor_plan.zig").ReadyCut, self, request, Group.recordSuccessorReadiness, .{ self, evidence }) catch |err| switch (err) {
-                            error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
-                            else => return err,
-                        };
+                        const ready = try successorChange(@import("quepaxa_successor_plan.zig").ReadyCut, session, request, Group.recordSuccessorReadiness, evidence);
                         return std.json.Stringify.valueAlloc(a, ready, .{});
                     },
                     .quepaxa_successor_ready_cut => |query| {
@@ -662,11 +679,7 @@ fn AdapterFor(comptime Group: type) type {
                         return std.json.Stringify.valueAlloc(a, cut, .{});
                     },
                     .activate_quepaxa_successor => |ready| {
-                        if (!request.setting_admin) return error.Forbidden;
-                        const active = runRequest(@import("quepaxa_successor_plan.zig").ReadyCut, self, request, Group.activateSuccessor, .{ self, ready }) catch |err| switch (err) {
-                            error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
-                            else => return err,
-                        };
+                        const active = try successorChange(@import("quepaxa_successor_plan.zig").ReadyCut, session, request, Group.activateSuccessor, ready);
                         return std.json.Stringify.valueAlloc(a, active, .{});
                     },
 
