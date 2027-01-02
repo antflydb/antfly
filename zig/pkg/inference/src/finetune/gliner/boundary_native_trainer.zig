@@ -270,7 +270,12 @@ pub const Trainer = struct {
         return initInternal(a, store, tokenizer, source, config, dataset, original, options, control, fixture);
     }
 
-    fn initInternal(a: Allocator, store: *native.WeightStore, tokenizer: @import("inference_tokenizer").Tokenizer, source: bundle.Identity, config: model.Config, dataset: *const data.Dataset, original: []const run.Parameter, options: Options, control: ?Control, fixture: SyntheticFixture) !*Trainer {
+    fn initInternal(a: Allocator, store: *native.WeightStore, tokenizer: @import("inference_tokenizer").Tokenizer, source: bundle.Identity, config: model.Config, dataset: *const data.Dataset, original: []const run.Parameter, requested: Options, control: ?Control, fixture: SyntheticFixture) !*Trainer {
+        // A device job's every step is one forward of a plan over the
+        // backend; `resident_*` names the device (plan-execution.md,
+        // "Training on plans, S2 round 5").
+        var options = requested;
+        options.execution = requested.execution.onPlan();
         try check(control);
         _ = try admissionBytes(source, dataset, options.source_reserved_bytes, options.limits);
         if (options.activation_profile == .layer_recompute_v1 and options.limits.max_recomputed_batch_scratch_bytes == 0) return error.InvalidBoundaryTrainingRun;

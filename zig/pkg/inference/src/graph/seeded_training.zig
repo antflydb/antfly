@@ -50,6 +50,15 @@ pub const Execution = enum {
     pub fn isResident(self: Execution) bool {
         return self != .native;
     }
+    /// The same device, recorded by a plan: `resident_*` becomes
+    /// `planned_*`; `native` and the planned variants stay.
+    pub fn onPlan(self: Execution) Execution {
+        return switch (self) {
+            .resident_metal => .planned_metal,
+            .resident_cuda => .planned_cuda,
+            else => self,
+        };
+    }
     /// The step's entries are recorded by a `PlanCompute`.
     pub fn isPlanned(self: Execution) bool {
         return self == .planned_metal or self == .planned_cuda;
