@@ -243,14 +243,27 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         try partial.writeStreamingAll(io, "original");
         const selected = try snapshot_files.pinStaging(io, dir, "partial", partial);
         const staged = try snapshot_files.moveStaging(io, dir, selected, dir, "stage", .replace);
+        const reader = try snapshot_files.reopenForMapping(io, dir, staged);
+        defer reader.file.close(io);
+        {
+            var mapping = try reader.file.createMemoryMap(io, .{
+                .len = @intCast(reader.before.size),
+                .protection = .{ .read = true },
+                .populate = false,
+            });
+            defer mapping.destroy(io);
+            try t.expectEqualStrings("original", mapping.memory);
+        }
         try staged.requireCurrent(io, dir);
+        try reader.requireCurrent(io, dir);
         // Simulate interruption during replay followed by a same-size retry.
         const other = try snapshot_files.create(io, dir, "retry", .exclusive);
         defer other.close(io);
         try other.writeStreamingAll(io, "replaced");
         try dir.rename("retry", dir, "stage", io);
-        try t.expectError(error.SourceFileChanged, finishSuccessorSnapshot(io, dir, staged, "archive"));
-        try t.expectError(error.SourceFileChanged, finishSuccessorSnapshot(io, dir, staged, null));
+        try t.expectError(error.SourceFileChanged, snapshot_files.reopenForMapping(io, dir, staged));
+        try t.expectError(error.SourceFileChanged, finishSuccessorSnapshot(io, dir, reader, "archive"));
+        try t.expectError(error.SourceFileChanged, finishSuccessorSnapshot(io, dir, reader, null));
         // A canceled producer's deferred partial cleanup has no authority
         // over a replacement, even though it still holds the old descriptor.
         snapshot_files.discardStaging(io, dir, "stage", partial);
@@ -2250,15 +2263,12 @@ pub fn Replica(comptime voters: usize) type {
             }
             const progress = try self.successorSnapshotProgress(input);
             const file = try snapshot_files.create(io, dir, staged_snapshot_partial, .preserve);
-            errdefer file.close(io);
+            defer file.close(io);
             const downloaded = donor.resumeApplicationSnapshot(a, io, file, input.cut.index, progress) catch |err| switch (err) {
                 error.HandoffUnavailable, error.UnknownPeer, error.ConnectionRefused, error.Timeout => false,
                 else => return err,
             };
-            if (!downloaded) {
-                file.close(io);
-                return null;
-            }
+            if (!downloaded) return null;
             const partial = try snapshot_files.pinStaging(io, dir, staged_snapshot_partial, file);
             const image = self.openSuccessorSnapshot(io, file, peer.key, compacted) catch |err| {
                 try partial.requireCurrent(io, dir);
@@ -2277,10 +2287,11 @@ pub fn Replica(comptime voters: usize) type {
             try progress.clear(io);
             try fs.syncDirectoryHandlePortable(io, dir);
             try input.context.ensureActive();
-            try publication.requireCurrent(io, dir);
-            var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit, installer);
+            const reader = try snapshot_files.reopenForMapping(io, dir, publication);
+            errdefer reader.file.close(io);
+            var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, reader.file, image, peer.key, staged_snapshot_limit, installer);
             checkpoint.deinit();
-            return publication;
+            return reader;
         }
 
         fn prepareRestoreOwner(self: *Self, options: Options, admitted: placement.RestoreOwner, mode: Genesis.Mode) !void {
