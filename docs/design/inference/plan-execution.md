@@ -32545,6 +32545,39 @@ frame (inferred).
   and the non-plan batched reader stay: they are 2.3 times the plan route's
   throughput at four pages and the only correct concurrent route.
 
+### After merging `plan-followups`
+
+`plan-followups` (4134cf4b0e) removed `ANTFLY_LIGHTONOCR3_PLANNED_DECODE`
+(the reader epoch always makes its planned batch) and stopped mixing prefill
+and decode in one scheduler step. The merge deletes the LightOnOCR executor
+flags that became dead (`single_frame_lighton_decode`,
+`gpu_token_burst_lighton_decode`, `gpu_token_burst_width`,
+`gpu_greedy_stream_lighton_decode`). Both arms rebuilt (ReleaseFast, laptop)
+and run on stinkbug: the base is `plan-followups`, ours the merge.
+
+| 0.8B Q8_0, interleaved twice with llama.cpp | Base | Ours | llama.cpp |
+|---|---|---|---|
+| 1,024 rows, full read | 3.18–3.87 s, 540 tokens | 3.07–3.09 s, 540 tokens | 2.67 s, 527 tokens |
+| dense page 0 | 39.14 / 38.54 s | 37.01 / 36.98 s | 35.07 / 35.10 s |
+| dense page 1 | 38.34 / 38.52 s | 36.60 / 37.06 s | 34.98 / 34.95 s |
+| texts | `add74511b0cb` / `aea493082857` | same | |
+| peak footprint | 1,968 MB | 2,053–2,054 MB | 1,800–1,804 MB |
+
+Ours is 3.8 to 5.5% faster than the merged base and 4.6 to 6.0% behind
+llama.cpp. BF16 single reads of the four `d2040` pages: 20.8 to 22.0 s
+against the base's 21.3 to 22.7 s, same texts.
+
+Concurrent reads (BF16, as above) are still broken on both:
+
+| | Base (`plan-followups`) | Ours |
+|---|---|---|
+| default limits, four 1,024-row reads at once, twice | both rounds: worker SIGABRT, `blitCommandEncoderCommon: A command encoder is already encoding to this command buffer` | both rounds: all four run to 1,024 tokens (540 to 598 alone), 34.8 s |
+| `--max-work-units 128`, four `d2040` pages at once | worker SIGABRT at once | worker SIGABRT at once, `tryCoalescingPreviousComputeCommandEncoderWithConfig: A command encoder is already encoding to this command buffer` |
+
+Our crash comes from a compute encoder rather than a blit (the copy-free step
+removed the blits), and it has the same cause: two requests encoding into
+one command buffer at the same time (inferred from the assertion).
+
 ### Not done
 
 - **Concurrent plan-route reads on Metal** give the wrong text or crash the
@@ -32577,4 +32610,14 @@ frame (inferred).
   delta", "Q8_0", "LightOnOCR", "Qwen 3.5", "GGUF", "recurrence", "request
   high-water": 439 selected, 336 passed, 103 skipped (CUDA-only and model
   fixtures), 0 failed.
-- CUDA filtered tests, full Debug test binary (glowworm): CUDA_RESULT.
+- CUDA filtered tests, full Debug test binary of the pre-merge head
+  (glowworm): "LightOnOCR3", "LightOnOCR-3", "Qwen 3.5", "GGUF", "request
+  high-water", "gated delta", "Q8_0": 435 selected, 381 passed, 51 skipped.
+  Two gated delta tests failed at CUDA context creation
+  (`CUDA_ERROR_OUT_OF_MEMORY`, other users' memory) and passed when run again
+  ("gated delta": 16 selected, 12 passed, 4 skipped). "request high-water
+  release keeps idle bytes under the in-use peak and none after the request"
+  failed in that binary, which was compiled before the test's expectation
+  was corrected; the corrected test passed in the Metal run above.
+- After merging `plan-followups`: `zig build check -Dstrip=true`, plain and
+  `-Dcuda=true`, on macOS, and the Metal artifacts regenerated.
