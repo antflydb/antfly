@@ -29754,7 +29754,7 @@ test "SQL catalog NUMERIC HTTP delivery preserves exact cells descriptors and NU
     }
 }
 
-test "httpx agent generation routes durable planning through the configured inference endpoint" {
+test "httpx agent generation routes planning and background jobs through the configured inference endpoint" {
     const a = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer io_impl.deinit();
@@ -30030,7 +30030,7 @@ test "httpx agent generation linked providers retain precedence and cancellation
     try std.testing.expectEqual(@as(usize, 1), local.calls);
 }
 
-test "httpx agent generation remote inference retains request deadlines and cancellation" {
+test "httpx agent generation enforces remote deadlines and cancellation for foreground and background calls" {
     const a = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer io_impl.deinit();

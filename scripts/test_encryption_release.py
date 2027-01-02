@@ -302,9 +302,9 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
     embedding = "semantic query planning reuses equivalent embeddings across tables and isolates principals"
     generation = (
         "httpx agent generation queue releases revoked sources before dispatch",
-        "httpx agent generation routes durable planning through the configured inference endpoint",
+        "httpx agent generation routes planning and background jobs through the configured inference endpoint",
         "httpx agent generation explicit endpoints do not inherit node credentials",
-        "httpx agent generation remote inference retains request deadlines and cancellation",
+        "httpx agent generation enforces remote deadlines and cancellation for foreground and background calls",
         "httpx agent generation binds passage delivery to foreground job and A2A read grants",
         "httpx agent generation queue returns permits on timeout cancellation and shutdown",
         "httpx agent generation never offers replay after a previous model submission",
