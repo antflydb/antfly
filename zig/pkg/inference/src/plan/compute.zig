@@ -4004,6 +4004,31 @@ fn countOperand(comptime T: type, value: T) usize {
     }
 }
 
+/// Host bytes an operand's slices hold (`storeOperand` copies them).
+fn operandHostBytes(comptime T: type, value: T) usize {
+    switch (comptime paramKind(T)) {
+        .slice => return std.mem.sliceAsBytes(value).len,
+        .opt_slice => return if (value) |slice| std.mem.sliceAsBytes(slice).len else 0,
+        .request => {
+            const S = @typeInfo(T).pointer.child;
+            var total: usize = 0;
+            inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| total +|= operandHostBytes(field_type, @field(value.*, field_name));
+            return total;
+        },
+        .variant => switch (value.*) {
+            inline else => |payload| {
+                var total: usize = 0;
+                inline for (@typeInfo(@TypeOf(payload)).@"struct".field_names, @typeInfo(@TypeOf(payload)).@"struct".field_types) |field_name, field_type| total +|= operandHostBytes(field_type, @field(payload, field_name));
+                return total;
+            },
+        },
+        else => return 0,
+    }
+}
+
+/// A larger upload runs at once in a plan without frames (`call`).
+const max_deferred_host_bytes = 64 * 1024;
+
 /// Copy an operand into the segment arena and append its tensors to `inputs`.
 fn storeOperand(self: *PlanCompute, arena: std.mem.Allocator, comptime T: type, value: T, inputs: []*Handle, at: *usize) !T {
     switch (comptime paramKind(T)) {
@@ -4947,6 +4972,13 @@ fn Wrapper(comptime op: Op) type {
             return value;
         }
 
+        /// Bytes of host data the call's slices hold.
+        fn hostBytes(args: *const Args) usize {
+            var total: usize = 0;
+            inline for (1..info.param_types.len) |i| total +|= operandHostBytes(P(i), args[i]);
+            return total;
+        }
+
         fn borrowsHost() bool {
             for (info.param_types[1..]) |T| switch (paramKind(T.?)) {
                 .slice, .opt_slice, .request, .variant, .records, .host_out => return true,
@@ -4971,7 +5003,12 @@ fn Wrapper(comptime op: Op) type {
                 }
             }
             if (comptime (class == .lazy or class == .effect) and borrowsHost()) {
-                if (self.options.preserve_host_identity) {
+                // Deferring copies the call's host data into the segment
+                // arena. Without frames nothing is gained by deferring a
+                // large upload: it runs now, reading the caller's memory (a
+                // GLiNER job's 295 MB of frozen weights, or a Decider
+                // update's 80 KB of rows, were copied first).
+                if (self.options.preserve_host_identity or (!self.options.frames and hostBytes(&args) > max_deferred_host_bytes)) {
                     const sig = try signature(self, &args);
                     _ = self.guard(sig);
                     return eager(self, &args, sig);
