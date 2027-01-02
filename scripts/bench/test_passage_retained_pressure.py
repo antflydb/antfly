@@ -96,6 +96,45 @@ def fixture():
 
 
 class RetainedPressureTest(unittest.TestCase):
+    def test_peer_open_requires_overlap_and_exact_inventory(self):
+        peer = dict(
+            shards=128, open_ns=5000, validated_before_pass=1, validated_during_pass=127
+        )
+        pressure.validate_peer(peer)
+        for bad in (
+            {"shards": 127},
+            {"validated_during_pass": 0},
+            {"validated_before_pass": False},
+            {"unexpected": 1},
+            {"open_ns": -1},
+        ):
+            with self.assertRaises(ValueError):
+                pressure.validate_peer(peer | bad)
+        with self.assertRaisesRegex(ValueError, "separate device accounting"):
+            comparison([dict(peer_open=peer)])
+        with tempfile.TemporaryDirectory() as directory:
+            mount = pathlib.Path(directory).resolve()
+            a, b = mount / "a", mount / "b"
+            a.mkdir()
+            b.mkdir()
+            vectors = b / "source-vectors"
+            vectors.mkdir()
+            (vectors / "CURRENT").write_bytes(b"x")
+            for suffix in pressure.KINDS:
+                ((vectors if suffix == ".afvb" else b) / ("test" + suffix)).write_bytes(
+                    b"data"
+                )
+            peer_path, blocks, stamp = pressure.peer_inventory(a, mount, b)
+            self.assertEqual(peer_path, b.resolve())
+            self.assertEqual(len(blocks), 1)
+            (vectors / "CURRENT").write_bytes(b"y")
+            self.assertNotEqual(stamp, pressure.peer_inventory(a, mount, b)[2])
+            link = mount / "link"
+            link.symlink_to(b, target_is_directory=True)
+            for unsafe in (a, mount, mount.parent, link):
+                with self.assertRaises(ValueError):
+                    pressure.peer_inventory(a, mount, unsafe)
+
     def test_warm_repeats_pool_requests_excluding_first_pass(self):
         self.assertEqual(pressure.warm_repeats([]), {})
         for bad in (0, True, -1, 1.25):

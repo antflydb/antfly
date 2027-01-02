@@ -626,6 +626,10 @@ def comparison(probes):
 def _compare(probes, *, crossover):
     if not probes:
         raise ValueError("no probes")
+    # The first pass includes a concurrent owner's device traffic. Its IO
+    # counters cannot establish a per-stage change in the serving index.
+    if any("peer_open" in x or "peer_stamp" in x for x in probes):
+        raise ValueError("concurrent recovery requires separate device accounting")
     if len({x.get("domain") is not None for x in probes}) != 1:
         raise ValueError("inconsistent backing instrumentation")
     if any(x.get("passed") is not True for x in probes):

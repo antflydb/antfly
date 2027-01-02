@@ -1472,6 +1472,7 @@ pub const Store = struct {
         inventory_read_only: bool = true,
         managed_checkpoint: bool = false,
         cancellation: CancellationToken = .none,
+        recovery_manager: ?*const resources.ResourceManager = null,
         pub fn fromEnvironment() OpenPolicy {
             return .{ .checkpoint_receipts = experimentEnabled("ANTFLY_SOURCE_VECTOR_GC_RECEIPTS") };
         }
@@ -1530,12 +1531,13 @@ pub const Store = struct {
         const profile_open = @import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE");
         const start = if (profile_open) time.monotonicNs() else 0;
         const opened = blk: {
-            var current = try native.Store.openWithBlocksCancellable(alloc, storage, root, policy.cancellation);
+            const admission = native.OpenControl.recovery(policy.recovery_manager, policy.cancellation);
+            var current = try native.Store.openForAdmission(alloc, storage, root, false, admission);
             if (current.store.manifest != null) break :blk current;
             defer current.deinit();
             try policy.cancellation.check();
             try current.store.publishEmptyBase(1, 0, .{ .shard_count = if (sizing.target_bytes == 0) 128 else sizing.min_shards, .encoding = encoding });
-            break :blk try native.Store.openWithBlocksCancellable(alloc, storage, root, policy.cancellation);
+            break :blk try native.Store.openForAdmission(alloc, storage, root, false, admission);
         };
         var result: Store = .{ .alloc = alloc, .opened = opened, .read_only = false, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts };
         errdefer result.deinit();

@@ -43,6 +43,98 @@ const CancellationToken = @import("antfly_cancellation").CancellationToken;
 
 pub const Encoding = vector_block.Encoding;
 
+/// Borrowed only until all validation lanes join. Never attach these signals
+/// to a generation, checkpoint handoff, restore, or WAL application.
+pub const OpenControl = struct {
+    cancellation: CancellationToken = .none,
+    foreground: ?*const resource_manager_mod.ResourceManager = null,
+    grace_ns: u64 = 50 * std.time.ns_per_ms,
+    progress: if (builtin.is_test) ?*std.atomic.Value(usize) else void = if (builtin.is_test) null else {},
+    pub const none: OpenControl = .{};
+
+    pub fn recovery(manager: ?*const resource_manager_mod.ResourceManager, cancellation: CancellationToken) OpenControl {
+        const enabled = manager != null and builtin.os.tag == .linux and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PACE_VECTOR_OPEN");
+        var control = OpenControl{ .cancellation = cancellation, .foreground = if (enabled) manager else null };
+        if (builtin.is_test and enabled) {
+            if (@import("antfly_platform").env.getenvU64("ANTFLY_BENCH_VECTOR_OPEN_GRACE_MS")) |ms|
+                control.grace_ns = @as(u64, @min(ms, 1000)) * std.time.ns_per_ms;
+        }
+        return control;
+    }
+
+    const max_wait: u64 = 200 * std.time.ns_per_ms;
+
+    fn allowance(work_ns: u64) u64 {
+        // Under continuous foreground demand target one validation interval
+        // in six, still admitting one shard per lane after at most 200 ms.
+        return @min(max_wait, work_ns *| 5);
+    }
+
+    /// A sequence of fast queries can look continuously busy. The manager
+    /// already records when the last reader leaves. Observe that value as
+    /// an epoch; don't add a write or a clock read to the serving path.
+    const Lane = struct {
+        started: u64 = 0,
+        busy_since: u64 = 0,
+        last_drain: ?u64 = null,
+        validation_ns: u64 = 0,
+        completed: u8 = 0,
+        slow: bool = false,
+
+        // A single slow shard or a brief I/O burst is a poor reason to
+        // extend the overlap with a fast open. Only pace lanes that cannot
+        // finish 16 shards in one maximum wait. Require the rate to double
+        // before leaving that state. Count time validating, excluding yields.
+        fn observe(self: *Lane, work_ns: u64) void {
+            self.validation_ns +|= work_ns;
+            self.completed += 1;
+            if (self.completed < 16) return;
+            self.slow = self.validation_ns >= (if (self.slow) max_wait / 2 else max_wait);
+            self.validation_ns = 0;
+            self.completed = 0;
+        }
+
+        fn stalled(self: *Lane, manager: *const resource_manager_mod.ResourceManager, now: u64, grace: u64) bool {
+            if (!manager.recentReadDemand(now, 0)) {
+                self.last_drain = null;
+                return false;
+            }
+            const epoch = manager.foreground_query_quiet_until_ns.load(.acquire);
+            if (self.last_drain != epoch) {
+                self.last_drain = epoch;
+                self.busy_since = now;
+            }
+            return now -| self.busy_since >= grace;
+        }
+    };
+
+    /// Never sleep holding an I/O ticket. Stop as soon as readers drain.
+    /// The previous wait is excluded from the next work measurement.
+    fn pace(self: OpenControl, lane: *Lane) void {
+        self.paceWithClock(lane, @import("antfly_platform").time);
+    }
+
+    fn paceWithClock(self: OpenControl, lane: *Lane, comptime clock: type) void {
+        const manager = self.foreground orelse return;
+        var now = clock.monotonicNs();
+        defer lane.started = now;
+        const work = now -| lane.started;
+        if (lane.started != 0) lane.observe(work);
+        if (!lane.stalled(manager, now, self.grace_ns) or !lane.slow) return;
+        var budget = allowance(work);
+        const deadline = now +| budget;
+        while (budget != 0) {
+            if (self.cancellation.is_cancelled_fn != null and self.cancellation.isCancelled()) return;
+            const step = @min(budget, 2 * std.time.ns_per_ms);
+            clock.sleepNs(step);
+            now = clock.monotonicNs();
+            if (!lane.stalled(manager, now, self.grace_ns)) return;
+            budget = @min(budget - step, deadline -| now);
+        }
+    }
+};
+
 const EmptyBaseLayout = struct {
     shard_count: u32,
     encoding: Encoding,
@@ -548,7 +640,11 @@ pub const Store = struct {
     /// the published store. Parallel cold validation needs a thread-safe
     /// boolean probe. Fallible-only checkpoints run on the opening thread.
     pub fn openWithBlocksCancellable(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, cancellation: CancellationToken) !Opened {
-        return openInternalWithState(alloc, storage, root_dir, true, null, null, null, false, &.{}, cancellation);
+        return openInternalWithState(alloc, storage, root_dir, true, null, null, null, false, &.{}, .{ .cancellation = cancellation });
+    }
+
+    pub fn openForAdmission(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, read_only: bool, control: OpenControl) !Opened {
+        return openInternalWithState(alloc, storage, root_dir, true, null, null, null, read_only, &.{}, control);
     }
 
     /// Reader opens never create missing authority or repair a writer's tail.
@@ -6284,8 +6380,9 @@ fn openInternalWithState(
     reuse_wal: ?Store.WalReuse,
     read_only: bool,
     validated: []const ValidatedBlock,
-    cancellation: CancellationToken,
+    control: OpenControl,
 ) !Opened {
+    const cancellation = control.cancellation;
     try cancellation.check();
     var store: Store = if (prepared) |state| try state.clone(alloc) else blk: {
         const owned_root = try alloc.dupe(u8, root_dir);
@@ -6340,7 +6437,7 @@ fn openInternalWithState(
     const readers = try alloc.alloc(vector_block.Reader, blocks.len);
     errdefer alloc.free(readers);
     if (blocks.len >= 64 and previous == null and validated.len == 0 and store.storage.vtable.direct_immutable_mapping) {
-        if (try openColdMappedBlocks(&store, blocks, readers, cancellation)) block_count = blocks.len;
+        if (try openColdMappedBlocks(&store, blocks, readers, control)) block_count = blocks.len;
     }
     var next_validated: usize = 0;
     if (retain_blocks and block_count == 0) for (store.manifest_segments) |descriptor| {
@@ -7295,7 +7392,8 @@ fn attachStagedPrefixesWithPolicy(validated: []ValidatedBlock, retained: []const
 /// Map on the owning thread so storage and allocator lifetimes are unchanged.
 /// Workers own disjoint reader slots and optional private digest images.
 /// A stale descriptor or unavailable mapping takes the normal refresh/read path.
-fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vector_block.Reader, cancellation: CancellationToken) !bool {
+fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vector_block.Reader, control: OpenControl) !bool {
+    const cancellation = control.cancellation;
     var mapped: usize = 0;
     var admitted = false;
     const use_metadata = metadataEnabled();
@@ -7322,13 +7420,14 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
         resident: bool,
         prefixes: bool,
         prefix_policy: PrefixPolicy,
-        plan_reads: bool,
+        open_reads: ColdOpenReads,
         used: std.atomic.Value(usize) = .init(0),
         descriptors: []const vector_manifest.Segment,
         blocks: []const RetainedBlock,
         readers: []vector_block.Reader,
         failed: std.atomic.Value(bool) = .init(false),
         cancellation: CancellationToken,
+        admission: OpenControl,
         canceled: std.atomic.Value(bool) = .init(false),
 
         pub fn runLane(self: *@This(), lane: usize, lanes: usize) void {
@@ -7336,12 +7435,17 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
             const to = self.blocks.len * (lane + 1) / lanes;
             var pages = self.prefix_policy.pages();
             defer pages.release();
+            var pacing: OpenControl.Lane = .{};
             for (from..to) |i| {
+                self.admission.pace(&pacing);
                 if (self.cancellation.is_cancelled_fn != null and self.cancellation.isCancelled()) {
                     self.canceled.store(true, .release);
                     return;
                 }
                 const shared = self.blocks[i].shared;
+                defer if (builtin.is_test) {
+                    if (self.admission.progress) |p| _ = p.fetchAdd(1, .monotonic);
+                };
                 if (shared.directory != null) {
                     if (validateCompact(shared.payload.mapped.bytes, shared.image, self.descriptors[i])) |reader| {
                         if (shared.representatives.len / 8 != reader.count) shared.representatives = &.{};
@@ -7349,7 +7453,9 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
                         continue;
                     } else |_| {}
                 }
-                self.readers[i] = validateColdMappedBlock(shared.payload.mapped.bytes, self.descriptors[i], self.plan_reads) catch {
+                // A lane may only consult its own completed readers.
+                const previous = if (i > from) &self.readers[i - 1] else null;
+                self.readers[i] = validateColdMappedBlock(shared.payload.mapped.bytes, self.descriptors[i], self.open_reads, previous) catch {
                     self.failed.store(true, .monotonic);
                     return;
                 };
@@ -7361,12 +7467,13 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
     var validation: Validation = .{
         .descriptors = store.manifest_segments,
         .cancellation = cancellation,
+        .admission = control,
         .blocks = blocks,
         .readers = readers,
         .resident = resident,
         .prefixes = prefixes,
         .prefix_policy = if (prefixes) .configured() else .{},
-        .plan_reads = builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_VECTOR_OPEN_PLAN"),
+        .open_reads = .configured(store.manifest_segments, blocks),
     };
     if ((resident or prefixes) and use_metadata) validation.used.store(retainedMetadata(blocks), .monotonic);
     @import("cold_recovery.zig").run(&validation);
@@ -7418,15 +7525,84 @@ fn readBlockValidated(store: *const Store, descriptor: vector_manifest.Segment) 
     return .{ .block = try RetainedBlock.init(store.alloc, .{ .heap = bytes }), .reader = reader };
 }
 
-// Native serving mappings use MADV_RANDOM for point reads. During cold
-// admission the reader walks the key and index regions in order. Allow normal
-// fault-driven readahead for that scan; never prefetch the entire vector arena.
-fn validateColdMappedBlock(bytes: []align(std.heap.page_size_min) u8, descriptor: vector_manifest.Segment, plan_reads: bool) !vector_block.Reader {
+const ColdOpenReads = enum {
+    normal,
+    planned,
+    edges,
+
+    // Estimate the exposure to speculative fault-driven reads. A shard
+    // has two sequential metadata runs. Charge at most a 128 KiB window
+    // per end and never more than a quarter of the actual file. Compact
+    // metadata images normally don't need either scan.
+    const min_risk = 64 * 1024 * 1024;
+    const max_risk_per_file = 256 * 1024;
+
+    fn exposure(bytes: u64) u64 {
+        return if (bytes < OpenEdges.limit) 0 else @min(max_risk_per_file, bytes / 4);
+    }
+
+    fn automatic(risk: u64, limit: u64) ColdOpenReads {
+        if (limit == 0 or risk < @max(min_risk, limit / 8)) return .normal;
+        return .edges;
+    }
+
+    fn configured(descriptors: []const vector_manifest.Segment, blocks: []const RetainedBlock) ColdOpenReads {
+        if (comptime builtin.os.tag != .linux) return .normal;
+        const perf = @import("dense_perf_experiments.zig");
+        const edges = perf.enabledOverride("ANTFLY_EXPERIMENT_VECTOR_OPEN_EDGES");
+        if (edges orelse false) return .edges;
+        if (perf.enabledOverride("ANTFLY_EXPERIMENT_VECTOR_OPEN_PLAN")) |on|
+            return if (on) .planned else .normal;
+        if (edges != null or !perf.linuxStorageDefaults() or blocks.len < min_risk / max_risk_per_file) return .normal;
+        var risk: u64 = 0;
+        for (descriptors, blocks) |d, b| {
+            if (b.shared.directory == null) risk +|= exposure(d.bytes);
+        }
+        if (risk < min_risk) return .normal;
+        return automatic(risk, @import("antfly_platform").process_memory.systemEnvelope().limit_bytes);
+    }
+};
+
+/// Adjacent shards typically have similar key and row counts. Hint the
+/// header with its key run and the footer with its index, avoiding separate
+/// synchronous faults to learn each length. Sizes only influence readahead.
+/// All slicing and checksums still use the current file's verified offsets.
+const OpenEdges = struct {
+    head: usize,
+    tail: usize,
+
+    const limit = 64 * 1024;
+
+    fn estimate(len: usize, rows: usize, key_bytes: usize, index_bytes: usize) ?OpenEdges {
+        if (rows == 0 or len < limit) return null;
+        const page = std.heap.pageSize();
+        const head: usize = @min(limit, rows *| key_bytes +| page);
+        const tail: usize = @min(limit, index_bytes +| index_bytes / 8 +| page);
+        if (head + tail > len / 4) return null;
+        return .{ .head = head, .tail = tail };
+    }
+
+    fn predict(len: usize, generation: u64, previous: ?*const vector_block.Reader) ?OpenEdges {
+        const prior = previous orelse return null;
+        if (prior.generation != generation or prior.compact.len != 0 or prior.count == 0 or prior.encoding == .artifact_reference) return null;
+        return estimate(len, prior.count, prior.sourceIdentityAt(0).key.len, prior.data.len - prior.index_offset);
+    }
+};
+
+fn validateColdMappedBlock(bytes: []align(std.heap.page_size_min) u8, descriptor: vector_manifest.Segment, policy: ColdOpenReads, previous: ?*const vector_block.Reader) !vector_block.Reader {
     if (comptime builtin.os.tag != .linux) return validateBlockBytes(bytes, descriptor);
-    if (plan_reads) {
-        // Leave the mapping in point-read mode and hint only verified
-        // metadata ranges. A failed hint falls back to demand reads.
+    if (policy != .normal) {
         if (bytes.len != descriptor.bytes) return error.VectorBlockDescriptorMismatch;
+        var header: vectorindex.mapped_checksum_read.Hint = .{};
+        var footer: vectorindex.mapped_checksum_read.Hint = .{};
+        defer header.release();
+        defer footer.release();
+        if (policy == .edges) {
+            if (OpenEdges.predict(bytes.len, descriptor.generation, previous)) |plan| {
+                header = vectorindex.mapped_checksum_read.advise(bytes[0..plan.head]);
+                footer = vectorindex.mapped_checksum_read.advise(bytes[bytes.len - plan.tail ..]);
+            }
+        }
         return validateDescriptor(try vector_block.Reader.initMapped(bytes), descriptor);
     }
     std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.NORMAL) catch return validateBlockBytes(bytes, descriptor);
@@ -7782,6 +7958,159 @@ test "cold mapped vector blocks narrow by prefix after publication without hidin
         try std.testing.expectEqualSlices(f32, &.{1}, (try next.get(rows[2].key, 2, 1)).vector.vectorView().?);
     }
     try std.testing.expectEqual(before, metadata_used.load(.acquire));
+}
+
+test "cold mapped vector blocks validate every shard and scope targeted advice to large working sets" {
+    const mib = 1024 * 1024;
+    const policy = ColdOpenReads;
+    try std.testing.expectEqual(@as(u64, 0), policy.exposure(4096));
+    try std.testing.expectEqual(@as(u64, 32768), policy.exposure(128 * 1024));
+    try std.testing.expectEqual(@as(u64, 256 * 1024), policy.exposure(std.math.maxInt(u64)));
+    try std.testing.expectEqual(policy.normal, policy.automatic(512 * mib, 0));
+    try std.testing.expectEqual(policy.normal, policy.automatic(63 * mib, 256 * mib));
+    try std.testing.expectEqual(policy.normal, policy.automatic(1024 * mib - 1, 8192 * mib));
+    try std.testing.expectEqual(policy.edges, policy.automatic(1024 * mib, 8192 * mib));
+}
+
+test "cold mapped vector blocks validate every shard with bounded foreground pacing and cancellation" {
+    const Clock = struct {
+        var elapsed: u64 = 0;
+        var stop_on_sleep: ?*std.atomic.Value(bool) = null;
+        var drain_on_sleep: ?*resource_manager_mod.ResourceManager = null;
+        fn monotonicNs() u64 {
+            return elapsed;
+        }
+        fn sleepNs(ns: u64) void {
+            elapsed += ns;
+            if (stop_on_sleep) |flag| flag.store(true, .release);
+            if (drain_on_sleep) |mgr| {
+                mgr.finishForegroundQuery();
+                drain_on_sleep = null;
+            }
+        }
+    };
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    var stopping: std.atomic.Value(bool) = .init(false);
+    const control: OpenControl = .{ .foreground = &manager, .cancellation = .fromAtomic(&stopping), .grace_ns = 50 * std.time.ns_per_ms };
+    const perf = @import("dense_perf_experiments.zig");
+    try std.testing.expect(OpenControl.recovery(null, .none).foreground == null);
+    try std.testing.expectEqual(
+        builtin.os.tag == .linux and perf.enabled("ANTFLY_EXPERIMENT_PACE_VECTOR_OPEN"),
+        OpenControl.recovery(&manager, .none).foreground == &manager,
+    );
+    const ms = std.time.ns_per_ms;
+    Clock.elapsed = 10 * ms;
+    var lane: OpenControl.Lane = .{};
+    for (0..15) |_| lane.observe(ms);
+    lane.observe(100 * ms);
+    try std.testing.expect(!lane.slow);
+    for (0..16) |_| lane.observe(20 * ms);
+    try std.testing.expect(lane.slow);
+    for (0..16) |_| lane.observe(9 * ms);
+    try std.testing.expect(lane.slow);
+    for (0..16) |_| lane.observe(ms);
+    try std.testing.expect(!lane.slow);
+    for (0..16) |_| lane.observe(20 * ms);
+    OpenControl.none.paceWithClock(&lane, Clock);
+    try std.testing.expectEqual(@as(u64, 0), lane.started);
+    control.paceWithClock(&lane, Clock);
+    try std.testing.expectEqual(Clock.elapsed, lane.started);
+    manager.beginForegroundQuery();
+    control.paceWithClock(&lane, Clock);
+    Clock.elapsed += 49 * ms;
+    control.paceWithClock(&lane, Clock);
+    try std.testing.expectEqual(@as(u64, 59 * ms), lane.started);
+    // A drain and a new query between samples must reset the grace period.
+    manager.finishForegroundQuery();
+    manager.beginForegroundQuery();
+    Clock.elapsed += ms;
+    control.paceWithClock(&lane, Clock);
+    try std.testing.expectEqual(@as(u64, 60 * ms), lane.started);
+    Clock.elapsed += 48 * ms;
+    control.paceWithClock(&lane, Clock);
+    Clock.elapsed += 2 * ms;
+    control.paceWithClock(&lane, Clock);
+    try std.testing.expectEqual(@as(u64, 120 * ms), lane.started);
+    Clock.elapsed += std.time.ns_per_s;
+    control.paceWithClock(&lane, Clock);
+    try std.testing.expectEqual(@as(u64, 1320 * ms), lane.started);
+    stopping.store(true, .release);
+    Clock.elapsed += ms;
+    control.paceWithClock(&lane, Clock);
+    try std.testing.expectEqual(@as(u64, 1321 * ms), lane.started);
+    manager.finishForegroundQuery();
+    stopping.store(false, .release);
+    Clock.elapsed += ms;
+    control.paceWithClock(&lane, Clock);
+    try std.testing.expectEqual(@as(u64, 1322 * ms), lane.started);
+    try std.testing.expect(lane.last_drain == null);
+    try std.testing.expectEqual(@as(u64, 200 * ms), OpenControl.allowance(std.math.maxInt(u64)));
+
+    // Both cancellation and a draining reader must interrupt a long
+    // allowance on its very first poll. Never wait the full 200 ms.
+    manager.beginForegroundQuery();
+    control.paceWithClock(&lane, Clock);
+    Clock.elapsed += 100 * ms;
+    Clock.stop_on_sleep = &stopping;
+    control.paceWithClock(&lane, Clock);
+    Clock.stop_on_sleep = null;
+    try std.testing.expect(stopping.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1424 * ms), lane.started);
+    stopping.store(false, .release);
+    Clock.elapsed += 100 * ms;
+    Clock.drain_on_sleep = &manager;
+    control.paceWithClock(&lane, Clock);
+    try std.testing.expectEqual(@as(u64, 1526 * ms), lane.started);
+    try std.testing.expect(lane.last_drain == null);
+}
+
+test "cold mapped vector blocks validate every shard with bounded edge predictions" {
+    const max = std.math.maxInt(usize);
+    try std.testing.expect(OpenEdges.estimate(0, max, max, max) == null);
+    try std.testing.expect(OpenEdges.estimate(64 * 1024, 0, max, max) == null);
+    try std.testing.expect(OpenEdges.estimate(128 * 1024, max, max, max) == null);
+    const capped = OpenEdges.estimate(1024 * 1024, max, max, max).?;
+    try std.testing.expectEqual(OpenEdges.limit, capped.head);
+    try std.testing.expectEqual(OpenEdges.limit, capped.tail);
+    const hints = OpenEdges.estimate(1536 * 1024, 480, 32, 480 * 88 + 60).?;
+    try std.testing.expect(hints.head >= 480 * 32 and hints.tail >= 480 * 88 + 60);
+    try std.testing.expect(hints.head + hints.tail < 1536 * 1024 / 4);
+
+    const alloc = std.testing.allocator;
+    var writer = try vector_block.Writer.init(alloc, 9, 0, 1, 257);
+    defer writer.deinit();
+    const vec: [768]f32 = @splat(0.25);
+    for (0..256) |i| try writer.appendVector("same-key", i, i + 1, &vec);
+    try writer.appendTombstone("same-key", 256, 257);
+    const raw = try writer.build();
+    defer alloc.free(raw);
+    const bytes = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), raw.len);
+    defer std.heap.page_allocator.free(bytes);
+    @memcpy(bytes, raw);
+    const prior = try vector_block.Reader.init(raw);
+    try std.testing.expect(OpenEdges.predict(bytes.len, 10, &prior) == null);
+    try std.testing.expect(OpenEdges.predict(bytes.len, 9, null) == null);
+    try std.testing.expect(OpenEdges.predict(bytes.len, 9, &prior) != null);
+    var descriptor: vector_manifest.Segment = .{
+        .bytes = bytes.len,
+        .generation = 9,
+        .shard_id = 0,
+        .covered_source_sequence = 257,
+        .admission_checksum = prior.admissionChecksum(),
+    };
+    const reader = try validateColdMappedBlock(bytes, descriptor, .edges, &prior);
+    const hash = vector_block.keyHash("same-key");
+    try std.testing.expect((try reader.locateHashed("same-key", hash, 257, null)) == .tombstone);
+    const old = (try reader.locateHashed("same-key", hash, 255, 256)).vector;
+    bytes[old.vector_offset] ^= 1;
+    try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, reader.get("same-key", 255, 256));
+    bytes[old.vector_offset] ^= 1;
+    bytes[prior.index_offset] ^= 1;
+    try std.testing.expectError(error.VectorBlockIndexChecksumMismatch, validateColdMappedBlock(bytes, descriptor, .edges, &prior));
+    bytes[prior.index_offset] ^= 1;
+    descriptor.admission_checksum ^= 1;
+    try std.testing.expectError(error.VectorBlockDescriptorMismatch, validateColdMappedBlock(bytes, descriptor, .edges, &prior));
 }
 
 test "cold mapped vector blocks validate every shard before admission" {

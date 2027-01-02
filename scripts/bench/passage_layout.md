@@ -4381,3 +4381,114 @@ time through first use, then the same counters on each repeat. A lower
 repeat latency can come at the cost of additional open I/O. Keep idle
 time, observer work and HTTP scheduling separate from the sequential
 worker's request timings.
+
+### Avoiding page-cache churn during a cold vector open
+
+On Linux a native vector block is mapped for point reads. Its key and
+index checksums cover runs near the ends of the file. Normal sequential
+fault handling can pull vector payloads between those runs into the
+page cache before a search selects any of them.
+
+The large-index policy preserves point-read advice. Each validation lane
+uses the previous shard in the same generation to estimate two read
+hints, with a 64 KiB limit per end and the existing process-wide hint
+budget. The first shard in a lane, a changed generation, compact metadata
+and uncertain sizes need no prediction. Each reader still validates its
+own offsets, keys, index and manifest. Vector payloads keep their
+individual checksums. No estimate participates in validation or ranking.
+
+The Linux default estimates potential read-ahead for a file without a
+compact directory as the smaller of 256 KiB and one quarter of the file.
+Files below 64 KiB contribute zero. Targeted advice is selected when the
+total reaches both 64 MiB and one eighth of the memory limit visible to
+the process. This estimate guides the policy. Kernel behavior and actual
+read sizes vary between devices. Unknown limits keep the normal reader.
+
+Use one matching worker and one unchanged tree for all arms.
+
+| Arm | Setting |
+| --- | --- |
+| Normal fault handling | `ANTFLY_EXPERIMENT_VECTOR_OPEN_EDGES=0` |
+| Read only known checksum regions | `ANTFLY_EXPERIMENT_VECTOR_OPEN_PLAN=1` |
+| Predict and hint both ends | `ANTFLY_EXPERIMENT_VECTOR_OPEN_EDGES=1` |
+| Automatic selection | Leave both unset |
+
+A forced edge plan wins over the older plan switch. Leave both unset
+when using `ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS=0` to disable the Linux
+bundle. Observe resident vector pages immediately after opening, the
+device reads and bytes through all three passes, posting pages that
+return after eviction, and both repeat latencies.
+
+On a fixed 3.9M-vector four-bit index, a 4-vCPU, 8 GiB Linux VM with
+6,000 read IOPS ran one caller with 5,504 MiB for the worker and file
+cache, including a 1,024 MiB LSM cache. Each cold start ran the same
+408 scoped searches three times. The warm columns pool the last 816
+requests. All four runs used the same worker and structured ordinal
+bitmap. Each pass matched the ordered reference.
+
+| Advice | Open s | Vector files resident after open MiB | First p95 ms | Warm p95 ms | Warm device reads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Normal | 5.92 | 3,284 | 296.0 | 175.7 | 334,249 |
+| Known checksum regions | 8.34 | 1,135 | 106.8 | 29.8 | 28,343 |
+| Both ends, first run | 5.64 | 1,280 | 107.0 | 28.0 | 25,570 |
+| Both ends, second run | 5.63 | 1,280 | 108.3 | 26.4 | 25,753 |
+
+Forcing both ends on the 291K-vector serving index at 300 IOPS raised
+the first eight sequential requests from 5,373 to 5,595 device reads.
+Automatic selection keeps the normal reader in that case. These tests
+isolate opening on a fixed index. A fresh HTTP ingestion run also pays
+for concurrent recovery, checkpointing and other owners' working sets.
+
+### Testing physical posting ranges
+
+The Linux retained-query test binary accepts
+`ANTFLY_EXPERIMENT_PHYSICAL_POSTING_SPANS=1`. The planner groups
+unverified scoring entries by the pinned mapping they actually belong
+to, even when a posting has a newer singleton directory in a delta. It
+reads at most 1 MiB per range. `ANTFLY_BENCH_POSTING_SPAN_GAP_KIB` limits
+each gap to 0–128 KiB with a default of 64. Total gaps are bounded by
+one eighth of the selected bytes. Allocation and residency checks can
+decline a hint. Every lookup still passes through the usual checked
+reader in its original order.
+
+Compare `ordered_postings` plus `traversal` and count the additional
+bytes as well as device operations. A change in the first counter
+alone can reflect I/O moving across a stage boundary. The reader does
+not use this experiment for production traffic, WAL recovery, or
+checkpoints.
+
+### Opening a second index during search
+
+For an isolated Linux recovery experiment, supply the first root to
+`passage_retained_pressure.py` with `--disposable --cold`, at least
+two passes, and a nonzero retained cache budget. Set
+`ANTFLY_BENCH_RETAINED_PEER_OPEN` to the root of a distinct database
+on the same disposable mount. The harness checks both inventories
+before and after. The peer opens only its native source-vector store,
+read-only, with the same manager as the foreground database.
+
+The first search pass begins when peer validation makes progress.
+`peer_open` records validated shards before and during this pass and
+the elapsed open time through full validation. The worker joins the
+peer before the next pass. A sample with no overlap is invalid. Device
+counts in the overlapping pass include both owners and cannot establish
+per-stage foreground costs. The ordinary single-index report rejects
+these receipts.
+
+Compare a Linux control with `ANTFLY_EXPERIMENT_PACE_VECTOR_OPEN=0`
+against `ANTFLY_EXPERIMENT_PACE_VECTOR_OPEN=1`. Pacing is opt-in and
+applies only to unpublished startup owners and the benchmark peer.
+The retained test worker also accepts `ANTFLY_BENCH_VECTOR_OPEN_GRACE_MS`
+from 0 to 1,000. Zero removes the foreground delay threshold while
+retaining the validation speed check.
+
+Each validation lane measures its own work in groups of 16 shards,
+excluding time spent yielding. It enters slow mode at 200 ms per group
+and exits below 100 ms. Only slow lanes can yield, after 50 ms of
+continuous read demand with no observed return to zero active readers.
+Overlapping readers can keep this signal active even as some requests
+complete. Each yield is bounded by five times the last shard's validation
+duration and capped at 200 ms. The lane rechecks demand and shutdown
+after at most 2 ms of requested sleep. It holds no storage I/O ticket
+during a delay. Measure time to full recovery as well as foreground
+latency on both short and sustained workloads.

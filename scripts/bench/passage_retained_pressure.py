@@ -950,6 +950,46 @@ def paired_environment(binary):
     return digest.hexdigest()
 
 
+def peer_inventory(root, mount, requested):
+    if Path(requested).is_symlink():
+        raise ValueError("unexpected peer link")
+    peer = Path(requested).resolve(strict=True)
+    if (
+        not peer.is_relative_to(mount)
+        or peer == mount
+        or root.is_relative_to(peer)
+        or peer.is_relative_to(root)
+        or peer.stat().st_dev != root.stat().st_dev
+    ):
+        raise ValueError("expected a separate peer on the same disposable volume")
+    cohort, stamp = files(peer)
+    source = peer / "source-vectors"
+    current = source / "CURRENT"
+    if not current.is_file() or not current.stat().st_size:
+        raise ValueError("missing peer vector manifest")
+    # The inventory covers immutable data files. Also fence a concurrent
+    # publication that just changes the pointer to an existing generation.
+    with current.open("rb") as f:
+        signature = hashlib.file_digest(f, "sha256")
+    signature.update(stamp.encode("ascii"))
+    blocks = [p for p in cohort["vector"] if p.is_relative_to(source)]
+    if not blocks:
+        raise ValueError("no peer vector files")
+    return peer, blocks, signature.hexdigest()
+
+
+def validate_peer(observation):
+    fields = {"validated_before_pass", "validated_during_pass", "open_ns", "shards"}
+    if (
+        not isinstance(observation, dict)
+        or set(observation) != fields
+        or any(type(v) is not int or v <= 0 for v in observation.values())
+        or observation["validated_before_pass"] + observation["validated_during_pass"]
+        > observation["shards"]
+    ):
+        raise ValueError("missing or inconsistent peer validation progress")
+
+
 def run_probe(args, plan, copies):
     root = args.root.resolve(strict=True)
     turnover = None
@@ -980,6 +1020,24 @@ def run_probe(args, plan, copies):
     ):
         raise ValueError("invalid probe dimensions")
     targets, stamp = files(root)
+    cache_mib = int(os.environ.get("ANTFLY_BENCH_RETAINED_CACHE_MIB", "0"))
+    ledger = os.environ.get("ANTFLY_BENCH_RETAINED_ALLOCATIONS") == "1"
+    domain = os.environ.get("ANTFLY_BENCH_RETAINED_DOMAIN")
+    peer = None
+    peer_open = None
+    if peer_root := os.environ.get("ANTFLY_BENCH_RETAINED_PEER_OPEN"):
+        if not (args.cold and args.disposable) or args.pair_order:
+            raise ValueError("peer recovery requires a cold disposable cohort")
+        if args.passes < 2 or cache_mib <= 0 or ledger or domain is not None:
+            raise ValueError("peer recovery requires managed cache and a repeat pass")
+        peer, blocks, peer_stamp = peer_inventory(root, mount, peer_root)
+        for path in (peer / "source-vectors").rglob("*"):
+            if path.is_file():
+                with path.open("rb") as f:
+                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        total, mask = file_pages(blocks)
+        if mask.bit_count() * 100 > total:
+            raise ValueError("peer vector files still resident")
     drop_vectors = os.environ.get("ANTFLY_BENCH_RETAINED_DROP_VECTORS") == "1"
     if drop_vectors and not (args.disposable and args.cold):
         raise ValueError("vector eviction requires a cold disposable copy")
@@ -1029,9 +1087,6 @@ def run_probe(args, plan, copies):
     memory = []
     admission = []
     navigation = None
-    cache_mib = int(os.environ.get("ANTFLY_BENCH_RETAINED_CACHE_MIB", "0"))
-    ledger = os.environ.get("ANTFLY_BENCH_RETAINED_ALLOCATIONS") == "1"
-    domain = os.environ.get("ANTFLY_BENCH_RETAINED_DOMAIN")
     backing = []
     monitor = (
         domain is not None
@@ -1049,6 +1104,9 @@ def run_probe(args, plan, copies):
         ANTFLY_BENCH_RETAINED_PASSES=str(args.passes),
         ANTFLY_BENCH_RETAINED_MEMORY_STRIDE=str(args.stride if monitor else 0),
     )
+    runner.pop("ANTFLY_BENCH_RETAINED_PEER_OPEN", None)
+    if peer is not None:
+        runner["ANTFLY_BENCH_RETAINED_PEER_OPEN"] = str(peer / "source-vectors")
     with subprocess.Popen(
         [args.binary, "--require-no-skips"],
         env=runner,
@@ -1086,6 +1144,16 @@ def run_probe(args, plan, copies):
                     backing.append(json.loads(line.split("retained_backing ", 1)[1]))
                 elif "retained_memory " in line:
                     memory.append(json.loads(line.split("retained_memory ", 1)[1]))
+                elif "retained_peer " in line:
+                    if (
+                        peer is None
+                        or peer_open is not None
+                        or len(passes) != 1
+                        or rows
+                    ):
+                        raise ValueError("unexpected peer marker")
+                    peer_open = json.loads(line.split("retained_peer ", 1)[1])
+                    validate_peer(peer_open)
                 elif "retained_open " in line:
                     if opened:
                         raise ValueError("multiple database opens")
@@ -1168,6 +1236,10 @@ def run_probe(args, plan, copies):
         return 1
     if files(root)[1] != stamp:
         raise ValueError("changed snapshot")
+    if peer is not None and (
+        peer_open is None or peer_inventory(root, mount, peer)[2] != peer_stamp
+    ):
+        raise ValueError("missing peer or changed recovery cohort")
     if monitor or memory:
         validate_memory(memory, args.queries, args.passes, args.stride, ledger)
     validate_backing(domain, backing, memory, args.queries, args.passes, ledger)
@@ -1210,6 +1282,8 @@ def run_probe(args, plan, copies):
         page_size=os.sysconf("SC_PAGESIZE"),
         stride=args.stride,
     )
+    if peer is not None:
+        result.update(peer_stamp=peer_stamp, peer_open=peer_open)
     passed = rc == 0 and all(
         x["ordered_mismatches"] == 0 and x["digest"] == passes[0]["digest"]
         for x in passes
