@@ -319,11 +319,21 @@ pub fn prepareDirectoryUpgrade(alloc: Allocator, store: anytype, table_id: u64) 
     var read = try store.beginReadTxn();
     defer read.abort();
     const frame = read.get(schema.schema_key) catch |err| switch (err) {
-        error.NotFound => return null,
+        error.NotFound => {
+            // A document directory may be schema-less. A constraint
+            // catalog without its schema can never be safely rebound.
+            _ = read.get(key) catch |catalog_err| switch (catalog_err) {
+                error.NotFound => return null,
+                else => return catalog_err,
+            };
+            return error.InvalidBackupRequest;
+        },
         else => return err,
     };
-    if (frame.len < 8 or !std.mem.startsWith(u8, frame, "ASCH") or
-        std.mem.readInt(u32, frame[4..8], .little) != schema.released_restore_schema_version) return null;
+    // Check the entire frame before allowing any permanent writer fence.
+    // Only the released encoding needs a binding rewrite.
+    try schema.validateSerializedSchema(frame);
+    if (std.mem.readInt(u32, frame[4..8], .little) != schema.released_restore_schema_version) return null;
     // A second point read can invalidate the first borrowed value.
     const original = try alloc.dupe(u8, frame);
     defer alloc.free(original);

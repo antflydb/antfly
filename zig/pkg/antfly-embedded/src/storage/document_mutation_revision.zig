@@ -858,6 +858,47 @@ pub const Capture = struct {
     }
 };
 
+test "document mutation revision directory admission rejects damaged schema bindings before conversion" {
+    const a = std.testing.allocator;
+    const schema = @import("schema.zig");
+    const integrity = @import("db/relational/integrity/catalog.zig");
+    const frame = schema.testing.released_bigint;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var store = try UpgradeStore.open(a, path.ptr, .{});
+    defer store.close();
+    const old = released_prefix.* ++ @as([32]u8, @splat(7));
+    try store.put(&old, "12345678");
+
+    // Valid checksum, incarnation and schema version, but a digest that
+    // matches neither the stored nor the canonical schema.
+    var wrong = try integrity.prepare(a, null, try integrity.incarnationFromTableId(1), 7, @splat(0x5a), &.{});
+    defer wrong.deinit();
+    try store.put(integrity.key, wrong.value);
+    const Case = struct { bytes: ?[]const u8, failure: anyerror };
+    for ([_]Case{
+        .{ .bytes = null, .failure = error.InvalidBackupRequest },
+        .{ .bytes = "NOPE", .failure = error.InvalidFormat },
+        .{ .bytes = frame[0..8], .failure = error.InvalidFormat },
+        .{ .bytes = frame, .failure = error.InvalidBackupRequest },
+    }) |case| {
+        if (case.bytes) |bytes| try store.put(schema.schema_key, bytes);
+        try std.testing.expectError(case.failure, admitReleasedDirectory(a, &store, false, .{}, 1));
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqualStrings("12345678", try read.get(&old));
+        try std.testing.expectEqualSlices(u8, wrong.value, try read.get(integrity.key));
+        if (case.bytes) |bytes| {
+            try std.testing.expectEqualSlices(u8, bytes, try read.get(schema.schema_key));
+        } else try std.testing.expectError(error.NotFound, read.get(schema.schema_key));
+        try std.testing.expectError(error.NotFound, read.get(released_prefix));
+        try std.testing.expectError(error.NotFound, read.get(upgrade_resolver.minimum_reader_key));
+        try std.testing.expect(!try read.hasPrefix(prefix));
+    }
+}
+
 test "document mutation revision directory admission resumes atomic pages and fences released writers" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
