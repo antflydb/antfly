@@ -23,6 +23,12 @@ test "paired cluster VOPR recovers voter logs and preserves request identities" 
         const group = try cluster.Group.init(std.testing.allocator, engine, 1, seed orelse 10);
         defer group.deinit();
         try group.append(1, "begin");
+        if (engine == .quepaxa) {
+            try std.testing.expect(group.answered_calls >= 3);
+            try group.partition(.{ true, false, false });
+            try std.testing.expect(!try group.submit(2, "decision"));
+            try std.testing.expectEqual(2, group.blocked_calls);
+        }
         try group.partition(.{ true, true, false });
         try group.append(2, "decision");
         try std.testing.expectEqual(1, group.history(2).len);
@@ -30,8 +36,11 @@ test "paired cluster VOPR recovers voter logs and preserves request identities" 
         try group.heal();
         try group.append(2, "decision");
         for (0..cluster.voters.len) |i| {
-            try std.testing.expectEqual(3, group.history(i).len);
-            try std.testing.expectEqual(2, group.history(i)[2].first_index);
+            // The QuePaxa peer recognizes a retained receipt before
+            // proposing. Raft delivers the retry for application dedup.
+            const entries = group.history(i);
+            try std.testing.expectEqual(@as(usize, if (engine == .raft) 3 else 2), entries.len);
+            try std.testing.expectEqual(2, entries[entries.len - 1].first_index);
         }
     }
 }
@@ -181,9 +190,9 @@ test "paired cluster VOPR distributed transaction lifecycle" {
 }
 
 test "paired cluster VOPR quorum loss and replay of ambiguous writes" {
-    const names = .{ ".isolate_second", ".isolate_third", ".lose_majority", ".lose_reply", ".restart_before_heal", ".heal", ".restart_all" };
-    // Isolated voter, lost quorum or reply, and whether the successor restarts before healing.
-    try campaign(@import("vopr/replicated_recovery.zig").Scenario, names, 12, 0xA17F_5100, 64, 2 * 2 * 2);
+    const names = .{ ".isolate_second", ".isolate_third", ".lose_majority", ".lose_reply", ".lose_vote_replies", ".recover_uncertain", ".restart_before_heal", ".heal", ".restart_all" };
+    // Isolated voter, failure boundary, and whether the successor restarts before healing.
+    try campaign(@import("vopr/replicated_recovery.zig").Scenario, names, 12, 0xA17F_5100, 64, 2 * 3 * 2);
 }
 
 test "paired cluster VOPR fenced publication after ownership returns" {

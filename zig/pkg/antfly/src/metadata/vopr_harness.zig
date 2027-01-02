@@ -15338,27 +15338,7 @@ const PublicDocumentScenario = struct {
                 if (task.any_future != null) task.cancel(sim.io()) catch {};
             }
             var choices = vopr.choice.PrefixedCooperativeSeeded.init(&.{}, seed);
-            var enabled: vopr.transition.List = .{};
-            defer enabled.deinit(alloc);
-            var events: vopr.event.Sink = .{};
-            defer events.deinit(alloc);
-            const scheduler = sim.scheduler();
-            for (0..1_000_000) |step| {
-                const snapshot = sim.futureTaskSnapshot(task.any_future orelse break) orelse return error.PublicScenarioTaskMissing;
-                if (snapshot.status == .finished) break;
-                enabled.items.clearRetainingCapacity();
-                events.deinit(alloc);
-                try scheduler.enumerateReady(&enabled, alloc);
-                try enabled.canonicalize();
-                if (enabled.items.items.len == 0) return error.PublicScenarioDeadlock;
-                const selected = try choices.source().choose(.{
-                    .site_id = vopr.id.stable("choice", "metadata.public-document.scheduler"),
-                    .site_name = "metadata.public-document.scheduler",
-                    .occurrence = step,
-                    .enabled = enabled.items.items,
-                });
-                try scheduler.executeReady(selected, &events, alloc);
-            } else return error.PublicScenarioTransitionBudgetExceeded;
+            if (task.any_future) |future| try sim.driveUntilFinished(alloc, future, choices.source(), "metadata.public-document.scheduler", 1_000_000);
             try task.await(sim.io());
         }
         if (sim.firstCapabilityViolation()) |failure|

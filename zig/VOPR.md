@@ -657,8 +657,11 @@ The first step replays 256 timed independent-proposer schedules, 16 arbitrary
 packet orders, and 32 ordered recovery histories at each of three and five
 voters. It also checks recovery of an acknowledged but unannounced decision.
 The second step drives the same application history through three Raft
-`RawNode` voters and three QuePaxa `ReplicaLog` voters. Each voter consumes
-its own committed bytes. Every seed replays in a fresh world on each engine.
+`RawNode` voters and three QuePaxa `Peer` instances with independent in-memory
+journals. The QuePaxa peers submit, route authenticated frames, race and
+cancel votes, and fetch missing decisions through the production peer
+handlers. VOPR supplies the HTTP executor, task scheduler and clock. Each
+voter consumes its own committed bytes. Every seed replays in a fresh world on each engine.
 The two canonical application traces must then agree after excluding the
 consensus backend identity.
 
@@ -666,7 +669,7 @@ consensus backend identity.
 | --- | ---: | --- |
 | `transaction` | 64 | The coordinator and both participants reopen independent transaction stores. Every voter agrees on the outcome and exposes exactly the committed documents. |
 | `topology` | 512 | Use the distributed-data fault schedule and public batches. Check range coverage, the split key itself, and all five acknowledged documents after split, merge and reconstruction. |
-| `recovery` | 64 | Lose a majority or lose a reply, replace the proposer with a surviving voter, retry the same identity, heal and rebuild from independent logs. Count the effect once. |
+| `recovery` | 64 | Lose a majority, lose voter responses after persistence, or lose the client reply after commit. Replace the proposer with a surviving voter, retry the same identity, heal and rebuild from independent logs. Count the effect once. |
 | `worker` | 1,024 | Pause a worker, transfer authority, and return it to the original node. Reject stale and wrong-scope publications. Reconcile an interrupted publication without duplicating its effect. |
 
 The test prints the reproducing seed on failure. Supply it to either focused
@@ -678,7 +681,7 @@ counts as replay divergence.
 
 Each group's private protocol randomness derives from its group ID and the
 recorded seed. Scheduler choices remain independent of protocol traffic.
-The default gate checks all 24 transport/split/merge combinations, all eight
+The default gate checks all 24 transport/split/merge combinations, all 12
 recovery schedules, and all 96 worker schedules including the 24 orderings
 of delayed publication attempts. A single-seed replay skips aggregate
 coverage checks while retaining every per-history assertion.

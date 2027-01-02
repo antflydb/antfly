@@ -20,7 +20,12 @@
 const std = @import("std");
 const raft = @import("raft_engine");
 const qp = @import("quepaxa");
-const VoprIo = @import("vopr").vopr_io.VoprIo;
+const vopr = @import("vopr");
+const VoprIo = vopr.vopr_io.VoprIo;
+const common = @import("antfly_local_sources").common_http_http_common;
+const routing = @import("../quepaxa/router.zig");
+const Router = routing.Router(qp.wire);
+const Peer = @import("../quepaxa/peer.zig").Peer(Log);
 const Allocator = std.mem.Allocator;
 const Wal = qp.testing.MemoryWal;
 pub const voters = [_]u64{ 1, 2, 3 };
@@ -28,7 +33,6 @@ const Log = qp.ReplicaLog(voters.len, Wal);
 pub const Engine = enum { raft, quepaxa };
 
 pub fn backendIds(comptime engine: Engine) [5]u64 {
-    const vopr = @import("vopr");
     var ids = vopr.vopr_io.artifactBackendIds() ++ [_]u64{vopr.id.stable("backend", @tagName(engine) ++ ".memory")};
     vopr.id.sort(&ids);
     return ids;
@@ -80,8 +84,12 @@ const Delivery = struct {
 const Voter = struct {
     wal: Wal,
     log: ?Log = null,
+    peer: Peer = undefined,
+    router: ?Router = null,
+    link: Link = undefined,
 
-    fn open(self: *Voter, group: u64, i: usize, fresh: bool) !void {
+    fn open(self: *Voter, owner: *Group, i: usize, fresh: bool) !void {
+        const group = owner.id;
         var incarnation: [32]u8 = @splat(0);
         std.mem.writeInt(u64, incarnation[0..8], group, .little);
         const config: Log.Config = .{
@@ -94,10 +102,79 @@ const Voter = struct {
             .incarnation = incarnation,
         };
         self.log = if (fresh) try Log.create(self.wal.allocator, &self.wal, config) else try Log.recover(self.wal.allocator, &self.wal, config);
+        const io = owner.entropy.io();
+        self.link = .{ .group = owner, .sender = i };
+        self.peer = .{
+            .alloc = owner.allocator,
+            .io = io,
+            .log = &self.log.?,
+            .config = .{ .key = @splat(71), .endpoints = Link.endpoints, .max_frame_bytes = 1 << 20, .request_timeout_ms = 2_000 },
+            .transport = self.link.executor(),
+        };
+        self.router = .{ .alloc = owner.allocator, .io = io };
+        _ = try self.router.?.mount(&self.peer);
     }
     fn close(self: *Voter) void {
+        if (self.router) |*mounted| mounted.deinit();
+        self.router = null;
         if (self.log) |*log| log.deinit();
         self.log = null;
+    }
+};
+
+/// Model the HTTP boundary, leaving request encoding, peer checks, remote
+/// votes, lookup replies and application under the ordinary shard code.
+/// Each send has its own source. Partitioning must also block a follower
+/// trying to fetch a missing decision from an isolated old proposer.
+const Link = struct {
+    const endpoints: [voters.len][]const u8 = .{
+        "http://one" ++ routing.peer_route,
+        "http://two" ++ routing.peer_route,
+        "http://three" ++ routing.peer_route,
+    };
+
+    group: *Group,
+    sender: usize,
+
+    fn executor(self: *Link) common.RequestExecutor {
+        return .{ .ptr = self, .vtable = &.{ .execute = execute, .supports_concurrent_requests = concurrent } };
+    }
+
+    fn concurrent(_: *const anyopaque) bool {
+        return true;
+    }
+
+    fn execute(ptr: *anyopaque, a: Allocator, request: common.HttpRequest) !common.HttpResponse {
+        const self: *Link = @ptrCast(@alignCast(ptr));
+        const group = self.group;
+        const dest = for (endpoints, 0..) |uri, i| {
+            if (std.mem.eql(u8, uri, request.uri)) break i;
+        } else return error.UnknownVoter;
+        if (dest == self.sender) return error.UnexpectedLoopback;
+        if (!group.online[self.sender] or !group.online[dest]) {
+            group.blocked_calls += 1;
+            return error.ConnectionRefused;
+        }
+        if (group.delay_next) {
+            // The other RPC can now reach a quorum and cancel this call.
+            group.delay_next = false;
+            group.delayed_count += 1;
+            try group.entropy.io().sleep(.fromMilliseconds(1), .awake);
+        }
+        var forwarded = request;
+        forwarded.uri = routing.peer_route;
+        var response = try group.engine.quepaxa[dest].router.?.executor().execute(a, forwarded);
+        if (response.status == 200) {
+            if (group.drop_replies and self.sender == group.contact) {
+                // Drop only after the recorder has returned its response.
+                // Transport failure cannot undo its durable vote.
+                response.deinit(a);
+                group.dropped_calls += 1;
+                return error.UpstreamResponseTruncated;
+            }
+            group.answered_calls += 1;
+        }
+        return response;
     }
 };
 
@@ -105,6 +182,7 @@ pub const Group = struct {
     allocator: Allocator,
     id: u64,
     entropy: VoprIo,
+    scheduling: vopr.choice.PrefixedCooperativeSeeded,
     engine: union(Engine) {
         raft: raft.testing.Cluster,
         quepaxa: [voters.len]Voter,
@@ -113,6 +191,10 @@ pub const Group = struct {
     contact: usize = 0,
     delay_next: bool = false,
     delayed_count: usize = 0,
+    blocked_calls: usize = 0,
+    answered_calls: usize = 0,
+    drop_replies: bool = false,
+    dropped_calls: usize = 0,
     online: [voters.len]bool = @splat(true),
     delivered: [voters.len]Delivery,
 
@@ -120,7 +202,10 @@ pub const Group = struct {
         // A group's internal entropy must not consume scheduler decisions or
         // depend on how many packets other groups happened to deliver.
         const seed = @import("vopr").id.derive("replicated-group", campaign_seed, id);
-        var entropy = try VoprIo.init(.{ .required = .of(&.{.deterministic_entropy}), .seed = seed });
+        var entropy = try VoprIo.init(.{
+            .required = .of(&.{ .deterministic_entropy, .task_scheduling, .synchronization, .sleep, .clock_read }),
+            .seed = seed,
+        });
         const self = allocator.create(Group) catch |err| {
             entropy.deinit();
             return err;
@@ -129,6 +214,7 @@ pub const Group = struct {
             .allocator = allocator,
             .id = id,
             .entropy = entropy,
+            .scheduling = .init(&.{}, seed),
             .delivered = @splat(.{ .allocator = allocator }),
             .engine = switch (engine) {
                 .raft => .{ .raft = raft.testing.Cluster.initWithOptions(allocator, &voters, .{ .random_seed = seed }) catch |err| {
@@ -140,7 +226,7 @@ pub const Group = struct {
             },
         };
         errdefer self.deinit();
-        if (engine == .quepaxa) for (&self.engine.quepaxa, 0..) |*node, i| try node.open(id, i, true);
+        if (engine == .quepaxa) for (&self.engine.quepaxa, 0..) |*node, i| try node.open(self, i, true);
         try self.elect(0);
         return self;
     }
@@ -223,7 +309,7 @@ pub const Group = struct {
             },
             .quepaxa => |*nodes| {
                 for (nodes) |*node| node.close();
-                for (nodes, 0..) |*node, i| try node.open(self.id, i, false);
+                for (nodes, 0..) |*node, i| try node.open(self, i, false);
             },
         }
         try self.elect(next);
@@ -248,55 +334,60 @@ pub const Group = struct {
         try self.settle();
     }
 
+    /// Deliver the proposal, then cut the reverse link. Unlike losing a
+    /// client reply after agreement, this leaves the proposer without a
+    /// certificate. Recovery has to discover what the other voter stored.
+    pub fn submitLosingReplies(self: *Group, request: u128, bytes: []const u8) !bool {
+        const before = self.dropped_calls;
+        self.drop_replies = true;
+        defer self.drop_replies = false;
+        const result = try self.submit(request, bytes);
+        if (self.dropped_calls == before) return error.NoVoteReplyDropped;
+        return result;
+    }
+
     /// Attempt exactly one proposal. false means no receipt was observed.
     /// A timed out Raft entry may later commit, so callers reconcile or
     /// retry the same identity before issuing new work.
     pub fn submit(self: *Group, request: u128, bytes: []const u8) !bool {
         if (!self.online[self.contact]) return error.ContactIsolated;
         const before = self.history(self.contact).len;
-        const delayed = self.delay_next;
-        self.delay_next = false;
         switch (self.engine) {
             .raft => |*cluster| {
+                const delayed = self.delay_next;
+                self.delay_next = false;
                 const encoded = try self.allocator.alloc(u8, 16 + bytes.len);
                 defer self.allocator.free(encoded);
                 std.mem.writeInt(u128, encoded[0..16], request, .little);
                 @memcpy(encoded[16..], bytes);
                 try cluster.propose(voters[self.contact], encoded);
+                if (self.drop_replies) {
+                    while (cluster.pendingMessages() != 0) {
+                        const next = cluster.pendingMessageSlice()[0];
+                        if (next.to == voters[self.contact] and next.msg_type == .append_entries_response and !next.reject) {
+                            try cluster.dropMessageAt(0);
+                            self.dropped_calls += 1;
+                        } else try cluster.deliverNext();
+                    }
+                }
                 if (delayed and cluster.pendingMessages() > 1) {
                     // Retain the first packet until a later packet arrives.
                     try cluster.deliverAt(1);
                     self.delayed_count += 1;
                 }
             },
-            .quepaxa => |*nodes| {
-                const log = &nodes[self.contact].log.?;
-                const value = Log.digest(request, bytes);
-                try log.retain(value, request, bytes);
-                var proposal = try log.propose(before + 1, value);
-                // A non-preferred proposer must drive later rounds. Start
-                // every broadcast with a new response set, including when
-                // the proposer previously lost its reply before restart.
-                rounds: for (0..64) |_| {
-                    for (0..voters.len) |n| {
-                        // Delay the first remote recorder. The other voter
-                        // can complete the quorum before catch-up runs.
-                        const ordinal = if (delayed and n != 0) voters.len - n else n;
-                        const i = (self.contact + ordinal) % voters.len;
-                        if (delayed and n == 1) self.delayed_count += 1;
-                        if (!self.online[i]) continue;
-                        const recipient = &nodes[i].log.?;
-                        try recipient.retain(value, request, bytes);
-                        const reply = try recipient.record(try proposal.request(i, self.entropy.randomSource()));
-                        switch (try log.receive(&proposal, voters[i], reply)) {
-                            .wait => {},
-                            .broadcast => continue :rounds,
-                            .decide => break :rounds,
-                        }
-                    }
-                    break;
-                } else return error.RoundBudgetExceeded;
-                if (proposal.decided) |decided| if (decided != value) return error.UnexpectedDecision;
+            .quepaxa => {
+                const receipt = try self.runPeer(.{ .request = request, .bytes = bytes });
+                try self.checkReplicas();
+                // A retry can return the original durable result without
+                // advancing the log. Never infer its success from progress.
+                const at = receipt orelse return false;
+                const entries = self.history(self.contact);
+                if (at == 0 or at > entries.len) return error.MissingReceipt;
+                const entry = entries[@intCast(at - 1)];
+                if (entry.first_index != at or entry.request != request or !std.mem.eql(u8, entry.bytes, bytes))
+                    return error.WrongReceipt;
+                return true;
             },
         }
         try self.settle();
@@ -326,22 +417,54 @@ pub const Group = struct {
                     d.raft_offset = entries.len;
                 }
             },
-            .quepaxa => |*nodes| {
-                const proposer = &nodes[self.contact].log.?;
-                for (nodes, 0..) |*node, i| {
-                    if (!self.online[i]) continue;
-                    const log = &node.log.?;
-                    while (log.committed < proposer.committed) {
-                        const slot = try proposer.slot(log.committed + 1);
-                        const value = try proposer.decision(slot) orelse return error.NoDurableDecision;
-                        const payload = try proposer.fetch(self.allocator, value);
-                        defer payload.deinit(self.allocator);
-                        try log.catchUp(voters[self.contact], slot, value, payload.request, payload.bytes());
-                    }
-                    while (try log.applyOne(self.allocator, &self.delivered[i])) {}
-                }
-            },
+            .quepaxa => _ = try self.runPeer(null),
         }
+        try self.checkReplicas();
+    }
+
+    const Write = struct { request: u128, bytes: []const u8 };
+
+    fn submitAndRepair(self: *Group, write: ?Write) !?u64 {
+        const nodes = &self.engine.quepaxa;
+        const proposer = &nodes[self.contact].peer;
+        const result: ?u64 = if (write) |cmd|
+            proposer.submitApplied(cmd.request, cmd.bytes, self.entropy.randomSource(), 64, &self.delivered[self.contact], 64) catch |err| switch (err) {
+                error.QuorumUnavailable => null,
+                else => return err,
+            }
+        else
+            null;
+        for (nodes, 0..) |*node, i| {
+            if (!self.online[i]) continue;
+            while (node.peer.log.committed < proposer.log.committed) {
+                if (!try node.peer.catchUp(self.contact, node.peer.log.committed + 1)) return error.NoDurableDecision;
+            }
+            while (try node.peer.applyOne(&self.delivered[i])) {}
+        }
+        return result;
+    }
+
+    // Peer races the remote votes and joins cancelled calls. Drive those
+    // tasks and all virtual deadlines to completion before exposing the
+    // next application choice. There are no host sockets or worker threads.
+    fn runPeer(self: *Group, write: ?Write) !?u64 {
+        const sim = &self.entropy;
+        const io = sim.io();
+        const a = self.allocator;
+        var task = try io.concurrent(submitAndRepair, .{ self, write });
+        defer if (task.any_future != null) {
+            _ = sim.cancelAndDrainTasksForTeardown(a, 8192) catch |err|
+                std.debug.panic("replicated VOPR peer teardown failed with {s}", .{@errorName(err)});
+            _ = task.cancel(io) catch {};
+        };
+        if (task.any_future) |future| try sim.driveUntilFinished(a, future, self.scheduling.source(), "replicated.peer", 8192);
+        const result = task.await(io);
+        try sim.ensureNoCapabilityViolation();
+        if (sim.resourceSnapshot().active_tasks != 0) return error.PeerTaskLeak;
+        return result;
+    }
+
+    fn checkReplicas(self: *Group) !void {
         const expected = self.history(self.contact);
         for (0..voters.len) |i| {
             const actual = self.history(i);

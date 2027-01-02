@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The same lost-reply and minority-loss history for both protocols.
+//! The same minority, reverse-link and client-reply failures for both protocols.
 //! The client only knows a request ID. It must not infer from a timeout
 //! whether the first attempt reached a quorum.
 const std = @import("std");
@@ -24,7 +24,7 @@ const Allocator = std.mem.Allocator;
 pub fn Scenario(comptime engine: cluster.Engine) type {
     return struct {
         pub const name: []const u8 = "replicated-recovery";
-        pub const version: u32 = 1;
+        pub const version: u32 = 2;
         const safety = vopr.id.stable("property", name ++ ".acknowledged_prefix");
         const once = vopr.id.stable("property", name ++ ".execute_once");
         const repaired = vopr.id.stable("property", name ++ ".repaired");
@@ -39,6 +39,8 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
             isolate_third,
             lose_majority,
             lose_reply,
+            lose_vote_replies,
+            recover_uncertain,
             failover,
             retry,
             restart_before_heal,
@@ -47,12 +49,12 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
         };
         pub const World = struct {
             group: *cluster.Group,
-            phase: enum { cut, submit, recover, reconcile, rejoin, restart, done } = .cut,
+            phase: enum { cut, submit, recover, uncertain, reconcile, rejoin, restart, done } = .cut,
             survivor: usize = 0,
             restarted: bool = false,
             acknowledged: u8 = 0,
-            minority_accepted: bool = false,
-            lost_reply: bool = false,
+            unproven_receipt: bool = false,
+            failure: enum { pending, minority, lost_reply, lost_votes } = .pending,
         };
         const commands = [_][]const u8{ "create", "write", "increment", "publish" };
 
@@ -76,7 +78,7 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
                 .parameter = @backingInt(action),
                 .kind = switch (action) {
                     .retry => .workload,
-                    .failover => .maintenance,
+                    .failover, .recover_uncertain => .maintenance,
                     else => .fault,
                 },
             });
@@ -90,8 +92,10 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
                 .submit => {
                     try offer(list, a, .lose_majority);
                     try offer(list, a, .lose_reply);
+                    try offer(list, a, .lose_vote_replies);
                 },
                 .recover => try offer(list, a, .failover),
+                .uncertain => try offer(list, a, .recover_uncertain),
                 .reconcile => try offer(list, a, .retry),
                 .rejoin => {
                     if (!w.restarted) try offer(list, a, .restart_before_heal);
@@ -113,22 +117,35 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
                     w.phase = .submit;
                 },
                 .lose_majority, .lose_reply => {
-                    w.lost_reply = action == .lose_reply;
-                    if (w.lost_reply) {
+                    w.failure = if (action == .lose_reply) .lost_reply else .minority;
+                    if (action == .lose_reply) {
                         // The client loses the response after durable agreement.
                         try group.append(3, commands[2]);
                     } else {
                         try group.partition(.{ true, false, false });
-                        w.minority_accepted = try group.submit(3, commands[2]);
+                        w.unproven_receipt = try group.submit(3, commands[2]);
                     }
                     w.phase = .recover;
                 },
-                .failover => {
+                .lose_vote_replies => {
+                    w.failure = .lost_votes;
+                    w.unproven_receipt = try group.submitLosingReplies(3, commands[2]);
+                    w.phase = .uncertain;
+                },
+                .failover, .recover_uncertain => {
                     // The old proposer cannot take part in replay. One of the
                     // two survivors was partitioned before the second write.
                     try group.partition(.{ false, true, true });
                     try group.restart(w.survivor);
-                    w.phase = .reconcile;
+                    if (action == .recover_uncertain) {
+                        // Election may already have committed the entry. A
+                        // new proposer may still need to resolve the slot.
+                        // The first externally comparable point is the
+                        // response to the exact same request after restart.
+                        try group.append(3, commands[2]);
+                        w.acknowledged = 3;
+                        w.phase = .rejoin;
+                    } else w.phase = .reconcile;
                 },
                 .retry => {
                     try group.append(3, commands[2]);
@@ -171,12 +188,12 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
             }
         }
         pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: Allocator) !void {
-            var valid = !w.minority_accepted;
+            var valid = !w.unproven_receipt;
             var exact = true;
             for (0..cluster.voters.len) |i| {
                 const count = try executions(w, i);
                 if (w.group.online[i]) valid = valid and count >= w.acknowledged;
-                const observed_limit: usize = if (w.lost_reply) @max(w.acknowledged, 3) else w.acknowledged;
+                const observed_limit: usize = if (w.failure == .lost_reply) @max(w.acknowledged, 3) else w.acknowledged;
                 exact = exact and count <= observed_limit;
                 if (w.phase == .done) exact = exact and count == commands.len;
             }
@@ -188,7 +205,12 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
             return w.phase == .done;
         }
         pub fn collect(w: *World, sink: *vopr.collector.Sink) !void {
-            try sink.add("recovery", if (w.lost_reply) "lost-reply" else "minority");
+            try sink.add("recovery", switch (w.failure) {
+                .pending => return,
+                .minority => "minority",
+                .lost_reply => "lost-reply",
+                .lost_votes => "lost-vote-replies",
+            });
         }
     };
 }
