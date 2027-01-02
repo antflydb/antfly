@@ -52663,7 +52663,7 @@ pub const DataServer = struct {
         // Persist its table generation before the Raft host can admit messages
         // for that group: state-machine apply is deliberately unable to create
         // storage or consult metadata after an entry has committed.
-        try self.provisionSplitDestinationsBeforeRaftAdmission(snapshot, next_cached_local_intents);
+        try self.provisionSplitDestinationsBeforeRaftAdmission(snapshot, next_cached_local_intents, authority);
         for (private_initial_owners) |owner| {
             const belongs_to_store = for (snapshot.placement_intents) |intent| {
                 if (intent.record.group_id == owner.range.group_id and
@@ -52994,6 +52994,7 @@ pub const DataServer = struct {
         self: *DataServer,
         snapshot: *const antfly.metadata_api.AdminSnapshot,
         local_intents: []const antfly.raft.PlacementIntent,
+        authority: PlacementAuthority,
     ) !void {
         const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
         var has_unpublished_group = false;
@@ -53012,7 +53013,6 @@ pub const DataServer = struct {
         );
         defer self.alloc.free(provisioning_ranges);
         const write_source = self.liveRuntimeWriteSource();
-        const backend_runtime = try self.ensureBackendRuntime();
         var reconciled = false;
 
         for (local_intents) |intent| {
@@ -53040,19 +53040,30 @@ pub const DataServer = struct {
                 return error.TransitionDestinationProvisioningBusy;
             defer activity.deinit();
 
-            var group_ids = [_]u64{group_id};
-            const result = write_source.reconcileReplicaRootTablesWithWriteCache(
-                self.alloc,
-                snapshot.status.metadata_group_id,
-                group_ids[0..],
-                snapshot.tables,
-                provisioning_ranges,
-                backend_runtime,
-            );
-            _ = result catch |err| switch (err) {
-                error.IntegrityTopologyBusy, error.TransactionTopologyBusy => return error.TransitionDestinationProvisioningBusy,
-                else => return err,
-            };
+            if (comptime linked_storage) {
+                // A public routing miss is expected until cutover. Preserve
+                // the same authoritative cut that admitted the placement.
+                if (authority != .linearizable) return error.MetadataReconciliationRequiresAuthority;
+                const contract = try provisionalSplitContract(snapshot.split_transitions, range, table);
+                const owners = try self.ensureKernelOwnerSource();
+                owners.provisionSplitDestination(group_id, contract, table.storage) catch |err| switch (err) {
+                    error.IntegrityTopologyBusy, error.TransactionTopologyBusy => return error.TransitionDestinationProvisioningBusy,
+                    else => return err,
+                };
+            } else {
+                var group_ids = [_]u64{group_id};
+                _ = write_source.reconcileReplicaRootTablesWithWriteCache(
+                    self.alloc,
+                    snapshot.status.metadata_group_id,
+                    group_ids[0..],
+                    snapshot.tables,
+                    provisioning_ranges,
+                    try self.ensureBackendRuntime(),
+                ) catch |err| switch (err) {
+                    error.IntegrityTopologyBusy, error.TransactionTopologyBusy => return error.TransitionDestinationProvisioningBusy,
+                    else => return err,
+                };
+            }
             reconciled = true;
         }
 
@@ -63990,6 +64001,26 @@ fn collectAllRangeGroupIds(
     return try out.toOwnedSlice(alloc);
 }
 
+fn provisionalSplitContract(
+    transitions: []const antfly.metadata.SplitTransitionRecord,
+    range: antfly.metadata.RangeRecord,
+    table: antfly.metadata.TableRecord,
+) !antfly.metadata.TransitionTableContract {
+    var selected: ?antfly.metadata.TransitionTableContract = null;
+    for (transitions) |transition| {
+        if (transition.phase == .finalized or transition.phase == .rolled_back or transition.destination_group_id != range.group_id) continue;
+        const split_key = transition.split_key orelse return error.MissingProvisioningRange;
+        const contract = transition.table_contract;
+        try contract.validateForSplit();
+        if (selected != null or table.storage.engine != .local or range.table_id != table.table_id or table.table_id != contract.table_id or
+            !std.mem.eql(u8, table.name, contract.table_name) or !std.mem.eql(u8, split_key, range.start_key) or
+            !identityNamespaceFromTransitionContract(contract, .target).eql(identityNamespaceFromRange(range)))
+            return error.InvalidTransitionTableContract;
+        selected = contract;
+    }
+    return selected orelse error.MissingProvisioningRange;
+}
+
 /// Builds the storage-provisioning view of topology. Split destinations are
 /// placed before cutover publishes their range, but their Raft state machine
 /// must never create a table DB implicitly while applying committed entries.
@@ -74288,6 +74319,93 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings("document_chunks_v1", report.source_replay[0].artifact_name);
             try std.testing.expectEqual(@as(u64, 17), report.source_replay[0].published_sequence);
             try std.testing.expectEqual(@as(u64, 19), report.source_replay[0].target_sequence);
+        }
+
+        test "storage provisioning pins a split destination to its admitted contract" {
+            const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "docs" };
+            const source = [_]antfly.metadata.RangeRecord{.{
+                .group_id = 10,
+                .range_id = 101,
+                .table_id = table.table_id,
+                .start_key = "doc:a",
+                .end_key = "doc:z",
+                .doc_identity_shard_id = 501,
+                .doc_identity_range_id = 601,
+            }};
+            var split: antfly.metadata.SplitTransitionRecord = .{
+                .transition_id = 1001,
+                .attempt_epoch = 1,
+                .source_group_id = 10,
+                .destination_group_id = 20,
+                .phase = .prepare,
+                .split_key = "doc:m",
+                .source_range_end = "doc:z",
+                .table_contract = .{
+                    .table_id = table.table_id,
+                    .table_name = table.name,
+                    .indexes_json = "{}",
+                    .source_identity = .{ .shard_id = 501, .range_id = 601 },
+                    .target_identity = .{ .shard_id = 501, .range_id = 601 },
+                },
+            };
+            const a = std.testing.allocator;
+            const ranges = try collectProvisioningRanges(a, &source, &.{split});
+            defer a.free(ranges);
+            const destination = findRangeByGroupId(ranges, 20) orelse return error.TestUnexpectedResult;
+            const pinned = try provisionalSplitContract(&.{split}, destination, table);
+            try std.testing.expectEqual(table.table_id, pinned.table_id);
+            try std.testing.expectEqual(601, pinned.target_identity.range_id);
+            var replacement = table;
+            replacement.table_id += 1;
+            try std.testing.expectError(error.InvalidTransitionTableContract, provisionalSplitContract(&.{split}, destination, replacement));
+            var wrong = destination;
+            wrong.doc_identity_shard_id = 99;
+            try std.testing.expectError(error.InvalidTransitionTableContract, provisionalSplitContract(&.{split}, wrong, table));
+            try std.testing.expectError(error.InvalidTransitionTableContract, provisionalSplitContract(&.{ split, split }, destination, table));
+            split.phase = .rolled_back;
+            try std.testing.expectError(error.MissingProvisioningRange, provisionalSplitContract(&.{split}, destination, table));
+            split.phase = .finalized;
+            try std.testing.expectError(error.MissingProvisioningRange, provisionalSplitContract(&.{split}, destination, table));
+        }
+
+        test "storage provisioning reopens an unpublished split owner with no route" {
+            if (comptime !linked_storage) return error.SkipZigTest;
+            const a = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+            defer a.free(root);
+            const contract: antfly.metadata.TransitionTableContract = .{
+                .table_id = 7,
+                .table_name = "docs",
+                .indexes_json = "{}",
+                .source_identity = .{ .shard_id = 501, .range_id = 601 },
+                .target_identity = .{ .shard_id = 501, .range_id = 601 },
+            };
+            for (0..2) |_| {
+                var owners = antfly.public_api.ProvisionedKernelOwnerSource.init(
+                    a,
+                    root,
+                    antfly.public_api.table_catalog.emptyCatalogSource(),
+                    antfly.raft.read_gate.alreadyReadSafeBarrier(),
+                );
+                defer owners.deinit();
+                try std.testing.expectError(error.TableNotFound, owners.reconcileTableGroupStep(20, "docs", null, false));
+                try owners.provisionSplitDestination(20, contract, .{});
+                try tmp.dir.access(std.testing.io, "group-20/table-db", .{});
+                var descriptor = try owners.loadSplitDestinationDescriptor(a, 20, contract, .{});
+                defer descriptor.deinit(a);
+                var lease = try owners.leaseTransition(20, "docs", descriptor.view(), .read);
+                defer lease.deinit();
+                const json = try lease.readRelationalTopologyJson(a, "identity");
+                defer a.free(json);
+                const topology = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract;
+                var identity = try std.json.parseFromSlice(topology.Identity, a, json, .{});
+                defer identity.deinit();
+                try std.testing.expectEqual(7, identity.value.namespace.table_id);
+                try std.testing.expectEqual(501, identity.value.namespace.shard_id);
+                try std.testing.expectEqual(601, identity.value.namespace.range_id);
+            }
         }
 
         test "storage provisioning includes active unpublished split destinations" {

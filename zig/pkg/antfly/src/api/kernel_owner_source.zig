@@ -7361,6 +7361,22 @@ pub const ProvisionedKernelOwnerSource = struct {
         return try self.reconcileTableGroupStep(group_id, table_name, null, false);
     }
 
+    /// Open the physical DB before the first ordered apply. The placement
+    /// cut supplies its identity. No route exists yet, and ordinary catalog
+    /// reconciliation cannot install schema or indexes on a fenced owner.
+    pub fn provisionSplitDestination(
+        self: *ProvisionedKernelOwnerSource,
+        group: u64,
+        contract: @import("../metadata/domain.zig").TransitionTableContract,
+        storage: @import("antfly_local_sources").common_table_storage.Settings,
+    ) !void {
+        try contract.validateForSplit();
+        var descriptor = try self.loadSplitDestinationDescriptor(self.alloc, group, contract, storage);
+        defer descriptor.deinit(self.alloc);
+        var lease = try self.leaseTransitionOwner(group, contract.table_name, descriptor.view());
+        defer lease.deinit();
+    }
+
     /// Advance at most one durable index-repair intent in addition to the
     /// desired-state pass. Node scheduling decides when to request that work.
     pub fn reconcileTableGroupStep(
