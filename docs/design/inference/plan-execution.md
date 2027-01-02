@@ -32399,22 +32399,39 @@ its eager encoder had used the plan rewrites' F16 mirrors since.
 
 The training agent saw Decider LoRA end to end fail with `PlanDiverged` in
 the frozen backbone's `decider-readout` plans (with `last_ffn_input`) on
-base and head. Cause: a cached forward at a new shape guesses every optional
-entry that answered at the model's other shapes
-(`Options.share_entry_outcomes`). A wrong guess diverges and that entry is
-asked from then on, but the runner reran only once (`PlanDiverged => if
-(attempt != 0) return failure`). The Decider has several optional entries
-that decline below their own row bounds: the staged projections under 128
-or 256 rows, and the fused FFN and attention inputs on the pruned readout
-rows. A single example can mispredict two of them, and the second wrong guess
-failed the request. Fix: `PlanCompute.mispredictions` counts wrong guesses,
-and `root.runCached` and `Session.run` rerun while each failed attempt has
-taught a new one (at most `max_divergence_retries`). A divergence that taught
-nothing still fails. Regression tests: "a cached forward reruns past several
-optional entries that decline at a new shape" (plan layer, passes on Metal)
-and "Decider CUDA frozen feature rows plan across examples of one shape"
-(real checkpoint, the same length with other content, another length, then
-the first again, which must return its first rows bit for bit).
+base and head. Reproduced with its base `train-decider` (method `lora`, its
+48-state training file, `ANTFLY_INFERENCE_PLAN_STATS=1`): `plan: diverged at
+trace[236]: op=takeRows recorded_sig=... got_sig=... row_ids=[...]`.
+
+Cause: the Decider's plan keys were `(batch, padded length, marker count[,
+last_ffn_input])`. The readout gather (`takeRows`) carries the marker
+positions in its call signature, and the pruned final layer's query
+visibility reads them too. So two examples of one length and question count
+with their markers elsewhere (the training set is full of them) shared a key
+and a guide whose recorded `takeRows` did not match. The same held for served
+joint requests (`decider-joint`) whose questions differ in length.
+
+Fix: both keys also hash the mask and the marker positions
+(`deciderLayoutHash`), so a layout never follows another's guide.
+
+Separately, a cached forward at a new shape guesses every optional entry
+that answered at the model's other shapes (`Options.share_entry_outcomes`),
+and the runner reran only once after a wrong guess. A forward that
+mispredicts two entries (the Decider's staged projections and fused entries
+decline below different row bounds) failed on the second. `root.runCached`
+and `Session.run` now rerun while each failed attempt taught a new outcome
+(`PlanCompute.mispredictions`, at most `max_divergence_retries`). A
+divergence that teaches nothing, like the signature mismatch above, still
+fails.
+
+Regression tests:
+- "a cached forward reruns past several optional entries that decline at a
+  new shape" (plan layer).
+- "Decider CUDA frozen feature rows plan across examples of one shape": the
+  real checkpoint on the served session and on the trainer's own session.
+  It runs an example, the same length with other content, the same length
+  with every marker one token earlier, another length, and the first
+  example again, which must return its first rows bit for bit.
 
 ### Decider text generation on CUDA (`UnpreparedCacheAdmission`)
 
