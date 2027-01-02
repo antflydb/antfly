@@ -30351,24 +30351,58 @@ Qwen3 embedding's prepared runtime move to plans.
   `deberta` in a pruned binary; "Decider CUDA shared projection staging
   matches independent projections" is in code this change does not touch.
 
-### Parity and timing (ReleaseFast pruned dev CLI, greedy, 48 or 128 tokens)
+### Parity and timing (ReleaseFast pruned dev CLI, greedy)
 
-Base is 1d870da8da, head this branch; both rows are the planned route unless
-noted. Token ids compared over the whole output.
+Base is 1d870da8da, head this branch; both rows are the planned route (the
+tier 1 models were already planned at base). Timings: 128 tokens, two
+interleaved rounds per arm (base then head), each its own process; the table
+gives the second round. CUDA runs held glowworm's exclusive priority lane
+after a quiet-GPU wait; Metal runs held stinkbug's GPU lock with builds
+stopped (`mac-build-slot.sh --timing`). Token ids are compared over the
+whole output; every pair below is identical.
 
-| Model | Backend | Prompt | Ids | Base | Head | Memory base / head |
-|---|---|---|---|---|---|---|
-| Gemma 4 E2B Q4_0 | CUDA (GB10, exclusive) | short | same | 126.0 tok/s | 126.4 tok/s | 1,594 / 1,594 MiB device |
-| | | ~1k | same | 126.1 tok/s, prefill 94 ms | 130.1 tok/s, 94 ms | 1,853 / 1,853 MiB |
-| | | 32k | same | 105.1 tok/s, prefill 1,474 ms | 105.9 tok/s, 1,489 ms | 2,049 / 2,049 MiB |
-| LightOnOCR-3 0.8B | CUDA served `/ai/v1/read` (exclusive) | 1,038 / 4,110 / 16,398-row pages | same text | 15.0 / 67.2 / 44.9 s | 15.0 / 67.2 / 44.7 s | 4,805 / 4,621 MiB peak device |
-| Qwen3-0.6B | CUDA (shared lane, ids only) | short, ~1k | same | | | 673 / 673 MB RSS |
-| Gemma 4 E2B, E4B | CUDA (shared lane, ids only) | short, ~1k, image (E2B) | same | | | |
+| Model | Backend | short | ~1k (decode, prefill) | 32k (decode, prefill) | Memory base / head |
+|---|---|---|---|---|---|
+| Gemma 4 E2B Q4_0 | CUDA | 126.0 / 126.4 tok/s | 126.1 / 130.1, 94 / 94 ms | 105.1 / 105.9, 1,474 / 1,489 ms | 2,049 / 2,049 MiB device at 32k |
+| Gemma 4 E4B Q4_0 | CUDA | 71.7 / 71.6 | 71.0 / 71.6, 163 / 169 ms | 56.6 / 56.9, 3,644 / 3,648 ms | 3,857 / 3,857 MiB |
+| Gemma 4 26B-A4B Q4_0 | CUDA | 79.5 / 80.7 | 75.3 / 75.3, 322 / 307 ms | 62.7 / 63.1, 8,578 / 8,593 ms | 16,380 / 16,380 MiB |
+| Gemma 4 E2B Q4_0 | Metal | 156.1 / 155.5 | 142.9 / 142.2, 191 / 190 ms | 115.4 / 119.0, 5,343 / 5,351 ms | 911 / 914 MB footprint |
+| Gemma 4 E4B Q4_0 | Metal | 93.0 / 93.2 | 89.6 / 89.0, 545 / 997 ms (r1: 543 / 540) | 75.7 / 76.1, 15,916 / 15,924 ms | 1,547 / 1,545 MB |
+| Gemma 4 26B-A4B Q4_0 | Metal | 106.7 / 104.4 (reversed-order rerun, 3 in-process repeats each: 106.4 / 106.3) | 99.2 / 99.3, 967 / 964 ms | 80.1 / 80.0, 30,626 / 30,605 ms | 1,938 / 1,931 MB |
+| LightOnOCR-3 0.8B | Metal | 163.9 / 172.3 | 167.1 / 167.1, 159 / 160 ms | 140.8 / 140.0, 6,197 / 6,182 ms | 5,787 / 5,797 MB |
+| LightOnOCR-3 4B | Metal | 39.7 / 39.3 | 39.2 / 39.2, 783 / 784 ms | 35.1 / 34.6, 28,019 / 28,232 ms | 19,060 / 19,015 MB |
 
-CUDA timings are the second of two interleaved rounds (the first round of
-each arm includes shader and graph warm-up); the E2B row's first rounds gave
-123.3 / 82.4 tok/s short (head's first run warmed up), 121.8 / 117.3 at ~1k
-and 96.1 / 101.3 at 32k. SmolLM2 (llama) and Qwen3-VL do not load on CUDA in
-either arm (`UnsupportedCudaArchitecture`); the LightOnOCR-3 and Decider dev
-CLI generate commands fail in both arms on CUDA (`UnpreparedCacheAdmission`),
-so LightOnOCR-3 was measured served.
+LightOnOCR-3 on CUDA, served `/ai/v1/read` (the reader epoch, whose decode
+steps are now always its planned batch), seconds per page, second round,
+same text in all four reads of each page:
+
+| Model | 1,038-row page | 4,110-row dense page | 16,398-row page | Peak device base / head |
+|---|---|---|---|---|
+| 0.8B | 15.0 / 15.0 | 67.2 / 67.2 | 44.9 / 44.7 | 4,805 / 4,621 MiB |
+| 4B | 69.5 / 65.4 | 303.4 / 292.8 | 185.0 / 182.0 | 12,985 / 12,985 MiB |
+
+Non-tier-1 families (ids only, one run each under a correctness lock, not
+timings): SmolLM2-135M (llama), Qwen3-0.6B (including `--prompt-lookup`,
+which verified eagerly at base on Metal and is planned here), Qwen3-VL-2B
+Q4_K_M (text and image) and the Decider give identical ids on Metal; SmolLM2,
+Qwen3, Qwen3-VL, E2B, E4B and LightOnOCR-3 0.8B (text and image) give
+identical ids on native; Qwen3 and E2B/E4B on CUDA too. One-run Metal
+footprints fell where device-only KV now applies: Qwen3 at ~1k 3,246 to
+3,005 MB, Qwen3-VL 1,248 to 1,006 MB, SmolLM2 790 to 727 MB. SmolLM2 and
+Qwen3-VL do not load on CUDA in either arm (`UnsupportedCudaArchitecture`);
+the LightOnOCR-3 and Decider dev CLI generate commands fail in both arms on
+CUDA (`UnpreparedCacheAdmission`), and the Decider does not run on native
+(`DeciderRequiresGpu`). Gemma 4 31B has no checkpoint on any host and was not
+run. Reference runtimes (llama.cpp) were not rerun for the non-tier-1
+families: their ids match the old route, which was the brief's first oracle.
+
+### Not done
+
+- The Decider's text Qwen 3.5 on CUDA moved from eager to planned decode and
+  prompt chunks and was not measured: the dev CLI cannot load it on CUDA in
+  either arm, and no served harness was run for it.
+- Concurrent served LightOnOCR-3 reads (the reader epoch's packed prefill
+  steps with decode peers, which the scheduler no longer mixes) were not
+  timed; only one read at a time.
+- Native timings for Qwen3-VL (eager at base, planned here) are noise on a
+  shared host and not reported.
