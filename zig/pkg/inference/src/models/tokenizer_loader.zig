@@ -1117,8 +1117,16 @@ test "GGUF BPE retains duplicate decode IDs, merge order, normalization and spec
     try std.testing.expectEqual(@as(i32, 3), hf.vocab.get("a").?);
     try std.testing.expectEqualStrings("a", hf.id_to_token.get(2).?);
     try std.testing.expectEqualStrings("a", hf.id_to_token.get(3).?);
-    try std.testing.expectEqual(@as(u32, 0), hf.merge_ranks.get("a b").?);
-    try std.testing.expectEqual(@as(u32, 2), hf.merge_ranks.get("▁ ab").?);
+    // The packed ID-pair table answers both merges (the earlier duplicate's
+    // rank wins), so the string table keeps neither.
+    const Pair = struct {
+        fn key(left: i32, right: i32) u64 {
+            return (@as(u64, @intCast(left)) << 32) | @as(u64, @intCast(right));
+        }
+    };
+    try std.testing.expectEqual(@as(u32, 0), hf.merge_pairs.get(Pair.key(hf.vocab.get("a").?, hf.vocab.get("b").?)).?.rank);
+    try std.testing.expectEqual(@as(u32, 2), hf.merge_pairs.get(Pair.key(hf.vocab.get("▁").?, hf.vocab.get("ab").?)).?.rank);
+    try std.testing.expectEqual(@as(u32, 0), hf.merge_ranks.count());
     try std.testing.expectEqualSlices(i32, &.{7}, hf.template_prepend_ids);
     try std.testing.expectEqualSlices(i32, &.{}, hf.template_append_ids);
     const ids = try hf.tokenizer().encode(a, " ab<special>");
