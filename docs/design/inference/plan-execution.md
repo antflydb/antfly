@@ -32171,3 +32171,171 @@ is an inference-plan failure, present on base, and was not investigated.
 - `recomputed_training` runs planned only inside GLiNER's layer
   recomputation (covered above); it has no other caller.
 - M1 (Qwen4/Gemma 4 heads from planned features) was not started.
+
+## Generic decoder migration: the eager GPT decode step is gone, 2027-01-01
+
+Every GPT-family model a planned step serves decodes only through plans, on
+Metal, CUDA and native: `gpt.plainKvServes` (Gemma 4, Qwen3, Qwen3-VL,
+llama, mistral, qwen2, phi without a sliding window) and
+`gpt.qwen35PlainStepServes` (LightOnOCR-3, the Decider). There is no eager
+arm to fall back to and no process switch that selects one.
+
+### What still reached the eager step and why
+
+- `ANTFLY_GPT_PLAIN_KV` (`=0` turned Metal planned steps off, `=1` turned
+  them on for Gemma layouts outside the default set),
+  `ANTFLY_GPT_PLAIN_KV_QWEN35` (the Decider's text model on CUDA decoded
+  eagerly unless `=1`) and `ANTFLY_GPT_PLAIN_KV_PIPELINE`.
+- Qwen3-VL's planned steps were Metal-only; CUDA and native decoded it
+  eagerly. Off native, CUDA prompt chunks were planned only for Gemma 4 and
+  the Qwen 3.5 vision models.
+- A request without the backend to itself on CUDA (cooperative decode) took
+  the eager step or the direct device decode.
+- Prompt lookup off native verified through eager rows and decoded between
+  rounds eagerly.
+- A contiguous decode state (the batch API, any caller without a KV
+  manager) has no paged views, so `plainKvStepServes` declined every step.
+- The scheduler's eager batch: decode rows the planned batch declined, mixed
+  prefill/decode steps, Gemma OCR batched greedy through the gated runtime
+  (`ANTFLY_GEMMA4_METAL_OCR_EAGER`) and the Metal LightOnOCR frame and burst
+  decode. The LightOnOCR reader epoch created its planned batch only under
+  `ANTFLY_LIGHTONOCR3_PLANNED_DECODE=1`.
+
+### Change
+
+- `plannedStepsRequested` is the backend's `planned_decode` trait and the
+  two serve predicates; `plannedPrefillRequested` is the `planned_prefill`
+  trait. `PlainKvDecode.enabled` takes no switch. A request takes its own
+  planned steps when it has the backend to itself or claims the scheduler's
+  turn for each step (now CUDA too); otherwise its steps go to the
+  scheduler's planned batch.
+- A step no plan serves fails with `PlannedDecodeUnavailable` and a log line
+  naming the family, backend and state. An attached compiled graph (PJRT, an
+  explicit partition backend) keeps its own step,
+  `decoder_forward.Runtime.compiledGraphStep`, which refuses to run without
+  the graph.
+- A contiguous state takes a request-local paged pool (`RequestPagedKv`)
+  for the request and is returned to contiguous before the pool goes.
+- Prompt lookup verifies through planned steps wherever the sequence's
+  steps are planned.
+- The scheduler never mixes phases in one step (`claimStep`); a decode step
+  runs only as the planned batch (or the attached compiled graph's forward)
+  and fails loudly when the planned batch declines. The LightOnOCR reader
+  epoch always creates its planned batch.
+- Metal pools of every `plainKvServes` model keep device KV only
+  (`decoder_routes.plannedDecodeRequested`).
+
+### Deleted
+
+- `Runtime.eagerStep`, the device decode step (`forwardDeviceStep`, pending
+  candidates, device routes), the CUDA pending-token readback loop, the
+  Metal pipelined greedy tail and its `GreedyFrame`/`Readback`, the device
+  token handoff seeding, and the switches above plus
+  `ANTFLY_GEMMA4_METAL_DIRECT_GREEDY`,
+  `ANTFLY_METAL_DISABLE_GEMMA4_DIRECT_DECODE`,
+  `ANTFLY_METAL_DISABLE_DIRECT_PLE`, `ANTFLY_METAL_DISABLE_GATED_FAMILY_DIRECT`
+  and `ANTFLY_INFERENCE_METAL_PREFILL_DIRECT_HIDDEN`.
+- From `decoder_gated_runtime.zig`, everything only the eager decode reached:
+  `forwardGreedyToken`, `forwardSampledToken`, `forwardLastLogits(Tensor)`,
+  `forwardPrefillLastLogits`, `forwardGreedyTokensBatch`, the pipelined
+  arm/step/control/cancel entries and the resident sampled frame (about 1,100
+  lines).
+- The scheduler's eager decode batch, the LightOnOCR frame/burst decode and
+  the Gemma OCR gated batch.
+- Tests that exercised only those arms.
+
+### What is left of `decoder_gated_runtime.zig` and why
+
+About 5,800 lines stay, none of them reached by planned execution (no planned
+forward reads its slots or overrides). Their remaining callers are other
+non-plan routes, out of this change's reach:
+
+- the eager prompt chunk's prepared tail (`forwardPrefillLastPreparedTail`
+  from `decoder_prefill.runChunk` and the scheduler's singleton Gemma prefill
+  frame);
+- the non-planned Gemma 4 MTP speculation's materialization
+  (`forwardGreedyTokenPreparedOnly`, `forwardGreedyTokenAndFinalHidden`) and
+  `tryMetalFinalHiddenFrame`;
+- the Qwen3 embedding and reranker preparation (`prepareTextPrefillRuntime`,
+  `buildOverridesWithLevel`, the slot layout and `fillDenseQwen3LayerSpecs`)
+  and `prepareOrReuseFamily`'s LM-head preparation.
+
+Those go when the eager prompt chunk, the non-planned speculation and the
+Qwen3 embedding's prepared runtime move to plans.
+
+### Verification
+
+- `zig build check -Dstrip=true` (Metal, stinkbug) and
+  `zig build check -Dstrip=true -Dcuda=true -Dmetal=false` (glowworm): pass.
+- `scripts/check_pruned_builds.sh --jobs 2` (glowworm, CUDA off and on):
+  68 builds, 0 failed.
+- `zig build -Dwasm=true wasm`: failed at 1d870da8da and here with the same
+  two errors (`tensor_store.zig`'s freestanding mmap stub had no `fd` field
+  that the quantized storage reads); fixed here, now builds.
+- Filtered Debug tests (pruned `gpt` test binaries; filters `planned`,
+  `plain kv`, `scheduler`, `claim`, `decoder step`, `decode step`, `Gemma`,
+  `qwen`, `LightOn`, `GPT`, `prompt lookup`, `paged`, `prefill` and case
+  variants), Metal and native on the laptop, CUDA and native on glowworm:
+  the failures that are this change's (six scheduler tests that asserted
+  mixed steps, the prompt-lookup test's contiguous case) are fixed in the
+  branch. Remaining failures are not this change's: "execution batch phase
+  metrics include coordinator backed direct prefill and decode fallback
+  once" fails identically at 1d870da8da; "ColQwen query forward ..." needs
+  `deberta` in a pruned binary; "Decider CUDA shared projection staging
+  matches independent projections" is in code this change does not touch.
+
+### Parity and timing (ReleaseFast pruned dev CLI, greedy)
+
+Base is 1d870da8da, head this branch; both rows are the planned route (the
+tier 1 models were already planned at base). Timings: 128 tokens, two
+interleaved rounds per arm (base then head), each its own process; the table
+gives the second round. CUDA runs held glowworm's exclusive priority lane
+after a quiet-GPU wait; Metal runs held stinkbug's GPU lock with builds
+stopped (`mac-build-slot.sh --timing`). Token ids are compared over the
+whole output; every pair below is identical.
+
+| Model | Backend | short | ~1k (decode, prefill) | 32k (decode, prefill) | Memory base / head |
+|---|---|---|---|---|---|
+| Gemma 4 E2B Q4_0 | CUDA | 126.0 / 126.4 tok/s | 126.1 / 130.1, 94 / 94 ms | 105.1 / 105.9, 1,474 / 1,489 ms | 2,049 / 2,049 MiB device at 32k |
+| Gemma 4 E4B Q4_0 | CUDA | 71.7 / 71.6 | 71.0 / 71.6, 163 / 169 ms | 56.6 / 56.9, 3,644 / 3,648 ms | 3,857 / 3,857 MiB |
+| Gemma 4 26B-A4B Q4_0 | CUDA | 79.5 / 80.7 | 75.3 / 75.3, 322 / 307 ms | 62.7 / 63.1, 8,578 / 8,593 ms | 16,380 / 16,380 MiB |
+| Gemma 4 E2B Q4_0 | Metal | 156.1 / 155.5 | 142.9 / 142.2, 191 / 190 ms | 115.4 / 119.0, 5,343 / 5,351 ms | 911 / 914 MB footprint |
+| Gemma 4 E4B Q4_0 | Metal | 93.0 / 93.2 | 89.6 / 89.0, 545 / 997 ms (r1: 543 / 540) | 75.7 / 76.1, 15,916 / 15,924 ms | 1,547 / 1,545 MB |
+| Gemma 4 26B-A4B Q4_0 | Metal | 106.7 / 104.4 (reversed-order rerun, 3 in-process repeats each: 106.4 / 106.3) | 99.2 / 99.3, 967 / 964 ms | 80.1 / 80.0, 30,626 / 30,605 ms | 1,938 / 1,931 MB |
+| LightOnOCR-3 0.8B | Metal | 163.9 / 172.3 | 167.1 / 167.1, 159 / 160 ms | 140.8 / 140.0, 6,197 / 6,182 ms | 5,787 / 5,797 MB |
+| LightOnOCR-3 4B | Metal | 39.7 / 39.3 | 39.2 / 39.2, 783 / 784 ms | 35.1 / 34.6, 28,019 / 28,232 ms | 19,060 / 19,015 MB |
+
+LightOnOCR-3 on CUDA, served `/ai/v1/read` (the reader epoch, whose decode
+steps are now always its planned batch), seconds per page, second round,
+same text in all four reads of each page:
+
+| Model | 1,038-row page | 4,110-row dense page | 16,398-row page | Peak device base / head |
+|---|---|---|---|---|
+| 0.8B | 15.0 / 15.0 | 67.2 / 67.2 | 44.9 / 44.7 | 4,805 / 4,621 MiB |
+| 4B | 69.5 / 65.4 | 303.4 / 292.8 | 185.0 / 182.0 | 12,985 / 12,985 MiB |
+
+Non-tier-1 families (ids only, one run each under a correctness lock, not
+timings): SmolLM2-135M (llama), Qwen3-0.6B (including `--prompt-lookup`,
+which verified eagerly at base on Metal and is planned here), Qwen3-VL-2B
+Q4_K_M (text and image) and the Decider give identical ids on Metal; SmolLM2,
+Qwen3, Qwen3-VL, E2B, E4B and LightOnOCR-3 0.8B (text and image) give
+identical ids on native; Qwen3 and E2B/E4B on CUDA too. One-run Metal
+footprints fell where device-only KV now applies: Qwen3 at ~1k 3,246 to
+3,005 MB, Qwen3-VL 1,248 to 1,006 MB, SmolLM2 790 to 727 MB. SmolLM2 and
+Qwen3-VL do not load on CUDA in either arm (`UnsupportedCudaArchitecture`);
+the LightOnOCR-3 and Decider dev CLI generate commands fail in both arms on
+CUDA (`UnpreparedCacheAdmission`), and the Decider does not run on native
+(`DeciderRequiresGpu`). Gemma 4 31B has no checkpoint on any host and was not
+run. Reference runtimes (llama.cpp) were not rerun for the non-tier-1
+families: their ids match the old route, which was the brief's first oracle.
+
+### Not done
+
+- The Decider's text Qwen 3.5 on CUDA moved from eager to planned decode and
+  prompt chunks and was not measured: the dev CLI cannot load it on CUDA in
+  either arm, and no served harness was run for it.
+- Concurrent served LightOnOCR-3 reads (the reader epoch's packed prefill
+  steps with decode peers, which the scheduler no longer mixes) were not
+  timed; only one read at a time.
+- Native timings for Qwen3-VL (eager at base, planned here) are noise on a
+  shared host and not reported.

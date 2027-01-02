@@ -63,7 +63,6 @@ fn plan_mod_stats() bool {
 }
 const buildOwnedMixedBatchDecodeContextLayout = decode_batch.buildLayout;
 pub const packed_head_rows = @import("../graph/packed_head_rows.zig");
-const max_gpu_token_burst_width = 8;
 pub const Result = Executor.StepForwardResult;
 
 fn packedQwenPrefillItemLimit(backend: ops.BackendKind, wide: bool) usize {
@@ -465,111 +464,6 @@ pub const Executor = struct {
         return runWithDecoderRuntimeResetBoundary(self.context.cb, @ptrCast(&attempt), Attempt.run);
     }
 
-    /// Run a step's forward pass: allocate scratch, populate per-item context,
-    /// reserve prefill state, build the mixed-batch decode context, and invoke
-    /// the model. On any error before the forward pass returns successfully,
-    /// any prefill reservations made so far are rolled back. Once the forward
-    /// completes, the prefill state is committed and rollback is suppressed.
-    /// All GPU steps drain before publication. Only one submitted and one
-    /// active frame exist at a time. They use the same private logits in queue order;
-    /// the cohort's independent page states stay borrowed for the whole burst.
-    fn finishLightOnGpuTokenBurst(
-        self: *Executor,
-        claimed: []const runtime.scheduler.native_generate.StepItem,
-        items: []MixedBatchDecodeItem,
-        first_frame: *@import("submission.zig").Scope,
-        logits: ops.CT,
-        head_slot: usize,
-        embedding_slot: usize,
-        steps: usize,
-        before_frames: u64,
-        before_argmax: u64,
-    ) !StepForwardResult {
-        if (comptime !build_options.enable_metal) return error.UnsupportedOperation;
-        if (steps < 2 or steps > max_gpu_token_burst_width) return error.InvalidBatchDecodeState;
-        const M = @import("../ops/metal_compute.zig").MetalCompute;
-        const first = try self.context.allocator.alloc(u32, claimed.len);
-        errdefer self.context.allocator.free(first);
-        const rest = try self.context.allocator.alloc(u32, (steps - 1) * claimed.len);
-        errdefer self.context.allocator.free(rest);
-        var previous_hidden: ?ops.CT = null;
-        var pending: @import("submission.zig").Pending = .{ .backend = self.context.cb };
-        defer {
-            // No resource or page borrow can retire before its producer.
-            pending.wait() catch {
-                if (pending.active) platform.inference_process_supervisor.restartWorker();
-            };
-            if (previous_hidden) |hidden| self.context.cb.free(hidden);
-        }
-        try M.encodeLightOnBurstArgmax(self.context.cb, logits, claimed.len, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds());
-        try first_frame.submitInto(&pending);
-        for (1..steps) |step| {
-            var frame = try @import("submission.zig").Scope.beginPipelined(self.context.cb);
-            defer frame.deinit();
-            if (!frame.owns) return error.StreamedForwardFrameUnavailable;
-            try self.context.cb.decoderRuntimeSetActiveFrameRegime(.decode);
-            if (!try self.context.cb.decoderRuntimeBeginPlannedComputeScope()) return error.StreamedForwardFrameUnavailable;
-            M.noteLightOnTokenEncoderScope(self.context.cb);
-            for (items) |*item| {
-                // Eligibility reserved all outputs in the request's original
-                // max_tokens allowance. Only metadata is advanced on the CPU.
-                try item.state.appendGeneratedTokenWithCleanup(.{ .boundary = self.context.cleanupEpoch(), .operation = self.context.cb.operationToken() });
-                item.total_sequence_len += 1;
-                var decode = BorrowedDecodeStateRuntime.init(item.state);
-                const next = decode.makeDecodeContext(item.total_sequence_len, 1);
-                item.kv_sequence_len = next.kv_sequence_len;
-                item.kv_position_offset = next.kv_position_offset;
-            }
-            const metadata_bytes = 64 * (@sizeOf(gpt_arch.DecodeContext.KvBatchView) + @sizeOf(?*gpt_arch.RecurrentStateCache) + 3 * @sizeOf(u32)) + 128;
-            var metadata: [metadata_bytes]u8 align(@alignOf(gpt_arch.DecodeContext.KvBatchView)) = undefined;
-            var fba = std.heap.FixedBufferAllocator.init(&metadata);
-            var owned = try decode_batch.buildMixed(fba.allocator(), items);
-            try self.context.bindDecoderCleanup(&owned.context);
-            defer owned.deinit();
-            owned.context.prepared_lighton_decode = true;
-            try self.context.cb.checkExecutionControl();
-            const embedded = try M.lightOnBurstEmbedding(self.context.cb, embedding_slot, claimed.len, self.context.gpt_config.hidden_size);
-            const hidden = try gpt_arch.forwardFinalHiddenTensorFromEmbeddingsWithLayer0Overrides(self.context.cb, self.context.allocator, self.context.gpt_config.*, embedded, .{}, claimed.len, 1, &owned.context, null);
-            // The current hidden must survive an encoding error too. The C
-            // frame retains encoded resources until cancel/drain.
-            var hidden_owned = true;
-            defer if (hidden_owned) self.context.cb.free(hidden.hidden);
-            // Only encode the successor here. Its GPU write cannot start until
-            // pending.wait below retires the predecessor's argmax on this bank.
-            try M.lightOnBurstHeadInto(self.context.cb, hidden.hidden, head_slot, logits, claimed.len, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size);
-            try M.encodeLightOnBurstArgmax(self.context.cb, logits, claimed.len, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds());
-            // Copy the previous token buffer before the next producer may
-            // overwrite it. GPU embedding already captured its dependency.
-            try pending.wait();
-            const output_tokens = if (step == 1) first else rest[(step - 2) * claimed.len ..][0..claimed.len];
-            try M.readLightOnBurstTokens(self.context.cb, output_tokens);
-            if (previous_hidden) |old| self.context.cb.free(old);
-            previous_hidden = hidden.hidden;
-            hidden_owned = false;
-            try frame.submitInto(&pending);
-        }
-        try pending.wait();
-        try M.readLightOnBurstTokens(self.context.cb, rest[(steps - 2) * claimed.len ..][0..claimed.len]);
-        try self.context.cb.checkExecutionControl();
-        const after = M.decodeFrameCounts(self.context.cb);
-        M.noteLightOnBurst(self.context.cb, after.submits -| before_frames, after.argmaxes -| before_argmax, steps, claimed.len);
-        return .{ .logits = null, .greedy_tokens = first, .second_greedy_tokens = rest, .max_query_seq_len = 1 };
-    }
-
-    fn greedyDecodeSteps(claimed: []const runtime.scheduler.native_generate.StepItem, width: u8) usize {
-        if (claimed.len == 0) return 0;
-        var steps = std.math.clamp(@as(usize, width), 2, max_gpu_token_burst_width);
-        for (claimed) |item| {
-            if (item.phase != .decode or item.query_sequence_len != 1) return 0;
-            const work: *const PendingDecodeBatchWork = @ptrCast(@alignCast(item.work_ptr));
-            // The first token was already claimed independently of later page
-            // capacity. A non-continuing row cannot lend a second reservation.
-            if (work.remaining_tokens == 0) return 0;
-            steps = if (work.continuation_context == null) 1 else @min(steps, work.remaining_tokens);
-        }
-        return steps;
-    }
-
     /// Every queued consumer and its claimed pages remain owned while the
     /// lane admits independent vision/prompt work. Cleanup reacquires the lane
     /// even for cancellation or a CUDA error before retiring any resource.
@@ -927,7 +821,9 @@ pub const Executor = struct {
             has_prefill = has_prefill or item.phase == .prefill;
             has_decode = has_decode or item.phase == .decode;
         }
-        const phase_timer = @import("antfly_readers").pipeline_metrics.start(if (has_prefill and has_decode) .mixed_step else if (has_prefill) .prefill else .decode);
+        // The scheduler never mixes phases in one step (`claimStep`).
+        if (has_prefill and has_decode) return error.InvalidBatchDecodeState;
+        const phase_timer = @import("antfly_readers").pipeline_metrics.start(if (has_prefill) .prefill else .decode);
         defer phase_timer.finish();
         if (self.packedQwenStepSelected(claimed)) {
             if (self.planned_batch != null and plan_mod_stats()) std.log.info("planned batch: step of {d} rows took the packed path", .{claimed.len});
@@ -1028,10 +924,15 @@ pub const Executor = struct {
         const metadata_bytes = 64 * (@sizeOf(gpt_arch.DecodeContext.KvBatchView) + @sizeOf(?*gpt_arch.RecurrentStateCache) + 3 * @sizeOf(u32)) + 128;
         var metadata: [metadata_bytes]u8 align(@alignOf(gpt_arch.DecodeContext.KvBatchView)) = undefined;
         var metadata_allocator = std.heap.FixedBufferAllocator.init(&metadata);
-        if (self.planned_batch != null) if (!(max_query_seq_len == 1 and !has_prefill and @import("planned_batch.zig").PlannedBatch.serves(self.context.gpt_config, items))) {
-            if (max_query_seq_len == 1 and !has_prefill) @import("planned_batch.zig").noteDecline(items, null);
-        };
-        if (self.planned_batch) |batch| if (max_query_seq_len == 1 and !has_prefill and @import("planned_batch.zig").PlannedBatch.serves(self.context.gpt_config, items)) {
+        // Decode rows run only as the model's planned batch; an attached
+        // compiled graph (PJRT or an explicit partition backend) runs its own.
+        // A step the planned batch cannot take fails: there is no eager batch.
+        if (has_decode and self.graph_cache == null) {
+            const batch = self.planned_batch orelse return plannedBatchUnavailable(null);
+            if (!@import("planned_batch.zig").PlannedBatch.serves(self.context.gpt_config, items)) {
+                @import("planned_batch.zig").noteDecline(items, null);
+                return plannedBatchUnavailable(null);
+            }
             // ANTFLY_METAL_TRACE_PLANNED_STEP_GPU_BUSY: a planned step's wall
             // time against the GPU-busy time of the Metal work it encoded,
             // so a host-bound step (wall >> gpu_busy) is visible without a
@@ -1049,38 +950,37 @@ pub const Executor = struct {
             const step_started_ns = if (step_traced) platform.time.monotonicNs() else 0;
             const gap_since_prev_ns = if (step_traced and last_planned_step_end_ns != 0) step_started_ns -| last_planned_step_end_ns else 0;
             // A recurrent model's state the backend cannot copy into planned
-            // slots declines before any step runs; the step runs eagerly.
-            const planned_logits: ?[]f32 = batch.forward(self.context.allocator, self.context.gpt_config, items, input_ids) catch |err| switch (err) {
-                error.UnsupportedOperation, error.UnsupportedPlainKvAttention => blk: {
+            // slots declines before any step runs.
+            const logits = batch.forward(self.context.allocator, self.context.gpt_config, items, input_ids) catch |err| switch (err) {
+                error.UnsupportedOperation, error.UnsupportedPlainKvAttention => {
                     @import("planned_batch.zig").noteDecline(items, err);
-                    break :blk null;
+                    return plannedBatchUnavailable(err);
                 },
                 else => return err,
             };
-            if (planned_logits) |logits| {
-                if (step_traced) {
-                    const wall_ns = platform.time.monotonicNs() -| step_started_ns;
-                    last_planned_step_end_ns = step_started_ns +| wall_ns;
-                    var after: [metal_runtime_mod.metal_telemetry_count]u64 = undefined;
-                    metal_runtime_mod.antfly_metal_telemetry_snapshot(&after);
-                    const vocab_bytes = items.len * @as(usize, self.context.gpt_config.vocab_size) * @sizeOf(f32);
-                    std.debug.print(
-                        "metal_planned_step_gpu_busy: rows={d} wall_us={d} gpu_busy_us={d} command_buffers_completed={d} vocab_bytes={d} gap_since_prev_us={d}\n",
-                        .{
-                            items.len,
-                            @divTrunc(wall_ns, std.time.ns_per_us),
-                            @divTrunc(after[metal_runtime_mod.metal_telemetry_gpu_nanos_index] -| step_gpu_busy_before[metal_runtime_mod.metal_telemetry_gpu_nanos_index], std.time.ns_per_us),
-                            after[metal_runtime_mod.metal_telemetry_command_completed_index] -| step_gpu_busy_before[metal_runtime_mod.metal_telemetry_command_completed_index],
-                            vocab_bytes,
-                            @divTrunc(gap_since_prev_ns, std.time.ns_per_us),
-                        },
-                    );
-                }
-                return .{ .logits = logits, .max_query_seq_len = 1 };
+            if (step_traced) {
+                const wall_ns = platform.time.monotonicNs() -| step_started_ns;
+                last_planned_step_end_ns = step_started_ns +| wall_ns;
+                var after: [metal_runtime_mod.metal_telemetry_count]u64 = undefined;
+                metal_runtime_mod.antfly_metal_telemetry_snapshot(&after);
+                const vocab_bytes = items.len * @as(usize, self.context.gpt_config.vocab_size) * @sizeOf(f32);
+                std.debug.print(
+                    "metal_planned_step_gpu_busy: rows={d} wall_us={d} gpu_busy_us={d} command_buffers_completed={d} vocab_bytes={d} gap_since_prev_us={d}\n",
+                    .{
+                        items.len,
+                        @divTrunc(wall_ns, std.time.ns_per_us),
+                        @divTrunc(after[metal_runtime_mod.metal_telemetry_gpu_nanos_index] -| step_gpu_busy_before[metal_runtime_mod.metal_telemetry_gpu_nanos_index], std.time.ns_per_us),
+                        after[metal_runtime_mod.metal_telemetry_command_completed_index] -| step_gpu_busy_before[metal_runtime_mod.metal_telemetry_command_completed_index],
+                        vocab_bytes,
+                        @divTrunc(gap_since_prev_ns, std.time.ns_per_us),
+                    },
+                );
             }
-        };
-        // The step runs eagerly: sequences the planned steps served read
-        // their recurrent state from its eager cache again.
+            return .{ .logits = logits, .max_query_seq_len = 1 };
+        }
+        // Prompt chunks (and an attached compiled graph's decode rows):
+        // sequences the planned steps served read their recurrent state from
+        // its cache again.
         if (self.planned_batch) |batch| try batch.yieldRows(items);
         var owned_ctx = try decode_batch.buildMixed(if (prepared_decode) metadata_allocator.allocator() else self.context.allocator, items);
         try self.context.bindDecoderCleanup(&owned_ctx.context);
@@ -1097,109 +997,6 @@ pub const Executor = struct {
             }
             try gpt_arch.forwardHiddenOnly(self.context.cb, self.context.allocator, self.context.gpt_config.*, input_ids, claimed.len, max_query_seq_len, &owned_ctx.context);
             return .{ .logits = null, .max_query_seq_len = max_query_seq_len };
-        }
-
-        var all_greedy = self.context.cb.kind() == .metal and max_query_seq_len == 1;
-        for (claimed) |item| {
-            if (item.phase != .decode) {
-                all_greedy = false;
-                break;
-            }
-            const work: *PendingDecodeBatchWork = @ptrCast(@alignCast(item.work_ptr));
-            all_greedy = all_greedy and work.wants_greedy;
-        }
-        if (all_greedy) {
-            if (comptime build_options.enable_metal) {
-                const M = @import("../ops/metal_compute.zig").MetalCompute;
-                if ((self.single_frame_lighton_decode or self.gpu_greedy_stream_lighton_decode) and self.context.gpt_config.hasQwen35VisionArchitectureContract() and claimed.len <= 64 and
-                    !self.context.cb.decoderRuntimeHasActiveFrame() and M.reserveLightOnFrameArgmax(self.context.cb, claimed.len, self.context.gpt_config.vocab_size))
-                {
-                    const head = try self.graphWeight("lm_head.weight");
-                    defer self.context.cb.free(head);
-                    var burst_slots: ?struct { embedding: usize, head: usize } = null;
-                    const burst_steps = if (self.gpu_token_burst_lighton_decode and self.single_frame_lighton_decode and
-                        !self.gpu_greedy_stream_lighton_decode and self.access.mutex != null and
-                        M.lightOnTokenBurstReady(self.context.cb, self.context.gpt_config.*, claimed.len))
-                        greedyDecodeSteps(claimed, self.gpu_token_burst_width)
-                    else
-                        0;
-                    if (burst_steps >= 2) {
-                        const embedding = try self.graphWeight("model.embed_tokens.weight");
-                        defer self.context.cb.free(embedding);
-                        const dim = self.context.gpt_config.hidden_size;
-                        const vocab = self.context.gpt_config.vocab_size;
-                        if (try M.lightOnBurstWeightSlot(self.context.cb, embedding, dim, vocab)) |embedding_slot| {
-                            if (try M.lightOnBurstWeightSlot(self.context.cb, head, dim, vocab)) |head_slot| {
-                                burst_slots = .{ .embedding = embedding_slot, .head = head_slot };
-                            }
-                        }
-                    }
-                    var frame = try @import("submission.zig").Scope.begin(self.context.cb);
-                    defer frame.deinit();
-                    if (frame.owns) {
-                        try self.context.cb.decoderRuntimeSetActiveFrameRegime(.decode);
-                        M.setLightOnExpectedStreamFrames(self.context.cb, 1);
-                        const before = M.decodeFrameCounts(self.context.cb);
-                        // Keep the existing serial encoder across prepared blocks.
-                        // The backend retains concurrent hazard barriers and resets
-                        // scope suppression when this owned frame completes/cancels.
-                        if (platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_TOKEN_ENCODER", true) and
-                            try self.context.cb.decoderRuntimeBeginPlannedComputeScope())
-                            M.noteLightOnTokenEncoderScope(self.context.cb);
-                        try self.context.cb.checkExecutionControl();
-                        const hidden = try gpt_arch.forwardHiddenTensorWithCudaReplay(self.context.cb, self.context.allocator, self.context.gpt_config.*, input_ids, claimed.len, 1, &owned_ctx.context, "gpt.metal_batch_decode");
-                        defer self.context.cb.free(hidden);
-                        const logits = try self.context.cb.linearNoBias(hidden, head, claimed.len, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size);
-                        defer self.context.cb.free(logits);
-                        if (burst_slots) |slots| return self.finishLightOnGpuTokenBurst(claimed, items, &frame, logits, slots.head, slots.embedding, burst_steps, before.submits, before.argmaxes);
-                        try M.ensureFrameArgmaxScope(self.context.cb);
-                        // Never replay a forward after it has updated recurrent/KV
-                        // state. A failure must fail this claimed step instead.
-                        const tokens = try self.context.cb.decoderRuntimeArgmaxRowsSuppress(logits, 0, claimed.len, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds(), self.context.allocator) orelse return residentOperationUnavailable(6);
-                        errdefer self.context.allocator.free(tokens);
-                        if (self.context.cb.decoderRuntimeHasActiveFrame()) return residentOperationUnavailable(7);
-                        frame.owns = false;
-                        if (tokens.len != claimed.len) return error.InvalidBatchDecodeState;
-                        const after = M.decodeFrameCounts(self.context.cb);
-                        const frames = after.submits -| before.submits;
-                        const on_frame = after.argmaxes -| before.argmaxes;
-                        if (self.gpu_greedy_stream_lighton_decode)
-                            M.noteLightOnGpuGreedyStream(self.context.cb, frames, on_frame)
-                        else
-                            M.noteLightOnSingleFrame(self.context.cb, frames, on_frame);
-                        if (platform.env.getenvBool("ANTFLY_METAL_STAGE_TIMING_LOG_FRAMES"))
-                            std.debug.print("LIGHTONOCR3 profile_decode_rows={d}\n", .{claimed.len});
-                        try self.context.cb.checkExecutionControl();
-                        return .{ .logits = null, .greedy_tokens = tokens, .max_query_seq_len = 1 };
-                    }
-                }
-            }
-
-            if (self.context.cb.kind() == .metal and !platform.env.getenvBoolDefault("ANTFLY_GEMMA4_METAL_OCR_EAGER", false) and claimed.len <= 4) {
-                var contexts: [4]gpt_arch.DecodeContext = undefined;
-                var native_items: [4]decoder_gated_runtime.GreedyBatchItem = undefined;
-                for (items, 0..) |item, row| {
-                    var decode_runtime = BorrowedDecodeStateRuntime.init(item.state);
-                    contexts[row] = decode_runtime.makeDecodeContext(item.total_sequence_len, 1);
-                    native_items[row] = .{ .token_id = input_ids[row], .seq_len = item.total_sequence_len, .decode_context = &contexts[row] };
-                }
-                if (try decoder_gated_runtime.forwardGreedyTokensBatch(self.context.cb, self.context.allocator, self.context.gpt_config.*, self.context.gpt_config.num_hidden_layers, native_items[0..claimed.len])) |choices| {
-                    if (platform.env.getenvBoolDefault("ANTFLY_GEMMA4_OCR_PROFILE", false)) std.log.info("metal_ocr_native_decode_rows={d}", .{claimed.len});
-                    return .{ .logits = null, .greedy_tokens = choices, .max_query_seq_len = 1 };
-                }
-            }
-
-            const hidden = try gpt_arch.forwardHiddenTensorWithCudaReplay(self.context.cb, self.context.allocator, self.context.gpt_config.*, input_ids, claimed.len, max_query_seq_len, &owned_ctx.context, "gpt.metal_batch_decode");
-            defer self.context.cb.free(hidden);
-            const weight = try self.graphWeight("lm_head.weight");
-            defer self.context.cb.free(weight);
-            const choices = try self.context.cb.linearNoBiasArgmaxRowsSuppress(hidden, weight, claimed.len, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds(), self.context.allocator) orelse return residentOperationUnavailable(9);
-            if (choices.len != claimed.len) {
-                self.context.allocator.free(choices);
-                return error.InvalidBatchDecodeState;
-            }
-            if (platform.env.getenvBoolDefault("ANTFLY_GEMMA4_OCR_PROFILE", false)) std.log.info("metal_ocr_decode_rows={d}", .{claimed.len});
-            return .{ .logits = null, .greedy_tokens = choices, .max_query_seq_len = 1 };
         }
 
         // Preserve batching and physical KV ownership; prune only vocabulary
@@ -1228,6 +1025,11 @@ pub const Executor = struct {
         // valid and rollback would corrupt it. Returning normally cancels the
         // errdefer above.
         return .{ .logits = logits, .max_query_seq_len = max_query_seq_len };
+    }
+
+    fn plannedBatchUnavailable(err: ?anyerror) anyerror {
+        std.log.err("decoder step: the planned batch cannot take this decode step ({s}); there is no eager batch", .{if (err) |value| @errorName(value) else "not served"});
+        return error.PlannedDecodeUnavailable;
     }
 
     /// Drive a claimed step end-to-end. Always calls `scheduler.completeStep`
@@ -1409,27 +1211,4 @@ fn checkSharedNativeCohort(actual: ComputeBackend, reference: ComputeBackend) !v
 test "actual Native shared prefill cohort publishes exact model-owned participants before task publication" {
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onNative(@import("testing/decoder.zig").populate, checkSharedNativeCohort);
-}
-
-test "mixed length greedy decoder claims share the last device step without reserving another token" {
-    var state: NativeDecodeState = undefined;
-    var sequence: u8 = 0;
-    var work = [_]PendingDecodeBatchWork{
-        .{ .allocator = std.testing.allocator, .decode_state = &state, .token_id = 2, .seq_len = 8, .remaining_tokens = 32, .continuation_context = &sequence },
-        .{ .allocator = std.testing.allocator, .decode_state = &state, .token_id = 3, .seq_len = 7, .remaining_tokens = 3, .continuation_context = &sequence },
-    };
-    var claimed = [_]runtime.scheduler.native_generate.StepItem{
-        .{ .work_ptr = &work[0], .phase = .decode, .query_sequence_len = 1, .total_sequence_len = 8, .kv_sequence_len = 8, .kv_position_offset = 0 },
-        .{ .work_ptr = &work[1], .phase = .decode, .query_sequence_len = 1, .total_sequence_len = 7, .kv_sequence_len = 7, .kv_position_offset = 0 },
-    };
-    try std.testing.expectEqual(@as(usize, 3), Executor.greedyDecodeSteps(&claimed, 4));
-    work[1].remaining_tokens = 1;
-    try std.testing.expectEqual(@as(usize, 1), Executor.greedyDecodeSteps(&claimed, 4));
-    work[1].remaining_tokens = 8;
-    work[1].continuation_context = null;
-    try std.testing.expectEqual(@as(usize, 1), Executor.greedyDecodeSteps(&claimed, 4));
-    work[0].remaining_tokens = 0;
-    try std.testing.expectEqual(@as(usize, 0), Executor.greedyDecodeSteps(&claimed, 4));
-    claimed[0].phase = .prefill;
-    try std.testing.expectEqual(@as(usize, 0), Executor.greedyDecodeSteps(&claimed, 4));
 }
