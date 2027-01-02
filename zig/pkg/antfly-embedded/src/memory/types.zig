@@ -30,11 +30,71 @@ pub const Stability = enum { provisional, settled };
 pub const Kind = enum { semantic, episodic, procedural, decision, rationale, preference, lesson, constraint, open_question, alternative, summary };
 pub const Visibility = enum { private, team };
 pub const Reconciliation = enum { explicit, deterministic, model };
+/// Writes a struct's fields in order, leaving out each of `optional` that is
+/// unset. A field added after records were hashed or pinned goes here, so
+/// values that do not use it keep their bytes.
+fn writeOmitting(value: anytype, stream: anytype, comptime optional: []const []const u8) !void {
+    try stream.beginObject();
+    inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
+        const unset = comptime blk: {
+            for (optional) |candidate| if (std.mem.eql(u8, candidate, name)) break :blk true;
+            break :blk false;
+        };
+        const field = @field(value, name);
+        const skip = if (unset) switch (@typeInfo(@TypeOf(field))) {
+            .optional => field == null,
+            .pointer => field.len == 0,
+            else => @compileError("an omitted field must be optional or a slice"),
+        } else false;
+        if (!skip) {
+            try stream.objectField(name);
+            try stream.write(field);
+        }
+    }
+    try stream.endObject();
+}
+pub const PredicateProperty = enum { transitive, symmetric };
+/// The predicate type of `zig/REASONING.md`. The fields after `object_type`
+/// say what follows from a claim: they are read by pattern recall and by
+/// derivation, never by ordinary recall.
 pub const Predicate = struct {
+    pub fn jsonStringify(self: @This(), stream: anytype) !void {
+        try writeOmitting(self, stream, &.{ "inverse", "properties", "sub_predicate_of" });
+    }
+
     name: []const u8,
     cardinality: enum { one, many } = .many,
     subject_type: ?[]const u8 = null,
     object_type: ?[]const u8 = null,
+    /// `inverse(x, y)` holds whenever this predicate holds of `(y, x)`.
+    inverse: ?[]const u8 = null,
+    properties: []const PredicateProperty = &.{},
+    /// Every claim of this predicate is also a claim of the named one.
+    sub_predicate_of: ?[]const u8 = null,
+};
+/// How a rule produced a claim. Only derivation sets it.
+pub const Derivation = struct {
+    /// The rule's text, or the property, such as `transitive(reports_to)`.
+    rule: []const u8,
+    /// Configuration generation whose rules and predicates were evaluated.
+    config_generation: u64,
+};
+pub const DeriveRequest = struct {
+    /// Most claims one call writes. Repeat the call until it writes none.
+    limit: u16 = 128,
+};
+pub const PatternBinding = struct {
+    /// One value per entry of `PatternResult.variables`, in that order.
+    values: []const []const u8,
+    /// Claims that support the binding, through any rule.
+    memory_ids: []const []const u8,
+    /// True when a rule or predicate property, not stored claims alone,
+    /// produced the binding.
+    inferred: bool,
+};
+pub const PatternResult = struct {
+    variables: []const []const u8,
+    bindings: []const PatternBinding,
 };
 pub const Model = struct {
     provider: []const u8,
@@ -118,6 +178,9 @@ pub const Config = struct {
     semantic_discovery: SemanticDiscovery = .{},
     ontology_pack: enum { none, software_team_v1 } = .none,
     predicates: []const Predicate = &.{},
+    /// The space's rule pack, in the rule language of `zig/REASONING.md`.
+    /// A predicate is the claim relation `predicate(subject, value)`.
+    rules: ?[]const u8 = null,
     source_rules: []const SourceRule = &.{},
     max_input_bytes: u32 = 256 * 1024,
     max_output_items: u16 = 128,
@@ -126,8 +189,13 @@ pub const Config = struct {
     retention_ms: ?u64 = null,
     change_retention_ms: u64 = 7 * 24 * 60 * 60 * 1000,
 
+    pub fn jsonStringify(self: @This(), stream: anytype) !void {
+        try writeOmitting(self, stream, &.{"rules"});
+    }
+
     pub fn validate(self: Config) !void {
         try self.intake_screening.validate();
+        if (self.rules) |text| if (text.len == 0 or text.len > 64 * 1024 or !std.unicode.utf8ValidateSlice(text)) return error.InvalidMemoryConfig;
         if (self.change_retention_ms == 0 or self.change_retention_ms > 90 * 24 * 60 * 60 * 1000) return error.InvalidMemoryConfig;
         if (self.version != schema_version or self.generation == 0 or self.ontology_version.len == 0 or self.policy_version.len == 0) return error.InvalidMemoryConfig;
         if (self.max_input_bytes == 0 or self.max_input_bytes > 4 * 1024 * 1024 or self.max_output_items == 0 or self.max_output_items > max_items or self.max_attempts == 0 or self.max_attempts > 16 or self.max_recall_tokens == 0 or self.max_recall_tokens > 65536) return error.InvalidMemoryConfig;
@@ -163,6 +231,11 @@ pub const Config = struct {
                 if (predicate.object_type) |name| if (!std.mem.eql(u8, name, "concept")) return error.InvalidMemoryConfig;
             }
             for (self.predicates[0..i]) |other| if (std.mem.eql(u8, other.name, predicate.name)) return error.InvalidMemoryConfig;
+            if (predicate.properties.len > 2) return error.InvalidMemoryConfig;
+            for ([_]?[]const u8{ predicate.inverse, predicate.sub_predicate_of }) |related| if (related) |name| {
+                try validateId(name);
+                if (std.mem.eql(u8, name, predicate.name)) return error.InvalidMemoryConfig;
+            };
         }
     }
 };
@@ -175,6 +248,11 @@ fn writeWithMetadata(value: anytype, stream: anytype) !void {
             if (value.metadata) |metadata| {
                 try stream.objectField(name);
                 try stream.write(metadata);
+            }
+        } else if (comptime std.mem.eql(u8, name, "derivation")) {
+            if (value.derivation) |derivation| {
+                try stream.objectField(name);
+                try stream.write(derivation);
             }
         } else {
             try stream.objectField(name);
@@ -244,6 +322,8 @@ pub const Assertion = struct {
     embedding_model: ?Model = null,
     reconciliation_reason: ?[]const u8 = null,
     metadata: ?std.json.Value = null,
+    /// Set on a claim a rule derived; a caller cannot supply it.
+    derivation: ?Derivation = null,
 };
 pub const ObservationRequest = struct { recorded_at: ?i64 = null, scoped_evidence_ids: bool = false, origin: ?provenance.Origin = null, context_evidence_ids: []const []const u8 = &.{}, evidence: []const Evidence, assertions: []const Assertion = &.{}, entities: []const Entity = &.{}, mentions: []const EntityMention = &.{} };
 pub const AppendSupport = struct { id: []const u8, expected_revision: u64, evidence: []const EvidenceRef };
@@ -376,10 +456,15 @@ pub const Recall = struct {
     /// with weight in [0, 1]. Zero (the default) leaves ranking unchanged and
     /// is omitted from encodings, so pinned evaluation inputs keep their bytes.
     utility_weight: f64 = 0,
+    /// A conjunction of `[subject, predicate, value]` triples to satisfy
+    /// together. A subject or value that starts with `?` is a variable. The
+    /// space's predicate properties and rule pack apply. Omitted from
+    /// encodings when unset, for the same reason as `utility_weight`.
+    pattern: ?[]const []const []const u8 = null,
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-            const include = if (comptime std.mem.eql(u8, field, "utility_weight")) self.utility_weight != 0 else true;
+            const include = if (comptime std.mem.eql(u8, field, "utility_weight")) self.utility_weight != 0 else if (comptime std.mem.eql(u8, field, "pattern")) self.pattern != null else true;
             if (include) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
@@ -521,8 +606,14 @@ pub const Operation = struct {
     duplicate_ids: []const []const u8 = &.{},
     near_duplicate_ids: []const []const u8 = &.{},
     proposal_ids: []const []const u8 = &.{},
+    /// Claims a `derive` call wrote.
+    derived_ids: []const []const u8 = &.{},
     review_cursor: ?[]const u8 = null,
     cursor: ?[]const u8 = null,
+
+    pub fn jsonStringify(self: @This(), stream: anytype) !void {
+        try writeOmitting(self, stream, &.{"derived_ids"});
+    }
 };
 pub const Entity = struct { visibility: Visibility = .private, evidence: []const EvidenceRef = &.{}, id: []const u8, name: []const u8, type: []const u8 = "concept", aliases: []const []const u8 = &.{}, distinct_from: []const []const u8 = &.{} };
 pub const ReconciliationDecision = struct { supersedes: []const []const u8 = &.{}, reason: []const u8 };
@@ -560,10 +651,15 @@ pub const EmbeddingBatch = struct {
 
 /// Public receipts contain no durable execution grants or worker cursors.
 pub const OperationStatus = struct {
+    pub fn jsonStringify(self: @This(), stream: anytype) !void {
+        try writeOmitting(self, stream, &.{"derived_ids"});
+    }
+
     evidence_ids: []const []const u8 = &.{},
     duplicate_ids: []const []const u8 = &.{},
     near_duplicate_ids: []const []const u8 = &.{},
     proposal_ids: []const []const u8 = &.{},
+    derived_ids: []const []const u8 = &.{},
     review_cursor: ?[]const u8 = null,
     evaluation_id: ?[]const u8 = null,
     branch: []const u8 = "",
@@ -595,10 +691,17 @@ pub const RecallResult = struct {
     token_upper_bound: usize,
     revision: u64,
     config_generation: u64,
-    retrieval: enum { lexical, lexical_vector, graph },
+    retrieval: enum { lexical, lexical_vector, graph, pattern },
     entities: []const EntityView = &.{},
     episodes: []const Episode = &.{},
     graph: ?GraphRecallStatus = null,
+    /// Present when the request carried a pattern. `items` then holds the
+    /// claims the bindings name.
+    pattern: ?PatternResult = null,
+
+    pub fn jsonStringify(self: @This(), stream: anytype) !void {
+        try writeOmitting(self, stream, &.{"pattern"});
+    }
 };
 pub const RecordPage = struct { items: []const StoredAssertion, next_cursor: ?[]const u8, complete: bool, revision: u64 };
 pub const EntityRecord = struct { entity: Entity, owner: []const u8, revision: u64 = 0, recorded_at: ?i64 = null };

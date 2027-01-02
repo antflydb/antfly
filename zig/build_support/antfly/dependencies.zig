@@ -854,6 +854,9 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     });
+    // One instance of the rule language, shared with Cypher: a file may
+    // belong to only one module in a compilation.
+    resolver_mod.addImport("datalog", cypher_mod.import_table.get("datalog").?);
     const runtime_tables = b.addModule("antfly_runtime_tables", .{
         .root_source_file = b.path("lib/runtime_tables.zig"),
         .target = target,

@@ -10068,3 +10068,110 @@ test "memory immutable retries ignore metadata order but preserve values" {
     const changed = try std.mem.replaceOwned(u8, a, first, "\"z\":1", "\"z\":2");
     try std.testing.expectError(error.MemoryEvidenceConflict, svc.execute(a, .observe, "", changed, "changed"));
 }
+
+const rule_space =
+    \\{"predicates":[{"name":"part_of","inverse":"has_part"},{"name":"reports_to","properties":["transitive"]}],
+    \\"rules":"owner(Svc, P) :- part_of(Svc, Team), leads(P, Team).\nescalation(Svc, Boss) :- owner(Svc, P), reports_to(P, Boss)."}
+;
+const rule_claims =
+    \\{"assertions":[
+    \\{"id":"c-part","subject":"billing","predicate":"part_of","value":"payments","statement":"Billing is part of payments","evidence":[{"id":"e1"}]},
+    \\{"id":"c-leads","subject":"dana","predicate":"leads","value":"payments","statement":"Dana leads payments","evidence":[{"id":"e1"}]},
+    \\{"id":"c-r1","subject":"dana","predicate":"reports_to","value":"fay","statement":"Dana reports to Fay","evidence":[{"id":"e1"}]},
+    \\{"id":"c-r2","subject":"fay","predicate":"reports_to","value":"gus","statement":"Fay reports to Gus","evidence":[{"id":"e1"}]}]}
+;
+fn ruleSpace(store: *Store) !void {
+    try discard(store, .create, "", rule_space, "create", 1);
+    try discard(store, .observe, "", source, "source", 2);
+    try discard(store, .assertions, "", rule_claims, "claims", 3);
+}
+test "memory pattern recall joins claims through predicate properties and rules" {
+    var store = Store.init();
+    defer store.deinit();
+    try ruleSpace(&store);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const service = store.service("alice", true, 10);
+
+    const joined = try std.json.parseFromSliceLeaky(m.types.RecallResult, a, try service.execute(a, .recall, "", "{\"token_budget\":8192,\"pattern\":[[\"?svc\",\"part_of\",\"?team\"],[\"?who\",\"leads\",\"?team\"]]}", ""), .{});
+    try std.testing.expect(joined.complete);
+    try std.testing.expectEqual(.pattern, joined.retrieval);
+    try std.testing.expectEqual(@as(usize, 3), joined.pattern.?.variables.len);
+    try std.testing.expectEqual(@as(usize, 1), joined.pattern.?.bindings.len);
+    const binding = joined.pattern.?.bindings[0];
+    try std.testing.expectEqualStrings("billing", binding.values[0]);
+    try std.testing.expectEqualStrings("dana", binding.values[2]);
+    try std.testing.expect(!binding.inferred);
+    try std.testing.expectEqual(@as(usize, 2), binding.memory_ids.len);
+    try std.testing.expectEqual(@as(usize, 2), joined.items.len);
+
+    // A rule of the pack, a transitive predicate and an inverse, with nothing
+    // stored for any of them.
+    const owners = try std.json.parseFromSliceLeaky(m.types.RecallResult, a, try service.execute(a, .recall, "", "{\"token_budget\":8192,\"pattern\":[[\"billing\",\"escalation\",\"?boss\"]]}", ""), .{});
+    try std.testing.expectEqual(@as(usize, 2), owners.pattern.?.bindings.len);
+    try std.testing.expectEqualStrings("fay", owners.pattern.?.bindings[0].values[0]);
+    try std.testing.expectEqualStrings("gus", owners.pattern.?.bindings[1].values[0]);
+    try std.testing.expect(owners.pattern.?.bindings[1].inferred);
+    try std.testing.expectEqual(@as(usize, 4), owners.pattern.?.bindings[1].memory_ids.len);
+    const parts = try std.json.parseFromSliceLeaky(m.types.RecallResult, a, try service.execute(a, .recall, "", "{\"token_budget\":8192,\"pattern\":[[\"payments\",\"has_part\",\"?svc\"]]}", ""), .{});
+    try std.testing.expectEqualStrings("billing", parts.pattern.?.bindings[0].values[0]);
+
+    // Another principal sees none of alice's private claims.
+    const other = try std.json.parseFromSliceLeaky(m.types.RecallResult, a, try store.service("bob", false, 10).execute(a, .recall, "", "{\"token_budget\":8192,\"pattern\":[[\"?svc\",\"part_of\",\"?team\"]]}", ""), .{});
+    try std.testing.expectEqual(@as(usize, 0), other.pattern.?.bindings.len);
+    // A small budget drops bindings and says so.
+    const small = try std.json.parseFromSliceLeaky(m.types.RecallResult, a, try service.execute(a, .recall, "", "{\"token_budget\":400,\"pattern\":[[\"?who\",\"reports_to\",\"?boss\"]]}", ""), .{});
+    try std.testing.expect(small.truncated and small.omitted > 0);
+    try std.testing.expectError(error.InvalidMemoryRequest, service.execute(a, .recall, "", "{\"query\":\"x\",\"pattern\":[[\"?svc\",\"part_of\",\"?team\"]]}", ""));
+    try std.testing.expectError(error.InvalidMemoryRequest, service.execute(a, .recall, "", "{\"pattern\":[[\"billing\",\"part_of\"]]}", ""));
+    // An ordinary recall keeps its shape.
+    const plain = try service.execute(a, .recall, "", "{\"token_budget\":8192}", "");
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\"pattern\"") == null);
+}
+test "memory derivation stores conclusions that depend on their premises" {
+    var store = Store.init();
+    defer store.deinit();
+    try ruleSpace(&store);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectError(error.InvalidMemoryAssertion, store.service("alice", true, 10).execute(a, .assertions, "", "{\"assertions\":[{\"id\":\"forged\",\"subject\":\"billing\",\"predicate\":\"owner\",\"value\":\"erin\",\"statement\":\"forged\",\"evidence\":[{\"id\":\"e1\"}],\"derivation\":{\"rule\":\"x\",\"config_generation\":1}}]}", "forged"));
+    const receipt = try std.json.parseFromSliceLeaky(m.types.OperationStatus, a, try store.service("alice", true, 10).execute(a, .derive, "", "{}", "derive"), .{ .ignore_unknown_fields = true });
+    // owner, two escalations, one transitive reports_to and one has_part.
+    try std.testing.expectEqual(@as(usize, 5), receipt.derived_ids.len);
+    const again = try std.json.parseFromSliceLeaky(m.types.OperationStatus, a, try store.service("alice", true, 11).execute(a, .derive, "", "{}", "derive-again"), .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqual(@as(usize, 0), again.derived_ids.len);
+
+    const recalled = try std.json.parseFromSliceLeaky(m.types.RecallResult, a, try store.service("alice", true, 12).execute(a, .recall, "", "{\"token_budget\":8192,\"predicate\":\"escalation\"}", ""), .{});
+    try std.testing.expectEqual(@as(usize, 2), recalled.items.len);
+    var far: ?m.types.Assertion = null;
+    for (recalled.items) |item| if (std.mem.eql(u8, item.memory.assertion.value, "gus")) {
+        far = item.memory.assertion;
+    };
+    try std.testing.expectEqual(.inferred, far.?.role);
+    try std.testing.expectEqualStrings("rules", far.?.producer);
+    try std.testing.expectEqualStrings("escalation(Svc, Boss) :- owner(Svc, P), reports_to(P, Boss).", far.?.derivation.?.rule);
+    // Its premises are the derived owner claim and the derived reports_to.
+    try std.testing.expectEqual(@as(usize, 2), far.?.depends_on.len);
+    for (far.?.depends_on) |parent| try std.testing.expect(std.mem.startsWith(u8, parent, "inferred-"));
+    const explained = try store.service("alice", true, 12).execute(a, .explain, far.?.id, "{}", "");
+    try std.testing.expect(std.mem.indexOf(u8, explained, "c-leads") != null);
+
+    // Retracting a premise takes every conclusion under it out of recall.
+    const premise = try std.json.parseFromSliceLeaky(m.types.StoredAssertion, a, try store.service("alice", true, 13).execute(a, .get, "c-leads", "{}", ""), .{ .ignore_unknown_fields = true });
+    _ = try store.service("alice", true, 20).execute(a, .correct, "", try std.fmt.allocPrint(a, "{{\"id\":\"c-leads\",\"expected_revision\":{d},\"lifecycle\":\"retracted\",\"reason\":\"Dana moved teams\"}}", .{premise.revision}), "retract");
+    const after = try std.json.parseFromSliceLeaky(m.types.RecallResult, a, try store.service("alice", true, 21).execute(a, .recall, "", "{\"token_budget\":8192,\"predicate\":\"escalation\"}", ""), .{});
+    try std.testing.expectEqual(@as(usize, 0), after.items.len);
+    const owners = try std.json.parseFromSliceLeaky(m.types.RecallResult, a, try store.service("alice", true, 21).execute(a, .recall, "", "{\"token_budget\":8192,\"pattern\":[[\"billing\",\"owner\",\"?who\"]]}", ""), .{});
+    try std.testing.expectEqual(@as(usize, 0), owners.pattern.?.bindings.len);
+}
+test "memory configuration refuses rules it cannot evaluate" {
+    var store = Store.init();
+    defer store.deinit();
+    try std.testing.expectError(error.InvalidMemoryConfig, store.run(.create, "", "{\"rules\":\"owner(S, P) :- leads(P, _).\"}", "create", 1));
+    try std.testing.expectError(error.InvalidMemoryConfig, store.run(.create, "", "{\"predicates\":[{\"name\":\"peer\",\"inverse\":\"peer\"}]}", "create", 1));
+    try discard(&store, .create, "", "{}", "create", 1);
+    try std.testing.expectError(error.InvalidMemoryRequest, store.run(.derive, "", "{}", "derive", 2));
+}

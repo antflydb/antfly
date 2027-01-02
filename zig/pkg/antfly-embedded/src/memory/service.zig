@@ -33,6 +33,13 @@ const recall_filters = @import("recall_filters.zig");
 const recall_windows = @import("recall_windows.zig");
 const graph_recall = @import("graph_recall.zig");
 const lexical = @import("lexical.zig");
+const reasoning = @import("reasoning.zig");
+/// Facts one rule evaluation may hold, stored and derived together.
+const max_rule_facts = 50_000;
+/// Claims one rule evaluation reads. Past it a pattern answer is marked
+/// truncated and a derivation is refused, since a rule with negation is
+/// unsound over part of the claims.
+const max_rule_claims = 4096;
 const max_dependency_depth: u8 = 32;
 const max_support_work = 65536;
 const resource_check_interval_ms: i64 = 30000;
@@ -568,6 +575,7 @@ pub const Service = struct {
             .brief => output = try run.brief(try parse(t.BriefRequest, a, admitted_body)),
             .consolidate => output = try run.consolidate(try parse(t.ConsolidationRequest, a, admitted_body)),
             .prepare_consolidation => try run.prepareConsolidation(try parse(t.ConsolidationRequest, a, admitted_body), &op),
+            .derive => try run.derive(try parse(t.DeriveRequest, a, admitted_body), &op),
             .access => try run.recordAccess(try parse(t.Access, a, admitted_body)),
             .usage => output = try run.memoryUsage(id),
             .pin => try run.pinMemory(try parse(t.Pin, a, admitted_body)),
@@ -646,6 +654,10 @@ pub const Service = struct {
         _ = try screening.typed(t.Config, a, config, screening_config);
         if (config.intake_screening.mode == .redact and !has_digest_key and self.backend.random_bytes == null) return error.MemoryCapabilityUnavailable;
         try config.validate();
+        reasoning.check(a, try reasoning.effective(a, config), config.rules, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidMemoryConfig,
+        };
         if (self.context.durable_execution_required and self.context.execution_signature.len == 0 and (config.features.assertion_distillation or config.features.entity_extraction or config.features.summaries or ((config.features.semantic_recall or config.semantic_discovery.enabled) and !eql(u8, config.models.embedder.?.provider, "external")) or config.retention_ms != null)) return error.MemoryExecutionIdentityRequired;
         if (config.features.assertion_distillation and self.backend.generate == null) return error.MemoryCapabilityUnavailable;
         if (config.features.reconciliation == .model and self.backend.decide == null) return error.MemoryCapabilityUnavailable;
@@ -705,6 +717,9 @@ const Run = struct {
     utility_inputs: usize = 0,
     utility_exhausted: bool = false,
     preparing_consolidation: bool = false,
+    /// Set while `derive` writes its conclusions, the only claims that may
+    /// carry a derivation.
+    deriving: bool = false,
     identity_members: std.StringHashMapUnmanaged([]const []const u8) = .empty,
     identity_policy: ?EntityPolicy = null,
     identity_native: bool = false,
@@ -3043,6 +3058,7 @@ const Run = struct {
                 if (self.service.context.assertion_index) |out| out.* = index;
             };
             var claim = original;
+            if ((claim.derivation != null) != self.deriving) return error.InvalidMemoryAssertion;
             if (!generated and std.mem.startsWith(u8, claim.producer, "managed:")) return error.MemoryProducerConflict;
             if (generated) claim.producer = try std.fmt.allocPrint(self.a, "managed:{d}", .{self.state.config.generation});
             try normalizeMetadata(&claim.metadata);
@@ -8033,6 +8049,239 @@ const Run = struct {
         if (!relationsMatch(request, record.assertion)) return null;
         return .{ .memory = record, .score = score, .historical = historical, .citations = support.evidence };
     }
+    const RuleInput = struct { claims: []const reasoning.Claim, hits: []const t.RecallHit, scanned: usize, truncated: bool };
+    /// The claims rules may read: those `request` would recall, stated as
+    /// fact and not in dispute, under canonical entity ids.
+    fn ruleClaims(self: *Run, request: t.Recall, include_derived: bool) !RuleInput {
+        var claims: std.ArrayList(reasoning.Claim) = .empty;
+        var hits: std.ArrayList(t.RecallHit) = .empty;
+        var after: ?[]const u8 = null;
+        var scanned: usize = 0;
+        var truncated = false;
+        scan: while (true) {
+            try self.service.context.check();
+            const page = try self.recordPage("assertion/", after, 128);
+            for (page.rows) |row| {
+                scanned += 1;
+                const record = try parse(t.StoredAssertion, self.a, row.json);
+                if (record.assertion.modality != .actual or record.assertion.role == .hypothesized or record.lifecycle == .disputed) continue;
+                if (!include_derived and record.assertion.derivation != null) continue;
+                const hit = (try self.recallHit(record, request, null, false)) orelse continue;
+                const claim = hit.memory.assertion;
+                const subject = (try self.canonical(claim.subject)) orelse continue;
+                const value = if (self.objectTyped(claim.predicate)) (try self.canonical(claim.value)) orelse continue else claim.value;
+                if (claims.items.len == max_rule_claims) {
+                    truncated = true;
+                    break :scan;
+                }
+                try claims.append(self.a, .{ .subject = subject, .predicate = claim.predicate, .value = value });
+                try hits.append(self.a, hit);
+            }
+            after = page.next;
+            if (after == null) break;
+            if (scanned >= 4 * max_rule_claims) {
+                truncated = true;
+                break;
+            }
+        }
+        return .{ .claims = claims.items, .hits = hits.items, .scanned = scanned, .truncated = truncated };
+    }
+    fn patternRecall(self: *Run, request: t.Recall, supplied: []const []const []const u8) ![]const u8 {
+        // A pattern selects by structure. The ranking and paging inputs of
+        // text recall have no meaning for it.
+        if (request.query.len != 0 or request.embedding != null or request.graph != null or request.cursor != null or request.relationship != null or request.missing_relationship != null or request.target_id != null or request.subject != null or request.predicate != null or request.utility_weight != 0) return error.InvalidMemoryRequest;
+        const pattern = try self.a.alloc([]const []const u8, supplied.len);
+        for (supplied, pattern) |triple, *out| {
+            if (triple.len != 3) return error.InvalidMemoryRequest;
+            const resolved = try self.a.dupe([]const u8, triple);
+            // A constant names an entity the way a claim does.
+            if (triple[0].len != 0 and triple[0][0] != '?') resolved[0] = (try self.canonical(triple[0])) orelse triple[0];
+            if (triple[2].len != 0 and triple[2][0] != '?' and self.objectTyped(triple[1])) resolved[2] = (try self.canonical(triple[2])) orelse triple[2];
+            out.* = resolved;
+        }
+        const input = try self.ruleClaims(request, true);
+        const evaluated = reasoning.evaluate(self.a, try reasoning.effective(self.a, self.state.config), self.state.config.rules, input.claims, pattern, max_rule_facts) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidMemoryRequest,
+        };
+        const rows = try self.a.dupe(reasoning.Row, evaluated.rows);
+        stable_sort.sort(reasoning.Row, rows, {}, struct {
+            fn less(_: void, left: reasoning.Row, right: reasoning.Row) bool {
+                for (left.values, right.values) |a, b| switch (std.mem.order(u8, a, b)) {
+                    .lt => return true,
+                    .gt => return false,
+                    .eq => {},
+                };
+                return false;
+            }
+        }.less);
+        var kept: usize = @min(rows.len, request.limit);
+        var result: t.RecallResult = .{ .items = &.{}, .next_cursor = null, .complete = false, .truncated = false, .scanned = input.scanned, .omitted = 0, .token_upper_bound = 0, .revision = self.state.revision, .config_generation = self.state.config.generation, .retrieval = .pattern };
+        while (true) {
+            var bindings: std.ArrayList(t.PatternBinding) = .empty;
+            var items: std.ArrayList(t.RecallHit) = .empty;
+            var listed: std.AutoHashMapUnmanaged(usize, void) = .empty;
+            for (rows[0..kept]) |row| {
+                const ids = try self.a.alloc([]const u8, row.claims.len);
+                for (row.claims, ids) |index, *id| {
+                    id.* = input.hits[index].memory.assertion.id;
+                    if (listed.contains(index)) continue;
+                    try listed.put(self.a, index, {});
+                    var hit = input.hits[index];
+                    var metadata: std.ArrayList(t.EvidenceMetadata) = .empty;
+                    for (hit.citations) |citation| {
+                        const source = (try self.evidence(citation.id)) orelse continue;
+                        if (source.evidence.metadata) |value| try metadata.append(self.a, .{ .id = citation.id, .metadata = value });
+                    }
+                    hit.evidence_metadata = metadata.items;
+                    try items.append(self.a, hit);
+                }
+                try bindings.append(self.a, .{ .values = row.values, .memory_ids = ids, .inferred = row.inferred });
+            }
+            result.items = items.items;
+            result.pattern = .{ .variables = evaluated.variables, .bindings = bindings.items };
+            result.omitted = rows.len - kept;
+            result.truncated = input.truncated or !evaluated.complete or kept < rows.len;
+            result.complete = !result.truncated;
+            // The bound counts its own digits, so settle it before comparing.
+            while (true) {
+                const size = try encodedSize(result);
+                if (size == result.token_upper_bound) break;
+                result.token_upper_bound = size;
+            }
+            if (result.token_upper_bound <= request.token_budget) return self.encode(result);
+            if (kept == 0) return error.InvalidMemoryRequest;
+            kept -= 1;
+        }
+    }
+    const Conclusion = struct {
+        state: enum { unvisited, visiting, stored, skipped } = .unvisited,
+        id: []const u8 = "",
+        visibility: t.Visibility = .team,
+        valid_from: ?i64 = null,
+        valid_to: ?i64 = null,
+        evidence: []const t.EvidenceRef = &.{},
+    };
+    /// Writes what the space's rules conclude from the caller's current
+    /// claims. A conclusion is an ordinary assertion: `role` inferred,
+    /// dependent on its premises, citing their evidence, and valid for as
+    /// long as all of them are. Losing a premise makes it stale like any
+    /// other dependent claim.
+    fn derive(self: *Run, request: t.DeriveRequest, operation: *t.Operation) !void {
+        if (request.limit == 0 or request.limit > 1024) return error.InvalidMemoryRequest;
+        const predicates = try reasoning.effective(self.a, self.state.config);
+        if (!reasoning.configured(predicates, self.state.config.rules)) return error.InvalidMemoryRequest;
+        const input = try self.ruleClaims(.{ .include_provisional = false }, false);
+        if (input.truncated) return error.MemoryWorkLimit;
+        const evaluated = reasoning.evaluate(self.a, predicates, self.state.config.rules, input.claims, null, max_rule_facts) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.MemoryCorruptState,
+        };
+        if (!evaluated.complete) return error.MemoryWorkLimit;
+        const conclusions = try self.a.alloc(Conclusion, evaluated.derived.len);
+        @memset(conclusions, .{});
+        var written: std.ArrayList([]const u8) = .empty;
+        self.deriving = true;
+        defer self.deriving = false;
+        for (0..conclusions.len) |index| {
+            if (written.items.len >= request.limit) break;
+            try self.service.context.check();
+            try self.conclude(input, evaluated, conclusions, index, &written, request.limit);
+        }
+        operation.derived_ids = written.items;
+    }
+    fn conclude(self: *Run, input: RuleInput, evaluated: reasoning.Evaluated, conclusions: []Conclusion, index: usize, written: *std.ArrayList([]const u8), limit: usize) anyerror!void {
+        const slot = &conclusions[index];
+        if (slot.state != .unvisited) return;
+        const fact = evaluated.derived[index];
+        slot.state = .skipped;
+        if (fact.firings.len == 0) return;
+        const firing = fact.firings[0];
+        slot.state = .visiting;
+        var parents: std.ArrayList([]const u8) = .empty;
+        var cited: std.ArrayList(t.EvidenceRef) = .empty;
+        var visibility: t.Visibility = .team;
+        var valid_from: ?i64 = null;
+        var valid_to: ?i64 = null;
+        var first_premise: []const u8 = "";
+        for (firing.premises, 0..) |premise, position| {
+            const Part = struct { id: []const u8, predicate: []const u8, visibility: t.Visibility, valid_from: ?i64, valid_to: ?i64, evidence: []const t.EvidenceRef };
+            const part: Part = switch (premise) {
+                .claim => |at| blk: {
+                    const hit = input.hits[at];
+                    const claim = hit.memory.assertion;
+                    break :blk .{ .id = claim.id, .predicate = claim.predicate, .visibility = claim.visibility, .valid_from = claim.valid_from, .valid_to = claim.valid_to, .evidence = hit.citations };
+                },
+                .derived => |at| blk: {
+                    try self.conclude(input, evaluated, conclusions, at, written, limit);
+                    const parent = conclusions[at];
+                    if (parent.state != .stored) {
+                        slot.state = if (parent.state == .unvisited) .unvisited else .skipped;
+                        return;
+                    }
+                    break :blk .{ .id = parent.id, .predicate = evaluated.derived[at].predicate, .visibility = parent.visibility, .valid_from = parent.valid_from, .valid_to = parent.valid_to, .evidence = parent.evidence };
+                },
+            };
+            if (position == 0) first_premise = part.predicate;
+            for (parents.items) |present| {
+                if (eql(u8, present, part.id)) break;
+            } else try parents.append(self.a, part.id);
+            if (part.visibility == .private) visibility = .private;
+            if (part.valid_from) |start| valid_from = if (valid_from) |current| @max(current, start) else start;
+            if (part.valid_to) |end| valid_to = if (valid_to) |current| @min(current, end) else end;
+            for (part.evidence) |ref| {
+                if (cited.items.len == 32) break;
+                for (cited.items) |present| {
+                    if (eql(u8, present.id, ref.id)) break;
+                } else try cited.append(self.a, ref);
+            }
+        }
+        slot.state = .skipped;
+        if (parents.items.len == 0 or cited.items.len == 0) return;
+        if (valid_from != null and valid_to != null and valid_from.? >= valid_to.?) return;
+        if (fact.subject.len > t.max_id_bytes or fact.predicate.len > t.max_id_bytes) return;
+        const digest = try hash(self.a, .{ fact.predicate, fact.subject, fact.value, parents.items });
+        const id = try std.fmt.allocPrint(self.a, "inferred-{s}", .{digest[0..32]});
+        slot.* = .{ .state = .skipped, .id = id, .visibility = visibility, .valid_from = valid_from, .valid_to = valid_to, .evidence = cited.items };
+        if (try self.read(bool, try key(self.a, "forgotten-assertion", id)) != null) return;
+        if (try self.assertion(id)) |existing| {
+            if (!existing.stale and existing.lifecycle == .active) slot.state = .stored;
+            return;
+        }
+        if (written.items.len >= limit) {
+            // Left for the next call.
+            slot.state = .unvisited;
+            return;
+        }
+        const rule = if (firing.rule) |at| evaluated.rule_texts[at] else switch (firing.property.?) {
+            .transitive, .symmetric => try std.fmt.allocPrint(self.a, "{s}({s})", .{ @tagName(firing.property.?), fact.predicate }),
+            .inverse, .sub_predicate => try std.fmt.allocPrint(self.a, "{s}({s}, {s})", .{ @tagName(firing.property.?), first_premise, fact.predicate }),
+        };
+        const claim: t.Assertion = .{
+            .id = id,
+            .subject = fact.subject,
+            .predicate = fact.predicate,
+            .value = fact.value,
+            .statement = try std.fmt.allocPrint(self.a, "{s} {s} {s}", .{ fact.subject, fact.predicate, fact.value }),
+            .role = .inferred,
+            .valid_from = valid_from,
+            .valid_to = valid_to,
+            .evidence = cited.items,
+            .depends_on = parents.items,
+            .producer = "rules",
+            .visibility = visibility,
+            .derivation = .{ .rule = rule, .config_generation = self.state.config.generation },
+        };
+        // A conclusion the space's own policy would refuse is left out; it
+        // is not a failure of the call.
+        self.validateAssertion(claim, false) catch |err| switch (err) {
+            error.MemoryProducerConflict, error.MemoryVisibilityConflict, error.MemoryDependencyStale, error.MemoryDependencyMissing, error.MemoryEntityRequired, error.MemoryOntologyMismatch, error.MemoryForgotten, error.InvalidMemoryAssertion, error.InvalidMemoryId, error.MemoryWorkLimit => return,
+            else => return err,
+        };
+        try self.assertions(&.{claim}, false);
+        slot.state = .stored;
+        try written.append(self.a, id);
+    }
     fn recallWindow(self: *Run, request: t.Recall, vector: ?[]const f32) !recall_windows.Window {
         var text: std.ArrayList([]const u8) = .empty;
         var dense: std.ArrayList([]const u8) = .empty;
@@ -8079,6 +8328,7 @@ const Run = struct {
         self.historical_resource_reads = request.known_at != null;
         if (request.limit == 0 or request.limit > t.max_items or request.token_budget == 0 or request.token_budget > self.state.config.max_recall_tokens) return error.InvalidMemoryRequest;
         if (!std.math.isFinite(request.utility_weight) or request.utility_weight < 0 or request.utility_weight > 1) return error.InvalidMemoryRequest;
+        if (request.pattern) |pattern| return self.patternRecall(request, pattern);
         const Hit = t.RecallHit;
         var hits: std.ArrayList(Hit) = .empty;
         var after: ?[]const u8 = null;

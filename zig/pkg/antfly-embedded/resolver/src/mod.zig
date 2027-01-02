@@ -34,6 +34,10 @@
 const std = @import("std");
 const matcher = @import("antfly_matcher");
 
+/// The rule language of `zig/REASONING.md`. It is re-exported here because
+/// every build that compiles native memory already imports this module.
+pub const rules = @import("datalog");
+
 /// A reference to a document in some table. Phase 1 only hydrates same-table,
 /// but threading `DocRef` now keeps cross-table entity graphs from being a
 /// later redesign.

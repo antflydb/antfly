@@ -268,6 +268,7 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
         .optimize = optimize,
     });
     wasm_resolver_mod.addImport("antfly_grapheme", grapheme_mod);
+    wasm_resolver_mod.addImport("datalog", wasm_cypher_mod.import_table.get("datalog").?);
     wasm_resolver_mod.addImport("antfly_matcher", wasm_matcher_mod);
     wasm_resolver_mod.addImport("antfly_hash", wasm_hash_mod);
     wasm_resolver_mod.addImport("antfly_platform", wasm_platform_mod);

@@ -16,6 +16,7 @@
 //! Versioned memory contracts. No server, model runtime, or extension imports.
 test {
     _ = @import("memory/service_test.zig");
+    _ = @import("memory/reasoning.zig");
     _ = @import("memory/schema.zig");
     _ = @import("memory/recall_windows.zig");
     _ = @import("memory/recall_filters.zig");
