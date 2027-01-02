@@ -925,6 +925,55 @@ generation queueing from PR 2355. All 60 sessions finished without a restart.
   admission and the excess was rejected at once with HTTP 429 `query capacity
   exhausted`, before any model call, so no session was left half-run.
 
+### Fourth run, with rules, 2027-01-02
+
+Same 20 questions and stand-in model, two arms, 40 sessions. Both arms use the
+catalog-grounded `reason` tool; the rules arm also passes `reason_config.rules`.
+
+Setup, which differs from the earlier runs and limits what this shows:
+
+- The rules ran over a second graph on the same facts table, with one node
+  label per predicate (60 predicates) and `ABOUT` and `VALUE` relationships
+  from each fact to its entities. A fact is a node, so every rule reads a
+  predicate through a label on the facts table.
+- 60 base rules turn each stored predicate into a relationship between
+  entities. 54 composed rules (family relations, film credits, succession)
+  were written by a separate model session that saw the predicate list and
+  not the questions.
+- The server ran a debug build with the graph work ceiling raised from 100,000
+  to 2,000,000 states. Statements that identify one end of a derived
+  relationship ran in about 0.2 s and stay under the default ceiling.
+  Computing every fact of a composed predicate took 3 to 16 s and needs the
+  raised ceiling; one (`sibling_in_law_of`) exceeded it, and one composition
+  rule for cousins was dropped because it expanded to too many alternatives.
+
+| Arm | Correct | Strict F1 | Abstain | Wrong | Proven | Proven, wrong | Model calls |
+|---|---|---|---|---|---|---|---|
+| reason, catalog | 16 | 0.78 | 2 | 2 | 18 | 2 | 4.4 |
+| reason, catalog + rules | 17 | 0.73 | 1 | 2 | 19 | 2 | 3.8 |
+
+- The one-question difference is a question the catalog arm abstained on and
+  the rules arm answered through the base `father` relationship. That is
+  inside run-to-run noise at this size.
+- The final proof statement used a rule-defined relationship in 10 of 20
+  rules-arm runs: a composed one in 6 (`step_parent_of`, `parent_of`,
+  `maternal_grandmother_of`, `paternal_grandfather_of`, `married_to`, and
+  `directed_work` with `mother_of`) and only base ones in 4. All 10 were
+  correct except one whose answer was a date where the question asked for the
+  day. The other 10 queried facts directly, as in the catalog arm.
+- Where a composed relationship matched the question, the agent finished in 2
+  to 3 model calls (4 to 6 for the same questions in the catalog arm). Mean
+  model calls fell from 4.4 to 3.8.
+- The same two questions stayed wrong in both arms (gold 11 and gold 19), as
+  in every earlier run.
+- No request failed. Seven sessions of the first attempt returned an empty
+  result from the pilot driver before reaching the server and were run again
+  under new ids; the cause is in the pilot scripts, not the server.
+
+What this supports: rules are usable by the agent as written, they shorten
+multi-hop questions, and they do not hurt accuracy. It does not show an
+accuracy gain; 20 questions with 16 to 17 correct in every arm cannot.
+
 ## Non-Goals
 
 - A Prolog implementation, or any Turing-complete rule language.
