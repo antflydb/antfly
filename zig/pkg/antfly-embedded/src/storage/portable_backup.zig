@@ -3233,7 +3233,19 @@ pub fn importStagedReaderPage(alloc: Allocator, store: *DocStore, raw: *backup_c
         try reader.ensureIndex(alloc);
         var locators: std.ArrayListUnmanaged(KVPair) = .empty;
         const manifest = reader.manifest.?.value;
-        for (manifest.objects, 0..) |object, ordinal| {
+        // As in primeReleasedPortableMetadata, v0.2 AFB2 writers could
+        // emit rows before their schema. Assign metadata the first durable
+        // locator slots, preserving order inside both groups. This avoids
+        // another blob pass and makes pagination and restart agree. Never
+        // reinterpret a sealed cohort, source copy or newer reader level.
+        const prime = proof == .repository_snapshot and state.min_afb_reader == backup_bundle.base_afb_reader_version;
+        var next_metadata: usize = 0;
+        var next_object: usize = 0;
+        if (prime) for (manifest.objects) |object| {
+            try cancellation.check();
+            if (std.mem.eql(u8, object.role, "metadata_batch")) next_object += 1;
+        };
+        for (manifest.objects) |object| {
             try cancellation.check();
             const index = backup_bundle.blobIndex(manifest.blobs, object.sha256) orelse return error.InvalidBackupManifest;
             const offset = reader.blob_offsets[index] orelse return error.BackupBaseRequired;
@@ -3242,7 +3254,9 @@ pub fn importStagedReaderPage(alloc: Allocator, store: *DocStore, raw: *backup_c
                 .bundle_manifest, .blob_header, .blob_chunk, .footer_index => return error.InvalidBackupManifest,
                 else => {},
             }
-            try locators.append(owned, .{ .key = try cohortObjectKey(owned, @intCast(ordinal)), .value = try std.json.Stringify.valueAlloc(owned, descriptor, .{}) });
+            const slot = if (prime and descriptor.kind == .metadata_batch) &next_metadata else &next_object;
+            try locators.append(owned, .{ .key = try cohortObjectKey(owned, @intCast(slot.*)), .value = try std.json.Stringify.valueAlloc(owned, descriptor, .{}) });
+            slot.* += 1;
         }
         state.object_count = @intCast(manifest.objects.len);
         state.footer_offset = reader.trailer.?.footer_offset;

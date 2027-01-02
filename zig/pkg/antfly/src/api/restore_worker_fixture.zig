@@ -1122,12 +1122,22 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
         try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = artifact, .data = bytes });
         const integrity = try backups.artifactIntegrityAlloc(a, std.testing.io, .portable, artifact);
         try std.testing.expectEqualStrings("0ad23cc649f9c4be700f109d43a7428c8407541cf6d9e5746373ce30a33a3eea", integrity.sha256);
-        const table: tables.TableRecord = .{ .table_id = 12, .name = "docs", .schema_json = schema, .indexes_json = "{\"full_text_index_v0\":{\"type\":\"full_text\"}}" };
+        // IDs in the released doc_identity_batch, key 03 ff 00. The
+        // repository verifier checks all three against the AFB before import.
+        const group = 0x3c6295b055693e76;
+        const table: tables.TableRecord = .{
+            .table_id = 0xfcbe982a19ad5897,
+            .name = "docs",
+            .schema_json = schema,
+            .indexes_json =
+            \\{"full_text_index_v0":{"type":"full_text"},"dense":{"type":"embeddings","external":true,"dimension":3},"links":{"type":"graph","edge_types":[{"name":"knows"}]}}
+            ,
+        };
         manifests[0] = try backups.createManifest(a, "daily", .portable, &table, &.{.{
-            .group_id = 22,
-            .range_id = 22,
-            .doc_identity_shard_id = 22,
-            .doc_identity_range_id = 22,
+            .group_id = group,
+            .range_id = group,
+            .doc_identity_shard_id = group,
+            .doc_identity_range_id = group,
             .start_key = "",
             .snapshot_path = "docs.afb",
             .artifact_size_bytes = integrity.size_bytes,
