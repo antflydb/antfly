@@ -479,7 +479,9 @@ require metadata decoder 402 and a separate data decoder vote of 138.
 Raft and QuePaxa each persist barrier 137. Neither the decoder vote nor
 versions 126 through 136 are valid barriers. For more than 64 ranges,
 replicate the hybrid witnesses in pages of up to 64 before proposing the
-compact decision. At 4,096 ranges the largest page is 462,073 bytes.
+compact decision. At 4,096 ranges the largest page uses 462,073 bytes
+for the payload and 462,083 bytes on the wire. The final activation
+uses 1,278,074 bytes on the wire. Each command fits the 4 MiB limit.
 A recovered partial upload grants no read or publication rights. Activation
 still checks the complete cover against enrolled signers. A retry may
 skip writing identical pages after checking the complete page digest.

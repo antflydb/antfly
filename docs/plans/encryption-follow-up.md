@@ -52,11 +52,92 @@ reads returned 13,000 rows with scores from 0 through 12,999 (log
 emitted no receipt (`5ffadd3489f4`).
 
 The SDKs now release any diagnostics on failure and preserve the native
-error. The runner checks the pytest configuration through completion
+error. The focused tests passed in Go, Python, Rust and TypeScript
+(nine cases, combined log digest `8917fac4ee75`).
+The runner checks the pytest configuration through completion
 for capacity, live and frozen upgrades and KMS. It also checks the E2E
 port helper used during collection. All 323 selected runner checks
 passed (`017596f50e35`). The three live v0.3.12 cases passed with the
 earlier library and updated runner (`6e59cd0ee117`).
+
+The [new native changes](https://github.com/antflydb/antfly/commit/fa03f1a699)
+passed 629 focused tests, including the write-receipt checks, and
+exported 180 public functions (log `6d5aa8e14261`). On macOS arm64,
+stripped Debug library `21c98396da1d` passed the Python capacity drill on
+both stores (receipt `a0479016fa22`). It returned `ANTFLY_STALLED` and
+preserved the `CapacityUnavailable` reason.
+
+Separate local Go, Rust and TypeScript drivers loaded the same library.
+Each reported a stall through both drain APIs on Lite and directory
+storage, then completed replay after free space rose from 887–895 MiB
+to 1,995 MiB. TypeScript also checked the diagnostic for the affected
+table. In all six runs the Python cold reader saw all 13,000 rows and
+the correct score range (`986dc06cecf7`). These checks used the in-tree
+bindings with local test drivers. They do not qualify published packages.
+
+A shared [graph fixture](../../py/packages/embedded/tests/embedded_graph_fixture.py)
+keeps the SDK and server suites from importing different files named
+`test_cypher_performance.py` under the same module name. Both collection
+orders selected the same 14 cases and loaded the SDK fixture
+(`2deeb3cb706c`).
+
+The same library passed all 27 cases that failed or stopped in setup
+on the earlier run (593 seconds, log `2c0cc4ba75d9`). The rerun used an
+encrypted APFS image and left the host disk reserve in place. The live
+macOS arm64 v0.3.12 writer `f08d60b9c5b6` also passed all three directory
+upgrade cases (receipt `d956e403e259`). That receipt covers the SDK
+source `9f91b1b72213` and driver `af2eef93bb67`, including pytest
+configuration.
+
+The 21-module Python run on an 8 GiB encrypted APFS image passed
+1,656 cases in 2,133 seconds with no failures (JUnit `a5ad4fab9f44`,
+log `88d120054108`). Two graph tests require a pre-PR reader built from
+`e8666a5b75` and skipped. The only released writer used here is v0.3.12.
+The 27 focused cases above are a subset of this run.
+
+### Embedded binding checks on encrypted APFS
+
+The source bindings below used stripped Debug library `21c98396da1d`
+with local inference disabled. Go, Rust and TypeScript each checked the
+[v0.3.12 field export](../../go/pkg/embedded/testdata/field-v0.3.12.afb)
+with SHA-256 prefix `60b03b18c4df`. Its bytes matched the Python fixture.
+
+| Binding | Result | Log or report SHA-256 prefix |
+| --- | --- | --- |
+| Go | 56 tests plus 22 subtests passed, including released field migration. | `7026b9aa6de8` |
+| Rust | 41 passed, including protected replay. Cargo ignored the manual SQL connection throughput benchmark. | `3b5566f942bf` |
+| TypeScript | All 276 passed in 13 files, including 32 npm discovery checks and 135 SQL cases. | `28cf7ccbe67e` |
+
+The initial TypeScript invocation could not execute the package manager
+from its installation directory. The rerun used Volta to select Node
+24.16.0 and pnpm 11.10.0 in the package directory. No tests were removed.
+
+### Grouped Cypher memory
+
+The [grouped scan regression](../../py/packages/embedded/tests/test_cypher_performance.py)
+uses 13,000 rows and the default 64 MiB statement budget. The full
+comparison retains about 11,000 groups. Most contain one distinct value.
+[The common membership set](../../zig/lib/cypher/value_work.zig) now
+keeps that first value inline and builds a hash index on the second
+distinct value. A saved window copies the inline slot before the
+aggregate can move.
+
+Three runs on encrypted APFS exercised Lite and directory storage in
+both sort directions. Both libraries used stripped Debug. The table
+shows query-reported memory for completed scans. These numbers exclude
+process overhead and do not measure production throughput.
+
+| Library | Full scans passed | Median full scan | Largest completed full scan | Ordered scan |
+| --- | ---: | ---: | ---: | ---: |
+| `87905d669b37` | 11/12 | 50.87 MiB | 56.01 MiB | 12/12 at 1.56 MiB |
+| `21c98396da1d` | 12/12 | 40.50 MiB | 43.66 MiB | 12/12 at 1.56 MiB |
+
+One earlier Lite scan hit `CypherMemoryBudgetExceeded` (`b8dfaad75775`).
+The newer scans read the same 13,000 anchors for the full comparison
+and 1,030 for the ordered plan (`ccedc898de80`, `b810b875e3ea`,
+`cc9850945b56`). The ordered plan's median increased by 5,148 bytes.
+The build passed all 590 Cypher tests, including collision handling,
+numeric equality, independent consumer ordinals and the saved snapshot.
 
 ### Coordinator checks after #2343
 
@@ -80,9 +161,20 @@ check follows the cancellation owner through the adapter to immutable
 publication and lease cleanup. The storage, receipt and scratch check
 suites passed 428 tests and 1,225 subtests (`3e000e4eec42`).
 
-All 23 direct tests reported success in the stripped Debug run of
-`6f5b33ea0f` (excerpt `b710a9cc0667`). Only a completed build and the
-matching drill report can establish the full release result.
+The stripped Debug CLI `d4680c37a2ae` and library `8d003f99a820` matched
+the 7,581-file input manifest `722f2f66a5c4`. The four stages passed
+10,354 tests including repeats with no failures or leaks (log
+`6aa8e3ef0760`). Seven optional OCR replays and five opt-in Lite throughput
+benchmarks skipped. All 401 checks passed, including retained reads on
+Raft, QuePaxa and hot standby. The current 403-check gate rejected this
+log for exactly the two missing capacity checks.
+
+The [activation checks](../../zig/ENCRYPTION.md#verify-statement-proof-paging)
+used 4,096 ranges on each consensus backend. Each used 64 pages. The
+largest page on the wire was 462,083 bytes and final activation used
+1,278,074 bytes. Raft and QuePaxa reopened at index 75 after checkpoint
+66. This is component evidence. The packaged drills require their own
+matching CLI and component log.
 
 ### Live released-library checks
 
