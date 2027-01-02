@@ -1735,45 +1735,6 @@ typedef struct {
     uint64_t hits;
 } antfly_metal_retained_pool;
 
-// How a greedy step scores a Q6_K vocabulary head. Both are exact.
-typedef enum {
-    // ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN decides; unset, every row.
-    ANTFLY_METAL_Q6_SCREEN_UNRESOLVED = 0,
-    // Every row scored from the checkpoint's blocks.
-    ANTFLY_METAL_Q6_SCREEN_OFF,
-    // Rows screened by a Q4_0 copy of the head (0.69 of its size, 216 MB for
-    // E2B and 360 for E4B), built at the first greedy step, then the rows
-    // that can still win rescored. Forced by
-    // ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN=q4.
-    ANTFLY_METAL_Q6_SCREEN_Q4_PROXY,
-    // The environment decides; unset, the Q4_0 proxy, except while a
-    // long-prompt request holds the screen (no copy is built then, and a
-    // built one is released). The default of the models that declare it.
-    ANTFLY_METAL_Q6_SCREEN_Q4_PROXY_DEFAULT,
-} antfly_metal_q6_screen_mode;
-
-typedef struct {
-    id<MTLComputePipelineState> pack, seed, refine, survivors;
-    id<MTLBuffer> source, proxy, bounds, limits, survivor_counts;
-    antfly_metal_q6_screen_mode mode;
-    // Long-prompt requests in flight (`antfly_metal_decode_runtime_hold_q6_head_screen`).
-    uint32_t holds;
-    uint64_t traced_tokens;
-    bool trace, trace_print;
-    id<MTLCommandBuffer> preparation;
-    size_t source_offset, slot;
-    uint64_t generation;
-} antfly_metal_q6_screen;
-
-// Drops the derived buffers. Frames that read them hold their own references.
-static void antfly_metal_q6_screen_release(antfly_metal_q6_screen *screen) {
-    screen->source = nil;
-    screen->proxy = nil;
-    screen->bounds = nil;
-    screen->limits = nil;
-    screen->preparation = nil;
-}
-
 // Spans that fit one inline `setBytes` argument (2 KiB with the count).
 #define ANTFLY_METAL_PREFILL_VISIBLE_SPAN_CAPACITY 255u
 
@@ -2191,7 +2152,6 @@ typedef struct antfly_metal_decode_runtime {
     uint8_t q4_0_pair_activation_mmv_variant_override;
     uint8_t q4_0_pair_activation_mm_variant_override;
     BOOL apple_simdgroup_device;
-    antfly_metal_q6_screen q6_screen;
     BOOL tiled_projection_initialized;
     id<MTLComputePipelineState> tiled_input_pack, tiled_projection;
     id<MTLBuffer> tiled_input;
@@ -19352,124 +19312,6 @@ static NSString *antfly_metal_shader_source(void) {
            "    for (uint i = ix; i < nb; i += 2u) { device const float *y = yy + i * 256u + y_offset; for (ushort l = 0; l < 4u; ++l) { yl[4u * l + 0u] = y[l]; yl[4u * l + 1u] = y[l + 32u]; yl[4u * l + 2u] = y[l + 64u]; yl[4u * l + 3u] = y[l + 96u]; } device const uchar *q1 = x0 + i * 210u + q_offset_l; device const uchar *q2 = q1 + 32u; device const uchar *qh = x0 + i * 210u + 128u + q_offset_h; device const char *sc = reinterpret_cast<device const char *>(x0 + i * 210u + 192u) + is; device const uchar *dp = x0 + i * 210u + 208u; for (uint row = 0; row < row_limit; ++row) { float4 sums = {0.0f, 0.0f, 0.0f, 0.0f}; for (ushort l = 0; l < 4u; ++l) { sums[0] += yl[4u * l + 0u] * float(char((q1[l] & 0x0Fu) | ((qh[l] & 0x03u) << 4)) - 32); sums[1] += yl[4u * l + 1u] * float(char((q2[l] & 0x0Fu) | ((qh[l] & 0x0Cu) << 2)) - 32); sums[2] += yl[4u * l + 2u] * float(char((q1[l] >> 4) | (qh[l] & 0x30u)) - 32); sums[3] += yl[4u * l + 3u] * float(char((q2[l] >> 4) | ((qh[l] & 0xC0u) >> 2)) - 32); } ushort d_bits = (ushort(dp[1]) << 8) | ushort(dp[0]); float d = float(as_type<half>(d_bits)); sumf[row] += d * (sums[0] * float(sc[0]) + sums[1] * float(sc[2]) + sums[2] * float(sc[4]) + sums[3] * float(sc[6])); q1 += row_bytes; q2 += row_bytes; qh += row_bytes; sc += row_bytes; dp += row_bytes; } }\n"
            "    for (uint row = 0; row < row_limit; ++row) { float total = simd_sum(sumf[row]); if (lane == 0u) output[r * p.out_dim + first_row + row] = total; }\n"
            "}\n"
-           "// Copyright 2026 Antfly, Inc.\n"
-           "// SPDX-License-Identifier: Apache-2.0\n"
-           "//\n"
-           "// Licensed under the Apache License, Version 2.0 (the \"License\");\n"
-           "// you may not use this file except in compliance with the License.\n"
-           "// You may obtain a copy of the License at\n"
-           "//\n"
-           "//     http://www.apache.org/licenses/LICENSE-2.0\n"
-           "//\n"
-           "// Unless required by applicable law or agreed to in writing, software\n"
-           "// distributed under the License is distributed on an \"AS IS\" BASIS,\n"
-           "// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n"
-           "// See the License for the specific language governing permissions and\n"
-           "// limitations under the License.\n"
-           "\n"
-           "// Each SIMD group converts one immutable Q6_K row to Q4_0 and measures\n"
-           "// the residual against the *stored* half scale. Only greedy selection uses it.\n"
-           "kernel void antfly_q6_k_prepare_q4_bounds(\n"
-           "    device const uchar *weights [[buffer(0)]], device uchar *proxy [[buffer(1)]],\n"
-           "    device float2 *bounds [[buffer(2)]], constant uint &blocks [[buffer(3)]],\n"
-           "    ushort lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
-           "    const uint groups = blocks * 8u;\n"
-           "    float2 energy = 0.0f;\n"
-           "    for (uint g = lane; g < groups; g += 32u) {\n"
-           "        device const uchar *block = weights + (row * blocks + g / 8u) * 210u;\n"
-           "        const float scale = float(*reinterpret_cast<device const half *>(block + 208u));\n"
-           "        const uint section = (g / 4u) % 2u, quarter = g % 4u;\n"
-           "        float values[32], extreme = 0.0f;\n"
-           "        for (uint j = 0u; j < 32u; ++j) {\n"
-           "            const uint low = block[section * 64u + (quarter % 2u) * 32u + j];\n"
-           "            const uint high = block[128u + section * 32u + j];\n"
-           "            const uint q = ((low >> (quarter >= 2u ? 4u : 0u)) & 15u) | (((high >> (2u * quarter)) & 3u) << 4u);\n"
-           "            const int subscale = reinterpret_cast<device const char *>(block)[192u + 2u * (g % 8u) + j / 16u];\n"
-           "            values[j] = float(int(q) - 32) * float(subscale) * scale;\n"
-           "            if (abs(values[j]) > abs(extreme)) extreme = values[j];\n"
-           "        }\n"
-           "        device uchar *dst = proxy + (row * groups + g) * 18u;\n"
-           "        const half candidate_scale = half(-extreme * 0.125f);\n"
-           "        const half packed_scale = isfinite(candidate_scale) ? candidate_scale : half(0);\n"
-           "        *reinterpret_cast<device half *>(dst) = packed_scale;\n"
-           "        const float d = float(packed_scale);\n"
-           "        const float inv = isfinite(d) && d != 0.0f ? 1.0f / d : 0.0f;\n"
-           "        for (uint j = 0u; j < 16u; ++j) {\n"
-           "            uchar packed = 0;\n"
-           "            for (uint h = 0u; h < 2u; ++h) {\n"
-           "                const float v = values[j + 16u * h];\n"
-           "                const int q = isfinite(v) ? clamp(int(rint(v * inv)), -8, 7) : 0;\n"
-           "                packed |= uchar(uint(q + 8) << (4u * h));\n"
-           "                const float residual = v - float(q) * d;\n"
-           "                // Also cover cancellation in Q4_0's unsigned-nibble dot product.\n"
-           "                const float envelope = max(abs(v), 16.0f * abs(d));\n"
-           "                energy += float2(residual * residual, envelope * envelope);\n"
-           "            }\n"
-           "            dst[2u + j] = packed;\n"
-           "        }\n"
-           "    }\n"
-           "    energy = simd_sum(energy);\n"
-           "    if (lane == 0u) bounds[row] = sqrt(energy);\n"
-           "}\n"
-           "\n"
-           "kernel void antfly_q6_k_argmax_seed(\n"
-           "    device const float *x [[buffer(0)]], device const uchar *weights [[buffer(1)]],\n"
-           "    device const uint *winner [[buffer(2)]], device float *limits [[buffer(3)]],\n"
-           "    constant antfly_metal_linear_params &p [[buffer(4)]], device const int *suppressed [[buffer(5)]],\n"
-           "    constant uint &count [[buffer(6)]], ushort lane [[thread_index_in_simdgroup]]) {\n"
-           "    const uint id = winner[0];\n"
-           "    float ss = 0.0f;\n"
-           "    for (uint j = lane; j < p.in_dim; j += 32u) ss += x[j] * x[j];\n"
-           "    ss = simd_sum(ss);\n"
-           "    if (lane == 0u) limits[1] = sqrt(ss);\n"
-           "    if (id >= p.out_dim) {\n"
-           "        if (lane == 0u) limits[0] = -INFINITY;\n"
-           "        return;\n"
-           "    }\n"
-           "    for (uint i = 0u; i < count; ++i) {\n"
-           "        if (id == uint(suppressed[i])) {\n"
-           "            if (lane == 0u) limits[0] = -INFINITY;\n"
-           "            return;\n"
-           "        }\n"
-           "    }\n"
-           "    antfly_q6_k_scalar_even_impl<1u, 0u, 1u>(x, weights + id * p.row_blocks * 210u, limits, p, nullptr, lane, 0, uint3(0));\n"
-           "}\n"
-           "\n"
-           "kernel void antfly_q6_k_argmax_refine(\n"
-           "    device const float *x [[buffer(0)]], device const uchar *weights [[buffer(1)]],\n"
-           "    device float *scores [[buffer(2)]], device const float2 *bounds [[buffer(3)]],\n"
-           "    device const float *limits [[buffer(4)]], constant antfly_metal_linear_params &p [[buffer(5)]],\n"
-           "    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]],\n"
-           "    uint group [[threadgroup_position_in_grid]]) {\n"
-           "    const uint base = (group * 4u + uint(sg)) * 32u, id = base + lane;\n"
-           "    const float2 b = bounds[id];\n"
-           "    // Cauchy-Schwarz bounds the omitted dot. At width <= 2560, 0.002\n"
-           "    // exceeds the accumulated F32 error of both dots and both norm trees.\n"
-           "    // The absolute allowance covers underflow. Keep ties and unordered bounds.\n"
-           "    const float upper = scores[id] + limits[1] * (b.x + 0.002f * (b.x + b.y)) + 0.001f;\n"
-           "    const bool keep = !(upper < limits[0]);\n"
-           "    if (!keep) scores[id] = -INFINITY;\n"
-           "    uint survivors = simd_or(keep ? (1u << lane) : 0u);\n"
-           "    while (survivors != 0u) {\n"
-           "        const uint row = base + ctz(survivors);\n"
-           "        antfly_q6_k_scalar_even_impl<1u, 0u, 1u>(x, weights + row * p.row_blocks * 210u, scores + row, p, nullptr, lane, 0, uint3(0));\n"
-           "        survivors &= survivors - 1u;\n"
-           "    }\n"
-           "}\n"
-           "\n"
-           "// Counts the rows the refine step kept for exact scores into the token's\n"
-           "// slot. Dispatched only when counting is on (ANTFLY_METAL_TRACE_Q6_SCREEN=1\n"
-           "// or a test).\n"
-           "kernel void antfly_q6_k_argmax_survivors(\n"
-           "    device const float *scores [[buffer(0)]], device atomic_uint *counts [[buffer(1)]],\n"
-           "    constant uint2 &slot_rows [[buffer(3)]],\n"
-           "    ushort lane [[thread_index_in_simdgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
-           "    const uint id = group * 32u + lane;\n"
-           "    const bool kept = id < slot_rows.y && scores[id] != -INFINITY;\n"
-           "    const uint n = popcount(simd_or(kept ? (1u << lane) : 0u));\n"
-           "    if (lane == 0u && n != 0u) atomic_fetch_add_explicit(&counts[slot_rows.x], n, memory_order_relaxed);\n"
-           "}\n"
-           "\n"
            ANTFLY_MSL_ABI_QUANT_REDUCE(antfly_q6_k_linear_1x_reduce) "\n"
            "    // Full vocabulary tiles have no partial row. Fix the block count so the compiler\n"
            "    // can unroll the K loop without changing the order of the lane accumulations.\n"
@@ -32240,8 +32082,6 @@ static void antfly_metal_decode_runtime_set_quant_linear_descriptor(
     size_t in_dim
 ) {
     if (runtime == NULL || slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || values_per_block == 0) return;
-    // Rebinding a prepared slot also retires its derived weight buffers.
-    if (runtime->q6_screen.source != nil && runtime->q6_screen.slot == slot) antfly_metal_q6_screen_release(&runtime->q6_screen);
     runtime->quant_linear_formats[slot] = format;
     runtime->quant_linear_values_per_block[slot] = values_per_block;
     runtime->quant_linear_bytes_per_block[slot] = bytes_per_block;
@@ -32252,7 +32092,6 @@ static void antfly_metal_decode_runtime_set_quant_linear_descriptor(
 static void antfly_metal_decode_runtime_clear_quant_linear_descriptor(antfly_metal_decode_runtime *runtime, size_t slot) {
     antfly_metal_decode_runtime_set_quant_linear_descriptor(runtime, slot, ANTFLY_METAL_QUANT_FORMAT_UNSUPPORTED, 1u, 0u, 0u);
     if (runtime == NULL || slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return;
-    if (runtime->q6_screen.source != nil && runtime->q6_screen.slot == slot) antfly_metal_q6_screen_release(&runtime->q6_screen);
     antfly_metal_decode_runtime_invalidate_q8_qkv_pack_slot(runtime, slot);
     antfly_metal_binding_generation_advance(runtime,1,slot);
     runtime->quant_linear_weight_buffers[slot] = nil;
@@ -43474,12 +43313,6 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
             runtime->dual_rms_residual_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_rms_residual_rms_f32_256");
             runtime->dual_rms_residual_simd4_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_rms_residual_rms_simd4_f32");
             runtime->q4_0_pair_mmv_nr2_nsg4_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_q4_0_pair_mmv_nr2_nsg4");
-            runtime->q6_screen.pack = antfly_metal_make_pipeline(device, precise_library, @"antfly_q6_k_prepare_q4_bounds");
-            runtime->q6_screen.seed = antfly_metal_make_pipeline(device, precise_library, @"antfly_q6_k_argmax_seed");
-            runtime->q6_screen.refine = antfly_metal_make_pipeline(device, precise_library, @"antfly_q6_k_argmax_refine");
-            runtime->q6_screen.survivors = antfly_metal_make_pipeline(device, precise_library, @"antfly_q6_k_argmax_survivors");
-            runtime->q6_screen.trace_print = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_TRACE_Q6_SCREEN"));
-            runtime->q6_screen.trace = runtime->q6_screen.trace_print;
             runtime->head_rms_rope_split_f32_sg32_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_head_rms_rope_split_f32_sg32");
             runtime->qkv_head_rms_rope_f32_sg32_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_qkv_head_rms_rope_f32_sg32");
             runtime->rms_norm_add_device_scale_simd4_pipeline = antfly_metal_make_pipeline(device, library, @"antfly_apply_rms_norm_add_device_scale_simd4");
@@ -44131,7 +43964,6 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->rms_norm_add_device_scale_simd4_pipeline = nil;
     runtime->qkv_heads_f16_pages = nil;
     runtime->qkv_heads_f16_pages_attempted = false;
-    runtime->q6_screen = (antfly_metal_q6_screen){};
     runtime->tiled_input = nil;
     runtime->tiled_input_pack = nil;
     runtime->tiled_projection = nil;
@@ -51277,262 +51109,6 @@ static int antfly_metal_encode_argmax_logits_suppress_on_encoder(
     int failure_code
 ) {
     return antfly_metal_encode_argmax_logits_suppress_on_encoder_at(runtime, encoder, logits_buffer, logits_offset, out_dim, suppress_buffer, suppress_count, 0, 0, failure_code);
-}
-
-// ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN=q4 or =off forces that screen;
-// anything else leaves the runtime's configured default.
-static antfly_metal_q6_screen_mode antfly_metal_q6_screen_mode_from_env(void) {
-    const char *setting = getenv("ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN");
-    if (setting == NULL) return ANTFLY_METAL_Q6_SCREEN_UNRESOLVED;
-    if (strcmp(setting, "q4") == 0) return ANTFLY_METAL_Q6_SCREEN_Q4_PROXY;
-    if (strcmp(setting, "off") == 0) return ANTFLY_METAL_Q6_SCREEN_OFF;
-    return ANTFLY_METAL_Q6_SCREEN_UNRESOLVED;
-}
-
-static bool antfly_metal_q6_screen_uses_proxy(const antfly_metal_q6_screen *screen) {
-    switch (screen->mode) {
-        case ANTFLY_METAL_Q6_SCREEN_OFF: return false;
-        case ANTFLY_METAL_Q6_SCREEN_Q4_PROXY: return true;
-        default: break;
-    }
-    const antfly_metal_q6_screen_mode forced = antfly_metal_q6_screen_mode_from_env();
-    if (forced != ANTFLY_METAL_Q6_SCREEN_UNRESOLVED) return forced == ANTFLY_METAL_Q6_SCREEN_Q4_PROXY;
-    return screen->mode == ANTFLY_METAL_Q6_SCREEN_Q4_PROXY_DEFAULT && screen->holds == 0;
-}
-
-// 0 follows the environment (unset: off); 1 off, 2 the Q4_0 proxy, both
-// regardless of the environment; 3 follows the environment (unset: the
-// proxy outside long-prompt holds). Takes effect at the next greedy step.
-int antfly_metal_configure_q6_head_screen(antfly_metal_decode_runtime *runtime, int mode) {
-    if (runtime == NULL || mode < 0 || mode > 3) return -1;
-    runtime->q6_screen.mode = (antfly_metal_q6_screen_mode)mode;
-    return 0;
-}
-
-// A request whose prompt reaches the long-prompt threshold holds the screen
-// from before its prefill to its end: the default mode builds no proxy while
-// any hold is open, and the first hold releases a built one, so the copy is
-// never resident beside a long request's cache and prefill workspace. A
-// forced mode is unaffected. Returns the open holds after the call.
-int antfly_metal_decode_runtime_hold_q6_head_screen(antfly_metal_decode_runtime *runtime, int hold) {
-    if (runtime == NULL) return -1;
-    antfly_metal_q6_screen *screen = &runtime->q6_screen;
-    if (hold) {
-        if (screen->holds == UINT32_MAX) return -1;
-        if (screen->holds++ == 0 && !antfly_metal_q6_screen_uses_proxy(screen)) antfly_metal_q6_screen_release(screen);
-    } else {
-        if (screen->holds == 0) return -1;
-        --screen->holds;
-    }
-    return (int)screen->holds;
-}
-
-// Whether a greedy step over a Q6_K head of this shape is screened (the
-// head-screen policy allows the proxy and the kernels serve the shape), or
-// scores every row.
-bool antfly_metal_greedy_q6_screen_applies(antfly_metal_decode_runtime *runtime, size_t width, size_t vocab) {
-    if (runtime == NULL) return false;
-    const antfly_metal_q6_screen *screen = &runtime->q6_screen;
-    return antfly_metal_q6_screen_uses_proxy(screen) &&
-        (width == 1536 || width == 2560) && vocab == 262144 &&
-        runtime->q6_k_reduce_pipeline != nil && runtime->q4_0_reduce_nr4_nsg4_pipeline != nil &&
-        screen->pack != nil && screen->seed != nil && screen->refine != nil &&
-        !antfly_metal_concurrent_planned_dispatch_enabled(runtime);
-}
-
-static int antfly_metal_encode_greedy_q6_projection(
-    antfly_metal_decode_runtime *runtime, id<MTLCommandBuffer> command_buffer,
-    id<MTLComputeCommandEncoder> encoder, const antfly_metal_quant_matmul_descriptor *descriptor,
-    id<MTLBuffer> suppressed, size_t suppress_count
-) {
-    const size_t width = descriptor->in_dim, vocab = descriptor->out_dim;
-    antfly_metal_q6_screen *screen = &runtime->q6_screen;
-    id<MTLBuffer> proxy = screen->proxy;
-    id<MTLBuffer> bounds = screen->bounds;
-    id<MTLBuffer> limits = screen->limits;
-    if (descriptor->format != ANTFLY_METAL_QUANT_FORMAT_Q6_K || descriptor->rows != 1 ||
-        suppress_count > UINT32_MAX || !antfly_metal_greedy_q6_screen_applies(runtime, width, vocab))
-        goto exhaustive;
-
-    const size_t blocks = width / 256, source_bytes = vocab * blocks * 210;
-    if (descriptor->weight_offset % 2 != 0 || descriptor->weight_offset > descriptor->weight_buffer.length ||
-        source_bytes > descriptor->weight_buffer.length - descriptor->weight_offset) goto exhaustive;
-    const uint64_t generation = antfly_metal_prepared_binding_generation(runtime, 1, descriptor->slot);
-    bool prepare = screen->source != descriptor->weight_buffer || screen->source_offset != descriptor->weight_offset ||
-        screen->slot != descriptor->slot || screen->generation != generation;
-    if (screen->preparation != nil && screen->preparation != command_buffer) {
-        switch (screen->preparation.status) {
-            case MTLCommandBufferStatusCompleted:
-                screen->preparation = nil;
-                break;
-            case MTLCommandBufferStatusNotEnqueued:
-            case MTLCommandBufferStatusError:
-                // The previous frame was cancelled or failed before publishing its weights.
-                prepare = true;
-                break;
-            default:
-                goto exhaustive;
-        }
-    }
-    const size_t packed_bytes = vocab * blocks * 8 * 18;
-    if (proxy.length < packed_bytes) {
-        const uint64_t working_set = runtime->device.recommendedMaxWorkingSetSize;
-        const size_t allocation = packed_bytes + (bounds == nil ? vocab * 2 * sizeof(float) : 0) +
-            (limits == nil ? 2 * sizeof(float) : 0);
-        if (working_set == 0 || runtime->device.currentAllocatedSize + allocation > working_set)
-            goto exhaustive;
-        proxy = antfly_observe_metal_buffer([runtime->device newBufferWithLength:packed_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        prepare = true;
-    }
-    if (bounds == nil)
-        bounds = antfly_observe_metal_buffer([runtime->device newBufferWithLength:vocab * 2 * sizeof(float) options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-    if (limits == nil)
-        limits = antfly_observe_metal_buffer([runtime->device newBufferWithLength:2 * sizeof(float) options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-    if (proxy == nil || bounds == nil || limits == nil) goto exhaustive;
-    if (!command_buffer.retainedReferences &&
-        (antfly_metal_decode_runtime_retain_frame_resource(runtime, proxy) != 0 ||
-         antfly_metal_decode_runtime_retain_frame_resource(runtime, bounds) != 0 ||
-         antfly_metal_decode_runtime_retain_frame_resource(runtime, limits) != 0)) goto exhaustive;
-    if (antfly_metal_prepare_quant_matmul_accesses(runtime, descriptor, descriptor->failure_code) != 0)
-        return descriptor->failure_code;
-    if (prepare) {
-        uint32_t block_count = (uint32_t)blocks;
-        antfly_metal_set_compute_pipeline(encoder, screen->pack);
-        antfly_metal_bind_three_buffers(encoder, descriptor->weight_buffer, descriptor->weight_offset,
-            proxy, 0, bounds, 0, &block_count, sizeof(block_count));
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(vocab, 1, 1), MTLSizeMake(32, 1, 1));
-        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        screen->preparation = command_buffer;
-        screen->source = descriptor->weight_buffer;
-        screen->source_offset = descriptor->weight_offset;
-        screen->slot = descriptor->slot;
-        screen->generation = generation;
-        screen->proxy = proxy;
-        screen->bounds = bounds;
-        screen->limits = limits;
-    }
-
-    antfly_metal_linear_params params = { .rows = 1, .in_dim = (uint32_t)width, .out_dim = (uint32_t)vocab, .row_blocks = (uint32_t)(width / 32) };
-    antfly_metal_set_compute_pipeline(encoder, runtime->q4_0_reduce_nr4_nsg4_pipeline);
-    antfly_metal_bind_three_buffers(encoder, descriptor->input_buffer, descriptor->input_offset, screen->proxy, 0,
-        descriptor->output_buffer, descriptor->output_offset, &params, sizeof(params));
-    [encoder setThreadgroupMemoryLength:128 * sizeof(float) atIndex:0];
-    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(vocab / 16, 1, 1), MTLSizeMake(128, 1, 1));
-    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    const int rc = antfly_metal_encode_argmax_logits_suppress_on_encoder(runtime, encoder, descriptor->output_buffer,
-        descriptor->output_offset, vocab, suppressed, suppress_count, descriptor->failure_code);
-    if (rc != 0) return rc;
-    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    params.row_blocks = (uint32_t)blocks;
-    const uint32_t count = (uint32_t)suppress_count;
-    antfly_metal_set_compute_pipeline(encoder, screen->seed);
-    antfly_metal_bind_four_buffers(encoder, descriptor->input_buffer, descriptor->input_offset, descriptor->weight_buffer,
-        descriptor->weight_offset, runtime->token_buffer, 0, screen->limits, 0, &params, sizeof(params));
-    [encoder setBuffer:suppressed != nil ? suppressed : runtime->token_buffer offset:0 atIndex:5];
-    [encoder setBytes:&count length:sizeof(count) atIndex:6];
-    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1));
-    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-    antfly_metal_set_compute_pipeline(encoder, screen->refine);
-    antfly_metal_bind_five_buffers(encoder, descriptor->input_buffer, descriptor->input_offset, descriptor->weight_buffer,
-        descriptor->weight_offset, descriptor->output_buffer, descriptor->output_offset, screen->bounds, 0,
-        screen->limits, 0, &params, sizeof(params));
-    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(vocab / 128, 1, 1), MTLSizeMake(128, 1, 1));
-    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    // ANTFLY_METAL_TRACE_Q6_SCREEN=1 counts the rows each token rescored.
-    // A token's count is read eight tokens later, when its frame is done.
-    if (screen->trace && screen->survivors != nil) {
-        enum { slots = 4096, lag = 8 };
-        if (screen->survivor_counts == nil)
-            screen->survivor_counts = [runtime->device newBufferWithLength:slots * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        if (screen->survivor_counts != nil) {
-            uint32_t *counts = screen->survivor_counts.contents;
-            const uint64_t token = screen->traced_tokens++;
-            if (screen->trace_print && token >= lag) fprintf(stderr, "metal_q6_screen: survivors=%u\n", counts[(token - lag) % slots]);
-            const uint32_t slot_rows[2] = { (uint32_t)(token % slots), (uint32_t)vocab };
-            counts[slot_rows[0]] = 0;
-            antfly_metal_set_compute_pipeline(encoder, screen->survivors);
-            antfly_metal_bind_three_buffers(encoder, descriptor->output_buffer, descriptor->output_offset,
-                screen->survivor_counts, 0, screen->survivor_counts, 0, slot_rows, sizeof(slot_rows));
-            antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(vocab / 32, 1, 1), MTLSizeMake(32, 1, 1));
-        }
-    }
-    antfly_metal_workload_profile_record_quant_matmul(runtime, descriptor,
-        ANTFLY_METAL_QUANT_MATMUL_DISPATCH_MMV, ANTFLY_METAL_WORKLOAD_IMPLEMENTATION_BUNDLED);
-    return 0;
-
-exhaustive:
-    return antfly_metal_encode_quant_matmul_descriptor_on_encoder(runtime, encoder, descriptor);
-}
-
-// One row through a prepared Q6_K linear slot as scores a greedy argmax
-// reads: the screen above where the runtime's head-screen policy allows it
-// (rows it proves cannot win hold -INFINITY), every row exact otherwise.
-// Encodes on the active planned encoder (a plan frame) or its own command
-// buffer. Only an argmax of `output` is defined; -20 for a slot that is not
-// Q6_K, which callers treat as a decline.
-int antfly_metal_decode_runtime_greedy_quant_linear_scores_device(
-    antfly_metal_decode_runtime *runtime,
-    void *input_handle,
-    size_t input_offset,
-    size_t linear_slot,
-    size_t in_dim,
-    size_t out_dim,
-    const int32_t *suppress_token_ids,
-    size_t suppress_count,
-    void *output_handle,
-    size_t output_offset
-) {
-    if (runtime == NULL || input_handle == NULL || output_handle == NULL) return -1;
-    if (in_dim == 0 || out_dim == 0 || in_dim > UINT32_MAX || out_dim > UINT32_MAX || suppress_count > UINT32_MAX) return -2;
-    if (suppress_count > 0 && suppress_token_ids == NULL) return -3;
-    if (linear_slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return -4;
-    antfly_metal_quant_linear_slot_view linear_view;
-    if (antfly_metal_decode_runtime_require_quant_linear_slot(runtime, ANTFLY_METAL_QUANT_FORMAT_Q6_K, linear_slot, in_dim, out_dim, &linear_view) != 0) return -20;
-    @autoreleasepool {
-        id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
-        id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
-        if (!antfly_metal_buffer_range_valid(input_buffer, input_offset, in_dim * sizeof(float))) return -5;
-        if (!antfly_metal_buffer_range_valid(output_buffer, output_offset, out_dim * sizeof(float))) return -6;
-        id<MTLBuffer> suppress_buffer = nil;
-        if (suppress_count > 0) {
-            suppress_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:suppress_token_ids length:suppress_count * sizeof(int32_t) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-            if (suppress_buffer == nil) return -7;
-            if (runtime->active_frame_cb != nil && antfly_metal_decode_runtime_retain_frame_resource(runtime, suppress_buffer) != 0) return -7;
-        }
-        const bool planned = runtime->active_frame_cb != nil && runtime->active_planned_compute_encoder != nil;
-        bool frame_owned = true;
-        id<MTLCommandBuffer> command_buffer = planned ? runtime->active_frame_cb : antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
-        if (command_buffer == nil) return -8;
-        id<MTLComputeCommandEncoder> encoder = planned ? runtime->active_planned_compute_encoder : antfly_metal_tracked_compute_command_encoder(command_buffer);
-        if (encoder == nil) return -8;
-        const antfly_metal_quant_matmul_descriptor descriptor = {
-            .slot = linear_slot,
-            .format = ANTFLY_METAL_QUANT_FORMAT_Q6_K,
-            .activation_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
-            .epilogue = ANTFLY_METAL_QUANT_MATMUL_EPILOGUE_NONE,
-            .fallback_pipeline = linear_view.pipeline,
-            .input_buffer = input_buffer,
-            .input_offset = input_offset,
-            .weight_buffer = linear_view.weight_buffer,
-            .weight_offset = linear_view.weight_offset,
-            .output_buffer = output_buffer,
-            .output_offset = output_offset,
-            .rows = 1,
-            .in_dim = in_dim,
-            .out_dim = out_dim,
-            .values_per_block = linear_view.values_per_block,
-            .bytes_per_block = linear_view.bytes_per_block,
-            .q8_family = ANTFLY_METAL_Q8_0_LINEAR_FAMILY_TAIL,
-            .q4_0_mmv_workload = ANTFLY_METAL_Q4_0_MMV_WORKLOAD_TAIL,
-            .failure_code = -9,
-        };
-        const int rc = antfly_metal_encode_greedy_q6_projection(runtime, command_buffer, encoder, &descriptor, suppress_buffer, suppress_count);
-        if (planned) return rc;
-        [encoder endEncoding];
-        if (rc != 0) return rc;
-        return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -10);
-    }
 }
 
 // The lossy Q4_K head nominates eight tokens, then the checkpoint Q6_K head
@@ -63069,7 +62645,7 @@ int antfly_metal_decode_runtime_encode_rms_norm_quantized_linear_argmax_device(
                             .planned_dispatch = op.quant_dispatch,
                             .failure_code = -15,
                         };
-                        rc = antfly_metal_encode_greedy_q6_projection(runtime, command_buffer, tail_encoder, &descriptor, suppress_buffer, suppress_count);
+                        rc = antfly_metal_encode_quant_matmul_descriptor_on_encoder(runtime, tail_encoder, &descriptor);
                         break;
 	                    }
 	                    case ANTFLY_METAL_PLAN_OP_DECODE_TAIL_ARGMAX:
@@ -63125,7 +62701,7 @@ int antfly_metal_decode_runtime_encode_rms_norm_quantized_linear_argmax_device(
             .q4_0_mmv_workload = ANTFLY_METAL_Q4_0_MMV_WORKLOAD_TAIL,
             .failure_code = -15,
         };
-        const int linear_rc = antfly_metal_encode_greedy_q6_projection(runtime, command_buffer, argmax_encoder, &descriptor, suppress_buffer, suppress_count);
+        const int linear_rc = antfly_metal_encode_quant_matmul_descriptor_on_encoder(runtime, argmax_encoder, &descriptor);
         if (linear_rc != 0) {
             [argmax_encoder endEncoding];
             return linear_rc;
@@ -85932,25 +85508,6 @@ int antfly_metal_workspace_frame_staging_capture(antfly_metal_decode_runtime *ru
     *required = geometry.capacity_bytes;
     return antfly_metal_capture_workspace_role(runtime, runtime->frame_host_staging_buffers[index],
         runtime->frame_host_staging_capacities[index], *required, 1, role);
-}
-
-// What the greedy head derived from its Q6_K table, and how many rows the
-// last counted token rescored exactly. Counting is off until `count_rows` is
-// passed once (or ANTFLY_METAL_TRACE_Q6_SCREEN=1); the count is valid once
-// that token's frame has completed.
-int antfly_metal_decode_runtime_greedy_head_screen(
-    antfly_metal_decode_runtime *runtime, int count_rows, size_t *proxy_bytes, size_t *bound_bytes, uint32_t *rescored_rows
-) {
-    if (runtime == NULL) return -1;
-    antfly_metal_q6_screen *screen = &runtime->q6_screen;
-    if (count_rows) screen->trace = true;
-    if (proxy_bytes != NULL) *proxy_bytes = screen->proxy.length;
-    if (bound_bytes != NULL) *bound_bytes = screen->bounds.length + screen->limits.length;
-    if (rescored_rows != NULL) {
-        const uint32_t *counts = screen->survivor_counts.contents;
-        *rescored_rows = counts != NULL && screen->traced_tokens != 0 ? counts[(screen->traced_tokens - 1) % 4096] : UINT32_MAX;
-    }
-    return 0;
 }
 
 size_t antfly_metal_decode_runtime_embedding_workspace_bytes(antfly_metal_decode_runtime *runtime) {
