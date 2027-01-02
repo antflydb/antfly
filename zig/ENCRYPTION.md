@@ -15279,10 +15279,26 @@ PYTHONPATH=scripts py/packages/embedded/.venv/bin/python -m recovery.local_trans
 ```
 
 The runner checks the exact 28-case inventory, including interrupted
-rewrap, staged restart, rotation and post-restart backups. The receipt
-pins the released fixture, CLI, library, Python source and upgrade tests.
-The Python binding comes from the worktree. Qualify published packages
+rewrap, staged restart, rotation and post-restart backups. It also checks
+that the current directory writer can update released documents and SQL
+rows before creating a portable encrypted image. The receipt pins the
+released fixture, CLI, library, Python source and upgrade tests. The
+Python binding comes from the worktree. Qualify published packages
 separately.
+
+On macOS arm64, also run the live writer test with
+`ANTFLY_EMBEDDED_V0312_LIBRARY` pointing to the published v0.3.12
+`libantfly.dylib`. Keep its companion library beside it. This optional
+test checks the released binary digest, exercises a graph replacement
+and verifies the new writer's fence before and after publication.
+
+```sh
+cd py/packages/embedded
+PYTHONPATH=src ANTFLY_LITE_REQUIRE_LIBRARY=1 \
+  ANTFLY_EMBEDDED_V0312_LIBRARY="${ANTFLY_EMBEDDED_V0312_LIBRARY:?}" \
+  ANTFLY_LIBRARY="${ANTFLY_LIBRARY:?}" .venv/bin/python -m pytest -q \
+  tests/test_graph_edge_readiness.py::test_v0312_directory_graph_encrypted_upgrade
+```
 
 #### Local encrypted replica recovery
 
@@ -18265,12 +18281,25 @@ the writer keeps the original binding if the authenticated schema
 normalizes to the proposed schema. A changed schema cannot reuse it.
 
 **Upgrades from released plaintext stores.** Quiesce the source and
-retain a rollback copy before opening it with a new writer. For a v0.3.12
-directory, use the read-only export below before any new writes. Mixing
-old and current document revision records in one image prevents migration.
-The importer preserves the old revision counters without inventing content
-proofs. It checks the original schema digest before comparing the decoded
-schema with the current SQL plan.
+retain a rollback copy before opening it with a new writer. For v0.3.12
+embedded directories, prefer a read-only export to a fresh encrypted
+owner. Opening the source with the current writer upgrades its metadata
+in place. It does **not** encrypt the source.
+
+The first writable open takes exclusive ownership and converts document
+counters, including tombstones, in batches of at most 256. Each batch
+commits its progress with the new records and removal of the released
+records. The first batch raises the minimum reader version to 35, including
+the rollback state of any pending graph replacement. An interrupted
+conversion must be reopened by the current writer. Read-only opens refuse
+the partial state. To roll back, restore the untouched copy.
+
+The writer preserves document identities and revision counts. It discards
+obsolete content proofs, resets backfill progress and verifies the original
+schema binding before updating the relational constraint catalog. A
+directory that mixes old and current counters without valid progress is
+rejected. Use the rollback copy in that case. Importers also reject mixed
+archive images.
 
 For a v0.3.12 Lite file (format 7), use that release’s embedded SDK and
 native library to open the file and call `db.backup_to_file(path)` with a

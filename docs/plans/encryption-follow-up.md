@@ -35,6 +35,48 @@ one candidate passed the entire release contract.
 
 Each result below identifies its scope and the build or inputs used.
 
+### Released directory writer admission
+
+The v0.3.12 macOS arm64 library `f08d60b9c5b6` wrote a graph while a
+second owner attempted to open the same directory. The second open
+correctly returned `GenerationTransitionActive`. After the writer closed,
+library `780acd1600d6` could back up the directory until it replaced the
+graph index. Backup then rejected mixed revision records (log
+`6d624d77c337`). The same library returned SQLSTATE `40001` on inserts
+and updates against the frozen released directory in both the native
+and hosted profiles (log `9eace9df394c`).
+
+[Writer admission](https://github.com/antflydb/antfly/commit/340cc42445)
+now precedes both replay and index maintenance. It checks the released
+constraint catalog, moves document counters in pages and persists the
+minimum reader version in the same transaction as the first page.
+The [frozen upgrade test](../../py/packages/embedded/tests/test_released_plaintext_upgrade.py)
+exercises updates and recovery. The optional
+[live graph test](../../zig/ENCRYPTION.md#released-embedded-plaintext-upgrades)
+uses the published v0.3.12 binary to check writer exclusion after
+conversion. The separate pre-replacement reader fixture exercises an
+older catalog decoder.
+
+The release contract now includes 378 named results. The new
+`source-value-identity-test` case checks interrupted conversion,
+reopening and rejection of mixed histories. Both hosts selected the
+same 363 packaged cases (`332d90663050`) with 668 pinned fixtures
+(`6adfa0b46aa1`) and eight released inputs. The merge of
+[#2367](https://github.com/antflydb/antfly/pull/2367) at
+`26922ef546` preserved that fixture digest. Live conversion and full
+release evidence are pending on the merged build.
+
+### Embedded package controls
+
+The stripped Debug library `780acd1600d6` passed 115 installed Python
+wheel cases (`a83062d8810e`), the installed Node binding check
+(`44783ea1441e`), 17 Go results including subtests (`f74950d26b59`)
+and 40 Rust tests (`54c631b8610d`). Rust's manual scaling example stayed
+disabled. The packaged crates passed six protected recovery tests,
+including migration from v0.3.12 (`f0486908b3f0`). These runs used local
+packages on macOS arm64. The Debug library targets the build host.
+It cannot establish compatibility with the macOS 15 wheel target.
+
 ### Passage authorization after #2105
 
 [The merge of #2105](https://github.com/antflydb/antfly/commit/6a039643c8)
@@ -77,7 +119,7 @@ now passes the node endpoint and credential together. Background calls use
 the same deadline and shutdown signal for both generation paths. Personal
 and linked connections retain their existing selection rules.
 
-The release contract requires 377 named engine results. These include
+The previous release contract required 377 named results. Those included
 delivery through the node endpoint, isolation of explicitly configured
 endpoints and cancellation during a delayed response. The three backend
 cases now exercise completed and in-flight task revocation, a fresh
@@ -104,8 +146,8 @@ ordinary generation task. Log `0c83ef102e8d` records the failure.
 The [updated tests](https://github.com/antflydb/antfly/commit/0958dd8226)
 passed all 18 stripped Debug agent generation cases (`52cbfcd84140`).
 They include node routing for jobs and A2A, explicit endpoint credential
-isolation and cancellation before a delayed response. The current fixture
-digest is `6f2ecd437f8e`. Both hosts selected the same 363 IDs
+isolation and cancellation before a delayed response. The fixture digest for that run
+was `6f2ecd437f8e`. Both hosts selected the same 363 IDs
 (`332d90663050`). The focused 135 architecture and release cases and
 211 separate tooling and fixture checks passed.
 
