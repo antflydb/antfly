@@ -13891,7 +13891,7 @@ pub const HBCIndex = struct {
         const reader = vectorindex_centroid_directory.Reader.init(encoded) catch return null;
         if (reader.dims != self.config.dims or reader.metric != @backingInt(self.config.metric)) return null;
         const perf = @import("dense_perf_experiments.zig");
-        if (builtin.os.tag == .linux and root.retained_segments.len != 0 and perf.enabled("ANTFLY_EXPERIMENT_CENTROID_READAHEAD")) {
+        if (builtin.os.tag == .linux and root.retained_segments.len != 0 and perf.linuxDefault("ANTFLY_EXPERIMENT_CENTROID_READAHEAD")) {
             if (root.retained_segments[0].borrowMapping()) |mapping| {
                 const advised = perf.adviseCentroidScan(mapping.bytes, encoded);
                 if (builtin.is_test) SearchIo.noteCentroidAdvice(advised);
@@ -17503,7 +17503,7 @@ pub const HBCIndex = struct {
         var row_lookup = CheckpointRowLookup{ .generation = generation, .latest = &latest, .base = &root.segments[0] };
         const use_lookup = builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_CHECKPOINT_ROW_LOOKUP");
         const row_cursor = try generation.value(0, .row_chunk);
-        const defer_nonroot = row_cursor == null and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES");
+        const defer_nonroot = row_cursor == null and @import("dense_perf_experiments.zig").linuxDefault("ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES");
         var deferred_count: usize = 0;
         if (row_cursor) |cursor|
             try writer.appendValueAt(sink, 0, .row_chunk, covered_source_sequence, cursor);
@@ -17539,7 +17539,7 @@ pub const HBCIndex = struct {
         }
         defer pages.plan.ranges.deinit(alloc);
         const plan_topology = builtin.os.tag == .linux and root.retained_segments.len == root.segments.len and
-            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN");
+            @import("dense_perf_experiments.zig").linuxDefault("ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN");
         var posting_count: u64 = 0;
         var node_id: u64 = 1;
         while (node_id <= metadata.node_count) : (node_id = std.math.add(u64, node_id, 1) catch break) {
@@ -17771,7 +17771,7 @@ pub const HBCIndex = struct {
         scan_pages.scan_inputs = defer_nonroot and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_SCAN_INPUTS");
         const plan_scans = scan_window == null and builtin.os.tag == .linux and pacing != null and (deferred_count != 0 or scan_pages.scan_inputs) and
             root.retained_segments.len == root.segments.len and
-            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN");
+            @import("dense_perf_experiments.zig").linuxDefault("ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN");
         node_id = 1;
         while (node_id <= metadata.node_count) : (node_id = std.math.add(u64, node_id, 1) catch break) {
             var leaf_lease: PostingLeaseSlot = null;
@@ -18002,7 +18002,7 @@ pub const HBCIndex = struct {
         var rows = ExperimentalVectorRowIterator.init(base_directory, vector_overrides.items);
         defer rows.deinit();
         var directory_plan: ?FlattenDirectoryPlan = if (base_directory.range == null and builtin.os.tag == .linux and
-            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN"))
+            @import("dense_perf_experiments.zig").linuxDefault("ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN"))
             FlattenDirectoryPlan.init(root.segments[0].payloadBytes(), base_directory.data)
         else
             null;
@@ -19428,7 +19428,7 @@ pub const HBCIndex = struct {
             if (vector_directory) |*directory| {
                 directory.mapped_checksum_reads = true;
                 directory.compact_metadata_reads = builtin.os.tag == .linux and
-                    @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_COMPACT_METADATA_READS");
+                    @import("dense_perf_experiments.zig").linuxDefault("ANTFLY_EXPERIMENT_COMPACT_METADATA_READS");
             }
             if (quantized_directory) |*directory| {
                 posting_policy.configure(directory, true);

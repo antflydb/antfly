@@ -32,6 +32,30 @@ pub fn enabled(name: [*:0]const u8) bool {
     return enabledDefault(name, false);
 }
 
+/// Keep the old reference configuration selectable for matched comparisons.
+/// Individual feature switches take precedence over the bundle, including
+/// explicit zeroes. Restrict rollout to 64-bit Linux with environment access.
+pub fn linuxStorageDefaults() bool {
+    const builtin = @import("builtin");
+    return builtin.os.tag == .linux and @sizeOf(usize) == 8 and builtin.link_libc and
+        enabledDefault("ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS", true);
+}
+
+pub fn linuxDefault(name: [*:0]const u8) bool {
+    return enabledOverride(name) orelse linuxStorageDefaults();
+}
+
+test "Linux storage policy preserves explicit overrides in both directions" {
+    const builtin = @import("builtin");
+    const supported = builtin.os.tag == .linux and @sizeOf(usize) == 8 and builtin.link_libc;
+    const expected = supported and (enabledOverride("ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS") orelse true);
+    try std.testing.expectEqual(expected, linuxStorageDefaults());
+    inline for (.{ "ORDINAL_ADAPTIVE", "FLATTEN_SCAN_PLAN", "VECTOR_HASH_PREFIXES" }) |flag| {
+        const name = "ANTFLY_EXPERIMENT_" ++ flag;
+        try std.testing.expectEqual(enabledOverride(name) orelse expected, linuxDefault(name));
+    }
+}
+
 pub fn enabledDefault(name: [*:0]const u8, default: bool) bool {
     return enabledOverride(name) orelse default;
 }

@@ -1246,6 +1246,8 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
             if (construction) try slabs.useConstructionPool(OwnerSlabs.ConstructionPool.capacity, db_mod.DB.physicalAllocationScope());
             if (storage) try slabs.useStoragePool(db_mod.DB.physicalAllocationScope());
             context.owner_slabs = slabs;
+        } else if (env.getenv("ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS") == null) {
+            context.owner_slabs = OwnerSlabs.defaultConstruction(db_mod.DB.physicalAllocationScope());
         }
     }
     errdefer if (context.owner_slabs) |slabs| {

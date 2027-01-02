@@ -4708,6 +4708,19 @@ class CompareTests(unittest.TestCase):
             }
             self.assertIn("unexpected_rewrite_delay_checkpoint_plan", issues())
 
+    def test_linux_default_rollout_does_not_collapse_planner_arms(self):
+        prefix = ["-e", "ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS=0"]
+        self.assertEqual(arm_args("shipping"), [])
+        self.assertEqual(arm_args("shipping", prior_linux_defaults=True), prefix)
+        self.assertEqual(
+            arm_args("flatten_stages", prior_linux_defaults=True),
+            prefix + arm_args("flatten_stages"),
+        )
+        trials = {a: fixture(a) for a in ("shipping", "candidate", "incremental")}
+        trials["candidate"][0]["prior_linux_defaults"] = True
+        with self.assertRaisesRegex(ValueError, "unmatched Linux defaults"):
+            compare(trials)
+
     def test_broad_plan_requires_published_work_and_clean_controls(self):
         trials = {
             a: fixture(a)

@@ -154,6 +154,7 @@ def run(args):
     digest = hashlib.sha256(args.binary.read_bytes()).hexdigest()
     image = os.environ.get("ANTFLY_BENCH_ALPINE_IMAGE", "alpine:3.22")
     env = dict(
+        ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS=0,
         FIXTURE_SHA256=digest,
         ANTFLY_BENCH_DENSE_IO_DEVICE=args.number,
         ANTFLY_BENCH_RESTART_PATH="fixture",

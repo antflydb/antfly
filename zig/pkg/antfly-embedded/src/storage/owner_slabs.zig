@@ -114,6 +114,21 @@ pub fn allocator(self: *Self) Allocator {
     return .{ .ptr = self, .vtable = &vtable };
 }
 
+/// The automatic construction pool is optional. A tight virtual memory
+/// limit must not prevent opening the DB. Explicit allocator modes still
+/// propagate configuration and reservation failures to their callers.
+pub fn defaultConstruction(physical: ?*const fn () callconv(.c) u8) ?*Self {
+    if (!@import("dense_perf_experiments.zig").linuxStorageDefaults()) return null;
+    const pages = std.heap.page_allocator;
+    const owner = pages.create(Self) catch return null;
+    owner.* = .{ .pages = pages, .fallback = std.heap.c_allocator };
+    owner.useConstructionPool(ConstructionPool.capacity, physical) catch {
+        pages.destroy(owner);
+        return null;
+    };
+    return owner;
+}
+
 /// Enable only before the first allocation. An unavailable reservation
 /// leaves the caller free to use its ordinary allocator.
 pub fn useConstructionPool(self: *Self, bytes: usize, physical: ?*const fn () callconv(.c) u8) !void {
@@ -276,6 +291,24 @@ pub fn deinit(self: *Self) void {
         std.heap.page_allocator.destroy(pool);
     }
     std.debug.assert(self.committed.load(.monotonic) == 0);
+}
+
+test "lifetime scratch default construction pool returns all pages to its owner" {
+    if (comptime !@import("builtin").link_libc) return error.SkipZigTest;
+    const pool = defaultConstruction(null);
+    if (!@import("dense_perf_experiments.zig").linuxStorageDefaults()) {
+        return std.testing.expect(pool == null);
+    }
+    const owner = pool orelse return error.SkipZigTest; // Optional address reservation.
+    defer std.heap.page_allocator.destroy(owner);
+    defer owner.deinit();
+    try std.testing.expect(!owner.construction.?.include_storage);
+    try std.testing.expect(!owner.startup);
+    const scope = @import("linked_allocation_probe.zig").Probe.enter(.checkpoint);
+    defer scope.leave();
+    const bytes = try owner.allocator().alloc(u8, 256);
+    defer owner.allocator().free(bytes);
+    try std.testing.expect(owner.construction.?.owns(bytes.ptr));
 }
 
 test "lifetime scratch startup pool drains spares and preserves live ownership after sealing" {

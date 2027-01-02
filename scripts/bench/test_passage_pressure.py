@@ -366,6 +366,7 @@ class TestPressure(unittest.TestCase):
         self.assertEqual([], a)
         self.assertEqual(["ANTFLY_EXPERIMENT_EXACT_LOCALITY"], b)
         self.assertEqual(baseline, {k: v for k, v in storage.items() if k not in b})
+        self.assertEqual("0", baseline["ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS"])
         self.assertEqual("1", baseline["ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE"])
         self.assertEqual("1", baseline["ANTFLY_EXPERIMENT_IO_AWARE_EXACT"])
         with self.assertRaises(ValueError):

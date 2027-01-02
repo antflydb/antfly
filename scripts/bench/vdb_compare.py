@@ -3300,7 +3300,12 @@ def _schedule(root, r, *, partial=False):
         return json.loads((root / name).read_text())
 
     rows = inserted(r)
-    check(r["flags"] == arm_args(r["arm"]), "unexpected flags")
+    prior = r.get("prior_linux_defaults", False)
+    check(
+        type(prior) is bool
+        and r["flags"] == arm_args(r["arm"], prior_linux_defaults=prior),
+        "unexpected flags",
+    )
     samples = load("reads.json")
     writes = load("writes_ms.json")
     if partial:
@@ -5645,6 +5650,11 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
     reference_audit = recovery_evidence(base)
     for receipt, _ in receipts.values():
         check(
+            receipt.get("prior_linux_defaults", False)
+            is base.get("prior_linux_defaults", False),
+            "unmatched Linux defaults",
+        )
+        check(
             receipt.get("posting_lifecycle", {}).get("probe_sha256")
             == base.get("posting_lifecycle", {}).get("probe_sha256"),
             "unmatched posting lifecycle",
@@ -7088,6 +7098,8 @@ def compare(receipts, *, checkpoint_policies=False, policy=None):
                 findings.append("missing_replacement_rankings")
         result[arm] = report
     matched = {k: base[k] for k in MATCH}
+    if base.get("prior_linux_defaults"):
+        matched["prior_linux_defaults"] = True
     if base.get("profile_scans"):
         matched["diagnostic_scan_profile"] = True
     matched["async_witness"] = base.get("async_witness", False)

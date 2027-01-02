@@ -314,6 +314,7 @@ def run(args):
     if args.allocator == "storage":
         settings["ANTFLY_EXPERIMENT_STORAGE_SLABS"] = 1
     settings.update(
+        ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS=0,
         ANTFLY_BENCH_MAINTENANCE_IO=1,
         ANTFLY_BENCH_DENSE_IO_DEVICE=args.device_id,
         LIMIT_MIB=args.limit_mib,

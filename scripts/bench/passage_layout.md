@@ -1,5 +1,38 @@
 # Adaptive filtered passage experiments
 
+## Linux storage defaults
+
+On 64-bit Linux builds linked with libc, unset switches in the following
+table use the qualified storage path. Set any switch to `0` to disable it.
+Setting `ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS=0` restores the previous
+defaults for all ten. Explicit switches still win. Use a new process for
+each configuration so that no owner or mapped reader carries over.
+
+| Switch suffix after `ANTFLY_EXPERIMENT_` | Scope |
+|---|---|
+| `CENTROID_READAHEAD` | Allow sequential advice on interior pages of the flat routing directory |
+| `VECTOR_HASH_PREFIXES`, `COMPACT_VECTOR_REFERENCES` | Compact lookup hints for the exact vector store |
+| `COMPACT_METADATA_READS` | Mapped vector directory metadata |
+| `ORDINAL_ADAPTIVE` | Range cursor for sustained local stride-three batches |
+| `CONSTRUCTION_SLABS` | Built-in linked owner, construction allocations only |
+| `DEFER_CHECKPOINT_PATCHES` | Defer eligible non-root patches during a full rewrite |
+| `FLATTEN_PAGE_PLAN`, `FLATTEN_SCAN_PLAN`, `FLATTEN_DIRECTORY_PLAN` | Bounded topology, quantized scan and vector directory reads |
+
+Construction uses up to 512 MiB of virtual address space per eligible
+owner. Physical pages are committed on demand. An unavailable automatic
+reservation falls back to the ordinary allocator. Explicit allocator
+selections and caller-provided allocators take precedence. The checkpoint
+planner retains the eight-delta limit. All changes use the existing format,
+four-bit document codes and ordinary replay. Search effort remains 0.50.
+
+The historical crossover runners pin the reference configuration before
+selecting treatments. Reproduce older manual examples with the bundle
+switch set to zero. For a current shipping measurement, leave all ten
+flags and the bundle switch unset. On a fixed tree, check complete ordered
+results and eligibility. On a fresh tree, also report recall and separate
+two-copy and three-copy latency distributions. Faster overall p95 can
+coincide with higher median latency or greater physical I/O.
+
 These benchmark controls leave the shipping router and posting format unchanged.
 The DB experiment checks returned documents. The separate storage replay checks
 which synthetic blocks satisfy the recorded eligibility decisions. It does not
@@ -256,7 +289,7 @@ device I/O, HBC scoring, cache invalidation by concurrent writes or API
 latency. The generated ordinals follow insertion order. Measure the range
 lookup share before assuming that order in a database run.
 
-For the selective experiment, set `ANTFLY_EXPERIMENT_ORDINAL_ADAPTIVE=1`
+To isolate the adaptive cursor, set `ANTFLY_EXPERIMENT_ORDINAL_ADAPTIVE=1`
 and leave `ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED` unset. The ordinary
 two-position rule runs first. Only batches with at least 32 requested
 IDs and a constant step of three can additionally use the cursor. The

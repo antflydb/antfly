@@ -279,7 +279,7 @@ def run(args, dense):
     lifecycle = dense and args.tenant_lifecycle
     check_scope = dense and (args.verify_ordinal_scope or lifecycle)
     transition = dense and (args.serving_transition or args.paper_io or lifecycle)
-    extra = []
+    extra = ["-e", "ANTFLY_EXPERIMENT_DENSE_LINUX_DEFAULTS=0"]
     if args.storage_slabs or args.cache_slabs:
         mode = "LSM_CACHE_SLABS" if args.cache_slabs else "STORAGE_SLABS"
         extra.extend(("-e", f"ANTFLY_EXPERIMENT_{mode}=1"))
