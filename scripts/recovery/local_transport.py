@@ -354,10 +354,13 @@ RELEASED_PROOFS_SHA256 = (
 EMBEDDED_UPGRADE_FOCUS = "released-embedded-upgrade"
 EMBEDDED_WRITER_FOCUS = "released-embedded-writer"
 EMBEDDED_KMS_FOCUS = "embedded-kms"
+EMBEDDED_CAPACITY_FOCUS = "embedded-capacity"
+EMBEDDED_LIBRARY_ONLY = (EMBEDDED_WRITER_FOCUS, EMBEDDED_CAPACITY_FOCUS)
+EMBEDDED_STORAGE_FOCUSES = (EMBEDDED_UPGRADE_FOCUS, *EMBEDDED_LIBRARY_ONLY)
 # Reclamation loads the native library from the server test project.
 # Only the SDK suites use the embedded project's fixtures and conftest.
 EMBEDDED_SUITES = (EMBEDDED_UPGRADE_FOCUS, EMBEDDED_WRITER_FOCUS, EMBEDDED_KMS_FOCUS)
-EMBEDDED_FOCUSES = (RECLAIM_FOCUS, *EMBEDDED_SUITES)
+EMBEDDED_FOCUSES = (RECLAIM_FOCUS, EMBEDDED_CAPACITY_FOCUS, *EMBEDDED_SUITES)
 # These are the files as stored. The column test also checks the
 # decompressed v0.3.12 export before opening it.
 KMS_EXPORTS = {
@@ -453,6 +456,7 @@ DERIVED_BACKENDS = {
 DATA_ACCOUNT_FOCUS = "data-account-rotation"
 DATA_ACCOUNT_VOTERS = {4: "primary", 5: "metadata", 6: "accounts"}
 VOLUME_FOCUSES = (
+    EMBEDDED_CAPACITY_FOCUS,
     VOTER_GRANT_FOCUS,
     DATA_ACCOUNT_FOCUS,
     PEER_DISK_FOCUS,
@@ -965,6 +969,11 @@ FOCUSED = {
             "test_standby_promotion_preserves_cypher_statement_grants": (None,),
         },
     },
+    EMBEDDED_CAPACITY_FOCUS: {
+        "test_embedded_capacity": {
+            "test_embedded_capacity_recovers_without_resubmission": (None,),
+        },
+    },
     RECLAIM_FOCUS: {
         "test_managed_retirement_quorum": {RECLAIM_TEST: ("raft", "quepaxa")},
     },
@@ -1347,6 +1356,7 @@ def tenant_fleet_observations(backend):
 TENANT_VOLUME_CASES = expected_cases(FOCUSED[TENANT_VOLUME_FOCUS])
 # A standalone subset must still carry the same mount evidence. Some IDs
 # also belong to a regular, unmounted focus. Those use the runner's mode.
+CAPACITY_CASES = frozenset(expected_cases(FOCUSED[EMBEDDED_CAPACITY_FOCUS]))
 VOLUME_ONLY_CASES = frozenset(
     case for focus in VOLUME_FOCUSES for case in expected_cases(FOCUSED[focus])
 ).difference(
@@ -2929,12 +2939,14 @@ CASE_EVIDENCE = {
 # These measurements are validated directly on each testcase. A duplicate
 # or contradictory copy elsewhere cannot be treated as diagnostic metadata.
 ARCHIVE_MARKER = "encrypted_archive_destination_remount"
+CAPACITY_MARKER = "encrypted_maintenance_capacity"
 CHECKPOINT_MARKER = "encrypted_checkpoint_volume"
 REMOUNT_MARKER = "encrypted_checkpoint_remount"
 STANDBY_MARKER = "encrypted_standby_verifier_remount"
 METADATA_MARKER = "encrypted_standby_metadata_key_remount"
 MIGRATION_MARKER = "encrypted_migration_remount"
 VOLUME_MARKERS = {
+    CAPACITY_MARKER,
     ARCHIVE_MARKER,
     CHECKPOINT_MARKER,
     REMOUNT_MARKER,
@@ -3184,6 +3196,8 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         )
         if name in migration.NODES or name in migration.TAKEOVER_NODES:
             expected_marker = MIGRATION_MARKER
+        elif name in CAPACITY_CASES:
+            expected_marker = CAPACITY_MARKER
         elif name in CHECKPOINT_REMOUNT_CASES:
             expected_marker = REMOUNT_MARKER
         elif name in ARCHIVE_REMOUNT_CASES:
@@ -3602,10 +3616,27 @@ def _embedded_environment(env, library):
     )
 
 
-def embedded_upgrade_inputs(*, live_writer=False):
+def embedded_storage_inputs(focus):
     """Identify the local Python binding, drivers and any fixture bytes."""
+    if focus == EMBEDDED_CAPACITY_FOCUS:
+        driver = {
+            f"e2e/{name}": fingerprint(E2E / name)
+            for name in (
+                "conftest.py",
+                "encrypted_volumes.py",
+                "helpers.py",
+                "test_embedded_capacity.py",
+            )
+        }
+        driver.update(
+            {
+                f"sdk/{name}": fingerprint(EMBEDDED / name)
+                for name in ("test_cypher_performance.py", "test_file_encryption.py")
+            }
+        )
+        return None, _embedded_sources(), driver
     fixture = None
-    if live_writer:
+    if focus == EMBEDDED_WRITER_FOCUS:
         drivers = ("directory_writer_fixture.py", "test_directory_writer_upgrade.py")
     else:
         fixture = fingerprint(EMBEDDED / "data" / EMBEDDED_FIXTURE)
@@ -3625,11 +3656,8 @@ def run_suite(directory, matrix, env, *, selection=None):
     if selection is not None:
         # Only exact, enumerated pytest node IDs can reach the subprocess.
         selectors = sorted(selected_cases(matrix, selection))
-    elif (
-        matrix is FOCUSED[EMBEDDED_UPGRADE_FOCUS]
-        or matrix is FOCUSED[EMBEDDED_WRITER_FOCUS]
-    ):
-        # A new upgrade case must enter the inventory before it can pass.
+    elif any(matrix is FOCUSED[name] for name in EMBEDDED_STORAGE_FOCUSES):
+        # New storage cases must enter the inventory before they can pass.
         selectors = [f"{module}.py" for module in matrix]
     else:
         selectors = [
@@ -3659,6 +3687,14 @@ def run_suite(directory, matrix, env, *, selection=None):
                 "-rs",
                 "--tb=short",
                 "--rootdir=.",
+                # Embedded checks disable plugin autoload. Use the same
+                # single-process E2E collection as the inventory check.
+                *(
+                    ("-o", "addopts=", "-p", "no:e2e_scheduler")
+                    if directory == E2E
+                    and env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") == "1"
+                    else ()
+                ),
                 # Qualification also runs with a read-only source mount.
                 "-p",
                 "no:cacheprovider",
@@ -3800,9 +3836,12 @@ def qualify_focused(
     # The snapshot host is linked into the test driver. No server CLI is run.
     target = "managed_raft_driver" if focus == SNAPSHOT_FOCUS else "antfly"
     live_writer = focus == EMBEDDED_WRITER_FOCUS
-    if live_writer and binary is not None:
-        raise ValueError(f"{focus} uses two libraries and does not accept --binary")
-    tools = {} if live_writer else {target: binary.resolve(strict=True)}
+    library_only = focus in EMBEDDED_LIBRARY_ONLY
+    if library_only and binary is not None:
+        raise ValueError(
+            f"{focus} uses embedded libraries and does not accept --binary"
+        )
+    tools = {} if library_only else {target: binary.resolve(strict=True)}
     if matrix is MANAGED_CHECKPOINTS and tools[target].name != "antfly":
         # Both checkpoint fixtures resolve symlinks and require this CLI name.
         raise ValueError(
@@ -3939,8 +3978,8 @@ def qualify_focused(
     inputs = None
     if focus in EMBEDDED_SUITES:
         directory = EMBEDDED
-    if focus == EMBEDDED_UPGRADE_FOCUS or live_writer:
-        inputs = embedded_upgrade_inputs(live_writer=live_writer)
+    if focus in EMBEDDED_STORAGE_FOCUSES:
+        inputs = embedded_storage_inputs(focus)
     kms_inputs = embedded_kms_inputs() if matrix is SDK_RECOVERY else None
     started = datetime.now(UTC)
     if selection is None:
@@ -3951,27 +3990,24 @@ def qualify_focused(
         scope = f"local-loopback/selected-cases/{focus}"
     if client_binary is not None:
         scope += "/separate-client"
-    if (
-        inputs is not None
-        and embedded_upgrade_inputs(live_writer=live_writer) != inputs
-    ):
-        raise ValueError(
-            "released embedded upgrade inputs changed during qualification"
-        )
+    if inputs is not None and embedded_storage_inputs(focus) != inputs:
+        raise ValueError("embedded storage inputs changed during qualification")
     if kms_inputs is not None:
         timings = {**timings, "embedded_kms": _embedded_kms_receipt(kms_inputs)}
     report = report_run(scope, tools, builds, started, cases, timings)
     if inputs is not None:
         fixture, sources, driver = inputs
-        report["sha256"].update(
-            python_sdk_source=_source_digest(sources),
-            upgrade_driver=_source_digest(driver),
-        )
+        report["sha256"]["python_sdk_source"] = _source_digest(sources)
+        capacity = focus == EMBEDDED_CAPACITY_FOCUS
+        driver_key = "maintenance_driver" if capacity else "upgrade_driver"
+        report["sha256"][driver_key] = _source_digest(driver)
         evidence = {
             "binding": "python-source-tree",
             "expected_cases": sorted(selected_cases(matrix, selection)),
         }
-        if live_writer:
+        if capacity:
+            report["embedded_capacity"] = evidence
+        elif live_writer:
             report["embedded_writer"] = {"release": RELEASED_CLI_VERSION, **evidence}
         else:
             report["sha256"]["plaintext_fixture"] = fixture[1]
@@ -4075,7 +4111,7 @@ def main():
     parser.add_argument(
         "--binary",
         type=Path,
-        help="Path to antfly or managed-raft-recovery-tests for managed-snapshot-tls. Omit for released-embedded-writer.",
+        help="Path to antfly or managed-raft-recovery-tests for managed-snapshot-tls. Omit for released-embedded-writer and embedded-capacity.",
     )
     parser.add_argument(
         "--focus", choices=sorted(FOCUSED), help="Run a scoped local check only"
@@ -4114,7 +4150,7 @@ def main():
     parser.add_argument(
         "--embedded-library",
         type=Path,
-        help="Native Python SDK library for full KMS recovery, embedded-kms, encrypted-retirement-quorum, released-embedded-upgrade or released-embedded-writer",
+        help="Native Python SDK library for full KMS recovery, embedded-kms, embedded-capacity, encrypted-retirement-quorum, released-embedded-upgrade or released-embedded-writer",
     )
     args = parser.parse_args()
     if (args.case or args.list_cases) and not args.focus:
@@ -4124,7 +4160,7 @@ def main():
         return
     if args.client_binary is not None and args.focus != GO_TLS_FOCUS:
         parser.error("--client-binary requires --focus go-sdk-ingress")
-    if args.binary is None and args.focus != EMBEDDED_WRITER_FOCUS:
+    if args.binary is None and args.focus not in EMBEDDED_LIBRARY_ONLY:
         name = (
             "managed-raft-recovery-tests" if args.focus == SNAPSHOT_FOCUS else "antfly"
         )

@@ -218,6 +218,7 @@ def test_release_requires_embedded_restore_and_graph_admission_results():
         "capi native close",
         "capi resolver replacement public wait",
         "bounded Lite retirement admission",
+        "capi maintenance capacity",
     ):
         assert f'-Dtest-filter="{selector}"' in command
 

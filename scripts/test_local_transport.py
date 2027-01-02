@@ -1196,6 +1196,8 @@ def results(path, names, *, volume=False):
             marker = "encrypted_checkpoint_volume"
             if name in local.migration.NODES or name in local.migration.TAKEOVER_NODES:
                 marker = "encrypted_migration_remount"
+            elif name in local.CAPACITY_CASES:
+                marker = "encrypted_maintenance_capacity"
             elif name in local.CHECKPOINT_REMOUNT_CASES:
                 marker = "encrypted_checkpoint_remount"
             elif name in local.ARCHIVE_REMOUNT_CASES:
@@ -2105,7 +2107,13 @@ def test_shared_checkpoint_inventory_is_the_only_dual_volume_mode():
 
 
 @pytest.mark.parametrize(
-    "focus", [local.SECONDARY_FOCUS, local.REPLICA_FOCUS, local.VOTER_GRANT_FOCUS]
+    "focus",
+    [
+        local.SECONDARY_FOCUS,
+        local.REPLICA_FOCUS,
+        local.VOTER_GRANT_FOCUS,
+        local.EMBEDDED_CAPACITY_FOCUS,
+    ],
 )
 def test_partial_inventory_inherits_owner_volume_evidence(tmp_path, focus):
     case = min(local.expected_cases(local.FOCUSED[focus]) & local.VOLUME_ONLY_CASES)
@@ -2773,7 +2781,7 @@ def test_sdk_kms_inventory_matches_pytest_collection(monkeypatch):
 
 
 def test_released_embedded_inventory_matches_pytest_collection(monkeypatch):
-    fixture, sources, _ = local.embedded_upgrade_inputs()
+    fixture, sources, _ = local.embedded_storage_inputs(local.EMBEDDED_UPGRADE_FOCUS)
     assert fixture[1] == local.EMBEDDED_FIXTURE_SHA256
     assert "__init__.py" in sources
     cases = collected_embedded_ids(monkeypatch, "test_released_plaintext_upgrade.py")
@@ -2789,6 +2797,28 @@ def test_released_embedded_writer_inventory_matches_pytest_collection(monkeypatc
     assert cases == sorted(
         local.expected_cases(local.FOCUSED[local.EMBEDDED_WRITER_FOCUS])
     )
+
+
+def test_embedded_capacity_inventory_matches_pytest_collection(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(local.E2E))
+    from encrypted_volumes import record_volume_evidence
+
+    cases = collected_ids("--rootdir=.", "test_embedded_capacity.py")
+    assert cases == [
+        "test_embedded_capacity.py::test_embedded_capacity_recovers_without_resubmission"
+    ]
+    assert cases == sorted(local.expected_cases(local.FOCUSED["embedded-capacity"]))
+    request = SimpleNamespace(node=SimpleNamespace(user_properties=[]))
+    record_volume_evidence(request, maintenance_capacity=True)
+    assert request.node.user_properties == [
+        ("encrypted_maintenance_capacity", local.volume_profile())
+    ]
+    with pytest.raises(ValueError, match="ambiguous"):
+        record_volume_evidence(
+            request, maintenance_capacity=True, checkpoint_remount=True
+        )
 
 
 def test_released_restore_job_inventory_matches_pytest_collection():
@@ -3785,6 +3815,139 @@ def test_released_embedded_writer_receipt(
     else:
         assert "selection" not in report
         assert report["scope"] == f"local-loopback/{focus}"
+
+
+CAPACITY_DRIVERS = (
+    "e2e/conftest.py",
+    "e2e/encrypted_volumes.py",
+    "e2e/helpers.py",
+    "e2e/test_embedded_capacity.py",
+    "sdk/test_cypher_performance.py",
+    "sdk/test_file_encryption.py",
+)
+CAPACITY_INPUTS = ("libantfly", "src/antfly_embedded/__init__.py", *CAPACITY_DRIVERS)
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ("complete", None),
+        ("selected", None),
+        ("missing-library", "requires --embedded-library"),
+        ("binary", "does not accept --binary"),
+        ("skipped", "required test did not pass"),
+        ("checkpoint", "encrypted volume evidence"),
+        ("duplicate", "encrypted volume evidence"),
+        *[(path, "changed during qualification") for path in CAPACITY_INPUTS],
+    ],
+)
+def test_embedded_capacity_receipt(tmp_path, monkeypatch, capsys, change, reason):
+    focus = "embedded-capacity"
+    cases = sorted(local.expected_cases(local.FOCUSED[focus]))
+    assert len(cases) == 1
+    selected = change == "selected"
+    e2e = tmp_path / "e2e"
+    sdk = tmp_path / "sdk"
+    e2e.mkdir()
+    sdk.mkdir()
+    for path in CAPACITY_DRIVERS:
+        (tmp_path / path).write_text(path)
+    binding = tmp_path / "src/antfly_embedded/__init__.py"
+    binding.parent.mkdir(parents=True)
+    binding.write_bytes(b"binding")
+    library = tmp_path / "libantfly"
+    library.write_bytes(b"library")
+    monkeypatch.setattr(local, "E2E", e2e)
+    monkeypatch.setattr(local, "EMBEDDED", sdk)
+    for key in (
+        "ANTFLY_BIN",
+        "ANTFLY_BINARY",
+        "ANTFLY_LIBRARY",
+        "ANTFLY_TEST_WHEEL_SITE",
+    ):
+        monkeypatch.setenv(key, "ambient")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--dist=loadgroup")
+    calls = []
+
+    def run(command, *, cwd, env, **kwargs):
+        calls.append(command)
+        assert cwd == e2e and command[:3] == [sys.executable, "-m", "pytest"]
+        assert command[-1] == (cases[0] if selected else "test_embedded_capacity.py")
+        assert env["ANTFLY_LIBRARY"] == str(library.resolve())
+        assert env["ANTFLY_LITE_REQUIRE_LIBRARY"] == "1"
+        assert env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] == "1"
+        assert env["PYTHONPATH"] == str(binding.parents[1])
+        assert "ANTFLY_BIN" not in env and "ANTFLY_BINARY" not in env
+        assert "ANTFLY_TEST_WHEEL_SITE" not in env
+        assert env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1"
+        assert "PYTEST_ADDOPTS" not in env
+        assert command[command.index("addopts=") - 1] == "-o"
+        assert command[command.index("no:e2e_scheduler") - 1] == "-p"
+        path = next(
+            Path(arg.split("=", 1)[1])
+            for arg in command
+            if arg.startswith("--junitxml=")
+        )
+        suite = results(path, cases, volume=True)
+        props, marker = volume_evidence(suite[0])
+        if change == "skipped":
+            ET.SubElement(suite[0], "skipped")
+        elif change == "checkpoint":
+            marker.set("name", "encrypted_checkpoint_volume")
+        elif change == "duplicate":
+            props.append(marker)
+        ET.ElementTree(suite).write(path)
+        if change in CAPACITY_INPUTS:
+            # An atomic replacement matters even if its digest is unchanged.
+            target = tmp_path / change
+            replacement = target.with_suffix(".new")
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    args = ["local_transport", "--focus", focus]
+    if change != "missing-library":
+        args.extend(["--embedded-library", str(library)])
+    if change == "binary":
+        args.extend(["--binary", str(library)])
+    if selected:
+        args.extend(["--case", cases[0]])
+    monkeypatch.setattr(sys, "argv", args)
+    if reason:
+        with pytest.raises(SystemExit) as exc:
+            local.main()
+        output = capsys.readouterr()
+        assert exc.value.code == 1 and not output.out and reason in output.err
+        assert len(calls) == (0 if change in ("binary", "missing-library") else 1)
+        return
+    local.main()
+    report = json.loads(capsys.readouterr().out)
+    assert len(calls) == 1 and report["passed"] == cases
+    assert report["scope"] == (
+        f"local-loopback/selected-cases/{focus}"
+        if selected
+        else f"local-loopback/{focus}"
+    )
+    assert report["embedded_capacity"] == {
+        "binding": "python-source-tree",
+        "expected_cases": cases,
+    }
+    assert report["volume_recovery"] == {
+        **local.volume_environment(),
+        "verified_cases": 1,
+    }
+    assert report["sha256"] == {
+        "embedded": hashlib.sha256(b"library").hexdigest(),
+        "python_sdk_source": canonical_json_sha256(
+            {"__init__.py": hashlib.sha256(b"binding").hexdigest()}
+        ),
+        "maintenance_driver": canonical_json_sha256(
+            {
+                path: hashlib.sha256(path.encode()).hexdigest()
+                for path in CAPACITY_DRIVERS
+            }
+        ),
+    }
 
 
 @pytest.mark.parametrize("change", ["none", "missing", "ambient", "replaced"])
@@ -4982,6 +5145,7 @@ def volume_evidence(case):
     [
         "managed-encrypted-checkpoints",
         *local.RELEASE_VOLUME_FOCUSES,
+        local.EMBEDDED_CAPACITY_FOCUS,
         local.PEER_DISK_FOCUS,
         local.DERIVED_FOCUS,
         local.REPLICA_FOCUS,
@@ -8122,7 +8286,7 @@ def test_encryption_release_executes_every_shared_engine_case():
     missing = [test for test in checks if f'"{test}"' not in ladder]
     assert not missing
     # Count distinct evidence records independently of the Zig build step count.
-    assert len(checks) == 401
+    assert len(checks) == 403
 
 
 def test_encryption_release_requires_replication_evidence_from_both_ladder_stages():

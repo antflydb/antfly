@@ -182,6 +182,8 @@ EMBEDDED_RECOVERY_TESTS = (
     "capi native close rejects new work on a stopped open worker",
     "capi resolver replacement public wait requires serving admission after catalog commit",
     "bounded Lite retirement admission is retryable while uncertain publication is not",
+    "capi maintenance capacity stalls preserve primary and unknown decisions",
+    "capi embedded graph capacity admission respects the write receipt",
 )
 
 # Require both file-level checks and full operator executions. An encrypted

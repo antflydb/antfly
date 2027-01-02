@@ -5159,6 +5159,25 @@ zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
   --binary zig/zig-out/bin/antfly --focus lake-kms
 ```
 
+To verify recovery from a disk capacity stall, run the following from
+the repository root with an absolute path to the candidate library. This
+check uses the in-tree Python SDK. It does not need a server binary.
+
+```sh
+zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
+  --focus embedded-capacity --embedded-library "${ANTFLY_LIBRARY:?}"
+```
+
+Allow at least 4 GiB of free space for this test. It mounts a disposable
+2 GiB encrypted APFS or LUKS2 image. It writes 13,000 rows to each of an
+encrypted Lite file and an encrypted directory with manual maintenance,
+then fills only that image below the admission threshold. Both drain
+APIs must report `ANTFLY_STALLED` with `CapacityUnavailable`. The primary
+writes already succeeded. After freeing space, retry **maintenance**
+without resubmitting the rows. The test checks the count and range on
+cold reopen. The receipt binds the library, SDK, test drivers and volume
+profile. A skip or missing volume marker cannot produce a passing receipt.
+
 Use `--focus embedded-kms` to run the 19 embedded cases independently.
 It uses the same CLI, shared library, TLS proxy and test list as the
 combined run. Set `ANTFLY_LIBRARY` to the absolute path of the matching

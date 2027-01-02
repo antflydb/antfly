@@ -163,6 +163,8 @@ if [[ "$stage" == release ]]; then
         "capi native close rejects new work on a stopped open worker"
         "capi resolver replacement public wait requires serving admission after catalog commit"
         "bounded Lite retirement admission is retryable while uncertain publication is not"
+        "capi maintenance capacity stalls preserve primary and unknown decisions"
+        "capi embedded graph capacity admission respects the write receipt"
         "document mutation revision directory admission resumes atomic pages and fences released writers"
         "managed directory key enrollment reopens after crash and rotates only the envelope"
         "protected owner-local statement pins survive SQL forks and release on failed admission"
@@ -856,6 +858,7 @@ if [[ "$stage" == release ]]; then
         -Dtest-filter="capi native close" \
         -Dtest-filter="capi resolver replacement public wait" \
         -Dtest-filter="bounded Lite retirement admission" \
+        -Dtest-filter="capi maintenance capacity" \
         2>&1 | tee -a "$reports/component.log"
     "${build[@]}" admission-api-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
     "${build[@]}" source-value-identity-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"

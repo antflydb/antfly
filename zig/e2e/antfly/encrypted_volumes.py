@@ -61,6 +61,7 @@ def record_volume_evidence(
     metadata_key_remount=False,
     migration_remount=False,
     checkpoint_remount=False,
+    maintenance_capacity=False,
 ):
     """Report the filesystem used by this process's encrypted disk fixture."""
     profile = {"darwin": "apfs", "linux": "luks2-ext4"}[sys.platform]
@@ -72,6 +73,7 @@ def record_volume_evidence(
                 metadata_key_remount,
                 migration_remount,
                 checkpoint_remount,
+                maintenance_capacity,
             )
         )
         > 1
@@ -88,6 +90,8 @@ def record_volume_evidence(
         marker = "encrypted_migration_remount"
     elif checkpoint_remount:
         marker = "encrypted_checkpoint_remount"
+    elif maintenance_capacity:
+        marker = "encrypted_maintenance_capacity"
     request.node.user_properties.append((marker, profile))
 
 
