@@ -210,7 +210,7 @@ test "paired cluster VOPR quorum loss and replay of ambiguous writes" {
 }
 
 test "paired cluster VOPR fenced publication after ownership returns" {
-    const names = .{ ".transfer_second", ".transfer_third", ".resume_original", ".resume_interim", ".wrong_group", ".wrong_incarnation", ".interrupt_publication", ".retry" };
+    const names = .{ ".transfer_second", ".transfer_third", ".resume_original", ".resume_interim", ".wrong_group", ".wrong_incarnation", ".interrupt_publication", ".recover", ".resume_before_retry", ".retry", ".resume_after_retry" };
     // Interim owner, away publication order, and all permutations of the four probes.
     try campaign(@import("vopr/replicated_worker.zig").Scenario, names, 18, 0xA17F_5200, 1024, 2 * 2 * 24);
 }

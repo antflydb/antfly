@@ -673,7 +673,7 @@ engine ID and the validated protocol event's digest may differ.
 | `transaction` | 64 | The coordinator and both participants reopen independent transaction stores. Every voter agrees on the outcome and exposes exactly the committed documents. |
 | `topology` | 512 | Use the distributed-data fault schedule and public batches. Check range coverage, the split key itself, and all five acknowledged documents after split, merge and reconstruction. |
 | `recovery` | 64 | Lose a majority, lose voter responses after persistence, or lose the client reply after commit. Replace the proposer with a surviving voter, retry the same identity, heal and rebuild from independent logs. Count the effect once. |
-| `worker` | 1,024 | Pause a worker, transfer authority, and return it to the original node. Reject stale and wrong-scope publications. Reconcile an interrupted publication without duplicating its effect. |
+| `worker` | 1,024 | Pause a worker, transfer authority, and return it to the original node. Reject stale and wrong-scope publications. After cold recovery, retry the interrupted publication once. Check both former owners with fresh request IDs before and after that retry. Only one effect may survive per publication. |
 
 The test prints the reproducing seed on failure. Supply it to either focused
 step using `-Dconsensus-vopr-seed`. Whole-campaign coverage checks apply to

@@ -26,7 +26,7 @@ const Allocator = std.mem.Allocator;
 pub fn Scenario(comptime engine: cluster.Engine) type {
     return struct {
         pub const name: []const u8 = "replicated-worker";
-        pub const version: u32 = 2;
+        pub const version: u32 = 3;
         const stale = vopr.id.stable("property", name ++ ".stale_publication_rejected");
         const once = vopr.id.stable("property", name ++ ".one_effect_per_job");
         const complete = vopr.id.stable("property", name ++ ".current_owner_progress");
@@ -49,7 +49,9 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
             wrong_group,
             interrupt_publication,
             recover,
+            resume_before_retry,
             retry,
+            resume_after_retry,
         };
         const Ticket = qp.Token.Encoded;
         const group_id = 73;
@@ -58,13 +60,14 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
 
         pub const World = struct {
             group: *cluster.Group,
-            phase: enum { pause, move, away, home, probe, publish, recover, retry, done } = .pause,
+            phase: enum { pause, move, away, home, probe, publish, recover, before_retry, retry, after_retry, done } = .pause,
             original: ?Ticket = null,
             interim: ?Ticket = null,
             checked_away: bool = false,
             published_away: bool = false,
             probes: u4 = 0,
             stale_accepted: bool = false,
+            attempted: u8 = 0,
             expected: u8 = 0,
 
             fn assignment(w: *World, voter: usize) !?qp.Assignment {
@@ -134,7 +137,10 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
 
             fn probe(w: *World, ticket: Ticket) !void {
                 const before = w.group.history(w.group.contact).len;
-                const accepted = try w.publish(ticket, 102, "stale");
+                // Use a new request each time. An earlier rejection must
+                // never mask accidentally restored authority after a crash.
+                w.attempted += 1;
+                const accepted = try w.publish(ticket, home_request + w.attempted, "stale");
                 if (accepted or w.group.history(w.group.contact).len != before) w.stale_accepted = true;
             }
 
@@ -207,7 +213,9 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
                 },
                 .publish => try offer(list, a, .interrupt_publication),
                 .recover => try offer(list, a, .recover),
+                .before_retry => try offer(list, a, .resume_before_retry),
                 .retry => try offer(list, a, .retry),
+                .after_retry => try offer(list, a, .resume_after_retry),
                 .done => {},
             }
         }
@@ -258,11 +266,19 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
                 },
                 .recover => {
                     try w.group.coldRestart(0);
-                    w.phase = .retry;
+                    w.phase = .before_retry;
+                },
+                .resume_before_retry, .resume_after_retry => {
+                    // A returns with the same node ID. Neither A's first
+                    // ticket nor B's intervening ticket can publish while
+                    // the reply is unknown or after recovery finds it.
+                    try w.probe(w.original.?);
+                    try w.probe(w.interim.?);
+                    w.phase = if (action == .resume_before_retry) .retry else .done;
                 },
                 .retry => {
                     if (!try w.publish(try w.authority(), home_request, "home")) return error.FreshPublicationRejected;
-                    w.phase = .done;
+                    w.phase = .after_retry;
                 },
             }
             if (w.phase == .away and w.checked_away and w.published_away) w.phase = .home;
@@ -272,6 +288,7 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
         pub fn observe(w: *World, obs: *vopr.observation.Builder, a: Allocator) !void {
             try obs.addNamed(a, name ++ ".node", @intCast(cluster.voters[w.group.contact]));
             try obs.addNamed(a, name ++ ".checked", w.probes);
+            try obs.addNamed(a, name ++ ".stale_attempts", w.attempted);
             try obs.addNamed(a, name ++ ".published", try w.effects(w.group.contact));
         }
         pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: Allocator) !void {
@@ -279,7 +296,9 @@ pub fn Scenario(comptime engine: cluster.Engine) type {
             for (0..cluster.voters.len) |i| {
                 if (try w.effects(i) != w.expected) matches = false;
             }
-            try sink.check(a, stale, !w.stale_accepted);
+            // One attempt while away, four on return, then two on each
+            // side of the recovered publication retry.
+            try sink.check(a, stale, !w.stale_accepted and (w.phase != .done or w.attempted == 9));
             try sink.check(a, once, matches);
             try sink.check(a, complete, w.phase == .done and w.expected == 2 and matches);
         }
