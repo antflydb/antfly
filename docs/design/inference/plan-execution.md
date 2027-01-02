@@ -4087,6 +4087,249 @@ BF16 row: 2 ms a token. These gaps go to the CUDA performance work.
 Not done: the Metal flip; the attention-match port; the trainers; GGUF on
 CUDA; the 132k memory gap (2026-12-31 section).
 
+### Inkling 2 on CUDA, round 4: decode by kernel against the resident session, Q8_0 attention against vLLM, fused relative prefill, 2027-01-01
+
+Branch `followups-inkling-cuda4`. Goal: the ops session (plan path) at
+least as fast as the resident CUDA session (non-plan) and vLLM, so it can
+serve by default. GB10 throughout.
+
+#### Decode by kernel: ops against the resident session (measured)
+
+A temporary patch (not committed) wrapped `cuLaunchKernel` and
+`cublasLtMatmul` in the driver table: a stream synchronize before and after
+each launch, wall time summed by function and grid, and stream capture
+refused, so neither session replays a graph or frame. It dumps its table at
+the first launch after a 2 s idle gap, so a served run gives one snapshot
+per request. Each arm was one server (`antfly-inference-dev run`, 9ede96dad7
+with the patch), requests of 1 and 65 tokens at 136 and 3,859 prompt
+tokens, same prompt: decode is (65-token request - 1-token request) / 64.
+Priority exclusive hold, quiet GPU. Synchronizing every launch adds a few
+µs to each, so the totals overstate small kernels; the per-kernel
+differences are what count.
+
+| Synced µs a token, 136 tokens | Ops (plan) | Resident BF16 (non-plan) | Resident Q8_0 (non-plan) |
+| --- | ---: | ---: | ---: |
+| all kernels | 30,200 (1,287 launches) | 29,100 (1,143) | 26,301 (1,143) |
+| attention projections (packed matvecs, 96 launches) | 9,383 | 9,384 | 6,487 (Q8 blocks) |
+| routed experts, residual mixes, stencils, attention, head | same kernels, same times | | |
+| controller rank-64 projections, router, relative basis | 2,388 (288 launches: rows projections + cuBLASLt) | 2,001 (208: dense64, grouped, cuBLASLt) | same as BF16 |
+| query and relative head norms | 572 (96 launches) | 333 (48 pair launches) | same |
+| controller mixes and blends | 1,562 (112 launches; three-controller call on 20 visits) | 1,312 (96; on all 24 looped attention visits) | same |
+| route selection | 509 | 393 | same |
+
+At 3,859 tokens the picture is the same plus the decode attention, which
+is the same kernels on both (sliding 1,239 against 1,251 µs, global 619
+against 626). So:
+- Ops and resident BF16 differ by about 1.1 ms of synchronized kernel time
+  and 144 launches a token, spread over small kernels: the paired head
+  norms, the controllers' projections (the resident groups the three
+  attention controllers' down projections in one strided cuBLASLt call and
+  their gates in one `dense_bf16_matvec_three_f32_64`; ops runs six
+  row-consistent rows projections), the three-controller call on global
+  looped layers (ops groups only local ones), and route selection.
+- Resident Q8_0 is 2.9 ms of synchronized kernel time faster than resident
+  BF16, all in the attention projections (`dense_interleaved_q8_block`
+  matvecs read half the bytes). That is most of the 5.6 ms between ops and
+  the resident default.
+- Served token gaps (shared lane, so shape only) show no periodic slow
+  steps in the ops session: its median gap is higher on every step.
+
+Ported here: the paired head norm (below). Not ported: the controllers'
+grouped projections, which have no row-consistent form (the ops session's
+one-row bits must equal a row of a several-row step for DSpark
+verification and batched lanes; cuBLASLt and `dense64` give other bits
+at other row counts), and the three-controller call on global layers
+(three destinations in one strided buffer, which the ops mixes do not
+write).
+
+**Paired head norms** (86b9c80484). `LogScaledHeadNormRequest` takes an
+optional second plane (`second_input`, `second_gamma`, `second_dim`,
+`second_clip`); CUDA runs both planes through `head_norm.runPair` (the
+device-position pair program in a frame, the host pair or warp4 program
+otherwise). Every pair entry calls the same `normalize_heads` per plane,
+so each plane keeps the bits of its own call. Metal declines and the ops
+session makes the two calls. 48 fewer launches a decode token; prefill's
+head norms take the warp4 pair program the resident prefill uses.
+
+#### Q8_0 attention against vLLM (measured)
+
+Teacher-forced logits of the resident decoder on wikitext-2
+(`antfly-inference-inkling2-logits`, 16 chunks of 512 tokens, 8,176
+positions, one token a step through the serving decode path) against
+vLLM's prompt log-probabilities on the same ids (`vllm_prompt_logprobs.py`,
+top 20; `kl_divergence.py vllm`), and against each other
+(`kl_divergence.py compare`):
+
+| | KL to vLLM (top-20 lower bound), mean | p99 | same top token as vLLM | perplexity (vLLM 9.934) |
+| --- | ---: | ---: | ---: | ---: |
+| Resident BF16 attention | 0.00752 | 0.0588 | 95.22% | 9.904 |
+| Resident Q8_0 attention | 0.00764 | 0.0603 | 95.27% | 9.914 |
+
+Resident Q8_0 against resident BF16: KL 0.00230 mean (p99 0.0222), same top
+token 97.8%. So on text the Q8_0 attention is as close to vLLM as BF16 (KL
+1.7% higher, top-token agreement equal), and its distance from BF16 is a
+third of either's distance from vLLM. Images are another matter: the ops
+session's own Q8_0 arithmetic failed vLLM's first-token bound at 1280×960
+(0.0661 against 0.0229, 2026-12-30), and the resident arithmetic was not
+run on images here.
+
+Adopting it in the ops session is not done. The resident's Q8_0 matvec
+(`dense_interleaved_q8_block`, `tryPackQ8Blocks`) has one-row, segmented
+and 2-4-row batch forms but no 2-8-row form with one-row bits (the
+lossless BF16 matrix has `packed_stream_rows`), which the ops session's
+row invariance needs; the ops session's existing Q8_0 path
+(`q8RowsLinear`) is row-consistent but a different arithmetic, and it is
+the one that failed the image bound. Next: a Q8 block rows kernel with the
+one-row reduction, then the image bound on the resident arithmetic.
+
+#### Prefill: fused relative logits, held on a side branch (measured)
+
+Synchronized prefill at 3,859 tokens (1-token request): ops 1,156 ms,
+resident BF16 998 ms. The difference:
+- attention: ops ran the unfused `page16_m128n64_chunks` / `_pipeline`
+  tiles (180 ms) where the resident runs `page16_m128n64_fused_relative`
+  / `_pipeline_fused_relative` (97 ms), which project the relative logits
+  from the normed relative heads and the basis inside the tile;
+- the relative basis GEMM the fused tiles avoid: cuBLASLt 236 against 185
+  ms;
+- `restore_interleaved_bf16_tiles` (39 ms, 704 launches): the packed
+  attention weights restored for each wide append. The resident BF16
+  session keeps a second, raw BF16 copy of them (2.58 GB); the ops session
+  does not, and it stays that way;
+- head norms 16.6 against 11.3 ms (single program against the warp4 pair;
+  the paired head norms above take the warp4 pair program).
+
+Branch `followups-inkling-cuda4-fusedrel` (5947781754, on top of this
+branch's first three commits): `PagedRelativeAttentionRequest` takes
+`relative_query` and `relative_basis` in place of `relative`. The ops
+session offers them on every append of more than one row; CUDA accepts
+where the resident prefill fuses (at least 128 rows, local layers or global
+layers from 512 rows, GB10 tiles, `d_rel` 16) and declines before any side
+effect otherwise, and the session then projects the logits as before.
+Metal declines. It is not in this branch's head because of its memory:
+
+| Device MiB peak | Base | Fused relative |
+| --- | ---: | ---: |
+| served, 3,859 tokens (three requests, exclusive hold) | 21,094-21,922 | 19,318-19,587 |
+| served, 35,224 tokens (three requests, exclusive hold) | 23,606-25,339 | 27,585-29,596 |
+| served, 35,224 tokens (two requests, shared lane) | 24,068 / 25,335 | 27,529 / 29,569 |
+| served, 35,224 tokens, unplanned (`ANTFLY_INKLING2_OPS_PLAN=0`) | 21,316 / 21,408 | 21,181 / 21,060 |
+| CLI `--plan`, about 25,500 tokens, ReleaseFast | 25,110 | 29,347 |
+| CLI `--plan`, about 25,500 tokens, Debug: paired head norms alone / with fused relative | 25,884 | 28,791 |
+
+The growth is in planned forwards only (unplanned runs are level), with the
+same plan counts (13 forwards, 9 guided, 9 frames, none declined) and the
+same idle memory after a request (18.8-19.1 GB), so it is in the planned
+arena of the wide appends. Why dropping a 113 MB-a-visit tensor makes that
+arena about 3 GB larger was not found. Its first token (served, in the hold
+below): 1,119 against 1,244 ms at 3,859 tokens and 10,740 against 11,793
+ms at 35,224 (-10% and -9%); texts equal the base's on all nine requests.
+
+#### Served: this branch against the base, the resident sessions and vLLM (measured)
+
+`reference.sh depth` (64 greedy tokens, medians of three requests), arms
+interleaved in one exclusive priority hold on a quiet GPU (no other
+tenant), in the order ops (this branch with the side branch's fused relative
+commit, 5947781754), resident BF16, ops (base, 9ede96dad7), resident Q8_0,
+vLLM 0.35. The resident arms ran from that binary (the resident code is
+unchanged). The fused relative commit changes prefill only, so the decode
+rows of the first column are this branch's paired head norms; its
+first-token and memory rows are the side branch's.
+
+| Prompt tokens | Metric | Ops, paired norms + fused relative (plan) | Ops, base (plan) | Resident BF16 (non-plan) | Resident Q8_0 (non-plan) | vLLM |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 136 | first token ms | 183 | 172 | 180 | 195 | 207 |
+| 136 | decode ms a token | 25.70 | 25.76 | 24.35 | 21.31 | 26.12 |
+| 136 | device MiB peak | 18,278 | 18,296 | 20,937 | 19,436 | |
+| 3,859 | first token ms | 1,119 | 1,244 | 1,045 | 1,077 | 1,415 |
+| 3,859 | decode ms a token | 28.09 | 28.43 | 25.94 | 22.89 | 27.42 |
+| 3,859 | device MiB peak | 19,587 | 21,922 | 22,571 | 21,069 | |
+| 35,224 | first token ms | 10,740 | 11,793 | 9,672 | 10,053 | 13,252 |
+| 35,224 | decode ms a token | 32.64 | 33.20 | 30.19 | 27.31 | 31.65 |
+| 35,224 | device MiB peak | 29,596 | 25,339 | 23,557 | 22,056 | |
+
+- Decode: 0.07 / 0.34 / 0.56 ms a token faster than the base (the paired
+  head norms; at 136 tokens within the spread); still 1.35 / 2.15 / 2.45 ms
+  behind resident BF16 and 4.4 / 5.2 / 5.3 behind resident Q8_0. Against
+  vLLM: 0.4 ms ahead at 136 tokens, 0.7 and 1.0 ms behind at depth.
+- First token (side branch): 10% and 9% faster than the base at 3,859 and
+  35,224 tokens, 7% and 11% behind resident BF16, ahead of vLLM at every
+  depth. This branch's head keeps the base's first token.
+- Memory: the fused relative table above. The paired head norms alone were
+  not measured served.
+- Texts: the measured arm's 64-token answers equal the base ops
+  session's on all nine requests. Both
+  equal resident BF16's on two of three at 136 tokens and none at depth
+  (same opening, they part later); at 3,859 and 35,224 tokens ops opens
+  "The history of Paris spans ..." on four of six requests, resident BF16
+  on six, resident Q8_0 on two.
+
+#### Other items
+
+- **Memory across requests (measured, shared lane).** Six 3,859-token
+  requests in a row on one ops server (9ede96dad7): peak 21,067 / 21,817 /
+  21,097 / 21,213 / 21,293 / 21,654 MiB, 18,640-18,987 MiB after each; no
+  growth. The flip A/B's 22.9 → 24.5 GB came from depth_bench's order (three
+  136-token requests first) on an older base.
+- **First decode step at depth.** In the shared-lane token gaps, the ops
+  session's first decode step after a 3,859-token prompt took 64-73 ms
+  against a 31 ms steady step (resident 28-31) when the previous request
+  was at 136 tokens. Inferred, not traced: the step's recording made
+  before the window does not guide one past it, so it records again once
+  per change of depth; with the same depth repeated it is paid once.
+- **CUDA GGUF first token.** The NVFP4 expert banks are not the cause: the
+  GGUF's NVFP4 layers are byte-identical to the safetensors checkpoint's
+  after `Reader.projection` splits its blocks (codes and block scales), and
+  each expert's GGUF scale equals amax / denominator to the bit (new release
+  test, layers 0 and 19, both projections). The routed NVFP4 kernels
+  therefore see the same operands from either file. What the GGUF path
+  alone has on CUDA is the Q8_0 routed experts of layers 20-23
+  (`runQ8Ffn`, which rounds the gate/up outputs to BF16 before the capped
+  SwiGLU; its projection is bit-identical to `routedQ8Reference`) and
+  llama.cpp's own Q8_0 attention and head blocks. Not fixed; the CUDA GGUF
+  refusal stays.
+- **"Wide appends past the local window agree with narrower ones"**
+  (f75b04c6e3). vLLM on the test's ids (prompt log-probabilities, default
+  schedule and 256-token chunks) picks 157 after the first suffix id, as
+  the 100-row arm does; the 650-row arm picks 220. That position is flat:
+  157 has 0.24% of the mass, and vLLM's own two schedules rank 157 over 220
+  by 0.24 and 0.33 nats. Total variation to vLLM's default over its top 20,
+  positions 1-4: 650-row 0.0038 / 0.0480 / 0.0048 / 0.0047, 100-row
+  0.0012 / 0.0499 / 0.0057 / 0.0073, vLLM 256-token chunks 0.0025 / 0.0371
+  / 0.0074 / 0.0060. Neither width is consistently closer, and the two
+  widths differ less than vLLM's schedules differ from each other. The
+  arithmetic stays; the test (f75b04c6e3, 0ee19a81b2) now accepts a
+  different winner where the two widths' distributions are within 0.02
+  total variation over the reference's top 20, the measure the image tests
+  use (measured 0.0026 / 0.0048 / 0.0042 / 0.0022 at positions 1-4), and
+  still requires every logit within 4.
+
+#### Checks (GB10 unless noted)
+
+- `inkling2 generate --check-ops 8`: all 14 ops 0 of 8 mismatched rows,
+  `logScaledHeadNorm` included. `check-rows` at 4 and 8 rows: 0 of 64 rows
+  differ.
+- 64 greedy tokens of the code prompt, planned and eager: ids identical to
+  the base's (9ede96dad7), so the paired head norms moved no bit.
+- Release tests: "appends prompt rows at once", "batched steps", "greedy
+  head chooses", "GGUF NVFP4 expert banks", "wide appends past the local
+  window" and "planned prefill with another sequence's steps between
+  narrowed appends" pass. Unit filters `Inkling`/`inkling` (pruned Debug
+  binary): 27 passed, 16 skipped, 0 failed. `inkling2-backward-readout-tests`:
+  20 of 20.
+- `zig build check -Dstrip=true` with and without `-Dcuda=true` (glowworm)
+  and Metal (stinkbug) pass; `scripts/check_pruned_builds.sh --jobs 2`: 68
+  builds, 0 failed. These and the tests ran on trees that also held the
+  fused relative commit (a superset of this head's code).
+
+Not done: Q8_0 attention in the ops session (above); the controllers'
+grouped projections and the three-controller call on global layers; the
+fused relative prefill's planned-arena growth (side branch); the first
+token at depth (7-22% behind resident BF16 without the side branch); the
+CUDA GGUF first token; the flip (ops is still 1.4-2.5 ms a token behind
+resident BF16 and 4.4-5.3 behind the resident Q8_0 default); the
+attention-match port; the trainers.
+
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
 `diffusion_gemma_ops.zig` runs a text refinement pass with existing
