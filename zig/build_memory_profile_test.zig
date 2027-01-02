@@ -156,7 +156,7 @@ test "stripped server compilers reserve twenty percent rounded to scheduler unit
     try expectReservation(.linux_fast, "antfly-storage-ordinals", .fast, 138_000_000);
     try expectReservation(.linux_fast, "antfly-build-info", .fast, 123_000_000);
     try expectReservation(.linux_fast, "antfly-runtime-enrichment_compute", .fast, 707_000_000);
-    try expectReservation(.linux_fast, "antfly-runtime-api_kernel", .fast, 11_290_796_032);
+    try expectReservation(.linux_fast, "antfly-runtime-api_kernel", .fast, 11_310_477_312);
     try expectReservation(.linux_fast, "antfly-storage-kernel", .fast, 11_237_855_232);
     try expectReservation(.linux_fast, "antfly-runtime-serverless", .fast, 4_531_306_496);
     try expectReservation(.linux_fast, "antfly-unicode-slug-tables", .fast, 132_000_000);

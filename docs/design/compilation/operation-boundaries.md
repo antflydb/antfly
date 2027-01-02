@@ -468,9 +468,9 @@ recovery and version checks differ across owners. A new batch interface
 would still have to preserve these lifetimes for very little duplicated
 planner code. SQL has more overlap, but the compiler returns an allocator-
 owned AST and the binder depends on catalog and parameter types.
-Moving evaluation would put a call on the row path. Keep both existing
-plans and the shared tables. Revisit the SQL compiler if a complete
-statement can consume and release a bound plan within one owner.
+Moving evaluation would put a call on the row path. The first extraction
+kept both plans and the shared tables. The [follow-up](#native-sql-compilation-and-ranked-reduction)
+below transfers an entire parse arena and leaves binding with the caller.
 
 With 31 alternating pairs on Darwin, `tools/measure_runtime_tables.py --sql`
 measured shared arity lookup at 1.99 vs 6.73 ms per Debug batch and
@@ -723,32 +723,37 @@ adapter still rejects incomplete or inconsistent results before delivery.
 Temporal, primary-only and vector-only queries skip the array of
 per-shard text statistics.
 
-The API, storage adapter and distributed archives call one hidden native
-SQL entry point on Darwin and Linux. Serverless uses the SQL types without
-calling the compiler. Lite, WASM and other targets use the local frontend.
-The grammar is a distinct module. A native client selects a small module
-without the parser source, so Zig can reuse its archive after a grammar edit.
-The SQL provider has no import for a storage implementation, inference,
-HTTP or Raft. A change to a shared result type can still require a rebuild.
+On Apple Silicon Debug and ReleaseFast and Linux x86-64 Debug, the API,
+storage adapter and distributed archives share a hidden SQL entry point.
+Linux x86-64 ReleaseFast retains the faster direct path. Other targets,
+Lite and WASM also compile locally. Serverless uses SQL types without
+calling the compiler. The grammar is a separate module. Linked clients
+import a marker in its place, so a private grammar edit can reuse their
+archives. The provider has no import for a storage implementation,
+inference, HTTP or Raft. Shared result type edits can still affect callers.
 
 The entry point is synchronous and private to a build. Both sides must
-come from the same source revision, Zig version and target. The versioned
-symbol and layout fingerprint cover the public types of the exchange and
-the two syntax tree tag sets. Changes to nested payload meaning still
-require an interface review. Only named status codes cross the boundary.
-The callback translates cancellation to an explicit status. A successful
-statement or scalar result moves its arena to the caller, which releases
-it once. Tenant commands use the caller's request arena. No catalog,
-transaction or read lease travels through this entry point.
+use the same source revision, Zig version, target and code generation
+backend. The versioned symbol and layout fingerprint cover the public
+types of the exchange and the two syntax tree tag sets. Changes to nested
+payload meaning still require an interface review. Only named status
+codes cross the boundary. The layout check rejects a backend mismatch
+before touching the allocator vtable. The callback translates cancellation
+to an explicit status. A successful statement or scalar result moves
+its arena to the caller, which releases it once. Tenant commands use
+the caller's request arena. No catalog, transaction or read lease travels
+through this entry point.
 
-The lexer borrows up to 32 token slots from the stack. Dense input spills
+The lexer borrows up to 40 token slots from the stack. Dense input spills
 to a scratch arena with a controlled copy. Decoded strings and spill
-buffers die with the parse. The native compiler reserves the first syntax
-block for common scalar and SELECT inputs to reduce calls through the
-allocator. The returned tree owns its names and literal data. The linked
-client runs the existing compiler regression corpus with the grammar
-absent. It also overwrites the original input, tests both cancellation
-identities and rejects a layout mismatch before dereferencing the payload.
+buffers die with the parse. The native compiler builds common scalar
+and SELECT nodes in an arena-owned block with a private cursor. Overflow
+falls back to the same arena. The cursor avoids an atomic operation per
+node. The returned tree owns its names and literal data. The linked client
+runs the existing compiler regression corpus with the grammar absent.
+Tests also overwrite the original input, check cancellation, inject
+allocation failures across both spill paths and reject a layout mismatch
+before reading the payload.
 
 The restore-owner tests now include the fixed bytes of a v11 logical
 snapshot. The table encoder and supporting codecs were unchanged from
@@ -762,32 +767,185 @@ Run from `zig/` with the pinned compiler. Repeat with `-Doptimize=fast`.
 
 ```sh
 python3 tools/run_bounded_zig_build.py -- build \
-  sql-compiler-owner-test lib-sql-parser-test query-coordinator-test \
-  antfly-api-restore-owner-test antfly-serverless-ranking-test \
-  sql-compiler-bench serverless-fusion-bench -Doptimize=debug \
+  operation-tests antfly-api-restore-owner-test -Doptimize=debug \
   -Dstrip=true -Dlocal-inference=false -Dmetal=false -Dcuda=false \
   -Dsystem-blas=false -j1 --summary all
 ```
 
-Darwin arm64, 31 alternating pairs per workload. The timers include
-release of the result. A separate pass counts allocations and bytes and
-checks that all memory was released. Each timed batch verifies its output
-digest. SQL compares the direct frontend with the linked implementation
-using the same lexer. Fusion compares copying each new ID with transferring
-its ownership. Both sides collect the same absolute prefixes from three
-overlapping ranked lists with ties. The deep page starts at 480 and returns
-32 IDs. These are in-process measurements. They exclude catalog access,
-execution, remote I/O and artifact decoding.
+Each workload runs 31 alternating pairs. The timers include result
+release. A separate pass counts allocations and checks that all memory
+was released. Timed batches verify output digests. SQL compares direct
+and linked compilation with the same lexer. Fusion compares copying new
+IDs with the ownership transfer introduced in #2343. Both collect the
+same absolute prefixes from three overlapping ranked lists with ties.
+The deep page starts at 480 and returns 32 IDs. These in-process probes
+exclude catalog access, execution, remote I/O and artifact decoding.
 
-| Workload | Debug ns/op | Fast ns/op | Fast operations/s | Allocations | Requested bytes |
+The Darwin SQL cells use medians across five runs of the same executable.
+Fusion and Linux use one run per profile. The Linux rows use the initial
+[Debug](https://github.com/antflydb/antfly/actions/runs/53254724128) and
+[Fast](https://github.com/antflydb/antfly/actions/runs/53254721907)
+runs. The SQL comparison exercises the linked compiler even where
+production selects direct parsing.
+Fast means ReleaseFast. Each rate corresponds to the median batch before
+rounding the time per operation.
+
+| Host and workload | Debug ns/op | Fast ns/op | Fast operations/s | Allocations | Requested bytes |
 |---|---:|---:|---:|---:|---:|
-| Scalar | 2,675 → 2,551 | 296 → 247 | 3,375,527 → 4,040,404 | 3 → 1 | 1,638 → 1,224 |
-| Point SELECT | 5,030 → 5,050 | 538 → 513 | 1,857,585 → 1,948,051 | 3 → 1 | 1,474 → 1,224 |
-| Grouped SELECT | 11,930 → 11,875 | 1,315 → 1,305 | 760,456 → 766,283 | 5 → 2 | 5,788 → 5,256 |
-| First page, reciprocal rank | 32,750 → 23,841 | 2,800 → 2,216 | 357,142 → 451,127 | 126 → 90 | 6,732 → 6,264 |
-| Deep page, weighted sum | 765,000 → 609,000 | 59,125 → 51,375 | 16,913 → 19,464 | 2,116 → 1,588 | 146,752 → 139,888 |
+| Darwin scalar | 2,608 → 2,508 | 267 → 233 | 3,738,317 → 4,278,074 | 3 → 1 | 1,638 → 1,440 |
+| Darwin point SELECT | 4,945 → 4,916 | 500 → 486 | 2,000,000 → 2,054,794 | 3 → 1 | 1,474 → 1,224 |
+| Darwin grouped SELECT | 11,395 → 11,525 | 1,080 → 1,095 | 925,925 → 913,242 | 4 → 1 | 3,676 → 3,144 |
+| Darwin first page, reciprocal rank | 32,791 → 23,741 | 2,683 → 2,125 | 372,670 → 470,588 | 126 → 90 | 6,732 → 6,264 |
+| Darwin deep page, weighted sum | 775,125 → 621,875 | 60,250 → 50,375 | 16,597 → 19,851 | 2,116 → 1,588 | 146,752 → 139,888 |
+| Linux scalar | 7,631 → 7,279 | 550 → 581 | 1,815,335 → 1,719,062 | 3 → 1 | 1,638 → 1,440 |
+| Linux point SELECT | 14,981 → 15,077 | 1,163 → 1,273 | 859,204 → 785,145 | 3 → 1 | 1,474 → 1,224 |
+| Linux grouped SELECT | 33,005 → 32,438 | 2,709 → 2,785 | 369,105 → 358,976 | 4 → 1 | 3,676 → 3,144 |
+| Linux first page, reciprocal rank | 70,983 → 53,730 | 5,030 → 4,151 | 198,780 → 240,900 | 126 → 90 | 6,732 → 6,264 |
+| Linux deep page, weighted sum | 1,725,267 → 1,432,884 | 143,490 → 121,525 | 6,969 → 8,228 | 2,116 → 1,588 | 146,752 → 139,888 |
 
-The point SELECT median rose 0.4% in Debug. Treat changes around one
-percent as inconclusive. The most consistent result is fewer allocations.
-The earlier native prototype without the first block reservation took
-573 ns versus 526 ns for the point SELECT in Fast.
+In the Darwin SQL runs the median of the five paired percentage changes
+for grouped SELECT was +0.39% in Debug and +0.45% in Fast. Computing
+a ratio of the two median times in the table gives a different estimate.
+Treat changes around one percent as inconclusive.
+
+The first Linux Fast run took 2.8–9.5% longer for linked SQL. The
+[second](https://github.com/antflydb/antfly/actions/runs/53257747999)
+and [third runs](https://github.com/antflydb/antfly/actions/runs/53258038182)
+confirmed the cost on scalar and point queries. Across the three runs the
+median paired increases were 9.0% and 10.0% respectively. Grouped SELECT
+ranged from −0.5% to +2.8%. The production profile keeps direct parsing
+despite the smaller archives and faster grammar edits in the experiment.
+Including the [second](https://github.com/antflydb/antfly/actions/runs/53257745369)
+and [third](https://github.com/antflydb/antfly/actions/runs/53258035575)
+Linux Debug runs gave median changes of −3.7%, −0.6% and −1.7% for
+scalar, point and grouped queries.
+
+Both SQL paths use the same scratch lexer. A separate comparison runs
+the previous arena-only tokenization call and the new scratch call in
+the same process. The second query has 24 numeric literals and a quoted
+string, forcing a spill beyond 40 tokens. The checksums include token
+kinds, source spans and text. Each row uses 31 alternating pairs.
+
+| Host and lexer input | Debug ns/op | Fast ns/op | Fast operations/s | Allocations | Requested bytes |
+|---|---:|---:|---:|---:|---:|
+| Darwin point | 2,761 → 2,625 | 247 → 230 | 4,040,404 → 4,347,826 | 1 → 0 | 1,092 → 0 |
+| Darwin spill | 5,170 → 4,745 | 515 → 470 | 1,941,747 → 2,127,659 | 2 → 1 | 6,966 → 3,912 |
+| Linux point | 5,630 → 5,190 | 816 → 759 | 1,224,196 → 1,315,940 | 1 → 0 | 1,092 → 0 |
+| Linux spill | 11,013 → 10,072 | 1,810 → 1,615 | 552,211 → 618,984 | 2 → 1 | 6,966 → 3,912 |
+
+### Build and cache evidence
+
+The extraction comparison uses `a5348e2cb3` and `f0eec70f73`, except
+for Linux Fast which uses `e4ef519022` with the direct parser. These
+measurements predate the final refinement to the captured query window.
+The shared profiles also predate the backend check and syntax buffer
+tuning. Each profile used pinned Nix Zig 0.17.0 with `-Dstrip=true`,
+`-Dlocal-inference=false`, Metal, CUDA and system BLAS off and one build job.
+No complete server build or link was used. Darwin ran API, storage adapter,
+distributed and serverless in sequence in a fresh source snapshot per side.
+Later units could reuse shared prerequisites. Linux used a fresh snapshot per
+unit on baseline x86_64 GNU runners. Both sides used the same flags.
+Wall and summed child CPU times include setup.
+Process and tree memory are sampled peaks, including dependencies of the
+requested step. Other work was running on the Darwin host.
+
+The Linux [Debug control](https://github.com/antflydb/antfly/actions/runs/53239571151)
+and [candidate](https://github.com/antflydb/antfly/actions/runs/53241870229)
+used separate jobs. The storage row uses the
+[matched repeat](https://github.com/antflydb/antfly/actions/runs/53245437587).
+The [Fast control](https://github.com/antflydb/antfly/actions/runs/53239568617)
+and [candidate](https://github.com/antflydb/antfly/actions/runs/53256877820)
+also ran separately. Use the `before` records of the control runs. Their
+`after` records are from the earlier prototype.
+
+| Unit | Wall s | CPU s | Process GiB | Tree GiB | Consumer code bytes | Consumer archive bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Darwin Debug API | 123.7 → 121.0 | 129.5 → 131.6 | 10.16 → 7.97 | 10.24 → 7.97 | 135,944,152 → 135,259,056 | 245,264,416 → 244,155,080 |
+| Darwin Debug Storage | 103.5 → 100.8 | 105.1 → 101.6 | 9.52 → 9.48 | 9.60 → 9.55 | 138,489,792 → 137,795,488 | 246,844,960 → 245,715,856 |
+| Darwin Debug Distributed | 83.4 → 82.4 | 86.1 → 84.1 | 7.15 → 7.08 | 7.22 → 7.16 | 101,868,440 → 101,013,192 | 197,818,672 → 196,317,264 |
+| Darwin Debug Serverless | 48.8 → 47.6 | 51.1 → 49.7 | 3.47 → 3.39 | 3.55 → 3.47 | 40,691,016 → 40,694,084 | 73,307,736 → 73,311,656 |
+| Darwin Fast API | 1,032.1 → 1,000.0 | 1,037.2 → 1,005.8 | 17.57 → 17.69 | 17.57 → 17.69 | 77,111,912 → 76,715,652 | 116,392,368 → 115,805,000 |
+| Darwin Fast Storage | 949.8 → 945.3 | 947.4 → 943.1 | 21.35 → 17.01 | 21.43 → 17.01 | 73,624,776 → 73,221,892 | 111,434,808 → 110,837,624 |
+| Darwin Fast Distributed | 748.1 → 900.8 | 744.9 → 893.4 | 13.28 → 16.76 | 13.29 → 16.84 | 57,123,784 → 56,665,072 | 94,189,464 → 93,472,920 |
+| Darwin Fast Serverless | 285.3 → 268.6 | 284.5 → 268.4 | 6.80 → 6.79 | 6.87 → 6.87 | 19,858,996 → 19,859,140 | 30,172,520 → 30,172,296 |
+| Linux Debug API | 439.5 → 469.3 | 459.4 → 478.4 | 9.14 → 8.69 | 9.22 → 8.76 | 153,731,274 → 152,980,234 | 223,702,222 → 222,663,318 |
+| Linux Debug Storage | 465.7 → 513.8 | 479.1 → 524.2 | 9.81 → 9.38 | 9.89 → 9.46 | 155,388,792 → 154,634,187 | 311,232,546 → 309,864,826 |
+| Linux Debug Distributed | 342.2 → 349.5 | 358.1 → 367.5 | 7.28 → 6.83 | 7.35 → 6.91 | 112,511,539 → 111,575,747 | 179,469,330 → 178,082,626 |
+| Linux Debug Serverless | 191.0 → 216.9 | 213.6 → 237.2 | 4.03 → 4.03 | 4.11 → 4.11 | 46,642,013 → 46,645,101 | 67,462,604 → 67,465,988 |
+| Linux Fast API | 4,133.2 → 3,328.2 | 4,160.3 → 3,337.4 | 10.52 → 10.53 | 10.60 → 10.61 | 91,313,165 → 91,313,709 | 127,290,366 → 127,289,918 |
+| Linux Fast Storage | 3,394.4 → 2,999.1 | 3,414.3 → 3,009.0 | 10.45 → 10.45 | 10.53 → 10.52 | 86,709,295 → 86,709,340 | 145,096,794 → 145,101,018 |
+| Linux Fast Distributed | 2,528.7 → 2,243.8 | 2,540.6 → 2,257.3 | 8.25 → 8.28 | 8.32 → 8.36 | 65,516,080 → 65,516,128 | 100,044,138 → 100,043,154 |
+| Linux Fast Serverless | 1,096.3 → 885.4 | 1,112.7 → 903.1 | 4.21 → 4.20 | 4.28 → 4.28 | 23,413,952 → 23,413,808 | 33,148,516 → 33,148,388 |
+
+| Four consumers plus shared archives counted once | Code bytes | Archive bytes | Change in code |
+|---|---:|---:|---:|
+| Darwin Debug | 417,000,068 → 416,278,360 | 763,254,032 → 762,289,792 | −721,708 (0.17%) |
+| Darwin Fast | 227,722,296 → 226,981,564 | 352,195,096 → 351,167,248 | −740,732 (0.33%) |
+| Linux Debug | 468,278,127 → 467,434,022 | 781,881,928 → 780,641,402 | −844,105 (0.18%) |
+| Linux Fast | 266,954,942 → 266,955,547 | 405,587,120 → 405,589,912 | +605 (<0.001%) |
+
+Each consumer row excludes independent archives. Totals include each
+shared archive once, for eight archives in the shared SQL profiles and
+seven in the controls and Linux Fast. Text counts include padding.
+The numbers do not predict final executable size.
+
+Rechecking the final Darwin SQL archive after the buffer changes added
+3,384 bytes of text and 7,144 archive bytes in Debug and 672 bytes of
+text and 2,336 archive bytes in Fast versus the measured candidate.
+
+The material gain is the smaller rebuild after a private edit. Cold builds
+varied in both directions. On the first Linux Debug storage runs the times
+were 430.5 → 511.2 s. The same-runner repeat still took about 10% longer.
+A reverse-order Darwin Fast distributed repeat took 785.0 → 745.9 s
+wall and 792.2 → 754.2 s CPU, with
+18.12 → 16.14 GiB process and 18.20 → 16.21 GiB tree peaks. There is no
+consistent cold-build speedup.
+
+Separating LLVM code generation on Darwin Fast API was worse. The trial
+took 1,512.9 s wall and 1,517.2 s CPU with 20.00 GiB process and 20.81 GiB
+tree peaks. It emitted 77,542,188 bytes of text in a 117,366,336-byte
+archive. The single-pass build remains in place. The scheduler retains
+the larger historical peaks where applicable. The new Linux Fast API
+peak of 11,310,477,312 bytes raises its reservation from 12.62 to
+12.64 GiB including 20% headroom.
+
+The largest cold SQL compiler processes used 1,146,028,032 and
+1,162,100,736 bytes in Darwin Debug and Fast. These were isolated serial measurements with a
+deliberately low test reservation to obtain Zig's exact byte counts. The
+[Linux Debug](https://github.com/antflydb/antfly/actions/runs/53248057016)
+and [Fast](https://github.com/antflydb/antfly/actions/runs/53248054763)
+isolated commands recorded 1,210,676 and 1,210,164 KiB respectively using
+`/usr/bin/time -v`. Scheduling uses 20% headroom over cold peaks in
+profiles that link the archive. Linux Fast has no production reservation
+for the experimental compiler.
+
+Both Darwin and [Linux](https://github.com/antflydb/antfly/actions/runs/53241872429)
+checked 15 compiler steps and the embedded link. The Linux cache phase
+passed. Its subsequent linked tests exposed an allocator backend mismatch.
+The focused [Debug](https://github.com/antflydb/antfly/actions/runs/53258035575)
+and [Fast](https://github.com/antflydb/antfly/actions/runs/53258038182)
+reruns exercise both paths with matching backends.
+
+| Edit | Recompiled | Lite link |
+|---|---|---|
+| Warm control | None | Cached |
+| HTTP handler or restore staging driver | API | Cached |
+| Raft | Distributed and Raft tests | Cached |
+| Private coordinator | Just that coordinator | Cached |
+| Native SQL provider | SQL | Cached |
+| Statement grammar | SQL and embedded engine | Relinked |
+| Lite restore staging | Storage adapter and embedded engine | Relinked |
+
+In Linux Debug, isolated edits to the grammar took 5.4, 4.6 and 4.3 s
+in the API, storage and distributed builds. Each consumer stayed cached.
+The combined check included Lite, taking 112.4 s on Darwin and 343.1 s
+on Linux. The [rejected Linux Fast experiment](https://github.com/antflydb/antfly/actions/runs/53241867932)
+saved 885,863 bytes of code and took 20.9, 15.5 and 26.4 s for isolated
+edits. The production Linux Fast profile recompiles the consumers after
+a grammar edit to preserve parsing throughput.
+
+Among the Darwin candidate archives, matching pre-link code in excess of one copy per
+family was largest in storage (10.26 MiB Debug, 1.67 MiB Fast), API
+(7.58, 1.01) and SQL (7.42, 0.71). Hash maps accounted for 4.37 and
+0.32 MiB. Relocations can differ. None of these counts establishes that
+a shared operation can safely replace the matching code.

@@ -107,7 +107,8 @@ profile before drawing whole-product conclusions.
 
 From `zig/`, request `runtime-unit-sql-compiler` for the independent frontend or
 `operation-archives` for the four server consumers and the backup, restore,
-query and SQL archives. Neither step links a server. For example, run
+and query archives, plus SQL when the server shares it. Neither step links
+a server. For example, run
 
 ```sh
 python3 tools/run_bounded_zig_build.py -- build operation-archives \
@@ -115,8 +116,14 @@ python3 tools/run_bounded_zig_build.py -- build operation-archives \
   -Dmetal=false -Dcuda=false -Dsystem-blas=false --summary all
 ```
 
-The same two steps are available on the Linux profiling workflow. Use
-`operation-cache` for the rebuild and embedded link checks, and
+Apple Silicon Debug and ReleaseFast and Linux x86-64 Debug share the SQL
+compiler. Linux x86-64 ReleaseFast uses the direct parser because it was
+faster on all three paired SQL workloads. The benchmark still builds both
+implementations so the decision can be retested.
+
+The Linux profiling workflow accepts both steps. Run `operation-tests` for
+the linked compiler, coordinators and runtime benchmarks without a cache
+matrix. Use `operation-cache` for the rebuild and embedded link checks, and
 `operation-costs` for isolated cold and private edit timings.
 [Operation ownership and measurements](../docs/design/compilation/operation-boundaries.md#native-sql-compilation-and-ranked-reduction)
 describes the scope of each comparison and the runtime probes.
@@ -552,11 +559,11 @@ measurement leaves the existing reservation in place.
 
 | Compiler | Mac Debug GiB | Linux Debug GiB | Mac Fast GiB | Linux Fast GiB |
 | --- | ---: | ---: | ---: | ---: |
-| API kernel | 13.29 | 16.76 | 28.19 | 12.62 |
+| API kernel | 13.29 | 16.76 | 28.19 | 12.64 |
 | Staged restore coordinator | 0.11 | 0.14 | 0.12 | 0.15 |
 | Backup coordinator | 0.11 | 0.14 | 0.12 | 0.15 |
 | Query coordinator | 0.11 | 0.14 | 0.12 | 0.15 |
-| Native SQL compiler | 1.28 | 1.39 | 1.30 | 1.38 |
+| Native SQL compiler | 1.28 | 1.39 | 1.30 | — |
 | Storage adapter | 12.57 | 14.53 | 26.63 | 12.56 |
 | Storage engine | 12.29 | 14.53 | 25.01 | 8.94 |
 | Distributed | 9.79 | 11.18 | 21.70 | 9.95 |
@@ -578,7 +585,9 @@ The [operation unit measurements](../docs/design/compilation/operation-boundarie
 raised the Apple Silicon Debug peaks for serverless, distributed and
 storage adapter compilers. They also supplied the Linux ReleaseFast
 distributed peak and raised the Linux ReleaseFast API peak to
-11,290,796,032 bytes. The Darwin ReleaseFast distributed compile at
+11,290,796,032 bytes. The [direct SQL profile](https://github.com/antflydb/antfly/actions/runs/53256877820/job/164926704181)
+raised that API peak to 11,310,477,312 bytes. The Darwin ReleaseFast
+distributed compile at
 `bdbd142d48` reported a peak of 19,395,936,256 bytes against its former
 19,318,486,016-byte reservation. The control at `7755b76494` also
 exceeded this limit, peaking at 19,417,579,520 bytes. The table uses
