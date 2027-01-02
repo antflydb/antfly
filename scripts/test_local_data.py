@@ -908,21 +908,98 @@ def _root_checkpoint(identity):
     return payload + zlib.crc32(payload).to_bytes(4, "little")
 
 
+def _initial_cursor(drill, node):
+    replicas = drill.storage.paths[node] / "replicas"
+    voter = replicas / f"group-12/node-{node}"
+    (voter / "wal").mkdir(parents=True)
+    (voter / "wal/directory.key").write_bytes(b"initial")
+    root = replicas / "root_identity.checkpoint"
+    root.write_bytes(_root_checkpoint(bytes([node]) * 16))
+    cursor = voter / "quepaxa-applied.v1"
+    cursor.write_bytes(bytes.fromhex(data_cursor(12, 7, 5)))
+    return root, cursor
+
+
+@pytest.mark.parametrize(
+    "change,reads",
+    [
+        ("publish", 2),
+        ("stopped", 1),
+        ("churn", 3),
+        ("in-place", 1),
+        ("damaged", 2),
+        ("link", 1),
+        ("directory", 1),
+        ("cancel", 1),
+    ],
+)
+def test_only_live_voters_can_resample_atomic_cursor_publication(
+    drill, monkeypatch, change, reads
+):
+    from contextlib import contextmanager
+    from recovery import authority, operation_control
+
+    drill.groups = (12,)
+    drill.shards = 1
+    _, cursor = _initial_cursor(drill, 4)
+    drill.api.processes = {} if change == "stopped" else {4: object()}
+    opened = authority.open_pinned
+    samples = 0
+
+    def interrupt():
+        raise InterruptedError("cancelled")
+
+    @contextmanager
+    def publish_after_read(observations):
+        nonlocal samples
+        with opened(observations) as stream:
+            yield stream
+            if observations[-1][0] != cursor:
+                return
+            samples += 1
+            if samples > 1 and change != "churn":
+                return
+            raw = bytes.fromhex(data_cursor(12, 7, 5 + samples))
+            if change == "in-place":
+                cursor.write_bytes(raw)
+                return
+            if change == "directory":
+                cursor.parent.rename(cursor.parent.with_name("old"))
+                cursor.parent.mkdir()
+            staged = cursor.with_suffix(".partial")
+            staged.write_bytes(
+                raw if change != "damaged" else raw[:-1] + bytes([raw[-1] ^ 1])
+            )
+            if change == "link":
+                cursor.unlink()
+                cursor.symlink_to(staged)
+                return
+            staged.replace(cursor)
+            if change == "cancel":
+                monkeypatch.setattr(operation_control, "check", interrupt)
+
+    monkeypatch.setattr(authority, "open_pinned", publish_after_read)
+    if change == "publish":
+        capture = {}
+        drill.stores(4, capture=capture)
+        assert capture == {"4": {"12": data_cursor(12, 7, 6)}}
+        assert drill.applied_indexes == {(4, 12): 6}
+    else:
+        error = InterruptedError if change == "cancel" else ValueError
+        with pytest.raises(error):
+            drill.stores(4)
+        assert not drill.applied_indexes and not drill.wal_pins
+    assert samples == reads
+
+
 def test_local_data_rotation_binds_session_store_to_each_replica(drill):
     drill.groups = (12,)
     drill.shards = 1
     cursors = {}
     roots = {}
     for node in data.DATA:
-        replicas = drill.storage.paths[node] / "replicas"
-        voter = replicas / f"group-12/node-{node}"
-        (voter / "wal").mkdir(parents=True)
-        (voter / "wal/directory.key").write_bytes(b"initial")
-        roots[node] = replicas / "root_identity.checkpoint"
+        roots[node], cursors[node] = _initial_cursor(drill, node)
         identity = bytes([node]) * 16
-        roots[node].write_bytes(_root_checkpoint(identity))
-        cursors[node] = voter / "quepaxa-applied.v1"
-        cursors[node].write_bytes(bytes.fromhex(data_cursor(12, 7, 5)))
         stores = drill.stores(node)
         assert len(stores) == 6
         assert (

@@ -36,6 +36,10 @@ from .evidence import (
 from .generations import current_generations, recovery_generation
 
 
+class FileGenerationChanged(ValueError):
+    """A pinned descriptor or its directory entry changed during the read."""
+
+
 def pin_file(path):
     """Keep the configured mount and the file it selected under observation."""
     mount = Path(path).absolute()
@@ -62,12 +66,12 @@ def open_pinned(observations):
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or file_generation(info) != generation:
-            raise ValueError("recovery file changed before reading")
+            raise FileGenerationChanged("recovery file changed before reading")
         yield stream, info.st_size
         if file_generation(os.fstat(fd)) != generation:
-            raise ValueError("recovery file changed while reading")
+            raise FileGenerationChanged("recovery file changed while reading")
     if not current_generations(observations):
-        raise ValueError("recovery file changed while loading")
+        raise FileGenerationChanged("recovery file changed while loading")
 
 
 def digest_pinned(observations, *, deadline=None):

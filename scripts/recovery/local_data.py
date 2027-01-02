@@ -632,7 +632,11 @@ class DataDrill(CatalogDrill):
 
     def stores(self, node, *, capture=None):
         pins = sample_initial_wals(
-            self.storage.paths[node], node, self.groups, self.incarnation.encode().hex()
+            self.storage.paths[node],
+            node,
+            self.groups,
+            self.incarnation.encode().hex(),
+            stopped=node not in self.api.processes,
         )
         identity = data_root_id(pins.root).hex()
         if self.data_roots.get(node, identity) != identity or any(
