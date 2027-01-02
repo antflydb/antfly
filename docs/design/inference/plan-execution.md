@@ -28057,12 +28057,23 @@ PyTorch bf16 in the same priority hold, medians in ms:
 11 to 16% faster than main from 60 s, where round three's device log-mel
 attempt moved nothing; still 13 to 29% behind PyTorch bf16 from 180 s (1.34
 to 1.47 before). Peaks: ours 688 MiB device and 618 MiB RSS, main 689 /
-631, PyTorch bf16 555 / 2,381. Against PyTorch's segments ours has a
-diarization error of 6.5, 8.8, 9.2, 16.1 and 14.8% by length; the sweep
-scores only ours against the reference, so main's figure for the same
-hold is not in it. A CLI comparison of base and head segments on CUDA (180,
-300 and 600 s) was queued at hand-back (`~/enc4/res/gdiar.txt`); on Metal
-the CLI segments of 60, 180 and 600 s are identical.
+631, PyTorch bf16 555 / 2,381.
+
+**But the segments changed on CUDA, for the worse, so the fused step is
+off there.** The CLI's segments of base and head (CUDA, 642262d845) are
+identical at 180 s but differ at 300 and 600 s: besides 10 ms boundary
+shifts, head marks three quiet stretches of about 9 s each (225.6 to 234.7
+s, 285.6 to 294.7 s, 465.6 to 474.7 s) as speaker 1, where base and
+PyTorch bf16 leave them silent (PyTorch: 225.24 to 234.71 s has two blips
+of 0.1 s). The front end's DFT products are `linearNoBias` calls, which on
+the diarizer's CUDA backend run as TF32 projections (`tf32_projections`);
+the rounding of quiet frames' spectra is the likely cause (inferred, not
+isolated). `Model.embedRange` now returns null on CUDA (3d81debe6b), so CUDA steps take the host transform as before and
+the CUDA numbers above are not what this branch ships; CUDA is at base's
+speed. Metal keeps the fused step: its F32 products give identical
+segments. The whole-recording `embedPcm` route uses the same device front
+end on CUDA and may share the problem; it was not checked. Making the front
+end's products exact F32 on CUDA is the way to get the 11 to 16% back.
 
 **Parakeet, sync-after-launch profile.** CUPTI being restricted, a
 temporary profiler (`~/enc4/prof`: a7c24a2808 plus `~/enc4/tmpprof.zig`,
@@ -28149,14 +28160,15 @@ Node tests (`test-extraction-runtime`, `-laya-`, `-decide-`, `-backends-`)
 against its `antfly-extraction-cpu.wasm` pass under Node 24 on the laptop:
 19 tests, 16 passed, 3 skipped. Glowworm's Node 22 has no `Float16Array`,
 which those tests need. The WebGPU and wasm64 `inference-wasm` builds,
-`test-wasm-compute`, `wasm -Dwasm=true` and `test-wasm-abi.mjs wasm32` were
-still running at hand-back (`~/enc4/logs/wasm.log`).
+`test-wasm-compute` and `wasm -Dwasm=true` pass too. `test-wasm-abi.mjs`
+and `test-webgpu-worker-transfers.mjs` were not run.
 
 ### Not done
 
-- The diarizer on CUDA is still 13 to 29% behind PyTorch bf16 from 180 s;
-  what remains is the 23 planned steps (14 ms each at 684 rows in round
-  three's trace) and the host work between them.
+- The diarizer on CUDA: the fused PCM-to-embedding step is off (TF32 front
+  end, above), so CUDA is at base (1.34 to 1.47 times PyTorch bf16 from 180
+  s). With the fused step on (and the changed segments) it measured 1.13
+  to 1.29.
 - The Parakeet concurrency gap on CUDA (x4 263 against 240, x8 479 against
   342) is not addressed; the profile above names the work.
 - NomicBERT: the planned route misses "not slower" for one text (+17%)
