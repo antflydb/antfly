@@ -531,6 +531,9 @@ const relative_score_source = @import("families/native/relative_score_softmax.zi
 pub const relative_score_softmax_entries = .{ .rows = relative_score_source.cuda_export, .merge = relative_score_source.cuda_merge_export };
 pub const relative_score_softmax = nativeProfile("relative_score_softmax_f32", "relative_score_softmax_f32.ptx", "relative_score_softmax_f32.cu", 75, relative_score_softmax_entries, &.{ "--fmad=false", "-std=c++17" });
 
+pub const conv2d_relu_depthwise_entries = .{ .fused = @import("antfly_tile").native_convolution.StencilReluDepthwise.export_name };
+pub const conv2d_relu_depthwise = nativeProfile("conv2d_relu_depthwise_f32", "conv2d_relu_depthwise_f32.ptx", "conv2d_relu_depthwise_f32.cu", 75, conv2d_relu_depthwise_entries, &.{"-std=c++17"});
+
 pub const quant_plane_f16_entries = .{ .q4_k = "antfly_q4_k_plane_f16", .q6_k = "antfly_q6_k_plane_f16" };
 pub const quant_plane_f16 = nativeProfile("quant_plane_f16", "quant_plane_f16.ptx", "quant_plane_f16.cu", 80, quant_plane_f16_entries, &.{ "--fmad=false", "-std=c++17" });
 
@@ -580,7 +583,7 @@ pub const memorilla_entries = .{
 };
 pub const memorilla = nativeProfile("memorilla", "memorilla_tiled_prefill.ptx", "memorilla_tiled_prefill.cu", 121, memorilla_entries, &.{"-std=c++17"});
 
-pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ [_]Profile{ paged_causal_prefill, bf16_weight_rows, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, bf16_logit_heads, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step, q6_k_pair_head, segment_attention, grouped_delta_chunk, silu_product_f16, unmasked_gqa_flash, precision_boundary };
+pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ [_]Profile{ paged_causal_prefill, bf16_weight_rows, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, relative_score_softmax, conv2d_relu_depthwise, quant_plane_f16, grouped_bf16_matmul, bf16_logit_heads, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step, q6_k_pair_head, segment_attention, grouped_delta_chunk, silu_product_f16, unmasked_gqa_flash, precision_boundary };
 
 /// Standalone images, families and exports are named for their operation,
 /// never a model or a device. The legacy exports that remain are listed here

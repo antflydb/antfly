@@ -281,6 +281,18 @@ const Weights = struct {
         return cb.linear(activation, w, b, rows, in_dim, out_dim);
     }
 
+    /// The role's (bias-free) projection with `bias` added: a vector that
+    /// is not the checkpoint's projection bias.
+    fn linearWithBias(self: *Weights, input: CT, rows: usize, in_dim: usize, out_dim: usize, layer: usize, role: Role, bias: CT) !CT {
+        var span = if (self.clock) |clock| try clock.start() else null;
+        const w = try self.get(layer, role, ".weight");
+        defer self.cb.free(w);
+        const out = try self.cb.linear(input, w, bias, rows, in_dim, out_dim);
+        errdefer self.cb.free(out);
+        if (span) |*value| try value.charge("linear_ns");
+        return out;
+    }
+
     const Fused = enum { silu, scale };
 
     /// The role's weight and bias with an activation or scale in one backend
@@ -434,6 +446,10 @@ pub fn subsample(cb: *const ComputeBackend, config: Config, features: FeatureSou
     var height = frames;
     var width = mels;
     const x = subsample: {
+        // The dense stage, its ReLU and the first depthwise stage in one
+        // backend operation when it has one (the dense planes are the
+        // subsampling's largest tensor); `fused` holds that depthwise output.
+        var fused: ?CT = null;
         var hidden = blk: {
             const image = switch (features) {
                 .host => |data| try cb.fromFloat32Shape(data, &shapeI32(.{ 1, 1, frames, mels })),
@@ -444,22 +460,46 @@ pub fn subsample(cb: *const ComputeBackend, config: Config, features: FeatureSou
             defer cb.free(cw);
             const cbias = try w.subsampling(0, .dense, ".bias");
             defer cb.free(cbias);
+            if (s.stages > 1) {
+                const dw_w = try w.subsampling(1, .depthwise, ".weight");
+                defer cb.free(dw_w);
+                const dw_b = try w.subsampling(1, .depthwise, ".bias");
+                defer cb.free(dw_b);
+                if (try cb.convReluDepthwise2d(image, cw, cbias, dw_w, dw_b, channels, height, width, kernel, stride, padding)) |value| {
+                    fused = value;
+                    // Both stages' output sizes.
+                    for (0..2) |_| {
+                        height = convOut(height, kernel, stride, padding);
+                        width = convOut(width, kernel, stride, padding);
+                    }
+                    break :blk null;
+                }
+            }
             const conv = try cb.conv2d(image, cw, cbias, 1, 1, channels, height, width, kernel, kernel, stride, stride, padding, padding, 1);
             defer cb.free(conv);
             height = convOut(height, kernel, stride, padding);
             width = convOut(width, kernel, stride, padding);
             break :blk try reluImage(cb, conv, channels, height, width);
         };
-        defer cb.free(hidden);
+        defer if (hidden) |value| cb.free(value);
+        errdefer if (fused) |value| cb.free(value);
         for (1..s.stages) |stage| {
-            const dw_w = try w.subsampling(stage, .depthwise, ".weight");
-            defer cb.free(dw_w);
-            const dw_b = try w.subsampling(stage, .depthwise, ".bias");
-            defer cb.free(dw_b);
-            const depthwise = try cb.conv2d(hidden, dw_w, dw_b, 1, channels, channels, height, width, kernel, kernel, stride, stride, padding, padding, channels);
+            const from_fused = fused != null;
+            const depthwise = if (fused) |value| taken: {
+                fused = null;
+                break :taken value;
+            } else direct: {
+                const dw_w = try w.subsampling(stage, .depthwise, ".weight");
+                defer cb.free(dw_w);
+                const dw_b = try w.subsampling(stage, .depthwise, ".bias");
+                defer cb.free(dw_b);
+                break :direct try cb.conv2d(hidden.?, dw_w, dw_b, 1, channels, channels, height, width, kernel, kernel, stride, stride, padding, padding, channels);
+            };
             defer cb.free(depthwise);
-            height = convOut(height, kernel, stride, padding);
-            width = convOut(width, kernel, stride, padding);
+            if (!from_fused) {
+                height = convOut(height, kernel, stride, padding);
+                width = convOut(width, kernel, stride, padding);
+            }
             const pw_w = try w.subsampling(stage, .pointwise, ".weight");
             defer cb.free(pw_w);
             const pw_b = try w.subsampling(stage, .pointwise, ".bias");
@@ -471,14 +511,14 @@ pub fn subsample(cb: *const ComputeBackend, config: Config, features: FeatureSou
                 defer cb.free(pointwise);
                 break :direct try reluImage(cb, pointwise, channels, height, width);
             };
-            cb.free(hidden);
+            if (hidden) |value| cb.free(value);
             hidden = next;
         }
         const t = height;
         if (t == 0) return error.AudioTooShort;
         if (width != s.out_bins) return error.InvalidInputShape;
         // [1, C, T, F] -> [T, C * F]
-        const time_major = try cb.primTranspose(hidden, &.{ 0, 2, 1, 3 }, &shapeI64(.{ 1, channels, t, width }));
+        const time_major = try cb.primTranspose(hidden.?, &.{ 0, 2, 1, 3 }, &shapeI64(.{ 1, channels, t, width }));
         defer cb.free(time_major);
         const rows = try cb.primReshape(time_major, &shapeI64(.{ t, channels * width }));
         defer cb.free(rows);
@@ -838,8 +878,6 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     const d = config.width;
     const bias = config.projection_bias;
 
-    const q = try w.linear(input, t, d, d, bias, layer, .query);
-    defer cb.free(q);
     const k = try w.linear(input, t, d, d, bias, layer, .key);
     defer cb.free(k);
     const v = try w.linear(input, t, d, d, bias, layer, .value);
@@ -855,9 +893,24 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     defer cb.free(bias_u_flat);
     const bias_v_flat = try cb.primReshape(bias_v, &shapeI64(.{d}));
     defer cb.free(bias_v_flat);
-    const q_u = try addRowVector(cb, q, bias_u_flat, t, d);
+    // q + u and q + v: as two projections with those biases where the
+    // backend prefers it (no checkpoint query bias to fold in), else one
+    // projection and two row-vector adds.
+    var q_pair: [2]CT = undefined;
+    if (!bias and cb.traits().biased_query_pair) {
+        q_pair[0] = try w.linearWithBias(input, t, d, d, layer, .query, bias_u_flat);
+        errdefer cb.free(q_pair[0]);
+        q_pair[1] = try w.linearWithBias(input, t, d, d, layer, .query, bias_v_flat);
+    } else {
+        const q = try w.linear(input, t, d, d, bias, layer, .query);
+        defer cb.free(q);
+        q_pair[0] = try addRowVector(cb, q, bias_u_flat, t, d);
+        errdefer cb.free(q_pair[0]);
+        q_pair[1] = try addRowVector(cb, q, bias_v_flat, t, d);
+    }
+    const q_u = q_pair[0];
     defer cb.free(q_u);
-    const q_v = try addRowVector(cb, q, bias_v_flat, t, d);
+    const q_v = q_pair[1];
     defer cb.free(q_v);
 
     const context = if (lengths.len == 1) try attentionCore(cb, allocator, config, w, layer, positions, q_u, q_v, k, v, t) else stacked: {
@@ -1566,4 +1619,111 @@ test "position cache preserves resident shorter views and its byte budget" {
     cache.rollback(&cb);
     try std.testing.expectEqual(@as(usize, 0), cache.frames);
     try std.testing.expectEqual(@as(usize, 0), cache.layers.len);
+}
+
+test "conformer CUDA subsampling and relative attention routes match the generic CUDA routes" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    const a = std.testing.allocator;
+    var compute = cuda.CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    try compute.enableGraphBlas(false);
+    if (compute.graph_blas == null) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+
+    // Subsampling stages: dense 3x3/2 over one channel, ReLU, depthwise
+    // 3x3/2, pointwise. The fused dense-ReLU-depthwise program must equal
+    // the direct chain bit for bit; the pointwise GEMM is F32 in another
+    // summation order.
+    const channels = 64;
+    const height = 37;
+    const width = 20;
+    const values = struct {
+        fn fill(allocator: std.mem.Allocator, count: usize, seed: f32) ![]f32 {
+            const out = try allocator.alloc(f32, count);
+            for (out, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i)) * seed + seed);
+            return out;
+        }
+    };
+    const image_values = try values.fill(a, height * width, 0.37);
+    defer a.free(image_values);
+    const tensors = .{
+        .{ channels * 9, 0.11 }, .{ channels, 0.53 }, .{ channels * 9, 0.29 }, .{ channels, 0.71 }, .{ channels * channels, 0.013 }, .{ channels, 0.61 },
+    };
+    var made: [6]CT = undefined;
+    inline for (tensors, 0..) |spec, index| {
+        const data = try values.fill(a, spec[0], spec[1]);
+        defer a.free(data);
+        made[index] = try cb.fromFloat32Shape(data, &shapeI32(.{spec[0]}));
+    }
+    defer for (made) |tensor| cb.free(tensor);
+    const image = try cb.fromFloat32Shape(image_values, &shapeI32(.{ 1, 1, height, width }));
+    defer cb.free(image);
+    const mid_h = convOut(height, 3, 2, 1);
+    const mid_w = convOut(width, 3, 2, 1);
+    const out_h = convOut(mid_h, 3, 2, 1);
+    const out_w = convOut(mid_w, 3, 2, 1);
+
+    compute.pointwise_conv_vendor = false;
+    try std.testing.expect((try cb.convReluDepthwise2d(image, made[0], made[1], made[2], made[3], channels, height, width, 3, 2, 1)) == null);
+    const dense = try cb.conv2d(image, made[0], made[1], 1, 1, channels, height, width, 3, 3, 2, 2, 1, 1, 1);
+    defer cb.free(dense);
+    const active = try reluImage(&cb, dense, channels, mid_h, mid_w);
+    defer cb.free(active);
+    const depthwise = try cb.conv2d(active, made[2], made[3], 1, channels, channels, mid_h, mid_w, 3, 3, 2, 2, 1, 1, channels);
+    defer cb.free(depthwise);
+    const pointwise = try cb.conv2d(depthwise, made[4], made[5], 1, channels, channels, out_h, out_w, 1, 1, 1, 1, 0, 0, 1);
+    defer cb.free(pointwise);
+
+    compute.pointwise_conv_vendor = true;
+    const fused = (try cb.convReluDepthwise2d(image, made[0], made[1], made[2], made[3], channels, height, width, 3, 2, 1)).?;
+    defer cb.free(fused);
+    const vendor = try cb.conv2d(fused, made[4], made[5], 1, channels, channels, out_h, out_w, 1, 1, 1, 1, 0, 0, 1);
+    defer cb.free(vendor);
+    const want_depthwise = try cb.toFloat32(depthwise, a);
+    defer a.free(want_depthwise);
+    const got_depthwise = try cb.toFloat32(fused, a);
+    defer a.free(got_depthwise);
+    try std.testing.expectEqualSlices(f32, want_depthwise, got_depthwise);
+    const want_pointwise = try cb.toFloat32(pointwise, a);
+    defer a.free(want_pointwise);
+    const got_pointwise = try cb.toFloat32(vendor, a);
+    defer a.free(got_pointwise);
+    try std.testing.expectEqual(want_pointwise.len, got_pointwise.len);
+    for (want_pointwise, got_pointwise) |expected, value| try std.testing.expectApproxEqAbs(expected, value, 1e-4 * @max(1, @abs(expected)));
+
+    // Token-major relative attention against the head-major tiles.
+    const heads = 4;
+    const head_dim = 32;
+    for ([_]usize{ 1, 7, 45 }) |t| {
+        const p = 2 * t - 1;
+        var inputs: [5]CT = undefined;
+        for (&inputs, 0..) |*slot, index| {
+            const rows = if (index == 4) p else t;
+            const data = try values.fill(a, rows * heads * head_dim, 0.17 + 0.09 * @as(f32, @floatFromInt(index)));
+            defer a.free(data);
+            slot.* = try cb.fromFloat32Shape(data, &shapeI32(.{ rows, heads * head_dim }));
+        }
+        defer for (inputs) |tensor| cb.free(tensor);
+        const factor = 1.0 / @sqrt(@as(f32, head_dim));
+        compute.token_major_relative_attention = false;
+        try std.testing.expect((try cb.relativeShiftAttention(inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], t, heads, head_dim, factor)) == null);
+        const tiled = try relativeAttentionTiled(&cb, a, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], t, heads, head_dim, t, t, null, null);
+        defer cb.free(tiled);
+        compute.token_major_relative_attention = true;
+        const direct = (try cb.relativeShiftAttention(inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], t, heads, head_dim, factor)).?;
+        defer cb.free(direct);
+        const want = try cb.toFloat32(tiled, a);
+        defer a.free(want);
+        const got = try cb.toFloat32(direct, a);
+        defer a.free(got);
+        try std.testing.expectEqual(want.len, got.len);
+        var worst: f32 = 0;
+        for (want, got) |expected, value| worst = @max(worst, @abs(expected - value));
+        std.debug.print("CUDA token-major relative attention t={d}: max |diff| {d}\n", .{ t, worst });
+        try std.testing.expect(worst < 1e-4);
+    }
 }

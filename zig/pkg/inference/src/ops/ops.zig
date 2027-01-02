@@ -283,6 +283,10 @@ pub const BackendTraits = struct {
     /// A 1x1 convolution is faster as a linear over channel-last rows than
     /// through `conv2d`.
     pointwise_conv_as_linear: bool = false,
+    /// Two projections of one input by one weight with different bias
+    /// vectors (a relative-attention query plus its content and position
+    /// biases) are cheaper than one projection and two broadcast row adds.
+    biased_query_pair: bool = false,
     /// The most rows one dense projection serves; a longer input projects
     /// in chunks of this many rows. 0 is unbounded. Metal's resident
     /// projections are qualified to 16,384 rows.
@@ -292,7 +296,7 @@ pub const BackendTraits = struct {
         return switch (backend_kind) {
             .native => .{ .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true },
             .metal => .{ .prefers_resident_inputs = true, .cache_attention_visible_spans = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
-            .cuda => .{ .attention_visible_spans = true, .cache_attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256 },
+            .cuda => .{ .biased_query_pair = true, .attention_visible_spans = true, .cache_attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256 },
             .wasm => .{ .command_frames = true, .cache_warm_rows = true },
             .webgpu => .{ .command_frames = true },
             else => .{},
@@ -4604,6 +4608,21 @@ pub const ComputeBackend = struct {
         linearSilu: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
         /// `(x · wᵀ + bias) * scale` in one operation.
         linearScaled: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize, scale: f32) anyerror!?CT = null,
+        /// `linear` (or `linearNoBias` with a null bias) in full F32
+        /// arithmetic: F32 operands and products with F32 accumulation,
+        /// whatever reduced-precision policy the backend applies to its other
+        /// projections (TF32 or half precision tensor cores). Null declines: the
+        /// backend has no such policy, so `linear` is already F32.
+        linearStrictF32: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: ?CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
+        /// A `kernel` x `kernel` convolution with stride `stride` and padding
+        /// `padding` of a one-channel NCHW image `[1, 1, height, width]` into
+        /// `channels` planes (with `dense_bias`), ReLU, then a depthwise
+        /// convolution of each plane with the same kernel, stride and padding
+        /// (with `depthwise_bias`): `[1, channels, out_h, out_w]` of the
+        /// depthwise stage, without the intermediate planes. The same products
+        /// as `conv2d`, `relu`, `conv2d` with `groups = channels`, summed in
+        /// the same order. Null declines.
+        convReluDepthwise2d: ?*const fn (ctx: *anyopaque, input: CT, dense_weight: CT, dense_bias: CT, depthwise_weight: CT, depthwise_bias: CT, channels: usize, height: usize, width: usize, kernel: usize, stride: usize, padding: usize) anyerror!?CT = null,
 
         /// Y = X @ W^T + bias + residual. Backends may fuse projection,
         /// bias, and residual add; callers fall back to linear + add.
@@ -7445,6 +7464,21 @@ pub const ComputeBackend = struct {
 
     pub fn linearScaled(self: *const ComputeBackend, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize, scale: f32) !?CT {
         if (self.vtable.linearScaled) |f| return f(self.ptr, input, weight, bias, rows, in_dim, out_dim, scale);
+        return null;
+    }
+
+    /// `linear` in full F32 arithmetic (`VTable.linearStrictF32`), or
+    /// `linearNoBias` when `bias` is null. Falls back to those entries on a
+    /// backend without a reduced-precision projection policy.
+    pub fn linearStrictF32(self: *const ComputeBackend, input: CT, weight: CT, bias: ?CT, rows: usize, in_dim: usize, out_dim: usize) !CT {
+        if (self.vtable.linearStrictF32) |f| if (try f(self.ptr, input, weight, bias, rows, in_dim, out_dim)) |out| return out;
+        return if (bias) |value| self.linear(input, weight, value, rows, in_dim, out_dim) else self.linearNoBias(input, weight, rows, in_dim, out_dim);
+    }
+
+    /// A one-channel convolution, ReLU and a depthwise convolution in one
+    /// pass (`VTable.convReluDepthwise2d`); null when the backend declines.
+    pub fn convReluDepthwise2d(self: *const ComputeBackend, input: CT, dense_weight: CT, dense_bias: CT, depthwise_weight: CT, depthwise_bias: CT, channels: usize, height: usize, width: usize, kernel: usize, stride: usize, padding: usize) !?CT {
+        if (self.vtable.convReluDepthwise2d) |f| return f(self.ptr, input, dense_weight, dense_bias, depthwise_weight, depthwise_bias, channels, height, width, kernel, stride, padding);
         return null;
     }
 

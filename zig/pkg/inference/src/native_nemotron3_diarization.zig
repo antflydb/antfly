@@ -284,6 +284,10 @@ pub const Model = struct {
         // The encoder's projections take TF32 tensor cores where the device
         // has them.
         compute.tf32_projections = compute.ctx.info.compute_major >= 8;
+        // The subsampling's pointwise convolutions as channel-major F32 GEMMs.
+        compute.pointwise_conv_vendor = true;
+        // Relative attention reads the token-major projections in place.
+        compute.token_major_relative_attention = true;
         try compute.enableGraphBlas(false);
         var weight_bytes: usize = 0;
         for (names) |name| {
@@ -456,18 +460,15 @@ pub const Model = struct {
     /// planned forward keyed by the sample and frame counts, so the features
     /// never cross to the host and the step makes one device round trip.
     /// `pcm` holds the samples of a recording of `total` samples from
-    /// `pcm_start` on. Null without a device front end, for a Sortformer
-    /// (its windowed embedding needs host context) or on CUDA (below): the
-    /// caller computes the features on the host.
+    /// `pcm_start` on. Null without a device front end or for a Sortformer
+    /// (its windowed embedding needs host context): the caller computes the
+    /// features on the host. The front end's products are full F32
+    /// (`linearStrictF32`) also on CUDA, where the encoder's projections are
+    /// TF32: TF32 front-end products turned three quiet stretches of the 300
+    /// and 600 s meetings into speech.
     pub fn embedRange(self: *Model, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize) !?[]f32 {
         if (self.frontend == null or self.config.encoder == .sortformer) return null;
         if (count == 0 or count % self.config.subsampling_factor != 0) return null;
-        // Not on CUDA yet: there the front end's DFT products run as the
-        // diarizer's TF32 projections, and on the 300 and 600 s meetings
-        // three quiet stretches of about 9 s each came out as speech that
-        // the host features and PyTorch leave silent. Metal's F32 products
-        // give the host features' segments.
-        if (self.compute.kind() == .cuda) return null;
         const Range = struct {
             model: *Model,
             allocator: std.mem.Allocator,
@@ -1145,6 +1146,55 @@ test "streamed diarization steps embed from PCM in one planned forward and agree
     }
     std.debug.print("diarization embed from PCM: streamed max |prob diff| {d}, thresholded disagreements {d}/{d}\n", .{ drift, disagreements, host.probabilities.items.len });
     try std.testing.expectEqual(@as(usize, 0), disagreements);
+}
+
+test "diarization device front end matches the host features over quiet audio on accelerated backends" {
+    try built_architectures.skipUnless(.parakeet);
+    const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    // A tone, then near silence: the quiet frames' spectra are where TF32
+    // front-end products (CUDA's projection policy for this model) strayed
+    // from the host transform.
+    const samples = try a.alloc(f32, @intCast(3 * Model.stream_step_frames * 160));
+    defer a.free(samples);
+    var state: u32 = 11;
+    for (samples, 0..) |*sample, i| {
+        state = state *% 1664525 +% 1013904223;
+        const noise = @as(f32, @floatFromInt(state >> 8)) / 16777216.0 - 0.5;
+        const t: f32 = @floatFromInt(i);
+        sample.* = if (i < samples.len / 3) 0.3 * @sin(t * 0.05) + 0.02 * noise else 2e-5 * noise;
+    }
+    var checked: usize = 0;
+    inline for (.{ Backend.metal, Backend.cuda }) |backend| {
+        if (Model.load(a, null, model_dir, backend)) |loaded| {
+            var model = loaded;
+            defer model.deinit();
+            if (model.config.encoder != .sortformer) if (model.frontend) |*frontend| {
+                var plan = try features_mod.LogMelPlan.init(a, model.featureConfig());
+                defer plan.deinit();
+                const first: u64 = Model.stream_step_frames;
+                const count: usize = 2 * Model.stream_step_frames;
+                const lo = plan.firstSample(first);
+                const hi = @min(samples.len, plan.endSample(first + count - 1));
+                const pcm = samples[@intCast(lo)..@intCast(hi)];
+                const expected = try plan.rangeAlloc(a, pcm, lo, samples.len, first, count);
+                defer a.free(expected);
+                const tensor = try frontend.featuresRange(&model.compute, a, pcm, lo, samples.len, first, count);
+                defer model.compute.free(tensor);
+                const actual = try model.compute.toFloat32(tensor, a);
+                defer a.free(actual);
+                try std.testing.expectEqual(expected.len, actual.len);
+                var worst: f32 = 0;
+                for (expected, actual) |e, v| worst = @max(worst, @abs(e - v));
+                std.debug.print("{s} diarization front end over quiet audio: max |log-mel diff| {d}\n", .{ @tagName(backend), worst });
+                try std.testing.expect(worst < 2e-3);
+                checked += 1;
+            };
+        } else |err| {
+            if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
+        }
+    }
+    if (checked == 0) return error.SkipZigTest;
 }
 
 test "nemotron3 diarization accelerated backends match native" {

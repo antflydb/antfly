@@ -173,3 +173,49 @@ pub const Stencil3x3Stride2Tile16 = struct {
         });
     }
 };
+
+/// A dense stencil over a one-channel image, ReLU, then a depthwise stencil
+/// of each plane with the same kernel, stride and padding, in one pass: each
+/// thread owns one output of the depthwise stage and evaluates the dense
+/// outputs under its taps in registers, so the dense planes are never
+/// stored. Both stages keep `Direct`'s arithmetic: the bias first, then the
+/// products in row-major tap order, accumulated one at a time (contracted to
+/// FMA as the direct program is), so the result equals `Direct`, ReLU and
+/// `Direct` with one group per channel bit for bit.
+pub const StencilReluDepthwise = struct {
+    pub const export_name = "antfly_conv2d_relu_depthwise_f32";
+    pub const threads = 256;
+    pub const cuda_source = "extern \"C\" __global__ void " ++ export_name ++
+        "(float *out, const float *input, const float *dense_weight, const float *dense_bias, const float *depthwise_weight, const float *depthwise_bias, unsigned int channels, unsigned int height, unsigned int width, unsigned int mid_h, unsigned int mid_w, unsigned int out_h, unsigned int out_w, unsigned int kernel, unsigned int stride, unsigned int padding) {\n" ++
+        \\    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        \\    if (idx >= channels * out_h * out_w) return;
+        \\    unsigned int ox = idx % out_w;
+        \\    unsigned int tmp = idx / out_w;
+        \\    unsigned int oy = tmp % out_h;
+        \\    unsigned int c = tmp / out_h;
+        \\    float acc = depthwise_bias[c];
+        \\    for (unsigned int ky = 0; ky < kernel; ++ky) {
+        \\        int my = (int)(oy * stride + ky) - (int)padding;
+        \\        if (my < 0 || my >= (int)mid_h) continue;
+        \\        for (unsigned int kx = 0; kx < kernel; ++kx) {
+        \\            int mx = (int)(ox * stride + kx) - (int)padding;
+        \\            if (mx < 0 || mx >= (int)mid_w) continue;
+        \\            float mid = dense_bias[c];
+        \\            for (unsigned int uy = 0; uy < kernel; ++uy) {
+        \\                int iy = (int)((unsigned int)my * stride + uy) - (int)padding;
+        \\                if (iy < 0 || iy >= (int)height) continue;
+        \\                for (unsigned int ux = 0; ux < kernel; ++ux) {
+        \\                    int ix = (int)((unsigned int)mx * stride + ux) - (int)padding;
+        \\                    if (ix < 0 || ix >= (int)width) continue;
+        \\                    mid += input[(unsigned int)iy * width + (unsigned int)ix] * dense_weight[(c * kernel + uy) * kernel + ux];
+        \\                }
+        \\            }
+        \\            mid = mid > 0.0f ? mid : 0.0f;
+        \\            acc += mid * depthwise_weight[(c * kernel + ky) * kernel + kx];
+        \\        }
+        \\    }
+        \\    out[idx] = acc;
+        \\}
+        \\
+    ;
+};
