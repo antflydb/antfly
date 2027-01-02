@@ -4322,6 +4322,49 @@ test "persistent index write and read" {
     }
 }
 
+test "text merge policy pins the writer tip through allocation failure" {
+    const t = std.testing;
+    const text_index_maintenance = @import("db/catalog/text_index_maintenance.zig");
+    var buf: [256]u8 = undefined;
+    const path = persistTmpPath(&buf);
+    defer cleanupPersistDir(path);
+    var index = try PersistentIndex.open(t.allocator, .{ .path = path });
+    defer index.close();
+    for ([_][]const u8{ "first", "second" }) |id| {
+        const segment = try buildSimpleSegment(t.allocator, id, "shared");
+        defer t.allocator.free(segment);
+        try index.indexSegment(segment);
+    }
+    const tip = index.acquireSnapshot();
+    defer tip.release();
+    const refs = @atomicLoad(u32, &tip.ref_count, .acquire);
+    // The allocation immediately before traversing the segments is a
+    // point at which replay could drop the writer's reference. Observe
+    // the scheduler's own pin here without relying on thread timing.
+    const Probe = struct {
+        snapshot: *index_mod.IndexSnapshot,
+        observed: u32 = 0,
+
+        fn fail(ctx: *anyopaque, _: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.observed = @atomicLoad(u32, &self.snapshot.ref_count, .acquire);
+            return null;
+        }
+    };
+    var probe = Probe{ .snapshot = tip };
+    const failing = Allocator{ .ptr = &probe, .vtable = &.{
+        .alloc = Probe.fail,
+        .resize = Allocator.noResize,
+        .remap = Allocator.noRemap,
+        .free = Allocator.noFree,
+    } };
+    try t.expectError(error.OutOfMemory, text_index_maintenance.needsMerge(failing, &index, .{}));
+    try t.expect(probe.observed > refs);
+    try t.expectEqual(refs, @atomicLoad(u32, &tip.ref_count, .acquire));
+    _ = try text_index_maintenance.needsMerge(t.allocator, &index, .{});
+    try t.expectEqual(refs, @atomicLoad(u32, &tip.ref_count, .acquire));
+}
+
 test "persistent index reopen recovery" {
     const alloc = std.testing.allocator;
     var path_buf: [256]u8 = undefined;
