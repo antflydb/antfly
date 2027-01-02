@@ -38,7 +38,7 @@ pub const TruncateFn = runtime_types.TruncateFn;
 pub const BeginCatchUpFn = runtime_types.BeginCatchUpFn;
 pub const FinishCatchUpFn = runtime_types.FinishCatchUpFn;
 pub const CanAdvanceToTargetFn = runtime_types.CanAdvanceToTargetFn;
-pub const AppliedSequenceAdvancedFn = runtime_types.AppliedSequenceAdvancedFn;
+pub const AppliedSequenceObserver = runtime_types.AppliedSequenceObserver;
 pub const CatchUpSessionToken = runtime_types.CatchUpSessionToken;
 pub const CatchUpFinishResult = runtime_types.CatchUpFinishResult;
 
@@ -111,7 +111,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         begin_catch_up_fn: ?BeginCatchUpFn,
         finish_catch_up_fn: ?FinishCatchUpFn,
         can_advance_to_target_fn: ?CanAdvanceToTargetFn,
-        applied_sequence_advanced_fn: ?AppliedSequenceAdvancedFn,
+        applied_observer: ?AppliedSequenceObserver,
         resource_manager: ?*resource_manager_mod.ResourceManager,
         persist_batch_fn: ?runtime_types.PersistBatchFn,
     ) @This() {
@@ -124,7 +124,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         _ = begin_catch_up_fn;
         _ = finish_catch_up_fn;
         _ = can_advance_to_target_fn;
-        _ = applied_sequence_advanced_fn;
+        _ = applied_observer;
         _ = resource_manager;
         _ = persist_batch_fn;
         return .{};
@@ -287,7 +287,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
     begin_catch_up_fn: ?BeginCatchUpFn,
     finish_catch_up_fn: ?FinishCatchUpFn,
     can_advance_to_target_fn: ?CanAdvanceToTargetFn,
-    applied_sequence_advanced_fn: ?AppliedSequenceAdvancedFn,
+    applied_observer: ?AppliedSequenceObserver,
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
     capacity_blocks: std.atomic.Value(usize) = .init(0),
@@ -324,7 +324,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         begin_catch_up_fn: ?BeginCatchUpFn,
         finish_catch_up_fn: ?FinishCatchUpFn,
         can_advance_to_target_fn: ?CanAdvanceToTargetFn,
-        applied_sequence_advanced_fn: ?AppliedSequenceAdvancedFn,
+        applied_observer: ?AppliedSequenceObserver,
         resource_manager: ?*resource_manager_mod.ResourceManager,
         persist_batch_fn: ?runtime_types.PersistBatchFn,
     ) !DerivedRuntime {
@@ -345,7 +345,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
             begin_catch_up_fn,
             finish_catch_up_fn,
             can_advance_to_target_fn,
-            applied_sequence_advanced_fn,
+            applied_observer,
             resource_manager,
             persist_batch_fn,
         );
@@ -362,7 +362,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         begin_catch_up_fn: ?BeginCatchUpFn,
         finish_catch_up_fn: ?FinishCatchUpFn,
         can_advance_to_target_fn: ?CanAdvanceToTargetFn,
-        applied_sequence_advanced_fn: ?AppliedSequenceAdvancedFn,
+        applied_observer: ?AppliedSequenceObserver,
         resource_manager: ?*resource_manager_mod.ResourceManager,
         persist_batch_fn: ?runtime_types.PersistBatchFn,
     ) DerivedRuntime {
@@ -378,7 +378,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
             begin_catch_up_fn,
             finish_catch_up_fn,
             can_advance_to_target_fn,
-            applied_sequence_advanced_fn,
+            applied_observer,
             resource_manager,
             persist_batch_fn,
         );
@@ -396,7 +396,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         begin_catch_up_fn: ?BeginCatchUpFn,
         finish_catch_up_fn: ?FinishCatchUpFn,
         can_advance_to_target_fn: ?CanAdvanceToTargetFn,
-        applied_sequence_advanced_fn: ?AppliedSequenceAdvancedFn,
+        applied_observer: ?AppliedSequenceObserver,
         resource_manager: ?*resource_manager_mod.ResourceManager,
         persist_batch_fn: ?runtime_types.PersistBatchFn,
     ) DerivedRuntime {
@@ -413,7 +413,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
             .begin_catch_up_fn = begin_catch_up_fn,
             .finish_catch_up_fn = finish_catch_up_fn,
             .can_advance_to_target_fn = can_advance_to_target_fn,
-            .applied_sequence_advanced_fn = applied_sequence_advanced_fn,
+            .applied_observer = applied_observer,
             .backlog = backlog_tracker_mod.Tracker.init(resource_manager),
         };
     }
@@ -1493,6 +1493,10 @@ fn workerMain(worker: *Worker) void {
             });
         }
 
+        const preparation = if (caught_up_sequence > window.applied)
+            AppliedSequenceObserver.prepare(runtime.applied_observer, runtime.ctx, worker.kind, caught_up_sequence)
+        else
+            .done;
         var truncate_sequence: u64 = 0;
         runtime.mutex.lockUncancelable(io);
         const applied_sequence_advanced = caught_up_sequence > worker.applied_sequence;
@@ -1521,8 +1525,8 @@ fn workerMain(worker: *Worker) void {
             runtime.cond.broadcast(io);
         }
         runtime.mutex.unlock(io);
-        if (applied_sequence_advanced) if (runtime.applied_sequence_advanced_fn) |callback| {
-            callback(runtime.ctx, worker.name, caught_up_sequence);
+        if (applied_sequence_advanced) if (runtime.applied_observer) |observer| {
+            observer.advanced(runtime.ctx, worker.name, caught_up_sequence, preparation);
         };
 
         if (shouldRefreshReplayCursor(worker, caught_up_sequence)) {
@@ -2193,6 +2197,7 @@ const TestThreadedRuntimeCapture = struct {
     truncate_calls: @import("antfly_platform").atomic.Value(u64) = .init(0),
     truncated_sequence: @import("antfly_platform").atomic.Value(u64) = .init(0),
     advanced_sequence: @import("antfly_platform").atomic.Value(u64) = .init(0),
+    prepared_sequence: @import("antfly_platform").atomic.Value(u64) = .init(0),
     callback_observed_applied_sequence: @import("antfly_platform").atomic.Value(u64) = .init(0),
     fail_next_forced_persist: std.atomic.Value(bool) = .init(false),
     fail_next_dense_apply_not_found: std.atomic.Value(bool) = .init(false),
@@ -2216,7 +2221,17 @@ const TestThreadedRuntimeCapture = struct {
     release_finish: std.atomic.Value(bool) = .init(false),
 };
 
-fn testThreadedRuntimeAppliedSequenceAdvanced(ctx: *anyopaque, index_name: []const u8, sequence: u64) void {
+fn testPrepareTextPublication(ctx: *anyopaque, index_name: []const u8, sequence: u64) AppliedSequenceObserver.Preparation {
+    const capture: *TestThreadedRuntimeCapture = @ptrCast(@alignCast(ctx));
+    const runtime = capture.runtime orelse return .busy;
+    // This also takes the runtime mutex, so preparation must run outside it.
+    const before = runtime.appliedSequence(index_name) orelse return .busy;
+    if (before == 0 and sequence == 1) capture.prepared_sequence.store(sequence, .release);
+    return .busy;
+}
+
+fn testThreadedRuntimeAppliedSequenceAdvanced(ctx: *anyopaque, index_name: []const u8, sequence: u64, preparation: AppliedSequenceObserver.Preparation) void {
+    if (preparation != .busy) return;
     const capture: *TestThreadedRuntimeCapture = @ptrCast(@alignCast(ctx));
     capture.advanced_sequence.store(sequence, .release);
     const runtime = capture.runtime orelse return;
@@ -2890,7 +2905,7 @@ test "io threaded applied callback observes published watermark outside runtime 
         null,
         null,
         null,
-        testThreadedRuntimeAppliedSequenceAdvanced,
+        .{ .publish_text = testPrepareTextPublication, .advanced = testThreadedRuntimeAppliedSequenceAdvanced },
         null,
         null,
     );
@@ -2907,6 +2922,9 @@ test "io threaded applied callback observes published watermark outside runtime 
     try runtime.waitForAll(1);
     try runtime.failIfUnhealthy();
 
+    try std.testing.expectEqual(@as(u64, 1), capture.prepared_sequence.load(.acquire));
+    // Waiters are free to return before the status callback completes.
+    try std.testing.expect(try runtime.pauseWorker("text_idx"));
     try std.testing.expectEqual(@as(u64, 1), capture.advanced_sequence.load(.acquire));
     try std.testing.expectEqual(@as(u64, 1), capture.callback_observed_applied_sequence.load(.acquire));
 }

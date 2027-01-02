@@ -572,6 +572,23 @@ Expiration, storage pressure and retirement release catalog references.
 Retire by the actual reader identity even if another request has since
 changed the hint. A statement keeps its readers until release.
 
+The text worker offers its immutable reader after replay and checkpoint
+processing, before making the applied sequence visible to a synchronous
+writer. It takes the same shared catalog lease as replay input. It has
+already released the scheduler and index writer locks and never waits
+for database apply admission. On contention for an individual index,
+keep the primary reservation for a retry. Dense lifecycle notification
+still runs after the watermark, outside the scheduler lock.
+
+Lite can install a text update inside the primary commit. The staged
+checkpoint borrows the consumer name from the pinned catalog entry
+because the commit removes inline targets from the ordinary wait list
+before staging. After successful installation the writer releases the
+index lock and offers the reader under that same catalog lease. This
+path can precede the target notification, so it also consults the
+cached scope plan. Neither abort nor failed installation publishes a
+reader. Retention remains bounded after the write completes.
+
 A physical multi-range read can require the exact primary revision
 selected under overlapping fences. Moving a predicate out of the
 scoring list must keep its reservation. Before execution, check that

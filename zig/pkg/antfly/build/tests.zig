@@ -398,7 +398,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const query_contract_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = functions_test_mod, .filters = selectTestFilters(b, &.{ "api query contract", "local query contract", "decision functions worker transport", "query string:" }) });
     b.step("query-contract-test", "Run query parsing, worker transport and projection contracts").dependOn(&b.addRunArtifact(query_contract_tests).step);
 
-    const logical_field_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = functions_test_mod, .filters = selectTestFilters(b, &.{ "logical value", "logical query", "projection checkpoint external storage" }) });
+    const logical_field_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = functions_test_mod, .filters = selectTestFilters(b, &.{ "logical value", "logical query", "projection checkpoint persists status and identity", "max replay updates preserve newer projection identity" }) });
     b.step("logical-field-query-test", "Verify logical query parsing, planning and original-value membership").dependOn(&addFilteredTestRunArtifact(b, logical_field_tests).step);
 
     const source_identity_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = functions_test_mod, .filters = &.{ "logical value conditional", "document mutation revision", "public graph metric borrowed wire cached content authority", "public graph metric borrowed wire backfill", "projected authority backfill" } });
@@ -9344,6 +9344,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "lsm monotone ",
             "lsm merge cursor ",
             "lsm length-only forward cursor uses spilled lengths",
+            "io threaded applied callback observes published watermark outside runtime lock",
             "io threaded replay keeps the target sampled",
             "io threaded replay advances without delay under foreground demand",
             "source vector payloads published readers and WAL suffix progress obey extent limits",

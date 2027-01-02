@@ -28,7 +28,7 @@ const read_projection = @import("read_projection.zig");
 // entry points, and pointers to live cache and fault-injection state.
 const DBModule = @This();
 const MutationDependencies = struct {
-    pub const publishCallerTextCut = DBModule.publishCallerTextCut;
+    pub const refreshTextCutLocked = DBModule.DB.refreshTextCutLocked;
     pub const OpenOptions = DBModule.OpenOptions;
     pub const appendDocumentChildRangeOutboxWrites = DBModule.appendDocumentChildRangeOutboxWrites;
     pub const appendJsonString = DBModule.appendJsonString;
@@ -6601,7 +6601,7 @@ pub const DB = struct {
             beginDerivedCatchUpSessionAsync,
             finishDerivedCatchUpSessionAsync,
             canAdvanceDerivedToTargetAfterReplayAsync,
-            notifyDerivedAppliedSequenceAdvanced,
+            .{ .publish_text = publishReplayedTextCut, .advanced = notifyDerivedAppliedSequenceAdvanced },
             resource_manager,
             self.backend_runtime,
             persistAppliedSequencesBatchAsync,
@@ -6699,13 +6699,35 @@ pub const DB = struct {
         return entry.pendingRevision();
     }
 
-    // A worker may be satisfying a synchronous writer. Do not reacquire
-    // database apply admission here. The requested primary is already pinned.
-    fn refreshTextCut(ctx: *AsyncContext, name: []const u8, revision: u64) enum { done, busy } {
+    const TextPublication = derived_executor_mod.AppliedSequenceObserver.Preparation;
+
+    // Replay has dropped its scheduler, persistence and index writer locks.
+    // Pin the catalog just as when opening the replay input. Cleanup of an
+    // unrelated index can briefly hold it exclusively. Losing this edge can
+    // strand a pending primary forever if the writer now goes idle.
+    fn publishReplayedTextCut(ptr: *anyopaque, name: []const u8, revision: u64) TextPublication {
+        const ctx: *AsyncContext = @ptrCast(@alignCast(ptr));
+        ctx.index_manager.catalog_mutex.lockShared();
+        defer ctx.index_manager.catalog_mutex.unlockShared();
+        return refreshTextCutLocked(ctx, name, revision);
+    }
+
+    // A caller draining its own replay may already hold other locks.
+    // Never wait for catalog admission here, or for database apply.
+    fn refreshTextCut(ctx: *AsyncContext, name: []const u8, revision: u64) TextPublication {
+        if (!ctx.index_manager.catalog_mutex.tryLockShared()) return .busy;
+        defer ctx.index_manager.catalog_mutex.unlockShared();
+        return refreshTextCutLocked(ctx, name, revision);
+    }
+
+    fn refreshTextCutLocked(ctx: *AsyncContext, name: []const u8, revision: u64) TextPublication {
         const manager = ctx.index_manager;
-        if (!manager.catalog_mutex.tryLockShared()) return .busy;
-        defer manager.catalog_mutex.unlockShared();
         const entry = manager.textIndexEntry(name) orelse return .done;
+        // An inline Lite install can be the only replay edge, and precedes
+        // the writer's target notification. Select the same cached plan
+        // before either participant decides whether to seed a reader.
+        if (ctx.publication_root_generation != null and !ctx.projection_only and !ctx.relational_base_rows)
+            manager.primeScopedTextPlan(revision);
         defer manager.refreshScopedCuts(entry, revision);
         defer if (entry.text_requested.load(.acquire) == revision) manager.refreshTextCohort(revision, entry.text_group.load(.acquire));
         if ((entry.pendingRevision() orelse std.math.maxInt(u64)) > revision) {
@@ -6737,7 +6759,7 @@ pub const DB = struct {
         return .done;
     }
 
-    // Replay has released its watermark mutex. Never wait for apply here:
+    // Replay is outside its watermark mutex. Never wait for apply here:
     // the writer may be waiting for this worker. The text writer fence and
     // journal sequence prove that an independently opened txn is compatible.
     fn seedPrimaryCut(ctx: *AsyncContext, entry: *index_manager_mod.IndexManager.TextIndex, revision: u64) !void {
@@ -6886,16 +6908,16 @@ pub const DB = struct {
         return .done;
     }
 
-    fn notifyDerivedAppliedSequenceAdvanced(ptr: *anyopaque, index_name: []const u8, applied_sequence: u64) void {
+    fn notifyDerivedAppliedSequenceAdvanced(ptr: *anyopaque, index_name: []const u8, applied_sequence: u64, preparation: TextPublication) void {
         const ctx: *AsyncContext = @ptrCast(@alignCast(ptr));
-        const text_attempt = refreshTextCut(ctx, index_name, applied_sequence);
+        const retry_text = preparation == .busy and refreshTextCut(ctx, index_name, applied_sequence) == .busy;
         // A try-lock miss must not silently consume the only completion
         // edge. Retry after status publication with all leases released.
         // Never park a worker behind a writer waiting for this watermark.
         const attempt = refreshHybridCut(ctx, index_name, applied_sequence);
         defer {
-            if (text_attempt == .busy) _ = refreshTextCut(ctx, index_name, applied_sequence);
-            if (attempt == .busy or text_attempt == .busy) _ = refreshHybridCut(ctx, index_name, applied_sequence);
+            if (retry_text) _ = refreshTextCut(ctx, index_name, applied_sequence);
+            if (attempt == .busy or retry_text) _ = refreshHybridCut(ctx, index_name, applied_sequence);
         }
         // The executor invokes this only after persistence, publishing its live
         // applied watermark, and releasing its mutex. Dense lifecycle status
@@ -167321,13 +167343,53 @@ fn checkIdleScopedReplay(comptime lite: bool) !void {
         try t.expectEqual(1, result.hits.len);
         try t.expectEqualStrings("visible", result.hits[0].id);
     }
+    // Retiring the owner slots must release both hot and cold generations
+    // without invalidating a reader already using the earlier pair. Check
+    // the store's native count before closing the database.
+    if (lite) {
+        try t.expect(try db.executor.pauseWorker("rank"));
+        defer db.executor.resumeWorker("rank");
+        try t.expect(try db.executor.pauseWorker("cold"));
+        defer db.executor.resumeWorker("cold");
+        const store = handle.native_docstore.?;
+        {
+            var held = try db.captureRankedStatement(a, req, null);
+            defer held.deinit();
+            {
+                db.core.lockApply();
+                defer db.core.unlockApply();
+                db.retireTimelineCutsLocked(.acquire);
+            }
+            try t.expect((try store.reclamationStatus()).retained_readers > 0);
+            const stats = try held.componentStats(a, 0);
+            defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+            var page = try held.searchShard(a, &.{stats});
+            defer page.result.deinit();
+            try t.expectEqual(1, page.result.hits.len);
+            try t.expectEqualStrings("visible", page.result.hits[0].id);
+        }
+        try t.expectEqual(@as(u64, 0), (try store.reclamationStatus()).retained_readers);
+    }
 }
 
-test "published text query pins the routed primary scope only for an unambiguous catalog" {
+test "published text query pins the routed primary scope only for an unambiguous catalog on LSM" {
+    try checkScopedCatalog(false);
+}
+
+test "published text query pins the routed primary scope only for an unambiguous catalog on Lite" {
+    try checkScopedCatalog(true);
+}
+
+fn checkScopedCatalog(comptime lite: bool) !void {
     const t = std.testing;
-    var tmp = try TestDirectory.init("scoped-policy");
+    var tmp = try TestDirectory.init(if (lite) "scoped-policy.aflite" else "scoped-policy");
     defer tmp.cleanup();
-    var db = try DB.open(t.allocator, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    const path = tmp.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(t.allocator, path, .{ .no_sync = true, .io = t.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false } };
+    if (lite) try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(t.allocator, path, opts);
     defer db.close();
     try db.addIndex(.{ .name = "primary-a", .kind = .full_text, .config_json = "{}" });
     try db.addIndex(.{ .name = "primary-b", .kind = .full_text, .config_json = "{}" });
@@ -167351,16 +167413,27 @@ test "published text query pins the routed primary scope only for an unambiguous
     // Request a different primary, without publishing it. Removing that
     // primary clears the hint but does not own the still-readable pair.
     const original_id = primary.instance_id;
-    try db.addIndex(.{ .name = "candidate", .kind = .full_text, .config_json = "{}" });
-    const deadline = platform_time.monotonicNs() +| 3 * std.time.ns_per_s;
-    const owner = db.core.textIndexEntry("rank").?;
-    while (true) {
-        if (owner.acquireScopedCuts(original_id)) |pair| {
-            for (pair) |cut| cut.release();
-            break;
+    // A full-index waiter may take the catalog exclusively on its next
+    // instruction. The paired reader cannot depend on an idle callback.
+    {
+        const pair = rank.acquireScopedCuts(original_id) orelse return error.MissingScopedPublication;
+        defer for (pair) |cut| cut.release();
+        for (pair) |cut| try t.expectEqual(@as(u64, 2), cut.revision);
+    }
+    if (lite) {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        for ([_][]const u8{ "primary-a", "rank" }) |name| {
+            const progress = (try apply_state.loadProgressTxn(&read, name)) orelse return error.MissingTextProgress;
+            try t.expectEqual(@as(u64, 2), progress.applied_sequence);
         }
-        if (platform_time.monotonicNs() >= deadline) return error.MissingScopedPublication;
-        sleepNs(std.time.ns_per_ms);
+    }
+    try db.addIndex(.{ .name = "candidate", .kind = .full_text, .config_json = "{}" });
+    const owner = db.core.textIndexEntry("rank").?;
+    {
+        const pair = owner.acquireScopedCuts(original_id) orelse return error.MissingScopedPublication;
+        defer for (pair) |cut| cut.release();
+        for (pair) |cut| try t.expectEqual(@as(u64, 2), cut.revision);
     }
     owner.requestScope(db.core.textIndexEntry("candidate").?, 3);
     try t.expect(try db.deleteIndex("candidate"));

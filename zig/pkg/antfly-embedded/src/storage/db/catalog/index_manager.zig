@@ -7479,8 +7479,9 @@ pub const IndexManager = struct {
     // must not have to wait for both workers to reach a new boundary.
     // This is a publication hint only. Routing and admission still validate
     // the actual primary, its incarnation and the two retained cuts.
-    fn primeScopedTextPlan(self: *IndexManager, revision: u64) void {
-        if (self.text_indexes.items.len < 2 or self.cached_default_text_members.load(.acquire)) return;
+    // The caller holds the catalog shared, including on inline publication.
+    pub fn primeScopedTextPlan(self: *IndexManager, revision: u64) void {
+        if (revision == 0 or self.text_indexes.items.len < 2 or self.cached_default_text_members.load(.acquire)) return;
         const plan = self.writePlanGeneration();
         if (self.scoped_text_plan.load(.acquire) == plan) return;
         defer self.scoped_text_plan.store(plan, .release);

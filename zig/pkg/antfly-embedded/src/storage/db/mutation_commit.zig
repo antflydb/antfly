@@ -5906,10 +5906,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             for (inline_text_publications[0..inline_text_publication_count], 0..) |maybe_prepared, i| {
                 if (maybe_prepared) |prepared| {
                     inline_text_publications[i] = null;
-                    try prepared.install();
-                    // An inline commit has no later replay edge. Bind the
-                    // installed generation while its primary is still current.
-                    D.publishCallerTextCut(S.ownerField(self, "async_context").*, inline_text_handled_names[i], sequence);
+                    try prepared.install(S.ownerField(self, "async_context").*);
                     // Mirror this index's now-durable progress into the
                     // background worker's own bookkeeping (a safe no-op if
                     // there is no worker for this index, or if it is not

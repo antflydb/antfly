@@ -3173,7 +3173,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
             alloc: Allocator,
             index_manager: *index_manager_mod.IndexManager,
-            index_ref: index_manager_mod.ManagedIndexRef,
             entry: *index_manager_mod.IndexManager.TextIndex,
             /// Held from prepare to the end of `stage` only: decisions run in
             /// the group apply (`resolution`), so nothing here is held across
@@ -3285,10 +3284,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             /// the level-0 segments to the writer snapshot and marks the
             /// versions this write made dead. Takes the index's apply guard
             /// for just this, not across the commit.
-            pub fn install(self: *InlineTextPublication) !void {
-                defer self.finish();
+            pub fn install(self: *InlineTextPublication, ctx: *AsyncContext) !void {
+                var publish: ?*AsyncContext = null;
+                defer self.finish(publish);
                 if (self.completed) {
                     if (self.install_error) |err| return err;
+                    publish = ctx;
                     return;
                 }
                 errdefer self.index_manager.index_publication_reopen_required.store(true, .release);
@@ -3306,6 +3307,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     self.index_locked = true;
                 }
                 try self.installBody();
+                publish = ctx;
             }
 
             fn installBody(self: *InlineTextPublication) !void {
@@ -3337,7 +3339,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             pub fn abort(self: *InlineTextPublication) void {
                 for (self.segments[0..self.segment_count]) |*seg| seg.abort(self.alloc);
                 self.segment_count = 0;
-                self.finish();
+                self.finish(null);
             }
 
             fn releaseGuard(self: *InlineTextPublication) void {
@@ -3345,7 +3347,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 self.index_locked = false;
             }
 
-            fn finish(self: *InlineTextPublication) void {
+            fn finish(self: *InlineTextPublication, publish: ?*AsyncContext) void {
                 _ = self.entry.persistent.inline_in_flight.fetchSub(1, .acq_rel);
                 self.index_manager.noteInlineTextPublicationFinished(self.entry);
                 // Segments neither installed nor aborted (an install that
@@ -3354,6 +3356,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 self.segment_count = 0;
                 self.releaseGuard();
                 if (self.resolution.routing_queued) self.entry.persistent.settleVersionLocations();
+                // There is no later replay edge for an inline install. Reuse
+                // this shared lease rather than reacquiring it behind a queued
+                // catalog writer while a sibling still holds its own lease.
+                if (publish) |ctx| _ = D.refreshTextCutLocked(ctx, self.entry.config.name, self.progress.sequence);
                 self.apply_guard.unlockCatalog();
                 self.resolution.deinit();
                 if (self.merge_permit) |*permit| permit.release();
@@ -3531,7 +3537,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             result.* = .{
                 .alloc = alloc,
                 .index_manager = index_manager,
-                .index_ref = index_ref,
                 .entry = entry,
                 .apply_guard = apply_guard,
                 .segments = prepared_segments,
@@ -3540,7 +3545,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .seal = prepared_seal,
                 .resolution = resolution,
                 .progress = .{
-                    .consumer = index_ref.name,
+                    // The caller frees its filtered sync targets before
+                    // staging. The catalog lease pins this name through finish.
+                    .consumer = entry.config.name,
                     .sequence = batch.sequence,
                     .generation = entry.config.coverage_generation,
                     .config_hash = types.indexConfigHash(entry.config),
