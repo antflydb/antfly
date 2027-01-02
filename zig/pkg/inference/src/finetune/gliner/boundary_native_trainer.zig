@@ -605,7 +605,7 @@ pub const Trainer = struct {
         self.memory_failures.begin(.batch_preparation);
         // A planned execution runs the step as one forward of its plan.
         const plan = self.backend.plan orelse return self.nextOwned(control) catch |err| return self.memory_failures.report(err);
-        plan.begin(0x676c696e65727374);
+        plan.beginHostInputs(0x676c696e65727374);
         const report = self.nextOwned(control) catch |err| {
             plan.abandon();
             return self.memory_failures.report(err);

@@ -521,7 +521,7 @@ const LossInput = struct {
 /// On a planned trainer the step is one forward of its plan.
 pub fn step(a: std.mem.Allocator, program: *Program, trainer: *controller.Trainer, cfg: modern.Config, examples: []const Example, loss_cfg: objective.Config, seed_value: u64) !Report {
     const plan = PlanCompute.fromBackend(trainer.owner.compute_backend) orelse return stepOn(a, program, trainer, cfg, examples, loss_cfg, seed_value);
-    plan.begin(planKey(0x6c61796173746570, examples, cfg));
+    plan.beginHostInputs(planKey(0x6c61796173746570, examples, cfg));
     const report = stepOn(a, program, trainer, cfg, examples, loss_cfg, seed_value) catch |err| {
         plan.abandon();
         return err;
@@ -618,7 +618,7 @@ fn stepOn(a: std.mem.Allocator, program: *Program, trainer: *controller.Trainer,
 
 pub fn predict(a: std.mem.Allocator, program: *Program, trainer: *controller.Trainer, cfg: modern.Config, examples: []const Example) ![]f32 {
     const plan = PlanCompute.fromBackend(trainer.owner.compute_backend) orelse return predictOn(a, program, trainer, cfg, examples);
-    plan.begin(planKey(0x6c617961707264, examples, cfg));
+    plan.beginHostInputs(planKey(0x6c617961707264, examples, cfg));
     const logits = predictOn(a, program, trainer, cfg, examples) catch |err| {
         plan.abandon();
         return err;

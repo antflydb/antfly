@@ -190,7 +190,7 @@ pub const Planned = struct {
         var key = std.hash.Wyhash.init(0x6465636964657231);
         key.update(std.mem.asBytes(&rows));
         key.update(&.{@intFromBool(update)});
-        self.plan.begin(key.final());
+        self.plan.beginHostInputs(key.final());
     }
 };
 const plan_mod = @import("../plan/root.zig");
@@ -373,11 +373,11 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import(
         while (it.next()) |plan| plan.deinit();
         plans.deinit();
     }
-    // The step runs on the CUDA backend directly until the planned step
-    // (`Step` with a plan, bit-identical) costs no more host time: a planned
-    // readout update is about 70 us slower (plan-execution.md, "Training on
-    // plans, S2").
-    const step = Step{ .cb = cb };
+    // Every batch is one forward of a plan over the CUDA backend; the
+    // frozen tail made on the backend is adopted as foreign operands.
+    var planned = try Planned.init(a, cb);
+    defer planned.deinit();
+    const step = Step{ .cb = &planned.cb, .planned = &planned };
     var trainer = try startTrainer(a, step.cb, tail, cfg, step.execution());
     defer trainer.deinit();
     trainer.collective = collective;

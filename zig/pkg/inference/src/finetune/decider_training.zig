@@ -282,11 +282,10 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     const active_options = train.optionCount();
     const active_weights = head.readout[0 .. active_options * head.hidden_size];
     const dims = [_]i32{ @intCast(active_options), @intCast(head.hidden_size) };
-    // Updates run on the CUDA backend directly: the planned update
-    // (`adapters.Step` with a plan) is bit-identical but its plan
-    // bookkeeping costs about 70 us a readout update (plan-execution.md,
-    // "Training on plans, S2").
-    const step = adapters.Step{ .cb = &cb };
+    // Every update is one forward of a plan over the CUDA backend.
+    var planned = try adapters.Planned.init(a, &cb);
+    defer planned.deinit();
+    const step = adapters.Step{ .cb = &planned.cb, .planned = &planned };
     var trainer = try controller.Trainer.init(a, step.cb, &.{.{ .name = "weight", .values = active_weights, .dimensions = &dims, .group = 0 }}, .{
         .groups = &.{.{ .optimizer = .{ .weight_decay = 0 }, .schedule = .{ .constant = @floatCast(cfg.learning_rate) } }},
         .max_grad_norm = 0,
