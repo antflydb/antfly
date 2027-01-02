@@ -12,6 +12,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -58,10 +59,13 @@ class MetadataCluster:
         return self
 
     def close(self):
-        for sock in self.sockets:
-            sock.close()
-        for node in list(self.processes):
-            self.stop(node)
+        # A failed stop must not strand the remaining voters when the
+        # outer recovery fixture is about to unmount their storage.
+        with ExitStack() as cleanup:
+            for node in reversed(self.processes):
+                cleanup.callback(self.stop, node)
+            for sock in reversed(self.sockets):
+                cleanup.callback(sock.close)
 
     def __exit__(self, *_):
         self.close()
@@ -192,9 +196,10 @@ class MetadataCluster:
             )
 
     def stop(self, node):
-        proc = self.processes.pop(node)
+        proc = self.processes[node]
         proc.kill()
         proc.wait(timeout=15)
+        del self.processes[node]
 
     def wait_for(self, node, text):
         deadline = time.monotonic() + 90

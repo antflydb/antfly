@@ -30,6 +30,42 @@ def test_marker_crosses_scan_boundary(tmp_path, encoded):
     assert not sealed_segment(file)
 
 
+@pytest.mark.parametrize("fault", ["socket", "kill", "wait"])
+def test_failed_close_reaps_other_voters_and_preserves_retry(tmp_path, fault):
+    from unittest.mock import Mock
+
+    from hosted_agent_recovery import MetadataCluster
+
+    cluster = MetadataCluster("antfly", tmp_path, voters=6)
+    sockets = cluster.sockets = [Mock(), Mock()]
+    voters = {node: Mock() for node in range(1, 7)}
+    cluster.processes.update(voters)
+    if fault == "socket":
+        sockets[0].close.side_effect = [OSError("close failed"), None]
+    elif fault == "kill":
+        voters[2].kill.side_effect = [OSError("kill failed"), None]
+    else:
+        voters[2].wait.side_effect = [subprocess.TimeoutExpired("antfly", 15), 0]
+
+    with pytest.raises(subprocess.TimeoutExpired if fault == "wait" else OSError):
+        cluster.close()
+
+    for sock in sockets:
+        sock.close.assert_called_once_with()
+    for node, proc in voters.items():
+        proc.kill.assert_called_once_with()
+        if node == 2 and fault == "kill":
+            proc.wait.assert_not_called()
+        else:
+            proc.wait.assert_called_once_with(timeout=15)
+    assert cluster.processes == ({} if fault == "socket" else {2: voters[2]})
+    cluster.close()
+    assert not cluster.processes
+    for node, proc in voters.items():
+        assert proc.kill.call_count == 1 + (node == 2 and fault != "socket")
+        assert proc.wait.call_count == 1 + (node == 2 and fault == "wait")
+
+
 def test_package_change_stops_before_next_scenario(tmp_path, monkeypatch, capsys):
     binary = tmp_path / "antfly"
     binary.write_bytes(b"fixture")
