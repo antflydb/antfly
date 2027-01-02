@@ -35,6 +35,47 @@ one candidate passed the entire release contract.
 
 Each result below identifies its scope and the build or inputs used.
 
+### Hosted SQL and graph statements
+
+The [directory converter](https://github.com/antflydb/antfly/commit/bc6eaa32fb)
+checks schema frames and SQL constraint bindings before changing the
+reader floor. Library `fa36a344bdf2` passed seven of the first eight
+upgrade checks. The first constrained insert in an empty hosted directory
+returned SQLSTATE `0A000`. A fresh directory reproduced the failure.
+A directory without a constraint and the equivalent Lite databases
+accepted the writes. Driving maintenance did not change the result
+(logs `31a8938d0c7f` and `eda988b4bef0`).
+
+The hosted profile leaves maintenance to the caller. The SQL coordinator
+asked the background runtime for a clock and a transaction ID before
+preparing the primary key update. A graph statement used the same
+unavailable runtime to set its deadline. Both paths now use
+[the statement I/O helper](../../zig/pkg/antfly-embedded/src/capi/handles.zig).
+A manual directory supplies synchronous I/O to the calling statement
+without enabling worker scheduling or parallel query execution.
+
+[The next library](https://github.com/antflydb/antfly/commit/1889f5aa1b)
+passed 40 insert attempts across five table definitions and the two
+storage types, before and after a cold reopen (`05301d6343ba`).
+The remaining graph failure came from generating a new edge identity.
+[The graph writer](https://github.com/antflydb/antfly/commit/83742a9db5)
+now uses the same helper for secure identities and transaction IDs.
+
+Library `87905d669b37` matched the 7,562-file native manifest
+`8a46bc7b408e`. The focused build passed 80 steps and 31 tests
+(`d9bc644237db`), including interrupted counter conversion and rejection
+of a missing, invalid, truncated or mismatched schema before publication.
+The embedded SDK passed 13 focused cases (`053608b0b558`).
+
+| Cases | What they verified |
+| --- | --- |
+| 3 live v0.3.12 writers | A multi-page graph and two named-only directories advanced the root reader floor. The released writer could not reopen them. The graph survived encrypted restore and subsequent mutation. |
+| 5 frozen v0.3.12 checks | Document and SQL writes advanced prior counters. The encrypted recovery succeeded and four inconsistent archive images were rejected. |
+| 3 directory transaction cases | Native commit and hosted plaintext and encrypted owners preserved cross-table changes. Hosted owners enforced primary and foreign keys across restart. |
+| 2 graph receipt cases | Hosted Lite and an encrypted directory verified explicit and generated transaction IDs, duplicate submission and cold receipt lookup. |
+
+These are local embedded profiles. They exercise no cloud resources.
+
 ### Paged statements and passage authorization
 
 [The stripped Debug build at `0958dd8226`](https://github.com/antflydb/antfly/commit/0958dd8226)
@@ -111,8 +152,9 @@ reopening and rejection of mixed histories. Both hosts selected the
 same 363 packaged cases (`332d90663050`) with 668 pinned fixtures
 (`6adfa0b46aa1`) and eight released inputs. The merge of
 [#2367](https://github.com/antflydb/antfly/pull/2367) at
-`26922ef546` preserved that fixture digest. Live conversion and full
-release evidence are pending on the merged build.
+`26922ef546` preserved that fixture digest. The focused [hosted statement checks](#hosted-sql-and-graph-statements)
+cover live conversion. The full release requires a single candidate log
+and its packaged drills.
 
 ### Embedded package controls
 
