@@ -11487,6 +11487,40 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("self.guard.observer()", observer)
         self.assertIn(".before_send=Observer.beforeSend", observer)
 
+    def test_agent_delivery_keeps_the_node_endpoint_with_its_credential(self):
+        api = ROOT / "antfly/src/api"
+        server = (api / "http_server.zig").read_text()
+        handler = (api / "httpx_handler.zig").read_text()
+        creation = function_flow(server, "agentGeneration")
+        self.assertIn(
+            "AgentGeneration.init(&self.generation_pool,self.configuredInferenceAPIURL(),self.cfg.inference_api_key)",
+            creation,
+        )
+        # The delivery object carries the node connection, independent of
+        # whether a caller uses a foreground, job, A2A or query builder runner.
+        owners = (
+            (server, "ServerAgentGenerationRunner"),
+            (server, "QueryBuilderGenerationRunner"),
+            (handler, "AgentGenerationRunner"),
+        )
+        for source, owner in owners:
+            runner = source.split(f"const {owner} = struct", 1)[1]
+            handoff = function_flow(runner, "executeChain")
+            self.assertIn("runner.delivery.executeChain(", handoff)
+            self.assertNotIn(".inference_api_key=", handoff)
+            self.assertNotIn(".default_endpoint=", handoff)
+        delivery = (api / "agent_generation.zig").read_text()
+        dispatch = function_flow(delivery, "executeChain")
+        before, send = dispatch.split("generating.executeChainWithOptions(")
+        for assignment in (
+            "execution.default_endpoint=self.inference_api_url",
+            "inference_api_key=self.inference_api_key",
+            "execution.deadline_ns=context.deadline_ns",
+            "execution.cancellation=context.cancellationorelse.none",
+        ):
+            self.assertIn(f"effective.{assignment};", before)
+        self.assertIn("chain,effective,messages)", send)
+
     def test_agent_queue_preserves_the_read_grant_until_dispatch(self):
         api = ROOT / "antfly/src/api"
         handler = (api / "httpx_handler.zig").read_text()

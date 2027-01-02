@@ -27,7 +27,15 @@ const platform = @import("antfly_platform");
 const QueryAdmission = platform.resource_policy.QueryAdmission;
 
 pool: *Pool,
+// Borrowed together from the node at request or job admission. Personal
+// credentials, explicit URLs and linked providers stay on their own routes.
+inference_api_url: ?[]const u8,
+inference_api_key: ?[]const u8,
 submitted: std.atomic.Value(bool) = .init(false),
+
+pub fn init(pool: *Pool, api_url: ?[]const u8, api_key: ?[]const u8) @This() {
+    return .{ .pool = pool, .inference_api_url = api_url, .inference_api_key = api_key };
+}
 
 /// Owned by one API server. Waiters sleep on the caller, never on the
 /// transport executor. Queue capacity does not allocate more workers.
@@ -230,6 +238,10 @@ pub fn executeChain(
     var observer = Observer{ .submitted = &self.submitted, .parent = context.submission };
     context.submission = .{ .ptr = &observer, .notify = Observer.beforeSend };
     effective.request_context = context;
+    effective.execution.default_endpoint = self.inference_api_url;
+    effective.inference_api_key = self.inference_api_key;
+    effective.execution.deadline_ns = context.deadline_ns;
+    effective.execution.cancellation = context.cancellation orelse .none;
 
     return generating.executeChainWithOptions(alloc, &client, chain, effective, messages) catch |err| return self.admissionError(err);
 }
@@ -297,7 +309,7 @@ test "httpx agent generation queue releases revoked sources before dispatch" {
         var blocker = try pool.acquire(context, .{});
         defer blocker.release();
         var probe = Probe{ .phase = phase, .pool = &pool, .blocker = &blocker };
-        var delivery: @This() = .{ .pool = &pool };
+        var delivery = init(&pool, null, null);
         try std.testing.expectError(error.Forbidden, delivery.executeChain(a, io, &.{}, .{
             .request_context = context,
             .authorization = .{ .context = &probe, .check_fn = Probe.check },

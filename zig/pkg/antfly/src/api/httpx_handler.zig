@@ -1278,8 +1278,6 @@ const AgentGenerationRunner = struct {
     secret_store: ?*common_secrets.FileStore,
     io: std.Io,
     request_context: managed_embedder.RequestContext,
-    inference_api_url: ?[]const u8,
-    inference_api_key: ?[]const u8,
     managed_connections: ?generating_runtime.ManagedConnections = null,
 
     fn iface(runner: *@This()) retrieval_agent.GenerationRunner {
@@ -1326,15 +1324,7 @@ const AgentGenerationRunner = struct {
             .personal_owner = runner.personal_owner,
             .antfly_provider = runner.antfly_provider,
             .secret_store = runner.secret_store,
-            .inference_api_key = runner.inference_api_key,
             .managed_connections = runner.managed_connections,
-            .execution = .{
-                // Keep the node endpoint with its credential. The backend
-                // still gives explicit URLs and linked providers precedence.
-                .default_endpoint = runner.inference_api_url,
-                .deadline_ns = runner.request_context.deadline_ns,
-                .cancellation = runner.request_context.cancellation orelse .none,
-            },
             .request_context = runner.request_context,
         }, messages);
     }
@@ -12355,7 +12345,7 @@ pub const AntflyApiHandler = struct {
         defer if (personal_owner) |owner| ctx.allocator.free(owner);
         var generation_runner = RetrievalGenerationRunner{
             .server = self.api_server,
-            .delivery = .{ .pool = &self.api_server.generation_pool },
+            .delivery = self.api_server.agentGeneration(),
             .admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity),
             .chatgpt = if (self.api_server.connectorCapabilities().chatgpt.enabled) self.api_server.cfg.chatgpt else null,
             .personal_owner = personal_owner,
@@ -12363,8 +12353,6 @@ pub const AntflyApiHandler = struct {
             .secret_store = self.api_server.cfg.secret_store,
             .io = self.api_server.inferenceIo(),
             .request_context = self.agentRequestContext(ctx),
-            .inference_api_url = self.api_server.configuredInferenceAPIURL(),
-            .inference_api_key = self.api_server.cfg.inference_api_key,
             .managed_connections = self.api_server.managedGenerationConnections(ApiHttpServer.queryEmbeddingSecurityScope(authenticated_identity)),
         };
 
@@ -12503,14 +12491,12 @@ pub const AntflyApiHandler = struct {
             },
             .generation = .{
                 .server = self.api_server,
-                .delivery = .{ .pool = &self.api_server.generation_pool },
+                .delivery = self.api_server.agentGeneration(),
                 .admission = ApiHttpServer.ManagedReadFence.agent(identity),
                 .antfly_provider = self.api_server.antfly_provider,
                 .secret_store = self.api_server.cfg.secret_store,
                 .io = self.api_server.inferenceIo(),
                 .request_context = request_context,
-                .inference_api_url = self.api_server.configuredInferenceAPIURL(),
-                .inference_api_key = self.api_server.cfg.inference_api_key,
                 .managed_connections = self.api_server.managedGenerationConnections(ApiHttpServer.queryEmbeddingSecurityScope(identity)),
             },
         };
@@ -29832,6 +29818,31 @@ test "httpx agent generation routes durable planning through the configured infe
     try group.await(io);
     if (upstream_failure) |err| return err;
     try std.testing.expectEqual(@as(usize, 1), upstream.routeHitCount(0));
+
+    // The HTTP advance above uses the foreground runner. Durable MCP jobs
+    // and A2A call through the server runner after the handler has returned.
+    // They must reach the same node listener, with its matching credential.
+    const closing = std.atomic.Value(bool).init(false);
+    for ([_]bool{ true, false }) |background| {
+        var worker = ApiHttpServer.ServerAgentGenerationRunner{
+            .server = &server,
+            .delivery = server.agentGeneration(),
+            .antfly_provider = null,
+            .secret_store = null,
+            .managed_connections = null,
+            .io = io,
+            .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
+            .closing = if (background) &closing else null,
+        };
+        try group.concurrent(io, Upstream.serve, .{ &upstream, &upstream_failure });
+        var generated = try worker.iface().executeChain(a, &.{.{ .generator = .{ .provider = .antfly, .model = "fixture", .tools_json = "[]" } }}, &.{.{ .role = .user, .content = .{ .text = "synthetic" } }});
+        defer generated.deinit();
+        try group.await(io);
+        if (upstream_failure) |err| return err;
+        try std.testing.expectEqualStrings(plan, generated.content);
+        try std.testing.expect(worker.delivery.submitted.load(.acquire));
+    }
+    try std.testing.expectEqual(@as(usize, 3), upstream.routeHitCount(0));
 }
 
 test "httpx agent generation explicit endpoints do not inherit node credentials" {
@@ -29865,13 +29876,11 @@ test "httpx agent generation explicit endpoints do not inherit node credentials"
         var pool = AgentGeneration.Pool.init(a, .{});
         defer pool.deinit();
         var runner = AgentGenerationRunner{
-            .delivery = .{ .pool = &pool },
+            .delivery = AgentGeneration.init(&pool, "http://127.0.0.1:0", "node-inference-fixture"),
             .antfly_provider = .{ .ptr = undefined, .embed_dense_texts = undefined, .embed_sparse_texts = undefined, .generate_json = Upstream.unexpected },
             .secret_store = null,
             .io = io,
             .request_context = .{ .io = io, .deadline_ns = null },
-            .inference_api_url = "http://127.0.0.1:0",
-            .inference_api_key = "node-inference-fixture",
         };
         var result = try runner.iface().executeChain(a, &.{.{ .generator = .{ .provider = .antfly, .model = "fixture", .url = upstream.baseUrl(), .api_key = if (explicit_key) "explicit-fixture" else null, .tools_json = "[]" } }}, &.{.{ .role = .user, .content = .{ .text = "synthetic" } }});
         defer result.deinit();
@@ -29934,21 +29943,18 @@ test "httpx agent generation binds passage delivery to foreground job and A2A re
     defer server.deinit();
     var foreground = AgentGenerationRunner{
         .server = &server,
-        .delivery = .{ .pool = &server.generation_pool },
+        .delivery = server.agentGeneration(),
         .antfly_provider = null,
         .secret_store = null,
         .io = t.io,
         .request_context = .{ .io = t.io, .deadline_ns = null },
-        .inference_api_url = null,
-        .inference_api_key = null,
     };
     var job = ApiHttpServer.ServerAgentGenerationRunner{
         .server = &server,
-        .delivery = .{ .pool = &server.generation_pool },
+        .delivery = server.agentGeneration(),
         .antfly_provider = null,
         .secret_store = null,
         .io = t.io,
-        .inference_api_key = null,
         .managed_connections = null,
         .deadline_ns = std.math.maxInt(u64),
         .closing = &state.closing,
@@ -30007,13 +30013,11 @@ test "httpx agent generation linked providers retain precedence and cancellation
     var pool = AgentGeneration.Pool.init(a, .{});
     defer pool.deinit();
     var runner = AgentGenerationRunner{
-        .delivery = .{ .pool = &pool },
+        .delivery = AgentGeneration.init(&pool, "http://127.0.0.1:0", "node-inference-fixture"),
         .antfly_provider = .{ .ptr = &local, .embed_dense_texts = undefined, .embed_sparse_texts = undefined, .generate_json = Local.generate },
         .secret_store = null,
         .io = std.testing.io,
         .request_context = .{ .io = std.testing.io, .deadline_ns = null },
-        .inference_api_url = "http://127.0.0.1:0",
-        .inference_api_key = "node-inference-fixture",
     };
     const chain = &[_]generating_runtime.ChainLink{.{ .generator = .{ .provider = .antfly, .model = "fixture", .url = "", .tools_json = "[]" } }};
     const messages = &[_]generating_runtime.ChatMessage{.{ .role = .user, .content = .{ .text = "synthetic" } }};
@@ -30040,29 +30044,50 @@ test "httpx agent generation remote inference retains request deadlines and canc
             server.handleOne() catch {};
         }
     };
-    for ([_]bool{ false, true }) |cancel| {
-        Upstream.cancelled.store(false, .release);
-        var upstream = try httpx.TestServer.start(a, io, &.{.{ .method = .POST, .path = "/ai/v1/generate", .assert_request = if (cancel) Upstream.cancel else null, .respond = .{ .delay_ns = 2 * std.time.ns_per_s, .body = "{\"choices\":[{\"message\":{\"content\":\"late\"}}]}" } }});
-        defer upstream.deinit();
-        var group = std.Io.Group.init;
-        try group.concurrent(io, Upstream.serve, .{&upstream});
-        defer group.cancel(io);
-        var pool = AgentGeneration.Pool.init(a, .{});
-        defer pool.deinit();
-        var runner = AgentGenerationRunner{
-            .delivery = .{ .pool = &pool },
-            .antfly_provider = null,
-            .secret_store = null,
-            .io = io,
-            .request_context = .{
+    for ([_]bool{ false, true }) |background| {
+        for ([_]bool{ false, true }) |cancel| {
+            Upstream.cancelled.store(false, .release);
+            var upstream = try httpx.TestServer.start(a, io, &.{.{ .method = .POST, .path = "/ai/v1/generate", .assert_request = if (cancel) Upstream.cancel else null, .respond = .{ .delay_ns = 2 * std.time.ns_per_s, .body = "{\"choices\":[{\"message\":{\"content\":\"late\"}}]}" } }});
+            defer upstream.deinit();
+            var group = std.Io.Group.init;
+            try group.concurrent(io, Upstream.serve, .{&upstream});
+            defer group.cancel(io);
+            var config = try common_config.Config.parseFromSlice(a, "{}");
+            defer config.deinit();
+            config.inference.api_url = try a.dupe(u8, upstream.baseUrl());
+            var status = AuthStatusSource{};
+            var server = ApiHttpServer.init(a, .{ .node_config = &config, .inference_api_key = "node-inference-fixture", .imported_runtime_io = .{ .api = io, .api_network = io } }, status.iface(), null, null);
+            defer server.deinit();
+            const started = platform_time.monotonicNs();
+            const deadline = started + if (cancel) @as(u64, 5 * std.time.ns_per_s) else 50 * std.time.ns_per_ms;
+            var foreground = AgentGenerationRunner{
+                .delivery = server.agentGeneration(),
+                .antfly_provider = null,
+                .secret_store = null,
                 .io = io,
-                .deadline_ns = if (cancel) null else @import("antfly_platform").time.monotonicNs() + 50 * std.time.ns_per_ms,
-                .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&Upstream.cancelled),
-            },
-            .inference_api_url = upstream.baseUrl(),
-            .inference_api_key = "node-inference-fixture",
-        };
-        try std.testing.expectError(if (cancel) error.Cancelled else error.Timeout, runner.iface().executeChain(a, &.{.{ .generator = .{ .provider = .antfly, .model = "fixture", .url = "" } }}, &.{.{ .role = .user, .content = .{ .text = "synthetic" } }}));
+                .request_context = .{
+                    .io = io,
+                    .deadline_ns = deadline,
+                    .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&Upstream.cancelled),
+                },
+            };
+            var worker = ApiHttpServer.ServerAgentGenerationRunner{
+                .server = &server,
+                .delivery = server.agentGeneration(),
+                .antfly_provider = null,
+                .secret_store = null,
+                .managed_connections = null,
+                .io = io,
+                .deadline_ns = deadline,
+                .closing = &Upstream.cancelled,
+            };
+            const runner = if (background) worker.iface() else foreground.iface();
+            const expected: anyerror = if (cancel) error.Cancelled else if (background) error.RequestDeadlineExceeded else error.Timeout;
+            try std.testing.expectError(expected, runner.executeChain(a, &.{.{ .generator = .{ .provider = .antfly, .model = "fixture", .url = "" } }}, &.{.{ .role = .user, .content = .{ .text = "synthetic" } }}));
+            // Checking the signal only after the delayed answer would return
+            // the same error but hold a worker for the entire model call.
+            try std.testing.expect(platform_time.monotonicNs() - started < 2 * std.time.ns_per_s);
+        }
     }
 }
 
@@ -30300,13 +30325,11 @@ test "httpx agent generation never offers replay after a previous model submissi
     var pool = AgentGeneration.Pool.init(a, .{ .max_concurrent_generations = 1, .max_queued_generations = 0 });
     defer pool.deinit();
     var runner = AgentGenerationRunner{
-        .delivery = .{ .pool = &pool },
+        .delivery = AgentGeneration.init(&pool, null, null),
         .antfly_provider = null,
         .secret_store = null,
         .io = io,
         .request_context = .{ .io = io, .deadline_ns = null, .submission = .{ .ptr = &count, .notify = Probe.notify } },
-        .inference_api_url = null,
-        .inference_api_key = null,
     };
     const chain = &[_]generating_runtime.ChainLink{.{ .generator = .{ .provider = .openai, .model = "fixture", .api_key = "unused", .url = upstream.baseUrl() } }};
     const messages = &[_]generating_runtime.ChatMessage{.{ .role = .user, .content = .{ .text = "synthetic" } }};
