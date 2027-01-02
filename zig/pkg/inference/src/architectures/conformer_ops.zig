@@ -281,18 +281,6 @@ const Weights = struct {
         return cb.linear(activation, w, b, rows, in_dim, out_dim);
     }
 
-    /// The role's (bias-free) projection with `bias` added: a vector that
-    /// is not the checkpoint's projection bias.
-    fn linearWithBias(self: *Weights, input: CT, rows: usize, in_dim: usize, out_dim: usize, layer: usize, role: Role, bias: CT) !CT {
-        var span = if (self.clock) |clock| try clock.start() else null;
-        const w = try self.get(layer, role, ".weight");
-        defer self.cb.free(w);
-        const out = try self.cb.linear(input, w, bias, rows, in_dim, out_dim);
-        errdefer self.cb.free(out);
-        if (span) |*value| try value.charge("linear_ns");
-        return out;
-    }
-
     const Fused = enum { silu, scale };
 
     /// The role's weight and bias with an activation or scale in one backend
@@ -878,9 +866,29 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     const d = config.width;
     const bias = config.projection_bias;
 
-    const k = try w.linear(input, t, d, d, bias, layer, .key);
+    // Without projection biases and where the backend prefers it, K and V
+    // are one pair projection (the input staged once), and q + u, q + v
+    // another whose biases are u and v (below), instead of three
+    // projections and two broadcast row adds.
+    const paired = !bias and cb.traits().biased_query_pair;
+    var kv: [2]CT = undefined;
+    if (paired) {
+        var span = if (w.clock) |clock| try clock.start() else null;
+        const wk = try w.get(layer, .key, ".weight");
+        defer cb.free(wk);
+        const wv = try w.get(layer, .value, ".weight");
+        defer cb.free(wv);
+        const pair = try cb.linearNoBiasPair(input, wk, wv, t, d, d);
+        kv = .{ pair.first, pair.second };
+        if (span) |*value| try value.charge("linear_ns");
+    } else {
+        kv[0] = try w.linear(input, t, d, d, bias, layer, .key);
+        errdefer cb.free(kv[0]);
+        kv[1] = try w.linear(input, t, d, d, bias, layer, .value);
+    }
+    const k = kv[0];
     defer cb.free(k);
-    const v = try w.linear(input, t, d, d, bias, layer, .value);
+    const v = kv[1];
     defer cb.free(v);
 
     // Metal's lazy weight handles pin checkpoint storage and cannot be
@@ -893,14 +901,14 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     defer cb.free(bias_u_flat);
     const bias_v_flat = try cb.primReshape(bias_v, &shapeI64(.{d}));
     defer cb.free(bias_v_flat);
-    // q + u and q + v: as two projections with those biases where the
-    // backend prefers it (no checkpoint query bias to fold in), else one
-    // projection and two row-vector adds.
     var q_pair: [2]CT = undefined;
-    if (!bias and cb.traits().biased_query_pair) {
-        q_pair[0] = try w.linearWithBias(input, t, d, d, layer, .query, bias_u_flat);
-        errdefer cb.free(q_pair[0]);
-        q_pair[1] = try w.linearWithBias(input, t, d, d, layer, .query, bias_v_flat);
+    if (paired) {
+        var span = if (w.clock) |clock| try clock.start() else null;
+        const wq = try w.get(layer, .query, ".weight");
+        defer cb.free(wq);
+        const pair = try cb.linearPair(input, wq, bias_u_flat, wq, bias_v_flat, t, d, d);
+        q_pair = .{ pair.first, pair.second };
+        if (span) |*value| try value.charge("linear_ns");
     } else {
         const q = try w.linear(input, t, d, d, bias, layer, .query);
         defer cb.free(q);

@@ -283,9 +283,9 @@ pub const BackendTraits = struct {
     /// A 1x1 convolution is faster as a linear over channel-last rows than
     /// through `conv2d`.
     pointwise_conv_as_linear: bool = false,
-    /// Two projections of one input by one weight with different bias
-    /// vectors (a relative-attention query plus its content and position
-    /// biases) are cheaper than one projection and two broadcast row adds.
+    /// A relative-attention query with its content and position biases is
+    /// cheaper as one `linearPair` (one weight twice, the biases as the
+    /// pair's) than as a projection and two broadcast row adds.
     biased_query_pair: bool = false,
     /// The most rows one dense projection serves; a longer input projects
     /// in chunks of this many rows. 0 is unbounded. Metal's resident
