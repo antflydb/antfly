@@ -385,8 +385,11 @@ fn loadHuggingFaceTokenizerFromGguf(allocator: std.mem.Allocator, gguf_path: []c
     region.preserveFileCacheOnDeinit();
 
     // Parsed GGUF metadata lives only through tokenizer construction. Its
-    // vocabulary and merge entries share one lifetime.
-    var metadata_arena = std.heap.ArenaAllocator.init(platform.allocator.processAllocator(allocator));
+    // vocabulary and merge entries share one lifetime. The arena maps its
+    // chunks from the OS so they go back at deinit: freed malloc blocks of
+    // this size stay dirty in the process on macOS 26, where
+    // `malloc_zone_pressure_relief` releases nothing.
+    var metadata_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer metadata_arena.deinit();
     const parsed = try gguf_format.parse(metadata_arena.allocator(), region.data);
     return tokenizerFromGgufMetadata(allocator, &parsed);
@@ -580,7 +583,9 @@ fn loadBpeTokenizerFromGguf(
     // GGUF already stores UTF-8 vocabulary pieces and merge rules. Borrow
     // these tables for construction instead of printing and parsing one copy
     // of every token, token ID and merge.
-    var scratch = std.heap.ArenaAllocator.init(allocator);
+    // Mapped from the OS, as the metadata arena above, so the vocabulary
+    // and merge trees go back to it once the tokenizer is built.
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const tmp = scratch.allocator();
     var root = try std.json.parseFromSliceLeaky(std.json.Value, tmp, tokenizer_json.items, .{});
