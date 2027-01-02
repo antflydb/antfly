@@ -86,6 +86,29 @@ passage request and an ordinary request after regrant. With
 hosts agreed on 668 fixtures (`d024b42f4664`), eight v0.3.12 inputs and the
 same 363 IDs. The 135 focused architecture and release tests passed.
 
+### Background generation control and release gate
+
+The stripped Debug control build at [`86bd5557de`](https://github.com/antflydb/antfly/commit/86bd5557de)
+matched 7,562 inputs (`81bd6eded6cf`). The CLI and library digests start
+with `8a4a3f46d303` and `780acd1600d6`. Log `b769daaadc4a` recorded
+10,301 passes including repeats, 12 optional skips, zero failures and
+zero leaks. All three reader checks passed. Raft and QuePaxa each
+activated 4,096 ranges using 64 pages. The largest wire page on each
+backend was 462,083 bytes.
+
+That log passed its original 374 checks. The current gate rejected it
+because the two new background results were absent. On encrypted Raft
+the control CLI passed the passage task assertions and timed out on the
+ordinary generation task. Log `0c83ef102e8d` records the failure.
+
+The [updated tests](https://github.com/antflydb/antfly/commit/0958dd8226)
+passed all 18 stripped Debug agent generation cases (`52cbfcd84140`).
+They include node routing for jobs and A2A, explicit endpoint credential
+isolation and cancellation before a delayed response. The current fixture
+digest is `6f2ecd437f8e`. Both hosts selected the same 363 IDs
+(`332d90663050`). The focused 135 architecture and release cases and
+211 separate tooling and fixture checks passed.
+
 ### Local transport retries on pre-#2105 builds
 
 The combined run on CLI `ba506484c0a4` stopped after 86 of 92 server
