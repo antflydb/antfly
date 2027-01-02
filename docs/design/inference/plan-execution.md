@@ -3872,6 +3872,221 @@ Not done:
 - The decode gap at depth (above).
 - The small-image restore (unchanged).
 
+### Inkling 2 default flip: measured, held on both backends; the ops session's serving gaps closed, 2027-01-01
+
+Branch `plan-2106-inkflip`. Goal: the ops session (`inkling2_ops_session.zig`,
+plan path) serves Inkling 2 by default and the resident sessions and
+decoders are deleted. Outcome: the flip is held on both backends because
+the ops session decodes slower than the resident sessions (CUDA table
+below; Metal in the second Metal round above). `ANTFLY_INKLING2_OPS_SESSION=1`
+still selects the ops session on either backend. The serving gaps the ops
+session had against the resident sessions are closed, so the flip is a
+one-line change once decode matches. Two prepared flips are kept on side
+branches: `plan-2106-inkflip-metalflip` (bd16b52e84, Metal only) and
+`plan-2106-inkflip-flip` (90834e2fff, both backends, with the resident CUDA session
+taken off every serving route and its `ANTFLY_INKLING2_EAGER_VISION` and
+`ANTFLY_INKLING2_PLANNED_DECODE` switches deleted).
+
+#### GGUF
+
+The ops loader for the released GGUF (`inkling2_ops.Model.loadGguf` with the
+projector tower) already existed: on Metal its 64 greedy tokens equal
+llama.cpp 1.2.0's on the code and list prompts (2026-12-30 section), so
+the ops session serves everything the resident Metal session loads.
+
+CUDA (the resident CUDA session never served GGUF; `backend_compatibility`
+refuses it): the ops forward on the GGUF through `inkling2 generate --gguf
+--backend cuda --plan`, greedy ids against llama.cpp CUDA on the same
+prompt ids (`reference_ids.py`, GB10, shared lane, correctness only):
+
+| Prompt | Ours vs llama.cpp |
+| --- | --- |
+| "List five facts about the planet Mars, one per line." | 64 of 64 equal |
+| "What is the capital of France?" | 8 of 8 equal (both stop) |
+| "Write a Python function that returns the first n prime numbers, with a docstring." | first token differs: ours 1719 ("def"), llama.cpp 3828 ("Here"), which llama.cpp prefers by 0.49 nats |
+
+On the last prompt the safetensors checkpoint on the same CUDA build gives
+3828 with BF16 and with Q8_0 attention and head (ids
+`3828 6 82 149878 ...` in both), so the CUDA GGUF path is the outlier: the
+GGUF's NVFP4 expert banks on CUDA are the suspect (its Q8_0 experts are
+bit-identical to their host reference, 2026-12-30). GGUF stays refused on
+CUDA. The Metal run of the same prompt timed out under the laptop's load.
+
+#### What the resident sessions served that the ops session did not
+
+Read in code at 9b31fa1eef:
+
+| Feature | Resident CUDA | Resident Metal | Ops session before | Ops session now |
+| --- | --- | --- | --- | --- |
+| Weights | safetensors | safetensors, GGUF | safetensors, GGUF | same (GGUF Metal only, above) |
+| Vision | tower on first image; `ANTFLY_INKLING2_EAGER_VISION=1` loads it with the model | tower with the model | tower on first image, last two shapes' plans kept | same |
+| DSpark | forced or automatic, row-by-row verifier | none | forced or automatic, planned several-row verifier, one drafting request at a time | same |
+| Prompt lookup | yes | no | yes | same |
+| Prompt cache | refused | refused | refused | same |
+| LoRA adapters | refused | applied unmerged | merged at load | same |
+| `cache_dtype: int4` | refused | `q4_head128` global KV | refused | **Metal: `q4_head128` full-attention planes** |
+| Concurrency | 4 greedy lanes batched; prompt chunks interleave with decode steps, 256 rows while contested | one request at a time | 4 greedy lanes batched; a prompt held the gate for its whole prefill | **decoding requests step between a prompt's appends, which narrow to 256 rows while any decode** |
+| Execution diagnostics, prefill progress | yes | yes | none | **yes** |
+| Batched-decode metrics | resident CUDA | none | none | **ops session, both backends** |
+| Attention-match KV compaction | study only: `qualify_resident_decode.zig` sets `matching.study_mode`; no serving path turns it on | none | none | not ported |
+| Training | trainers load the resident decoders | same | none | not moved |
+
+Changes:
+
+- `prompt_ops.prefillBetween` takes a `Between` hook that runs before each
+  of a prompt's appends and caps its rows; every width's recording is
+  forgotten when the prompt ends. The session's hook
+  (`Runtime.betweenAppends`) returns at once while no other request
+  decodes; otherwise it hands the gate to waiting steps for up to 200 µs
+  and caps the append at `fallback_rows` (256). A request counts itself in
+  `active_decodes` from its first token to its end.
+- The session publishes `invocation_diagnostics`: prefill is observed as
+  `.prefill` with its planned geometry and progress (rows committed before
+  each append), decode steps as `.decode_step`.
+- `Sequence.initAppendFormat` / `deviceBytesFormat` store the
+  full-attention planes as `q4_head128` (BF16-typed planes of
+  `rowBytes / 2` elements), and every paged attention request passes its
+  group's format. Metal's paged relative attention already reads it (the
+  resident Metal decoder's packed global K/V); CUDA's declines it, so the
+  session refuses `int4` there. `inkling2 generate --kv-format q4_head128`
+  is the CLI arm.
+
+Checks:
+
+- Release test (new) `planned prefill with another sequence's steps between
+  narrowed appends agrees with a plain prefill`, CUDA (GB10, Debug): a
+  1,300-token planned prefill in 100-row appends with a planned step of a
+  second sequence before each of the first eight, against 650-row appends:
+  max logit difference 2.56, same winner; all eight steps of the second
+  sequence bit-identical to the same steps run alone. CUDA filtered runs on
+  the pruned Debug binaries: `Inkling`/`inkling` unit filters 23 passed, 17
+  skipped (Metal-only or fixture-gated), 0 failed; the release binary's 12
+  Inkling tests 8 passed (the 35,000-token back-to-back prompts among
+  them), 3 skipped for fixtures (vision F32 reference, vLLM first tokens),
+  1 failed (below); `inkling2-backward-readout-tests` 20 of 20.
+- Metal (laptop M4 Max, Debug pruned binaries at this head, load average
+  11 to 19, 9.7 GB swap in use): `Inkling`/`inkling` unit filters 34
+  passed, 9 skipped; release tests "appends prompt rows at once", "lookup
+  verification", "batched steps", "wide appends past the local window",
+  the new interleaved-prefill test (prefill difference 0.59, same winner,
+  the second sequence's eight steps bit-identical) passed, "greedy head"
+  skipped (Metal has none). `zig build check -Dstrip=true`, with and
+  without `-Dcuda=true`, passes; `scripts/check_pruned_builds.sh --jobs 2`
+  on glowworm: 68 builds, 0 failed.
+- The one release failure is not this branch's: `wide appends past the
+  local window agree with narrower ones` (unplanned 650- against 100-row
+  appends) picks 157 where the 650-row run picks 220 at the first step
+  after the prompt, a reference margin of 0.29 nats against the 0.25
+  near-tie rule. This branch leaves that path's arithmetic unchanged
+  (BF16 planes, same request), and the same test passes on Metal (157 in
+  both). It needs a vLLM check of which width is closer,
+  not a wider rule.
+- Metal int4 (laptop, CLI, plan, 64 tokens, "List five facts about the
+  planet Mars, one per line."): BF16 KV gives "Here are five facts about
+  Mars: 1. Mars is the fourth planet ..."; `q4_head128` gives "Mars has a
+  thin atmosphere composed mostly of carbon dioxide. It is home to the
+  tallest volcano in the solar system, Olympus Mons. ...": coherent and
+  factual, different from the first token. The resident Metal int4 path
+  reads the same planes with the same kernel and was never qualified
+  against BF16 either; no bar exists for it.
+- Served concurrency on CUDA (shared lane, so the times are behaviour, not
+  timings; 300-paragraph prompt of about 15,000 tokens, a short prompt):
+
+  one base binary with and without `ANTFLY_INKLING2_OPS_SESSION=1`, and this
+  branch's ops session; `--max-work-units 100000`, since the default of 32
+  units lets one 15,000-token request fill the server's admission and the
+  second gets HTTP 503 `inference_admission` on every session):
+
+  | Session | Short prompt sent 1 s after the long one: first token s | Long prompt first token s, alone / with the short one | Texts as alone | A 400-token decode when the long prompt arrives: largest token gap s (alone) | Long prompt's first token s while that decode runs |
+  | --- | ---: | ---: | --- | --- | ---: |
+  | resident CUDA | 1.44 | 4.71 / 36.11 | short and long differ | 1.68 (0.31) | 49.2 |
+  | ops, before (base) | 4.49 | 5.96 / 5.33 | same | 5.37 (0.20): the decode waits out the whole prefill | 5.37 |
+  | ops, this branch before the first-append fix | 4.89 | 5.84 / 5.69 | same; the long prompt's text changes while the decode runs | 0.88 (0.19) | 17.2 |
+
+  A new prompt still waits for a running prompt's prefill (it has no
+  decode to step yet); a running decode now gets a step before each
+  256-row append. The 0.88 s gap was the long prompt's first, 2,304-row
+  append: the hook now also runs before the first append, so that append
+  narrows too (not re-measured served). Narrow appends round differently
+  from wide ones, so a prompt's greedy text can change while others
+  decode; the resident session's did too, for both requests.
+
+#### Measurements: ops against resident on CUDA
+
+Served, `reference.sh depth` (64 greedy tokens, medians of three requests),
+one base binary (9b31fa1eef's Inkling code; built from 1d870da8da, whose
+Inkling sources are the same) with the session chosen by environment, arms
+in one exclusive priority hold on a quiet GPU (no other tenant, 0%
+utilization at start). Resident = the default resident CUDA session
+(non-plan; Q8_0 attention); resident BF16 =
+`ANTFLY_INKLING2_LOSSLESS_ATTENTION=1` (non-plan); ops = the ops session
+(plan). vLLM's rows come from other holds of the same harness, both
+2027-01-01: decode from the decode-attention section, first token from
+the "Decode past the window" section.
+
+| Prompt tokens | Metric | Ops (plan) | Resident (non-plan) | Resident BF16 (non-plan) | vLLM |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 136 | first token ms | 174 | 198 | 182 | 207-212 |
+| 136 | decode ms a token | 26.91 | 21.33 | 24.93 | 26.17-26.48 |
+| 136 | device MiB peak | 20,088 | 19,436 | 20,937 | |
+| 3,859 | first token ms | 1,324 | 1,086 | 1,061 | 1,388-1,418 |
+| 3,859 | decode ms a token | 28.64 | 22.99 | 26.34 | 27.54-27.73 |
+| 3,859 | device MiB peak | 24,542 | 21,069 | 22,571 | |
+| 35,224 | first token ms | 11,503 | 10,295 | 10,136 | 12,981-13,131 |
+| 35,224 | decode ms a token | 32.98 | 27.68 | 31.58 | 31.82-31.99 |
+| 35,224 | device MiB peak | 23,514 | 22,056 | 23,557 | |
+
+Request-to-request spread inside an arm was under 1 ms a token except
+the ops and BF16 arms at 35,224 (32.9-34.8, 30.6-34.2).
+The order-swapped round (resident BF16, resident, ops) and the image arms
+(640×480, 2048×1536, 4096×4096, ops against resident) were queued behind
+the priority lane and had not run at hand-back.
+
+The ops session is behind the resident default everywhere but the
+136-token first token: decode by 5.6 ms (26%) at 136 tokens, 5.7 ms at
+3,859 and 5.3 ms at 35,224; first token by 22% at 3,859 and 12% at
+35,224; memory by 0.7 to 3.5 GB (the 3,859-token peak grew 22.9, 23.8,
+24.5 GB over three requests). Against the resident's lossless BF16
+attention the decode gap is 2.0 / 2.3 / 1.4 ms, still outside the spread,
+so the CUDA flip is held. The resident default's Q8_0 attention has never
+been validated against vLLM (the ops session's Q8_0 attention failed the
+1280×960 first-token bound, 2026-12-30), so the fair decode target is the
+BF16 row: 2 ms a token. These gaps go to the CUDA performance work.
+
+
+#### What blocks deleting the resident code
+
+- `inkling2_session.zig` (CUDA): the resident attention-match KV
+  compaction (pairs, FP8, SnapKV; `ops/cuda/attention_match_pairs.zig`
+  through `Pipeline.history_probe` / `matching.requested`,
+  `inkling2_session.zig:356`, `:574-575`, `:616`) is a required port to
+  the ops session (user decision, 2026-12-30); its only caller is
+  `qualify_resident_decode.zig:21`. Also `test_cuda_inkling2_decoder.zig:710`.
+- `inkling2_session_metal.zig`: the Metal flip (decode gap), the Metal
+  trainer's model load (`inkling2_train_metal.zig:378`, `:396`), and the
+  resident decoder's own tests (`inkling2_decoder_metal.zig:1045`, `:1305`,
+  `:1632`, `:1704`).
+- `inkling2_decoder_cuda.zig`: `inkling2_train.zig:22`/`:759`,
+  `finetune/inkling2_lora_cuda.zig:19`, `inkling2_logits.zig:159`,
+  `inkling2_generate.zig:21` (the `inkling2-cuda` CLI), the session above,
+  `test_cuda_inkling2_decoder.zig:19`,
+  `test_cuda_inkling2_backward_readout.zig:19` (it also owns
+  `inkling2_training_cuda.zig`'s caller at `:36`), and DSpark's resident
+  drafter `inkling2_dspark_cuda.zig`.
+- `inkling2_decoder_metal.zig`: `inkling2_train_metal.zig:20`/`:381`/`:635`,
+  `finetune/inkling2_lora_metal.zig:18`/`:293`,
+  `architectures/inkling2_training_metal.zig:22`, `inkling2_logits.zig:186`.
+- The trainers need the ops forward to expose what the resident decoders
+  give them: the per-layer activations the backward readouts seed, the
+  LoRA attention projections as separate factors (the ops session merges
+  adapters at load), and the backward kernels
+  (`inkling2_attention_backward_cuda.zig`, `inkling2_moe_backward_cuda.zig`)
+  on ops tensors. Training moves to plans on its own track (S0/S1 above;
+  the full Inkling 2 trainer is M3), so this branch leaves them.
+
+Not done: the Metal flip; the attention-match port; the trainers; GGUF on
+CUDA; the 132k memory gap (2026-12-31 section).
+
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
 `diffusion_gemma_ops.zig` runs a text refinement pass with existing

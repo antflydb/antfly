@@ -6875,6 +6875,7 @@ pub const Node = struct {
 
     const InklingCuda = @import("../architectures/inkling2_session.zig");
     const InklingMetal = @import("../architectures/inkling2_session_metal.zig");
+    const InklingOps = @import("../architectures/inkling2_ops_session.zig");
     const DiffusionGemma = @import("../architectures/diffusion_gemma_session.zig");
 
     const Qwen4Cuda = @import("../architectures/qwen4_session.zig");
@@ -6882,6 +6883,7 @@ pub const Node = struct {
         qwen4: *Qwen4Cuda.Runtime,
         cuda: *InklingCuda.Runtime,
         metal: *InklingMetal.Runtime,
+        ops: *InklingOps.Runtime,
         diffusion_cuda: *DiffusionGemma.Runtime(.cuda),
         diffusion_metal: *DiffusionGemma.Runtime(.metal),
 
@@ -6890,6 +6892,7 @@ pub const Node = struct {
                 if (DiffusionGemma.Runtime(.metal).fromSession(session)) |resident| return .{ .diffusion_metal = resident };
                 if (InklingMetal.Runtime.fromSession(session)) |resident| return .{ .metal = resident };
             }
+            if (InklingOps.Runtime.fromSession(session)) |planned| return .{ .ops = planned };
             if (comptime build_options.enable_cuda) {
                 if (DiffusionGemma.Runtime(.cuda).fromSession(session)) |resident| return .{ .diffusion_cuda = resident };
                 if (Qwen4Cuda.Runtime.fromSession(session)) |model| return .{ .qwen4 = model };
@@ -6903,6 +6906,7 @@ pub const Node = struct {
                 .qwen4 => Qwen4Cuda.max_active_requests,
                 .cuda => InklingCuda.max_active_requests,
                 .metal => InklingMetal.max_active_requests,
+                .ops => InklingOps.max_active_requests,
                 .diffusion_cuda, .diffusion_metal => DiffusionGemma.max_active_requests,
             };
         }
@@ -6910,7 +6914,7 @@ pub const Node = struct {
         fn unsupportedRequest(self: ResidentGenerator) anyerror {
             return switch (self) {
                 .qwen4 => error.UnsupportedQwen4Request,
-                .cuda, .metal => error.UnsupportedInkling2Request,
+                .cuda, .metal, .ops => error.UnsupportedInkling2Request,
                 .diffusion_cuda, .diffusion_metal => error.UnsupportedDiffusionOption,
             };
         }
@@ -6926,6 +6930,7 @@ pub const Node = struct {
                     .{ .metal = try InklingMetal.ServingPipeline.init(allocator, resident, model.session, model.getTokenizer(), control, input, config, limit) }
                 else
                     unreachable,
+                .ops => |planned| .{ .ops = try InklingOps.Pipeline.init(allocator, planned, model.session, model.getTokenizer(), control, input, config, limit) },
                 .diffusion_cuda => |resident| if (comptime build_options.enable_cuda)
                     .{ .diffusion_cuda = try initDiffusionPipeline(.cuda, allocator, model, resident, control, limit, explicit_scratch_limit) }
                 else
@@ -6957,6 +6962,7 @@ pub const Node = struct {
         qwen4: Qwen4Cuda.Pipeline,
         cuda: InklingCuda.Pipeline,
         metal: InklingMetal.ServingPipeline,
+        ops: InklingOps.Pipeline,
         diffusion_cuda: DiffusionGemma.ServingPipeline(.cuda),
         diffusion_metal: DiffusionGemma.ServingPipeline(.metal),
 
@@ -6965,6 +6971,7 @@ pub const Node = struct {
                 .qwen4 => |*pipeline| if (comptime build_options.enable_cuda) pipeline.deinit() else unreachable,
                 .cuda => |*pipeline| if (comptime build_options.enable_cuda) pipeline.deinit() else unreachable,
                 .metal => |*pipeline| if (comptime build_options.enable_metal) pipeline.deinit() else unreachable,
+                .ops => |*pipeline| pipeline.deinit(),
                 .diffusion_cuda, .diffusion_metal => {},
             }
         }
@@ -6980,6 +6987,7 @@ pub const Node = struct {
                     generateWith(pipeline, input, config, stream)
                 else
                     unreachable,
+                .ops => |*pipeline| generateWith(pipeline, input, config, stream),
                 .diffusion_cuda => |*pipeline| if (comptime build_options.enable_cuda) generateWith(pipeline, input, config, stream) else unreachable,
                 .diffusion_metal => |*pipeline| if (comptime build_options.enable_metal) generateWith(pipeline, input, config, stream) else unreachable,
             };
@@ -32241,8 +32249,8 @@ pub const Node = struct {
         try appendPromMetric(&writer.writer, "antfly_inference_generation_started_total", "counter", "Generation execution slots acquired", generation_stats.started);
         try appendPromMetric(&writer.writer, "antfly_inference_generation_queue_rejected_total", "counter", "Requests rejected by the bounded generation queue", generation_stats.rejected);
         try appendPromMetric(&writer.writer, "antfly_inference_generation_queue_cancelled_total", "counter", "Cancelled or expired generation waiters removed from the queue", generation_stats.cancelled);
-        if (comptime build_options.enable_cuda) {
-            const inkling = @import("../architectures/inkling2_session.zig");
+        {
+            const inkling = @import("../architectures/inkling2_ops_session.zig");
             var paired_steps: u64 = 0;
             var batched_tokens: u64 = 0;
             for (loaded_snapshot.handles) |handle| {
@@ -32250,9 +32258,15 @@ pub const Node = struct {
                     paired_steps +|= model.pairedDecodeSteps();
                     batched_tokens +|= model.batchedDecodeTokens();
                 }
+                if (comptime build_options.enable_cuda) {
+                    if (@import("../architectures/inkling2_session.zig").Runtime.fromSession(handle.get().session)) |model| {
+                        paired_steps +|= model.pairedDecodeSteps();
+                        batched_tokens +|= model.batchedDecodeTokens();
+                    }
+                }
             }
-            try appendPromMetric(&writer.writer, "antfly_inference_inkling_paired_decode_steps_total", "counter", "Inkling CUDA decode steps that share a routed feed-forward batch across two sequences", paired_steps);
-            try appendPromMetric(&writer.writer, "antfly_inference_inkling_batched_decode_tokens_total", "counter", "Inkling CUDA tokens decoded in a shared routed feed-forward batch", batched_tokens);
+            try appendPromMetric(&writer.writer, "antfly_inference_inkling_paired_decode_steps_total", "counter", "Inkling decode steps that batch two or more sequences", paired_steps);
+            try appendPromMetric(&writer.writer, "antfly_inference_inkling_batched_decode_tokens_total", "counter", "Inkling tokens decoded in a batched step of two or more sequences", batched_tokens);
         }
         try generation_stats.queue_wait.render(&writer.writer, "antfly_inference_generation_queue_wait_seconds", "Time waiting for a generation slot before device-memory admission");
         try generation_stats.first_content.render(&writer.writer, "antfly_inference_generation_first_content_seconds", "Server-observed first public content availability including queue and prefill; excludes network transit");

@@ -107,8 +107,21 @@ fn promptRows(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator
 /// also captures the drafter's target features and stages them as its
 /// context, the last token's with them. (The last token used to be a
 /// decode step of its own, one more forward a request: about a decode step
-/// of time-to-first-token.)
+/// of time-to-first-token.) With `between`, it runs before every append
+/// and caps that append's rows.
 pub fn prefill(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, tower: ?*const vision_ops.Vision, towers: ?*vision_ops.TowerPlans, seq: *inkling2.Sequence, prompt: chat.Prompt, chunk_rows: u32, timing: *Timing, draft: ?*dspark.Draft) !CT {
+    return prefillBetween(cb, plan, allocator, model, tower, towers, seq, prompt, chunk_rows, timing, draft, null);
+}
+
+/// Called before each of a prompt's appends with the rows committed so
+/// far; returns the most rows that append may take. A serving session uses
+/// it to let other requests' decode steps run between appends.
+pub const Between = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque, committed: u32) anyerror!u32,
+};
+
+pub fn prefillBetween(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, tower: ?*const vision_ops.Vision, towers: ?*vision_ops.TowerPlans, seq: *inkling2.Sequence, prompt: chat.Prompt, chunk_rows: u32, timing: *Timing, draft: ?*dspark.Draft, between: ?Between) !CT {
     const clock = @import("antfly_platform").time;
     const chunk = @max(1, @min(chunk_rows, seq.max_append_rows));
     const previous_site = inkling2.memory_site.enterSite(.prompt_prefill);
@@ -121,9 +134,31 @@ pub fn prefill(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocato
         const hidden: usize = model.text.hidden_size;
         const started = clock.monotonicNs();
         defer timing.append_ns += clock.monotonicNs() - started;
+        // Append widths recorded so far; each recording (and its device
+        // arena) is released once the prompt is past it.
+        var widths: [4]u32 = undefined;
+        var width_count: usize = 0;
+        defer if (plan) |p| for (widths[0..width_count]) |width| {
+            p.forget(inkling2.appendKeyCapturing(width, true, draft != null));
+            if (draft != null) p.forget(plan_mod.key("inkling2-dspark-context", &.{width}));
+        };
         var offset: u32 = 0;
         while (offset < total) {
-            const count = @min(chunk, total - offset);
+            const cap = if (between) |hook| @max(1, @min(chunk, try hook.func(hook.ctx, offset))) else chunk;
+            const count = @min(cap, total - offset);
+            if (std.mem.indexOfScalar(u32, widths[0..width_count], count) == null) {
+                if (width_count == widths.len) {
+                    // Forget the oldest width before recording another.
+                    if (plan) |p| {
+                        p.forget(inkling2.appendKeyCapturing(widths[0], true, draft != null));
+                        if (draft != null) p.forget(plan_mod.key("inkling2-dspark-context", &.{widths[0]}));
+                    }
+                    std.mem.copyForwards(u32, widths[0 .. widths.len - 1], widths[1..]);
+                    width_count -= 1;
+                }
+                widths[width_count] = count;
+                width_count += 1;
+            }
             const part = (try cb.elementView(&.{ .tensor = rows, .first = @as(usize, offset) * hidden, .rows = count, .cols = model.text.hidden_size })) orelse return error.UnsupportedOperation;
             defer cb.free(part);
             const input: inkling2.Input = .{ .rows = .{ .tensor = part, .count = count } };
@@ -131,12 +166,6 @@ pub fn prefill(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocato
             const logits = if (plan) |p| try inkling2.appendPlannedCapturing(cb, p, allocator, model, seq, input, features) else try inkling2.appendCapturing(cb, allocator, model, seq, input, features);
             if (offset + count >= total) final = logits else cb.free(logits);
             if (draft) |d| try d.stageContextOn(cb, plan, offset, count);
-            // Release each width's recording (and its device arena) once
-            // the prompt is past it; the decode step's recording stays.
-            if (plan) |p| if (count != chunk or offset + count >= total) {
-                p.forget(inkling2.appendKeyCapturing(count, true, draft != null));
-                if (draft != null) p.forget(plan_mod.key("inkling2-dspark-context", &.{count}));
-            };
             offset += count;
             timing.appends += 1;
         }
