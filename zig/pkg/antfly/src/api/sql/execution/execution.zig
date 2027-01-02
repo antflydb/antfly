@@ -1948,9 +1948,13 @@ pub const Adapter = struct {
             physical.namespace = target.namespace;
             if (table.id != physical.table_id or !std.mem.eql(u8, table.physical_name, physical.table)) return error.CatalogGenerationChanged;
         }
-        try cypher.binder.validate(alloc, graph, definition.query);
+        // Stored rules are expanded before binding, as for a graph query.
+        var expanded = definition;
+        var rule_diagnostic: cypher.compiler.Diagnostic = .{};
+        expanded.query = try cypher.rule_expansion.expandFor(alloc, graph, null, "", definition.query, &rule_diagnostic);
+        try cypher.binder.validate(alloc, graph, expanded.query);
         const binding = try alloc.create(catalog.graph_relation.Binding);
-        binding.* = .{ .definition = definition, .graph = graph, .catalog_json = try std.json.Stringify.valueAlloc(alloc, resolved_record, .{}), .dependencies = dependencies };
+        binding.* = .{ .definition = expanded, .graph = graph, .catalog_json = try std.json.Stringify.valueAlloc(alloc, resolved_record, .{}), .dependencies = dependencies };
         const table: catalog.Table = .{ .id = record.id, .physical_name = record.name, .schema_version = 1, .storage_mode = .document, .columns = try catalog.graph_relation.columns(alloc, binding.*), .scope = .{ .database = database, .namespace = namespace, .name = record.name, .revision = state.revision }, .graph = binding };
         try self.recordPreparedBinding(alloc, table);
         return table;

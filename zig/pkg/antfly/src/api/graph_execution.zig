@@ -150,12 +150,13 @@ pub fn describeForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttpServer,
         schema.* = definition.schema_json;
     };
     var derived: []const DescribedPredicate = &.{};
-    if (rules) |given| {
+    const active: ?AgentRules = rules orelse if (graph.rules) |text| AgentRules{ .text = text, .key_property = graph.rules_key_property } else null;
+    if (active) |given| {
         var diagnostic: cypher.compiler.Diagnostic = .{};
         const admitted = try cypher.rule_expansion.admit(scratch, graph, given.text, given.key_property, &diagnostic);
         derived = try describedPredicates(scratch, admitted);
     }
-    return describeGraphAlloc(a, scratch, graph, schemas, derived, if (rules) |given| given.text else null);
+    return describeGraphAlloc(a, scratch, graph, schemas, derived, if (active) |given| given.text else null);
 }
 
 /// A predicate the request's rules derive, as the model may use it.
@@ -478,10 +479,8 @@ fn executeBound(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identit
     // Derived predicates are replaced by conditions over stored labels and
     // relationships before binding, so authorization, read domains and
     // execution see only what the graph stores.
-    if (request.rules) |text| {
-        const admitted = try cypher.rule_expansion.admit(scratch, graph, text, request.rules_key_property, diagnostic);
-        compiled.query = try cypher.rule_expansion.expand(scratch, compiled.query, admitted, diagnostic);
-    }
+    // Rules in the request replace the ones the graph stores.
+    compiled.query = try cypher.rule_expansion.expandFor(scratch, graph, request.rules, request.rules_key_property, compiled.query, diagnostic);
     try cypher.binder.validate(scratch, graph, compiled.query);
     if (writes) compiled.query = try cypher.dependencies.bindFixedEndpoints(scratch, compiled.query, graph);
     var metadata: Metadata = .{ .context = context };

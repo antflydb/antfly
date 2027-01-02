@@ -39,7 +39,12 @@ pub const Relationship = struct {
 pub const Definition = struct {
     labels: []const struct { name: []const u8, table: std.json.Value, where: ?std.json.Value = null },
     relationships: []const struct { name: []const u8, index: []const u8, source_label: []const u8, target_label: []const u8, stored_type: []const u8 } = &.{},
+    /// Datalog rules over this graph's labels and relationships.
+    rules: ?[]const u8 = null,
+    rules_key_property: ?[]const u8 = null,
 };
+pub const max_rules_bytes = 64 * 1024;
+pub const default_rules_key_property = "id";
 
 /// Caller-owned normalized definition. Parsing rejects unknown wire fields;
 /// identity and revision come exclusively from the authoritative catalog.
@@ -59,7 +64,8 @@ pub fn parseDefinition(a: std.mem.Allocator, name: []const u8, incarnation: u64,
     }
     const relationships = try a.alloc(Relationship, wire.relationships.len);
     for (wire.relationships, relationships) |input, *out| out.* = .{ .name = input.name, .index = input.index, .source_label = input.source_label, .target_label = input.target_label, .stored_type = input.stored_type };
-    const graph: Graph = .{ .name = try a.dupe(u8, name), .incarnation = incarnation, .revision = revision, .labels = labels, .relationships = relationships };
+    if (wire.rules == null and wire.rules_key_property != null) return error.InvalidGraphDefinition;
+    const graph: Graph = .{ .name = try a.dupe(u8, name), .incarnation = incarnation, .revision = revision, .labels = labels, .relationships = relationships, .rules = wire.rules, .rules_key_property = wire.rules_key_property orelse default_rules_key_property };
     try graph.validate();
     return graph;
 }
@@ -69,6 +75,9 @@ pub const Graph = struct {
     revision: u64,
     labels: []const Label,
     relationships: []const Relationship,
+    /// Stored rule text. A request that brings its own rules replaces it.
+    rules: ?[]const u8 = null,
+    rules_key_property: []const u8 = default_rules_key_property,
     /// Own catalog values directly; Value's wire JSON intentionally has a
     /// different representation from its internal tagged union.
     pub fn clone(self: Graph, a: std.mem.Allocator) !Graph {
@@ -87,6 +96,8 @@ pub const Graph = struct {
             inline for (.{ "name", "index", "source_label", "target_label", "stored_type" }) |field| @field(out, field) = try a.dupe(u8, @field(relationship_value, field));
         }
         result.relationships = relationships;
+        if (self.rules) |text| result.rules = try a.dupe(u8, text);
+        result.rules_key_property = try a.dupe(u8, self.rules_key_property);
         return result;
     }
     pub fn label(self: Graph, name: []const u8) ?Label {
@@ -99,6 +110,8 @@ pub const Graph = struct {
     }
     pub fn validate(self: Graph) !void {
         if (self.name.len == 0 or self.incarnation == 0 or self.revision == 0 or self.labels.len == 0 or self.labels.len > 64 or self.relationships.len > 64) return error.InvalidGraphDefinition;
+        if (self.rules) |text| if (text.len == 0 or text.len > max_rules_bytes) return error.InvalidGraphDefinition;
+        if (self.rules_key_property.len == 0 or self.rules_key_property.len > 128) return error.InvalidGraphDefinition;
         for (self.labels, 0..) |l, i| {
             if (l.name.len == 0 or l.table.len == 0 or l.database.len == 0 or l.namespace.len == 0) return error.InvalidGraphDefinition;
             for (self.labels[0..i]) |other| if (std.mem.eql(u8, l.name, other.name)) return error.DuplicateGraphLabel;
@@ -142,6 +155,20 @@ pub const Store = struct {
         try self.vtable.put(self.ptr, graph, expected_revision);
     }
 };
+
+test "a definition keeps its rules and refuses a key property without them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain = try parseDefinition(a, "g", 1, 1, "{\"labels\":[{\"name\":\"Person\",\"table\":\"people\"}]}");
+    try std.testing.expectEqual(@as(?[]const u8, null), plain.rules);
+    const stored = try parseDefinition(a, "g", 1, 1, "{\"labels\":[{\"name\":\"Person\",\"table\":\"people\"}],\"rules\":\"adult(P) :- 'Person'(P).\",\"rules_key_property\":\"name\"}");
+    const copy = try stored.clone(a);
+    try std.testing.expectEqualStrings("adult(P) :- 'Person'(P).", copy.rules.?);
+    try std.testing.expectEqualStrings("name", copy.rules_key_property);
+    try std.testing.expectError(error.InvalidGraphDefinition, parseDefinition(a, "g", 1, 1, "{\"labels\":[{\"name\":\"Person\",\"table\":\"people\"}],\"rules_key_property\":\"name\"}"));
+    try std.testing.expectError(error.InvalidGraphDefinition, parseDefinition(a, "g", 1, 1, "{\"labels\":[{\"name\":\"Person\",\"table\":\"people\"}],\"rules\":\"\"}"));
+}
 
 test "catalog clone owns label predicates independently of wire serialization" {
     var retained = std.heap.ArenaAllocator.init(std.testing.allocator);

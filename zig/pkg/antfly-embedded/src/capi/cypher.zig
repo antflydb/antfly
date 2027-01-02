@@ -406,6 +406,7 @@ fn executeInternal(handle: *h.Handle, name: []const u8, json: []const u8, out: *
     defer compiled.deinit();
     const graph = try catalog.graph(a, try catalog.get(a, handle, name));
     try catalog.validateOwners(a, handle, graph);
+    compiled.query = try cypher.rule_expansion.expandFor(a, graph, request.rules, request.rules_key_property, compiled.query, diagnostic);
     try cypher.binder.validate(a, graph, compiled.query);
     const writes = cypher.runtime.queryHasWrites(compiled.query) and !compiled.query.explain;
     if (writes and !h.liteOpenModeCanWrite(handle.open_mode)) return error.ReadOnly;

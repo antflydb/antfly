@@ -214,10 +214,17 @@ pub fn execute(context: anytype, result_allocator: A, json: []const u8) ![]u8 {
         _ = names.orderedRemove(index orelse return error.CatalogNotFound);
     } else {
         const definition = input.definition orelse return error.InvalidGraphDefinition;
-        const bytes = try std.json.Stringify.valueAlloc(a, definition, .{});
+        // Absent rule fields stay out of the record, so a library that
+        // predates them can still read a definition without rules.
+        const bytes = try std.json.Stringify.valueAlloc(a, definition, .{ .emit_null_optional_fields = false });
         const id = if (previous) |record| record.incarnation else manifest.next_id;
         const revision = if (previous) |record| try std.math.add(u64, record.revision, 1) else 1;
         const selected = try cypher.catalog.parseDefinition(a, name, id, revision, bytes);
+        var rule_diagnostic: cypher.compiler.Diagnostic = .{};
+        cypher.rule_expansion.checkStored(a, selected, &rule_diagnostic) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidGraphDefinition,
+        };
         const table_ids = try a.alloc(u64, selected.labels.len);
         for (selected.labels, table_ids) |label, *table_id| {
             if (!std.mem.eql(u8, label.database, "default") or !std.mem.eql(u8, label.namespace, "public")) return error.UndefinedGraphTable;

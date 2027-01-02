@@ -110,10 +110,13 @@ pub fn systemPrompt(arena: std.mem.Allocator, config: Config, definition: []cons
         .search => "When the answer combines stored facts (multi-hop, comparison, counting or aggregation), reason is the primary tool and search is how you ground it: search the authorized tables first to find the exact entity keys and values the question refers to, then run reason with those before answering. Do not guess identifiers, and do not answer such a question from search results alone unless reason reports not_proven.",
         .catalog => "Write the query from the graph definition. When you do not know how a value is spelled, look it up with an explore query instead of guessing.",
     };
+    // The runner lists derived predicates for rules in the request and
+    // for rules the graph stores.
+    const derives = config.rules != null or std.mem.indexOf(u8, definition, "\"derived\":[") != null;
     return std.fmt.allocPrint(arena,
         \\The reason tool executes one read-only Cypher query against the graph "{s}". Graph definition (labels map to tables and list the properties their nodes carry, where the table declares them; relationships connect labels): {s}
         \\{s} Write a single MATCH ... RETURN statement with a LIMIT; write clauses, EXPLAIN and PROFILE are rejected. Every call states its purpose: explore to inspect what the graph holds, answer for the one query whose rows directly support your final answer. Exploration never proves anything, so finish with an answer query that returns the facts you rely on. {s} If the tool rejects a query, correct it from the feedback and try again. If an answer query reports not_proven, continue with the other tools and answer from retrieved evidence; never treat not_proven as a negative answer. When an answer query returns rows, answer from them and say which rows support the answer.
-    , .{ config.graph, definition, grounding, if (config.rules != null) compute_guidance ++ " " ++ rules_guidance else compute_guidance });
+    , .{ config.graph, definition, grounding, if (derives) compute_guidance ++ " " ++ rules_guidance else compute_guidance });
 }
 
 /// Added to the prompt when the request supplies rules.

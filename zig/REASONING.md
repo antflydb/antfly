@@ -667,7 +667,17 @@ to their sources. Keep the tool to evaluation and opt-in use until it lands.
 ### Rule language
 
 Phase 4 is in the tree, ahead of phases 2 and 3, as an experimental surface.
-Rules travel with each request; they are not stored yet.
+Rules can travel with a request or be stored on the graph definition.
+
+Stored rules: a graph definition takes `rules` and `rules_key_property`.
+They are checked against that definition's labels and relationships when it
+is created or replaced, and every statement over the graph then sees the
+derived predicates: HTTP graph queries, the `reason` tool, SQL graph queries
+and embedded Cypher. A request that carries its own `rules` uses those
+instead. A definition with rules needs cluster protocol version 405
+(`graph_rules_version`), because an older voter rejects the unknown field; a
+definition without rules still needs only version 218. An embedded file
+whose graph stores rules cannot be read by an older library.
 
 What shipped:
 
@@ -730,8 +740,8 @@ Where it differs from the design in this document:
 
 | Design | Now |
 | --- | --- |
-| `PUT /graphs/{graphName}/rules` stores a versioned rule set; `?dry_run=true` previews it | Rules are sent with each query, `reason` request or preview. Nothing is stored. Storing them changes the persisted graph definition, which needs a new cluster protocol version |
-| Queries and the `reason` tool see derived predicates as relationship types | Built for HTTP graph queries and `reason`, when the request carries the rules. SQL graph queries and embedded Cypher do not take rules |
+| `PUT /graphs/{graphName}/rules` stores a versioned rule set; `?dry_run=true` previews it | Rules are a field of the graph definition, written with `POST` and `PUT /graphs/{graphName}` and versioned by the definition's revision. There is no separate rules route, and a rejected definition returns `400` without the rule position; `POST .../rules/preview` gives the position |
+| Queries and the `reason` tool see derived predicates as relationship types | Built for HTTP graph queries, `reason`, SQL graph queries and embedded Cypher. SQL graph queries use stored rules only |
 | Predicate properties are declared on the predicate catalog | Declared as directives in the rule text |
 | A binary predicate maps to a relationship by the catalog | Its name must equal a relationship type; a unary predicate must equal a label. Other names are written in quotes |
 | A preview reports counts and sample facts | It returns the full bounded query result |

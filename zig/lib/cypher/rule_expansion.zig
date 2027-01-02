@@ -73,6 +73,22 @@ pub fn admit(a: std.mem.Allocator, graph: catalog.Graph, text: []const u8, key_p
     return .{ .program = program, .analysis = analysis, .key_property = key_property };
 }
 
+/// Checks the rules a graph definition stores. A definition without rules
+/// passes.
+pub fn checkStored(a: std.mem.Allocator, graph: catalog.Graph, diagnostic: *compiler.Diagnostic) Error!void {
+    const text = graph.rules orelse return;
+    _ = try admit(a, graph, text, graph.rules_key_property, diagnostic);
+}
+
+/// Expands `query` with the rules in force for one statement: the ones the
+/// request brings, or else the ones the graph stores. Without either the
+/// query is returned unchanged.
+pub fn expandFor(a: std.mem.Allocator, graph: catalog.Graph, request_rules: ?[]const u8, request_key_property: []const u8, query: ast.Query, diagnostic: *compiler.Diagnostic) Error!ast.Query {
+    const text = request_rules orelse graph.rules orelse return query;
+    const key_property = if (request_rules != null) request_key_property else graph.rules_key_property;
+    return expand(a, query, try admit(a, graph, text, key_property, diagnostic), diagnostic);
+}
+
 /// Returns `query` with every use of a derived predicate replaced. A query
 /// that uses none is returned unchanged.
 pub fn expand(a: std.mem.Allocator, query: ast.Query, admitted: Admitted, diagnostic: *compiler.Diagnostic) Error!ast.Query {

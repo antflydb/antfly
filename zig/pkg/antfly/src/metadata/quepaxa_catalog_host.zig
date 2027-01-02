@@ -87,7 +87,8 @@ test "QuePaxa proof decoder advertisement matches catalog admission" {
     try testing.expectEqual(topology_protocol.current_version, Application.decoder_version);
     try testing.expect(topology_protocol.native_return_cutover_version < topology_protocol.native_fk_lifetime_version);
     try testing.expect(topology_protocol.native_fk_lifetime_version < mounted);
-    try testing.expectEqual(topology_protocol.mixed_statement_version, Application.decoder_version);
+    try testing.expectEqual(topology_protocol.graph_rules_version, Application.decoder_version);
+    try testing.expectEqual(@as(?u16, topology_protocol.graph_rules_version), catalog.catalogDecoderVersion(topology_protocol.graph_rules_version));
     for ([_]u16{ topology_protocol.native_fk_lifetime_version, mounted }) |version| {
         try testing.expectEqual(@as(?u16, version), catalog.topologyActivationDecoder(version));
     }

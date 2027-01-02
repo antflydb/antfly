@@ -1594,7 +1594,15 @@ fn planWithAuthority(alloc: std.mem.Allocator, reader: anytype, next: u64, reque
     } else if (request.kind == .graph and (request.action == .create or request.action == .set_definition)) {
         var region = std.heap.ArenaAllocator.init(alloc);
         defer region.deinit();
-        _ = @import("cypher").catalog.parseDefinition(region.allocator(), request.name, 1, 1, request.source_json) catch |err| switch (err) {
+        const cypher = @import("cypher");
+        const graph = cypher.catalog.parseDefinition(region.allocator(), request.name, 1, 1, request.source_json) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidCatalogMutation,
+        };
+        // Stored rules must name only this definition's labels and
+        // relationships, so a later query never meets a broken program.
+        var diagnostic: cypher.compiler.Diagnostic = .{};
+        cypher.rule_expansion.checkStored(region.allocator(), graph, &diagnostic) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidCatalogMutation,
         };

@@ -88,7 +88,7 @@ pub fn prepare(session: anytype, a: std.mem.Allocator, request: Context, input: 
         .catalog_definition => {
             const mutation = input.mutate;
             if (mutation.mutation.kind == .graph)
-                try session.ensureSubmissionDecoder(request, topology_protocol.graph_definition_version);
+                try session.ensureSubmissionDecoder(request, topology_protocol.graphDefinitionDecoder(mutation.mutation.source_json));
         },
         .sql_catalog => {
             const command = input.sql_catalog_mutate;

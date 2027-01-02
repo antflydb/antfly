@@ -41,9 +41,12 @@ pub fn resolve(adapter: anytype, a: A, definition: ast.GraphTable) !catalog.Tabl
         } else false;
         if (!exists) try dependencies.append(a, table);
     }
-    try cypher.binder.validate(a, graph, definition.query);
+    var expanded = definition;
+    var rule_diagnostic: cypher.compiler.Diagnostic = .{};
+    expanded.query = try cypher.rule_expansion.expandFor(a, graph, null, "", definition.query, &rule_diagnostic);
+    try cypher.binder.validate(a, graph, expanded.query);
     const binding = try a.create(catalog.graph_relation.Binding);
-    binding.* = .{ .definition = definition, .graph = graph, .catalog_json = try std.json.Stringify.valueAlloc(a, record, .{}), .dependencies = dependencies.items };
+    binding.* = .{ .definition = expanded, .graph = graph, .catalog_json = try std.json.Stringify.valueAlloc(a, record, .{}), .dependencies = dependencies.items };
     return .{ .id = record.incarnation | (@as(u64, 1) << 63), .physical_name = record.name, .schema_version = 1, .storage_mode = .document, .columns = try catalog.graph_relation.columns(a, binding.*), .graph = binding, .scope = .{ .database = "default", .namespace = "public", .name = record.name, .revision = record.revision } };
 }
 const Cursor = struct {

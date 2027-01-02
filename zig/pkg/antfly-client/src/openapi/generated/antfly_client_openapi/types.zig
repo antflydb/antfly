@@ -19119,11 +19119,17 @@ pub const GraphCountAggregate = union(enum) {
 pub const GraphDefinition = struct {
     labels: []const GraphLabelMapping,
     relationships: ?[]const GraphRelationshipMapping = null,
+    /// Experimental. Datalog rules stored with the graph. A derived binary predicate can be used as a relationship type and a derived unary predicate as a label in any statement over this graph. The rules are checked against the labels and relationships of this definition when it is written. A query that carries its own `rules` uses those instead. Storing rules needs every metadata voter to run a release that understands them.
+    rules: ?[]const u8 = null,
+    /// Node property that a constant in the stored rules names. Defaults to `id`. Valid only with `rules`.
+    rules_key_property: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "labels", "labels", false },
         .{ "relationships", "relationships", true },
+        .{ "rules", "rules", true },
+        .{ "rules_key_property", "rules_key_property", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -19135,14 +19141,7 @@ pub const GraphDefinition = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("labels");
-        try jw.write(self.labels);
-        if (self.relationships) |value| {
-            try jw.objectField("relationships");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 

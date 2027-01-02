@@ -269,7 +269,7 @@ pub fn topologyActivationDecoder(version: u16) ?u16 {
     else if (version <= restore_topology_version)
         restore_activation_decoder_version
     else switch (version) {
-        topology_protocol.split_vector_bootstrap_version, topology_protocol.index_command_fence_version, topology_protocol.lost_native_settlement_version => version,
+        topology_protocol.split_vector_bootstrap_version, topology_protocol.index_command_fence_version, topology_protocol.lost_native_settlement_version, topology_protocol.graph_rules_version => version,
         topology_protocol.graph_publication_journal_version, topology_protocol.relational_retirement_retry_version => version,
         graph_topology_version => topology_protocol.quepaxa_graph_registry_version,
         graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.fenced_initial_create_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version, topology_protocol.quepaxa_index_receipt_version, topology_protocol.quepaxa_index_delivery_version, topology_protocol.fenced_fk_generation_version, topology_protocol.store_root_replacement_version, topology_protocol.quepaxa_logical_publication_version, topology_protocol.replicated_subscription_version, topology_protocol.subscription_credential_issuer_version, topology_protocol.graph_history_completion_version => version,

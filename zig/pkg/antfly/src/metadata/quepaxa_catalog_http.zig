@@ -979,6 +979,7 @@ fn AdapterFor(comptime Group: type) type {
                 // Graph and schema admission may activate their own decoder.
                 // The voter rechecks the live membership before publishing it.
                 if (!restore_binding and !@import("catalog_lifecycle.zig").supportsDecoder(required_version) and !Catalog.isProofDecoder(required_version) and !source_payload and required_version != topology_protocol.graph_definition_version and
+                    required_version != topology_protocol.graph_rules_version and
                     required_version != topology_protocol.constraint_occupancy_decoder_version and
                     required_version != topology_protocol.split_vector_bootstrap_version and
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
@@ -1099,7 +1100,7 @@ fn AdapterFor(comptime Group: type) type {
                     required <= limit;
                 const graph_receipt_admission = command == .apply_sql_prepared_transaction and
                     (required == Catalog.graph_receipt_topology_version or required == topology_protocol.graph_unadmitted_abort_version);
-                const graph_definition = command == .apply_system_catalog and required == topology_protocol.graph_definition_version;
+                const graph_definition = command == .apply_system_catalog and (required == topology_protocol.graph_definition_version or required == topology_protocol.graph_rules_version);
                 const prepared_catalog = required > limit and (try Catalog.preparedCatalogDecoder(self.group.peer.alloc, command)) == required;
                 const partition_membership = (command == .apply_fk_initial_create or command == .apply_schema_validation) and
                     required == topology_protocol.sql_partition_membership_version;

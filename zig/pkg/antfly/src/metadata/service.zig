@@ -4111,6 +4111,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         .apply_system_catalog => |bytes| {
             const Mutation = struct {
                 kind: @import("antfly_local_sources").system_catalog_domain.Kind,
+                source_json: []const u8 = "",
                 expected_incarnation: ?[16]u8 = null,
                 expected_resource_id: ?u64 = null,
                 expected_parent_id: ?u64 = null,
@@ -4151,7 +4152,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 if (mutation.expected_parent_id != null) required = @max(required, metadata_topology_protocol.bound_create_parent_version);
                 if (mutation.expected_incarnation != null) required = @max(required, metadata_topology_protocol.bound_catalog_incarnation_version);
                 if (mutation.expected_resource_id != null or mutation.expected_tablespace_id != null) required = @max(required, metadata_topology_protocol.bound_ddl_version);
-                if (mutation.kind == .graph) required = @max(required, metadata_topology_protocol.graph_definition_version);
+                if (mutation.kind == .graph) required = @max(required, metadata_topology_protocol.graphDefinitionDecoder(mutation.source_json));
             }
         },
         .apply_fk_initial_create => |bytes| {
@@ -4820,13 +4821,13 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         };
     }
     if (command == .apply_system_catalog) {
-        const Header = struct { mutation: ?struct { kind: ?@import("antfly_local_sources").system_catalog_domain.Kind = null } = null };
+        const Header = struct { mutation: ?struct { kind: ?@import("antfly_local_sources").system_catalog_domain.Kind = null, source_json: []const u8 = "" } = null };
         var parsed = record_reader.parseFromSlice(Header, a, command.apply_system_catalog, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return metadata_topology_protocol.current_version,
         };
         defer parsed.deinit();
-        if (parsed.value.mutation) |mutation| if (mutation.kind == .graph) return metadata_topology_protocol.graph_definition_version;
+        if (parsed.value.mutation) |mutation| if (mutation.kind == .graph) return metadata_topology_protocol.graphDefinitionDecoder(mutation.source_json);
     }
 
     if (command == .apply_scope_retirement or (command == .apply_fk_generation_publication and @import("schema_reader_wire.zig").requiresScopeRetirementAuthority(command.apply_fk_generation_publication)) or (command == .apply_sql_lock_scope and @import("schema_reader_wire.zig").requiresScopeRetirementAuthority(command.apply_sql_lock_scope)) or (command == .apply_table_retirement and @import("schema_reader_wire.zig").requiresScopeRetirementAuthority(command.apply_table_retirement))) return metadata_topology_protocol.sql_scope_retirement_version;
@@ -5405,6 +5406,7 @@ test "relational index publication admission requires its own coordinated decode
     try std.testing.expectEqual(metadata_topology_protocol.quepaxa_index_delivery_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, quepaxa_completion));
     try std.testing.expectEqual(metadata_topology_protocol.transaction_sessions_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_transaction_sessions = &.{1} })));
     try std.testing.expectEqual(metadata_topology_protocol.graph_definition_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_system_catalog = "{\"mutation\":{\"kind\":\"graph\"}}" })));
+    try std.testing.expectEqual(metadata_topology_protocol.graph_rules_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_system_catalog = "{\"mutation\":{\"kind\":\"graph\",\"source_json\":\"{\\\"labels\\\":[],\\\"rules\\\":\\\"\\\"}\"}}" })));
 }
 
 test "system catalog USING rewrite decoder barrier precedes lower schema reader requirements" {

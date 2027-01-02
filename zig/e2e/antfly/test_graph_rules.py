@@ -190,6 +190,7 @@ def preview(tmp_path_factory):
                 )
 
             run.query = query
+            run.url = url
             yield run
         finally:
             if proc is not None:
@@ -453,3 +454,62 @@ def test_rule_errors_say_which_text_they_are_in(preview):
     written = query("CREATE (a:Node {id: 'z'})-[:owner]->(b:Node {id: 'y'})", ORG_RULES)
     assert written.status_code == 400
     assert "cannot be written" in written.json()["message"]
+
+
+STORED_RULES = (
+    "owner(Svc, P) :- 'PART_OF'(Svc, Team), 'LEADS'(P, Team), not 'Departed'(P).\n"
+    "owner(Team, P) :- 'LEADS'(P, Team), not 'Departed'(P).\n"
+    "manager(P) :- 'REPORTS_TO'(_, P).\n"
+)
+
+
+def test_rules_stored_on_a_graph_apply_to_statements_without_their_own(preview):
+    url = preview.url
+    definition = requests.get(url + "/graphs/org", timeout=30).json()["definition"]
+    stored = {**definition, "rules": STORED_RULES}
+
+    # A program that names something the definition lacks is refused whole.
+    broken = requests.post(
+        url + "/graphs/broken",
+        json={**definition, "rules": "owner(S, P) :- 'MISSING'(S, P)."},
+        timeout=30,
+    )
+    assert broken.status_code == 400, broken.text
+    assert requests.get(url + "/graphs/broken", timeout=30).status_code == 404
+
+    created = requests.post(url + "/graphs/ruled", json=stored, timeout=30)
+    assert created.status_code in (200, 201, 202), created.text
+    read = requests.get(url + "/graphs/ruled", timeout=30).json()
+    assert read["definition"]["rules"] == STORED_RULES
+
+    def ask(statement, **extra):
+        return requests.post(
+            url + "/graphs/ruled/query",
+            json={"query": statement, **extra},
+            timeout=30,
+        )
+
+    owners = "MATCH (s)-[:owner]->(p) RETURN s.id, p.id ORDER BY s.id"
+    assert _rows(ask(owners)) == {
+        ("billing", "dana"),
+        ("ledger", "dana"),
+        ("payments", "dana"),
+    }
+    assert _rows(ask("MATCH (p:manager) RETURN p.id")) == {("fay",), ("gus",)}
+    # Rules in the request replace the stored ones for that statement.
+    replaced = ask(owners, rules="lead(P) :- 'LEADS'(P, _).")
+    assert replaced.status_code == 400, replaced.text
+    # The graph without stored rules does not know the name.
+    assert requests.post(
+        url + "/graphs/org/query", json={"query": owners}, timeout=30
+    ).status_code == 400
+
+    # Removing the rules is an ordinary revision of the definition.
+    updated = requests.put(
+        url + "/graphs/ruled",
+        json={"expected_revision": read["revision"], "definition": definition},
+        timeout=30,
+    )
+    assert updated.status_code in (200, 202), updated.text
+    assert "rules" not in requests.get(url + "/graphs/ruled", timeout=30).json()["definition"]
+    assert ask(owners).status_code == 400

@@ -660,7 +660,25 @@ pub const statement_version: u16 = 402;
 pub const stream_progress_version: u16 = @import("source_control.zig").stream_progress_protocol_version;
 /// Stateless prepared decisions spanning activated and ordinary ranges.
 pub const mixed_statement_version: u16 = 404;
-pub const current_version: u16 = mixed_statement_version;
+/// A graph definition may carry Datalog rules. A voter that predates this
+/// rejects the field when it parses the definition.
+pub const graph_rules_version: u16 = 405;
+pub const current_version: u16 = graph_rules_version;
+
+/// Decoder floor of a stored graph definition. A match on the field name
+/// alone can only raise the floor. An escaped key could spell the field
+/// without matching, so any escape raises it too.
+pub fn graphDefinitionDecoder(source_json: []const u8) u16 {
+    const carries_rules = std.mem.indexOf(u8, source_json, "\"rules") != null or std.mem.indexOf(u8, source_json, "\\u") != null;
+    return if (carries_rules) graph_rules_version else graph_definition_version;
+}
+
+test "graph definitions with rules need the rules decoder" {
+    try std.testing.expectEqual(graph_definition_version, graphDefinitionDecoder("{\"labels\":[]}"));
+    try std.testing.expectEqual(graph_rules_version, graphDefinitionDecoder("{\"labels\":[],\"rules\":\"p(X) :- q(X).\"}"));
+    try std.testing.expectEqual(graph_rules_version, graphDefinitionDecoder("{\"labels\":[],\"rules_key_property\":\"id\"}"));
+    try std.testing.expectEqual(graph_rules_version, graphDefinitionDecoder("{\"labels\":[],\"\\u0072ules\":\"\"}"));
+}
 
 pub fn indexPublicationBeginVersion(scoped: bool) u16 {
     return if (scoped) index_command_fence_version else index_publication_head_version;

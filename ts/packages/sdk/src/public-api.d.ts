@@ -16139,6 +16139,18 @@ export interface components {
         GraphDefinition: {
             labels: components["schemas"]["GraphLabelMapping"][];
             relationships?: components["schemas"]["GraphRelationshipMapping"][];
+            /**
+             * @description Experimental. Datalog rules stored with the graph. A derived
+             *     binary predicate can be used as a relationship type and a derived
+             *     unary predicate as a label in any statement over this graph. The
+             *     rules are checked against the labels and relationships of this
+             *     definition when it is written. A query that carries its own
+             *     `rules` uses those instead. Storing rules needs every metadata
+             *     voter to run a release that understands them.
+             */
+            rules?: string;
+            /** @description Node property that a constant in the stored rules names. Defaults to `id`. Valid only with `rules`. */
+            rules_key_property?: string;
         };
         GraphLabelMapping: {
             name: string;

@@ -216,6 +216,7 @@ pub fn Host(comptime DB: type) type {
             defer compiled.deinit();
             const graph = try graph_catalog.graph(owned, try graph_catalog.get(owned, self, name));
             try graph_catalog.validateOwners(owned, self, graph);
+            compiled.query = try cypher.rule_expansion.expandFor(owned, graph, request.rules, request.rules_key_property, compiled.query, diagnostic);
             try cypher.binder.validate(owned, graph, compiled.query);
             const writes = cypher.runtime.queryHasWrites(compiled.query) and !compiled.query.explain;
             if (writes and !self.writable) return error.ReadOnly;

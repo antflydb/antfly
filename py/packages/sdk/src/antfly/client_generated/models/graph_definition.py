@@ -21,10 +21,21 @@ class GraphDefinition:
     Attributes:
         labels (list[GraphLabelMapping]):
         relationships (list[GraphRelationshipMapping] | Unset):
+        rules (str | Unset): Experimental. Datalog rules stored with the graph. A derived
+            binary predicate can be used as a relationship type and a derived
+            unary predicate as a label in any statement over this graph. The
+            rules are checked against the labels and relationships of this
+            definition when it is written. A query that carries its own
+            `rules` uses those instead. Storing rules needs every metadata
+            voter to run a release that understands them.
+        rules_key_property (str | Unset): Node property that a constant in the stored rules names. Defaults to `id`.
+            Valid only with `rules`.
     """
 
     labels: list[GraphLabelMapping]
     relationships: list[GraphRelationshipMapping] | Unset = UNSET
+    rules: str | Unset = UNSET
+    rules_key_property: str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         labels = []
@@ -39,6 +50,10 @@ class GraphDefinition:
                 relationships_item = relationships_item_data.to_dict()
                 relationships.append(relationships_item)
 
+        rules = self.rules
+
+        rules_key_property = self.rules_key_property
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -48,6 +63,10 @@ class GraphDefinition:
         )
         if relationships is not UNSET:
             field_dict["relationships"] = relationships
+        if rules is not UNSET:
+            field_dict["rules"] = rules
+        if rules_key_property is not UNSET:
+            field_dict["rules_key_property"] = rules_key_property
 
         return field_dict
 
@@ -73,9 +92,15 @@ class GraphDefinition:
 
                 relationships.append(relationships_item)
 
+        rules = d.pop("rules", UNSET)
+
+        rules_key_property = d.pop("rules_key_property", UNSET)
+
         graph_definition = cls(
             labels=labels,
             relationships=relationships,
+            rules=rules,
+            rules_key_property=rules_key_property,
         )
 
         return graph_definition
