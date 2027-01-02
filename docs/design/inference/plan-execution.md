@@ -32424,6 +32424,11 @@ and `Session.run` now rerun while each failed attempt taught a new outcome
 divergence that teaches nothing, like the signature mismatch above, still
 fails.
 
+End to end, the same `train-decider` job (method `lora`, 1 epoch, batch 8):
+the agent's base fails with `PlanDiverged` before training. Head trains 12
+updates, with train NLL 1.30333 → 0.78792 and eval NLL 1.30855 → 0.78647
+(glowworm, Debug, shared lane).
+
 Regression tests:
 - "a cached forward reruns past several optional entries that decline at a
   new shape" (plan layer).
@@ -32443,7 +32448,26 @@ retention. A Decider request without funding now declines that retention:
 its readouts bound their temporaries per request (`prepareReadoutBatch`,
 `request_high_water`). Served Decider readouts bring funding and are
 unchanged. LightOnOCR-3's own `generate` still fails this way; its served
-path is the reader epoch, which prepares funding.
+path is the reader epoch, which prepares funding. `gpt generate` also
+forwards `--*-budget-mb` now: the default 9 GiB backend budget is below the
+Decider's 9.15 GB of weights (`ResourceLimitExceeded`).
+
+Decider text generation on plans (ReleaseFast dev CLI, `--raw`, greedy, 64
+tokens, `--ignore-eos`), against PyTorch 2.x eager (BF16 with SDPA;
+transformers falls back to its reference `causal_conv1d`). Both read the
+same prompt file:
+
+| Prompt tokens | Ours: prefill ms / decode tok/s | PyTorch: prefill ms / decode tok/s | Device: ours / PyTorch |
+|---:|---|---|---|
+| ~8,192 | 4,996 / 21.1 | **1,807** / 16.9 | 10,155 MiB (nvidia-smi) / 9,993 MiB (allocator peak) |
+
+Decode leads the reference. Prefill is 2.8x behind: the generic decoder's
+planned prompt chunks for Qwen 3.5, the generic-decoder agent's path, not
+the Decider readout forward (1.1 s at 8,192 tokens). The readout forward
+does not take the chunked route. The generated ids differ from PyTorch's
+(ours starts with the model's think tags under `--raw`, PyTorch continues the
+text), so this is not yet a parity comparison. 131,072 and 262,144 are in
+the queue below.
 
 ### CUDA readouts (GB10)
 
@@ -32530,8 +32554,10 @@ gone: ours leads MPS and the earlier llama.cpp numbers.
   - "Qwen3-VL reranker": 10 passed.
   - "plan compute": 73 passed, 2 skipped.
   - "Decider": 48 passed, 1 failed. The failure is "Decider CUDA shared
-    projection staging matches independent projections", Debug only: it
-    passes in the ReleaseFast suite on base and head.
+    projection staging matches independent projections": it fails the same
+    way in a base Debug build (58 passed, 1 failed) and passes in the
+    ReleaseFast suite on base and head. It is pre-existing, not from the
+    switch deletion.
 - The ReleaseFast Decider CUDA suite fails "Decider CUDA packed BF16 weights
   roll back errors and preserve each storage dtype" identically on base and
   head.
