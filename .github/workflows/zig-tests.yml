@@ -996,6 +996,7 @@ jobs:
           flags=(-Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all)
           # admission-api-test has fixed build filters, including the embedding isolation case.
           zig build admission-api-test "${flags[@]}" -Dlocal-inference=false
+          zig build source-value-identity-test "${flags[@]}" -Dlocal-inference=false
           zig build antfly-agent-generation-test "${flags[@]}" -Dlocal-inference=false
           zig build antfly-retrieval-test "${flags[@]}" -Dlocal-inference=false \
             -Dtest-filter='retrieval agent sse distinguishes unsent overload from generator transport failures' \

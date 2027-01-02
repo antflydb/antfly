@@ -240,6 +240,10 @@ def test_release_requires_pinned_envelopes_and_borrowed_sql_owners():
     checks = _engine_results()
     for target, name in (
         (
+            "source-value-identity-test",
+            "document mutation revision directory admission resumes atomic pages and fences released writers",
+        ),
+        (
             "lite-protected-rows-test",
             "managed directory key enrollment reopens after crash and rotates only the envelope",
         ),
@@ -286,6 +290,7 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
     workflow = (root / ".github/workflows/zig-tests.yml").read_text()
     for owner in (
         "admission-api-test",
+        "source-value-identity-test",
         "antfly-agent-generation-test",
         "antfly-retrieval-test",
     ):

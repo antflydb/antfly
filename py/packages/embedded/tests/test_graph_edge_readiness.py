@@ -1099,24 +1099,7 @@ for path, expected in [(sys.argv[2], None), (sys.argv[3], b"UnknownField"), (sys
     )
 
 
-def test_previous_reader_live_directory_writer_blocks_generation_transition(tmp_path):
-    previous = os.environ.get("ANTFLY_LITE_PREVIOUS_LIBRARY")
-    if not previous:
-        if os.environ.get("ANTFLY_LITE_REQUIRE_PREVIOUS_READER") == "1":
-            pytest.fail("ANTFLY_LITE_PREVIOUS_LIBRARY is required")
-        pytest.skip("set ANTFLY_LITE_PREVIOUS_LIBRARY to the pinned pre-PR reader")
-    # A live historical directory writer owns its generation. Current code
-    # must reject the transition until that owner closes, before it can expose
-    # a new catalog feature to the old writer.
-    # That writer unconditionally upgrades writable Lite v3 files to v4,
-    # which current Lite cannot open. Directory storage avoids that separate
-    # physical-format boundary; the preceding test checks actual Lite opens.
-    live = tmp_path / "previous-live-writer"
-    graph = {"name": "old", "type": "graph", "edge_types": [{"name": "R", "field": "links"}]}
-    # Seed with the historical writer too: current full-text artifacts use a
-    # newer section format. This case tests fencing a writer already open when
-    # a new catalog feature is published, not opening newer index bytes.
-    writer_script = r"""
+_HISTORICAL_DIRECTORY_ABI = r"""
 import ctypes, json, struct, sys
 class Slice(ctypes.Structure):
     _fields_ = [("ptr", ctypes.c_void_p), ("len", ctypes.c_size_t)]
@@ -1142,6 +1125,20 @@ assert lib.antfly_open_options_init(options) == 0
 # Stable ABI prefix: abi_size, storage_kind, open_mode, profile. Keep the
 # historical library's own ABI size and initialize every other field there.
 struct.pack_into("=I", options, 12, 1)  # hosted; default storage is directory
+"""
+
+
+def _stage_directory_replacement_with_live_writer(previous, live, target):
+    # A live historical directory writer owns its generation. Current code
+    # must reject the transition until that owner closes, before it can expose
+    # a new catalog feature to the old writer.
+    graph = {"name": "old", "type": "graph", "edge_types": [{"name": "R", "field": "links"}]}
+    # Seed with the historical writer too: current full-text artifacts use a
+    # newer section format. This case tests fencing a writer already open when
+    # a new catalog feature is published, not opening newer index bytes.
+    writer_script = (
+        _HISTORICAL_DIRECTORY_ABI
+        + r"""
 assert lib.antfly_db_open_with_options(sys.argv[2].encode(), options, ctypes.byref(handle)) == 0
 def invoke(name, payload):
     data = json.dumps(payload).encode()
@@ -1159,18 +1156,13 @@ invoke("antfly_db_batch_json", {"inserts":{"source":{"links":["before"]}}})
 assert lib.antfly_db_run_until_idle(handle) == 0
 print("ready", flush=True)
 assert sys.stdin.readline().strip() == "write"
-request = b'{"inserts":{"source":{"links":["obsolete"]}}}'
-buffer = ctypes.create_string_buffer(request)
-output = Buffer()
-try:
-    code = lib.antfly_db_batch_json(handle, Slice(ctypes.cast(buffer, ctypes.c_void_p), len(request)), ctypes.byref(output))
-finally:
-    if output.ptr: lib.antfly_buffer_free(ctypes.byref(output))
-assert code == 0, "rejected transition must leave the old generation writable"
+# The rejected transition must leave the original generation writable.
+invoke("antfly_db_batch_json", {"inserts":{"source":{"links":[sys.argv[3]]}}})
 lib.antfly_db_close(handle)
 """
+    )
     writer = subprocess.Popen(
-        [sys.executable, "-c", writer_script, previous, str(live)],
+        [sys.executable, "-c", writer_script, previous, str(live), target],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1196,11 +1188,26 @@ lib.antfly_db_close(handle)
         assert writer.returncode == 0, stderr
         with antfly_embedded.open_with_options(live, options) as db:
             db.add_index(dict(graph, name="new", replaces="old"))
-            assert db.capabilities()["minimum_reader_version"] == 2
-        # Once ownership transfers, the old catalog decoder must reject
-        # the pending feature even though physical directory storage is
-        # unchanged. Reuse the historical ABI, not the current reader.
-        reject_script = r"""
+            assert db.capabilities()["minimum_reader_version"] == 35
+        return options
+    finally:
+        if writer.poll() is None:
+            writer.kill()
+        writer.wait(timeout=30)
+
+
+def test_previous_reader_live_directory_writer_blocks_generation_transition(tmp_path):
+    previous = os.environ.get("ANTFLY_LITE_PREVIOUS_LIBRARY")
+    if not previous:
+        if os.environ.get("ANTFLY_LITE_REQUIRE_PREVIOUS_READER") == "1":
+            pytest.fail("ANTFLY_LITE_PREVIOUS_LIBRARY is required")
+        pytest.skip("set ANTFLY_LITE_PREVIOUS_LIBRARY to the pinned pre-PR reader")
+    live = tmp_path / "previous-live-writer"
+    options = _stage_directory_replacement_with_live_writer(previous, live, "obsolete")
+    # Once ownership transfers, the old catalog decoder must reject
+    # the pending feature even though physical directory storage is
+    # unchanged. Reuse the historical ABI, not the current reader.
+    reject_script = r"""
 import ctypes, sys
 lib = ctypes.CDLL(sys.argv[1])
 lib.antfly_db_open.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
@@ -1211,16 +1218,95 @@ code = lib.antfly_db_open(sys.argv[2].encode(), ctypes.byref(handle))
 assert code != 0, "old reader admitted the pending replacement"
 assert lib.antfly_last_error_detail() == b"UnexpectedToken", lib.antfly_last_error_detail()
 """
-        subprocess.run([sys.executable, "-c", reject_script, previous, str(live)], check=True, timeout=30)
-        with antfly_embedded.open_with_options(live, options) as db:
-            db.batch_json({"inserts": {"source": {"links": ["latest"]}}})
-            db.run_until_idle()
-            edges = db.edges("new", "source", "R", antfly_embedded.GraphDirection.OUT)
-            assert [base64.b64decode(edge["target_b64"]).decode() for edge in edges] == ["latest"]
-    finally:
-        if writer.poll() is None:
-            writer.kill()
-        writer.wait(timeout=30)
+    subprocess.run([sys.executable, "-c", reject_script, previous, str(live)], check=True, timeout=30)
+    with antfly_embedded.open_with_options(live, options) as db:
+        db.batch_json({"inserts": {"source": {"links": ["latest"]}}})
+        db.run_until_idle()
+        edges = db.edges("new", "source", "R", antfly_embedded.GraphDirection.OUT)
+        assert [base64.b64decode(edge["target_b64"]).decode() for edge in edges] == ["latest"]
+
+
+def test_v0312_directory_graph_encrypted_upgrade(tmp_path):
+    """Fence a released writer and recover its final write through index replacement and encryption."""
+    from test_file_encryption import write_ring
+
+    previous = os.environ.get("ANTFLY_EMBEDDED_V0312_LIBRARY")
+    if not previous:
+        pytest.skip("set ANTFLY_EMBEDDED_V0312_LIBRARY to the v0.3.12 macOS arm64 C library")
+    previous = Path(previous).resolve(strict=True)
+    # Same published binary as the frozen plaintext upgrade fixtures.
+    digest = "f08d60b9c5b66ac586fdfa7bee59790be61eccf62392c7b7ee5c76620eb7d1e0"
+    with previous.open("rb") as binary:
+        assert hashlib.file_digest(binary, "sha256").hexdigest() == digest
+    live = tmp_path / "released"
+    original = "releasedgraphmarigold0312"
+    updated = "currentgraphcerulean"
+    options = _stage_directory_replacement_with_live_writer(previous, live, original)
+    # v0.3.12 understands graph replacement, but writes a separate v1
+    # counter. The permanent floor must also survive the end of the job.
+    released_writer = (
+        _HISTORICAL_DIRECTORY_ABI
+        + r"""
+lib.antfly_last_error_detail.restype = ctypes.c_char_p
+code = lib.antfly_db_open_with_options(sys.argv[2].encode(), options, ctypes.byref(handle))
+assert code != 0 and not handle.value, "released writer admitted after revision conversion"
+detail = lib.antfly_last_error_detail()
+assert detail == b"UnsupportedDatabaseReaderVersion", (code, detail)
+"""
+    )
+
+    def assert_writer_fenced():
+        subprocess.run([sys.executable, "-c", released_writer, previous, live], check=True, timeout=30)
+        with previous.open("rb") as binary:
+            assert hashlib.file_digest(binary, "sha256").hexdigest() == digest
+
+    assert_writer_fenced()
+
+    def verify(db, target):
+        db.run_until_idle()
+        assert db.lookup("source") == {"links": [target]}
+        edges = db.edges("new", "source", "R", antfly_embedded.GraphDirection.OUT)
+        assert [base64.b64decode(edge["target_b64"]).decode() for edge in edges] == [target]
+        reverse = db.edges("new", target, "R", antfly_embedded.GraphDirection.IN)
+        assert [base64.b64decode(edge["source_b64"]).decode() for edge in reverse] == ["source"]
+
+    def assert_protected(path):
+        payload = path.read_bytes()
+        for marker in (original.encode(), updated.encode()):
+            assert marker not in payload and base64.b64encode(marker) not in payload, path
+
+    transfer = write_ring(tmp_path / "transfer.json")
+    archive = tmp_path / "graph.afe"
+    with antfly_embedded.open_with_options(live, options) as db:
+        verify(db, original)
+        db.backup_to_file(archive, keyring=transfer)
+    assert_writer_fenced()
+    assert_protected(archive)
+    shutil.rmtree(live)
+    restored = tmp_path / "protected"
+    target = dict(
+        storage=antfly_embedded.Storage.DIRECTORY,
+        profile=antfly_embedded.Profile.HOSTED,
+        directory_owner="graph-upgrade",
+        directory_keyring=write_ring(tmp_path / "directory.json"),
+    )
+    with antfly_embedded.open(restored, **target) as db:
+        db.import_encrypted_file(archive, keyring=transfer)
+    transfer.unlink()
+    archive.unlink()
+    with antfly_embedded.open(restored, **target) as db:
+        verify(db, original)
+        db.batch_json({"inserts": {"source": {"links": [updated]}}})
+        verify(db, updated)
+    wrong = dict(target, directory_keyring=write_ring(tmp_path / "wrong.json"))
+    with pytest.raises(antfly_embedded.errors.AntflyError), antfly_embedded.open(restored, **wrong):
+        pytest.fail("directory accepted a different wrapping key")
+    with antfly_embedded.open(restored, **target) as db:
+        verify(db, updated)
+        assert not db.edges("new", original, "R", antfly_embedded.GraphDirection.IN)
+    for path in restored.rglob("*"):
+        if path.is_file():
+            assert_protected(path)
 
 
 @pytest.mark.parametrize("storage", [antfly_embedded.Storage.LITE, antfly_embedded.Storage.DIRECTORY])

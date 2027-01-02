@@ -864,7 +864,7 @@ FOCUSED = {
                 "schema",
             ),
             "test_seal_released_lite_export_for_streamed_upgrade": (None,),
-            "test_released_directory_refuses_mixed_revision_export": (None,),
+            "test_released_directory_converts_revisions_before_writes": (None,),
             "test_released_revisions_survive_current_backup_roundtrip": (None,),
             "test_released_cli_cutover_and_interrupted_rewrap": EMBEDDED_SOURCES,
             "test_released_directory_restart_during_staging": (None,),

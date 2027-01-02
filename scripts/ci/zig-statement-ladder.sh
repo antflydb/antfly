@@ -139,6 +139,7 @@ if [[ "$stage" == release ]]; then
         "capi native close rejects new work on a stopped open worker"
         "capi resolver replacement public wait requires serving admission after catalog commit"
         "bounded Lite retirement admission is retryable while uncertain publication is not"
+        "document mutation revision directory admission resumes atomic pages and fences released writers"
         "managed directory key enrollment reopens after crash and rotates only the envelope"
         "protected owner-local statement pins survive SQL forks and release on failed admission"
         "SQL command producer native population read cancellation retains the parent command through cold and lost replies"
@@ -833,6 +834,7 @@ if [[ "$stage" == release ]]; then
         -Dtest-filter="bounded Lite retirement admission" \
         2>&1 | tee -a "$reports/component.log"
     "${build[@]}" admission-api-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
+    "${build[@]}" source-value-identity-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
     "${build[@]}" antfly-agent-generation-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
     "${build[@]}" antfly-retrieval-test "${flags[@]}" \
         -Dtest-filter="retrieval agent sse distinguishes unsent overload from generator transport failures" \
