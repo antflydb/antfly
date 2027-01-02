@@ -245,6 +245,60 @@ fn verifyReviewFixtures(alloc: std.mem.Allocator, io: std.Io) !void {
     std.debug.print("Verified {d} rotated review fixtures\n", .{rows.value.len});
 }
 
+fn verifyPageOverlap(alloc: std.mem.Allocator, io: std.Io, pinned: bool) !void {
+    const Fake = struct {
+        pinned: bool,
+        calls: std.atomic.Value(u32) = .init(0),
+        started: std.atomic.Value(bool) = .init(false),
+        recovery: std.atomic.Value(bool) = .init(false),
+
+        fn produce(_: *anyopaque, _: std.mem.Allocator, _: asset_producer.Request) ![]u8 {
+            return error.UnexpectedSerialCall;
+        }
+        fn single(_: *anyopaque, _: std.mem.Allocator, _: asset_producer.Request, _: asset_producer.InvocationContext) ![]u8 {
+            return error.UnexpectedSerialCall;
+        }
+        fn caps(ptr: *anyopaque, _: std.mem.Allocator, _: []const asset_producer.Request, _: asset_producer.InvocationContext) !?inference_work.InferenceCapabilities {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{ .model_revision = if (self.pinned) @as([32]u8, @splat(1)) else null, .model_revision_pinning = self.pinned, .task = .read, .input_modalities = .{ .image = true }, .input_granularity = .page, .output = .read_result, .borrowed_attachments = true, .borrowed_rasters = true };
+        }
+        fn memory(_: *anyopaque, _: std.mem.Allocator, _: []const asset_producer.Request, _: asset_producer.InvocationContext) !inference_work.InvocationMemoryPlan {
+            return .{ .attachment_transport = .borrowed_binary, .fixed_bytes = 131072, .allocator_limit_bytes = 65536, .max_result_bytes_per_item = 4096, .max_result_bytes = 4096 };
+        }
+        fn available(_: *anyopaque, _: std.mem.Allocator, _: []const asset_producer.Request, _: asset_producer.InvocationContext) !bool {
+            return true;
+        }
+        fn batch(ptr: *anyopaque, a: std.mem.Allocator, requests: []const asset_producer.Request, rasters: []const @import("antfly_image").BorrowedRasterAttachment, ctx: asset_producer.InvocationContext) !asset_producer.ProducedBatch {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (requests.len != 1 or rasters.len != 1) return error.InvalidBatch;
+            const r = requests[0];
+            // Only the first page can need recovery, and the owner must
+            // consume the prepared second result without dispatching it again.
+            const alternate = std.mem.indexOf(u8, r.config_json, "test/recovery") != null;
+            if (alternate and r.page_number != 1) return error.UnexpectedRecoveryPage;
+            if (alternate or r.page_number == 2) {
+                if (alternate) self.recovery.store(true, .release) else self.started.store(true, .release);
+                const until = @import("antfly_platform").time.monotonicNs() + 10 * std.time.ns_per_s;
+                while (!self.recovery.load(.acquire) or !self.started.load(.acquire)) {
+                    try ctx.check();
+                    if (@import("antfly_platform").time.monotonicNs() >= until) return error.MissingOverlap;
+                    @import("antfly_platform").time.yieldNow();
+                }
+            }
+            _ = self.calls.fetchAdd(1, .monotonic);
+            const items = try a.alloc(asset_producer.ProducedItem, 1);
+            errdefer a.free(items);
+            items[0] = .{ .identity = .{ .item_id = r.item_id, .source_fingerprint = r.source_fingerprint, .page_number = r.page_number }, .result = if (!alternate and r.page_number == 1) .{ .item_error = .{ .cause = error.ReadOutputTruncated } } else .{ .value = try a.dupe(u8, "[{\"text\":\"Invoice reference 12345 and total USD 42.00. This is the complete readable document text needed for the review regression.\"}]") } };
+            return .{ .items = items, .execution = inference_work.ExecutionReport.serial(1), .executed_model_revision = if (self.pinned) @as([32]u8, @splat(1)) else null, .executed_selector = !self.pinned };
+        }
+    };
+    var fake: Fake = .{ .pinned = pinned };
+    const producer: asset_producer.Producer = .{ .ptr = &fake, .vtable = &.{ .produce = Fake.produce, .produce_with_context = Fake.single, .foreground_bounded = true, .reports_selector = true, .produce_borrowed_raster_batch_reported_with_context = Fake.batch, .borrowed_raster_batch_available_with_context = Fake.available, .capabilities_for_requests_with_context = Fake.caps, .invocation_memory_for_requests_with_context = Fake.memory } };
+    try enrichment_runtime.runNativePageOverlapIntegration(alloc, io, fixture.two_page_pdf, producer);
+    if (!fake.recovery.load(.acquire) or !fake.started.load(.acquire) or fake.calls.load(.acquire) != 3)
+        return error.IntegrationPageOverlapFailed;
+}
+
 pub fn main(init: std.process.Init) !void {
     var gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer std.debug.assert(gpa.deinit() == 0);
@@ -638,6 +692,7 @@ pub fn main(init: std.process.Init) !void {
         const bounded_runtime = try asset_producer_runtime.Runtime.createOwned(alloc, io_impl.io(), .{ .antfly_provider = local.provider() });
         const bounded_producer = bounded_runtime.ownedProducer();
         defer bounded_producer.deinit(alloc);
+        try verifyPageOverlap(alloc, io_impl.io(), revisioned);
         try enrichment_runtime.runNativeDocumentPreparationIntegration(alloc, io_impl.io(), fixture.reader_two_lines_scanned_pdf, bounded_producer);
         // Documents two and four share pixels. Reuse only the validated
         // detection, keeping all four independent primary reads.
