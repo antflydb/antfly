@@ -114,18 +114,6 @@ pub fn idleChunkCeilingForPrompt(
     return @min(ceiling, metal_deep_prompt_rows);
 }
 
-// The greedy head's Q4_0 screen (a 330 MB copy of E4B's Q6_K head that
-// saves 0.2 ms a token) is an explicit opt-in on every model:
-// ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN=q4. Without it E4B decodes level with
-// llama.cpp (plan-execution.md, "Gemma 4 on Metal ... (4)").
-
-/// Whether a request goes without that copy (`MetalCompute.holdGreedyHeadScreen`):
-/// the prompts that take the 512-row chunks, where the copy would put the
-/// context-limit peak 20% over llama.cpp's instead of 7%.
-pub fn metalPromptHoldsGreedyHeadScreen(prompt_tokens: usize) bool {
-    return prompt_tokens >= metal_deep_prompt_tokens;
-}
-
 /// Gemma 4's dense decoders with per-layer embeddings and KV-shared tail
 /// layers (E2B, E4B): a prompt chunk carries per-layer inputs beside the
 /// FFN activations, and at depth the KV planes are most of the process.
@@ -3213,7 +3201,7 @@ test "prefill compact Native vocabulary rows match full head at unequal actual q
     try @import("../ops/media_residency_test.zig").onNative(CompiledPrefillFixture.populate, checkBatchLastHeadRows);
 }
 
-test "long prompts go without the greedy head's Q4_0 screen and take the deep chunks" {
+test "long prompts take the deep chunks" {
     var e4b = gpt_arch.Config{
         .family = .gemma,
         .num_attention_heads = 8,
@@ -3244,10 +3232,6 @@ test "long prompts go without the greedy head's Q4_0 screen and take the deep ch
         .vocab_size = 262144,
     };
     try std.testing.expectEqual(metal_deep_prompt_rows, idleChunkCeilingForPrompt(.metal, e2b, 2048, metal_deep_prompt_tokens));
-    // The hold starts where the 512-row chunks do.
-    try std.testing.expect(!metalPromptHoldsGreedyHeadScreen(metal_deep_prompt_tokens - 1));
-    try std.testing.expect(metalPromptHoldsGreedyHeadScreen(metal_deep_prompt_tokens));
-    try std.testing.expect(metalPromptHoldsGreedyHeadScreen(130901));
     try std.testing.expectEqual(metal_deep_prompt_rows, idleChunkCeilingForPrompt(.metal, e4b, 4096, metal_deep_prompt_tokens));
     try std.testing.expectEqual(@as(usize, 1536), idleChunkCeilingForPrompt(.metal, e4b, 4096, metal_deep_prompt_tokens - 1));
 }

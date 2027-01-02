@@ -15699,7 +15699,7 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
         // Idle buffers that did not fit go back to the driver before the
         // held bytes would pass the request's high water.
         const in_use = heldBytesUnlocked(self) -| self.temp_buffers.bytes;
-        const allowance = request_high_water.idleAllowance(in_use, len, self.request_high_water.peak, cudaTempCacheBudgetBytes(self));
+        const allowance = request_high_water.idleAllowance(in_use, len, self.request_high_water.peak, self.request_high_water.idleBudget(cudaTempCacheBudgetBytes(self)));
         while (self.temp_buffers.buffers.items.len != 0 and self.temp_buffers.bytes > allowance) {
             var oldest = self.temp_buffers.orderedRemove(0);
             self.request_high_water.evictions += 1;
@@ -16421,8 +16421,8 @@ pub fn beginHighWaterRequest(self: *CudaCompute) void {
     self.request_high_water.hits_at_begin = self.stats.temp_buffer_hits;
 }
 
-/// Close the request: idle temporaries beyond the ordinary cache budget go
-/// back to the driver.
+/// Close the request: idle temporaries beyond the ordinary cache budget (all
+/// of them where the session releases idle temporaries) go back to the driver.
 pub fn endHighWaterRequest(self: *CudaCompute) void {
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
@@ -16430,7 +16430,7 @@ pub fn endHighWaterRequest(self: *CudaCompute) void {
         return;
     }
     self.request_high_water.end();
-    const budget = cudaTempCacheBudgetBytes(self);
+    const budget = self.request_high_water.idleBudget(cudaTempCacheBudgetBytes(self));
     while (self.temp_buffers.buffers.items.len != 0 and self.temp_buffers.bytes > budget) {
         var oldest = self.temp_buffers.orderedRemove(0);
         evictTempBufferUnlocked(self, &oldest);
@@ -16509,7 +16509,7 @@ pub fn releaseDeviceBufferUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBu
     if (sample) |started| self.temp_scan_profile.end(1, started, 0);
     if (highWaterActive(self) and self.temp_buffers.buffers.items.len < max_buffers) {
         const held = heldBytesUnlocked(self);
-        if (request_high_water.retains(held, held -| (cached_bytes + buffer.len), self.request_high_water.peak, cache_budget)) {
+        if (request_high_water.retains(held, held -| (cached_bytes + buffer.len), self.request_high_water.peak, self.request_high_water.idleBudget(cache_budget))) {
             self.temp_buffers.append(self.allocator, buffer.*) catch {
                 try evictTempBufferUnlockedUsing(self, buffer, checked);
                 return;
@@ -42819,6 +42819,39 @@ test "CUDA request high-water reuse keeps repeated temporaries past the cache bu
         } else try std.testing.expect(fresh > 3);
         try synchronizeAndDrainDeferredDeviceFreesUnlocked(&compute);
     }
+}
+
+test "CUDA request high-water release keeps layers' temporaries and leaves none idle after the request" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    // An ordinary budget larger than the request's peak: without release,
+    // its idle buffers outlive the request.
+    compute.runtime_policy.temp_cache_mb = 64;
+    compute.request_high_water.enabled = true;
+    compute.request_high_water.release_idle = true;
+    const mb: usize = 1 << 20;
+    beginHighWaterRequest(&compute);
+    const before = compute.stats.device_alloc_calls;
+    const base = compute.ctx.device_allocations.snapshot().live;
+    var peak: usize = 0;
+    for (0..4) |_| {
+        var buffers: [3]buffer_mod.DeviceBuffer = undefined;
+        for (&buffers) |*buffer| buffer.* = try allocOperationScratch(&compute, 4 * mb);
+        peak = @max(peak, compute.ctx.device_allocations.snapshot().live - base);
+        for (&buffers) |*buffer| releaseDeviceBuffer(&compute, buffer);
+        peak = @max(peak, compute.ctx.device_allocations.snapshot().live -| compute.deferred_device_free_bytes - base);
+    }
+    // The layers still reuse the first layer's temporaries under its peak.
+    try std.testing.expectEqual(@as(usize, 3), compute.stats.device_alloc_calls - before);
+    try std.testing.expect(peak <= 12 * mb);
+    endHighWaterRequest(&compute);
+    try std.testing.expectEqual(@as(usize, 0), compute.temp_buffers.bytes);
+    try synchronizeAndDrainDeferredDeviceFreesUnlocked(&compute);
 }
 
 test "CUDA head-major unmasked flash attention agrees with an F64 oracle at both widths" {

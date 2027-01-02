@@ -138,7 +138,23 @@ pub const Runner = struct {
             .step = .{ .context = self, .run = step },
             .silence = silence(self.session) orelse return error.UnsupportedSpeakerModel,
             .wake = wake,
+            .embed_range = embedRange,
         };
+    }
+
+    /// A step's embeddings from PCM in one device forward
+    /// (`native.Model.embedRange`), under the model's gate as `run` takes it.
+    fn embedRange(context: *anyopaque, allocator: Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize) anyerror!?[]f32 {
+        const self: *Runner = @ptrCast(@alignCast(context));
+        if (self.session.vtable != &vtable) return null;
+        const model_owner = owner(self.session.ptr);
+        try self.control.lockWithPoll(&model_owner.gate, 250 * std.time.ns_per_us);
+        defer model_owner.gate.unlock();
+        try self.control.check();
+        const result = try model_owner.model.embedRange(allocator, pcm, pcm_start, total, first, count);
+        errdefer if (result) |values| allocator.free(values);
+        try self.control.check();
+        return result;
     }
 
     /// The model's device starts waking while the caller computes features.

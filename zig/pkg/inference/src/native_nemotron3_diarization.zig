@@ -450,6 +450,54 @@ pub const Model = struct {
         return self.session.run(plan_mod.key("diarization-embed", &.{frames}), Embed, Forward{ .model = self, .allocator = allocator, .input = features, .rows = frames });
     }
 
+    /// Encoder input embeddings of a streamed analysis step's `count`
+    /// log-mel frames from `first` on, straight from PCM: the device front
+    /// end (`log_mel_graph.Frontend.featuresRange`) and the embedding as one
+    /// planned forward keyed by the sample and frame counts, so the features
+    /// never cross to the host and the step makes one device round trip.
+    /// `pcm` holds the samples of a recording of `total` samples from
+    /// `pcm_start` on. Null without a device front end, for a Sortformer
+    /// (its windowed embedding needs host context) or on CUDA (below): the
+    /// caller computes the features on the host.
+    pub fn embedRange(self: *Model, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize) !?[]f32 {
+        if (self.frontend == null or self.config.encoder == .sortformer) return null;
+        if (count == 0 or count % self.config.subsampling_factor != 0) return null;
+        // Not on CUDA yet: there the front end's DFT products run as the
+        // diarizer's TF32 projections, and on the 300 and 600 s meetings
+        // three quiet stretches of about 9 s each came out as speech that
+        // the host features and PyTorch leave silent. Metal's F32 products
+        // give the host features' segments.
+        if (self.compute.kind() == .cuda) return null;
+        const Range = struct {
+            model: *Model,
+            allocator: std.mem.Allocator,
+            pcm: []const f32,
+            pcm_start: u64,
+            total: u64,
+            first: u64,
+            count: usize,
+
+            pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
+                // The front end's constants live on the wrapped backend.
+                const local = try f.model.frontend.?.viewed(&f.model.session, plan_mod.Session.view);
+                const features = try local.featuresRange(cb, f.allocator, f.pcm, f.pcm_start, f.total, f.first, f.count);
+                defer cb.free(features);
+                return arch.embedTensor(cb, f.allocator, f.model.config, features, f.count);
+            }
+            pub fn discard(f: @This(), result: []f32) void {
+                f.allocator.free(result);
+            }
+        };
+        const start = stageTraceStart();
+        defer stageTraceEnd("embed_pcm", count, start);
+        return try self.session.run(plan_mod.key("diarization-embed-range", &.{ pcm.len, count }), Range, Range{ .model = self, .allocator = allocator, .pcm = pcm, .pcm_start = pcm_start, .total = total, .first = first, .count = count });
+    }
+
+    fn embedRangeHook(context: *anyopaque, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize) anyerror!?[]f32 {
+        const self: *Model = @ptrCast(@alignCast(context));
+        return self.embedRange(allocator, pcm, pcm_start, total, first, count);
+    }
+
     fn step(context: *anyopaque, allocator: std.mem.Allocator, embeds: []const f32, rows: usize) anyerror![]f32 {
         const self: *Model = @ptrCast(@alignCast(context));
         return self.stepLogits(allocator, embeds, rows);
@@ -477,7 +525,7 @@ pub const Model = struct {
 
     /// Model operations for incremental `speaker_analysis.Analyzer`s.
     pub fn analysisBackend(self: *Model) analysis.Backend {
-        return .{ .context = self, .embed = embedFeatures, .step = self.stepper(), .silence = self.silence, .wake = wakeHook };
+        return .{ .context = self, .embed = embedFeatures, .step = self.stepper(), .silence = self.silence, .wake = wakeHook, .embed_range = embedRangeHook };
     }
 
     /// Diarize mono PCM at the model's sampling rate with `profile`'s
@@ -1022,6 +1070,80 @@ test "diarization plan from raw audio matches the host front end" {
         if ((expected > 0.5) != (actual > 0.5)) disagreements += 1;
     }
     std.debug.print("diarization raw-audio plan: max |prob diff| {d}, thresholded disagreements {d}/{d}\n", .{ drift, disagreements, reference.probabilities.len });
+    try std.testing.expectEqual(@as(usize, 0), disagreements);
+}
+
+test "streamed diarization steps embed from PCM in one planned forward and agree with host features" {
+    try built_architectures.skipUnless(.parakeet);
+    const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    plan_mod.test_override = true;
+    defer plan_mod.test_override = null;
+    var model = try Model.load(a, null, model_dir, .native);
+    defer model.deinit();
+    if (model.config.encoder == .sortformer) return error.SkipZigTest;
+    model.frontend = try log_mel_graph.Frontend.init(&model.compute, a, model.featureConfig());
+
+    // Past three analysis steps: two tones that take turns, over noise.
+    const samples = try a.alloc(f32, 3 * stream_step_samples + 5000);
+    defer a.free(samples);
+    var state: u32 = 7;
+    for (samples, 0..) |*sample, i| {
+        state = state *% 1664525 +% 1013904223;
+        const noise = @as(f32, @floatFromInt(state >> 8)) / 16777216.0 - 0.5;
+        const t: f32 = @floatFromInt(i);
+        const voice: f32 = if ((i / 40000) % 2 == 0) @sin(t * 0.055) else @sin(t * 0.021) + 0.5 * @sin(t * 0.13);
+        sample.* = 0.25 * voice + 0.02 * noise;
+    }
+
+    // One step's embeddings against the host transform and `embed`.
+    var plan = try features_mod.LogMelPlan.init(a, model.featureConfig());
+    defer plan.deinit();
+    const first: u64 = Model.stream_step_frames;
+    const count: usize = Model.stream_step_frames;
+    const lo = plan.firstSample(first);
+    const hi = @min(samples.len, plan.endSample(first + count - 1));
+    const rows = try plan.rangeAlloc(a, samples[@intCast(lo)..@intCast(hi)], lo, samples.len, first, count);
+    defer a.free(rows);
+    const host_embeds = try model.embed(a, rows, count);
+    defer a.free(host_embeds);
+    var scale: f32 = 0;
+    for (host_embeds) |value| scale = @max(scale, @abs(value));
+    const forwards_before = if (model.session.plan) |p| p.stats.forwards else 0;
+    const segments_before = if (model.session.plan) |p| p.stats.segments else 0;
+    var worst: f32 = 0;
+    for (0..3) |_| {
+        const fused = (try model.embedRange(a, samples[@intCast(lo)..@intCast(hi)], lo, samples.len, first, count)).?;
+        defer a.free(fused);
+        try std.testing.expectEqual(host_embeds.len, fused.len);
+        for (host_embeds, fused) |expected, actual| worst = @max(worst, @abs(expected - actual));
+    }
+    std.debug.print("diarization embed from PCM: max |diff| {d} (max |value| {d}) against host features\n", .{ worst, scale });
+    try std.testing.expect(worst < 5e-3 * @max(1, scale));
+    const stats = model.session.plan.?.stats;
+    try std.testing.expectEqual(@as(u64, 3), stats.forwards - forwards_before);
+    // PCM in, embeddings out: one segment a forward, nothing read back between.
+    try std.testing.expectEqual(@as(u64, 3), stats.segments - segments_before);
+    // A partial group is left to the host path.
+    try std.testing.expect((try model.embedRange(a, samples[@intCast(lo)..@intCast(hi)], lo, samples.len, first, count - 3)) == null);
+
+    // The streamed pass agrees with the host-feature stream on who speaks.
+    const wav = try audio.wav.encodeMono(a, samples, .{ .audio_format = 3, .sample_rate = 16000, .bits_per_sample = 32 });
+    defer a.free(wav);
+    var fused = try model.diarizeEncoded(a, wav, .offline, true);
+    defer fused.deinit(a);
+    model.frontend.?.deinit(&model.compute);
+    model.frontend = null;
+    var host = try model.diarizeEncoded(a, wav, .offline, true);
+    defer host.deinit(a);
+    try std.testing.expectEqual(host.probabilities.items.len, fused.probabilities.items.len);
+    var disagreements: usize = 0;
+    var drift: f32 = 0;
+    for (host.probabilities.items, fused.probabilities.items) |expected, actual| {
+        drift = @max(drift, @abs(expected - actual));
+        if ((expected > 0.5) != (actual > 0.5)) disagreements += 1;
+    }
+    std.debug.print("diarization embed from PCM: streamed max |prob diff| {d}, thresholded disagreements {d}/{d}\n", .{ drift, disagreements, host.probabilities.items.len });
     try std.testing.expectEqual(@as(usize, 0), disagreements);
 }
 

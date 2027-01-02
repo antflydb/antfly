@@ -2996,14 +2996,10 @@ pub const NativeGenerationPipeline = struct {
     /// Optional bounded polling for a shared epoch gate; zero retains yielding.
     execution_contention_wait_ns: u64 = 0,
     prepared_lighton_decode: bool = false,
-    single_frame_lighton_decode: bool = false,
-    gpu_token_burst_lighton_decode: bool = false,
-    gpu_token_burst_width: u8 = 2,
     packed_prefill_items: u8 = 1,
     /// Zero retains whole-prefix prefill; captured by the owning reader epoch.
     prepared_qwen_prefill_chunk_rows: u16 = 0,
     packed_shared_frame: bool = false,
-    gpu_greedy_stream_lighton_decode: bool = false,
     executor_sequence_control: ?InferenceExecutionControl = null,
     execution_phase_waiters: ?*std.atomic.Value(usize) = null,
     execution_phase_wake: ?*std.Io.Event = null,
@@ -3864,23 +3860,8 @@ pub const NativeGenerationPipeline = struct {
         // Qwen3 text prompts take Metal's chunked flash prefill and its
         // multi-row Q4_K/Q6_K matrix kernels: release runs at 3.6k and 14.4k
         // tokens kept the tokens and prefilled several times faster.
-        // A prompt at the long-prompt threshold holds the greedy head's
-        // Q4_0 screen until the request ends: a built copy is released
-        // before the prefill and none is built, so the context-limit peak
-        // stays near llama.cpp's.
-        var greedy_head_hold = false;
-        defer if (comptime build_options.enable_metal) if (greedy_head_hold) {
-            var execution_scope = if (self.execution_lock) |mutex| self.lockExecutionForCleanup(mutex) else null;
-            defer if (execution_scope) |*scope| scope.deinit();
-            _ = @import("../ops/metal_compute.zig").MetalCompute.holdGreedyHeadScreen(&self.cb, false);
-        };
         if (comptime build_options.enable_metal) {
             const Metal = @import("../ops/metal_compute.zig").MetalCompute;
-            if (decoder_prefill.metalPromptHoldsGreedyHeadScreen(prompt_token_count) and Metal.owns(&self.cb)) {
-                var execution_scope = if (self.execution_lock) |mutex| try self.lockExecution(mutex) else null;
-                defer if (execution_scope) |*scope| scope.deinit();
-                greedy_head_hold = Metal.holdGreedyHeadScreen(&self.cb, true);
-            }
             if (self.gpt_config.family == .qwen3 and Metal.owns(&self.cb)) {
                 _ = Metal.setPrefillSgAttention(&self.cb, true);
                 _ = Metal.setHighRowQuantMatmul(&self.cb, true);
@@ -9110,10 +9091,6 @@ pub const NativeGenerationPipeline = struct {
             .continuation = self.continuationControl(),
             .access = if (self.execution_lock) |mutex| self.executionAccess(mutex) else .{},
             .prepared_lighton_decode = self.prepared_lighton_decode,
-            .single_frame_lighton_decode = self.single_frame_lighton_decode,
-            .gpu_token_burst_lighton_decode = self.gpu_token_burst_lighton_decode,
-            .gpu_token_burst_width = self.gpu_token_burst_width,
-            .gpu_greedy_stream_lighton_decode = self.gpu_greedy_stream_lighton_decode,
             .packed_prefill_items = self.packed_prefill_items,
             .packed_shared_frame = self.packed_shared_frame,
             .prepared_qwen_prefill_chunk_rows = self.prepared_qwen_prefill_chunk_rows,

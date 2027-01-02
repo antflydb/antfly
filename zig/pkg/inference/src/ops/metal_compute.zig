@@ -3596,15 +3596,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return metal_runtime_mod.antfly_metal_configure_high_row_mm(self.provider_impl.raw_decode_runtime, @intFromBool(enabled)) == 0;
     }
 
-    /// Open or close a long-prompt hold on the greedy head's Q4_0 screen
-    /// (`antfly_metal_decode_runtime_hold_q6_head_screen`). True when the
-    /// runtime counted it; a caller that opened one closes it.
-    pub fn holdGreedyHeadScreen(cb: *const ops.ComputeBackend, hold: bool) bool {
-        if (!owns(cb)) return false;
-        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        return metal_runtime_mod.antfly_metal_decode_runtime_hold_q6_head_screen(self.provider_impl.raw_decode_runtime, @intFromBool(hold)) >= 0;
-    }
-
     pub fn setGroupedFlashPrefill(cb: *const ops.ComputeBackend, enabled: bool) bool {
         if (!acceptsEmbeddingStage(cb)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
@@ -7726,6 +7717,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             }
         }
         return compact;
+    }
+
+    /// Drop this process's resident pages of consumed checkpoint bytes that
+    /// lie in the store's single safetensors mapping. The mapping stays valid:
+    /// a later read faults them back from the file.
+    fn releaseMappedSourcePages(self: *MetalCompute, bytes: []const u8) void {
+        const store = self.data.tensor_store orelse return;
+        const reader = store.singleSafetensorsReader() orelse return;
+        const region = if (reader.mmap_region) |*value| value else return;
+        region.releaseCleanPages(bytes);
     }
 
     fn isBorrowedImmutableF32(buf: *const Buf) bool {
@@ -25271,6 +25272,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
     fn clippedLinearOp(ctx: *anyopaque, input: CT, weight: CT, p: ops.ClippedLinearParams) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (try self.outputClippedRowsLinear(input, weight, p)) |output| return output;
         if (!self.require_f32_linears or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_UNFUSED_LINEAR")) return null;
         const runtime = self.provider_impl.raw_decode_runtime;
         var choice = metal_runtime.antfly_metal_clipped_linear_choice(runtime, &p);
@@ -25328,6 +25330,33 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         else
             self.encodeAudioLinear(ctx, x, &request, .staged);
     }
+    /// A many-row projection of a BF16 slot whose output alone is clipped
+    /// (a vision tower's Q, K, V, O and down projections once their input
+    /// clip has run): the clip runs in the product's store, the same bits as
+    /// the projection and then the clamp kernel. Declines any other request.
+    fn outputClippedRowsLinear(self: *MetalCompute, input: CT, weight: CT, p: ops.ClippedLinearParams) !?CT {
+        if (p.flags & 3 != 0 or p.flags & 12 == 0 or p.rows <= 64) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (metal_runtime.antfly_metal_decode_runtime_ready(runtime) == 0) return null;
+        const x = denseDeviceF32(input) orelse return null;
+        if (!deviceTensorMatchesLinearRows(&x, p.rows, p.in_dim)) return null;
+        var bias_view: Buf = undefined;
+        var bias_shape: [1]i64 = undefined;
+        const bias = try self.borrowedZeroBiasBuf(&bias_view, &bias_shape, p.out_dim);
+        const slot = (try self.ensureDynamicLinearSlot(weight, bias, p.in_dim, p.out_dim)) orelse return null;
+        if (self.provider_impl.raw_linear_slot_kinds[slot] != .dense or
+            !metal_runtime.decoderRuntimeLinearSlotPrepared(self.provider_impl, slot, p.in_dim, p.out_dim)) return null;
+        const shape = [_]i32{ std.math.cast(i32, p.rows) orelse return null, std.math.cast(i32, p.out_dim) orelse return null };
+        var output = try MetalTensor.deviceAllocate(runtime, @as(usize, p.rows) * p.out_dim * @sizeOf(f32), .private, &shape);
+        const rc = metal_runtime.antfly_metal_decode_runtime_linear_clamp_rows_device(runtime, slot, x.deviceHandle(), x.deviceByteOffset(), p.rows, p.in_dim, p.out_dim, output.deviceHandle(), output.deviceByteOffset(), (p.flags >> 2) & 3, p.output_min, p.output_max);
+        if (rc != 1) {
+            self.retireTemporaryWorkspaceValue(&output);
+            if (rc < 0) return error.MetalEncodeFailed;
+            return null;
+        }
+        return try self.ctFromOwnedMetalTensor(output);
+    }
+
     fn clampSiluOp(ctx: *anyopaque, input: CT, min_value: ?f32, max_value: ?f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         var x = (try self.gemma4AudioDeviceOperand(input)) orelse return null;
@@ -40501,6 +40530,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             weight_buf.native_dense_bytes
         else
             null;
+        // A matrix its model loads in F16 (`round_f16_slot`) is rounded into
+        // the slot's own buffer straight from the borrowed F32 source.
+        const round_f16_source: ?[]const f32 = if (runtime_quantized_storage == null and dense_f16_bytes == null and
+            dense_bf16_bytes == null and isBorrowedImmutableF32(weight_buf) and
+            weight_buf.lazy_entry.?.round_f16_slot and denseRowsShape(shape, request.out_dim, request.in_dim))
+            weight_buf.data
+        else
+            null;
         const require_shared_bf16 = self.shared_bf16_matrices and dense_bf16_bytes != null;
         const dense_bf16_no_copy_safe = if (dense_bf16_bytes) |bytes|
             !weight_buf.native_dense_snapshot and !weight_buf.native_dense_bytes_owned and (!require_shared_bf16 or
@@ -40521,7 +40558,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 },
             );
         }
-        var dense_weight: ?MetalTensor = if (runtime_quantized_storage == null and dense_bf16_bytes == null and dense_f16_bytes == null)
+        var dense_weight: ?MetalTensor = if (runtime_quantized_storage == null and dense_bf16_bytes == null and dense_f16_bytes == null and round_f16_source == null)
             try self.ownedMetalTensorFromCt(request.weight)
         else
             null;
@@ -40553,7 +40590,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const weight = dense_weight orelse MetalTensor.borrowed((&dummy_weight_value)[0..1].ptr, 0, &dummy_weight_shape);
         var bias = try self.ownedMetalTensorFromCt(request.bias);
         defer self.retireTemporaryWorkspaceValue(&bias);
-        return metal_runtime.decoderRuntimePrepareLinear(self.provider_impl, .{
+        const prepared = try metal_runtime.decoderRuntimePrepareLinear(self.provider_impl, .{
             .weight = weight,
             .bias = bias,
             .quantized_storage = runtime_quantized_storage,
@@ -40574,11 +40611,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .dense_f32_slot_storage = f32_storage,
             .dense_bf16_bytes = dense_bf16_bytes,
             .dense_f16_bytes = dense_f16_bytes,
+            .dense_f16_round_source = round_f16_source,
             .dense_bf16_no_copy_safe = dense_bf16_no_copy_safe,
             .dense_bf16_file_mapped = dense_bf16_bytes != null and weight_buf.native_dense_file_mapped,
             .require_shared_bf16 = require_shared_bf16,
             .shared_bf16_projection = if (dense_bf16_bytes) |bytes| try sharedBf16Projection(weight_buf, bytes) else null,
         }, &self.timing_stats);
+        // The slot holds its own F16 copy: the source's file pages go.
+        if (prepared) if (round_f16_source) |source| self.releaseMappedSourcePages(std.mem.sliceAsBytes(source));
+        return prepared;
     }
 
     fn decoderRuntimePreparedSlotGenerationOp(ctx: *anyopaque, kind: u32, slot: usize) u64 {
@@ -41147,56 +41188,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // An argmax over `dim` columns is an index into them by construction.
         setIntegerBounds(toBuf(result), .{ .minimum = 0, .maximum = vocabulary - 1 }, true);
         return result;
-    }
-
-    /// A greedy head, `argmax(linear(x, w))` for one row through the Q6_K
-    /// weight's linear slot (the slot `linearNoBias` projects it with), as
-    /// the runtime's head-screen policy scores it: rows a Q4_0 proxy and its
-    /// error bound prove cannot win are never scored exactly. Declines for
-    /// any other weight format or shape; the caller keeps its linear and
-    /// argmax, which choose the same token.
-    fn linearNoBiasArgmaxLastRowSuppressTensorOp(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize, suppress_token_ids: []const i32) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (rows != 1 or in_dim == 0 or out_dim == 0) return null;
-        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
-        // Where every row would be scored anyway, the plain linear's own
-        // kernel choice stays (it is the faster exhaustive projection).
-        if (!metal_runtime.antfly_metal_greedy_q6_screen_applies(runtime, in_dim, out_dim)) return null;
-        const weight_buf = toBuf(weight);
-        if ((weight_buf.quantized_storage orelse weight_buf.runtime_quantized_storage) == null) return null;
-        const x = denseDeviceF32(input) orelse return null;
-        if (!deviceTensorMatchesLinearRows(&x, rows, in_dim)) return null;
-        var zero_bias_view: Buf = undefined;
-        var zero_bias_shape: [1]i64 = undefined;
-        const zero_bias = try self.borrowedZeroBiasBuf(&zero_bias_view, &zero_bias_shape, out_dim);
-        const slot = (try self.ensureDynamicLinearSlot(weight, zero_bias, in_dim, out_dim)) orelse return null;
-        if (self.provider_impl.raw_linear_slot_kinds[slot] != .quantized) return null;
-        if (metal_runtime.ensureQuantizedRuntimeLinearSlotPrepared(self.provider_impl, slot, in_dim, out_dim) != .q6_k) return null;
-        const shape = [_]i32{ 1, std.math.cast(i32, out_dim) orelse return null };
-        var scores = try MetalTensor.deviceAllocate(runtime, out_dim * @sizeOf(f32), .private, &shape);
-        const rc = metal_runtime.antfly_metal_decode_runtime_greedy_quant_linear_scores_device(
-            runtime,
-            x.deviceHandle(),
-            x.deviceByteOffset(),
-            slot,
-            in_dim,
-            out_dim,
-            if (suppress_token_ids.len == 0) null else suppress_token_ids.ptr,
-            suppress_token_ids.len,
-            scores.deviceHandle(),
-            scores.deviceByteOffset(),
-        );
-        if (rc != 0) {
-            self.retireTemporaryWorkspaceValue(&scores);
-            return null;
-        }
-        const scores_ct = try self.ctFromOwnedMetalTensor(scores);
-        defer self.computeBackend().free(scores_ct);
-        return argmaxTokenTensorOp(ctx, scores_ct, out_dim, suppress_token_ids);
-    }
-
-    fn linearNoBiasArgmaxLastRowTensorOp(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
-        return linearNoBiasArgmaxLastRowSuppressTensorOp(ctx, input, weight, rows, in_dim, out_dim, &.{});
     }
 
     fn argmaxLastRowSuppressTensorOp(ctx: *anyopaque, tensor: CT, rows: usize, dim: usize, suppress_token_ids: []const i32) anyerror!?CT {
@@ -42729,8 +42720,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.argmaxRowsSuppress = argmaxRowsSuppressOp;
         vt.argmaxLastRowSuppressTensor = argmaxLastRowSuppressTensorOp;
         vt.argmaxTokenTensor = argmaxTokenTensorOp;
-        vt.linearNoBiasArgmaxLastRowTensor = linearNoBiasArgmaxLastRowTensorOp;
-        vt.linearNoBiasArgmaxLastRowSuppressTensor = linearNoBiasArgmaxLastRowSuppressTensorOp;
         vt.clusterScreenedArgmaxTensor = clusterScreenedArgmaxTensorOp;
         vt.sampleLastRow = sampleLastRowOp;
         vt.zeroTensor = zeroTensorOp;
@@ -65606,9 +65595,10 @@ test "metal_compute: GGUF Q8_0 linearNoBias matches the dequantized weights at s
     const a = std.testing.allocator;
     const k = 1024;
     // LightOnOCR-3 0.8B's recurrent projections: the 16-wide beta and
-    // decay rows, the 2,048-wide gate, and the 6,144-wide stacked input.
-    const widths = [_]usize{ 16, 2048, 6144 };
-    const names = [_][]const u8{ "narrow.weight", "gate.weight", "stacked.weight" };
+    // decay rows, the 2,048-wide gate, and the 6,144-wide stacked input;
+    // 13 rows end inside an eight-row group of the one-row kernel.
+    const widths = [_]usize{ 16, 2048, 6144, 13 };
+    const names = [_][]const u8{ "narrow.weight", "gate.weight", "stacked.weight", "tail.weight" };
     var shapes: [widths.len][2]i64 = undefined;
     var raws: [widths.len][]u8 = undefined;
     var refs: [widths.len][]f32 = undefined;
