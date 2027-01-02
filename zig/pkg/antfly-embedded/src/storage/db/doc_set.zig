@@ -21,8 +21,7 @@ const roaring = @import("../../encoding/roaring.zig");
 pub const DocOrdinal = u32;
 pub const small_set_threshold: usize = 64;
 pub const bitmap_min_cardinality: usize = 4096;
-const bitmap_min_density_numerator: usize = 1;
-const bitmap_min_density_denominator: usize = 8;
+const bitmap_max_span_per_member: usize = 8;
 
 pub const ResolvedDocSet = union(enum) {
     all,
@@ -90,6 +89,10 @@ pub const ResolvedDocFilter = struct {
 /// promotion without ingesting a production-sized corpus. Normal callers use {}.
 pub const BitmapPolicy = struct {
     min_cardinality: usize = bitmap_min_cardinality,
+    // Only structured filters with a snapshot cache can amortize bitmap
+    // construction across searches. Roaring's 16-bit arrays break even
+    // with its bitmap containers at 4,096 members per 65,536 ordinals.
+    reusable_membership: bool = false,
 };
 
 pub fn fromOrdinalsAlloc(alloc: Allocator, ordinals_in: []const DocOrdinal) !ResolvedDocSet {
@@ -388,7 +391,8 @@ fn shouldUseBitmapStats(cardinality: usize, span: usize) bool {
 fn shouldUseBitmapStatsWithPolicy(cardinality: usize, span: usize, policy: BitmapPolicy) bool {
     if (cardinality < policy.min_cardinality) return false;
     if (span == 0) return false;
-    return cardinality * bitmap_min_density_denominator >= span * bitmap_min_density_numerator;
+    const max_span = if (policy.reusable_membership) @as(usize, @bitSizeOf(u16)) else bitmap_max_span_per_member;
+    return cardinality *| max_span >= span;
 }
 
 fn ordinalSpan(ordinals: []const DocOrdinal) usize {
@@ -604,6 +608,28 @@ test "doc set promotes large dense ordinal sets into bitmaps" {
     switch (set) {
         .ordinal_bitmap => {},
         else => return error.TestUnexpectedResult,
+    }
+}
+
+test "doc set reusable membership keeps the ordinary policy for small and sparse sets" {
+    var ordinals: [bitmap_min_cardinality]DocOrdinal = undefined;
+    const a = std.testing.allocator;
+    for ([_]u32{ 8, 10, 16, 17, 97 }) |stride| {
+        for (&ordinals, 0..) |*value, i| value.* = @as(u32, @intCast(i)) * stride;
+        var ordinary = try fromOrdinalsAlloc(a, &ordinals);
+        defer ordinary.deinit(a);
+        var reusable = try fromOrdinalsWithPolicyAlloc(a, &ordinals, .{ .reusable_membership = true });
+        defer reusable.deinit(a);
+        try std.testing.expectEqual(stride <= 8, ordinary == .ordinal_bitmap);
+        try std.testing.expectEqual(stride <= 16, reusable == .ordinal_bitmap);
+        try std.testing.expectEqual(ordinary.estimatedCardinality(), reusable.estimatedCardinality());
+        for (ordinals) |id| {
+            try std.testing.expect(reusable.containsOrdinal(id));
+            try std.testing.expect(!reusable.containsOrdinal(id + 1));
+        }
+        var small = try fromOrdinalsWithPolicyAlloc(a, ordinals[0 .. ordinals.len - 1], .{ .reusable_membership = true });
+        defer small.deinit(a);
+        try std.testing.expect(small == .ordinals);
     }
 }
 

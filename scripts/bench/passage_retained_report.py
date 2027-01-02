@@ -24,6 +24,8 @@ from passage_retained_pressure import (
     KINDS,
     ORDINAL_COUNTS,
     ORDINAL_TIMERS,
+    WARM_COUNTERS,
+    WARM_TIMERS,
     lookup_totals,
     posting_profile,
     stage_layout,
@@ -56,6 +58,68 @@ def admission_burst(samples):
         activated=last is not samples[-1],
         **totals(last, base, ("completed", "hits", "misses")),
     )
+
+
+def verified_warm_profile(sample):
+    """Validate the numeric allowlist before returning any profile data."""
+    if "warm" not in sample:
+        return {}
+    n = sample["requests"]
+    warm = sample["warm"]
+    groups = {"all": n}
+    tail = tail_size(n)
+    if tail >= 10:
+        groups.update(slowest=tail, remainder=n - tail)
+    timers = {k.removesuffix("_ns") for k in WARM_TIMERS + ORDINAL_TIMERS}
+    timers.update(("elapsed", "leaf", "projection"))
+
+    def check(block, expected):
+        if not isinstance(block, dict) or block.keys() != expected:
+            raise ValueError("invalid warm summary")
+
+    def check_values(block, expected):
+        check(block, expected)
+        if any(
+            type(v) not in (int, float) or not math.isfinite(v) or v < 0
+            for v in block.values()
+        ):
+            raise ValueError("invalid warm measurement")
+
+    check(warm, {*groups, "thread_cpu_ms", "under_50_ms"})
+    if type(warm["under_50_ms"]) is not int or not 0 <= warm["under_50_ms"] <= n:
+        raise ValueError("invalid warm count")
+    cpu = warm["thread_cpu_ms"]
+    check_values(cpu, {"50", "95", "99"})
+    if not 0 < cpu["50"] <= cpu["95"] <= cpu["99"]:
+        raise ValueError("invalid warm CPU distribution")
+    counters = {"requests", "reads", "ordinal_hits", "ordinal_positions"}
+    for group, size in groups.items():
+        g = warm[group]
+        check(g, counters | {"mean_ms", "mean_counts"})
+        if (
+            any(type(g[k]) is not int or g[k] < 0 for k in counters)
+            or g["requests"] != size
+            or g["ordinal_hits"] > g["ordinal_positions"]
+        ):
+            raise ValueError("invalid warm cohort")
+        check_values(g["mean_ms"], timers)
+        check_values(g["mean_counts"], set(WARM_COUNTERS))
+        counts = g["mean_counts"]
+        if not (
+            counts["predicate_hits"]
+            <= counts["predicate_lookups"]
+            <= counts["snapshot_cache"]
+        ):
+            raise ValueError("inconsistent warm predicate counters")
+    if warm["all"]["reads"] != sample["io"]["reads"] or (
+        tail >= 10
+        and any(
+            warm["all"][k] != warm["slowest"][k] + warm["remainder"][k]
+            for k in counters
+        )
+    ):
+        raise ValueError("inconsistent warm counters")
+    return {"warm": warm}
 
 
 def posting_counts(pass_data):
@@ -360,6 +424,7 @@ def summarize_probe(probe):
                 stage_io=stage_totals([p]),
                 lookup_stats=lookup_totals([p]),
                 posting_requests=posting_counts(p),
+                **verified_warm_profile(p),
                 interval=phase(lo, offset),
             )
         )

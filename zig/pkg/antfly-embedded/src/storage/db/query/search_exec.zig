@@ -13964,6 +13964,7 @@ fn collectSearchQueryResolvedDocSetAlloc(
 ) !?doc_set.ResolvedDocSet {
     var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
     defer identity_scratch.deinit();
+    const timing = if (builtin.is_test) @import("../retained_pressure.zig").preparation else null;
     const bench_profile = getenv("ANTFLY_BENCH_QUERY_PROFILE") != null;
     const total_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     var snapshot_ns: u64 = 0;
@@ -13979,7 +13980,7 @@ fn collectSearchQueryResolvedDocSetAlloc(
     const search_query = if (logical) |l| try textQueryToSearchQueryWithValues(arena_alloc, l.query, text_entry.text_analysis, text_entry.runtime_schema, &values) else unresolved_query;
 
     if (bench_profile) snapshot_ns = platform_time.monotonicNs() - snapshot_start_ns;
-    const capability_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+    const capability_start_ns = if (bench_profile or timing != null) platform_time.monotonicNs() else 0;
     if (!(try searchQueryCanUseSnapshotWithControl(
         snapshot,
         search_query,
@@ -13988,7 +13989,11 @@ fn collectSearchQueryResolvedDocSetAlloc(
         allow_analyzed_terms,
         control,
     ))) return null;
-    if (bench_profile) capability_ns = platform_time.monotonicNs() - capability_start_ns;
+    if (bench_profile or timing != null) capability_ns = platform_time.monotonicNs() - capability_start_ns;
+    if (timing) |m| {
+        m.capability_ns += capability_ns;
+        m.snapshot_cache += @intFromBool(snapshot.graph_predicates.manager.load(.acquire) != null);
+    }
 
     const filter_compile_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     const filter = search_mod.searchQueryToFilterArena(arena_alloc, search_query) catch return null;
@@ -13999,7 +14004,13 @@ fn collectSearchQueryResolvedDocSetAlloc(
         break :key try structuredOrdinalCacheKey(arena_alloc, snapshot, text_entry.instance_id, text_entry.projection_revision, json);
     } else null;
     if (cache_key) |key| {
+        const bitmap_start = if (timing != null) platform_time.monotonicNs() else 0;
+        if (timing) |m| m.predicate_lookups += 1;
         if (try snapshot.graph_predicates.get(alloc, key, control)) |rows| {
+            if (timing) |m| {
+                m.predicate_hits += 1;
+                m.bitmap_ns += platform_time.monotonicNs() -| bitmap_start;
+            }
             var owned = rows;
             snapshot.checkScoringReadContext() catch |err| {
                 owned.deinit();
@@ -14013,9 +14024,10 @@ fn collectSearchQueryResolvedDocSetAlloc(
             return visible;
         }
     }
-    const execute_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+    const execute_start_ns = if (bench_profile or timing != null) platform_time.monotonicNs() else 0;
     const doc_nums = try snapshot.executeFilter(alloc, filter.withControl(control));
-    if (bench_profile) execute_ns = platform_time.monotonicNs() - execute_start_ns;
+    if (bench_profile or timing != null) execute_ns = platform_time.monotonicNs() - execute_start_ns;
+    if (timing) |m| m.text_execute_ns += execute_ns;
     defer alloc.free(doc_nums);
     if (doc_nums.len == 0) {
         if (cache_key) |key| {
@@ -14034,8 +14046,16 @@ fn collectSearchQueryResolvedDocSetAlloc(
     }
 
     if (try snapshot.hasDocOrdinalCoverage()) {
-        const ordinal_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-        if (try projectTextDocOrdinalsAlloc(alloc, snapshot, doc_nums)) |resolved| {
+        const ordinal_start_ns = if (bench_profile or timing != null) platform_time.monotonicNs() else 0;
+        // Preserve the normal representation outside this snapshot's
+        // cacheable, fully indexed predicates. Only raw membership is shared.
+        // Every reader still reconciles primary visibility below.
+        const reusable = cache_key != null and if (snapshot.graph_predicates.manager.load(.acquire)) |manager|
+            manager.structured_ordinal_bitmap
+        else
+            false;
+        if (try projectTextDocOrdinalsAlloc(alloc, snapshot, doc_nums, .{ .reusable_membership = reusable })) |resolved| {
+            if (timing) |m| m.text_project_ns += platform_time.monotonicNs() -| ordinal_start_ns;
             if (cache_key) |key| {
                 if (resolved == .ordinal_bitmap) snapshot.graph_predicates.put(snapshot.alloc, key, &resolved.ordinal_bitmap);
             }
@@ -14178,17 +14198,17 @@ fn resolvedDocSetForTextDocNumsFromOrdinalSidecarAlloc(
     doc_nums: []const u32,
     executor: StructuredFilterResolverExecutor,
 ) !?doc_set.ResolvedDocSet {
-    const set = (try projectTextDocOrdinalsAlloc(alloc, snapshot, doc_nums)) orelse return null;
+    const set = (try projectTextDocOrdinalsAlloc(alloc, snapshot, doc_nums, .{})) orelse return null;
     return try reconcileOwnedOrdinalSet(alloc, set, executor);
 }
 
-fn projectTextDocOrdinalsAlloc(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot, doc_nums: []const u32) !?doc_set.ResolvedDocSet {
+fn projectTextDocOrdinalsAlloc(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot, doc_nums: []const u32, policy: doc_set.BitmapPolicy) !?doc_set.ResolvedDocSet {
     const ordinals = (try snapshot.docOrdinalsForDocNumsAlloc(alloc, doc_nums)) orelse return null;
     if (ordinals.len == 0) {
         alloc.free(ordinals);
         return null;
     }
-    return try doc_set.fromOwnedOrdinalsAlloc(alloc, ordinals, .{});
+    return try doc_set.fromOwnedOrdinalsAlloc(alloc, ordinals, policy);
 }
 
 fn reconcileOwnedOrdinalSet(alloc: Allocator, projected: doc_set.ResolvedDocSet, executor: StructuredFilterResolverExecutor) !doc_set.ResolvedDocSet {
@@ -42612,9 +42632,23 @@ test "structured text filter hit resolution uses ordinal sidecar" {
 }
 
 test "structured ordinal membership reuses sidecars and reapplies primary visibility" {
+    try checkStructuredOrdinalMembership(1, false, true);
+}
+
+test "structured ordinal membership can reuse interleaved tenant sets without caching visibility" {
+    // Every tenth ordinal belongs to one tenant. Prove the old policy
+    // misses and the reusable representation hits for identical requests.
+    try checkStructuredOrdinalMembership(5, false, false);
+    try checkStructuredOrdinalMembership(5, true, true);
+    // An even sparser tenant remains on the ordinary path under both policies.
+    try checkStructuredOrdinalMembership(9, true, false);
+}
+
+fn checkStructuredOrdinalMembership(stride: u32, enabled: bool, tenant_cache: bool) !void {
     const a = std.testing.allocator;
     var manager = @import("../../resource_manager.zig").ResourceManager.init(.{});
     defer manager.deinit(a);
+    manager.structured_ordinal_bitmap = enabled;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/ordinal-membership", .{tmp.sub_path}, 0);
@@ -42640,7 +42674,7 @@ test "structured ordinal membership reuses sidecars and reapplies primary visibi
     defer tenants.deinit();
     var ordinals: [2 * doc_set.bitmap_min_cardinality + 1]u32 = undefined;
     for (&ordinals, 0..) |*ordinal, i| {
-        ordinal.* = @intCast(i + 1);
+        ordinal.* = @as(u32, @intCast(i)) * stride + 1;
         try tenants.addDocument(@intCast(i), &.{.{ .term = if (i % 2 == 0) "one" else "two", .freq = 1, .norm = 1 }});
         var buf: [32]u8 = undefined;
         try seg.addStoredDoc(try std.fmt.bufPrint(&buf, "doc-{d}", .{i}), "{}");
@@ -42666,7 +42700,7 @@ test "structured ordinal membership reuses sidecars and reapplies primary visibi
     var warm = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
     defer warm.deinit(a);
     try std.testing.expectEqual(hits + 1, snapshot.graph_predicates.hits);
-    try std.testing.expect(!warm.containsOrdinal(1) and warm.containsOrdinal(2));
+    try std.testing.expect(!warm.containsOrdinal(1) and warm.containsOrdinal(1 + stride));
     executor.nonvisible_doc_set = null;
     entry.projection_revision += 1;
     var refreshed = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
@@ -42686,14 +42720,23 @@ test "structured ordinal membership reuses sidecars and reapplies primary visibi
             var members = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, scoped, false, .{}, null, effective)).?;
             defer members.deinit(a);
             try std.testing.expectEqual(i == 0, members.containsOrdinal(1));
-            try std.testing.expectEqual(i == 1, members.containsOrdinal(2));
+            try std.testing.expectEqual(i == 1, members.containsOrdinal(1 + stride));
         }
-        try std.testing.expectEqual(hits + 2 + 2 * pass, snapshot.graph_predicates.hits);
+        try std.testing.expectEqual(hits + 2 + (if (tenant_cache) 2 * pass else 0), snapshot.graph_predicates.hits);
     }
+    // A cache hit must still consult this statement's new visibility cut.
+    executor.nonvisible_doc_set = testNonVisibleDocSetCallback;
+    const one = search_mod.SearchQuery{ .term = .{ .field = "tenant.keyword", .term = "one" } };
+    const one_json = "{\"term\":{\"tenant\":\"one\"}}";
+    var restricted = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, one, false, .{}, null, one_json)).?;
+    defer restricted.deinit(a);
+    try std.testing.expect(!restricted.containsOrdinal(1));
+    try std.testing.expect(restricted.containsOrdinal(1 + 2 * stride));
+    executor.nonvisible_doc_set = null;
     try std.testing.expect(try writer.deleteById("doc-1"));
     var deleted = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
     defer deleted.deinit(a);
-    try std.testing.expect(deleted.containsOrdinal(1) and !deleted.containsOrdinal(2));
+    try std.testing.expect(deleted.containsOrdinal(1) and !deleted.containsOrdinal(1 + stride));
 }
 
 test "structured filter doc set cache returns owned clones" {
