@@ -173,6 +173,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     const hash_mod = options.hash_mod;
     const production_antfly_imports = options.production_antfly_imports;
     const sql_compiler = addSqlCompiler(b, options);
+    const share_sql = shared_library.sharedSqlCompiler(target.result.os.tag, target.result.cpu.arch, optimize);
     const antfly_client_pkg_mod = options.antfly_client_pkg_mod;
     const capi_mod = options.capi_mod;
     const local_inference = production_antfly_imports.local_inference;
@@ -246,7 +247,8 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         if (unit == .storage_kernel) role_mod.addImport("inference_audio", production_antfly_imports.inference_audio);
         var role_imports = production_antfly_imports;
         role_imports.linked_sql = switch (unit) {
-            .distributed, .api_kernel, .storage_kernel, .serverless => target.result.os.tag == .macos or target.result.os.tag == .linux,
+            .distributed, .api_kernel, .storage_kernel => share_sql,
+            .serverless => target.result.os.tag == .macos or target.result.os.tag == .linux,
             else => false,
         };
         // Serverless imports SQL result types but never parses text. Keep
@@ -403,7 +405,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     const archive_step = b.step("runtime-archives", "Install all production runtime and physical owner archives for attribution");
     const operation_archives = &b.top_level_steps.get("operation-archives").?.step;
     archive_step.dependOn(operation_archives);
-    if (target.result.os.tag == .macos or target.result.os.tag == .linux)
+    if (share_sql)
         operation_archives.dependOn(&b.addInstallArtifact(sql_compiler, .{}).step);
     for (runtime_library_link_order) |unit| {
         if (!local_inference and unit == .inference) continue;

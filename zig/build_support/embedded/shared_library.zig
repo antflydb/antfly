@@ -20,6 +20,26 @@ const Arm64GnuRelease = @import("../compile_memory.zig").Arm64GnuRelease;
 /// Executor owners and provider archives must share the internal Zig callback ABI.
 pub const llvmBackend = @import("source_owner.zig").llvmBackend;
 
+/// Only share the native frontend on profiles qualified by the paired
+/// workloads. Linux x86_64 Fast loses more to the call than it saves.
+pub fn sharedSqlCompiler(os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch, optimize: std.lang.Optimize) bool {
+    return switch (os) {
+        .macos => arch == .aarch64 and (optimize == .debug or optimize == .fast),
+        .linux => arch == .x86_64 and optimize == .debug,
+        else => false,
+    };
+}
+
+test "native SQL sharing is limited to measured profiles" {
+    try std.testing.expect(sharedSqlCompiler(.macos, .aarch64, .debug));
+    try std.testing.expect(sharedSqlCompiler(.macos, .aarch64, .fast));
+    try std.testing.expect(sharedSqlCompiler(.linux, .x86_64, .debug));
+    try std.testing.expect(!sharedSqlCompiler(.linux, .x86_64, .fast));
+    try std.testing.expect(!sharedSqlCompiler(.linux, .aarch64, .debug));
+    try std.testing.expect(!sharedSqlCompiler(.macos, .x86_64, .debug));
+    try std.testing.expect(!sharedSqlCompiler(.wasi, .wasm32, .debug));
+}
+
 pub fn inferenceCompileMaxRss(os: std.Target.Os.Tag, shared: bool, measured_darwin: bool, measured_cross: bool) u64 {
     const gib = 1024 * 1024 * 1024;
     // Linux -> macOS SDK 26.1: 11G rounded MaxRSS, plus a GiB and 10%.

@@ -172,7 +172,7 @@ test "stripped server compilers reserve twenty percent rounded to scheduler unit
 }
 
 test "native SQL compiler keeps twenty percent over cold peaks in each stripped profile" {
-    try expectReservation(.darwin_debug, "antfly-sql-compiler", .debug, 1_142_439_936);
+    try expectReservation(.darwin_debug, "antfly-sql-compiler", .debug, 1_146_028_032);
     try expectReservation(.linux_debug, "antfly-sql-compiler", .debug, 1_239_732_224);
     try expectReservation(.darwin_fast, "antfly-sql-compiler", .fast, 1_162_100_736);
     try expectReservation(.linux_fast, "antfly-sql-compiler", .fast, 1_239_207_936);

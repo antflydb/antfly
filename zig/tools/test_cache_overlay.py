@@ -87,7 +87,7 @@ Build Summary: 36/36 steps succeeded
                 path.write_text("old")
                 self.assertEqual((source / path.relative_to(overlay)).read_text(), "new")
 
-    def phases(self, step, existing, mode="debug"):
+    def phases(self, step, existing, mode="debug", linux_baseline=True):
         from unittest.mock import patch
 
         from measure_restore_units import OWNERS, SQL, phases
@@ -97,7 +97,7 @@ Build Summary: 36/36 steps succeeded
             for name in existing
         }
         with patch.object(Path, "exists", lambda path: path in files):
-            return list(phases(Path("."), mode, "runtime-unit-" + step))
+            return list(phases(Path("."), mode, "runtime-unit-" + step, linux_baseline))
 
     def test_caller_control_and_existing_restore_owner(self):
         from measure_restore_units import API, HANDLER, OWNERS
@@ -123,6 +123,17 @@ Build Summary: 36/36 steps succeeded
         storage = self.phases("storage-adapter", ["restore"])
         self.assertEqual(storage[-1][1], "antfly-storage-kernel")
         self.assertTrue(storage[-1][2].endswith("/table_reads.zig"))
+
+    def test_fast_profiles_only_measure_linked_sql(self):
+        from unittest.mock import patch
+
+        owners = ["restore", "backup", "query", "sql"]
+        with patch("platform.system", return_value="Darwin"), patch("platform.machine", return_value="arm64"):
+            for step in ("api_kernel", "storage-adapter", "distributed"):
+                with self.subTest(step=step):
+                    darwin = self.phases(step, owners, "fast", linux_baseline=False)
+                    self.assertEqual(darwin[-1][0], "edit-sql")
+                    self.assertEqual(self.phases(step, owners, "fast"), darwin[:-1])
 
     def test_candidate_only_uses_one_snapshot_and_no_baseline(self):
         from unittest.mock import patch
