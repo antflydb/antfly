@@ -7,7 +7,7 @@ on:
       step:
         type: choice
         default: memory-test
-        options: [products, compiled-pdf-native-test, compiled-template-pdf-test, opaque-pdf-session-test, opaque-pdf-consumer-compile, runtime-unit-enrichment_compute, memory-test, unit-storage-compile, public-api-parity-compile, local-query-contract-test, local-query-owner-test, opaque-query-consumer-compile, opaque-query-owner-test, aggregation-plan-test, query-paging-test, mutation-plan-test, antfly-storage-owner-test, antfly-storage-owner-source-test, capi-test, runtime-unit-local_query, runtime-unit-api_kernel, runtime-unit-storage-engine, runtime-unit-inference-core, remote-units, remote-units-staged, operation-cache, operation-costs, restore-costs, runtime-archives, antfly]
+        options: [products, compiled-pdf-native-test, compiled-template-pdf-test, opaque-pdf-session-test, opaque-pdf-consumer-compile, runtime-unit-enrichment_compute, memory-test, unit-storage-compile, public-api-parity-compile, local-query-contract-test, local-query-owner-test, opaque-query-consumer-compile, opaque-query-owner-test, aggregation-plan-test, query-paging-test, mutation-plan-test, antfly-storage-owner-test, antfly-storage-owner-source-test, capi-test, runtime-unit-local_query, runtime-unit-api_kernel, runtime-unit-storage-engine, runtime-unit-inference-core, remote-units, remote-units-staged, operation-cache, operation-costs, restore-costs, runtime-unit-sql-compiler, operation-archives, runtime-archives, antfly]
       optimize:
         type: choice
         default: debug
@@ -178,7 +178,7 @@ jobs:
             printf 'shared_image_operations=%s\nshared_lake_execution=%s\n' "$SHARED_IMAGE_OPERATIONS" "$SHARED_LAKE_EXECUTION"
             printf 'test_filter=%s\n' "$ANTFLY_PROFILE_TEST_FILTER"
             printf 'merge_recovery_case=%s\n' "$ANTFLY_PROFILE_MERGE_RECOVERY_CASE"
-            if [[ "$BUILD_STEP" = remote-units || "$BUILD_STEP" = remote-units-staged || "$BUILD_STEP" = operation-cache || "$BUILD_STEP" = restore-costs || "$BUILD_STEP" = operation-costs ]]; then
+            if [[ "$BUILD_STEP" = remote-units || "$BUILD_STEP" = remote-units-staged || "$BUILD_STEP" = operation-cache || "$BUILD_STEP" = restore-costs || "$BUILD_STEP" = operation-costs || "$BUILD_STEP" = runtime-unit-sql-compiler || "$BUILD_STEP" = operation-archives ]]; then
               printf 'local_inference=false\njobs=1\nunit=%s\n' "${PROFILE_UNIT:-all}"
             fi
             cat /proc/meminfo
@@ -237,6 +237,9 @@ jobs:
           SHARED_LAKE_EXECUTION: ${{ inputs.shared_lake_execution }}
         run: |
           steps=("$BUILD_STEP")
+          if [[ "$BUILD_STEP" = runtime-unit-sql-compiler || "$BUILD_STEP" = operation-archives ]]; then
+            steps+=(-Dlocal-inference=false -j1)
+          fi
           if [ "$BUILD_STEP" = products ]; then steps=(antfly capi runtime-archives); fi
           if [[ "$BUILD_STEP" = remote-units || "$BUILD_STEP" = remote-units-staged ]]; then
             units=(runtime-unit-storage-adapter runtime-unit-serverless runtime-unit-api_kernel)
@@ -353,6 +356,9 @@ jobs:
         working-directory: zig
         run: |
           steps=("$BUILD_STEP")
+          if [[ "$BUILD_STEP" = runtime-unit-sql-compiler || "$BUILD_STEP" = operation-archives ]]; then
+            steps+=(-Dlocal-inference=false -j1)
+          fi
           if [ "$BUILD_STEP" = products ]; then steps=(antfly capi runtime-archives); fi
           if [[ "$BUILD_STEP" = remote-units || "$BUILD_STEP" = remote-units-staged ]]; then
             units=(runtime-unit-storage-adapter runtime-unit-serverless runtime-unit-api_kernel)

@@ -396,10 +396,18 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     // Install the exact production owners for emitted-code attribution. This
     // reuses their compiler steps; it does not create a second build profile.
     const archive_step = b.step("runtime-archives", "Install all production runtime and physical owner archives for attribution");
+    const operation_archives = &b.top_level_steps.get("operation-archives").?.step;
+    archive_step.dependOn(operation_archives);
+    if (target.result.os.tag == .macos or target.result.os.tag == .linux)
+        operation_archives.dependOn(&b.addInstallArtifact(sql_compiler, .{}).step);
     for (runtime_library_link_order) |unit| {
         if (!local_inference and unit == .inference) continue;
         const owner = runtime_library_artifacts[@backingInt(unit)].?;
-        archive_step.dependOn(&b.addInstallArtifact(owner, .{}).step);
+        const install = &b.addInstallArtifact(owner, .{}).step;
+        switch (unit) {
+            .api_kernel, .distributed, .storage_kernel, .serverless => operation_archives.dependOn(install),
+            else => archive_step.dependOn(install),
+        }
     }
     if (options.native_storage) |owner| {
         archive_step.dependOn(&b.addInstallArtifact(owner, .{}).step);

@@ -123,9 +123,7 @@ def main():
     steps = ["opaque-query-consumer-compile"]
     if args.operations:
         steps = [
-            "runtime-unit-api_kernel",
-            "runtime-unit-distributed",
-            "runtime-unit-serverless",
+            "operation-archives",
             "capi",
             "lib-raft-test",
             "query-paging-test",

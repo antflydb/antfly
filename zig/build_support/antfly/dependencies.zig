@@ -867,6 +867,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     // Separate modules and archives keep changes to any one operation
     // independent of the other two and of the protocol adapters.
+    const operation_archives = b.step("operation-archives", "Install the production operation archives and their four server consumers");
     inline for (.{ "restore", "backup", "query" }) |operation| {
         const name = if (comptime std.mem.eql(u8, operation, "query")) "antfly_query_coordinator" else "antfly_" ++ operation;
         const path = "pkg/antfly-embedded/src/" ++ operation ++ "/";
@@ -890,6 +891,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
             .max_rss = 256 * 1024 * 1024,
         });
         contract.linkLibrary(coordinator);
+        operation_archives.dependOn(&b.addInstallArtifact(coordinator, .{}).step);
         b.step("runtime-unit-" ++ operation, "Compile the " ++ operation ++ " coordinator").dependOn(&coordinator.step);
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(path ++ "coordinator_test.zig"),

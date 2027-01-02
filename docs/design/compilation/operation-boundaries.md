@@ -700,3 +700,94 @@ cached on every private edit in both Debug and ReleaseFast.
 
 These times cover rebuilding archives. The server executable was never
 built or linked for these comparisons.
+
+## Native SQL compilation and ranked reduction
+
+The follow-up to #2343 separates compilation of a statement from its
+execution. These boundaries are per compatible target and profile.
+
+| Operation | Shared decision or implementation | What stays with the caller |
+|---|---|---|
+| Backup and restore | Preparation, progress, retry, ambiguous publication and reconciliation | Admission, durable jobs, manifests, fences, commit and physical cleanup |
+| Ranked queries | Retry, shared candidate budget, merge strategy, aggregation domain and visible page | Authorization, revision and projection checks, pin lifetime, routing and row processing |
+| SQL | Tokenization, parsing, syntax validation, lowering, parameter counts and statement effects | Catalog and setting views, parameter types, authorization, binding, snapshot-specific planning and row evaluation |
+| Mutation | Captured reads and the existing shared planning code | Admission, version checks, proposals, recovery and commit |
+| Serverless | Ranking and page selection within a pinned artifact generation | Artifact visibility, block lifetime, ID budget and publication |
+
+A ranked query returns two windows. The first controls the merge of
+shard results. A complete row aggregation consumes the entire domain
+before applying the second window. A numeric reduction can keep the
+requested merge window. A fused result already has a page and supplies
+a separate captured domain. Count-only requests expose no rows. The
+adapter still rejects incomplete or inconsistent results before delivery.
+Temporal, primary-only and vector-only queries skip the array of
+per-shard text statistics.
+
+The API, storage adapter and distributed archives call one hidden native
+SQL entry point on Darwin and Linux. Serverless uses the SQL types without
+calling the compiler. Lite, WASM and other targets use the local frontend.
+The grammar is a distinct module. A native client selects a small module
+without the parser source, so Zig can reuse its archive after a grammar edit.
+The SQL provider has no import for a storage implementation, inference,
+HTTP or Raft. A change to a shared result type can still require a rebuild.
+
+The entry point is synchronous and private to a build. Both sides must
+come from the same source revision, Zig version and target. The versioned
+symbol and layout fingerprint cover the public types of the exchange and
+the two syntax tree tag sets. Changes to nested payload meaning still
+require an interface review. Only named status codes cross the boundary.
+The callback translates cancellation to an explicit status. A successful
+statement or scalar result moves its arena to the caller, which releases
+it once. Tenant commands use the caller's request arena. No catalog,
+transaction or read lease travels through this entry point.
+
+The lexer borrows up to 32 token slots from the stack. Dense input spills
+to a scratch arena with a controlled copy. Decoded strings and spill
+buffers die with the parse. The native compiler reserves the first syntax
+block for common scalar and SELECT inputs to reduce calls through the
+allocator. The returned tree owns its names and literal data. The linked
+client runs the existing compiler regression corpus with the grammar
+absent. It also overwrites the original input, tests both cancellation
+identities and rejects a layout mismatch before dereferencing the payload.
+
+The restore-owner tests now include the fixed bytes of a v11 logical
+snapshot. The table encoder and supporting codecs were unchanged from
+`86292a7974`. The test restores a known key and value from these bytes,
+a newly encoded table and a streaming snapshot. This checks the legacy
+reader even when writer and reader evolve together.
+
+### Runtime comparisons
+
+Run from `zig/` with the pinned compiler. Repeat with `-Doptimize=fast`.
+
+```sh
+python3 tools/run_bounded_zig_build.py -- build \
+  sql-compiler-owner-test lib-sql-parser-test query-coordinator-test \
+  antfly-api-restore-owner-test antfly-serverless-ranking-test \
+  sql-compiler-bench serverless-fusion-bench -Doptimize=debug \
+  -Dstrip=true -Dlocal-inference=false -Dmetal=false -Dcuda=false \
+  -Dsystem-blas=false -j1 --summary all
+```
+
+Darwin arm64, 31 alternating pairs per workload. The timers include
+release of the result. A separate pass counts allocations and bytes and
+checks that all memory was released. Each timed batch verifies its output
+digest. SQL compares the direct frontend with the linked implementation
+using the same lexer. Fusion compares copying each new ID with transferring
+its ownership. Both sides collect the same absolute prefixes from three
+overlapping ranked lists with ties. The deep page starts at 480 and returns
+32 IDs. These are in-process measurements. They exclude catalog access,
+execution, remote I/O and artifact decoding.
+
+| Workload | Debug ns/op | Fast ns/op | Fast operations/s | Allocations | Requested bytes |
+|---|---:|---:|---:|---:|---:|
+| Scalar | 2,675 → 2,551 | 296 → 247 | 3,375,527 → 4,040,404 | 3 → 1 | 1,638 → 1,224 |
+| Point SELECT | 5,030 → 5,050 | 538 → 513 | 1,857,585 → 1,948,051 | 3 → 1 | 1,474 → 1,224 |
+| Grouped SELECT | 11,930 → 11,875 | 1,315 → 1,305 | 760,456 → 766,283 | 5 → 2 | 5,788 → 5,256 |
+| First page, reciprocal rank | 32,750 → 23,841 | 2,800 → 2,216 | 357,142 → 451,127 | 126 → 90 | 6,732 → 6,264 |
+| Deep page, weighted sum | 765,000 → 609,000 | 59,125 → 51,375 | 16,913 → 19,464 | 2,116 → 1,588 | 146,752 → 139,888 |
+
+The point SELECT median rose 0.4% in Debug. Treat changes around one
+percent as inconclusive. The most consistent result is fewer allocations.
+The earlier native prototype without the first block reservation took
+573 ns versus 526 ns for the point SELECT in Fast.
