@@ -360,16 +360,16 @@ def test_released_directory_converts_revisions_before_writes(require_native, tmp
     assert_protected(archive)
     shutil.rmtree(live)
     destination = tmp_path / "destination"
-    options = dict(
+    options = af.OpenOptions(
         storage=af.Storage.DIRECTORY,
         directory_owner="upgraded",
         directory_keyring=write_ring(tmp_path / "destination.json"),
     )
-    with af.open(destination, **options) as db:
+    with af.open_with_options(destination, options) as db:
         db.import_encrypted_file(archive, keyring=transfer)
     archive.unlink()
     transfer.unlink()
-    with af.open(destination, **options) as db:
+    with af.open_with_options(destination, options) as db:
         db.run_until_idle()
         assert db.lookup("fresh") == {"note": "currentwriter"}
         _assert_updated_rows(db)

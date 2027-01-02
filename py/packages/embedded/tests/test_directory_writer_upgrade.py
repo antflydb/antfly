@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -98,31 +99,32 @@ def test_v0312_directory_graph_encrypted_upgrade(tmp_path, previous):
     assert_protected(archive)
     shutil.rmtree(live)
     restored = tmp_path / "protected"
-    target = dict(
+    directory_keyring = write_ring(tmp_path / "directory.json")
+    target = antfly_embedded.OpenOptions(
         storage=antfly_embedded.Storage.DIRECTORY,
         profile=antfly_embedded.Profile.HOSTED,
         directory_owner="graph-upgrade",
-        directory_keyring=write_ring(tmp_path / "directory.json"),
+        directory_keyring=directory_keyring,
     )
-    with antfly_embedded.open(restored, **target) as db:
+    with antfly_embedded.open_with_options(restored, target) as db:
         with pytest.raises(antfly_embedded.InvalidArgumentError, match="encrypted archive or wrapping key is invalid"):
-            db.import_encrypted_file(archive, keyring=target["directory_keyring"])
+            db.import_encrypted_file(archive, keyring=directory_keyring)
         with pytest.raises(antfly_embedded.NotFoundError):
             db.lookup("source")
         db.import_encrypted_file(archive, keyring=transfer)
     transfer.unlink()
     archive.unlink()
-    with antfly_embedded.open(restored, **target) as db:
+    with antfly_embedded.open_with_options(restored, target) as db:
         verify(db, original)
         db.batch_json({"inserts": {"source": {"links": [updated]}}})
         verify(db, updated)
     for wrong in (
-        dict(target, directory_keyring=write_ring(tmp_path / "wrong.json")),
-        dict(target, directory_owner="other-owner"),
+        replace(target, directory_keyring=write_ring(tmp_path / "wrong.json")),
+        replace(target, directory_owner="other-owner"),
     ):
         with pytest.raises(antfly_embedded.InvalidArgumentError, match="InvalidDirectoryCredentials"):
-            antfly_embedded.open(restored, **wrong).close()
-    with antfly_embedded.open(restored, **target) as db:
+            antfly_embedded.open_with_options(restored, wrong).close()
+    with antfly_embedded.open_with_options(restored, target) as db:
         verify(db, updated)
         assert not db.edges("new", original, "R", antfly_embedded.GraphDirection.IN)
     for path in restored.rglob("*"):
@@ -168,13 +170,15 @@ finally:
     )
     live = tmp_path / "named"
     subprocess.run([sys.executable, "-c", writer, previous, live, kind], check=True, timeout=45)
-    options = dict(storage=antfly_embedded.Storage.DIRECTORY, profile=antfly_embedded.Profile.HOSTED)
+    options = antfly_embedded.OpenOptions(
+        storage=antfly_embedded.Storage.DIRECTORY, profile=antfly_embedded.Profile.HOSTED
+    )
     table_name = "notes" if kind == "document" else "entries"
-    with antfly_embedded.open(live, mode=antfly_embedded.OpenMode.READONLY, **options) as db:
+    with antfly_embedded.open_with_options(live, replace(options, mode=antfly_embedded.OpenMode.READONLY)) as db:
         assert db.capabilities()["minimum_reader_version"] == 1
         archive = db.backup()
         assert archive.count(b"document_mutation_revision_v1:") == (1 if kind == "document" else 0)
-    with antfly_embedded.open(live, **options) as db:
+    with antfly_embedded.open_with_options(live, options) as db:
         with db.open_table(table_name) as table:
             assert table.capabilities()["minimum_reader_version"] == 35
             if kind == "document":
@@ -184,7 +188,7 @@ finally:
         assert b"document_mutation_revision_v1:" not in db.backup()
     # Open only the root. The child owner and its runtime are gone.
     assert_writer_fenced(previous, live)
-    with antfly_embedded.open(live, **options) as db:
+    with antfly_embedded.open_with_options(live, options) as db:
         assert db.capabilities()["minimum_reader_version"] == 35
         if kind == "document":
             with db.open_table(table_name) as table:
