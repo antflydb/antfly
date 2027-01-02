@@ -7453,15 +7453,22 @@ class QueryAuthorizationPolicy(unittest.TestCase):
     def test_a2a_tasks_inherit_the_admitted_agent_read_scope(self):
         api = ROOT / "antfly/src/api"
         server = (api / "http_server.zig").read_text()
-        authority = function_flow(server, "a2aTaskAuthority")
+        contract = (api / "server_contract.zig").read_text()
+        self.assertIn('const server_contract = @import("server_contract.zig");', server)
+        for name in ("AuthenticatedIdentity", "agentJobReadScope"):
+            self.assertIn(f"const {name} = server_contract.{name};", server)
+        attribution = function_flow(server, "agentJobAttribution")
+        self.assertIn(".read_scope=tryagentJobReadScope(arena,user)", attribution)
+        authority = function_flow(contract, "a2aTaskAuthority")
         # The durable scope binds credentials and grants. In-memory tasks
         # additionally distinguish tenant sessions and revoke/regrant cycles.
-        self.assertIn("agentJobReadScope(", authority)
+        self.assertIn("constscope=tryagentJobReadScope(arena,self);", authority)
+        self.assertIn(".scope=scope,", authority)
         self.assertNotIn(".username", authority)
         for field in ("tenant_session", "admitted_authorization_revision"):
             self.assertIn("." + field, authority)
         self.assertRegex(authority, r"\.oauth_policy\)\|(\w+)\|\1\.revision")
-        scope = function_flow(server, "agentJobReadScope")
+        scope = function_flow(contract, "agentJobReadScope")
         for field in (
             "credential_principal",
             "user_instance_id",
@@ -7517,8 +7524,12 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         server = (api / "http_server.zig").read_text()
         check = function_flow(server, "checkAgent")
         self.assertIn("confirmReadRevision(", check)
-        self.assertIn("oauthPolicyCurrent(", check)
-        oauth = function_flow(server, "oauthPolicyCurrent")
+        self.assertIn(
+            "AuthenticatedIdentity.oauthPolicyCurrent(self.oauth_policy)", check
+        )
+        oauth = function_flow(
+            (api / "server_contract.zig").read_text(), "oauthPolicyCurrent"
+        )
         for condition in (".expires", ".watch.current(", "binding.current("):
             self.assertIn(condition, oauth)
 
@@ -13556,9 +13567,14 @@ class StorageKeyPolicy(unittest.TestCase):
     def test_api_workflow_paths_inherit_session_mount(self):
         api = ROOT / "antfly/src/api"
         server = (api / "http_server.zig").read_text()
+        contract = (api / "server_contract.zig").read_text()
+        self.assertIn(
+            "pub const ApiHttpServerConfig = server_contract.ApiHttpServerConfig;",
+            server,
+        )
         self.assertIn(
             ".session=self.session_directory_key",
-            function_flow(server, "workflowStorage"),
+            function_flow(contract, "workflowStorage"),
         )
         init = function_flow(server, "initWithConfigInto")
         for role in (

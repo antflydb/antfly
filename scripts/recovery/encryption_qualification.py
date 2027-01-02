@@ -211,9 +211,42 @@ PROTECTED_SCRATCH_TESTS = (
     "SQL managed residual joins preserve same-key ties NULLs and empty sides under protected spill",
 )
 
+# Exercise the transition logic separately from its storage and HTTP adapters.
+BACKUP_COORDINATOR_TESTS = (
+    "backup bounds freeze retries and resets backoff only after progress",
+    "cancellation and lease loss stop before any export",
+    "incomplete and uncertain exports cannot publish",
+    "uncertain publication remains fenced even without a cohort",
+)
+RESTORE_COORDINATOR_TESTS = (
+    "restore owner batches precede publication and parent acknowledgement precedes resolution",
+    "unknown publication is reconciled from durable state even after cancellation",
+    "restore defers cleanup until a durable cancellation and distinguishes rejected input",
+    "a retired worker cannot perform another operation or save a cursor",
+    "bounded resume keeps the verified prefix and resets a stale phase",
+    "a failed publication window checkpoints only earlier receipts",
+    "an unknown delivery after publication retries only the unconfirmed window",
+    "restore scheduler parks unchanged proposals and pending rewrite passes",
+    "a canceled lease cannot abandon activation or erase the published decision",
+    "a failed attempt cancels target owners and records the terminal rejection",
+    "denied checkpoints do not manufacture progress",
+    "unknown worker and phase values fail before issuing an owner command",
+)
+QUERY_COORDINATOR_TESTS = (
+    "graph table queries have one fresh-topology retry",
+    "hosted and local exhaustion translate only their own retryable failures",
+    "partial failure cannot switch a pinned snapshot or retry through revocation",
+    "empty pages require a grant and retained pages require current policy",
+    "a delivered page never consumes a second grant",
+    "shard paging spends one budget and publishes only a complete plan",
+    "empty domains and numeric counts keep their distinct merge contracts",
+)
+
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
+    *BACKUP_COORDINATOR_TESTS,
+    *RESTORE_COORDINATOR_TESTS,
     *CHECKPOINT_HANDOFF_TESTS,
     *EMBEDDED_RECOVERY_TESTS,
     *PROTECTED_SCRATCH_TESTS,
@@ -354,6 +387,7 @@ STORAGE_TESTS = (
 # used. Require the corresponding direct admission and rejection tests too.
 AUTHORIZATION_TESTS = (
     "semantic query planning reuses equivalent embeddings across tables and isolates principals",
+    *QUERY_COORDINATOR_TESTS,
     "retrieval agent revocation while a sink blocks stops further events",
     "retrieval agent revocation stops remote query, tree and web tools before handoff",
     "retrieval agent revocation takes precedence over failed model and owner calls",

@@ -125,6 +125,32 @@ def test_activation_checks_distinguish_the_proof_job_from_component_overlap():
         )
 
 
+@pytest.mark.parametrize(
+    ("operation", "pinned", "required"),
+    [
+        ("backup", migration.BACKUP_COORDINATOR_TESTS, migration.STORAGE_TESTS),
+        ("restore", migration.RESTORE_COORDINATOR_TESTS, migration.STORAGE_TESTS),
+        ("query", migration.QUERY_COORDINATOR_TESTS, migration.AUTHORIZATION_TESTS),
+    ],
+)
+def test_release_exercises_every_coordinator_transition(operation, pinned, required):
+    scripts = Path(__file__).parent
+    source = scripts.parent / "zig/pkg/antfly-embedded/src" / operation
+    suite = (source / "coordinator_test.zig").read_text()
+    declared = re.findall(r'^test "([^"]+)"', suite, re.MULTILINE)
+    assert declared and sorted(declared) == sorted(pinned)
+    assert set(pinned).issubset(required)
+    ladder = (
+        (scripts / "ci/zig-statement-ladder.sh")
+        .read_text()
+        .split("release_checks+=(", 1)[0]
+    )
+    targets = re.findall(r"targets\+=\(([^)]*)\)", ladder)
+    assert any(
+        f"{operation}-coordinator-test" in shlex.split(group) for group in targets
+    )
+
+
 def test_release_requires_named_engine_results_in_the_statement_ladder():
     # Compare the arguments that must pass, not incidental mentions in help,
     # filters or a separate build. A selected executable can still skip a case.

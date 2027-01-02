@@ -35,6 +35,21 @@ one candidate passed the entire release contract.
 
 Each result below identifies its scope and the build or inputs used.
 
+### Coordinator checks after #2343
+
+[The merge](https://github.com/antflydb/antfly/commit/a2afa73135) preserves
+the runtime owner split from [#2343](https://github.com/antflydb/antfly/pull/2343).
+The distributed bootstrap and full HTTP implementation share the catalog
+worker stack setting. The authorization checks follow the server contract
+and the query adapter through to grant validation, retry and delivery.
+
+The release gate now requires 401 named outcomes. It retains the 378
+earlier checks and adds four backup, twelve restore and seven query
+transitions in their own build targets. The gate compares the lists with
+the Zig declarations and requires each named result in the candidate log.
+A build from before the merge started against the old contract. It was
+stopped when the new sources became available.
+
 ### Live released-library checks
 
 [The writer check](https://github.com/antflydb/antfly/commit/8189092a1e)
@@ -173,7 +188,7 @@ holds the checkpoint through schema publication and raises the root's
 minimum reader version before a child commits. The separate pre-replacement reader fixture exercises an
 older catalog decoder.
 
-The release contract now includes 378 named results. The new
+The pre-#2343 contract required 378 named results. Its new
 `source-value-identity-test` case checks interrupted conversion,
 reopening and rejection of mixed histories. Both hosts selected the
 same 363 packaged cases (`332d90663050`) with 668 pinned fixtures

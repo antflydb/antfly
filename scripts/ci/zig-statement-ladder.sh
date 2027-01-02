@@ -82,7 +82,31 @@ if [[ "$stage" == release ]]; then
     targets+=(antfly-index-proof-recovery-test antfly-metadata-proof-policy-test antfly-schema-validation-publication-test antfly-catalog-contract-test)
     targets+=(quepaxa-wal-test)
     targets+=(antfly-native-reporter-recovery-test antfly-standalone-native-activation-test antfly-sql-transaction-lifecycle-test)
+    targets+=(backup-coordinator-test restore-coordinator-test query-coordinator-test)
     release_checks+=(
+        "backup bounds freeze retries and resets backoff only after progress"
+        "cancellation and lease loss stop before any export"
+        "incomplete and uncertain exports cannot publish"
+        "uncertain publication remains fenced even without a cohort"
+        "restore owner batches precede publication and parent acknowledgement precedes resolution"
+        "unknown publication is reconciled from durable state even after cancellation"
+        "restore defers cleanup until a durable cancellation and distinguishes rejected input"
+        "a retired worker cannot perform another operation or save a cursor"
+        "bounded resume keeps the verified prefix and resets a stale phase"
+        "a failed publication window checkpoints only earlier receipts"
+        "an unknown delivery after publication retries only the unconfirmed window"
+        "restore scheduler parks unchanged proposals and pending rewrite passes"
+        "a canceled lease cannot abandon activation or erase the published decision"
+        "a failed attempt cancels target owners and records the terminal rejection"
+        "denied checkpoints do not manufacture progress"
+        "unknown worker and phase values fail before issuing an owner command"
+        "graph table queries have one fresh-topology retry"
+        "hosted and local exhaustion translate only their own retryable failures"
+        "partial failure cannot switch a pinned snapshot or retry through revocation"
+        "empty pages require a grant and retained pages require current policy"
+        "a delivered page never consumes a second grant"
+        "shard paging spends one budget and publishes only a complete plan"
+        "empty domains and numeric counts keep their distinct merge contracts"
         "retained read client search cohort certifies catalog timeout only before a mounted BEGIN"
         "retained read client search cohort preserves a cold fence refusal only on internal admission expiry"
         "distributed txn preparation retries a recovering owner only inside the original read budget"
