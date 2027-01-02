@@ -3765,6 +3765,20 @@ fn mapFields(comptime S: type, value: S, context: anytype, comptime map: anytype
 /// A request struct passed by const pointer whose fields are themselves
 /// tensors, plain values or slices of plain values. It is copied when the
 /// call is deferred, so the caller's struct need not outlive the call.
+/// Whether `translateOperand` changes anything in a request: a field that
+/// holds a tensor or a control, or needs translating itself.
+fn requestTranslates(comptime T: type) bool {
+    const S = @typeInfo(T).pointer.child;
+    for (@typeInfo(S).@"struct".field_types) |field_type| {
+        if (field_type == ComputeBackend.ResidualOperation or field_type == ops.AttentionContext or field_type == *const ops.SegmentAttentionGrouped) return true;
+        switch (paramKind(field_type)) {
+            .plain, .slice, .opt_slice, .host_out, .passthrough => {},
+            else => return true,
+        }
+    }
+    return false;
+}
+
 fn requestHoldsTensor(comptime T: type) bool {
     const S = @typeInfo(T).pointer.child;
     if (@typeInfo(S) == .@"union") {
@@ -3941,6 +3955,9 @@ fn translateOperand(self: *PlanCompute, comptime T: type, value: T) !T {
             return list;
         },
         .request => {
+            // Nothing to translate (a resident instruction is shapes and an
+            // opcode): the stored request serves as it is.
+            if (comptime !requestTranslates(T)) return value;
             const S = @typeInfo(T).pointer.child;
             const copy = try scratch.create(S);
             copy.* = value.*;
