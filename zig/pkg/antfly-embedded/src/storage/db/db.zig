@@ -2518,7 +2518,7 @@ const PortableImportStage = struct {
         // Seed only the destination's own journal under the publication
         // fence. A failed sync can leave a gap, just like a failed write,
         // but no replay entry or source-local journal is imported.
-        if (replay_floor > 1) try ensureReplayFloor(target, replay_floor);
+        try target.seedPortableImportReplayFloor(replay_floor);
         // Preserve rollback authority until the generation and its committed
         // marker cross the forced durability boundary together. If that sync
         // fails, rollback can still restore routing and identity metadata from

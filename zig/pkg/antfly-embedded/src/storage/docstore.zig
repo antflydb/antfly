@@ -4268,6 +4268,21 @@ pub const DocStore = struct {
             }
         }
 
+        try self.advanceReplayFloor(desired_next);
+    }
+
+    /// The portable publisher holds the DB apply lock and has drained every
+    /// reader. Its readers must stay fenced through the committed marker.
+    /// Read the durable floor inside the journal write transaction, without
+    /// opening a second, publicly admitted read on the fenced store.
+    pub fn seedPortableImportReplayFloor(self: *DocStore, next_sequence: u64) !void {
+        try self.ensurePortableImportOperational();
+        if (self.portable_import_reader_state.load(.acquire) != portable_import_publication_bit)
+            return error.PortableImportPublicationRequired;
+        if (next_sequence > 1) try self.advanceReplayFloor(next_sequence);
+    }
+
+    fn advanceReplayFloor(self: *DocStore, desired_next: u64) !void {
         var next_raw: [8]u8 = undefined;
         std.mem.writeInt(u64, &next_raw, desired_next, .little);
 
@@ -7473,6 +7488,31 @@ test "ordered artifact inventory replay reservations do not publish a committed 
     defer reopened.close();
     try std.testing.expectEqual(@as(u64, 3), reopened.lastReplaySequence(0));
     try std.testing.expectEqual(@as(u64, 4), reopened.nextReplaySequence(1));
+}
+
+test "portable import seeds the replay floor while ordinary readers stay fenced" {
+    const alloc = std.testing.allocator;
+    var backend = mem_backend.Backend.init(alloc, .{});
+    defer backend.close();
+    {
+        var store = try DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{}));
+        defer store.close();
+        try std.testing.expectError(error.PortableImportPublicationRequired, store.seedPortableImportReplayFloor(5));
+        try store.beginPortableImportPublication(std.Options.debug_io);
+        defer store.finishPortableImportPublication();
+        try std.testing.expectError(error.PortableImportPublicationInProgress, store.ensureReplayNextSequenceAtLeast(5));
+        try store.seedPortableImportReplayFloor(5);
+        try store.seedPortableImportReplayFloor(3);
+        try std.testing.expectError(error.PortableImportPublicationInProgress, store.beginReadTxn());
+    }
+    var reopened = try DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{}));
+    defer reopened.close();
+    try std.testing.expectEqual(@as(u64, 4), reopened.lastReplaySequence(0));
+    try reopened.appendReplayOpaque(alloc, 5, "after restore");
+    try std.testing.expectEqual(@as(u64, 5), reopened.lastReplaySequence(0));
+    var read = try reopened.beginReadTxn();
+    defer read.abort();
+    try std.testing.expect(!try replayCreditsNeedRepair(&read));
 }
 
 test "a store seeded only through ensureReplayNextSequenceAtLeast accepts its first real append" {
