@@ -4001,7 +4001,7 @@ pub fn dbOpenOptionsFromResolved(resolved: LiteResolvedOpenOptions, lite: bool) 
     var opts = db_mod.OpenOptions{
         .open_mode = resolved.open_mode,
         .start_resolver_workers = !lite and resolved.profile == .native,
-        .embedded_directory_upgrade = if (lite) null else .none,
+        .embedded_directory_upgrade = if (lite) null else .{},
         .online_source_authority = .native,
     };
     if (resolved.map_size) |map_size| opts.map_size = map_size;

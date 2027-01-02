@@ -71,6 +71,42 @@ const UpgradePass = enum { counter, cache };
 // document key. Commit this checkpoint atomically with each unfinished
 // page. Ordinary readers and archive validators reject a partial cutover.
 const upgrade_tag = "ADR1";
+const finishing = "ADRF";
+const upgrade_resolver = @import("db/catalog/resolver_catalog.zig");
+
+pub const DirectoryAdmission = struct {
+    control: UpgradeControl = .none,
+    // A lazy named table must fence the database before its first commit.
+    // An interrupted child can be retried by the current owner. A released
+    // owner must never be able to reopen just the untouched root.
+    parent: ?struct {
+        manager: *@import("db/catalog/index_manager.zig").IndexManager,
+        store: *UpgradeStore,
+    } = null,
+};
+
+const UpgradeState = struct {
+    admission: DirectoryAdmission = .{},
+    pending: bool = false,
+    fenced_parent: bool = false,
+    // Only hold the exact next digest in memory. Reopen revalidates the
+    // complete boundary from disk, including both sides of the checkpoint.
+    next: ?[32]u8 = null,
+
+    fn fenceParent(self: *@This()) !void {
+        if (self.fenced_parent) return;
+        if (self.admission.parent) |parent| {
+            try parent.manager.aggregateAuthoritativeReaderVersion(parent.store, upgrade_resolver.directory_revision_reader_version);
+        }
+        self.fenced_parent = true;
+    }
+};
+
+fn validateUpgradeFloor(txn: *UpgradeStore.Txn) !void {
+    if (try upgrade_resolver.readAuthoritativeReaderVersion(txn, upgrade_resolver.supported_reader_version) < upgrade_resolver.directory_revision_reader_version or
+        try upgrade_resolver.readMinimumReaderVersion(txn, upgrade_resolver.supported_reader_version) < upgrade_resolver.directory_revision_reader_version)
+        return error.InvalidDocumentMutationRevision;
+}
 
 /// Run under exclusive primary admission before repair, replay or user
 /// writes can start a second revision history. Read-only export of an
@@ -79,32 +115,48 @@ pub fn admitReleasedDirectory(
     alloc: std.mem.Allocator,
     store: *UpgradeStore,
     read_only: bool,
-    control: UpgradeControl,
+    admission: DirectoryAdmission,
     table_id: u64,
 ) !void {
+    const control = admission.control;
     try control.check();
     const integrity = @import("db/relational/integrity/catalog.zig");
     const prepared = if (read_only) null else try integrity.prepareDirectoryUpgrade(alloc, store, table_id);
     defer if (prepared) |binding| alloc.free(binding);
+    var state = UpgradeState{ .admission = admission };
     var page: std.ArrayList(UpgradeCounter) = .empty;
     defer page.deinit(alloc);
-    while (try upgradePage(alloc, store, read_only, control, &page, .counter)) {}
+    while (try upgradePage(alloc, store, read_only, &state, &page, .counter)) {}
+    if (read_only) return;
     // v0.3.12 could backfill content for a document with no mutation
     // counter. Such cache entries carry no authoritative revision.
-    if (!read_only) {
-        while (try upgradePage(alloc, store, false, control, &page, .cache)) {}
+    while (try upgradePage(alloc, store, false, &state, &page, .cache)) {}
+    if (!state.pending and prepared == null) return;
+
+    // Only a fully drained directory may publish its new schema binding
+    // and remove the marker. This also covers empty relational tables.
+    try control.check();
+    if (state.pending) {
+        var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        var cursor = try read.openPhysicalCursorAdapter();
+        defer cursor.close();
+        cursor.setUpperBound(released_prefix[0 .. released_prefix.len - 1] ++ ";");
+        const first = try cursor.seekAtOrAfter(released_prefix) orelse return error.InvalidDocumentMutationRevision;
+        if (!std.mem.eql(u8, first.key, released_prefix) or !std.mem.eql(u8, first.value, finishing))
+            return error.InvalidDocumentMutationRevision;
+        if (try cursor.next()) |row| if (std.mem.startsWith(u8, row.key, released_prefix))
+            return error.InvalidDocumentMutationRevision;
+        if (try read.hasPrefix(released_content)) return error.InvalidDocumentMutationRevision;
+        try validateUpgradeFloor(&read);
     }
-    // Empty relational tables can have a constraint catalog before any
-    // document counters exist. Fence that case in the publication itself.
-    if (prepared) |binding| {
-        try control.check();
-        var write = try store.beginWriteTxn();
-        errdefer write.abort();
-        try fenceReleasedWriter(alloc, &write);
-        try write.put(integrity.key, binding);
-        try control.check();
-        try write.commit();
-    }
+    try state.fenceParent();
+    var write = try store.beginWriteTxn();
+    errdefer write.abort();
+    if (state.pending) try write.delete(released_prefix) else try fenceReleasedWriter(alloc, &write);
+    if (prepared) |binding| try write.put(integrity.key, binding);
+    try control.check();
+    try write.commit();
 }
 
 fn fenceReleasedWriter(alloc: std.mem.Allocator, write: *UpgradeStore.Txn) !void {
@@ -125,14 +177,16 @@ fn upgradePage(
     alloc: std.mem.Allocator,
     store: *UpgradeStore,
     read_only: bool,
-    control: UpgradeControl,
+    state: *UpgradeState,
     page: *std.ArrayList(UpgradeCounter),
     comptime pass: UpgradePass,
 ) !bool {
+    const control = state.admission.control;
     try control.check();
     page.clearRetainingCapacity();
     const family = if (pass == .counter) released_prefix else released_content;
     var progress: ?[32]u8 = null;
+    var next_digest: ?[32]u8 = null;
     const more = scan: {
         var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer read.abort();
@@ -140,10 +194,24 @@ fn upgradePage(
         defer cursor.close();
         cursor.setUpperBound(family[0 .. family.len - 1] ++ ";");
         if (pass == .cache) cursor.setKeysOnly();
-        var row = try cursor.seekAtOrAfter(family) orelse return false;
+        const seek_key = family.* ++ (state.next orelse @as([32]u8, @splat(0)));
+        const start: []const u8 = if (state.next != null) &seek_key else family;
+        var row = try cursor.seekAtOrAfter(start) orelse {
+            if (state.next != null) return error.InvalidDocumentMutationRevision;
+            return false;
+        };
+        if (state.next != null and !std.mem.eql(u8, row.key, start)) return error.InvalidDocumentMutationRevision;
         if (!std.mem.startsWith(u8, row.key, family)) return false;
         if (pass == .counter and row.key.len == family.len) {
-            if (read_only or row.value.len != upgrade_tag.len + 32 or !std.mem.startsWith(u8, row.value, upgrade_tag))
+            if (read_only) return error.InvalidDocumentMutationRevision;
+            state.pending = true;
+            if (std.mem.eql(u8, row.value, finishing)) {
+                if (try cursor.next()) |extra| if (std.mem.startsWith(u8, extra.key, family))
+                    return error.InvalidDocumentMutationRevision;
+                try validateUpgradeFloor(&read);
+                return false;
+            }
+            if (row.value.len != upgrade_tag.len + 32 or !std.mem.startsWith(u8, row.value, upgrade_tag))
                 return error.InvalidDocumentMutationRevision;
             progress = row.value[upgrade_tag.len..][0..32].*;
             row = try cursor.next() orelse return error.InvalidDocumentMutationRevision;
@@ -156,6 +224,7 @@ fn upgradePage(
             if (row.key.len != family.len + 32 or (pass == .counter and row.value.len != 8))
                 return error.InvalidDocumentMutationRevision;
             if (page.items.len == upgrade_batch) {
+                next_digest = row.key[family.len..][0..32].*;
                 has_more = true;
                 break;
             }
@@ -166,7 +235,7 @@ fn upgradePage(
             if (read_only) break;
             row = try cursor.next() orelse break;
         }
-        if (pass == .counter) {
+        if (pass == .counter and state.next == null) {
             // The last converted digest must be the high-water mark of
             // the entire v2 family. This also rejects a released writer
             // re-entering a converted directory, even for a different key.
@@ -183,21 +252,19 @@ fn upgradePage(
             } else if (try current.seekAtOrAfter(prefix)) |first| {
                 if (std.mem.startsWith(u8, first.key, prefix)) return error.InvalidDocumentMutationRevision;
             }
+            if (progress != null) try validateUpgradeFloor(&read);
             if (read_only) return false;
         }
         break :scan has_more;
     };
     try control.check();
+    try state.fenceParent();
     var write = try store.beginWriteTxn();
     errdefer write.abort();
-    if (pass == .counter) {
-        const resolver = @import("db/catalog/resolver_catalog.zig");
-        if (progress == null) {
-            try fenceReleasedWriter(alloc, &write);
-        } else if (try resolver.readAuthoritativeReaderVersion(&write, resolver.supported_reader_version) < resolver.directory_revision_reader_version)
-            return error.InvalidDocumentMutationRevision;
+    if (!state.pending) {
+        try fenceReleasedWriter(alloc, &write);
+        try dropMetadata(&write, backfill_key);
     }
-    try dropMetadata(&write, backfill_key);
     for (page.items, 0..) |item, i| {
         if (i % 32 == 0) try control.check();
         const key = keyFromHash(item.digest);
@@ -205,18 +272,23 @@ fn upgradePage(
             var buf: [encoded_len_with_content]u8 = undefined;
             try write.put(&key, encodeCombined(&buf, .{ .revision = item.revision, .content = null }));
             try write.delete(&(released_prefix.* ++ item.digest));
+        } else {
+            // A true orphan cannot share a digest with a v2 record.
+            if (write.get(&key)) |_| return error.InvalidDocumentMutationRevision else |err| if (err != error.NotFound) return err;
         }
         try dropMetadata(&write, &(released_content.* ++ item.digest));
         try dropMetadata(&write, &projection.keyForRevision(key));
         try dropMetadata(&write, &value_identity.keyForRevision(key));
     }
-    if (pass == .counter) {
-        if (more) {
-            try write.put(released_prefix, &(upgrade_tag.* ++ page.items[page.items.len - 1].digest));
-        } else if (progress != null) try write.delete(released_prefix);
+    if (pass == .counter and more) {
+        try write.put(released_prefix, &(upgrade_tag.* ++ page.items[page.items.len - 1].digest));
+    } else if (pass == .counter or !state.pending) {
+        try write.put(released_prefix, finishing);
     }
     try control.check();
     try write.commit();
+    state.pending = true;
+    state.next = next_digest;
     return more;
 }
 
@@ -826,7 +898,7 @@ test "document mutation revision directory admission resumes atomic pages and fe
             try txn.put(resolver.replacement_reader_base_key, "1");
             try txn.commit();
         }
-        try admitReleasedDirectory(a, &store, true, .none, 1);
+        try admitReleasedDirectory(a, &store, true, .{}, 1);
         {
             var read = try store.beginReadTxn();
             defer read.abort();
@@ -835,9 +907,10 @@ test "document mutation revision directory admission resumes atomic pages and fe
         }
         var page: std.ArrayList(UpgradeCounter) = .empty;
         defer page.deinit(a);
-        try std.testing.expect(try upgradePage(a, &store, false, .none, &page, .counter));
+        var state = UpgradeState{};
+        try std.testing.expect(try upgradePage(a, &store, false, &state, &page, .counter));
         try std.testing.expectEqual(upgrade_batch, page.items.len);
-        try std.testing.expectError(error.InvalidDocumentMutationRevision, admitReleasedDirectory(a, &store, true, .none, 1));
+        try std.testing.expectError(error.InvalidDocumentMutationRevision, admitReleasedDirectory(a, &store, true, .{}, 1));
         // Cancel after staging the next batch and before its commit.
         const Stop = struct {
             checks: usize = 0,
@@ -849,8 +922,7 @@ test "document mutation revision directory admission resumes atomic pages and fe
         };
         var stop = Stop{};
         try std.testing.expectError(error.Canceled, admitReleasedDirectory(a, &store, false, .{
-            .ptr = &stop,
-            .is_cancelled_fn = Stop.canceled,
+            .control = .{ .ptr = &stop, .is_cancelled_fn = Stop.canceled },
         }, 1));
         var read = try store.beginReadTxn();
         defer read.abort();
@@ -860,10 +932,26 @@ test "document mutation revision directory admission resumes atomic pages and fe
         try std.testing.expectEqual(@as(usize, 8), (try read.get(&(released_prefix.* ++ Fixture.digest(upgrade_batch)))).len);
         try std.testing.expectError(error.NotFound, read.get(backfill_key));
     }
+    {
+        // Lose process state immediately after the last counter commit.
+        // Even with no v1 counter left, orphan proofs have not been drained.
+        var store = try UpgradeStore.open(a, path.ptr, .{ .create_if_missing = false });
+        defer store.close();
+        var progress = UpgradeState{};
+        var page: std.ArrayList(UpgradeCounter) = .empty;
+        defer page.deinit(a);
+        try std.testing.expect(!try upgradePage(a, &store, false, &progress, &page, .counter));
+        try std.testing.expectEqual(count - upgrade_batch, page.items.len);
+        try std.testing.expectError(error.InvalidDocumentMutationRevision, admitReleasedDirectory(a, &store, true, .{}, 1));
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqualStrings(finishing, try read.get(released_prefix));
+        _ = try read.get(&(released_content.* ++ Fixture.digest(count)));
+    }
     var reopened = try UpgradeStore.open(a, path.ptr, .{ .create_if_missing = false });
     defer reopened.close();
-    try admitReleasedDirectory(a, &reopened, false, .none, 1);
-    try admitReleasedDirectory(a, &reopened, false, .none, 1);
+    try admitReleasedDirectory(a, &reopened, false, .{}, 1);
+    try admitReleasedDirectory(a, &reopened, false, .{}, 1);
     {
         var read = try reopened.beginReadTxn();
         defer read.abort();
@@ -886,9 +974,35 @@ test "document mutation revision directory admission resumes atomic pages and fe
         const stale = released_prefix.* ++ Fixture.digest(i);
         try reopened.put(&stale, "12345678");
         for ([_]bool{ false, true }) |read_only|
-            try std.testing.expectError(error.InvalidDocumentMutationRevision, admitReleasedDirectory(a, &reopened, read_only, .none, 1));
+            try std.testing.expectError(error.InvalidDocumentMutationRevision, admitReleasedDirectory(a, &reopened, read_only, .{}, 1));
         try reopened.delete(&stale);
     }
+
+    // The released content backfill can also be the only evidence of
+    // the old writer. Its first page must fence that writer by itself.
+    var second = std.testing.tmpDir(.{});
+    defer second.cleanup();
+    const cache_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}", .{second.sub_path}, 0);
+    defer a.free(cache_path);
+    {
+        var store = try UpgradeStore.open(a, cache_path.ptr, .{});
+        defer store.close();
+        try store.put(&(released_content.* ++ Fixture.digest(0)), "old");
+        var progress = UpgradeState{};
+        var page: std.ArrayList(UpgradeCounter) = .empty;
+        defer page.deinit(a);
+        try std.testing.expect(!try upgradePage(a, &store, false, &progress, &page, .cache));
+    }
+    var cache = try UpgradeStore.open(a, cache_path.ptr, .{ .create_if_missing = false });
+    defer cache.close();
+    try std.testing.expectError(error.InvalidDocumentMutationRevision, admitReleasedDirectory(a, &cache, true, .{}, 1));
+    try admitReleasedDirectory(a, &cache, false, .{}, 1);
+    var cache_read = try cache.beginReadTxn();
+    defer cache_read.abort();
+    try validateUpgradeFloor(&cache_read);
+    try std.testing.expect(!try cache_read.hasPrefix(released_content));
+    try std.testing.expect(!try cache_read.hasPrefix(released_prefix));
+    try std.testing.expect(!try cache_read.hasPrefix(prefix));
 }
 
 test "document mutation revision capture owns allocation failures and coalesces owners" {

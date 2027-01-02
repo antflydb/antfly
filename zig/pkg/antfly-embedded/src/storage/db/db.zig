@@ -889,7 +889,7 @@ pub const OpenOptions = struct {
     lite_query_snapshot: ?LiteQuerySnapshot = null,
     /// The embedded root and its named directories share this admission
     /// policy. Replicas and immutable snapshots retain their own authorities.
-    embedded_directory_upgrade: ?types.CancellationToken = null,
+    embedded_directory_upgrade: ?@import("../document_mutation_revision.zig").DirectoryAdmission = null,
     /// Captured native handles leave replay to their independent maintenance
     /// owner; opening a namespace must not rebuild an unrelated projection.
     defer_derived_replay_on_open: bool = false,
@@ -4911,12 +4911,12 @@ pub const DB = struct {
                 &opened_primary.store,
                 opts.require_existing_catalog or openModeRequiresReadOnlyBackends(opts.open_mode),
             );
-            if (opts.embedded_directory_upgrade) |control| {
+            if (opts.embedded_directory_upgrade) |directory_admission| {
                 try @import("../document_mutation_revision.zig").admitReleasedDirectory(
                     alloc,
                     &opened_primary.store,
                     opts.require_existing_catalog or openModeRequiresReadOnlyBackends(opts.open_mode),
-                    control,
+                    directory_admission,
                     (opts.identity_namespace orelse doc_identity.default_namespace).table_id,
                 );
             }
