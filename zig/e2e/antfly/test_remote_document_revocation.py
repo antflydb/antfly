@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A nonvoting gateway must recheck ordinary reads after remote dispatch."""
+"""Gateways recheck read grants across remote dispatch and voter changes."""
 
 import base64
 import json
@@ -987,3 +987,30 @@ def test_remote_document_grant_revocation(
     check("embedding_reply", filtered=False)
     for case in statements.cases():
         _check_remote_statement(cluster, reads, request, case)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("backend", ("raft", "quepaxa"))
+def test_encrypted_voter_read_grant_rejoin(request, monkeypatch, backend):
+    from conftest import _isolate_owner_workspace
+    from encrypted_volumes import encrypted_image, record_volume_evidence
+    from voter_read_grants import exercise
+
+    if backend == "quepaxa" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1":
+        pytest.skip("set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file() or Path(binary).name != "antfly":
+        pytest.skip("requires the packaged antfly CLI")
+    with (
+        encrypted_image("grant-cluster") as work,
+        encrypted_image("grant-receiver") as receiver,
+        monkeypatch.context() as isolated,
+    ):
+        _isolate_owner_workspace(isolated, work)
+        for name in ("RAFT", "QUEPAXA"):
+            isolated.delenv(f"ANTFLY_{name}_DATA_SNAPSHOT_SCOPE", raising=False)
+        receipt = exercise(binary, backend, work, receiver)
+    record_volume_evidence(request)
+    request.node.user_properties.append(
+        ("voter_read_grants", json.dumps(receipt, sort_keys=True))
+    )

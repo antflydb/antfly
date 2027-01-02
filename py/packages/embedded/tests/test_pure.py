@@ -247,6 +247,82 @@ def test_native_error_detail_is_reported(monkeypatch: pytest.MonkeyPatch) -> Non
         errors.raise_for_code(errors.INVALID_ARGUMENT)
 
 
+class _MaintenanceLibrary:
+    def __init__(self, code: int, detail: bytes, body: bytes | None) -> None:
+        self.code = code
+        self.detail = detail
+        self.body = ctypes.create_string_buffer(body) if body is not None else None
+        self.frees = 0
+
+    def antfly_db_run_until_idle_json(self, handle, out):
+        if self.body is not None:
+            target = ctypes.cast(out, ctypes.POINTER(_ffi.AntflyBuffer)).contents
+            target.ptr = ctypes.cast(self.body, ctypes.POINTER(ctypes.c_uint8))
+            target.len = len(self.body.value)
+        return self.code
+
+    antfly_db_pending_work_stats_json = antfly_db_run_until_idle_json
+
+    def antfly_last_error_code(self):
+        return self.code
+
+    def antfly_last_error_detail(self):
+        return self.detail
+
+    def antfly_buffer_free(self, out):
+        target = ctypes.cast(out, ctypes.POINTER(_ffi.AntflyBuffer)).contents
+        assert self.body is not None and ctypes.addressof(target.ptr.contents) == ctypes.addressof(self.body)
+        self.frees += 1
+        self.detail = b"overwritten by free"
+
+    def antfly_db_close(self, handle):
+        pass
+
+
+@pytest.mark.parametrize(
+    ("code", "detail", "body"),
+    [
+        (errors.STALLED, b"CapacityUnavailable", b'{"pending":1}'),
+        (errors.STALLED, b"CapacityObservationStale", None),
+        (errors.STALLED, b"RunUntilIdleNoProgress", b'{"index_name":"text"}'),
+        (errors.INTERNAL, b"CapacityUnavailable", b"malformed"),
+    ],
+)
+def test_run_until_idle_status_releases_failure_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, code: int, detail: bytes, body: bytes | None
+) -> None:
+    library = _MaintenanceLibrary(code, detail, body)
+    monkeypatch.setattr(_ffi, "_lib", library)
+    with Database(7) as database:
+        with pytest.raises(errors.error_class_for_code(code)) as result:
+            database.run_until_idle_status()
+        assert result.value.code == code
+        assert result.value.message == detail.decode()
+        assert library.frees == (1 if body is not None else 0)
+        assert database._active == 0
+
+
+@pytest.mark.parametrize("raw", [True, False])
+def test_run_until_idle_status_consumes_success_once(monkeypatch: pytest.MonkeyPatch, raw: bool) -> None:
+    body = b'{"pending":0}'
+    library = _MaintenanceLibrary(errors.OK, b"", body)
+    monkeypatch.setattr(_ffi, "_lib", library)
+    with Database(7) as database:
+        assert database.run_until_idle_status(raw=raw) == (body if raw else {"pending": 0})
+        assert library.frees == 1
+        assert database._active == 0
+
+
+def test_pending_work_stats_does_not_own_failure_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
+    library = _MaintenanceLibrary(errors.INTERNAL, b"Unavailable", b"borrowed")
+    monkeypatch.setattr(_ffi, "_lib", library)
+    with Database(7) as database:
+        with pytest.raises(errors.InternalError, match="Unavailable"):
+            database.pending_work_stats()
+        assert library.frees == 0
+        assert database._active == 0
+
+
 def test_unrelated_native_detail_is_not_attached(monkeypatch: pytest.MonkeyPatch) -> None:
     class Library:
         def antfly_last_error_code(self):

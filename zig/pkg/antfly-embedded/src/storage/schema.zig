@@ -702,16 +702,20 @@ pub fn matchesRestoreSchemaDigest(
     return std.mem.eql(u8, current, round_trip);
 }
 
-test "relational index system released restore schema pins the v0.3.12 typed frame independently" {
+pub const testing = if (@import("builtin").is_test) struct {
     // Freeze the ASCH v25 layout independently of serializeSchemaFormat.
     // Version 7, public relational table, one required BIGINT named id.
-    const released = "ASCH\x19\x00\x00\x00\x07\x00\x00\x00" ++
+    pub const released_bigint = "ASCH\x19\x00\x00\x00\x07\x00\x00\x00" ++
         "\x03\x00\x00\x00row\x00\x00\x00\x00\x00\x00\x00\x00" ++
         "\x0a\x00\x00\x00_timestamp\x00" ++
         "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++
         "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++
         "\x01\x01\x01\x00\x00\x00\x02\x00\x00\x00id\x02\x00\x00\x00id" ++
         "\x04\x01\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+} else struct {};
+
+test "relational index system released restore schema pins the v0.3.12 typed frame independently" {
+    const released = testing.released_bigint;
     const a = std.testing.allocator;
     var columns = [_]RelationalColumn{.{ .name = "id", .path = "id", .column_type = .integer, .required = true, .sql_element_type = .int64 }};
     const schema: TableSchema = .{ .version = 7, .default_type = "row", .storage_mode = .relational, .requires_public_schema = true, .relational_columns = &columns };
@@ -1653,7 +1657,8 @@ const SchemaValidationCursor = struct {
     }
 };
 
-fn validateSerializedSchema(data: []const u8) !void {
+/// Validate the complete ASCH frame without allocating a runtime schema.
+pub fn validateSerializedSchema(data: []const u8) !void {
     var cursor: SchemaValidationCursor = .{ .data = data };
     try cursor.ensure(4);
     if (!std.mem.eql(u8, data[0..4], "ASCH")) return error.InvalidFormat;

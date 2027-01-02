@@ -75,6 +75,21 @@ def test_numeric_parameters_and_type_categories(require_native, aflite_path):
             c.execute("SELECT :1", (1 << 63,))
 
 
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ("(1,2),(2,4),(3,6)", ["6.0000000000000000", "1.00000000000000000000", "1.00000000000000000000", "18"]),
+        ("(-1,-1),(-3,-2),(NULL,3)", ["-3.5000000000000000", "1.00000000000000000000", "-3.0000000000000000", "-7"]),
+    ],
+    ids=["integer", "negative-null"],
+)
+def test_integer_expression_averages(require_native, aflite_path, values, expected):
+    # The expression averages skip NULL inputs while the constant sees every row.
+    with af.create(aflite_path, no_sync=True) as database:
+        query = f"SELECT avg(a+b),avg(1),avg(a-1),sum(a+b) FROM (VALUES {values}) s(a,b)"
+        assert database.sql(query)["rows"] == [expected]
+
+
 def test_sessions_streaming_and_reopen(require_native, aflite_path):
     a = dbapi.connect(aflite_path, no_sync=True)
     b = dbapi.connect(aflite_path, no_sync=True)
@@ -303,6 +318,49 @@ def test_directory_database_transactions(require_native, tmp_path):
     with af.open_with_options(path, options) as database:
         assert database.sql("SELECT n FROM first_table")["rows"] == [["1"]]
         assert database.sql("SELECT n FROM second_table")["rows"] == [["2"]]
+
+
+@pytest.mark.parametrize("encrypted", [False, True], ids=["plaintext", "encrypted"])
+def test_hosted_directory_constrained_transactions(require_native, tmp_path, encrypted):
+    from test_file_encryption import write_ring
+
+    path = tmp_path / "directory"
+    options = af.OpenOptions(storage=af.Storage.DIRECTORY, profile=af.Profile.HOSTED)
+    if encrypted:
+        options.directory_owner = "hosted-sql"
+        options.directory_keyring = write_ring(tmp_path / "directory.json")
+    marker = "hostedwillowcedar"
+    joined = "SELECT p.note,c.parent_id FROM parents p JOIN children c ON p.id=c.parent_id"
+    with af.open_with_options(path, options) as db:
+        db.sql("CREATE TABLE parents (id BIGINT PRIMARY KEY, note TEXT)")
+        db.sql("CREATE TABLE children (parent_id BIGINT)")
+        db.sql("ALTER TABLE children ADD CONSTRAINT owner_fk FOREIGN KEY(parent_id) REFERENCES parents(id)")
+        # A manually maintained owner still supplies synchronous transaction
+        # IDs, generated row keys and the deadline for a multi-table read.
+        db.sql("INSERT INTO parents (_id,id,note) VALUES ('explicit',1,'first')")
+        with closing(db.sql_session()) as session:
+            session.execute("BEGIN")
+            session.execute(f"INSERT INTO parents (id,note) VALUES (2,'{marker}')")
+            session.execute("INSERT INTO children (_id,parent_id) VALUES ('child',2)")
+            session.execute("COMMIT")
+        with pytest.raises(SQLStateError) as duplicate:
+            db.sql("INSERT INTO parents (_id,id,note) VALUES ('other',2,'duplicate')")
+        assert duplicate.value.sqlstate == "23505"
+        db.run_until_idle()
+        generated = db.sql("SELECT _id FROM parents WHERE id=2")["rows"]
+        assert len(generated) == 1 and generated[0][0] and generated[0][0] != "explicit"
+        assert db.sql(joined)["rows"] == [[marker, "2"]]
+
+    with af.open_with_options(path, options) as db:
+        assert db.sql("SELECT _id FROM parents WHERE id=2")["rows"] == generated
+        assert db.sql(joined)["rows"] == [[marker, "2"]]
+        with pytest.raises(SQLStateError) as missing:
+            db.sql("INSERT INTO children (_id,parent_id) VALUES ('bad',9)")
+        assert missing.value.sqlstate == "23503"
+    if encrypted:
+        for artifact in path.rglob("*"):
+            if artifact.is_file():
+                assert marker.encode() not in artifact.read_bytes(), artifact
 
 
 def test_interrupted_multi_table_commit_recovers_atomically(require_native, tmp_path):

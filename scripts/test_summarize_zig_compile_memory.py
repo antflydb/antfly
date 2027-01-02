@@ -81,10 +81,13 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(report["sampled_compiler_aggregate_peak_bytes"], 32 * 1024)
 
     def test_first_peak_and_aligned_claim(self):
-        report = summarize("header\n" + "".join(
-            f"now\t{sec}\t10\t{rss}\t1\tzig build-lib --name antfly-runtime-cli\t{sec}\n"
-            for sec, rss in [(3, 1), (4, 2), (5, 2), (6, 1)]
-        ))
+        report = summarize(
+            "header\n"
+            + "".join(
+                f"now\t{sec}\t10\t{rss}\t1\tzig build-lib --name antfly-runtime-cli\t{sec}\n"
+                for sec, rss in [(3, 1), (4, 2), (5, 2), (6, 1)]
+            )
+        )
         self.assertEqual(report["compilations"][0]["peak_observed_s"], 4)
         self.assertEqual(report["units"]["cli"]["minimum_reservation_bytes"], 2560)
 

@@ -150,16 +150,22 @@ def measure(mode, rounds, probe="table"):
         "shared": metrics[1],
         "paired_elapsed_ns": list(zip(*samples)),
         "median_percent": change,
-        "interval95_percent": [changes[rank], changes[-1 - rank]] if rounds >= 6 else None,
+        "interval95_percent": [changes[rank], changes[-1 - rank]]
+        if rounds >= 6
+        else None,
     }
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=31)
-    parser.add_argument("--report", type=Path, help="Write machine-readable paired measurements")
+    parser.add_argument(
+        "--report", type=Path, help="Write machine-readable paired measurements"
+    )
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--functions", dest="probe", action="store_const", const="functions")
+    group.add_argument(
+        "--functions", dest="probe", action="store_const", const="functions"
+    )
     group.add_argument("--aacplus", dest="probe", action="store_const", const="aacplus")
     group.add_argument("--sql", dest="probe", action="store_const", const="sql")
     group.add_argument("--mp3", dest="probe", action="store_const", const="mp3")

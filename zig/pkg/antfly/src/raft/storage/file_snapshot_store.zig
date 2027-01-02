@@ -605,12 +605,15 @@ pub const FileSnapshotStore = struct {
         {
             const file_len = std.math.cast(usize, publication.before.size) orelse
                 return error.SnapshotTooLarge;
+            // A retry already selected a read-only committed descriptor.
+            const reader = if (publish) try snapshot_files.reopenForMapping(io(self), .cwd(), publication) else publication;
+            defer if (publish) reader.file.close(io(self));
             const mapped = try std.posix.mmap(
                 null,
                 file_len,
                 .{ .READ = true },
                 .{ .TYPE = .SHARED },
-                file.handle,
+                reader.file.handle,
                 0,
             );
             errdefer std.posix.munmap(mapped);
@@ -1806,9 +1809,15 @@ test "file snapshot store rejects replaced protected artifacts through chunk com
         // The rejected commit did not consume the borrow or discard its
         // replacement. A fresh attempt must verify the replacement itself.
         try t.expectEqual(selected.before.size, try file.length(io_ctx));
-        var result = (try iface.vtable.commit_chunked_snapshot.?(iface.ptr, a, id, generation, true)).?;
-        defer result.deinit(a);
-        try t.expectEqualStrings(body, result.data);
+        const retained = blk: {
+            var result = (try iface.vtable.commit_chunked_snapshot.?(iface.ptr, a, id, generation, true)).?;
+            defer result.deinit(a);
+            try t.expectEqualStrings(body, result.data);
+            break :blk try snapshot_files.Published.openFile(io_ctx, dir, committed, null, error.InvalidSnapshotManifest);
+        };
+        defer retained.file.close(io_ctx);
+        // Dropping a mapped reader cannot invalidate a concurrent file pin.
+        try retained.requireCurrent(io_ctx, dir);
     }
     // A valid artifact outside the retained name is no longer the copy the
     // root owns. The sender cannot retry, fetch, or release through a link.

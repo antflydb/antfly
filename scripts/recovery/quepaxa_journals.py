@@ -23,7 +23,7 @@ import re
 import stat
 
 from . import operation_control
-from .authority import pin_file, read_bytes
+from .authority import FileGenerationChanged, read_bytes
 from .evidence import file_generation
 from .generations import path_absent
 from .replica_directories import replica_wal_path
@@ -323,6 +323,43 @@ def _check_cursor(selected, group, raw):
     return app, index
 
 
+def _sample_cursor(path, generations):
+    # The apply worker replaces its cursor by rename. A new inode can
+    # supersede an observation while the old descriptor is still open.
+    # Never follow a replacement for a stopped cut or another WAL member.
+    parent = path.parent.lstat()
+    if (
+        not stat.S_ISDIR(parent.st_mode)
+        or path.parent.resolve(strict=True) != path.parent
+    ):
+        raise ValueError("expected physical QuePaxa checkpoint directory")
+    info = path.lstat()
+    for attempt in range(3):
+        operation_control.check()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected physical QuePaxa checkpoint")
+        generation = file_generation(info)
+        if path in generations and generation != generations[path]:
+            raise ValueError("pinned QuePaxa checkpoint changed")
+        try:
+            raw = read_bytes(((path, generation),), limit=132)
+        except FileGenerationChanged:
+            if attempt == 2 or path in generations:
+                raise
+            current = path.lstat()
+            if (
+                current.st_dev != info.st_dev
+                or os.path.samestat(current, info)
+                or not os.path.samestat(parent, path.parent.lstat())
+            ):
+                raise
+            info = current
+            continue
+        if not os.path.samestat(parent, path.parent.lstat()):
+            raise ValueError("QuePaxa checkpoint directory changed")
+        return raw
+
+
 def live_generation_checkpoint(voter_root, group, generations):
     """Sample a live WAL and cursor. Recheck generations after the observation.
 
@@ -339,10 +376,7 @@ def live_generation_checkpoint(voter_root, group, generations):
         selected = WalGeneration(wal=root / "wal", checkpoint_dir=root)
     else:
         selected = _selected_generation(root, generations, pin=_pin_live)
-    pins = pin_file(selected.checkpoint_dir / "quepaxa-applied.v1")
-    if len(pins) != 1:
-        raise ValueError("expected physical QuePaxa checkpoint")
-    cursor = read_bytes(pins, limit=132)
+    cursor = _sample_cursor(selected.checkpoint_dir / "quepaxa-applied.v1", generations)
     _check_cursor(selected, group, cursor)
     return selected, cursor
 

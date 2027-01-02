@@ -15,12 +15,15 @@
 
 """Offline checks for the encrypted release gate and pinned report audit."""
 
+import ast
 import hashlib
 import json
 import os
+import re
 import shlex
 import signal
 import stat
+import subprocess
 import sys
 import time
 from datetime import UTC, datetime, timedelta
@@ -31,7 +34,7 @@ import pytest
 
 from recovery import encryption_qualification as migration
 from recovery import encryption_release as gate
-from recovery import evidence, operation_control
+from recovery import evidence, operation_control, storage_qualification
 from recovery.zig_evidence import require_passes
 from test_local_transport import (
     _ACTIVATION_SCALE,
@@ -123,6 +126,104 @@ def test_activation_checks_distinguish_the_proof_job_from_component_overlap():
         )
 
 
+@pytest.mark.parametrize(
+    ("operation", "pinned", "required"),
+    [
+        ("backup", migration.BACKUP_COORDINATOR_TESTS, migration.STORAGE_TESTS),
+        ("restore", migration.RESTORE_COORDINATOR_TESTS, migration.STORAGE_TESTS),
+        ("query", migration.QUERY_COORDINATOR_TESTS, migration.AUTHORIZATION_TESTS),
+    ],
+)
+def test_release_exercises_every_coordinator_transition(operation, pinned, required):
+    scripts = Path(__file__).parent
+    source = scripts.parent / "zig/pkg/antfly-embedded/src" / operation
+    suite = (source / "coordinator_test.zig").read_text()
+    declared = re.findall(r'^test "([^"]+)"', suite, re.MULTILINE)
+    assert declared and sorted(declared) == sorted(pinned)
+    assert set(pinned).issubset(required)
+    ladder = (
+        (scripts / "ci/zig-statement-ladder.sh")
+        .read_text()
+        .split("release_checks+=(", 1)[0]
+    )
+    targets = re.findall(r"targets\+=\(([^)]*)\)", ladder)
+    assert any(
+        f"{operation}-coordinator-test" in shlex.split(group) for group in targets
+    )
+
+
+@pytest.mark.parametrize("stage, status", [("release-components", 0), ("release", 43)])
+def test_release_components_only_exit_after_matching_verified_install(
+    tmp_path, stage, status
+):
+    """Run the actual stage dispatcher with synthetic tools in a disposable tree."""
+    script = Path(__file__).with_name("ci") / "zig-statement-ladder.sh"
+    driver = tmp_path / "scripts/ci" / script.name
+    builder = tmp_path / "zig/tools/run_bounded_zig_build.py"
+    checker = tmp_path / "scripts/recovery/zig_evidence.py"
+    for path in (driver, builder, checker):
+        path.parent.mkdir(parents=True)
+    driver.write_bytes(script.read_bytes())
+    builder.write_text("""
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+assert "-Dstrip=true" in args and "-Dlocal-inference=false" in args and "-j1" in args
+if "antfly" in args:
+    assert "-Dstatement-test-faults=true" in args
+    binary = Path(args[args.index("--prefix") + 1]) / "bin/antfly"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"ladder fixture")
+    binary.chmod(0o700)
+print(" ".join(args))
+""")
+    checker.write_text("""
+import sys
+from pathlib import Path
+
+log = Path(sys.argv[1])
+names = sys.stdin.read().splitlines()
+assert names
+if log.name == "component.log":
+    assert "antfly-statement-proof-scale-test" in log.read_text()
+    assert "lib-raft-test" in log.read_text()
+    assert "antfly-cmd-test" in log.read_text()
+    assert len(names) > 400
+log.with_suffix(".checked").touch()
+""")
+    # The full release must continue into the first separate sources check.
+    sources = tmp_path / "scripts/ci/check_source_native.py"
+    sources.write_text("raise SystemExit(43)\n")
+    result = subprocess.run(
+        ["bash", str(driver), stage],
+        env={
+            "PATH": os.environ["PATH"],
+            "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES": "1",
+            "ANTFLY_TEST_PYTHON": sys.executable,
+        },
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == status, result.stderr[-1000:]
+    (reports,) = (tmp_path / "zig/.zig-cache").glob("statement-ladder.*")
+    assert {path.stem for path in reports.glob("*.checked")} == {
+        "cli",
+        "component",
+        "recovery",
+    }
+    assert (reports / "install/bin/antfly").read_bytes() == b"ladder fixture"
+    digest = hashlib.sha256(b"ladder fixture").hexdigest()
+    assert (reports / "component.log").read_text().splitlines()[-1] == (
+        "antfly-encryption-release candidate_sha256=" + digest
+    )
+    assert ("Packaged drills still required" in result.stdout) == (
+        stage == "release-components"
+    )
+
+
 def test_release_requires_named_engine_results_in_the_statement_ladder():
     # Compare the arguments that must pass, not incidental mentions in help,
     # filters or a separate build. A selected executable can still skip a case.
@@ -190,6 +291,7 @@ def test_release_requires_embedded_restore_and_graph_admission_results():
         "capi native close",
         "capi resolver replacement public wait",
         "bounded Lite retirement admission",
+        "capi maintenance capacity",
     ):
         assert f'-Dtest-filter="{selector}"' in command
 
@@ -238,6 +340,10 @@ def test_release_requires_pinned_envelopes_and_borrowed_sql_owners():
     checks = _engine_results()
     for target, name in (
         (
+            "source-value-identity-test",
+            "document mutation revision directory admission resumes atomic pages and fences released writers",
+        ),
+        (
             "lite-protected-rows-test",
             "managed directory key enrollment reopens after crash and rotates only the envelope",
         ),
@@ -284,6 +390,7 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
     workflow = (root / ".github/workflows/zig-tests.yml").read_text()
     for owner in (
         "admission-api-test",
+        "source-value-identity-test",
         "antfly-agent-generation-test",
         "antfly-retrieval-test",
     ):
@@ -300,6 +407,10 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
     embedding = "semantic query planning reuses equivalent embeddings across tables and isolates principals"
     generation = (
         "httpx agent generation queue releases revoked sources before dispatch",
+        "httpx agent generation routes planning and background jobs through the configured inference endpoint",
+        "httpx agent generation explicit endpoints do not inherit node credentials",
+        "httpx agent generation enforces remote deadlines and cancellation for foreground and background calls",
+        "httpx agent generation binds passage delivery to foreground job and A2A read grants",
         "httpx agent generation queue returns permits on timeout cancellation and shutdown",
         "httpx agent generation never offers replay after a previous model submission",
         "httpx agent generation requires readmission after a producer changes",
@@ -318,6 +429,10 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
         "retrieval agent revocation while a sink blocks stops further events",
         "retrieval agent revocation stops remote query, tree and web tools before handoff",
         "retrieval agent revocation takes precedence over failed model and owner calls",
+        "pipeline memory module projects only the selected field and verifies the original span",
+        "research agent memory module registers only supported hits and marks gaps",
+        "retrieval agent revocation between memory answer and citations preserves SSE parity",
+        "retrieval agent revocation and cancellation supersede passage provider errors",
         "research agent request cancellation supersedes queued provider refusal",
         "retrieval agent sse distinguishes unsent overload from generator transport failures",
         "research agent revocation stops report generation on first pass and model fallback",
@@ -335,6 +450,9 @@ def test_release_requires_isolated_embeddings_provider_revocation_and_close_budg
     for name in providers:
         assert name in migration.AUTHORIZATION_TESTS
         assert name.startswith(prefixes), name
+    for selection in ("pipeline memory module", "research agent memory module"):
+        assert selection in prefixes
+        assert f"-Dtest-filter='{selection}'" in workflow
     assert set(generation) <= set(migration.AUTHORIZATION_TESTS)
     analyzer = (
         "storage.db snapshot admission cancels ranked and parent analyzer waits before releasing the writer",
@@ -384,6 +502,7 @@ def test_release_requires_replica_retry_evidence_from_each_owner():
         "antfly-api-ranked-cohort-test",
         "antfly-catalog-contract-test",
         "antfly-data-runtime-test",
+        "antfly-api-table-read-test",
         "antfly-api-transactions-test",
         "source-admission-test",
         "common-http-retained-io-test",
@@ -401,15 +520,22 @@ def test_release_requires_replica_retry_evidence_from_each_owner():
     ):
         assert f'"{selector}"' in runtime
         assert f'-Dtest-filter="{selector}"' in ladder
-    assert len(set(migration.REPLICA_RETRY_TESTS)) == 22
-    assert set(migration.REPLICA_RETRY_TESTS).isdisjoint(migration.AUTHORIZATION_TESTS)
+    required = set(migration.REPLICA_RETRY_TESTS)
+    # A cold fence can retain a refusal through the last RPC. Transaction
+    # preparation can retry only the read under the original routing view.
+    assert {
+        "retained read client search cohort preserves a cold fence refusal only on internal admission expiry",
+        "distributed txn preparation retries a recovering owner only inside the original read budget",
+    } <= required
+    assert len(required) == 24
+    assert required.isdisjoint(migration.AUTHORIZATION_TESTS)
+    complete = "".join(checks.values()) + "Build Summary: 1/1 steps succeeded\n"
     for name in migration.REPLICA_RETRY_TESTS:
         assert name in migration.STORAGE_TESTS
-        incomplete = "".join(row for key, row in checks.items() if key != name)
-        with pytest.raises(ValueError, match=name):
-            gate.engine_checks(
-                (incomplete + "Build Summary: 1/1 steps succeeded\n").splitlines()
-            )
+        for replacement in ("", checks[name].replace("OK", "SKIP")):
+            invalid = complete.replace(checks[name], replacement)
+            with pytest.raises(ValueError, match=name):
+                gate.engine_checks(invalid.splitlines())
 
 
 @pytest.mark.parametrize("name", migration.BACKUP_ADMISSION_TESTS)
@@ -1112,6 +1238,23 @@ def test_cold_standby_requires_both_fences_and_both_live_root_inventories(node):
 
 
 @pytest.mark.parametrize("node", STANDBY)
+@pytest.mark.parametrize("field", ["checkpoint_sha256", "topology_sha256"])
+def test_cold_standby_reproduces_the_captured_metadata_and_topology(node, field):
+    report = migration_evidence(node)
+    facts = report["observations"]
+    # A worker reporting another plausible digest cannot discharge this seed.
+    facts["post_recovery"][field] = "ab" * 32
+    with pytest.raises(ValueError, match="post_recovery"):
+        migration.validate(node, report)
+    # Matching reports still cannot substitute a ciphertext digest for either.
+    facts["checkpoints"][field] = facts["post_recovery"][field] = facts["archives"][
+        "sha256"
+    ]
+    with pytest.raises(ValueError, match="standby seed"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", STANDBY)
 def test_standby_page_token_does_not_prove_the_resumed_rows(node):
     report = migration_evidence(node)
     facts = report["observations"]
@@ -1208,7 +1351,7 @@ def test_release_admits_only_bound_nonoverlapping_drills(
 
     def focused(candidate, focus):
         result = run(candidate, focus)
-        if focus == gate.local.QUEPAXA_DERIVED_FOCUS and change == "late-finish":
+        if focus == gate._DRILLS[-1][1] and change == "late-finish":
             result["finished_at"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
         completed[focus] = datetime.fromisoformat(result["finished_at"])
         return result
@@ -1465,6 +1608,7 @@ def test_checkpoint_replays_verified_drills_before_dispatching_suffix(
     assert seen == [name for name, _, _ in gate._DRILLS]
     assert issued == [focus for _, focus, _ in gate._DRILLS[count:]]
     assert report["started_at"] == checkpoint["started_at"]
+    assert report["fixtures_sha256"] == gate.fixture_digest()
     assert all(report[name] == saved for name, saved in checkpoint["reports"].items())
     assert hashlib.sha256(last.read_bytes()).hexdigest() == options["resume_sha256"]
     assert len(list(last.parent.iterdir())) == len(gate._DRILLS) - 1
@@ -1723,6 +1867,15 @@ def test_directory_sync_stop_never_announces_uncertain_progress(
 @pytest.mark.parametrize(
     "extra",
     [
+        ["--enrollment-driver", "archive"],
+        [
+            "--checkpoint-dir",
+            "private",
+            "--max-age-seconds",
+            "5",
+            "--enrollment-driver",
+            "archive",
+        ],
         ["--resume-sha256", "a" * 64],
         ["--checkpoint-dir", "private"],
         ["--checkpoint-dir", "private", "--max-age-seconds", "0"],
@@ -1825,6 +1978,203 @@ def test_release_requires_native_candidate_before_dispatch_and_audit(
         gate.audit(binary, log, path, _save_report(path, report), 3600)
 
 
+def _storage_suite(path, report):
+    # Feed the reports in the opposite order from the full release run.
+    receipts = []
+    for name in ("volume_replacement", "local_storage"):
+        saved = path.with_name(name + ".json")
+        receipts.append((saved, _save_report(saved, report[name])))
+    return dict(
+        receipts=receipts,
+        binary_sha256=report["sha256"]["antfly"],
+        max_age_seconds=3600,
+    )
+
+
+def test_local_storage_suite_replays_without_executables(release, capsys, monkeypatch):
+    binary, log, path, report = release
+    inputs = _storage_suite(path, report)
+    binary.unlink()
+    log.unlink()
+    monkeypatch.setenv("PATH", "")
+    args = ["--binary-sha256", inputs["binary_sha256"], "--max-age-seconds", "3600"]
+    for source, digest in inputs["receipts"]:
+        args.extend(["--receipt", str(source), digest])
+    storage_qualification.main(args)
+    result = json.loads(capsys.readouterr().out)
+    assert result["scope"] == "local-loopback/storage-recovery-suite"
+    assert result["status"] == "consistent"
+    assert result["sha256"] == {"antfly": inputs["binary_sha256"]}
+    assert result["drills"] == {
+        gate.local.LOCAL_VOLUME_FOCUS: {
+            "cases": 1,
+            "report_sha256": inputs["receipts"][0][1],
+        },
+        gate.local.LOCAL_STORAGE_FOCUS: {
+            "cases": 3,
+            "report_sha256": inputs["receipts"][1][1],
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "fault", ["duplicate", "pin", "stale", "candidate", "partial", "future", "swapped"]
+)
+def test_local_storage_suite_rejects_incomplete_or_replaced_evidence(
+    release, monkeypatch, fault
+):
+    _, _, path, report = release
+    ordinary = report["local_storage"]
+    if fault == "partial":
+        ordinary["selection"] = ordinary["passed"]
+    elif fault == "stale":
+        ordinary["started_at"] = "2000-01-01T00:00:00+00:00"
+    elif fault == "future":
+        ordinary["finished_at"] = "2100-01-01T00:00:00+00:00"
+    inputs = _storage_suite(path, report)
+    receipts = inputs["receipts"]
+    if fault == "duplicate":
+        receipts[1] = receipts[0]
+    elif fault == "pin":
+        receipts[0] = (receipts[0][0], receipts[1][1])
+    elif fault == "candidate":
+        inputs["binary_sha256"] = "ac" * 32
+    elif fault == "swapped":
+        check = gate.drill_report.current_generations
+
+        def replace(*args, **kwargs):
+            previous = receipts[0][0]
+            path.write_bytes(previous.read_bytes())
+            path.replace(previous)
+            return check(*args, **kwargs)
+
+        monkeypatch.setattr(gate.drill_report, "current_generations", replace)
+    with pytest.raises(ValueError):
+        storage_qualification.qualify_suite(**inputs)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "omitted",
+        "candidate",
+        "cold-probe",
+        "overlong-restore",
+        "unmounted",
+        "replayed-fleet",
+        "replayed-predecessor",
+        "overlap-storage",
+        "reversed-storage",
+        "restored-cut",
+    ],
+)
+def test_archived_release_rechecks_local_recovery_and_mounts(release, fault):
+    from test_local_receipts import fleet_report
+
+    binary, log, path, report = release
+    ordinary = report["local_storage"]["local_storage_recovery"]
+    physical = report["volume_replacement"]
+    volumes = physical["local_storage_recovery"]
+    cases = {case: name for name, case in gate.local.LOCAL_STORAGE_CASES.items()}
+    assert set(ordinary) == {cases["lite"], cases["catalog"], cases["data"]}
+    assert set(volumes) == {cases["volumes"]}
+    if fault == "omitted":
+        del ordinary[cases["catalog"]]
+    elif fault == "candidate":
+        ordinary[cases["lite"]]["binary_sha256"] = "a" * 64
+    elif fault == "cold-probe":
+        del ordinary[cases["lite"]]["lite"]["lite_restore"]["lite_probe_sha256"]
+    elif fault == "overlong-restore":
+        ordinary[cases["lite"]]["lite"]["rekey_to_verified_restore_seconds"] = 9000
+    elif fault == "unmounted":
+        del physical["volume_recovery"]
+    elif fault in ("overlap-storage", "reversed-storage"):
+        start = datetime.fromisoformat(report["local_storage"]["finished_at"])
+        if fault == "overlap-storage":
+            physical["started_at"] = (start - timedelta(microseconds=1)).isoformat()
+        else:
+            finish = datetime.fromisoformat(report["local_storage"]["started_at"])
+            physical["started_at"] = (finish - timedelta(seconds=2)).isoformat()
+            physical["finished_at"] = (finish - timedelta(seconds=1)).isoformat()
+    elif fault == "replayed-predecessor":
+        from test_local_receipts import replace_first_predecessor
+
+        donor = volumes[cases["volumes"]]["rotation_restarts"][0]
+        prior = next(iter(donor["progress"]["predecessors"].values()))
+        replace_first_predecessor(ordinary[cases["data"]], prior["key"]["sha256"])
+    elif fault == "replayed-fleet":
+        # Both reports pass individually, but the data rotation in the
+        # second report was already credited to the first drill.
+        ordinary[cases["data"]] = fleet_report(
+            "data", binary=report["sha256"]["antfly"], seed=3
+        )
+    else:
+        restored = volumes[cases["volumes"]]
+        restored["post_restore_checkpoints"] = restored["restored_checkpoints"]
+    reason = None
+    if fault.startswith("replayed-"):
+        reason = "reused local recovery"
+    elif fault.endswith("-storage"):
+        reason = "out of order release drill"
+    with pytest.raises(ValueError, match=reason):
+        gate.audit(binary, log, path, _save_report(path, report), 3600)
+    with pytest.raises(ValueError, match=reason):
+        storage_qualification.qualify_suite(**_storage_suite(path, report))
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["0" * 64, hashlib.sha256(b"").hexdigest(), hashlib.sha256(b"[]").hexdigest()],
+)
+def test_release_rejects_empty_voter_images(release, invalid):
+    binary, log, path, report = release
+    cases = report["voter_grants"]["voter_read_grants"]
+    row = next(iter(cases.values()))
+    row["modes"]["relational"]["after_sha256"] = invalid
+    with pytest.raises(ValueError):
+        gate.audit(binary, log, path, _save_report(path, report), 3600)
+
+
+@pytest.mark.parametrize(
+    "focus,key",
+    [("managed_grants", "managed_sql_grants"), ("voter_grants", "voter_read_grants")],
+)
+@pytest.mark.parametrize(
+    "change", ["omitted", "partial", "remount", "altered", "replayed"]
+)
+def test_release_rechecks_retained_grants_offline(release, focus, key, change):
+    binary, log, path, report = release
+    drill = report[focus]
+    rows = drill[key]
+    if change == "omitted":
+        del report[focus]
+    elif change == "partial":
+        rows.popitem()
+    elif change == "remount":
+        drill["volume_recovery"]["verified_remounts"] = 1
+    elif focus == "voter_grants":
+        first, second = (row["modes"] for row in rows.values())
+        if change == "altered":
+            first["document"], first["relational"] = (
+                first["relational"],
+                first["document"],
+            )
+        else:
+            first["document"]["before_sha256"] = second["document"]["before_sha256"]
+    else:
+        item = next(
+            v
+            for case, v in rows.items()
+            if case.endswith(gate.local.MANAGED_RANGE_CASE)
+        )
+        if change == "altered":
+            item["checks"].remove("two-source-except-grants")
+        else:
+            item["checks"] = next(v["checks"] for v in rows.values() if v is not item)
+    with pytest.raises(ValueError):
+        gate.audit(binary, log, path, _save_report(path, report), 3600)
+
+
 @pytest.mark.parametrize("name", [name for name, _, _ in gate._DRILLS])
 def test_release_audit_rejects_unknown_evidence_in_every_drill(release, name):
     binary, log, path, report = release
@@ -1845,6 +2195,226 @@ def test_audit_accepts_an_archived_non_executable_candidate(release, monkeypatch
     assert gate.audit(archived, log, path, digest, 3600)["status"] == "consistent"
 
 
+def _audit_args(binary, log, path, digest):
+    return [
+        "encryption_release",
+        "--binary",
+        str(binary),
+        "--component-log",
+        str(log),
+        "--audit-report",
+        str(path),
+        "--report-sha256",
+        digest,
+        "--max-age-seconds",
+        "3600",
+    ]
+
+
+def test_release_package_includes_only_reachable_script_test_helpers():
+    # Check the checkout here, not on a rehearsal host with a reduced bundle.
+    # Walk local imports inside functions too, and follow cycles only once.
+    scripts = Path(gate.__file__).resolve().parents[1]
+    candidates = {
+        ".".join(path.relative_to(scripts).with_suffix("").parts): path
+        for path in (*scripts.glob("test_*.py"), *(scripts / "fixtures").rglob("*.py"))
+    }
+    sources = gate._drill_sources()
+    bundled = {
+        path
+        for name, path in sources.items()
+        if name.startswith(("scripts/test_", "scripts/fixtures/"))
+    }
+    pending = [p for p in sources.values() if p.suffix == ".py" and p not in bundled]
+    required = set()
+    while pending:
+        path = pending.pop()
+        source = path.read_text()
+        # Most E2E modules are large and only import their local siblings.
+        if "fixtures" not in source and candidates.keys().isdisjoint(
+            re.findall(r"\btest_\w+", source)
+        ):
+            continue
+        for node in ast.walk(ast.parse(source, filename=str(path))):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                names = [module, *(f"{module}.{alias.name}" for alias in node.names)]
+            else:
+                continue
+            for name in names:
+                helper = candidates.get(name.removeprefix("scripts."))
+                if helper is None or helper in required:
+                    continue
+                relative = helper.relative_to(scripts)
+                assert not (gate.local.E2E / relative).exists(), relative
+                required.add(helper)
+                pending.append(helper)
+    assert bundled == required
+
+
+def test_isolated_fixture_digest_requires_script_test_helpers(tmp_path, monkeypatch):
+    # A missing helper must fail pinning even if it never appeared in iterdir.
+    helpers = {
+        name: path.read_bytes()
+        for name, path in gate._drill_sources().items()
+        if name.startswith(("scripts/test_", "scripts/fixtures/"))
+    }
+    assert "scripts/test_verify_gcs_native_copies.py" in helpers
+    assert "scripts/fixtures/quepaxa_catalog.py" in helpers
+    recovery = tmp_path / "scripts/recovery"
+    recovery.mkdir(parents=True)
+    monkeypatch.setattr(gate, "__file__", str(recovery / "encryption_release.py"))
+    monkeypatch.setattr(gate.local, "E2E", recovery)
+    monkeypatch.setattr(gate.rolling, "BENCH", recovery)
+    monkeypatch.setattr(gate.local, "released_proof_sources", lambda: {})
+    for name, contents in helpers.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(contents)
+    (tmp_path / "scripts/test_unrelated.py").write_text("unrelated")
+    (tmp_path / "scripts/fixtures/unrelated.py").write_text("unrelated")
+    expected = evidence.canonical_json_sha256(
+        {
+            name: hashlib.sha256(contents).hexdigest()
+            for name, contents in helpers.items()
+        }
+    )
+    assert gate.fixture_digest() == expected
+    for name, contents in helpers.items():
+        helper = tmp_path / name
+        helper.write_bytes(contents + b"\n# changed")
+        assert gate.fixture_digest() != expected
+        helper.unlink()
+        with pytest.raises(FileNotFoundError, match=helper.name):
+            gate.fixture_digest()
+        helper.write_bytes(contents)
+
+
+def test_fixture_digest_tracks_names_and_contents_without_local_generations(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "fixtures"
+    root.mkdir()
+    monkeypatch.setattr(gate.local, "E2E", root)
+    helper = root / "reader.py"
+    helper.write_bytes(b"original")
+    expected = evidence.canonical_json_sha256(
+        {
+            name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for name, path in gate._drill_sources().items()
+        }
+    )
+    assert gate.fixture_digest() == expected
+    # The same bytes on a second host identify the same fixture set. During
+    # one run the physical generation checks still reject this replacement.
+    replacement = root / "replacement"
+    replacement.write_bytes(helper.read_bytes())
+    replacement.replace(helper)
+    assert gate.fixture_digest() == expected
+    other = helper.rename(root / "other.py")
+    assert gate.fixture_digest() != expected
+    other.rename(helper)
+    helper.write_bytes(b"new")
+    assert gate.fixture_digest() != expected
+
+
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_fixture_pin_checked_before_first_dispatch(tmp_path, monkeypatch, checkpointed):
+    binary, log = _release_drills(tmp_path, monkeypatch)
+    root = tmp_path / "helpers"
+    root.mkdir()
+    monkeypatch.setattr(gate.local, "E2E", root)
+    pin = gate.fixture_digest()
+    (root / "helper.py").write_bytes(b"different workload")
+
+    def no_dispatch(*args, **kwargs):
+        pytest.fail("dispatched drills with unapproved inputs")
+
+    monkeypatch.setattr(gate.local, "qualify_focused", no_dispatch)
+    options = {}
+    if checkpointed:
+        progress = tmp_path / "progress"
+        progress.mkdir(mode=0o700)
+        options.update(checkpoint_dir=progress, max_age_seconds=3600)
+    with pytest.raises(ValueError, match="fixture digest"):
+        gate.qualify(binary, log, fixtures_sha256=pin, **options)
+    if checkpointed:
+        assert not list(progress.iterdir())
+
+
+def test_archived_fixture_pin_is_independent_of_current_sources(
+    release, monkeypatch, capsys
+):
+    binary, log, path, report = release
+    digest = _save_report(path, report)
+    pin = gate.fixture_digest()
+    assert report["fixtures_sha256"] == pin
+
+    def no_checkout():
+        pytest.fail("offline audit attempted to load current drill fixtures")
+
+    monkeypatch.setattr(gate, "_drill_sources", no_checkout)
+    args = _audit_args(binary, log, path, digest) + ["--fixtures-sha256", pin]
+    monkeypatch.setattr(sys, "argv", args)
+    gate.main()
+    assert json.loads(capsys.readouterr().out)["fixtures_sha256"] == pin
+    with pytest.raises(ValueError, match="fixture digest"):
+        gate.audit(binary, log, path, digest, 3600, fixtures_sha256="0" * 64)
+    for invalid in (pin.upper(), pin[:-1], None, False):
+        report["fixtures_sha256"] = invalid
+        with pytest.raises(ValueError, match="fixture digest"):
+            gate.audit(binary, log, path, _save_report(path, report), 3600)
+
+
+def test_ladder_records_the_saved_release_and_retains_the_enrollment_driver(release):
+    binary, log, path, report = release
+    archived = path.parent / "reports" / "hosted_catalog_recovery.py"
+    archived.parent.mkdir()
+    archived.write_bytes(gate.rolling.DRIVER.read_bytes())
+    pin = gate.fixture_digest()
+    expected = _save_report(path, report)
+    digest = gate.retained_report_digest(path, archived, pin)
+    assert digest == expected
+    gate.rolling.DRIVER.write_bytes(b"newer checkout")
+    result = gate.audit(
+        binary, log, path, digest, 3600, enrollment_driver=archived, fixtures_sha256=pin
+    )
+    assert result["status"] == "consistent"
+    with pytest.raises(ValueError, match="fixture digest"):
+        gate.retained_report_digest(path, archived, "0" * 64)
+    archived.write_bytes(b"wrong archived driver")
+    with pytest.raises(ValueError, match="archived enrollment driver"):
+        gate.retained_report_digest(path, archived, pin)
+    report["sha256"]["hosted_catalog_recovery"] = hashlib.sha256(
+        archived.read_bytes()
+    ).hexdigest()
+    _save_report(path, report)
+    with pytest.raises(ValueError, match="archived enrollment driver"):
+        gate.retained_report_digest(path, archived, pin)
+
+
+def test_audit_uses_the_archived_driver_only_as_data(release, monkeypatch, capsys):
+    binary, log, path, report = release
+    digest = _save_report(path, report)
+    archived = gate.rolling.DRIVER.rename(path.with_name("archived-driver"))
+    archived.chmod(0o400)
+    # A newer checkout has a different driver. Only the archived copy
+    # matches the report and its nested rolling enrollment receipt.
+    gate.rolling.DRIVER.write_bytes(b"updated driver")
+    with pytest.raises(ValueError, match="inconsistent release inputs"):
+        gate.audit(binary, log, path, digest, 3600)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        _audit_args(binary, log, path, digest) + ["--enrollment-driver", str(archived)],
+    )
+    gate.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "consistent"
+    assert result["sha256"] == report["sha256"]
+
+
 def test_release_audit_reconciles_report_and_all_inputs_without_dispatch(
     release, monkeypatch, capsys
 ):
@@ -1863,28 +2433,13 @@ def test_release_audit_reconciles_report_and_all_inputs_without_dispatch(
             ).hexdigest(),
         },
         "report_sha256": digest,
+        "fixtures_sha256": gate.fixture_digest(),
         "passed": report["passed"],
         "engine_checks": report["engine_checks"],
         "activation_scale": report["activation_scale"],
     }
     assert gate.audit(binary, log, path, digest, 3600) == expected
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "encryption_release",
-            "--binary",
-            str(binary),
-            "--component-log",
-            str(log),
-            "--audit-report",
-            str(path),
-            "--report-sha256",
-            digest,
-            "--max-age-seconds",
-            "3600",
-        ],
-    )
+    monkeypatch.setattr(sys, "argv", _audit_args(binary, log, path, digest))
     gate.main()
     assert json.loads(capsys.readouterr().out) == expected
     invalid = [sys.argv[:-1] + [age] for age in ("0", "-1")]
@@ -1899,11 +2454,14 @@ def test_release_audit_reconciles_report_and_all_inputs_without_dispatch(
         assert "audit requires" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("artifact", ["binary", "components", "driver", "report"])
+@pytest.mark.parametrize(
+    "artifact", ["binary", "components", "driver", "archive", "report"]
+)
 def test_release_audit_requires_matching_independent_pins(release, artifact):
     binary, log, path, report = release
     digest = _save_report(path, report)
     error = "inconsistent release inputs"
+    options = {}
     if artifact == "report":
         path.write_bytes(path.read_bytes() + b"\n")
         error = "approved digest"
@@ -1911,6 +2469,10 @@ def test_release_audit_requires_matching_independent_pins(release, artifact):
         binary.write_bytes(b"other candidate")
     elif artifact == "driver":
         gate.rolling.DRIVER.write_bytes(b"other enrollment driver")
+    elif artifact == "archive":
+        archived = path.with_name("archived-driver")
+        archived.write_bytes(b"other enrollment driver")
+        options["enrollment_driver"] = archived
     else:
         # Same engine outcome, different physical log.
         log.write_text(log.read_text().replace("shutting down", "terminating"))
@@ -1918,10 +2480,12 @@ def test_release_audit_requires_matching_independent_pins(release, artifact):
             name: report[name] for name in ("engine_checks", "activation_scale")
         }
     with pytest.raises(ValueError, match=error):
-        gate.audit(binary, log, path, digest, 3600)
+        gate.audit(binary, log, path, digest, 3600, **options)
 
 
-@pytest.mark.parametrize("artifact", ["binary", "components", "driver", "report"])
+@pytest.mark.parametrize(
+    "artifact", ["binary", "components", "driver", "archive", "report"]
+)
 def test_release_audit_rechecks_identical_byte_replacements(
     release, monkeypatch, artifact
 ):
@@ -1931,8 +2495,13 @@ def test_release_audit_rechecks_identical_byte_replacements(
         "binary": binary,
         "components": log,
         "driver": gate.rolling.DRIVER,
+        "archive": path.with_name("archived-driver"),
         "report": path,
     }[artifact]
+    options = {}
+    if artifact == "archive":
+        target.write_bytes(gate.rolling.DRIVER.read_bytes())
+        options["enrollment_driver"] = target
     review = gate._review
 
     def replaced(*args):
@@ -1944,7 +2513,27 @@ def test_release_audit_rechecks_identical_byte_replacements(
 
     monkeypatch.setattr(gate, "_review", replaced)
     with pytest.raises(ValueError, match="inputs changed during verification"):
-        gate.audit(binary, log, path, digest, 3600)
+        gate.audit(binary, log, path, digest, 3600, **options)
+
+
+def test_release_audit_rechecks_the_archived_driver_mount(release, monkeypatch):
+    binary, log, path, report = release
+    digest = _save_report(path, report)
+    archive = path.with_name("mounted-driver")
+    archive.symlink_to(gate.rolling.DRIVER)
+    replacement = path.with_name("other-driver")
+    replacement.write_bytes(gate.rolling.DRIVER.read_bytes())
+    review = gate._review
+
+    def redirected(*args):
+        result = review(*args)
+        archive.unlink()
+        archive.symlink_to(replacement)
+        return result
+
+    monkeypatch.setattr(gate, "_review", redirected)
+    with pytest.raises(ValueError, match="inputs changed during verification"):
+        gate.audit(binary, log, path, digest, 3600, enrollment_driver=archive)
 
 
 @pytest.mark.parametrize(
@@ -2103,7 +2692,7 @@ def test_release_audit_requires_backend_bound_derived_grants(
     elif change == "binary":
         drill["sha256"]["antfly"] = report["sha256"]["components"]
     elif change == "overlap":
-        prior = "catalog_rotation" if backend == "raft" else "raft_derived_grants"
+        prior = "managed_grants" if backend == "raft" else "raft_derived_grants"
         finish = datetime.fromisoformat(report[prior]["finished_at"])
         drill["started_at"] = (finish - timedelta(microseconds=1)).isoformat()
     elif change == "missing-storage":
@@ -2135,4 +2724,27 @@ def test_release_audit_requires_backend_bound_derived_grants(
         steps["default-text-revoked"][-1] = 403.0
     digest = _save_report(path, report)
     with pytest.raises(ValueError, match=reason):
+        gate.audit(binary, log, path, digest, 3600)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "step, codes",
+    [
+        ("passage-task-hidden", [200]),
+        ("passage-task-generation", [0, 0, 0]),
+        ("passage-task-generation", [0, 1, 1]),
+        ("passage-task-generation", [False, True, False]),
+    ],
+)
+def test_release_audit_rechecks_durable_passage_results(release, backend, step, codes):
+    binary, log, path, report = release
+    case = (
+        "test_context_sources_auth.py::"
+        f"test_passage_generation_rechecks_source_grant[encrypted-{backend}]"
+    )
+    drill = report[f"{backend}_derived_grants"]
+    drill["query_revocation"][case][step] = codes
+    digest = _save_report(path, report)
+    with pytest.raises(ValueError, match="invalid packaged revocation outcome"):
         gate.audit(binary, log, path, digest, 3600)

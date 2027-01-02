@@ -2587,7 +2587,8 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
     )
     grants = {**fields, "read_role": roles[0], "write_role": roles[1], "decrypt_role": roles[2]}
     mode = "protected_relational" if relational else "protected_document"
-    options = dict(database="main", issuer="hospital", auth_revision=7, catalog_epoch=4)
+    revision, catalog_epoch = 7, 4
+    options = dict(database="main", issuer="hospital", auth_revision=revision, catalog_epoch=catalog_epoch)
     if file_cipher is not None:
         options["file_cipher"] = file_cipher
     path = tmp_path / "main"
@@ -2614,7 +2615,6 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
     sql = "SELECT r._id, r.notes, octet_length(r.notes) FROM reports r WHERE r._id='1' AND r.visits=$1"
     explain = "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) " + sql
     hit = [["1", r"\x" + b"private\x00\x01".hex(), "9"]]
-    revision = options["auth_revision"]
 
     def token(access, grants):
         return _proof(secret, policy, grants, access, relational=relational, auth_revision=revision)
@@ -2895,7 +2895,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
             before = token("read", read_roles)
             assert table.select(before, sql, [1], decrypt=True)["rows"] == hit
             revision += 1
-            db.set_protected_table_revisions(revision, options["catalog_epoch"])
+            db.set_protected_table_revisions(revision, catalog_epoch)
             for statement in (sql, explain):
                 for visits in (1, 0):
                     with pytest.raises(af.errors.InvalidArgumentError, match="Forbidden"):

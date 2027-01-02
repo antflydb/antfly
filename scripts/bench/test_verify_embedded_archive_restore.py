@@ -16,6 +16,7 @@
 
 """Offline receipt checks without a native library, database or archive."""
 
+import copy
 import hashlib
 import json
 import sys
@@ -29,6 +30,9 @@ from test_embedded_archive_restore import mixed_reader, profile
 
 LIBRARY = "a" * 64
 ARCHIVE = "b" * 64
+PRIMARY_FIXTURE = hashlib.sha256(
+    b'{"rows": 5, "value_bytes": 8, "without_text": true}'
+).hexdigest()
 
 
 def reports(*, indexed=False):
@@ -149,8 +153,12 @@ def test_audit_only_needs_reports_and_three_pins(tmp_path, monkeypatch, capsys):
     assert "review_checks" not in summary
     command.extend(
         [
+            "--expected-fixture-sha256",
+            PRIMARY_FIXTURE,
             "--min-archive-bytes",
             "200",
+            "--max-export-rss-bytes",
+            "33",
             "--max-peak-rss-bytes",
             "12",
             "--max-verification-rss-bytes",
@@ -162,15 +170,58 @@ def test_audit_only_needs_reports_and_three_pins(tmp_path, monkeypatch, capsys):
     audit.main()
     checks = json.loads(capsys.readouterr().out)["review_checks"]
     assert checks["archive_size_check"]["min_archive_bytes"] == 200
+    assert checks["export_memory_check"] == {
+        "limit_bytes": 33,
+        "max_peak_rss_bytes": 33,
+        "passed": True,
+    }
     assert checks["memory_check"]["max_peak_rss_bytes"] == 12
     assert checks["verification_memory_check"]["max_peak_rss_bytes"] == 20
     assert checks["cold_reopen_memory_check"]["max_peak_rss_bytes"] == 10
+
+
+def test_expected_fixture_rejects_a_different_valid_workload(
+    tmp_path, monkeypatch, capsys
+):
+    pair = reports(indexed=True)
+    args = save(tmp_path, pair)
+    assert audit.verify(**args)["fixture_sha256"] != PRIMARY_FIXTURE
+    command = [
+        "verify_embedded_archive_restore.py",
+        "--expected-fixture-sha256",
+        PRIMARY_FIXTURE,
+    ]
+    for name, value in args.items():
+        command.extend(["--" + name.replace("_", "-"), str(value)])
+    monkeypatch.setattr(sys, "argv", command)
+    with pytest.raises(SystemExit) as exc:
+        audit.main()
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "differs from expected fixture digest" in captured.err
+
+    # Even matching labels in two freshly pinned reports cannot substitute
+    # for the workload reconstructed from the actual settings.
+    for report in pair.values():
+        report["fixture_sha256"] = PRIMARY_FIXTURE
+    with pytest.raises(ValueError, match="inconsistent fixture digest"):
+        audit.verify(**save(tmp_path, pair), expected_fixture_sha256=PRIMARY_FIXTURE)
+
+
+@pytest.mark.parametrize(
+    "pin", [False, "", "a" * 63, "A" * 64, "0" * 64, hashlib.sha256(b"").hexdigest()]
+)
+def test_expected_fixture_rejects_invalid_pins(tmp_path, pin):
+    with pytest.raises(ValueError, match="invalid expected fixture digest"):
+        audit.verify(**save(tmp_path, reports()), expected_fixture_sha256=pin)
 
 
 @pytest.mark.parametrize(
     ("option", "value", "check"),
     [
         ("min_archive_bytes", 201, "archive_size_check"),
+        ("max_export_rss_bytes", 32, "export_memory_check"),
         ("max_peak_rss_bytes", 11, "memory_check"),
         ("max_verification_rss_bytes", 19, "verification_memory_check"),
         ("max_cold_reopen_rss_bytes", 9, "cold_reopen_memory_check"),
@@ -188,6 +239,21 @@ def test_independent_limits_apply_to_samples_after_verifying_producer(
 def test_review_requires_positive_byte_counts(tmp_path, limit):
     with pytest.raises(ValueError, match="positive integer"):
         audit.verify(**save(tmp_path, reports()), min_archive_bytes=limit)
+    with pytest.raises(ValueError, match="positive integer"):
+        audit.verify(**save(tmp_path, reports()), max_export_rss_bytes=limit)
+
+
+def test_isolated_export_limit_recomputed_even_without_an_independent_bound(tmp_path):
+    pair = reports()
+    source = pair["prepare"]
+    source["export_memory_check"] = bench.export_memory_check(source, 33)
+    assert audit.verify(**save(tmp_path, pair))["status"] == "consistent"
+    source["peak_rss_bytes"] += 1
+    with pytest.raises(ValueError, match="export_memory_check"):
+        audit.verify(**save(tmp_path, pair))
+    source["export_memory_check"] = bench.export_memory_check(source, 33)
+    with pytest.raises(ValueError, match="failed export_memory_check"):
+        audit.verify(**save(tmp_path, pair), max_export_rss_bytes=1000)
 
 
 def test_strict_producer_failure_survives_looser_review(tmp_path):
@@ -257,19 +323,175 @@ def test_review_cannot_bound_merge_memory_without_completed_work(tmp_path):
         audit.verify(**save(tmp_path, reports()), max_merge_task_bytes=1000)
 
 
-def test_optional_merge_limit_recomputed_from_samples(tmp_path):
-    pair = reports(indexed=True)
+def profiled_reports(*, indexed=True):
+    pair = reports(indexed=indexed)
+    counters = " ".join(f"{name}=5 {name}_peak=10" for name in bench.RESERVATIONS)
+    trace = (
+        profile()
+        .replace("open_generation ", "open_generation low_memory=0 ")
+        .replace("activate_image ", f"activate_image {counters} ")
+        .replace(
+            "runUntilIdle ",
+            f"runUntilIdle {counters} completed_merges=1 failed_merges=0 pending_segments=0 "
+            "skipped_stale_merges=1 deferred_for_pressure=2 merge_input_bytes=200 "
+            "merge_output_bytes=180 merge_peak_task_alloc_bytes=9 ",
+        )
+    )
+    pair["restore"]["restore_phases"] = bench.parse_profile(trace)
+    return pair
+
+
+def test_saved_profile_requires_import_peak_to_cover_native_publication(tmp_path):
+    pair = profiled_reports()
     report = pair["restore"]
-    for sample in report["restore_phases"]:
-        if sample["phase"] == "runUntilIdle":
-            sample.update(
-                completed_merges=1,
-                failed_merges=0,
-                pending_segments=0,
-                merge_input_bytes=200,
-                merge_output_bytes=180,
-                merge_peak_task_alloc_bytes=9,
+    phases = report["restore_phases"]
+    phases[-1]["peak_rss_bytes"] = report["peak_through_import_bytes"]
+    report.update(bench.profile_metrics(phases))
+    result = audit.verify(**save(tmp_path, pair), require_native_resources=True)
+    assert result["status"] == "consistent"
+
+    # Keep the close peak, all derived profile metrics and both report
+    # digests consistent so only the import boundary can reject this sample.
+    phases[-1]["peak_rss_bytes"] += 1
+    report.update(bench.profile_metrics(phases))
+    with pytest.raises(ValueError, match="peak_through_import_bytes"):
+        audit.verify(**save(tmp_path, pair), require_native_resources=True)
+
+
+def test_current_native_resources_cover_each_open_and_all_manager_peaks(
+    tmp_path, monkeypatch, capsys
+):
+    pair = profiled_reports()
+    report = pair["restore"]
+    phases = report["restore_phases"]
+    phases[2]["low_memory"] = True
+    phases[4]["reservations"]["reserved"]["peak_bytes"] = 23
+    phases[6]["reservations"]["reserved"]["peak_bytes"] = 19
+    # The maximum can be outside the required activation and drain samples.
+    phases.insert(5, {**copy.deepcopy(phases[3]), "phase": "sync"})
+    phases[5]["reservations"]["reserved"]["peak_bytes"] = 27
+    report.update(bench.profile_metrics(phases))
+    args = save(tmp_path, pair)
+    assert "native_resources" not in audit.verify(**args)
+    command = ["verify_embedded_archive_restore.py", "--require-native-resources"]
+    for name, value in args.items():
+        command.extend(["--" + name.replace("_", "-"), str(value)])
+    monkeypatch.setattr(sys, "argv", command)
+    audit.main()
+    assert json.loads(capsys.readouterr().out)["native_resources"] == {
+        "peak_reserved_bytes": 27,
+        "drain_count": 2,
+        "published_table_count": 1,
+        "allocator_low_memory_by_open": [True, False],
+    }
+
+
+def test_current_profile_accepts_two_tables_without_merges_in_one_open(tmp_path):
+    pair = profiled_reports(indexed=False)
+    report = pair["restore"]
+    phases = report["restore_phases"]
+    del phases[5]  # one generation open, two activation and drain pairs
+    for phase in phases:
+        if phase["phase"] == "runUntilIdle":
+            phase.update(
+                dict.fromkeys(bench.MERGE_COUNTERS + bench.MERGE_SCHEDULING, 0)
             )
+    report.update(bench.profile_metrics(phases))
+    result = audit.verify(**save(tmp_path, pair), require_native_resources=True)
+    assert result["native_resources"] == {
+        "peak_reserved_bytes": 10,
+        "drain_count": 2,
+        "published_table_count": 2,
+        "allocator_low_memory_by_open": [False],
+    }
+
+
+@pytest.mark.parametrize("cut", [3, 4])
+def test_current_profile_allows_reopen_during_activation(tmp_path, cut):
+    pair = profiled_reports()
+    report = pair["restore"]
+    phases = report["restore_phases"]
+    del phases[cut:5]
+    report.update(bench.profile_metrics(phases))
+    result = audit.verify(**save(tmp_path, pair), require_native_resources=True)
+    assert result["native_resources"]["drain_count"] == 1
+    assert result["native_resources"]["allocator_low_memory_by_open"] == [False, False]
+
+
+def test_current_profile_cannot_combine_drains_from_different_opens(tmp_path):
+    # Two open attempts with a single drain each cannot qualify two tables.
+    args = save(tmp_path, profiled_reports(indexed=False))
+    assert audit.verify(**args)["status"] == "consistent"
+    with pytest.raises(ValueError, match="incomplete table coverage"):
+        audit.verify(**args, require_native_resources=True)
+
+
+def test_current_profile_cannot_claim_extra_tables_within_one_open(tmp_path):
+    pair = profiled_reports()
+    report = pair["restore"]
+    phases = report["restore_phases"]
+    del phases[5]  # only one verified table, two activation and drain pairs
+    report.update(bench.profile_metrics(phases))
+    with pytest.raises(ValueError, match="unexpected table activation"):
+        audit.verify(**save(tmp_path, pair), require_native_resources=True)
+
+
+def test_current_profile_option_requires_a_boolean(tmp_path):
+    with pytest.raises(ValueError, match="must be a boolean"):
+        audit.verify(**save(tmp_path, reports()), require_native_resources=0)
+
+
+@pytest.mark.parametrize(
+    "index,fields,reason",
+    [
+        (2, ("low_memory",), "allocator mode"),
+        (5, ("low_memory",), "allocator mode"),
+        (3, ("reservations",), "reservations on activate_image"),
+        (7, ("reservations",), "reservations on runUntilIdle"),
+        (4, bench.MERGE_SCHEDULING, "drain counter"),
+        (7, bench.MERGE_COUNTERS + bench.MERGE_SCHEDULING, "drain counter"),
+    ],
+)
+def test_current_review_requires_optional_baseline_samples(
+    tmp_path, index, fields, reason
+):
+    pair = profiled_reports()
+    sample = pair["restore"]["restore_phases"][index]
+    for field in fields:
+        del sample[field]
+    args = save(tmp_path, pair)
+    assert audit.verify(**args)["status"] == "consistent"
+    with pytest.raises(ValueError, match=reason):
+        audit.verify(**args, require_native_resources=True)
+
+
+@pytest.mark.parametrize("index", [4, 7])
+@pytest.mark.parametrize(
+    "field,reason",
+    [("pending_segments", "pending segments"), ("failed_merges", "failed text merge")],
+)
+def test_current_profile_rejects_unfinished_work_on_any_drain(
+    tmp_path, index, field, reason
+):
+    pair = profiled_reports()
+    pair["restore"]["restore_phases"][index][field] = 1
+    with pytest.raises(ValueError, match=reason):
+        audit.verify(**save(tmp_path, pair), require_native_resources=True)
+
+
+def test_current_profile_requires_activation_before_its_drain(tmp_path):
+    pair = profiled_reports()
+    report = pair["restore"]
+    phases = report["restore_phases"]
+    phases[6], phases[7] = phases[7], phases[6]
+    report.update(bench.profile_metrics(phases))
+    with pytest.raises(ValueError, match="activation before drain"):
+        audit.verify(**save(tmp_path, pair), require_native_resources=True)
+
+
+def test_optional_merge_limit_recomputed_from_samples(tmp_path):
+    pair = profiled_reports()
+    report = pair["restore"]
     args = save(tmp_path, pair)
     result = audit.verify(**args, max_merge_task_bytes=9)
     merge = result["review_checks"]["merge_memory_check"]
@@ -280,6 +502,57 @@ def test_optional_merge_limit_recomputed_from_samples(tmp_path):
     assert audit.verify(**save(tmp_path, pair))["status"] == "consistent"
     report["merge_memory_check"]["limit_bytes"] = 8
     with pytest.raises(ValueError, match="merge_memory_check"):
+        audit.verify(**save(tmp_path, pair))
+
+
+@pytest.mark.parametrize(
+    "phase,key,value,reason",
+    [
+        (2, "low_memory", 0, "allocator mode"),
+        (1, "low_memory", False, "allocator mode"),
+        (3, "reservations", None, "reservation counter"),
+        (3, "reservations.reserved.used_bytes", 11, "reservation counter"),
+        (
+            3,
+            "reservations.dense_apply_working_set.peak_bytes",
+            10.0,
+            "reservation counter",
+        ),
+        (3, "reservations.text_merge_buffers.used_bytes", -1, "reservation counter"),
+        (4, "pending_segments", False, "merge counter"),
+        (4, "merge_peak_task_alloc_bytes", -1, "merge counter"),
+        (4, "merge_input_bytes", "1", "merge counter"),
+        (7, "completed_merges", 1.0, "merge counter"),
+    ],
+)
+def test_saved_native_resources_match_live_types_and_bounds_without_merge_limit(
+    tmp_path, phase, key, value, reason
+):
+    pair = profiled_reports()
+    sample = pair["restore"]["restore_phases"][phase]
+    *parts, field = key.split(".")
+    for part in parts:
+        sample = sample[part]
+    sample[field] = value
+    with pytest.raises(ValueError, match=reason):
+        audit.verify(**save(tmp_path, pair))
+
+
+def test_saved_profile_rejects_partial_resources_and_merges_outside_drain(tmp_path):
+    pair = profiled_reports()
+    phases = pair["restore"]["restore_phases"]
+    for row, key in (
+        (phases[3]["reservations"], "lite_native_link_cache"),
+        (phases[3]["reservations"]["reserved"], "peak_bytes"),
+        (phases[4], "merge_output_bytes"),
+        (phases[7], "skipped_stale_merges"),
+    ):
+        saved = row.pop(key)
+        with pytest.raises(ValueError, match="reservation counter|merge counter"):
+            audit.verify(**save(tmp_path, pair))
+        row[key] = saved
+    phases[3].update({key: phases[4][key] for key in bench.MERGE_COUNTERS})
+    with pytest.raises(ValueError, match="merge counter"):
         audit.verify(**save(tmp_path, pair))
 
 

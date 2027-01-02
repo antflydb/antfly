@@ -25685,6 +25685,15 @@ test "metadata HA proof policy keeps protected checkpoints private across direct
     const seed = try std.fs.path.join(scratch, &.{ root, "standalone-metadata.afe" });
     const large = try scratch.alloc(u8, 320 * 1024 + 11);
     @memset(large, 'S');
+    const LogicalCheckpoint = struct {
+        hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
+
+        pub fn write(self: *@This(), bytes: []const u8) !void {
+            self.hash.update(bytes);
+        }
+    };
+    var logical: LogicalCheckpoint = .{};
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&logical));
     const artifact = capture: {
         var source = try ApplyStore.init(a, .{
             .root_dir = try std.fs.path.join(scratch, &.{ root, "source" }),
@@ -25702,6 +25711,16 @@ test "metadata HA proof policy keeps protected checkpoints private across direct
         try source.replaceStandaloneCatalog(group_ids.main_metadata_group_id, 0, &.{}, &.{}, "{}");
         try source.store.put(key, marker);
         try source.store.put(large_key, large);
+        {
+            // Hash the public writer's byte sequence without exporting a
+            // plaintext checkpoint from the protected store. The large row
+            // crosses authenticated frame boundaries.
+            var txn = try source.pinHotStandbyCheckpoint(io);
+            defer txn.abort();
+            const policies = try source.hotStandbyProofPolicies(&txn);
+            try logical.write(policies.checkpointMagic());
+            try codec.writeRows(&txn, &logical);
+        }
         const captured = try source.captureProtectedHotStandbyCatalogCheckpoint(a, io, group_ids.main_metadata_group_id, seed, generation, seed_path);
         defer captured.deinit(a);
         const catalog = try std.json.parseFromSliceLeaky(std.json.Value, scratch, captured.catalog_json, .{});
@@ -25721,6 +25740,9 @@ test "metadata HA proof policy keeps protected checkpoints private across direct
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, scratch, report, .{});
     try t.expectEqualStrings("metadata_seed", parsed.object.get("format").?.string);
     try t.expect(parsed.object.get("metadata_validated").?.bool);
+    const checkpoint = parsed.object.get("checkpoint_sha256").?.string;
+    try t.expectEqualStrings(&std.fmt.bytesToHex(logical.hash.finalResult(), .lower), checkpoint);
+    try t.expect(!std.mem.eql(u8, parsed.object.get("sha256").?.string, checkpoint));
     try t.expectEqual(@as(i64, 8), parsed.object.get("manifest_bytes").?.integer);
     try t.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), parsed.object.get("sha256").?.string);
     const dependency = parsed.object.get("key_dependency").?.object;
@@ -119326,8 +119348,10 @@ fn verifyManagedRangePlanForTest(
     try txn.put(cohort_key, stored_cohort);
 }
 
+const test_data_runtime = if (@import("builtin").is_test) @import("../../data/runtime.zig") else struct {};
+
 fn verifyManagedRangeStreamForTest(
-    ranges: *@import("../../data/runtime.zig").ManagedRaftRanges,
+    ranges: *test_data_runtime.ManagedRaftRanges,
     source: @import("../../api/status_source.zig").StatusSource,
     a: std.mem.Allocator,
     request: @import("../../api/managed_range_operations.zig").Request,
@@ -119335,10 +119359,10 @@ fn verifyManagedRangeStreamForTest(
     expected_version: u64,
 ) !void {
     const range = @import("../../api/managed_range_operations.zig");
-    const Runtime = @import("../../data/runtime.zig");
+    const Runtime = test_data_runtime;
     const http = @import("../../raft/transport/http_common.zig");
     const Mock = struct {
-        ranges: *@import("../../data/runtime.zig").ManagedRaftRanges,
+        ranges: *test_data_runtime.ManagedRaftRanges,
         source: @import("../../api/status_source.zig").StatusSource,
         expected_private: []const u8,
         expected_version: u64,
@@ -120450,7 +120474,7 @@ fn runManagedHiddenTableRecovery() !void {
 
     // Exercise the real Raft runtime on all three independently wrapped
     // WALs using the signed metadata response for each physical store.
-    const DataRuntime = @import("../../data/runtime.zig");
+    const DataRuntime = test_data_runtime;
     const cohort_transport = @import("../../raft/transport/managed_cohort.zig");
     const raft_http = @import("../../raft/transport/http_server.zig");
     const common_http = @import("../../raft/transport/http_common.zig");
@@ -122832,7 +122856,7 @@ fn testResumeManagedRotationFence(a: std.mem.Allocator, scratch: std.mem.Allocat
     node: @import("../../data/managed_replica.zig").Node,
     ticket: *const managed_file.BootstrapTicket,
     request: *const managed_file.TicketRequest,
-    keys: @import("../../data/runtime.zig").ManagedRangeKeys,
+    keys: test_data_runtime.ManagedRangeKeys,
     catalog: @import("../../data/managed_replica.zig").ManagedFileCatalog,
     selection: @import("../../data/managed_replica.zig").CohortSelection,
     stage: @import("../../data/managed_replica.zig").Node.RotationStage,
@@ -122927,7 +122951,7 @@ fn testResumeManagedRotationFence(a: std.mem.Allocator, scratch: std.mem.Allocat
 fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Allocator, io: std.Io, fixture: struct {
     node: @import("../../data/managed_replica.zig").Node,
     ticket: *const managed_file.BootstrapTicket,
-    keys: @import("../../data/runtime.zig").ManagedRangeKeys,
+    keys: test_data_runtime.ManagedRangeKeys,
     recipient: *@import("../../data/managed_replica.zig").Replica,
     input: @import("../../data/managed_replica.zig").Replica.CohortGenerationInput,
     manifest_sha256: [32]u8,
@@ -123210,7 +123234,7 @@ fn testCancelManagedRotation(a: std.mem.Allocator, scratch: std.mem.Allocator, i
     owner: *@import("../../data/managed_replica.zig").Replica,
     request: managed_file.TicketRequest,
     intent: managed_file.RotationCommand,
-    keys: @import("../../data/runtime.zig").ManagedRangeKeys,
+    keys: test_data_runtime.ManagedRangeKeys,
     input: @import("../../data/managed_replica.zig").Replica.CohortGenerationInput,
     manifest_sha256: [32]u8,
     predecessor: @import("../../data/managed_replica.zig").CohortSelection,

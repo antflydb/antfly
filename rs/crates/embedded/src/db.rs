@@ -701,7 +701,12 @@ impl Database {
     /// Drains pending enrichment and index work and returns the post-drain
     /// pending work stats JSON.
     pub fn run_until_idle_json(&self) -> Result<Vec<u8>> {
-        self.read_buffer(|h, out| unsafe { sys::antfly_db_run_until_idle_json(h, out) })
+        self.with_handle(|handle| {
+            let mut out = antfly_buffer::default();
+            // Capture the thread-local detail before freeing any diagnostic.
+            let status = check(unsafe { sys::antfly_db_run_until_idle_json(handle, &mut out) });
+            unsafe { take_idle_buffer(&mut out, status) }
+        })
     }
 
     pub fn pending_work_stats_json(&self) -> Result<Vec<u8>> {
@@ -1139,6 +1144,16 @@ impl Database {
     }
 }
 
+/// # Safety
+/// `out` must be the caller-owned output of antfly_db_run_until_idle_json.
+unsafe fn take_idle_buffer(out: &mut antfly_buffer, status: Result<()>) -> Result<Vec<u8>> {
+    if let Err(error) = status {
+        unsafe { sys::antfly_buffer_free(out) };
+        return Err(error);
+    }
+    Ok(unsafe { take_buffer(std::mem::take(out)) })
+}
+
 impl Drop for Database {
     fn drop(&mut self) {
         self.close_inner();
@@ -1160,4 +1175,34 @@ pub fn decode_artifact_id_json(artifact_id_base64: &str) -> Result<Vec<u8>> {
         sys::antfly_decode_artifact_id_json(borrow_slice(artifact_id_base64.as_bytes()), &mut out)
     })?;
     Ok(unsafe { take_buffer(out) })
+}
+
+#[cfg(all(test, feature = "libantfly"))]
+#[test]
+fn idle_failure_releases_native_diagnostic_and_preserves_status() {
+    std::thread::Builder::new()
+        .stack_size(MIN_THREAD_STACK_SIZE)
+        .spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::create_hosted(dir.path().join("idle.aflite")).unwrap();
+            // Simulate a stalled return with the same owned allocation as a
+            // successful call, without forcing a real index timeout.
+            let mut out = antfly_buffer::default();
+            db.with_handle(|handle| {
+                check(unsafe { sys::antfly_db_run_until_idle_json(handle, &mut out) })
+            })
+            .unwrap();
+            assert!(!out.ptr.is_null() && out.len > 0);
+            let stalled = Error::Native {
+                code: sys::ANTFLY_STALLED,
+                detail: "RunUntilIdleNoProgress".into(),
+            };
+            let error = unsafe { take_idle_buffer(&mut out, Err(stalled)) }.unwrap_err();
+            assert!(out.ptr.is_null() && out.len == 0);
+            assert_eq!(error.kind(), Error::Stalled);
+            assert_eq!(error.detail(), Some("RunUntilIdleNoProgress"));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

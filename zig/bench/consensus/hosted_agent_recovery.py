@@ -12,6 +12,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -58,10 +59,13 @@ class MetadataCluster:
         return self
 
     def close(self):
-        for sock in self.sockets:
-            sock.close()
-        for node in list(self.processes):
-            self.stop(node)
+        # A failed stop must not strand the remaining voters when the
+        # outer recovery fixture is about to unmount their storage.
+        with ExitStack() as cleanup:
+            for node in reversed(self.processes):
+                cleanup.callback(self.stop, node)
+            for sock in reversed(self.sockets):
+                cleanup.callback(sock.close)
 
     def __exit__(self, *_):
         self.close()
@@ -169,6 +173,12 @@ class MetadataCluster:
                     str(fresh_agent_root / "snapshots"),
                 )
             )
+        self.start_process(node, command, home, {**os.environ, **self.credentials})
+
+    def start_process(self, node, command, home, env):
+        """Start a local voter and keep its lifetime under the cluster guard."""
+        if node in self.processes or str(node) not in self.cluster:
+            raise ValueError("unexpected local voter start")
         for sock in self.sockets[2 * node - 2 : 2 * node]:
             sock.close()
         self.logs[node] = (
@@ -182,13 +192,14 @@ class MetadataCluster:
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
-                env={**os.environ, **self.credentials},
+                env=env,
             )
 
     def stop(self, node):
-        proc = self.processes.pop(node)
+        proc = self.processes[node]
         proc.kill()
         proc.wait(timeout=15)
+        del self.processes[node]
 
     def wait_for(self, node, text):
         deadline = time.monotonic() + 90

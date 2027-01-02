@@ -65,6 +65,9 @@ MANAGED_SQL_CHECKS = {
         "composite-mapping-grants",
         "set-projection-grants",
         "shared-projection-grants",
+        "two-source-set-grants",
+        "two-source-union-all-grants",
+        "two-source-except-grants",
         "decrypt-revoked",
         "public-retained",
         "spill-clean",
@@ -347,9 +350,23 @@ RELEASED_CLI_VERSION = "0.3.12"
 RELEASED_PROOFS_SHA256 = (
     "750c742a14689f38b0c958cda44aa20a2a52e46ab06cc845edd9f2bea3f73764"
 )
-# The embedded upgrade consumes a frozen export, not a separate writer binary.
+# Keep the frozen export and a live released library as independent gates.
 EMBEDDED_UPGRADE_FOCUS = "released-embedded-upgrade"
-EMBEDDED_FOCUSES = (RECLAIM_FOCUS, EMBEDDED_UPGRADE_FOCUS)
+EMBEDDED_WRITER_FOCUS = "released-embedded-writer"
+EMBEDDED_KMS_FOCUS = "embedded-kms"
+EMBEDDED_CAPACITY_FOCUS = "embedded-capacity"
+EMBEDDED_LIBRARY_ONLY = (EMBEDDED_WRITER_FOCUS, EMBEDDED_CAPACITY_FOCUS)
+EMBEDDED_STORAGE_FOCUSES = (EMBEDDED_UPGRADE_FOCUS, *EMBEDDED_LIBRARY_ONLY)
+# Reclamation loads the native library from the server test project.
+# Only the SDK suites use the embedded project's fixtures and conftest.
+EMBEDDED_SUITES = (EMBEDDED_UPGRADE_FOCUS, EMBEDDED_WRITER_FOCUS, EMBEDDED_KMS_FOCUS)
+EMBEDDED_FOCUSES = (RECLAIM_FOCUS, EMBEDDED_CAPACITY_FOCUS, *EMBEDDED_SUITES)
+# These are the files as stored. The column test also checks the
+# decompressed v0.3.12 export before opening it.
+KMS_EXPORTS = {
+    "field-v0.3.12.afb": "60b03b18c4df37878f4fd0b4e22d08147c457eb5cadbb0878df980c741195718",
+    "columns-v0.3.12.afb.gz": "70963d152aa3f7e018b843b4319b7d9c416c08f5d3095e716728240aef8eede2",
+}
 EMBEDDED_FIXTURE = "plaintext-v0.3.12.zip"
 EMBEDDED_FIXTURE_SHA256 = (
     "b3cb70d8cafa1a1fb6fc6898864ca3bd69d6db668fa77930d8f6427f59527ce6"
@@ -403,11 +420,13 @@ PROXY_ENV = {
     S3_FOCUS: "ANTFLY_S3_TEST_TLS_PROXY",
     GCS_FOCUS: "ANTFLY_GCS_TEST_TLS_PROXY",
     LAKE_KMS_FOCUS: "ANTFLY_KMS_TEST_TLS_PROXY",
+    EMBEDDED_KMS_FOCUS: "ANTFLY_KMS_TEST_TLS_PROXY",
 }
 RANKED_FOCUS = "ranked-grant-revocation"
 RANKED_PROOFS = {"local": "mapped-token-expired", "lite": "encrypted-lite-key-revoked"}
 RANKED_CASE = "test_standalone_ranked_grant_revocation"
 REMOTE_DOCUMENT_FOCUS = "remote-document-grants"
+VOTER_GRANT_FOCUS = "encrypted-voter-grants"
 REMOTE_DOCUMENT_STATUS = {
     "present": 200,
     "hidden": 404,
@@ -436,7 +455,25 @@ DERIVED_BACKENDS = {
 }
 DATA_ACCOUNT_FOCUS = "data-account-rotation"
 DATA_ACCOUNT_VOTERS = {4: "primary", 5: "metadata", 6: "accounts"}
+LOCAL_STORAGE_FOCUS = "local-storage-recovery"
+LOCAL_VOLUME_FOCUS = "local-volume-replacement"
+_LOCAL_STORAGE_TESTS = {
+    LOCAL_STORAGE_FOCUS: {
+        "test_local_lite_recovery": "lite",
+        "test_local_catalog_rotation": "catalog",
+        "test_local_data_rotation": "data",
+    },
+    LOCAL_VOLUME_FOCUS: {"test_local_volume_replacement": "volumes"},
+}
+LOCAL_STORAGE_CASES = {
+    f"test_local_storage_recovery.py::{test}": case
+    for tests in _LOCAL_STORAGE_TESTS.values()
+    for test, case in tests.items()
+}
 VOLUME_FOCUSES = (
+    LOCAL_VOLUME_FOCUS,
+    EMBEDDED_CAPACITY_FOCUS,
+    VOTER_GRANT_FOCUS,
     DATA_ACCOUNT_FOCUS,
     PEER_DISK_FOCUS,
     *RELEASE_VOLUME_FOCUSES,
@@ -601,6 +638,7 @@ def derived_matrix(backend):
         f"{backend}-1",
         f"{backend}-3",
     )
+    replicated["passage_generation_rechecks_source_grant"] = (backend,)
     replicated["retrieval_rechecks_grant_before_retry_and_fallback"] = (backend,)
     replicated["lineage_wait_loses_admission"] = (
         f"regrant-{backend}",
@@ -778,7 +816,52 @@ TENANT_STORAGE_ROUTES = {
     "raft-protected": ("raft", "raft"),
     "quepaxa-protected": ("quepaxa", "quepaxa"),
 }
+ARCHIVE = {
+    "test_kms_encryption": {
+        "test_packaged_kms_strict_pq_archive_cold_recovery": ("strict_pq",),
+    }
+}
+
+SDK_RECOVERY = {
+    "test_kms_encryption": {
+        **ARCHIVE["test_kms_encryption"],
+        "test_sdk_default_kms_hybrid_transport": (
+            "default_mlkem768",
+            "default_mlkem1024",
+        ),
+        "test_kms_requires_hybrid_before_sending_keys": ("tls12",),
+        "test_sdk_strict_pq_archive_cold_recovery": ("strict_pq",),
+        "test_sdk_strict_pq_directory_recovery": ("strict_pq",),
+        "test_sdk_strict_pq_directory_rewrap": ("strict_pq",),
+        "test_sdk_strict_pq_retained_field_rotation": ("strict_pq",),
+        "test_sdk_strict_pq_field_rewrap_revocation": (
+            "document-strict_pq",
+            "relational-strict_pq",
+        ),
+        "test_sdk_strict_pq_resume_plaintext_migration": (
+            "staged-strict_pq",
+            "installed-strict_pq",
+        ),
+        "test_sdk_strict_pq_resume_released_migration": (
+            "document-strict_pq",
+            "relational-strict_pq",
+        ),
+        "test_sdk_strict_pq_managed_rewrap": (
+            "before-copy-strict_pq",
+            "staged-strict_pq",
+            "cancel-staged-strict_pq",
+            "verify-staged-strict_pq",
+            "published-strict_pq",
+        ),
+    },
+}
+
 FOCUSED = {
+    **{
+        focus: {"test_local_storage_recovery": {test: (None,) for test in tests}}
+        for focus, tests in _LOCAL_STORAGE_TESTS.items()
+    },
+    EMBEDDED_KMS_FOCUS: SDK_RECOVERY,
     **{focus: derived_matrix(backend) for focus, backend in DERIVED_BACKENDS.items()},
     VERIFIER_FOCUS: VERIFIER_ARCHIVE,
     LITE_UPGRADE_FOCUS: {
@@ -786,6 +869,15 @@ FOCUSED = {
             LITE_EXPORT_TEST: (None,),
             "test_pre_encryption_lite_writer_preserves_protected_generation": (None,),
         }
+    },
+    EMBEDDED_WRITER_FOCUS: {
+        "test_directory_writer_upgrade": {
+            "test_v0312_directory_graph_encrypted_upgrade": (None,),
+            "test_v0312_named_table_upgrade_fences_an_untouched_root": (
+                "document",
+                "relational",
+            ),
+        },
     },
     EMBEDDED_UPGRADE_FOCUS: {
         "test_released_plaintext_upgrade": {
@@ -806,7 +898,7 @@ FOCUSED = {
                 "schema",
             ),
             "test_seal_released_lite_export_for_streamed_upgrade": (None,),
-            "test_released_directory_refuses_mixed_revision_export": (None,),
+            "test_released_directory_converts_revisions_before_writes": (None,),
             "test_released_revisions_survive_current_backup_roundtrip": (None,),
             "test_released_cli_cutover_and_interrupted_rewrap": EMBEDDED_SOURCES,
             "test_released_directory_restart_during_staging": (None,),
@@ -897,6 +989,11 @@ FOCUSED = {
             "test_standby_promotion_preserves_cypher_statement_grants": (None,),
         },
     },
+    EMBEDDED_CAPACITY_FOCUS: {
+        "test_embedded_capacity": {
+            "test_embedded_capacity_recovers_without_resubmission": (None,),
+        },
+    },
     RECLAIM_FOCUS: {
         "test_managed_retirement_quorum": {RECLAIM_TEST: ("raft", "quepaxa")},
     },
@@ -950,6 +1047,11 @@ FOCUSED = {
     GCS_FOCUS: GCS_CASES,
     LAKE_KMS_FOCUS: {"test_lake_sql": LAKE_KMS_CASES},
     RANKED_FOCUS: {"test_auth": {RANKED_CASE: tuple(RANKED_PROOFS)}},
+    VOTER_GRANT_FOCUS: {
+        "test_remote_document_revocation": {
+            "test_encrypted_voter_read_grant_rejoin": ("raft", "quepaxa")
+        }
+    },
     REMOTE_DOCUMENT_FOCUS: {
         "test_remote_document_revocation": {
             "test_remote_document_grant_revocation": ("raft", "quepaxa")
@@ -1197,45 +1299,6 @@ SERVER = {
         ),
     },
 }
-ARCHIVE = {
-    "test_kms_encryption": {
-        "test_packaged_kms_strict_pq_archive_cold_recovery": ("strict_pq",),
-    }
-}
-
-SDK_RECOVERY = {
-    "test_kms_encryption": {
-        **ARCHIVE["test_kms_encryption"],
-        "test_sdk_default_kms_hybrid_transport": (
-            "default_mlkem768",
-            "default_mlkem1024",
-        ),
-        "test_kms_requires_hybrid_before_sending_keys": ("tls12",),
-        "test_sdk_strict_pq_archive_cold_recovery": ("strict_pq",),
-        "test_sdk_strict_pq_directory_recovery": ("strict_pq",),
-        "test_sdk_strict_pq_directory_rewrap": ("strict_pq",),
-        "test_sdk_strict_pq_retained_field_rotation": ("strict_pq",),
-        "test_sdk_strict_pq_field_rewrap_revocation": (
-            "document-strict_pq",
-            "relational-strict_pq",
-        ),
-        "test_sdk_strict_pq_resume_plaintext_migration": (
-            "staged-strict_pq",
-            "installed-strict_pq",
-        ),
-        "test_sdk_strict_pq_resume_released_migration": (
-            "document-strict_pq",
-            "relational-strict_pq",
-        ),
-        "test_sdk_strict_pq_managed_rewrap": (
-            "before-copy-strict_pq",
-            "staged-strict_pq",
-            "cancel-staged-strict_pq",
-            "verify-staged-strict_pq",
-            "published-strict_pq",
-        ),
-    },
-}
 
 
 def expected_cases(matrix):
@@ -1313,6 +1376,7 @@ def tenant_fleet_observations(backend):
 TENANT_VOLUME_CASES = expected_cases(FOCUSED[TENANT_VOLUME_FOCUS])
 # A standalone subset must still carry the same mount evidence. Some IDs
 # also belong to a regular, unmounted focus. Those use the runner's mode.
+CAPACITY_CASES = frozenset(expected_cases(FOCUSED[EMBEDDED_CAPACITY_FOCUS]))
 VOLUME_ONLY_CASES = frozenset(
     case for focus in VOLUME_FOCUSES for case in expected_cases(FOCUSED[focus])
 ).difference(
@@ -1347,6 +1411,7 @@ ROTATION_CASES = {
 }
 RANKED_CASES = expected_cases(FOCUSED[RANKED_FOCUS])
 REMOTE_DOCUMENT_CASES = expected_cases(FOCUSED[REMOTE_DOCUMENT_FOCUS])
+VOTER_GRANT_CASES = expected_cases(FOCUSED[VOTER_GRANT_FOCUS])
 RELEASE_ROLL_CASES = {
     f"test_backup_restore.py::{RELEASE_ROLL_TEST}[{variant}]": profile
     for variant, profile in RELEASE_ROLLS.items()
@@ -1931,6 +1996,15 @@ def query_revocation_steps(test):
         return steps
     if name == "test_semantic_template_rechecks_grant_before_each_fetch":
         return {"template-fetch": ("403:200",)}
+    if name == "test_passage_generation_rechecks_source_grant":
+        # A completed task is hidden by an MCP error inside HTTP 200.
+        # The last row records the isError bits of the three generated
+        # results before, during and after a grant change.
+        return {
+            "passage-regrant": ("403:200:200",),
+            "passage-task-hidden": ("-32602",),
+            "passage-task-generation": ("0:1:0",),
+        }
     if name == "test_retrieval_rechecks_grant_before_retry_and_fallback":
         return {
             "retry-regrant": denied,
@@ -2102,16 +2176,29 @@ def managed_sql_grants(case, unmatched):
     test = case.get("name")
     properties = case.findall("./properties/property[@name='managed_sql_grant']")
     checks = [prop.get("value") for prop in properties]
-    if checks != MANAGED_SQL_CHECKS.get(test):
-        raise ValueError(f"missing or invalid managed SQL grant evidence: {test}")
     unmatched.difference_update(properties)
     try:
         elapsed = float(case.get("time", "nan"))
     except ValueError as exc:
         raise ValueError(f"invalid managed SQL elapsed time: {test}") from exc
-    if not math.isfinite(elapsed) or elapsed <= 0:
+    return validate_managed_sql_grants(
+        test, {"checks": checks, "elapsed_seconds": elapsed}
+    )
+
+
+def validate_managed_sql_grants(test, row):
+    """Use the identical ordered grant and timing contract on JUnit and replay."""
+    if (
+        not isinstance(row, dict)
+        or row.keys() != {"checks", "elapsed_seconds"}
+        or test not in MANAGED_SQL_CHECKS
+        or row["checks"] != MANAGED_SQL_CHECKS[test]
+    ):
+        raise ValueError(f"missing or invalid managed SQL grant evidence: {test}")
+    elapsed = row["elapsed_seconds"]
+    if type(elapsed) is not float or not math.isfinite(elapsed) or elapsed <= 0:
         raise ValueError(f"invalid managed SQL elapsed time: {test}")
-    return {"checks": checks, "elapsed_seconds": elapsed}
+    return row
 
 
 def release_observation(case, field, unmatched, error):
@@ -2125,6 +2212,65 @@ def release_observation(case, field, unmatched, error):
     if not isinstance(row, dict):
         raise ValueError(error)
     unmatched.remove(props[0])
+    return row
+
+
+def voter_read_grants(case, name, unmatched, images):
+    """Bind two independent SQL grants to the same replacement and rejoin."""
+    error = f"invalid voter read grant evidence: {name}"
+    row = release_observation(case, "voter_read_grants", unmatched, error)
+    return validate_voter_read_grants(name, row, images)
+
+
+def validate_voter_read_grants(name, row, images):
+    """Check one observation against its case and both backends' image set."""
+    error = f"invalid voter read grant evidence: {name}"
+    if not isinstance(row, dict) or name not in VOTER_GRANT_CASES:
+        raise ValueError(error)
+    modes = row.get("modes")
+    if not isinstance(modes, dict) or modes.keys() != set(migration.MODES):
+        raise ValueError(error)
+    # The fixture drains voter 6. Both groups must return on the same
+    # replacement. The unchanged gateway keeps both transactions open.
+    expected = dict(
+        backend=name.rsplit("[", 1)[1].removesuffix("]"),
+        gateway=4,
+        departing=6,
+        incoming=7,
+        survivors=[4, 5, 7],
+        modes={},
+    )
+    groups = set()
+    for mode, receipt in modes.items():
+        if not isinstance(receipt, dict):
+            raise ValueError(error)
+        group = receipt.get("group")
+        if type(group) is not int or not 0 < group < 1 << 64 or group in groups:
+            raise ValueError(error)
+        groups.add(group)
+        # Randomized bodies are independent for every mode and backend.
+        for key in ("before_sha256", "after_sha256"):
+            value = receipt.get(key)
+            if (
+                not valid_nonempty_pin(value)
+                or value == canonical_json_sha256([])
+                or value in images
+            ):
+                raise ValueError(error)
+            images.add(value)
+        expected["modes"][mode] = dict(
+            backend=expected["backend"],
+            table=f"retained_{mode}",
+            storage_mode=mode,
+            group=group,
+            held="200:200:403:200",
+            gateway="403:200:200",
+            rejoin="200:200:403:200:403:200:200",
+            before_sha256=receipt["before_sha256"],
+            after_sha256=receipt["after_sha256"],
+        )
+    if json.dumps(row, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError(error)
     return row
 
 
@@ -2778,6 +2924,7 @@ def managed_rotation_progress(receipts, backend, claimed):
 # entire report so duplicate or misplaced evidence cannot hide alongside
 # a complete set of passing cases, including in a selected rerun.
 CASE_EVIDENCE = {
+    "local_storage_recovery": "local storage recovery",
     "encryption_migration": "encryption migration",
     "replica_takeover": "controller takeover",
     "released_roll": "released roll",
@@ -2802,6 +2949,7 @@ CASE_EVIDENCE = {
     "cold_data_account": "cold data account recovery",
     "query_revocation": "query revocation",
     "remote_document_grant": "remote document grant",
+    "voter_read_grants": "voter read grant",
     "ranked_revocation": "ranked revocation",
     "peer_recovery": "peer recovery",
     "standby_tls_": "standby TLS",
@@ -2812,12 +2960,14 @@ CASE_EVIDENCE = {
 # These measurements are validated directly on each testcase. A duplicate
 # or contradictory copy elsewhere cannot be treated as diagnostic metadata.
 ARCHIVE_MARKER = "encrypted_archive_destination_remount"
+CAPACITY_MARKER = "encrypted_maintenance_capacity"
 CHECKPOINT_MARKER = "encrypted_checkpoint_volume"
 REMOUNT_MARKER = "encrypted_checkpoint_remount"
 STANDBY_MARKER = "encrypted_standby_verifier_remount"
 METADATA_MARKER = "encrypted_standby_metadata_key_remount"
 MIGRATION_MARKER = "encrypted_migration_remount"
 VOLUME_MARKERS = {
+    CAPACITY_MARKER,
     ARCHIVE_MARKER,
     CHECKPOINT_MARKER,
     REMOUNT_MARKER,
@@ -2994,6 +3144,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
     seen = set()
     timings = {}
     rotation_identities = set()
+    voter_images = set()
     report = ET.parse(path)
     for node in report.iter():
         if node.tag == "testcase" and any(
@@ -3066,6 +3217,8 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         )
         if name in migration.NODES or name in migration.TAKEOVER_NODES:
             expected_marker = MIGRATION_MARKER
+        elif name in CAPACITY_CASES:
+            expected_marker = CAPACITY_MARKER
         elif name in CHECKPOINT_REMOUNT_CASES:
             expected_marker = REMOUNT_MARKER
         elif name in ARCHIVE_REMOUNT_CASES:
@@ -3086,6 +3239,15 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 )
         elif markers:
             raise ValueError(f"misplaced encrypted volume evidence: {name}")
+        if storage_case := LOCAL_STORAGE_CASES.get(name):
+            from . import local_cluster
+
+            field = "local_storage_recovery"
+            receipt = release_observation(
+                case, field, pending[field], f"invalid local storage recovery: {name}"
+            )
+            local_cluster.verify(storage_case, receipt)
+            timings.setdefault(field, {})[name] = receipt
         if name == LITE_EXPORT_CASE:
             field = "released_lite_remounts"
             error = f"invalid released Lite remount evidence: {name}"
@@ -3351,6 +3513,10 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             timings.setdefault("ranked_revocation", {})[engine] = checks
         elif case.find("./properties/property[@name='ranked_revocation']") is not None:
             raise ValueError(f"misplaced ranked revocation evidence: {name}")
+        if name in VOTER_GRANT_CASES:
+            timings.setdefault("voter_read_grants", {})[name] = voter_read_grants(
+                case, name, pending["voter_read_grants"], voter_images
+            )
         if name in REMOTE_DOCUMENT_CASES:
             backend = name.rsplit("[", 1)[1].removesuffix("]")
             timings.setdefault("remote_document_grants", {})[backend] = (
@@ -3426,35 +3592,105 @@ def released_proof_receipt():
     return {"version": RELEASED_CLI_VERSION, "sha256": RELEASED_PROOFS_SHA256}
 
 
-def embedded_upgrade_inputs():
-    """Identify the actual export, local Python binding and restore driver."""
+def _embedded_sources():
     package = EMBEDDED.parent / "src/antfly_embedded"
-    fixture = fingerprint(EMBEDDED / "data" / EMBEDDED_FIXTURE)
-    if fixture[1] != EMBEDDED_FIXTURE_SHA256:
-        raise ValueError("released plaintext fixture does not match its pinned SHA-256")
     if not (package / "__init__.py").is_file():
         raise ValueError("missing embedded Python source binding")
-    sources = {
+    return {
         path.relative_to(package).as_posix(): fingerprint(path)
         for path in package.rglob("*.py")
     }
-    driver = {
-        name: fingerprint(EMBEDDED / name)
-        for name in (
-            "conftest.py",
-            "test_file_encryption.py",
-            "test_released_plaintext_upgrade.py",
-        )
+
+
+def _source_digest(files):
+    return canonical_json_sha256({name: pin[1] for name, pin in files.items()})
+
+
+def _embedded_drivers(*names):
+    # Pass the same configuration explicitly to pytest. In particular, the
+    # SDK tests run from tests/ but read settings in the parent project.
+    return {
+        "pyproject.toml": fingerprint(EMBEDDED.parent / "pyproject.toml"),
+        **{
+            name: fingerprint(EMBEDDED / name)
+            for name in ("conftest.py", "test_file_encryption.py", *names)
+        },
     }
-    return fixture, sources, driver
+
+
+def embedded_kms_inputs():
+    exports = {name: fingerprint(EMBEDDED / "data" / name) for name in KMS_EXPORTS}
+    if {name: pin[1] for name, pin in exports.items()} != KMS_EXPORTS:
+        raise ValueError(
+            "released KMS migration export does not match its pinned SHA-256"
+        )
+    driver = _embedded_drivers(
+        "kms_fixture.py", "test_kms_encryption.py", "test_protected_tables.py"
+    )
+    return exports, _embedded_sources(), driver
+
+
+def _embedded_kms_receipt(inputs):
+    if embedded_kms_inputs() != inputs:
+        raise ValueError("embedded KMS inputs changed during qualification")
+    exports, sources, driver = inputs
+    return {
+        "released_exports": {name: pin[1] for name, pin in exports.items()},
+        "python_sdk_source": _source_digest(sources),
+        "driver": _source_digest(driver),
+    }
+
+
+def _embedded_environment(env, library):
+    env.update(
+        ANTFLY_LIBRARY=str(library),
+        ANTFLY_LITE_REQUIRE_LIBRARY="1",
+        PYTHONPATH=str(EMBEDDED.parent / "src"),
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+        PYTHONNOUSERSITE="1",
+    )
+
+
+def embedded_storage_inputs(focus):
+    """Identify the local Python binding, drivers and any fixture bytes."""
+    if focus == EMBEDDED_CAPACITY_FOCUS:
+        driver = {
+            f"e2e/{name}": fingerprint(E2E / name)
+            for name in (
+                "conftest.py",
+                "encrypted_volumes.py",
+                "helpers.py",
+                "port_reservations.py",
+                "pyproject.toml",
+                "test_embedded_capacity.py",
+            )
+        }
+        driver.update(
+            {
+                f"sdk/{name}": fingerprint(EMBEDDED / name)
+                for name in ("embedded_graph_fixture.py", "test_file_encryption.py")
+            }
+        )
+        return None, _embedded_sources(), driver
+    fixture = None
+    if focus == EMBEDDED_WRITER_FOCUS:
+        drivers = ("directory_writer_fixture.py", "test_directory_writer_upgrade.py")
+    else:
+        fixture = fingerprint(EMBEDDED / "data" / EMBEDDED_FIXTURE)
+        if fixture[1] != EMBEDDED_FIXTURE_SHA256:
+            raise ValueError(
+                "released plaintext fixture does not match its pinned SHA-256"
+            )
+        drivers = ("test_released_plaintext_upgrade.py",)
+    return fixture, _embedded_sources(), _embedded_drivers(*drivers)
 
 
 def run_suite(directory, matrix, env, *, selection=None):
     if selection is not None:
         # Only exact, enumerated pytest node IDs can reach the subprocess.
         selectors = sorted(selected_cases(matrix, selection))
-    elif matrix is FOCUSED[EMBEDDED_UPGRADE_FOCUS]:
-        # A new upgrade case must enter the inventory before it can pass.
+    elif any(matrix is FOCUSED[name] for name in EMBEDDED_STORAGE_FOCUSES):
+        # New storage cases must enter the inventory before they can pass.
         selectors = [f"{module}.py" for module in matrix]
     else:
         selectors = [
@@ -3484,6 +3720,15 @@ def run_suite(directory, matrix, env, *, selection=None):
                 "-rs",
                 "--tb=short",
                 "--rootdir=.",
+                # Embedded checks disable plugin autoload. Use the same
+                # single-process E2E collection as the inventory check.
+                *(("-c", "../pyproject.toml") if directory == EMBEDDED else ()),
+                *(
+                    ("-c", "pyproject.toml", "-o", "addopts=", "-p", "no:e2e_scheduler")
+                    if directory == E2E
+                    and env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") == "1"
+                    else ()
+                ),
                 # Qualification also runs with a read-only source mount.
                 "-p",
                 "no:cacheprovider",
@@ -3546,7 +3791,7 @@ def local_environment(tools, required):
     )
     if "managed_raft_driver" in tools:
         env["ANTFLY_MANAGED_RAFT_TEST_BIN"] = str(tools["managed_raft_driver"])
-    else:
+    elif "antfly" in tools:
         env.update(ANTFLY_BIN=str(tools["antfly"]), ANTFLY_BINARY=str(tools["antfly"]))
     return env
 
@@ -3624,7 +3869,13 @@ def qualify_focused(
     matrix = FOCUSED[focus]
     # The snapshot host is linked into the test driver. No server CLI is run.
     target = "managed_raft_driver" if focus == SNAPSHOT_FOCUS else "antfly"
-    tools = {target: binary.resolve(strict=True)}
+    live_writer = focus == EMBEDDED_WRITER_FOCUS
+    library_only = focus in EMBEDDED_LIBRARY_ONLY
+    if library_only and binary is not None:
+        raise ValueError(
+            f"{focus} uses embedded libraries and does not accept --binary"
+        )
+    tools = {} if library_only else {target: binary.resolve(strict=True)}
     if matrix is MANAGED_CHECKPOINTS and tools[target].name != "antfly":
         # Both checkpoint fixtures resolve symlinks and require this CLI name.
         raise ValueError(
@@ -3634,10 +3885,11 @@ def qualify_focused(
         if focus != GO_TLS_FOCUS:
             raise ValueError("separate TLS client requires go-sdk-ingress")
         tools["antfly_client"] = client_binary.resolve(strict=True)
-    if focus in RELEASE_FOCUSES:
+    if focus in RELEASE_FOCUSES or live_writer:
         if not released or not released_sha256:
             raise ValueError("upgrade requires --released and --released-sha256")
-        tools["released"] = released.resolve(strict=True)
+        role = "released_embedded" if live_writer else "released"
+        tools[role] = released.resolve(strict=True)
     elif released is not None or released_sha256 is not None:
         raise ValueError("unexpected released writer for this focus")
     tls = focus in (
@@ -3683,6 +3935,7 @@ def qualify_focused(
             ),
             **STORAGE_TOOLS,
             LAKE_KMS_FOCUS: (("openssl", "ANTFLY_PQ_OPENSSL"),),
+            EMBEDDED_KMS_FOCUS: (("openssl", "ANTFLY_PQ_OPENSSL"),),
         }[focus]
     elif proxy is not None:
         raise ValueError("unexpected proxy for this focus")
@@ -3718,6 +3971,7 @@ def qualify_focused(
         OWNER_FOCUS,
         QUEPAXA_DERIVED_FOCUS,
         REMOTE_DOCUMENT_FOCUS,
+        VOTER_GRANT_FOCUS,
         TENANT_STORAGE_FOCUS,
         TENANT_CHAIN_FOCUS,
         TENANT_FLEET_FOCUS,
@@ -3727,11 +3981,7 @@ def qualify_focused(
     if focus == PAGE_FOCUS:
         env["ANTFLY_QUALIFY_STATEMENT_PAGES"] = "1"
     if focus in EMBEDDED_FOCUSES:
-        env.update(
-            ANTFLY_LIBRARY=str(tools["embedded"]),
-            ANTFLY_LITE_REQUIRE_LIBRARY="1",
-            PYTHONPATH=str(EMBEDDED.parent / "src"),
-        )
+        _embedded_environment(env, tools["embedded"])
     if focus == MANAGED_SQL_FOCUS:
         env.update(
             ANTFLY_MANAGED_WIDE_JOIN="1",
@@ -3740,7 +3990,16 @@ def qualify_focused(
     if focus in VOLUME_FOCUSES:
         env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"
     builds = {name: fingerprint(path) for name, path in tools.items()}
-    if focus in RELEASE_FOCUSES:
+    if live_writer:
+        previous = builds["released_embedded"][1]
+        if previous != released_sha256:
+            raise ValueError(
+                "released embedded writer does not match the pinned SHA-256"
+            )
+        if previous == builds["embedded"][1]:
+            raise ValueError("candidate and released embedded libraries must differ")
+        env["ANTFLY_EMBEDDED_V0312_LIBRARY"] = str(tools["released_embedded"])
+    elif focus in RELEASE_FOCUSES:
         check_released_writer(tools["released"], builds, released_sha256, env=env)
         prefix = (
             "ANTFLY_PRE_ENCRYPTION_LITE"
@@ -3751,10 +4010,11 @@ def qualify_focused(
         env[f"{prefix}_SHA256"] = released_sha256
     directory = E2E
     inputs = None
-    if focus == EMBEDDED_UPGRADE_FOCUS:
+    if focus in EMBEDDED_SUITES:
         directory = EMBEDDED
-        env.update(PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONNOUSERSITE="1")
-        inputs = embedded_upgrade_inputs()
+    if focus in EMBEDDED_STORAGE_FOCUSES:
+        inputs = embedded_storage_inputs(focus)
+    kms_inputs = embedded_kms_inputs() if matrix is SDK_RECOVERY else None
     started = datetime.now(UTC)
     if selection is None:
         cases, timings = run_suite(directory, matrix, env)
@@ -3764,27 +4024,37 @@ def qualify_focused(
         scope = f"local-loopback/selected-cases/{focus}"
     if client_binary is not None:
         scope += "/separate-client"
-    if inputs is not None and embedded_upgrade_inputs() != inputs:
-        raise ValueError(
-            "released embedded upgrade inputs changed during qualification"
-        )
+    if inputs is not None and embedded_storage_inputs(focus) != inputs:
+        raise ValueError("embedded storage inputs changed during qualification")
+    if kms_inputs is not None:
+        timings = {**timings, "embedded_kms": _embedded_kms_receipt(kms_inputs)}
     report = report_run(scope, tools, builds, started, cases, timings)
+    if focus in _LOCAL_STORAGE_TESTS:
+        from . import local_cluster
+
+        receipts = report.get("local_storage_recovery")
+        if not isinstance(receipts, dict) or receipts.keys() != selected_cases(
+            matrix, selection
+        ):
+            raise ValueError("incomplete local storage recovery evidence")
+        local_cluster.verify_run(report, LOCAL_STORAGE_CASES, builds["antfly"][1])
     if inputs is not None:
         fixture, sources, driver = inputs
-        report["sha256"].update(
-            plaintext_fixture=fixture[1],
-            python_sdk_source=canonical_json_sha256(
-                {name: pin[1] for name, pin in sources.items()}
-            ),
-            upgrade_driver=canonical_json_sha256(
-                {name: pin[1] for name, pin in driver.items()}
-            ),
-        )
-        report["embedded_upgrade"] = {
-            "fixture": EMBEDDED_FIXTURE,
+        report["sha256"]["python_sdk_source"] = _source_digest(sources)
+        capacity = focus == EMBEDDED_CAPACITY_FOCUS
+        driver_key = "maintenance_driver" if capacity else "upgrade_driver"
+        report["sha256"][driver_key] = _source_digest(driver)
+        evidence = {
             "binding": "python-source-tree",
             "expected_cases": sorted(selected_cases(matrix, selection)),
         }
+        if capacity:
+            report["embedded_capacity"] = evidence
+        elif live_writer:
+            report["embedded_writer"] = {"release": RELEASED_CLI_VERSION, **evidence}
+        else:
+            report["sha256"]["plaintext_fixture"] = fixture[1]
+            report["embedded_upgrade"] = {"fixture": EMBEDDED_FIXTURE, **evidence}
     if selection is not None:
         report["selection"] = {
             "focus": focus,
@@ -3862,17 +4132,18 @@ def qualify(
         ANTFLY_RELEASED_LAKE_BIN=str(tools["released"]),
         ANTFLY_RELEASED_LAKE_SHA256=released_sha256,
     )
+    # The server's lake KMS cases also import kms_fixture.py. Pin it
+    # before either suite starts so a combined receipt covers one generation.
+    kms_inputs = embedded_kms_inputs() if embedded_matrix is SDK_RECOVERY else None
     started = datetime.now(UTC)
     # These projects have different conftest modules and must run separately.
     cases, timings = run_suite(E2E, SERVER, env)
     embedded_env = env.copy()
     if embedded_library is not None:
-        embedded_env.update(
-            ANTFLY_LIBRARY=str(tools["embedded"]),
-            ANTFLY_LITE_REQUIRE_LIBRARY="1",
-            PYTHONPATH=str(EMBEDDED.parent / "src"),
-        )
+        _embedded_environment(embedded_env, tools["embedded"])
     embedded_cases, _ = run_suite(EMBEDDED, embedded_matrix, embedded_env)
+    if kms_inputs is not None:
+        timings = {**timings, "embedded_kms": _embedded_kms_receipt(kms_inputs)}
     return report_run(
         "local-loopback", tools, builds, started, cases + embedded_cases, timings
     )
@@ -3883,7 +4154,7 @@ def main():
     parser.add_argument(
         "--binary",
         type=Path,
-        help="Path to managed-raft-recovery-tests for managed-snapshot-tls, otherwise antfly",
+        help="Path to antfly or managed-raft-recovery-tests for managed-snapshot-tls. Omit for released-embedded-writer and embedded-capacity.",
     )
     parser.add_argument(
         "--focus", choices=sorted(FOCUSED), help="Run a scoped local check only"
@@ -3908,7 +4179,7 @@ def main():
     parser.add_argument(
         "--released",
         type=Path,
-        help=f"Plaintext writer from the Antfly v{RELEASED_CLI_VERSION} release",
+        help=f"Plaintext writer (library for released-embedded-writer, otherwise CLI) from Antfly v{RELEASED_CLI_VERSION} release",
     )
     parser.add_argument(
         "--released-sha256",
@@ -3922,7 +4193,7 @@ def main():
     parser.add_argument(
         "--embedded-library",
         type=Path,
-        help="Native Python SDK library for full KMS recovery, encrypted-retirement-quorum or released-embedded-upgrade",
+        help="Native Python SDK library for full KMS recovery, embedded-kms, embedded-capacity, encrypted-retirement-quorum, released-embedded-upgrade or released-embedded-writer",
     )
     args = parser.parse_args()
     if (args.case or args.list_cases) and not args.focus:
@@ -3932,7 +4203,7 @@ def main():
         return
     if args.client_binary is not None and args.focus != GO_TLS_FOCUS:
         parser.error("--client-binary requires --focus go-sdk-ingress")
-    if args.binary is None:
+    if args.binary is None and args.focus not in EMBEDDED_LIBRARY_ONLY:
         name = (
             "managed-raft-recovery-tests" if args.focus == SNAPSHOT_FOCUS else "antfly"
         )
@@ -3948,7 +4219,7 @@ def main():
             ):
                 parser.error("focused checks cannot qualify full-suite inputs")
             writer = {"proxy": args.proxy} if args.focus in PROXY_ENV else {}
-            if args.focus in RELEASE_FOCUSES:
+            if args.focus in RELEASE_FOCUSES or args.focus == EMBEDDED_WRITER_FOCUS:
                 if not args.released or not args.released_sha256:
                     parser.error("upgrade requires --released and --released-sha256")
                 writer = {

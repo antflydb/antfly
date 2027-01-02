@@ -41,6 +41,21 @@ pub const Plan = struct {
     physical: []const catalog.AggregateWeight,
     width: usize,
 
+    /// Negotiate and capture the same exact tuple across all readers. Project
+    /// only bound inputs, while the replay row itself keeps its original width.
+    pub fn replayRequest(a: A, node: *const binding.Node) !catalog.AggregateWeight {
+        const demand = node.retainedDemand();
+        if (demand) |live| if (live.len != node.columns.len) return error.InvalidSqlBackendResponse;
+        const count = if (demand) |live| std.mem.countScalar(bool, live, true) else node.columns.len;
+        const fields = try a.alloc([]const u8, count);
+        var next: usize = 0;
+        for (node.columns, 0..) |column, index| {
+            if (demand) |live| if (!live[index]) continue;
+            fields[next] = column.internal;
+            next += 1;
+        }
+        return .{ .fields = fields, .multiplicity = .exact };
+    }
     pub fn init(a: A, root: *const binding.Node, requests: []const catalog.AggregateWeight, cursors: []const catalog.Cursor) anyerror!?Plan {
         return initWithParameters(a, root, requests, cursors, &.{});
     }
@@ -368,12 +383,8 @@ pub const Plan = struct {
         const terminal: Terminal = switch (node.operation) {
             .scan => .scan,
             .materialized_ref => |source| blk: {
-                // Capture one complete exact tuple for every reader, never a
-                // consumer-specific dependency partition or presence count.
-                const fields = try a.alloc([]const u8, source.columns.len);
-                for (source.columns, fields) |column, *field| field.* = column.internal;
                 const input = try a.alloc(catalog.AggregateWeight, 1);
-                input[0] = .{ .fields = fields, .multiplicity = .exact };
+                input[0] = try replayRequest(a, source);
                 const nested = try child(a, source, input, cursors, parameters, depth + 1);
                 width += nested.width;
                 break :blk .{ .replay = .{ .child = nested } };

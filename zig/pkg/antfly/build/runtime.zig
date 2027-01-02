@@ -304,6 +304,12 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         if (unit == .api_kernel and strip and optimize == .debug and
             target.result.cpu.arch == .aarch64 and target.result.os.tag == .linux)
             role_artifact.link_function_sections = true;
+        // The shared-owner audit checks private implementations in every
+        // archive, including consumers. Stripped ELF drops local symbols
+        // but preserves the names of per-function input sections.
+        if (strip and optimize == .debug and target.result.os.tag == .linux and
+            production_antfly_imports.shared_lake_execution and production_antfly_imports.image_native_contract != null)
+            role_artifact.link_function_sections = true;
         if (stage_remote and (unit == .api_kernel or unit == .storage_kernel)) {
             // Release Zig's frontend before LLVM emits the two largest adapters.
             // Keep both steps inside the existing owner and link contract.

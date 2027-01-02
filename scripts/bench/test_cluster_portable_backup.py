@@ -20,7 +20,8 @@ import os
 import random
 import signal
 import subprocess
-from contextlib import nullcontext
+import sys
+from contextlib import contextmanager, nullcontext
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +31,7 @@ import pytest
 import requests
 
 import cluster_portable_backup as bench
+import verify_cluster_portable_backup as review
 from cluster_portable_backup import seed_identified_batch
 
 
@@ -256,7 +258,9 @@ def test_server_rss_tracks_each_process_and_simultaneous_peak(monkeypatch, rss_c
     with bench.sample_server_rss(rss_cluster) as rss:
         pass
     rss_cluster.assert_processes_alive.assert_called_once()
-    ps.assert_called_with(["ps", "-o", "pid=", "-o", "rss=", "-p", "1,2"], text=True)
+    ps.assert_called_with(
+        ["ps", "-o", "pid=", "-o", "rss=", "-p", "1,2"], text=True, timeout=5
+    )
     assert rss == {
         "server_rss_start_bytes": 30 * 1024,
         "server_rss_sampled_peak_bytes": 65 * 1024,
@@ -294,6 +298,63 @@ def test_server_rss_requires_all_voters_at_exit(
     )
     with pytest.raises(ValueError, match=error):
         with bench.sample_server_rss(rss_cluster):
+            pass
+
+
+def test_cold_server_rss_tracks_restarted_voters_without_polling_reaped_pids(
+    monkeypatch, rss_cluster
+):
+    from threading import Event
+
+    rss_cluster.data_node_ids = [4, 5]
+    rss_cluster.data_procs = [
+        SimpleNamespace(pid=pid, poll=lambda: -9) for pid in (2, 3)
+    ]
+    first = Event()
+    sampled = Event()
+    final = Event()
+
+    class Schedule:
+        def wait(self, timeout):
+            assert timeout == bench.SERVER_RSS_INTERVAL_SECONDS
+            if not first.is_set():
+                rss_cluster.data_procs[0] = SimpleNamespace(pid=4)
+                first.set()
+                return False
+            sampled.set()
+            assert final.wait(5)
+            return True
+
+        def set(self):
+            final.set()
+
+    monkeypatch.setattr(bench, "Event", Schedule)
+    ps = Mock(side_effect=["1 20\n", "1 30\n4 70\n", "1 12\n4 31\n5 35\n"])
+    monkeypatch.setattr(subprocess, "check_output", ps)
+    with bench.sample_server_rss(rss_cluster, restarting_data=True) as rss:
+        assert sampled.wait(5)
+        rss_cluster.data_procs[1] = SimpleNamespace(pid=5)
+    assert [call.args[0][-1] for call in ps.call_args_list] == ["1", "1,4", "1,4,5"]
+    assert rss["server_rss_samples"] == 3
+    assert rss["server_rss_full_samples"] == 1
+    assert rss["server_rss_start_bytes"] == 20 * 1024
+    assert rss["server_rss_sampled_peak_bytes"] == 100 * 1024
+    assert rss["server_rss_by_process"]["data-5"] == {
+        "start_bytes": 0,
+        "sampled_peak_bytes": 35 * 1024,
+        "at_server_peak_bytes": 0,
+    }
+
+
+def test_cold_rss_requires_a_stopped_then_restarted_roster(monkeypatch, rss_cluster):
+    monkeypatch.setattr(subprocess, "check_output", Mock(return_value="1 20\n"))
+    rss_cluster.data_procs[0].poll = lambda: None
+    with pytest.raises(ValueError, match="requires stopped"):
+        with bench.sample_server_rss(rss_cluster, restarting_data=True):
+            pass
+    rss_cluster.data_procs[0].poll = lambda: -9
+    with pytest.raises(ValueError, match="missing restarted"):
+        with bench.sample_server_rss(rss_cluster, restarting_data=True):
             pass
 
 
@@ -683,9 +744,11 @@ def paired_restore(tmp_path, monkeypatch):
         return path
 
     bundle = b"a" * 4096
-    wrapped = b"b" * 8192
 
     def measure(binary, operation, *argv, stdout=None, **kwargs):
+        # Each AFE export of the stable clear bundle has a fresh stream.
+        wrapped = bytes([len(trial.submissions) + 1]) * 8192
+
         def option(flag):
             return argv[argv.index(flag) + 1]
 
@@ -696,9 +759,10 @@ def paired_restore(tmp_path, monkeypatch):
             report = inspection(encrypted)
             report["source"]["sha256"] = hashlib.sha256(bundle).hexdigest()
             if encrypted:
-                report["source"]["archive_protection"]["ciphertext_sha256"] = (
-                    hashlib.sha256(wrapped).hexdigest()
-                )
+                protection = report["source"]["archive_protection"]
+                protection["ciphertext_sha256"] = hashlib.sha256(wrapped).hexdigest()
+                protection["stream_id"] = f"{len(trial.submissions) + 1:032x}"
+                protection["key_dependency"]["member"] = protection["stream_id"]
             stdout.write(json.dumps(report).encode())
         elif operation == "restore" and "--job-id" in argv:
             # A different job from the first endpoint must be ignored. Late
@@ -744,7 +808,9 @@ def paired_restore(tmp_path, monkeypatch):
     monkeypatch.setattr(
         bench,
         "sample_server_rss",
-        lambda _: nullcontext({"server_rss_sampled_peak_bytes": 8192}),
+        lambda _, *, restarting_data=False: nullcontext(
+            {"server_rss_sampled_peak_bytes": 4096 if restarting_data else 8192}
+        ),
     )
     return trial
 
@@ -775,10 +841,16 @@ def test_late_success_cannot_qualify_a_restore_or_contaminate_the_next_trial(
     assert sample["verified_replica_rows"] == 3 * args.rows
     assert sample["restore"]["peak_rss_bytes"] == 512
     assert sample["restore"]["server_rss_sampled_peak_bytes"] == 8192
+    assert sample["cold_recovery_server_rss"]["server_rss_sampled_peak_bytes"] == 4096
     assert sample["restore_job"] == {
         "job_id": "12",
         "created_at_ms": 1000,
         "table_manifest_sha256": MANIFEST_PIN,
+        "phase": "succeeded",
+        "cancel_requested": False,
+        "published_table_count": 1,
+        "completed_table_count": 1,
+        "durability_pending_table_count": 0,
     }
     assert "archive_operation_costs" not in report
 
@@ -873,6 +945,32 @@ def test_incomplete_restore_receipt_never_reaches_cold_reopen(
     assert "archive_operation_costs" not in trial.report
 
 
+def test_pair_requires_same_staged_manifest_before_cold_reopen(
+    paired_restore, monkeypatch
+):
+    trial = paired_restore
+    original = stage_manifest
+
+    def stage(repository):
+        path = original(repository)
+        if trial.submissions:
+            # The second job agrees with its own staged file, but the file
+            # is no longer the manifest verified in the first restore.
+            changed = STAGED_MANIFEST + b" "
+            path.write_bytes(changed)
+            trial.complete["table_manifest_sha256"] = hashlib.sha256(
+                changed
+            ).hexdigest()
+        return path
+
+    monkeypatch.setattr(sys.modules[__name__], "stage_manifest", stage)
+    with pytest.raises(ValueError, match="paired restores staged different manifests"):
+        bench.run(trial.args, trial.root, trial.report)
+    assert trial.submissions == ["afe", "afb"]
+    assert trial.clusters[1].restarted and not trial.clusters[2].restarted
+    assert "archive_operation_costs" not in trial.report
+
+
 def wal(backend, group, voter):
     if backend == "raft":
         return f"antfly/data-raft/wal/v1/{voter:032x}/{group}/{voter}"
@@ -963,6 +1061,230 @@ def test_protected_pair_audits_every_stopped_voter_before_and_after_restart(
         assert restored.refresh_table_identity.call_count == (
             1 if backend == "raft" else 0
         )
+
+
+def _review_trial(trial, monkeypatch, backend="quepaxa", protection="all"):
+    args = trial.args
+    args.backend = backend
+    args.trials = 2
+    args.protect_replicas = protection == "all"
+    args.protect_restore_replicas = protection == "restore"
+    args.backup_deadline_seconds = 300
+
+    def audit(cluster, groups, markers):
+        return inventory(
+            backend, groups, cluster.data_node_ids, trial.clusters.index(cluster) * 42
+        )
+
+    def rss(_, *, restarting_data=False):
+        by_process = {}
+        for role, members in (("metadata", range(1, 4)), ("data", range(4, 7))):
+            for member in members:
+                by_process[f"{role}-{member}"] = {
+                    "start_bytes": 0 if restarting_data and role == "data" else 1024,
+                    "sampled_peak_bytes": 3072,
+                    "at_server_peak_bytes": 2048,
+                }
+        sample = {
+            "server_rss_start_bytes": (3 if restarting_data else 6) * 1024,
+            "server_rss_sampled_peak_bytes": 6 * 2048,
+            "server_rss_by_process": by_process,
+            "server_rss_samples": 8,
+        }
+        if restarting_data:
+            sample["server_rss_full_samples"] = 6
+        return nullcontext(sample)
+
+    monkeypatch.setattr(bench, "_assert_table_protection", audit)
+    monkeypatch.setattr(bench, "sample_server_rss", rss)
+    bench.run(args, trial.root, trial.report)
+    return trial.report
+
+
+def _save_review(trial):
+    path = trial.root / "paired.json"
+    path.write_text(json.dumps(trial.report, sort_keys=True))
+    args = vars(trial.args).copy()
+    binary = args.pop("binary")
+    return SimpleNamespace(
+        **args,
+        report=path,
+        report_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+        max_restore_server_rss_bytes=None,
+        max_cold_server_rss_bytes=None,
+    )
+
+
+def test_cleanup_failure_marks_an_otherwise_completed_report_failed(
+    monkeypatch, capsys, tmp_path
+):
+    @contextmanager
+    def workspace(*, dir):
+        yield dir
+        raise OSError("cleanup failed")
+
+    monkeypatch.setattr(bench.tempfile, "TemporaryDirectory", workspace)
+    monkeypatch.setattr(bench, "parse_args", lambda: SimpleNamespace(work_dir=tmp_path))
+    monkeypatch.setattr(bench, "_isolate_owner_workspace", Mock())
+    monkeypatch.setattr(
+        bench, "run", lambda args, path, report: report.update(status="completed")
+    )
+    with pytest.raises(OSError, match="cleanup failed"):
+        bench.main()
+    assert json.loads(capsys.readouterr().out)["status"] == "failed"
+
+
+def test_offline_review_checks_identified_seed_and_owner_handoff(
+    paired_restore, monkeypatch
+):
+    trial = paired_restore
+    trial.args.first_archive = "afb"
+    trial.args.identified_seed = trial.args.exercise_restore_owner_handoff = True
+    monkeypatch.setattr(bench, "seed_identified_batch", Mock(return_value=1))
+    measure = bench.measure_restore
+
+    def retry(*args):
+        return measure(*args) | {"admission_retries": 1}
+
+    monkeypatch.setattr(bench, "measure_restore", retry)
+    report = _review_trial(trial, monkeypatch)
+    assert review.verify(_save_review(trial))["pairs"] == 2
+    first = report["samples"]["afb"][0]["restore"]
+    first.pop("admission_retries")
+    with pytest.raises(ValueError, match="admission retries"):
+        review.verify(_save_review(trial))
+    first["admission_retries"] = 1
+    report["source_seed"]["shards"][2]["verified_uncertain_batches"] = 1
+    with pytest.raises(ValueError, match="uncertain batch"):
+        review.verify(_save_review(trial))
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("protection", ["all", "restore", "volume"])
+def test_offline_cluster_review_checks_real_producer_output(
+    paired_restore, monkeypatch, capsys, backend, protection
+):
+    trial = paired_restore
+    report = _review_trial(trial, monkeypatch, backend, protection)
+    args = _save_review(trial)
+    args.max_restore_server_rss_bytes = args.max_cold_server_rss_bytes = 6 * 2048
+    trial.args.binary.unlink()  # only the pinned report is needed for review
+    command = ["verify_cluster_portable_backup.py"]
+    for field, value in vars(args).items():
+        if value is not False:
+            command.append("--" + field.replace("_", "-"))
+            if value is not True:
+                command.append(str(value))
+    monkeypatch.setattr(sys, "argv", command)
+    capsys.readouterr()
+    review.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "consistent"
+    assert result["pairs"] == 2
+    assert result["verified_replica_rows_per_sample"] == 192
+    assert result["archive_operation_costs"] == report["archive_operation_costs"]
+    for mode in ("afb", "afe"):
+        assert (
+            result["cold_recovery"][mode]["server_rss_sampled_peak_bytes"] == 6 * 2048
+        )
+        assert result["cold_recovery"][mode]["seconds"] > 0
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("status", "failed"),
+        ("failed_samples", [{"trial": 1}]),
+        ("incomplete_sample", None),
+        ("backend", "raft"),
+        ("source_verified_directory_stores", 41),
+        ("source_seed.pending_batch", {}),
+        ("source_seed.shards.0.identified_batch_retries", 1),
+        ("extra_diagnostic", float("nan")),
+        ("source_verification.verified_replica_rows", 191),
+        ("fixture_sha256", "1" * 64),
+        ("samples.afb.0.trial", True),
+        ("samples.afe.1.sequence", 3),
+        ("samples.afb.0.verified_replica_rows", 191),
+        ("samples.afe.1.verified_store_counts_after_restart.consensus_wal", 8),
+        ("samples.afe.1.bundle_sha256", "2" * 64),
+        ("samples.afb.1.archive_sha256", "2" * 64),
+        ("samples.afb.0.stream_id", "2" * 32),
+        ("samples.afe.1.archive_cipher", "other"),
+        ("samples.afe.1.restore_job.phase", "pending"),
+        ("samples.afb.1.restore_job.durability_pending_table_count", False),
+        ("samples.afb.1.restore_job.table_manifest_sha256", "0" * 64),
+        ("samples.afe.0.restore_job.table_manifest_sha256", "e" * 64),
+        ("samples.afb.0.restore.seconds", 0),
+        ("samples.afb.0.cold_recovery_seconds", float("inf")),
+        ("samples.afe.1.restore.server_rss_by_process.data-5.at_server_peak_bytes", 1),
+        ("samples.afb.1.cold_recovery_server_rss.server_rss_full_samples", 0),
+        (
+            "samples.afb.1.cold_recovery_server_rss.server_rss_by_process.data-5.start_bytes",
+            1024,
+        ),
+        ("samples.afe.0.cold_recovery_server_rss.server_rss_sampled_peak_bytes", 12345),
+        (
+            "samples.afe.0.cold_recovery_server_rss.server_rss_by_process.data-6.sampled_peak_bytes",
+            2500,
+        ),
+        ("archive_operation_costs.afe.restore.archive_mib_per_second", 0.01),
+    ],
+)
+def test_offline_review_rejects_inconsistent_repinned_cluster_receipts(
+    paired_restore, monkeypatch, field, value
+):
+    trial = paired_restore
+    row = _review_trial(trial, monkeypatch)
+    *path, key = field.split(".")
+    for name in path:
+        row = row[int(name) if isinstance(row, list) else name]
+    row[key] = value
+    with pytest.raises(ValueError):
+        review.verify(_save_review(trial))
+
+
+def test_offline_review_rejects_missed_or_repeated_trials(paired_restore, monkeypatch):
+    trial = paired_restore
+    samples = _review_trial(trial, monkeypatch)["samples"]
+    second = samples["afe"].pop()
+    with pytest.raises(ValueError, match="paired cluster trials"):
+        review.verify(_save_review(trial))
+    samples["afe"].append(second)
+    second["stream_id"] = samples["afe"][0]["stream_id"]
+    with pytest.raises(ValueError, match="repeated AFE"):
+        review.verify(_save_review(trial))
+
+
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        ("binary_sha256", "1" * 64),
+        ("report_sha256", "2" * 64),
+        ("rows", 65),
+        ("value_bytes", 8),
+        ("trials", 1),
+        ("protect_replicas", False),
+        ("first_archive", "afb"),
+        ("backup_deadline_seconds", 301),
+        ("restore_wait_seconds", 600),
+        ("scratchless_plaintext", False),
+        ("exercise_restore_owner_handoff", True),
+        ("identified_seed", True),
+        ("max_restore_server_rss_bytes", 12287),
+        ("max_cold_server_rss_bytes", 12287),
+    ],
+)
+def test_offline_cluster_review_uses_external_expectations(
+    paired_restore, monkeypatch, option, value
+):
+    trial = paired_restore
+    _review_trial(trial, monkeypatch)
+    args = _save_review(trial)
+    setattr(args, option, value)
+    with pytest.raises(ValueError):
+        review.verify(args)
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])

@@ -381,18 +381,27 @@ pub fn requireScanGeneration(scratch: std.mem.Allocator, txn: anytype, namespace
 }
 
 fn dagResolverEnvelope(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    return resolverEnvelope(a, raw, @import("catalog/resolver_catalog.zig").dag_constraint_reader_version);
+}
+
+fn resolverEnvelope(a: std.mem.Allocator, raw: []const u8, floor: u32) ![]const u8 {
     const resolver = @import("catalog/resolver_catalog.zig");
     const catalog = if (raw.len == 0) "[]" else raw;
-    if (try resolver.catalogReaderVersion(a, catalog) >= resolver.dag_constraint_reader_version) return raw;
-    return resolver.versionedCatalog(a, catalog, resolver.dag_constraint_reader_version);
+    if (try resolver.catalogReaderVersion(a, catalog) >= floor) return raw;
+    return resolver.versionedCatalog(a, catalog, floor);
 }
 
 /// A database opened by an earlier binary must not admit writes while a DAG
 /// source cut or a certified domain is present. Persist the permanent floor
 /// alongside the fence, including the baseline of a pending format reservation.
 pub fn stageDagReaderFloor(scratch: std.mem.Allocator, txn: anytype) !void {
+    return stageReaderFloor(scratch, txn, @import("catalog/resolver_catalog.zig").dag_constraint_reader_version);
+}
+
+/// Permanent format changes must advance the same floor in the active
+/// catalog and in any pending replacement's rollback state.
+pub fn stageReaderFloor(scratch: std.mem.Allocator, txn: anytype, floor: u32) !void {
     const resolver = @import("catalog/resolver_catalog.zig");
-    const floor = resolver.dag_constraint_reader_version;
     const previous = try resolver.readAuthoritativeReaderVersion(txn, resolver.supported_reader_version);
     if (previous >= floor) return;
     const effective = try resolver.readMinimumReaderVersion(txn, resolver.supported_reader_version);
@@ -400,7 +409,7 @@ pub fn stageDagReaderFloor(scratch: std.mem.Allocator, txn: anytype) !void {
         try txn.put(resolver.replacement_reader_base_key, try resolver.readerVersionBytes(floor));
     try txn.put(resolver.minimum_reader_key, try resolver.readerVersionBytes(@max(floor, effective)));
     const raw = try get(txn, resolver_key);
-    const envelope = try dagResolverEnvelope(scratch, raw);
+    const envelope = try resolverEnvelope(scratch, raw, floor);
     if (!std.mem.eql(u8, raw, envelope)) {
         try @import("relational/integrity/topology.zig").requireUnfencedOrUnchanged(txn, resolver_key, envelope);
         try txn.put(resolver_key, envelope);

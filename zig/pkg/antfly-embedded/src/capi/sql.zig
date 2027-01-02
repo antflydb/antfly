@@ -967,7 +967,7 @@ pub fn Adapter(comptime native: type) type {
         /// them to real rows), kept for requests `commitCoordinatedLocal`
         /// does not cover -- see `eligibleForLocalDecision`.
         fn commitCoordinatedTwoPhase(self: *Self, request: contract.TableCommitRequest) !catalog.MutationOutcome {
-            const io = self.db.backend_runtime.io() orelse return error.UnsupportedSqlExecution;
+            const io = @import("handles.zig").statementIo(self.db) orelse return error.UnsupportedSqlExecution;
             const now: u64 = @intCast(@max(0, std.Io.Clock.real.now(io).nanoseconds));
             const outcomes = dependencies.sql_errors;
             const coordinator = @import("sql_commit.zig");
@@ -1076,7 +1076,7 @@ pub fn Adapter(comptime native: type) type {
 
         fn generateRowId(ptr: *anyopaque, alloc: std.mem.Allocator) ![]const u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return dependencies.storage_row_identity.generate(alloc, self.db.backend_runtime.io() orelse return error.UnsupportedSqlExecution);
+            return dependencies.storage_row_identity.generate(alloc, @import("handles.zig").statementIo(self.db) orelse return error.UnsupportedSqlExecution);
         }
 
         // A replacement may have the same logical ID as the prepared table.
@@ -1116,7 +1116,7 @@ pub fn Adapter(comptime native: type) type {
             errdefer alloc.free(cursors);
             statement.* = .{ .alloc = alloc, .cursors = cursors };
             var request_owners: [64]?*DB = @splat(null);
-            const io = self.db.backend_runtime.io() orelse return error.SqlStatementReadUnavailable;
+            const io = @import("handles.zig").statementIo(self.db) orelse return error.SqlStatementReadUnavailable;
             const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(5));
             var search_arena = std.heap.ArenaAllocator.init(alloc);
             defer search_arena.deinit();

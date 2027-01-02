@@ -87,6 +87,27 @@ func TestErrorCodeMetadataMatchesCABI(t *testing.T) {
 	}
 }
 
+func TestRunUntilIdleReleasesFailureDiagnostic(t *testing.T) {
+	db, err := CreateHosted(filepath.Join(t.TempDir(), "maintenance.aflite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Use a real caller-owned stats allocation for the stalled response.
+	out, err := db.runUntilIdleBuffer()
+	if err != nil || out.ptr == nil || out.len == 0 {
+		t.Fatalf("expected nonempty native status, got %v", err)
+	}
+	failure := &NativeError{Code: Stalled, Detail: "RunUntilIdleNoProgress"}
+	body, err := takeIdleBuffer(&out, failure)
+	if body != nil || err != failure || !errors.Is(err, Stalled) {
+		t.Fatalf("unexpected maintenance result: %q %v", body, err)
+	}
+	if out.ptr != nil || out.len != 0 {
+		t.Fatal("native maintenance diagnostic was not released")
+	}
+}
+
 func containsString(values []string, value string) bool {
 	for _, item := range values {
 		if item == value {

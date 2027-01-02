@@ -576,24 +576,35 @@ def bearer_reader(client, credential):
 
 
 @contextmanager
-def revocable_statement(api, permissions, case, updated, credential, *, logs=()):
-    """Hold the pre-write view, then remove its read grant without deleting the key."""
+def held_statement(api, case, credential, connections, transactions, *, logs=()):
+    """Keep one authenticated transaction open across the caller's transition."""
     query = f'SELECT "body" FROM "{case.table}"'
     original = sorted([row["body"]] for row in case.rows.values())
-    assert case.rows != updated.rows
     with (
         bearer_reader(api, credential) as reader,
-        _sql_connection(reader.session, reader.api_url, case, set(), set(), logs) as (
-            execute,
-            repeatable_read,
-        ),
+        _sql_connection(
+            reader.session, reader.api_url, case, connections, transactions, logs
+        ) as (execute, repeatable_read),
         repeatable_read(),
     ):
 
         def retained(phase):
-            if sorted(execute(query, phase)["rows"]) != original:
+            result = execute(query, phase)
+            if phase == "withdrawn":
+                return result.status_code
+            if sorted(result["rows"]) != original:
                 raise AssertionError(f"{case.mode} SQL reader lost its pre-write view")
+            # execute checks HTTP 200 and the original transaction identity.
+            return 200
 
+        yield retained
+
+
+@contextmanager
+def revocable_statement(api, permissions, case, updated, credential, *, logs=()):
+    """Hold the pre-write view, then remove its read grant without deleting the key."""
+    assert case.rows != updated.rows
+    with held_statement(api, case, credential, set(), set(), logs=logs) as retained:
         retained("capture")
         yield
         retained("retained")
@@ -601,12 +612,12 @@ def revocable_statement(api, permissions, case, updated, credential, *, logs=())
         try:
             # The same open connection and bearer must be denied while the
             # independent admin can still read the replacement image.
-            execute(query, "withdrawn")
+            retained("withdrawn")
             positions = tuple(log_positions(logs))
             control = api.request_raw(
                 "POST",
                 "/sql",
-                json={"statement": query},
+                json={"statement": f'SELECT "body" FROM "{case.table}"'},
                 timeout=30,
                 allow_redirects=False,
             )

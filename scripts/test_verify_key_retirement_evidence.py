@@ -24205,6 +24205,7 @@ def _standby_seed_scope(
     row[validated] = True
     if metadata:
         row["manifest_bytes"] = 8
+        row["checkpoint_sha256"] = hashlib.sha256(b"metadata checkpoint").hexdigest()
     if fault == "generation":
         row["generation"] = "ha-2"
     elif fault == "topology":

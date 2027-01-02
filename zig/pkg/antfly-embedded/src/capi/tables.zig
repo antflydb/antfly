@@ -51,6 +51,9 @@ fn openTable(handle: *h.Handle, name: []const u8, id: u64) !*Table {
     defer alloc.free(path);
     var options = handle.embedded_open_options;
     options.open_mode = handle.open_mode;
+    if (options.embedded_directory_upgrade) |*admission| {
+        admission.parent = .{ .manager = handle.db.core.index_manager, .store = handle.db.core.store };
+    }
     options.backend_runtime = handle.db.backend_runtime;
     options.identity_namespace = .{ .table_id = id, .shard_id = id, .range_id = id };
     options.prefer_existing_identity_namespace = false;

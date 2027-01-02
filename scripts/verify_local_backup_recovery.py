@@ -28,7 +28,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-from recovery.authority import open_pinned, pin_file, read_pinned
+from recovery.authority import pin_file, read_pinned
 from recovery.archives import (
     lite_probe_digest,
     managed_table_inventory,
@@ -39,17 +39,13 @@ from recovery.drills import (
     ArchiveRecovery,
     VerificationError,
     archive_authority,
-    check_lite_document,
-    inspect_destination,
-    lite_restore_evidence,
     pin_recovery_cli,
-    private_download,
-    recovery_cli,
     remaining_seconds,
+    require_fields,
+    restore_snapshot,
 )
 from recovery.evidence import (
     audit_timestamp,
-    bounded_recovery_chunks,
     timestamp,
     unique_fields,
 )
@@ -64,11 +60,6 @@ from recovery.retained_inventory import (
     inventory,
     native_primary_owner_groups,
 )
-
-
-def require_fields(value, names):
-    if not isinstance(value, dict) or value.keys() != set(names):
-        raise ValueError("invalid recovery fields")
 
 
 @dataclass(frozen=True)
@@ -87,41 +78,6 @@ class PreparedCopy:
     @property
     def pins(self):
         return (*self.source_pins, self.staging, *self.authority)
-
-
-def restore_snapshot(args, source_pins, work, authority):
-    # Inspect a private copy. A lookup alone need not read all encrypted pages.
-    keyring = args.file_keyring
-    target = work / "recovered.aflite"
-    digest = hashlib.sha256()
-    remaining_seconds(args.deadline)
-    with open_pinned(source_pins) as (retained, size):
-        if not size or size != args.archive_size:
-            raise VerificationError("snapshot size differs from inventory")
-        with target.open("xb") as restored:
-            for chunk in bounded_recovery_chunks(retained, size, args.deadline):
-                digest.update(chunk)
-                restored.write(chunk)
-    remaining_seconds(args.deadline)
-    if digest.hexdigest() != args.archive_sha256:
-        raise VerificationError("snapshot differs from inventory")
-    generation = private_download(target, args.archive_size)
-    if not current_generations(authority):
-        raise VerificationError("snapshot keyring changed during acquisition")
-    observed = (*authority, generation)
-    cli = recovery_cli(args, work, observed)
-    canary = check_lite_document(
-        cli,
-        target,
-        keyring,
-        args.document_key,
-        args.document_sha256,
-        observed,
-    )
-    proof = inspect_destination(cli, target, keyring)
-    if proof["sha256"] != args.archive_sha256 or not current_generations([generation]):
-        raise VerificationError("snapshot changed during recovery")
-    return {"lite_restore": lite_restore_evidence(proof, canary)}
 
 
 def prepare_copy(options, copy, source, probe):

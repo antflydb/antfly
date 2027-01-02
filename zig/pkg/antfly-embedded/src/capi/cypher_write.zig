@@ -43,7 +43,7 @@ pub const Writer = struct {
     fn newIdentity(ptr: *anyopaque, a: A, table: []const u8, _: bool) !cypher.value.Identity {
         const self = cast(ptr);
         var nonce: [16]u8 = undefined;
-        try (self.read.handle.db.backend_runtime.io() orelse return error.BackendRuntimeIoUnavailable).randomSecure(&nonce);
+        try (h.statementIo(&self.read.handle.db) orelse return error.BackendRuntimeIoUnavailable).randomSecure(&nonce);
         return .{ .table = table, .key = try std.fmt.allocPrint(a, "cypher:{s}", .{std.fmt.bytesToHex(nonce, .lower)}) };
     }
     fn commit(ptr: *anyopaque, a: A, _: []const cypher.backend.Mutation) !void {
@@ -71,7 +71,7 @@ pub const Writer = struct {
             request.* = .{ .normalized_graph_rows = true, .table_name = plan.table, .schema_version = if (guard.schema_version == 0) null else guard.schema_version, .writes = writes, .deletes = plan.deletes.items, .graph_writes = edges, .graph_deletes = removed };
         }
         var id: types.TxnId = undefined;
-        if (self.request_id) |encoded| id = try parseId(encoded) else try (self.read.handle.db.backend_runtime.io() orelse return error.BackendRuntimeIoUnavailable).randomSecure(&id);
+        if (self.request_id) |encoded| id = try parseId(encoded) else try (h.statementIo(&self.read.handle.db) orelse return error.BackendRuntimeIoUnavailable).randomSecure(&id);
         self.scope.transaction_id = id;
         var out_id: ?types.TxnId = null;
         self.outcome = self.commitPrepared(a, requests, id, &out_id) catch |err| {

@@ -83,6 +83,9 @@ MANAGED_SQL_GRANTS = {
         "composite-mapping-grants",
         "set-projection-grants",
         "shared-projection-grants",
+        "two-source-set-grants",
+        "two-source-union-all-grants",
+        "two-source-except-grants",
         "decrypt-revoked",
         "public-retained",
         "spill-clean",
@@ -417,7 +420,13 @@ def migration_evidence(name):
                 metadata_verified=True,
             ),
             journals=dict(files=5, encrypted_volume=True),
-            checkpoints=dict(generation=generation, sha256=pin("seed"), size_bytes=821),
+            checkpoints=dict(
+                generation=generation,
+                sha256=pin("seed"),
+                size_bytes=821,
+                topology_sha256=pin("seed-topology"),
+                checkpoint_sha256=pin("seed-checkpoint"),
+            ),
             artifacts=dict(
                 authenticated=True,
                 metadata_key_id="metadata",
@@ -482,6 +491,8 @@ def migration_evidence(name):
                 verified_copies=8,
                 inventory_sha256=pin("standby-inventory"),
                 archive_sha256=pin("seed"),
+                topology_sha256=pin("seed-topology"),
+                checkpoint_sha256=pin("seed-checkpoint"),
                 fence_sha256="b" * 64,
                 durable_lsn=6,
             ),
@@ -976,11 +987,47 @@ def standby_tls_report():
     }
 
 
+def voter_grant_evidence(name):
+    backend = name.rsplit("[", 1)[1].removesuffix("]")
+    return dict(
+        backend=backend,
+        gateway=4,
+        departing=6,
+        incoming=7,
+        survivors=[4, 5, 7],
+        modes={
+            mode: dict(
+                backend=backend,
+                table=f"retained_{mode}",
+                storage_mode=mode,
+                group=index,
+                held="200:200:403:200",
+                gateway="403:200:200",
+                rejoin="200:200:403:200:403:200:200",
+                before_sha256=hashlib.sha256(
+                    f"{name}/{mode}/before".encode()
+                ).hexdigest(),
+                after_sha256=hashlib.sha256(
+                    f"{name}/{mode}/after".encode()
+                ).hexdigest(),
+            )
+            for index, mode in enumerate(("document", "relational"), 1)
+        },
+    )
+
+
 def results(path, names, *, volume=False):
     suite = ET.Element("testsuite")
     for name in names:
         module, test = name.split(".py::")
         case = ET.SubElement(suite, "testcase", classname=module, name=test)
+        if scenario := local.LOCAL_STORAGE_CASES.get(name):
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="local_storage_recovery",
+                value=json.dumps({"scenario": scenario}),
+            )
         if name in local.RESTORE_CASES or name == local.RESTORE_DRAIN_CASE:
             props = ET.SubElement(case, "properties")
             restore = restore_evidence(name)
@@ -1010,6 +1057,13 @@ def results(path, names, *, volume=False):
                 "property",
                 name="replica_takeover",
                 value=json.dumps(takeover_evidence(name)),
+            )
+        if name in local.VOTER_GRANT_CASES:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="voter_read_grants",
+                value=json.dumps(voter_grant_evidence(name)),
             )
         if name in local.PAGE_CASES:
             groups = list(range(local.PAGE_WIDTH + 1, 0, -1))
@@ -1149,6 +1203,8 @@ def results(path, names, *, volume=False):
             marker = "encrypted_checkpoint_volume"
             if name in local.migration.NODES or name in local.migration.TAKEOVER_NODES:
                 marker = "encrypted_migration_remount"
+            elif name in local.CAPACITY_CASES:
+                marker = "encrypted_maintenance_capacity"
             elif name in local.CHECKPOINT_REMOUNT_CASES:
                 marker = "encrypted_checkpoint_remount"
             elif name in local.ARCHIVE_REMOUNT_CASES:
@@ -1307,7 +1363,7 @@ def results(path, names, *, volume=False):
             )
             for step in ("rerank-regrant", "embedding-regrant", outcome):
                 ET.SubElement(props, "property", name="ranked_revocation", value=step)
-        if module == "test_remote_document_revocation":
+        if name in local.REMOTE_DOCUMENT_CASES:
             backend = test.rsplit("[", 1)[1].removesuffix("]")
             props = ET.SubElement(case, "properties")
             for surface, status in REMOTE_DOCUMENT_STATUS.items():
@@ -1625,7 +1681,7 @@ def test_cluster_relay_requires_independent_proofs(tmp_path, key, fault):
         local.verify_results(path, matrix)
 
 
-def collected_ids(*selectors, directory=None):
+def _fixture_pytest(*selectors, directory=None):
     # Catch missing or renamed evidence before starting any voter. The
     # recovery CI environment does not install the E2E xdist scheduler.
     result = subprocess.run(
@@ -1633,7 +1689,6 @@ def collected_ids(*selectors, directory=None):
             sys.executable,
             "-m",
             "pytest",
-            "--collect-only",
             "-q",
             "--color=no",
             "-o",
@@ -1650,7 +1705,12 @@ def collected_ids(*selectors, directory=None):
         text=True,
     )
     assert result.returncode == 0, result.stdout
-    return sorted(line for line in result.stdout.splitlines() if ".py::" in line)
+    return result.stdout
+
+
+def collected_ids(*selectors, directory=None):
+    output = _fixture_pytest("--collect-only", *selectors, directory=directory)
+    return sorted(line for line in output.splitlines() if ".py::" in line)
 
 
 def collected_cases(module, *selectors):
@@ -1661,17 +1721,57 @@ def collected_cases(module, *selectors):
     ]
 
 
+def test_native_linux_plan_includes_local_storage_without_mount_tools(
+    tmp_path, monkeypatch
+):
+    # Use the base job's marker and real shard planner. An empty PATH keeps
+    # collection independent of a container engine, cluster CLI or disk tools.
+    ci = local.ROOT / "scripts/ci"
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(ci), str(local.E2E))))
+    monkeypatch.delenv("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES", raising=False)
+    monkeypatch.delenv("ANTFLY_E2E_SHARD_PLAN", raising=False)
+    monkeypatch.setenv("ANTFLY_E2E_DURATION_FILE", str(tmp_path / "history.json"))
+    marker = subprocess.check_output(
+        [sys.executable, ci / "zig_e2e_shard.py", "base-marker"], text=True
+    ).strip()
+    plan = tmp_path / "plan.json"
+    module = "test_local_storage_recovery.py"
+    observed = collected_cases(
+        module,
+        "-m",
+        marker,
+        "-p",
+        "zig_e2e_shard",
+        "--antfly-ci-plan-output",
+        str(plan),
+    )
+    filesystem = local.expected_cases(local.FOCUSED[local.LOCAL_STORAGE_FOCUS])
+    mounted = local.expected_cases(local.FOCUSED[local.LOCAL_VOLUME_FOCUS])
+    assert len(filesystem) == 3 and len(mounted) == 1
+    assert set(observed) == filesystem | mounted
+    assert set(observed) & local.VOLUME_ONLY_CASES == mounted
+    assignments = json.loads(plan.read_text())["assignments"]
+    assert sorted(assignments) == observed
+    assert all(shard.startswith("ordinary-") for shard in assignments.values())
+
+    # The same plan is used on hosts without any mount privileges. Even
+    # looking for the CLI must come after the explicit physical-disk opt-in.
+    (replacement,) = mounted
+    monkeypatch.setenv("ANTFLY_BIN", str(tmp_path / "missing"))
+    output = _fixture_pytest("-rs", replacement)
+    assert "1 skipped" in output and "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1" in output
+
+
 def test_server_and_focused_selectors_match_pytest_collection(monkeypatch):
     # Collect the union once. Shared test functions may be selected in full
     # by one scope and by individual parameter ID in another.
     monkeypatch.delenv("ANTFLY_QUALIFY_MIXED_FORWARDING", raising=False)
     matrices = {"server": local.SERVER}
     for focus, matrix in local.FOCUSED.items():
-        # These have separate whole-module or backend-filtered checks.
-        if (
-            focus not in local.DERIVED_BACKENDS
-            and focus != local.EMBEDDED_UPGRADE_FOCUS
-        ):
+        # The SDK suites collect in another project. The backend-filtered
+        # selectors have independent whole-module checks below.
+        if focus not in local.DERIVED_BACKENDS and focus not in local.EMBEDDED_SUITES:
             matrices[focus] = matrix
     selectors = {
         scope: {
@@ -2059,7 +2159,15 @@ def test_shared_checkpoint_inventory_is_the_only_dual_volume_mode():
     assert not local.VOLUME_ONLY_CASES.intersection(local.expected_cases(local.SERVER))
 
 
-@pytest.mark.parametrize("focus", [local.SECONDARY_FOCUS, local.REPLICA_FOCUS])
+@pytest.mark.parametrize(
+    "focus",
+    [
+        local.SECONDARY_FOCUS,
+        local.REPLICA_FOCUS,
+        local.VOTER_GRANT_FOCUS,
+        local.EMBEDDED_CAPACITY_FOCUS,
+    ],
+)
 def test_partial_inventory_inherits_owner_volume_evidence(tmp_path, focus):
     case = min(local.expected_cases(local.FOCUSED[focus]) & local.VOLUME_ONLY_CASES)
     module, node = case.split(".py::")
@@ -2082,6 +2190,7 @@ def test_partial_inventory_inherits_owner_volume_evidence(tmp_path, focus):
         (local.MANAGED_SQL_FOCUS, "managed_sql_grant"),
         (local.RANKED_FOCUS, "ranked_revocation"),
         (local.REMOTE_DOCUMENT_FOCUS, "remote_document_grant.get_present"),
+        (local.VOTER_GRANT_FOCUS, "voter_read_grants"),
     ],
 )
 def test_partial_inventory_requires_the_same_case_receipts(tmp_path, focus, marker):
@@ -2453,10 +2562,112 @@ def test_statement_evidence_is_bound_to_the_mounted_backend(
         local.verify_results(path, matrix, selection=[case])
 
 
+@pytest.mark.parametrize("case", sorted(local.VOTER_GRANT_CASES))
+@pytest.mark.parametrize(
+    "change",
+    [
+        "backend",
+        "gateway",
+        "departing",
+        "incoming",
+        "survivors",
+        "document",
+        "relational",
+        "swap-modes",
+        "mode-backend",
+        "table",
+        "storage_mode",
+        "group",
+        "duplicate-group",
+        "held",
+        "rejoin",
+        "control",
+        "before",
+        "after",
+        "zero-pin",
+        "empty-bytes",
+        "empty-rows",
+        "same-view",
+        "alias",
+        "duplicate",
+        "extra",
+    ],
+)
+def test_voter_grants_require_distinct_images_and_successful_control(
+    tmp_path, case, change
+):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.VOTER_GRANT_FOCUS]
+    suite = results(path, [case], volume=True)
+    prop = suite.find(".//property[@name='voter_read_grants']")
+    row = json.loads(prop.get("value"))
+    doc, sql = (row["modes"][mode] for mode in ("document", "relational"))
+    if change == "backend":
+        row["backend"] = "quepaxa" if row["backend"] == "raft" else "raft"
+    elif change in ("gateway", "departing", "incoming"):
+        row[change] = float(row[change])
+    elif change == "survivors":
+        row["survivors"] = [4, 5, 6]
+    elif change in ("document", "relational"):
+        del row["modes"][change]
+    elif change == "swap-modes":
+        row["modes"]["document"], row["modes"]["relational"] = sql, doc
+    elif change == "mode-backend":
+        doc["backend"] = "quepaxa" if row["backend"] == "raft" else "raft"
+    elif change in ("table", "storage_mode"):
+        sql[change] = doc[change]
+    elif change == "group":
+        doc["group"] = True
+    elif change == "duplicate-group":
+        sql["group"] = doc["group"]
+    elif change == "held":
+        doc["held"] = "200:200:200:200"
+    elif change == "rejoin":
+        sql["rejoin"] = "200:200:403:200:200:200:200"
+    elif change == "control":
+        sql["gateway"] = "403:403:200"
+    elif change in ("before", "after"):
+        doc[change + "_sha256"] = "a" * 63
+    elif change == "zero-pin":
+        doc["before_sha256"] = "0" * 64
+    elif change == "empty-bytes":
+        sql["before_sha256"] = hashlib.sha256(b"").hexdigest()
+    elif change == "empty-rows":
+        doc["after_sha256"] = canonical_json_sha256([])
+    elif change == "same-view":
+        sql["after_sha256"] = sql["before_sha256"]
+    elif change == "alias":
+        sql["after_sha256"] = doc["before_sha256"]
+    elif change == "duplicate":
+        suite.find(".//properties").append(prop)
+    else:
+        doc["unknown"] = True
+    prop.set("value", json.dumps(row))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="voter read grant"):
+        local.verify_results(path, matrix, selection=[case])
+
+
+def test_voter_grants_reject_reused_images_across_backends(tmp_path):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.VOTER_GRANT_FOCUS]
+    suite = results(path, sorted(local.VOTER_GRANT_CASES), volume=True)
+    first, second = suite.findall(".//property[@name='voter_read_grants']")
+    row = json.loads(second.get("value"))
+    source = json.loads(first.get("value"))["modes"]
+    for mode, receipt in row["modes"].items():
+        for image in ("before_sha256", "after_sha256"):
+            receipt[image] = source[mode][image]
+    second.set("value", json.dumps(row))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="voter read grant"):
+        local.verify_results(path, matrix)
+
+
 def test_remote_document_inventory_matches_pytest_collection():
     cases = collected_cases("test_remote_document_revocation.py")
-    matrix = local.FOCUSED[local.REMOTE_DOCUMENT_FOCUS]
-    assert cases == sorted(local.expected_cases(matrix))
+    assert cases == sorted(local.REMOTE_DOCUMENT_CASES | local.VOTER_GRANT_CASES)
+    assert len(local.VOTER_GRANT_CASES) == 2
 
 
 @pytest.mark.parametrize(
@@ -2627,11 +2838,12 @@ def test_sdk_kms_inventory_matches_pytest_collection(monkeypatch):
         "strict_pq or test_sdk_default_kms_hybrid_transport "
         "or test_kms_requires_hybrid_before_sending_keys",
     )
+    assert local.FOCUSED[local.EMBEDDED_KMS_FOCUS] is local.SDK_RECOVERY
     assert cases == sorted(local.expected_cases(local.SDK_RECOVERY))
 
 
 def test_released_embedded_inventory_matches_pytest_collection(monkeypatch):
-    fixture, sources, _ = local.embedded_upgrade_inputs()
+    fixture, sources, _ = local.embedded_storage_inputs(local.EMBEDDED_UPGRADE_FOCUS)
     assert fixture[1] == local.EMBEDDED_FIXTURE_SHA256
     assert "__init__.py" in sources
     cases = collected_embedded_ids(monkeypatch, "test_released_plaintext_upgrade.py")
@@ -2639,6 +2851,44 @@ def test_released_embedded_inventory_matches_pytest_collection(monkeypatch):
     assert cases == sorted(
         local.expected_cases(local.FOCUSED[local.EMBEDDED_UPGRADE_FOCUS])
     )
+
+
+def test_released_embedded_writer_inventory_matches_pytest_collection(monkeypatch):
+    cases = collected_embedded_ids(monkeypatch, "test_directory_writer_upgrade.py")
+    assert len(cases) == 3
+    assert cases == sorted(
+        local.expected_cases(local.FOCUSED[local.EMBEDDED_WRITER_FOCUS])
+    )
+
+
+def test_embedded_capacity_inventory_matches_pytest_collection(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(local.E2E))
+    from encrypted_volumes import record_volume_evidence
+
+    # When pytest collects the whole E2E directory, modules with these
+    # basenames can already be in sys.modules before the SDK path is added.
+    _, _, drivers = local.embedded_storage_inputs(local.EMBEDDED_CAPACITY_FOCUS)
+    assert not {
+        name
+        for name in drivers
+        if name.startswith("sdk/") and (local.E2E / Path(name).name).exists()
+    }
+    cases = collected_ids("--rootdir=.", "test_embedded_capacity.py")
+    assert cases == [
+        "test_embedded_capacity.py::test_embedded_capacity_recovers_without_resubmission"
+    ]
+    assert cases == sorted(local.expected_cases(local.FOCUSED["embedded-capacity"]))
+    request = SimpleNamespace(node=SimpleNamespace(user_properties=[]))
+    record_volume_evidence(request, maintenance_capacity=True)
+    assert request.node.user_properties == [
+        ("encrypted_maintenance_capacity", local.volume_profile())
+    ]
+    with pytest.raises(ValueError, match="ambiguous"):
+        record_volume_evidence(
+            request, maintenance_capacity=True, checkpoint_remount=True
+        )
 
 
 def test_released_restore_job_inventory_matches_pytest_collection():
@@ -2912,6 +3162,100 @@ def tools(tmp_path, monkeypatch):
         tmp_path / "proxy",
         hashlib.sha256(released.read_bytes()).hexdigest(),
     )
+
+
+@pytest.mark.parametrize(
+    ("focus", "scenarios", "partial"),
+    [
+        ("local-storage-recovery", {"lite", "catalog", "data"}, False),
+        ("local-storage-recovery", {"data"}, True),
+        ("local-volume-replacement", {"volumes"}, False),
+    ],
+)
+def test_local_storage_recovery_focus(tools, monkeypatch, focus, scenarios, partial):
+    from recovery import local_cluster
+
+    mounted = focus == local.LOCAL_VOLUME_FOCUS
+    matrix = local.FOCUSED[focus]
+    identifiers = {
+        "test_local_storage_recovery.py::test_local_lite_recovery": "lite",
+        "test_local_storage_recovery.py::test_local_catalog_rotation": "catalog",
+        "test_local_storage_recovery.py::test_local_data_rotation": "data",
+        "test_local_storage_recovery.py::test_local_volume_replacement": "volumes",
+    }
+    assert local.LOCAL_STORAGE_CASES == identifiers
+    names = {name for name, case in identifiers.items() if case in scenarios}
+    if not partial:
+        assert local.expected_cases(matrix) == names
+    assert names.intersection(local.VOLUME_ONLY_CASES) == (names if mounted else set())
+    verified = []
+    reconciled = []
+
+    def run(command, *, cwd, env, **kwargs):
+        assert cwd == local.E2E and env["ANTFLY_BIN"] == str(tools[0])
+        assert env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == ("1" if mounted else None)
+        junit = next(arg for arg in command if arg.startswith("--junitxml="))
+        assert sorted(command[command.index(junit) + 1 :]) == sorted(names)
+        results(Path(junit.split("=", 1)[1]), names, volume=mounted)
+
+    def verify(case, receipt):
+        assert receipt == {"scenario": case}
+        verified.append(case)
+
+    def reconcile(report, mapping, digest):
+        assert mapping == identifiers
+        assert report["started_at"] and report["finished_at"]
+        receipts = {mapping[k]: v for k, v in report["local_storage_recovery"].items()}
+        assert receipts == {case: {"scenario": case} for case in scenarios}
+        assert sorted(verified) == sorted(scenarios)
+        reconciled.append(digest)
+
+    monkeypatch.setenv("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES", "1")
+    monkeypatch.setattr(local.subprocess, "run", run)
+    monkeypatch.setattr(local_cluster, "verify", verify)
+    monkeypatch.setattr(local_cluster, "verify_run", reconcile)
+    report = local.qualify_focused(
+        tools[0], focus, selection=sorted(names) if partial else None
+    )
+    assert reconciled == [hashlib.sha256(b"candidate").hexdigest()]
+    assert report["local_storage_recovery"] == {
+        name: {"scenario": identifiers[name]} for name in names
+    }
+    assert report["passed"] == sorted(names)
+    assert ("volume_recovery" in report) == mounted
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["missing", "duplicate", "misplaced", "duplicate-key", "wrong-case", "volume"],
+)
+def test_local_storage_recovery_rejects_wrong_evidence(tmp_path, monkeypatch, fault):
+    from recovery import local_cluster
+
+    def verify(case, receipt):
+        if receipt != {"scenario": case}:
+            raise ValueError("invalid local storage recovery")
+
+    monkeypatch.setattr(local_cluster, "verify", verify)
+    matrix = local.FOCUSED[local.LOCAL_VOLUME_FOCUS]
+    selection = sorted(local.expected_cases(matrix))
+    path = tmp_path / "results.xml"
+    suite = results(path, selection, volume=fault != "volume")
+    props = suite.find("testcase/properties")
+    prop = props.find("property[@name='local_storage_recovery']")
+    if fault == "missing":
+        props.remove(prop)
+    elif fault == "duplicate":
+        props.append(prop)
+    elif fault == "misplaced":
+        ET.SubElement(suite, "properties").append(prop)
+    elif fault == "duplicate-key":
+        prop.set("value", '{"scenario":"lite","scenario":"volumes"}')
+    elif fault == "wrong-case":
+        prop.set("value", '{"scenario":"lite"}')
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="local storage recovery|volume evidence"):
+        local.verify_results(path, matrix, selection=selection)
 
 
 @pytest.mark.parametrize(
@@ -3373,6 +3717,7 @@ def test_retirement_quorum_inventory_matches_collection():
         "replace-fixture",
         "replace-sdk",
         "replace-driver",
+        "replace-config",
         "replace-library",
         "skipped",
         "missing",
@@ -3397,7 +3742,13 @@ def test_released_embedded_upgrade_receipt(
     sdk.parent.mkdir(parents=True)
     sdk.write_bytes(b"sdk")
     driver = tests / "test_released_plaintext_upgrade.py"
-    for path in (driver, tests / "test_file_encryption.py", tests / "conftest.py"):
+    drivers = (
+        driver,
+        tests / "test_file_encryption.py",
+        tests / "conftest.py",
+        tmp_path / "pyproject.toml",
+    )
+    for path in drivers:
         path.write_bytes(b"driver")
     library = tmp_path / "libantfly"
     library.write_bytes(b"library")
@@ -3409,6 +3760,7 @@ def test_released_embedded_upgrade_receipt(
     def run(command, *, cwd, env, **kwargs):
         calls.append(command)
         assert cwd == tests
+        assert command[command.index("-c") + 1] == "../pyproject.toml"
         assert command[-1] == (selected[0] if subset else driver.name)
         assert env["ANTFLY_BIN"] == str(tools[0].resolve())
         assert env["ANTFLY_LIBRARY"] == str(library.resolve())
@@ -3435,6 +3787,7 @@ def test_released_embedded_upgrade_receipt(
                 "replace-fixture": export,
                 "replace-sdk": sdk,
                 "replace-driver": driver,
+                "replace-config": tmp_path / "pyproject.toml",
                 "replace-library": library,
             }[change]
             replacement = target.with_suffix(".new")
@@ -3483,7 +3836,7 @@ def test_released_embedded_upgrade_receipt(
             {"__init__.py": hashlib.sha256(b"sdk").hexdigest()}
         ),
         "upgrade_driver": canonical_json_sha256(
-            {p.name: hashlib.sha256(b"driver").hexdigest() for p in tests.glob("*.py")}
+            {p.name: hashlib.sha256(b"driver").hexdigest() for p in drivers}
         ),
     }
     if change == "selected":
@@ -3496,6 +3849,290 @@ def test_released_embedded_upgrade_receipt(
     else:
         assert "selection" not in report
         assert report["scope"] == f"local-loopback/{focus}"
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ("complete", None),
+        ("selected", None),
+        ("missing", "missing required tests"),
+        ("skipped", "required test did not pass"),
+        ("extra", "unexpected or repeated test"),
+        ("embedded-library", "requires --embedded-library"),
+        ("released", "requires --released"),
+        ("released-sha256", "requires --released"),
+        ("binary", "does not accept --binary"),
+        ("wrong-pin", "does not match the pinned SHA-256"),
+        ("identical", "libraries must differ"),
+        ("replace-library", "changed during qualification"),
+        ("replace-released", "changed during qualification"),
+        ("replace-sdk", "changed during qualification"),
+        ("replace-helper", "changed during qualification"),
+        ("replace-driver", "changed during qualification"),
+        ("replace-config", "changed during qualification"),
+    ],
+)
+def test_released_embedded_writer_receipt(
+    tmp_path, monkeypatch, capsys, change, reason
+):
+    focus = local.EMBEDDED_WRITER_FOCUS
+    assert focus == "released-embedded-writer"
+    cases = sorted(local.expected_cases(local.FOCUSED[focus]))
+    subset = change in ("selected", "skipped")
+    expected = cases[:1] if subset else cases
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    driver = tests / "test_directory_writer_upgrade.py"
+    helper = tests / "directory_writer_fixture.py"
+    drivers = (
+        driver,
+        helper,
+        tests / "conftest.py",
+        tests / "test_file_encryption.py",
+        tmp_path / "pyproject.toml",
+    )
+    for path in drivers:
+        path.write_text(path.name)
+    sdk = tmp_path / "src/antfly_embedded/__init__.py"
+    sdk.parent.mkdir(parents=True)
+    sdk.write_bytes(b"sdk")
+    library, released = tmp_path / "candidate", tmp_path / "released"
+    library.write_bytes(b"library")
+    released.write_bytes(b"library" if change == "identical" else b"released")
+    pin = hashlib.sha256(released.read_bytes()).hexdigest()
+    monkeypatch.setattr(local, "EMBEDDED", tests)
+    for key in (
+        "ANTFLY_BIN",
+        "ANTFLY_BINARY",
+        "ANTFLY_LIBRARY",
+        "ANTFLY_EMBEDDED_V0312_LIBRARY",
+    ):
+        monkeypatch.setenv(key, "ambient")
+    calls = []
+
+    def run(command, *, cwd, env, **kwargs):
+        calls.append(command)
+        assert cwd == tests
+        assert command[command.index("-c") + 1] == "../pyproject.toml"
+        assert command[-1] == (expected[0] if subset else driver.name)
+        assert "ANTFLY_BIN" not in env and "ANTFLY_BINARY" not in env
+        assert env["ANTFLY_LIBRARY"] == str(library.resolve())
+        assert env["ANTFLY_EMBEDDED_V0312_LIBRARY"] == str(released.resolve())
+        assert env["ANTFLY_LITE_REQUIRE_LIBRARY"] == "1"
+        assert env["PYTHONPATH"] == str(sdk.parents[1])
+        path = next(
+            Path(s.split("=", 1)[1]) for s in command if s.startswith("--junitxml=")
+        )
+        suite = results(path, expected[:-1] if change == "missing" else expected)
+        if change == "skipped":
+            ET.SubElement(suite.find("testcase"), "skipped")
+        if change == "extra":
+            ET.SubElement(suite, "testcase", classname=driver.stem, name="test_extra")
+        ET.ElementTree(suite).write(path)
+        if change.startswith("replace-"):
+            target = {
+                "replace-library": library,
+                "replace-released": released,
+                "replace-driver": driver,
+                "replace-config": tmp_path / "pyproject.toml",
+                "replace-helper": helper,
+                "replace-sdk": sdk,
+            }[change]
+            replacement = target.with_suffix(".new")
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    args = ["local_transport", "--focus", focus]
+    required = {
+        "embedded-library": str(library),
+        "released": str(released),
+        "released-sha256": "0" * 64 if change == "wrong-pin" else pin,
+    }
+    for option, value in required.items():
+        if change != option:
+            args.extend([f"--{option}", value])
+    if change == "binary":
+        args.extend(["--binary", str(library)])
+    if subset:
+        args.extend(["--case", expected[0]])
+    monkeypatch.setattr(sys, "argv", args)
+    if reason:
+        with pytest.raises(SystemExit) as exc:
+            local.main()
+        assert exc.value.code == (2 if change in ("released", "released-sha256") else 1)
+        output = capsys.readouterr()
+        assert not output.out and reason in output.err
+        invalid = change in required or change in ("binary", "wrong-pin", "identical")
+        assert len(calls) == (0 if invalid else 1)
+        return
+    local.main()
+    report = json.loads(capsys.readouterr().out)
+    assert len(calls) == 1 and report["version"] == 1
+    assert "released_cli_version" not in report
+    assert report["embedded_writer"] == {
+        "release": "0.3.12",
+        "binding": "python-source-tree",
+        "expected_cases": expected,
+    }
+    assert report["passed"] == expected
+    assert report["sha256"] == {
+        "embedded": hashlib.sha256(b"library").hexdigest(),
+        "released_embedded": pin,
+        "python_sdk_source": canonical_json_sha256(
+            {"__init__.py": hashlib.sha256(b"sdk").hexdigest()}
+        ),
+        "upgrade_driver": canonical_json_sha256(
+            {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in drivers}
+        ),
+    }
+    if subset:
+        assert report["selection"] == {
+            "focus": focus,
+            "focus_case_count": 3,
+            "requested": expected,
+        }
+        assert report["scope"] == f"local-loopback/selected-cases/{focus}"
+    else:
+        assert "selection" not in report
+        assert report["scope"] == f"local-loopback/{focus}"
+
+
+CAPACITY_DRIVERS = (
+    "e2e/conftest.py",
+    "e2e/encrypted_volumes.py",
+    "e2e/helpers.py",
+    "e2e/port_reservations.py",
+    "e2e/pyproject.toml",
+    "e2e/test_embedded_capacity.py",
+    "sdk/embedded_graph_fixture.py",
+    "sdk/test_file_encryption.py",
+)
+CAPACITY_INPUTS = ("libantfly", "src/antfly_embedded/__init__.py", *CAPACITY_DRIVERS)
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ("complete", None),
+        ("selected", None),
+        ("missing-library", "requires --embedded-library"),
+        ("binary", "does not accept --binary"),
+        ("skipped", "required test did not pass"),
+        ("checkpoint", "encrypted volume evidence"),
+        ("duplicate", "encrypted volume evidence"),
+        *[(path, "changed during qualification") for path in CAPACITY_INPUTS],
+    ],
+)
+def test_embedded_capacity_receipt(tmp_path, monkeypatch, capsys, change, reason):
+    focus = "embedded-capacity"
+    cases = sorted(local.expected_cases(local.FOCUSED[focus]))
+    assert len(cases) == 1
+    selected = change == "selected"
+    e2e = tmp_path / "e2e"
+    sdk = tmp_path / "sdk"
+    e2e.mkdir()
+    sdk.mkdir()
+    for path in CAPACITY_DRIVERS:
+        (tmp_path / path).write_text(path)
+    binding = tmp_path / "src/antfly_embedded/__init__.py"
+    binding.parent.mkdir(parents=True)
+    binding.write_bytes(b"binding")
+    library = tmp_path / "libantfly"
+    library.write_bytes(b"library")
+    monkeypatch.setattr(local, "E2E", e2e)
+    monkeypatch.setattr(local, "EMBEDDED", sdk)
+    for key in (
+        "ANTFLY_BIN",
+        "ANTFLY_BINARY",
+        "ANTFLY_LIBRARY",
+        "ANTFLY_TEST_WHEEL_SITE",
+    ):
+        monkeypatch.setenv(key, "ambient")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--dist=loadgroup")
+    calls = []
+
+    def run(command, *, cwd, env, **kwargs):
+        calls.append(command)
+        assert cwd == e2e and command[:3] == [sys.executable, "-m", "pytest"]
+        assert command[-1] == (cases[0] if selected else "test_embedded_capacity.py")
+        assert env["ANTFLY_LIBRARY"] == str(library.resolve())
+        assert env["ANTFLY_LITE_REQUIRE_LIBRARY"] == "1"
+        assert env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] == "1"
+        assert env["PYTHONPATH"] == str(binding.parents[1])
+        assert "ANTFLY_BIN" not in env and "ANTFLY_BINARY" not in env
+        assert "ANTFLY_TEST_WHEEL_SITE" not in env
+        assert env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1"
+        assert "PYTEST_ADDOPTS" not in env
+        assert command[command.index("-c") + 1] == "pyproject.toml"
+        assert command[command.index("addopts=") - 1] == "-o"
+        assert command[command.index("no:e2e_scheduler") - 1] == "-p"
+        path = next(
+            Path(arg.split("=", 1)[1])
+            for arg in command
+            if arg.startswith("--junitxml=")
+        )
+        suite = results(path, cases, volume=True)
+        props, marker = volume_evidence(suite[0])
+        if change == "skipped":
+            ET.SubElement(suite[0], "skipped")
+        elif change == "checkpoint":
+            marker.set("name", "encrypted_checkpoint_volume")
+        elif change == "duplicate":
+            props.append(marker)
+        ET.ElementTree(suite).write(path)
+        if change in CAPACITY_INPUTS:
+            # An atomic replacement matters even if its digest is unchanged.
+            target = tmp_path / change
+            replacement = target.with_suffix(".new")
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    args = ["local_transport", "--focus", focus]
+    if change != "missing-library":
+        args.extend(["--embedded-library", str(library)])
+    if change == "binary":
+        args.extend(["--binary", str(library)])
+    if selected:
+        args.extend(["--case", cases[0]])
+    monkeypatch.setattr(sys, "argv", args)
+    if reason:
+        with pytest.raises(SystemExit) as exc:
+            local.main()
+        output = capsys.readouterr()
+        assert exc.value.code == 1 and not output.out and reason in output.err
+        assert len(calls) == (0 if change in ("binary", "missing-library") else 1)
+        return
+    local.main()
+    report = json.loads(capsys.readouterr().out)
+    assert len(calls) == 1 and report["passed"] == cases
+    assert report["scope"] == (
+        f"local-loopback/selected-cases/{focus}"
+        if selected
+        else f"local-loopback/{focus}"
+    )
+    assert report["embedded_capacity"] == {
+        "binding": "python-source-tree",
+        "expected_cases": cases,
+    }
+    assert report["volume_recovery"] == {
+        **local.volume_environment(),
+        "verified_cases": 1,
+    }
+    assert report["sha256"] == {
+        "embedded": hashlib.sha256(b"library").hexdigest(),
+        "python_sdk_source": canonical_json_sha256(
+            {"__init__.py": hashlib.sha256(b"binding").hexdigest()}
+        ),
+        "maintenance_driver": canonical_json_sha256(
+            {
+                path: hashlib.sha256(path.encode()).hexdigest()
+                for path in CAPACITY_DRIVERS
+            }
+        ),
+    }
 
 
 @pytest.mark.parametrize("change", ["none", "missing", "ambient", "replaced"])
@@ -3593,13 +4230,22 @@ def test_retirement_quorum_rejects_incomplete_retry(tmp_path, change):
     )
 
 
-@pytest.mark.parametrize("replace", [False, True])
-def test_sdk_recovery_requires_stable_library(
+@pytest.mark.parametrize("replace", [None, "library", "server-fixture"])
+def test_sdk_recovery_requires_stable_library_and_shared_fixture(
     tools, monkeypatch, tmp_path, replace, libcrypto
 ):
     library = tmp_path / "libantfly"
     library.write_bytes(b"embedded")
     monkeypatch.setenv("ANTFLY_LIBRARY", "ambient")
+
+    shared = tmp_path / "kms_fixture.py"
+    shared.write_bytes(b"fixture")
+    fingerprint = local.fingerprint
+
+    def pin(path):
+        return fingerprint(shared if path == local.EMBEDDED / shared.name else path)
+
+    monkeypatch.setattr(local, "fingerprint", pin)
 
     def run(directory, matrix, env):
         if directory == local.EMBEDDED:
@@ -3607,10 +4253,14 @@ def test_sdk_recovery_requires_stable_library(
             assert env["ANTFLY_LIBRARY"] == str(library.resolve())
             assert env["ANTFLY_LITE_REQUIRE_LIBRARY"] == "1"
             assert env["PYTHONPATH"] == str(local.EMBEDDED.parent / "src")
-            if replace:
+            if replace == "library":
                 library.write_bytes(b"changed")
         else:
             assert "ANTFLY_LIBRARY" not in env
+            if replace == "server-fixture":
+                other = tmp_path / "replacement.py"
+                other.write_bytes(shared.read_bytes())
+                other.replace(shared)
         return sorted(
             local.expected_cases(matrix)
         ), TIMINGS if matrix is local.SERVER else {}
@@ -3623,6 +4273,8 @@ def test_sdk_recovery_requires_stable_library(
     report = local.qualify(*tools, embedded_library=library, openssl_library=libcrypto)
     assert report["sha256"]["embedded"] == hashlib.sha256(b"embedded").hexdigest()
     assert set(local.expected_cases(local.SDK_RECOVERY)) <= set(report["passed"])
+    assert report["embedded_kms"]["released_exports"] == local.KMS_EXPORTS
+    assert "embedded_kms" not in TIMINGS
 
 
 @pytest.mark.parametrize(
@@ -3634,9 +4286,9 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-peer-recovery", 5, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 7, {"antfly", "haproxy", "openssl"}),
         ("standby-tls", 2, {"antfly", "haproxy", "openssl"}),
-        ("encrypted-quepaxa-derived-grants", 50, {"antfly"}),
-        ("encrypted-raft-derived-grants", 45, {"antfly"}),
-        ("encrypted-derived-grants", 29, {"antfly"}),
+        ("encrypted-quepaxa-derived-grants", 51, {"antfly"}),
+        ("encrypted-raft-derived-grants", 46, {"antfly"}),
+        ("encrypted-derived-grants", 30, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
         ("encrypted-replica-recovery", 86, {"antfly"}),
@@ -3656,6 +4308,7 @@ def test_sdk_recovery_requires_stable_library(
         ("protected-tenant-recovery", 2, {"antfly", "tenant_sdk"}),
         ("ranked-grant-revocation", 2, {"antfly", "go"}),
         ("remote-document-grants", 2, {"antfly"}),
+        ("encrypted-voter-grants", 2, {"antfly"}),
         ("oauth-issuer-tls", 18, {"antfly", "proxy", "go", "openssl"}),
         ("s3-loopback-tls", 1, {"antfly", "proxy", "minio", "aws"}),
         ("gcs-loopback-tls", 1, {"antfly", "proxy", "fake-gcs-server"}),
@@ -3773,6 +4426,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.RESTORE_FOCUS,
                 local.SECONDARY_FOCUS,
                 local.REMOTE_DOCUMENT_FOCUS,
+                local.VOTER_GRANT_FOCUS,
                 local.CHILD_PROOF_FOCUS,
                 local.ROTATION_FOCUS,
                 local.REPLICA_FOCUS,
@@ -3806,6 +4460,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")
         )
         mounted = focus in (
+            local.VOTER_GRANT_FOCUS,
             local.DATA_ACCOUNT_FOCUS,
             local.PEER_DISK_FOCUS,
             local.DERIVED_FOCUS,
@@ -3854,6 +4509,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 "managed-encrypted-checkpoints",
                 local.QUEPAXA_DERIVED_FOCUS,
                 local.REMOTE_DOCUMENT_FOCUS,
+                local.VOTER_GRANT_FOCUS,
                 local.TENANT_STORAGE_FOCUS,
                 local.TENANT_CHAIN_FOCUS,
                 local.TENANT_FLEET_FOCUS,
@@ -3959,6 +4615,10 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                     for row in receipts
                 ],
             )
+    if focus == local.VOTER_GRANT_FOCUS:
+        assert report["voter_read_grants"] == {
+            case: voter_grant_evidence(case) for case in expected
+        }
     if focus == local.REMOTE_DOCUMENT_FOCUS:
         assert report["remote_document_grants"] == {
             backend: {
@@ -4349,12 +5009,21 @@ def test_managed_rotation_rejects_reused_cluster(tmp_path):
         local.verify_results(path, matrix)
 
 
-def test_managed_sql_rejects_range_evidence_without_hidden_group_grants(tmp_path):
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "hidden-group-grants",
+        "two-source-set-grants",
+        "two-source-union-all-grants",
+        "two-source-except-grants",
+    ],
+)
+def test_managed_sql_rejects_range_evidence_without_nested_grants(tmp_path, marker):
     path = tmp_path / "results.xml"
     suite = results(path, MANAGED_SQL_GRANTS, volume=True)
     case = suite.find(f"./testcase[@name='{local.MANAGED_RANGE_CASE}']")
     props = case.find("properties")
-    props.remove(props.find("property[@value='hidden-group-grants']"))
+    props.remove(props.find(f"property[@value='{marker}']"))
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="managed SQL grant"):
         local.verify_results(path, local.FOCUSED[local.MANAGED_SQL_FOCUS])
@@ -4661,6 +5330,7 @@ def volume_evidence(case):
     [
         "managed-encrypted-checkpoints",
         *local.RELEASE_VOLUME_FOCUSES,
+        local.EMBEDDED_CAPACITY_FOCUS,
         local.PEER_DISK_FOCUS,
         local.DERIVED_FOCUS,
         local.REPLICA_FOCUS,
@@ -5161,7 +5831,9 @@ def test_tenant_suite_requires_distinct_unchanged_files(
     elif fault == "changed":
         path.write_bytes(path.read_bytes() + b"\n")
     else:
-        check = tenant_qualification.current_generations
+        from recovery import drill_report
+
+        check = drill_report.current_generations
 
         def replace_first(*args, **kwargs):
             # Same bytes and approved digest, different physical generation.
@@ -5170,7 +5842,7 @@ def test_tenant_suite_requires_distinct_unchanged_files(
             successor.replace(path)
             return check(*args, **kwargs)
 
-        monkeypatch.setattr(tenant_qualification, "current_generations", replace_first)
+        monkeypatch.setattr(drill_report, "current_generations", replace_first)
     with pytest.raises(ValueError, match=error):
         tenant_qualification.qualify_suite(**inputs)
 
@@ -7432,6 +8104,67 @@ def test_standby_requires_exact_warm_page_recovery_sequence(tmp_path, change):
         local.verify_results(path, matrix)
 
 
+@pytest.mark.parametrize("focus,backend", local.DERIVED_BACKENDS.items())
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing",
+        "wrong-origin",
+        "stale-answer",
+        "no-fresh-read",
+        "missing-task",
+        "task-readable",
+        "task-stale",
+        "task-no-fresh",
+        "task-wrong-origin",
+    ],
+)
+def test_passage_citations_require_source_revocation_and_fresh_read(
+    tmp_path, focus, backend, change
+):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[focus]
+    name = f"test_passage_generation_rechecks_source_grant[{backend}]"
+    selected = f"test_context_sources_auth.py::{name}"
+    assert selected in local.expected_cases(matrix)
+    suite = results(
+        path, local.expected_cases(matrix), volume=focus == local.DERIVED_FOCUS
+    )
+    _, evidence = local.verify_results(path, matrix)
+    assert evidence["query_revocation"][selected] == {
+        "passage-regrant": [403, 200, 200],
+        "passage-task-hidden": [-32602],
+        "passage-task-generation": [0, 1, 0],
+    }
+    case = next(c for c in suite if c.get("name") == name)
+    props = case.find("properties")
+    receipt = props.find("property[@name='query_revocation.passage-regrant']")
+    hidden = props.find("property[@name='query_revocation.passage-task-hidden']")
+    generation = props.find(
+        "property[@name='query_revocation.passage-task-generation']"
+    )
+    if change == "missing-task":
+        props.remove(generation)
+    elif change == "task-readable":
+        hidden.set("value", f"{name}:200")
+    elif change == "task-wrong-origin":
+        hidden.set("value", "other:-32602")
+    elif change == "task-stale":
+        generation.set("value", f"{name}:0:0:0")
+    elif change == "task-no-fresh":
+        generation.set("value", f"{name}:0:1:1")
+    elif change == "missing":
+        props.remove(receipt)
+    elif change == "wrong-origin":
+        receipt.set("value", "other:403:200:200")
+    else:
+        codes = "200:200:200" if change == "stale-answer" else "403:200:403"
+        receipt.set("value", f"{name}:{codes}")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="query revocation"):
+        local.verify_results(path, matrix)
+
+
 @pytest.mark.parametrize("position", [*range(8), None])
 def test_default_text_requires_public_control_pages_counts_and_filter(
     tmp_path, position
@@ -7736,9 +8469,11 @@ def test_encryption_release_executes_every_shared_engine_case():
     # Keep the standalone qualification gate and the release runner in
     # agreement, including additions outside the replication fixture.
     ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
-    missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
+    checks = _engine_results()
+    missing = [test for test in checks if f'"{test}"' not in ladder]
     assert not missing
-    assert len(_engine_results()) == 367
+    # Count distinct evidence records independently of the Zig build step count.
+    assert len(checks) == 403
 
 
 def test_encryption_release_requires_replication_evidence_from_both_ladder_stages():
@@ -8085,10 +8820,21 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "catalog-both-remounted",
         "catalog-no-rebuild",
         "catalog-receipt",
+        "voter-grants-binary",
+        "selected-voter-grants",
+        "voter-grants-volume",
+        "managed-grants-binary",
+        "selected-managed-grants",
+        "managed-grants-volume",
         "raft-derived-binary",
         "selected-raft-derived",
         "quepaxa-derived-binary",
         "selected-quepaxa-derived",
+        "storage-missing",
+        "storage-substitution",
+        "storage-volume-replay",
+        "storage-no-mount",
+        "storage-corrupt-receipt",
     ],
 )
 def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fault):
@@ -8112,6 +8858,8 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         *sorted(local.expected_cases(local.VERIFIER_ARCHIVE)),
         *sorted(local.PAGE_CASES),
         *sorted([local.COMPACTED_CATALOG_CASE, quepaxa_qualification.REBUILD_CASE]),
+        *sorted(local.VOTER_GRANT_CASES),
+        *sorted(local.MANAGED_SQL_CASES),
     ]
     for backend, focus in (
         ("raft", local.RAFT_DERIVED_FOCUS),
@@ -8132,6 +8880,8 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         assert steps["default-text-initial"] == [200] * 8
         assert steps["default-text-cold-revoked"] == [200] + [403] * 7
         assert steps["default-text-regranted"] == [200] * 8
+    for focus in (local.LOCAL_STORAGE_FOCUS, local.LOCAL_VOLUME_FOCUS):
+        expected.extend(sorted(local.expected_cases(local.FOCUSED[focus])))
     assert report["passed"] == expected
     assert "quepaxa_statement_grants" not in report["raft_derived_grants"]
     assert report["quepaxa_derived_grants"]["quepaxa_statement_grants"] == {
@@ -8258,6 +9008,39 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
                 alternate.write_text(log.read_text())
                 os.replace(alternate, log)
             return migration
+        if focus in (local.LOCAL_STORAGE_FOCUS, local.LOCAL_VOLUME_FOCUS):
+            from test_local_lite import lite_report
+            from test_local_receipts import fleet_report
+
+            names = sorted(local.expected_cases(local.FOCUSED[focus]))
+            seeds = {"catalog": 1, "data": 2, "volumes": 3}
+            if fault == "storage-volume-replay":
+                seeds["volumes"] = seeds["data"]
+            observations = {}
+            for name in names:
+                scenario = local.LOCAL_STORAGE_CASES[name]
+                if scenario == "lite":
+                    row = lite_report(digest)
+                    if fault == "storage-corrupt-receipt":
+                        row["lite"]["rejections"].pop("no_destination_key")
+                else:
+                    row = fleet_report(scenario, binary=digest, seed=seeds[scenario])
+                    if fault == "storage-substitution":
+                        row["binary_sha256"] = "a" * 64
+                observations[name] = row
+            if fault == "storage-missing":
+                observations.pop(names[0])
+            package = dict(
+                scope=f"local-loopback/{focus}",
+                passed=names,
+                sha256={"antfly": digest},
+                local_storage_recovery=observations,
+            )
+            if focus == local.LOCAL_VOLUME_FOCUS and fault != "storage-no-mount":
+                package["volume_recovery"] = dict(
+                    local.volume_environment(), verified_cases=1
+                )
+            return package
         # Parse the same JUnit properties as the packaged runner. Alter the
         # normalized result afterwards to exercise the release join itself.
         suite = {
@@ -8267,6 +9050,8 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
             local.VERIFIER_FOCUS: "proofs",
             local.PAGE_FOCUS: "pages",
             local.COMPACTED_CATALOG_FOCUS: "catalog",
+            local.VOTER_GRANT_FOCUS: "voter-grants",
+            local.MANAGED_SQL_FOCUS: "managed-grants",
             local.RAFT_DERIVED_FOCUS: "raft-derived",
             local.QUEPAXA_DERIVED_FOCUS: "quepaxa-derived",
         }[focus]
@@ -8289,6 +9074,12 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
         if fault == "selected-" + suite:
             package["selection"] = {"requested": passed}
 
+        if suite in ("voter-grants", "managed-grants"):
+            package["volume_recovery"] = {
+                **local.volume_environment(),
+                "verified_cases": len(passed) - int(fault == suite + "-volume"),
+            }
+            return package
         if suite in ("pages", "proofs", "raft-derived", "quepaxa-derived"):
             return package
         if suite == "catalog":
@@ -8420,7 +9211,20 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
         return package
 
     def focused(candidate, focus):
-        return process(candidate, focus) | _drill_envelope()
+        started = datetime.now(UTC)
+        result = process(candidate, focus) | _drill_envelope()
+        if focus == local.LOCAL_STORAGE_FOCUS:
+            result["started_at"] = started.isoformat()
+            elapsed = (
+                datetime.fromisoformat(result["finished_at"]) - started
+            ).total_seconds()
+            for row in result["local_storage_recovery"].values():
+                if "lite" in row:
+                    row["lite"].update(
+                        rekey_to_verified_archive_seconds=elapsed / 4,
+                        rekey_to_verified_restore_seconds=elapsed / 2,
+                    )
+        return result
 
     def enroll(candidate, pin):
         assert candidate == binary and pin == digest
@@ -8429,3 +9233,153 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
     monkeypatch.setattr(local, "qualify_focused", focused)
     monkeypatch.setattr(gate.rolling, "qualify", enroll)
     return binary, log
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "complete",
+        "selected",
+        "missing-library",
+        "wrong-export",
+        "missing-case",
+        "skipped",
+        "substitute-export",
+        "substitute-sdk",
+        "substitute-driver",
+        "substitute-config",
+        "substitute-proxy",
+        "substitute-library",
+    ],
+)
+def test_embedded_kms_receipt(tools, tmp_path, monkeypatch, capsys, change):
+    binary, _, proxy, _ = tools
+    focus = local.EMBEDDED_KMS_FOCUS
+    assert local.FOCUSED[focus] is local.SDK_RECOVERY
+    cases = sorted(local.expected_cases(local.SDK_RECOVERY))
+    assert len(cases) == 19
+    subset = change in ("selected", "skipped")
+    expected = cases[:1] if subset else cases
+    tests = tmp_path / "tests"
+    sdk = tmp_path / "src/antfly_embedded/__init__.py"
+    library = tmp_path / "libantfly"
+    sdk.parent.mkdir(parents=True)
+    sdk.write_bytes(b"sdk")
+    library.write_bytes(b"library")
+    (tests / "data").mkdir(parents=True)
+    for name in local.KMS_EXPORTS:
+        export = tests / "data" / name
+        export.write_bytes((local.EMBEDDED / "data" / name).read_bytes())
+    if change == "wrong-export":
+        export.write_bytes(b"wrong version")
+    drivers = (
+        "conftest.py",
+        "kms_fixture.py",
+        "test_file_encryption.py",
+        "test_kms_encryption.py",
+        "test_protected_tables.py",
+    )
+    for name in drivers:
+        (tests / name).write_bytes(b"driver")
+    (tmp_path / "pyproject.toml").write_bytes(b"config")
+    monkeypatch.setattr(local, "EMBEDDED", tests)
+    for key in ("ANTFLY_LIBRARY", "ANTFLY_KMS_TEST_TLS_PROXY", "AWS_PROFILE"):
+        monkeypatch.setenv(key, "ambient")
+    calls = []
+
+    def run(command, *, cwd, env, **kwargs):
+        assert cwd == tests
+        assert command[command.index("-c") + 1] == "../pyproject.toml"
+        assert env["ANTFLY_BINARY"] == str(binary)
+        assert env["ANTFLY_LIBRARY"] == str(library)
+        assert env["ANTFLY_KMS_TEST_TLS_PROXY"] == str(proxy)
+        assert env["ANTFLY_LITE_REQUIRE_LIBRARY"] == "1"
+        assert env["PYTHONPATH"] == str(sdk.parents[1])
+        assert env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1"
+        assert "AWS_PROFILE" not in env
+        if subset:
+            assert command[-1] == cases[0]
+        calls.append(command)
+        path = next(
+            Path(arg.split("=", 1)[1])
+            for arg in command
+            if arg.startswith("--junitxml=")
+        )
+        suite = results(path, expected[1:] if change == "missing-case" else expected)
+        if change == "skipped":
+            ET.SubElement(suite.find("testcase"), "skipped")
+            ET.ElementTree(suite).write(path)
+        if change.startswith("substitute-"):
+            target = {
+                "substitute-proxy": proxy,
+                "substitute-library": library,
+                "substitute-export": export,
+                "substitute-sdk": sdk,
+                "substitute-driver": tests / "kms_fixture.py",
+                "substitute-config": tmp_path / "pyproject.toml",
+            }[change]
+            # Same contents and a different file generation.
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    args = [
+        "local_transport",
+        "--focus",
+        focus,
+        "--binary",
+        str(binary),
+        "--proxy",
+        str(proxy),
+    ]
+    if change != "missing-library":
+        args.extend(["--embedded-library", str(library)])
+    if subset:
+        args.extend(["--case", cases[0]])
+    monkeypatch.setattr(sys, "argv", args)
+    if change not in ("complete", "selected"):
+        with pytest.raises(SystemExit) as exc:
+            local.main()
+        assert exc.value.code == 1
+        output = capsys.readouterr()
+        assert output.out == ""
+        reason = {
+            "missing-library": "requires --embedded-library",
+            "wrong-export": "released KMS migration export does not match",
+            "missing-case": "missing required tests",
+            "skipped": "required test did not pass",
+        }.get(change, "changed during qualification")
+        assert reason in output.err
+        assert len(calls) == int(change not in ("missing-library", "wrong-export"))
+        return
+    local.main()
+    report = json.loads(capsys.readouterr().out)
+    assert len(calls) == 1
+    assert report["passed"] == expected
+    assert (
+        report["scope"]
+        == "local-loopback/" + ("selected-cases/" if subset else "") + focus
+    )
+    assert set(report["sha256"]) == {"antfly", "embedded", "proxy", "openssl"}
+    assert "released_cli_version" not in report
+    assert report["embedded_kms"] == {
+        "released_exports": local.KMS_EXPORTS,
+        "python_sdk_source": canonical_json_sha256(
+            {"__init__.py": hashlib.sha256(b"sdk").hexdigest()}
+        ),
+        "driver": canonical_json_sha256(
+            {
+                "pyproject.toml": hashlib.sha256(b"config").hexdigest(),
+                **{name: hashlib.sha256(b"driver").hexdigest() for name in drivers},
+            }
+        ),
+    }
+    if subset:
+        assert report["selection"] == {
+            "focus": focus,
+            "focus_case_count": 19,
+            "requested": expected,
+        }
+    else:
+        assert "selection" not in report

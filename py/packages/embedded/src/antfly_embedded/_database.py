@@ -258,11 +258,17 @@ class Database:
 
     # -- low-level call helpers --------------------------------------------
 
-    def _read_buffer(self, fn) -> bytes:
+    def _read_buffer(self, fn, *, owns_error_buffer: bool = False) -> bytes:
         handle = self._acquire()
         try:
             out = _ffi.AntflyBuffer()
-            errors.raise_for_code(fn(ctypes.c_void_p(handle), ctypes.byref(out)))
+            code = fn(ctypes.c_void_p(handle), ctypes.byref(out))
+            try:
+                errors.raise_for_code(code)
+            finally:
+                # Capture thread-local detail before freeing any owned diagnostic.
+                if owns_error_buffer and code != errors.OK and out.ptr:
+                    self._lib.antfly_buffer_free(ctypes.byref(out))
             return _ffi.take_buffer(out)
         finally:
             self._release()
@@ -581,7 +587,9 @@ class Database:
     def run_until_idle_status(self, *, raw: bool = False) -> Any:
         """Drain pending enrichment and index work, returning the post-drain
         pending-work readiness document."""
-        return self._json_read(self._lib.antfly_db_run_until_idle_json, raw=raw)
+        # A failed drain can also transfer an owned pending-work diagnostic.
+        data = self._read_buffer(self._lib.antfly_db_run_until_idle_json, owns_error_buffer=True)
+        return decode_json_response(data, raw)
 
     def check(self, *, raw: bool = False) -> Any:
         return self._json_read(self._lib.antfly_lite_check_json, raw=raw)

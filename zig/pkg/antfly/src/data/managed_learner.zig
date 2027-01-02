@@ -17,6 +17,7 @@
 //! supplies the authorized replacement and independently observed leader cut.
 //! Only the temporary authenticated channel can supply the missing log suffix.
 const std = @import("std");
+const test_data_runtime = if (@import("builtin").is_test) @import("runtime.zig") else struct {};
 const record_reader = @import("antfly-json").records;
 const engine = @import("raft_engine");
 const raft = engine.core;
@@ -1004,7 +1005,7 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
             try managed.Replica.validateMembershipStartup(&resumed, &resumed.wal, resumed.voterIds().?, resumed.membership_slot.?.peerIds());
         }
     }
-    const runtime = @import("runtime.zig");
+    const runtime = test_data_runtime;
     // Resume a surviving original voter after the durable learner change.
     // Its persisted roster must remain inadmissible to ordinary serving.
     source.deinit();
@@ -1138,7 +1139,7 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
         }
         const second = peers[0];
         const outgoing = peers[1];
-        const rounds = @import("managed_membership_round.zig");
+        const rounds = if (@import("builtin").is_test) @import("managed_membership_round.zig") else struct {};
         const Live = struct {
             const catalog = @import("../metadata/managed_checkpoint_change.zig");
             ref: catalog.Reference,
@@ -1198,7 +1199,7 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
             try t.expect(proposed == .proposed);
             try t.expectEqual(@as(u64, 3), proposed.proposed.index);
             try successor_fixture.waitApplied(io, &old_hosts, 1, 3);
-            const bridge = @import("managed_learner_transfer.zig");
+            const bridge = if (@import("builtin").is_test) @import("managed_learner_transfer.zig") else struct {};
             const target: bridge.Target = .{ .placement = placement, .request = &round };
             // The donor must be able to outlive the parsed assignment and
             // refresh reporters without changing its authenticated roster.
@@ -1361,7 +1362,7 @@ const successor_fixture = if (@import("builtin").is_test) struct {
     const managed = @import("managed_replica.zig");
     const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
     const conversion = @import("storage/managed_checkpoint_conversion.zig");
-    const Mount = @import("runtime.zig").IncomingLearnerMount;
+    const Mount = test_data_runtime.IncomingLearnerMount;
     const files = @import("../metadata/managed_table_file.zig");
     const destinations = @import("../metadata/managed_successor_files.zig");
     const activation = @import("../raft/transport/managed_checkpoint_activation.zig");

@@ -561,6 +561,7 @@ fn parseSseEventsAlloc(alloc: std.mem.Allocator, body: []const u8) ![]TestSseEve
 }
 
 pub const public_api_max_request_body_bytes = server_contract.public_api_max_request_body_bytes;
+pub const public_api_handler_stack_size = server_contract.public_api_handler_stack_size;
 const max_concurrent_restore_jobs: usize = 2;
 /// Research and retrieval job passes queued or running in the background lane.
 const max_scheduled_agent_jobs: usize = 8;
@@ -3138,6 +3139,10 @@ pub const ApiHttpServer = struct {
     pub fn configuredInferenceAPIURL(self: *const ApiHttpServer) ?[]const u8 {
         const node_config = self.cfg.node_config orelse return null;
         return node_config.inference.api_url;
+    }
+
+    pub fn agentGeneration(self: *ApiHttpServer) AgentGeneration {
+        return AgentGeneration.init(&self.generation_pool, self.configuredInferenceAPIURL(), self.cfg.inference_api_key);
     }
 
     pub fn currentStorageRuntimeStatus(self: *const ApiHttpServer) ?metadata_openapi.StorageRuntimeStatus {
@@ -10528,7 +10533,6 @@ pub const ApiHttpServer = struct {
             admission: ?ManagedReadFence,
             antfly_provider: ?managed_embedder.AntflyProvider,
             secret_store: ?*common_secrets.FileStore,
-            inference_api_key: ?[]const u8,
             managed_connections: ?generating_runtime.ManagedConnections,
             io: std.Io,
             request_context: managed_embedder.RequestContext,
@@ -10548,18 +10552,16 @@ pub const ApiHttpServer = struct {
                     .authorization = ManagedReadFence.generationControl(&runner.admission),
                     .antfly_provider = runner.antfly_provider,
                     .secret_store = runner.secret_store,
-                    .inference_api_key = runner.inference_api_key,
                     .managed_connections = runner.managed_connections,
                     .request_context = runner.request_context,
                 }, messages);
             }
         };
         var generation_runner = QueryBuilderGenerationRunner{
-            .delivery = .{ .pool = &self.generation_pool },
+            .delivery = self.agentGeneration(),
             .admission = admission,
             .antfly_provider = self.antfly_provider,
             .secret_store = self.cfg.secret_store,
-            .inference_api_key = self.cfg.inference_api_key,
             .managed_connections = self.managedGenerationConnections(queryEmbeddingSecurityScope(authenticated_identity)),
             .io = self.inferenceIo(),
             .request_context = request_context,
@@ -11143,11 +11145,11 @@ pub const ApiHttpServer = struct {
             .retrieval => 5 * std.time.ms_per_min,
         };
         var generation_runner = ServerAgentGenerationRunner{
-            .delivery = .{ .pool = &self.generation_pool },
+            .server = self,
+            .delivery = self.agentGeneration(),
             .admission = ManagedReadFence.agent(identity),
             .antfly_provider = self.antfly_provider,
             .secret_store = self.cfg.secret_store,
-            .inference_api_key = self.cfg.inference_api_key,
             .managed_connections = self.managedGenerationConnections(scope),
             .io = self.inferenceIo(),
             .deadline_ns = platform_time.monotonicNs() +| deadline_ms *| std.time.ns_per_ms,
@@ -11349,14 +11351,67 @@ pub const ApiHttpServer = struct {
         }
     };
 
+    /// Both synchronous HTTP and durable server runs submit only projected
+    /// passages, using the same admission, deadline, and delivery proof.
+    pub fn generateFromModule(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        body: []const u8,
+        delivery: *AgentGeneration,
+        context: managed_embedder.RequestContext,
+        authorization: generating_runtime.ChainControl,
+        managed: ?generating_runtime.ManagedConnections,
+    ) ![]const u8 {
+        var call = try delivery.beginModule(context, &authorization);
+        defer call.release();
+        const connection = if (self.cfg.local_inference_connection_target != null) common_config.local_inference_connection_id else common_config.default_inference_connection_id;
+        const operation = "generate";
+        const owner = try self.inferenceConnectionAdmissionOwner(connection, operation);
+        if (owner == .caller and !self.tryAcquireInference()) return error.InferenceCapacityUnavailable;
+        defer if (owner == .caller) self.releaseInference();
+        const cancellation = if (context.cancellation) |token| httpx.CancellationToken.fromCallback(token.ptr, token.is_cancelled_fn) else null;
+        var client: ?httpx.Client = if (owner == .target) null else httpx.Client.initWithConfig(alloc, call.networkIo(), .{
+            .keep_alive = false,
+            .retry_policy = .{ .max_retries = 0 },
+            .equivalent_route = try common_config.provider_transport_route.configured(),
+        });
+        defer if (client) |*remote| remote.deinit();
+        // An in-process target can accept bytes immediately. Remote attempts
+        // revalidate again after acquiring transport resources.
+        try authorization.check();
+        var result = try connections_api.invokeInferenceConnectionWithRequest(
+            alloc,
+            if (client) |*remote| remote else null,
+            self.cfg.node_config,
+            self.cfg.local_inference_connection_target,
+            self.cfg.secret_store,
+            connection,
+            operation,
+            body,
+            cancellation,
+            context.deadline_ns orelse connections_api.inferenceInvocationDeadlineNs(),
+            .{},
+            .post,
+            .{ .attempt_observer = call.attemptObserver(), .attribution_principal = if (managed) |scope| scope.principal else null },
+        );
+        defer result.deinit(alloc);
+        try authorization.check();
+        return switch (result.status) {
+            200 => try alloc.dupe(u8, result.body),
+            400, 404, 413 => error.InvalidRetrievalAgentRequest,
+            429, 503 => error.InferenceCapacityUnavailable,
+            else => error.GenerationFailed,
+        };
+    }
+
     /// Generation runner for server-executed agents. `closing` lets durable
     /// job passes stop at the next generation boundary during shutdown.
     pub const ServerAgentGenerationRunner = struct {
+        server: *ApiHttpServer,
         delivery: AgentGeneration,
         admission: ?ManagedReadFence = null,
         antfly_provider: ?managed_embedder.AntflyProvider,
         secret_store: ?*common_secrets.FileStore,
-        inference_api_key: ?[]const u8,
         managed_connections: ?generating_runtime.ManagedConnections,
         io: std.Io,
         deadline_ns: u64,
@@ -11365,7 +11420,7 @@ pub const ApiHttpServer = struct {
         pub fn iface(runner: *@This()) retrieval_agent.GenerationRunner {
             return .{
                 .ptr = runner,
-                .vtable = &.{ .execute_chain = executeChain, .check = check },
+                .vtable = &.{ .execute_chain = executeChain, .check = check, .memory_module = generateWithMemoryModule },
                 .submitted_since_checkpoint = &runner.delivery.submitted,
             };
         }
@@ -11376,6 +11431,19 @@ pub const ApiHttpServer = struct {
             if (runner.closing) |closing| if (closing.load(.acquire)) return error.Cancelled;
             if (runner.admission) |admission| try admission.checkAgent();
             if (platform_time.monotonicNs() >= runner.deadline_ns) return error.RequestDeadlineExceeded;
+        }
+
+        fn requestContext(runner: *const @This()) managed_embedder.RequestContext {
+            return .{
+                .io = runner.io,
+                .deadline_ns = runner.deadline_ns,
+                .cancellation = if (runner.closing) |closing| CancellationToken.fromAtomic(closing) else null,
+            };
+        }
+
+        fn generateWithMemoryModule(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8, authorization: generating_runtime.ChainControl) ![]const u8 {
+            const runner: *@This() = @ptrCast(@alignCast(ptr));
+            return runner.server.generateFromModule(a, body, &runner.delivery, runner.requestContext(), authorization, runner.managed_connections);
         }
 
         fn executeChain(
@@ -11389,9 +11457,8 @@ pub const ApiHttpServer = struct {
                 .authorization = ManagedReadFence.generationControl(&runner.admission),
                 .antfly_provider = runner.antfly_provider,
                 .secret_store = runner.secret_store,
-                .inference_api_key = runner.inference_api_key,
                 .managed_connections = runner.managed_connections,
-                .request_context = .{ .io = runner.io, .deadline_ns = runner.deadline_ns },
+                .request_context = runner.requestContext(),
             }, messages);
         }
     };
@@ -11427,11 +11494,11 @@ pub const ApiHttpServer = struct {
         const RetrievalGenerationRunner = ServerAgentGenerationRunner;
 
         var generation_runner = RetrievalGenerationRunner{
-            .delivery = .{ .pool = &self.generation_pool },
+            .server = self,
+            .delivery = self.agentGeneration(),
             .admission = ManagedReadFence.agent(authenticated_identity),
             .antfly_provider = self.antfly_provider,
             .secret_store = self.cfg.secret_store,
-            .inference_api_key = self.cfg.inference_api_key,
             .managed_connections = self.managedGenerationConnections(query_embedding_security_scope),
             .io = self.inferenceIo(),
             .deadline_ns = platform_time.monotonicNs() +| switch (kind) {
@@ -11687,10 +11754,10 @@ pub const ApiHttpServer = struct {
         };
 
         var generation_runner = ServerAgentGenerationRunner{
-            .delivery = .{ .pool = &self.generation_pool },
+            .server = self,
+            .delivery = self.agentGeneration(),
             .antfly_provider = self.antfly_provider,
             .secret_store = self.cfg.secret_store,
-            .inference_api_key = self.cfg.inference_api_key,
             .managed_connections = self.managedGenerationConnections(queryEmbeddingSecurityScope(null)),
             .io = self.inferenceIo(),
             .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_min,

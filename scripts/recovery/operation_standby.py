@@ -434,6 +434,8 @@ class _Admission:
             and report[_SEED.validation] is True
             and report["generation"] == self.spec["generation"]
             and report["sha256"] == self.spec["metadata_sha256"]
+            and valid_nonempty_pin(report.get("checkpoint_sha256"))
+            and report["checkpoint_sha256"] != report["sha256"]
             and _positive(report["size_bytes"])
             and report["size_bytes"] == seed.stat().st_size
             and _positive(report["payload_bytes"])
@@ -441,7 +443,7 @@ class _Admission:
             "metadata seed did not recover",
         )
         EnvelopeDependency.read(report, "metadata_seed", required=True)
-        return report["key_dependency"]
+        return {k: report[k] for k in ("key_dependency", "checkpoint_sha256")}
 
     def recover(self, ctx):
         stage = self.scratch / "recovered"
@@ -637,7 +639,8 @@ class StandbyRecoveryAdapter:
             capture_receipt_sha256=self.spec["capture_receipt_sha256"],
             archive_receipt_sha256=self.spec["archive_receipt_sha256"],
             metadata_sha256=self.spec["metadata_sha256"],
-            key_dependency=data["dependency"],
+            topology_sha256=self.spec["topology_sha256"],
+            **data["dependency"],
         )
 
     def verify(self, ctx, data):

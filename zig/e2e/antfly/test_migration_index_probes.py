@@ -3067,6 +3067,18 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
         "missing_seed",
         "stale_key",
         "lost_ref",
+        "no_recovery",
+        *(
+            f"{copy}-{field}"
+            for copy in ("activated", "retained")
+            for field in (
+                "generation",
+                "topology_sha256",
+                "checkpoint_sha256",
+                "sha256",
+                "format",
+            )
+        ),
     ],
 )
 def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
@@ -3134,6 +3146,13 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
             ),
         )
 
+    verified = dict(
+        generation="gen1",
+        topology_sha256="2d" * 32,
+        checkpoint_sha256="a5" * 32,
+        metadata_sha256="36" * 32,
+    )
+
     def replay(scripts, manifest, stores, report, target, **options):
         assert target == key and options["blocked"] is blocked
         assert options["envelope_pin"] == pin
@@ -3142,7 +3161,7 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
         receipts.append(report["status"])
         resources = [
             dict(
-                resource=dict(ref=item["ref"]),
+                resource=dict(ref=item["ref"], format=item["format"]),
                 components=[
                     dict(key_reference=item["wrapping_key_id"], key_version=None)
                 ],
@@ -3150,6 +3169,20 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
             for item in report["copies"]
             if not (fault == "lost_ref" and item["ref"] == "retained")
         ]
+        for item in resources:
+            ref = item["resource"]["ref"]
+            if ref in ("retained", "activated"):
+                if fault != f"{ref}-format":
+                    item["resource"]["format"] = "metadata_seed"
+                item["sha256"] = (
+                    "e0" * 32
+                    if fault == f"{ref}-sha256"
+                    else verified["metadata_sha256"]
+                )
+                item["standby_seed"] = {
+                    name: "b7" * 32 if fault == f"{ref}-{name}" else verified[name]
+                    for name in ("generation", "topology_sha256", "checkpoint_sha256")
+                }
         scopes = [dict(id="directories", resources=resources)]
         return dict(scopes=scopes, key_index=key_reference_index(scopes))
 
@@ -3200,6 +3233,7 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
                 profiles=None if blocked else "profiles",
                 retained_roots=retained_roots,
                 standby_scope=None if blocked else "standby",
+                recovered=None if blocked or fault == "no_recovery" else verified,
             )
 
         if fault == "early_clear" or (fault and not blocked):

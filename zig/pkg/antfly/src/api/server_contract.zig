@@ -908,4 +908,7 @@ pub fn fetchOAuthKeys(a: std.mem.Allocator, io: std.Io, url: []const u8, ca: ?[]
 
 pub const CatalogWait = @import("../metadata/catalog_convergence.zig").Request;
 pub const public_api_max_request_body_bytes = @import("antfly_public_limits").max_request_body_bytes;
+/// After durable registration, SQL session enrollment can still run catalog
+/// work on the HTTP/1 connection or HTTP/2 request worker.
+pub const public_api_handler_stack_size = @import("antfly_local_sources").runtime_thread_config.catalog_stack_size;
 pub const trusted_principal_header = "X-Antfly-Trusted-Principal";

@@ -336,6 +336,16 @@ class ImportGraphTest(unittest.TestCase):
         self.assertEqual(graph.resolve_source("storage/db/db.zig"), physical)
         self.assertEqual(graph.relative_edges(direct), (physical,))
         self.assertEqual(graph.relative_edges(aliased), (physical,))
+        self.assertEqual(graph.relative_edges(direct, codegen=True), (physical,))
+        self.assertEqual(graph.relative_edges(aliased, codegen=True), (physical,))
+        example = self.write(
+            "server/example.zig",
+            'const local = @import("antfly_local_sources");\n'
+            'const text = "local.storage_db_db";\n'
+            '// @import("antfly_local_sources").storage_lite_mod\n'
+            "const plan = local.storage_new_plan;\n",
+        )
+        self.assertEqual(graph.relative_edges(example, codegen=True), (other,))
         selected = self.write(
             "server/physical.zig",
             'const plan = @import("antfly_local_sources").storage_new_plan;\n',
@@ -373,6 +383,65 @@ class ImportGraphTest(unittest.TestCase):
         self.write_codegen_boundaries()
         graph = analyzer.ImportGraph(self.root)
 
+        self.assertTrue(analyzer.check_codegen_boundary(graph))
+
+    def test_codegen_boundary_preserves_test_imports_in_lexical_reports(self):
+        self.write_codegen_boundaries()
+        entry = self.write("cli_runtime.zig", 'const client = @import("client.zig");')
+        client = self.write(
+            "client.zig",
+            'const fixture = if (@import("builtin").is_test)\n'
+            '    @import("standalone/runtime.zig")\n'
+            "else struct {};\n",
+        )
+        graph = analyzer.ImportGraph(self.root)
+        target = graph.resolve_source("standalone/runtime.zig")
+        self.assertIn(target, graph.closure([entry]))
+        self.assertTrue(analyzer.check_codegen_boundary(graph))
+        self.assertEqual(graph.shortest_path(entry, target), [entry, client, target])
+
+    def test_codegen_boundary_still_rejects_a_second_unguarded_import(self):
+        self.write_codegen_boundaries()
+        guarded = (
+            'const fixture = if (@import("builtin").is_test) '
+            '@import("standalone/runtime.zig") else struct {};\n'
+        )
+        direct = 'const runtime = @import("standalone/runtime.zig");\n'
+        for source in (guarded + direct, direct + guarded):
+            with self.subTest(source=source), redirect_stderr(io.StringIO()):
+                self.write("cli_runtime.zig", source)
+                graph = analyzer.ImportGraph(self.root)
+                self.assertFalse(analyzer.check_codegen_boundary(graph))
+
+    def test_codegen_boundary_requires_exact_test_guard_and_empty_fallback(self):
+        self.write_codegen_boundaries()
+        runtime = '@import("standalone/runtime.zig")'
+        for expression in (
+            f'if (@import("builtin").is_test) struct {{}} else {runtime}',
+            f'if (@import("builtin").is_test) {runtime} else @import("std")',
+            f'if (!@import("builtin").is_test) {runtime} else struct {{}}',
+            f'if (@import("config").is_test) {runtime} else struct {{}}',
+            f'if (ok) // if (@import("builtin").is_test)\n{runtime} else struct {{}}',
+            f'if (matches("//")) {runtime} else struct {{}}',
+        ):
+            with self.subTest(expression=expression), redirect_stderr(io.StringIO()):
+                self.write("cli_runtime.zig", f"const runtime = {expression};\n")
+                graph = analyzer.ImportGraph(self.root)
+                self.assertFalse(analyzer.check_codegen_boundary(graph))
+
+    def test_codegen_boundary_ignores_import_text_in_comments_and_literals(self):
+        self.write_codegen_boundaries()
+        self.write(
+            "cli_runtime.zig",
+            r"""// @import("standalone/runtime.zig")
+const source = "@import(\"standalone/runtime.zig\")";
+const example =
+    \\@import("standalone/runtime.zig")
+;
+const quote = '"'; // @import("standalone/runtime.zig")
+""",
+        )
+        graph = analyzer.ImportGraph(self.root)
         self.assertTrue(analyzer.check_codegen_boundary(graph))
 
     def test_codegen_boundary_rejects_transitive_runtime_import(self):

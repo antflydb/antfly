@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright 2026 Antfly, Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -14,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Exercise encrypted data recovery and rolling rewrap on a local kind cluster."""
+"""Check isolated readers and committed placement through data-voter rotation."""
 
 import base64
 import errno
@@ -24,35 +23,48 @@ import re
 import secrets
 import sys
 import time
+from http.client import IncompleteRead
 from itertools import cycle
 from urllib.error import URLError
 from urllib.parse import quote
 
-from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run, voter_env
-from recovery.batch_admission import precommit_retry_delay
-from recovery.evidence import data_root_id, unique_fields
-from recovery.kind import main, rotation_scripts
-from recovery.kind_wal import sample_initial_wals
-from recovery.kind_receipts import (
+from .local_voters import (
+    DATA,
+    NODES,
+    ROLES,
+    CatalogDrill,
+    keyring,
+    request,
+    run,
+    write_file,
+)
+from .batch_admission import precommit_retry_delay
+from .evidence import data_root_id, unique_fields
+from .local_wal import sample_initial_wals
+from .local_receipts import (
     DataProgress,
     checked_groups,
     data_targets,
     data_roster,
 )
-from recovery.replica_roster import (
+from .replica_roster import (
     VoterReportsPending,
     placement_digest,
     stable_catalog_sample,
 )
-from recovery.quepaxa import (
+from .quepaxa import (
     CheckpointPrefixes,
     Shard,
     applied_checkpoint,
     data_store_count,
 )
 
-DATA = (4, 5, 6)
-ROLES = ("wal", "primary", "data")
+from .local_fleet import (
+    archive_bindings,
+    reopened_evidence,
+    restore_digest,
+    verify_fleet,
+)
 
 
 def _proof_hex(value, size):
@@ -121,12 +133,14 @@ def _owned_root_proof(proof, node, store, incarnation):
     )
 
 
-class DataDrill(Drill):
-    diagnostic_nodes = (*NODES, *DATA)
-    shards = 1
+class DataDrill(CatalogDrill):
+    voters = (*NODES, *DATA)
 
-    def __init__(self, kubeconfig, cluster, image):
-        super().__init__(kubeconfig, cluster, image)
+    def __init__(self, binary, workspace, storage, *, shards=3):
+        if type(shards) is not int or shards not in (1, 3):
+            raise ValueError("expected one or three shards")
+        super().__init__(binary, workspace, storage)
+        self.shards = shards
         self.data_roots = {}
         self.wal_pins = {}
         self.applied_indexes = {}
@@ -142,79 +156,12 @@ class DataDrill(Drill):
             return {"group": self.groups[0]}
         return {"groups": list(self.groups)}
 
-    def create(self, kind, name, **fields):
-        # Use the same PVC, init container and port forwarding as catalog voters.
-        if kind == "Secret" and "profile" in fields["stringData"]:
-            keys = fields["stringData"]
-            profile = json.loads(keys["profile"])
-            profile.update(initial_placement=True, initial_placement_backend="quepaxa")
-            keys["profile"] = json.dumps(profile)
-        super().create(kind, name, **fields)
-
-    def voter_pod(self, node, generation, *, rotation_step=None):
-        fields = super().voter_pod(node, generation, rotation_step=rotation_step)
-        name = f"voter-{node}"
-        if name in self.endpoints:
-            spec = fields["spec"]
-            container = spec["containers"][0]
-            node = name.split("-")[1]
-            host = self.endpoints[name]
-            command = [
-                CLI,
-                "data",
-                "--node-id",
-                node,
-                "--store-id",
-                node,
-                "--store-role",
-                "data",
-                "--config",
-                "/current/config",
-                "--auth",
-                "true",
-                "--health",
-                "false",
-                "--api-host",
-                "0.0.0.0",
-                "--api-port",
-                "9011",
-                "--api-advertise-url",
-                f"http://{host}:9011",
-                "--raft-host",
-                "0.0.0.0",
-                "--raft-port",
-                "9010",
-                "--raft-advertise-url",
-                f"http://{host}:9010",
-                "--data-dir",
-                "/disk/data",
-                "--replica-root-dir",
-                "/disk/replicas",
-                "--replica-catalog-path",
-                "/disk/catalog.txt",
-                "--snapshot-root-dir",
-                "/disk/snapshots",
-                "--quepaxa-data",
-            ]
-            for peer in self.peers.values():
-                command.extend(["--metadata-api", peer["orchestration_url"]])
-            container["command"] = command
-            container["env"] = voter_env((*ROLES, "data_snapshot"))
-            container["env"].append(
-                {"name": "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", "value": self.scope}
-            )
-        return fields
-
     def start(self):
         self.api.credentials.update(
             ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
-            ANTFLY_SETTING_AUTHORITY_ISSUER="kind-data-settings",
+            ANTFLY_SETTING_AUTHORITY_ISSUER="local-data-settings",
         )
-        self.endpoints = {}
         self.provision()
-        for node in NODES:
-            self.connect(node)
-        self.check()
         self.scope = secrets.token_hex(16)
         transfer = keyring("transfer")
         config = json.dumps(
@@ -230,36 +177,9 @@ class DataDrill(Drill):
             }
         )
         for node in DATA:
-            name = f"voter-{node}"
-            self.create(
-                "Service",
-                name,
-                spec={
-                    "selector": {"voter": name},
-                    "publishNotReadyAddresses": True,
-                    "ports": [
-                        {"name": "peer", "port": 9010},
-                        {"name": "admin", "port": 9011},
-                    ],
-                },
-            )
-            self.endpoints[name] = run(
-                self.kube + ["get", "service", name, "-o", "jsonpath={.spec.clusterIP}"]
-            )
-            self.create(
-                "PersistentVolumeClaim",
-                name,
-                spec={
-                    "storageClassName": "standard",
-                    "accessModes": ["ReadWriteOnce"],
-                    "resources": {"requests": {"storage": "2Gi"}},
-                },
-            )
-            auth = keyring(f"{node}-auth")
-            for generation in (1, 2):
-                keys = {role: keyring(f"{node}-{role}-{generation}") for role in ROLES}
-                keys.update(config=config, data_snapshot=transfer, auth=auth)
-                self.create("Secret", f"{name}-{generation}", stringData=keys)
+            self.create_rings(node, ROLES)
+            write_file(self.rings(node) / "config", config)
+            write_file(self.rings(node) / "data_snapshot", transfer)
             self.launch(node, 1)
         for node in DATA:
             self.connect(node)
@@ -335,20 +255,16 @@ class DataDrill(Drill):
         )
 
     def store_root_proof(self, node, store):
-        # Sign only in the owner pod in this drill's namespace. The catalog
-        # can confirm the identity, never select the pod, path or incarnation.
+        # Resolve the signing root from our own process inventory only.
+        self.storage.check()
         raw = run(
-            self.kube
-            + [
-                "exec",
-                f"voter-{node}",
-                "--",
-                CLI,
+            [
+                self.cli,
                 "internal",
                 "store-root",
                 "proof",
                 "--replica-root-dir",
-                "/disk/replicas",
+                self.storage.paths[node] / "replicas",
                 "--metadata-incarnation",
                 self.incarnation,
                 "--node-id",
@@ -436,19 +352,29 @@ class DataDrill(Drill):
         self.data_roots = roots
 
     def create_table(self):
-        status, raw = self.call(DATA[0], "", {"num_shards": self.shards})
-        if status not in (200, 201, 202):
-            raise RuntimeError(f"table create failed with HTTP {status}")
-        table = json.loads(raw, object_pairs_hook=unique_fields)
-        if status == 202 and table.get("status") not in (
-            "committed_visibility_pending",
-            "committed_repair_required",
-        ):
-            raise RuntimeError("unexpected table create outcome")
-        # A committed 202 may omit the ID. Pin the first visible identity
-        # and never repeat CREATE while publication or repair is pending.
+        start = time.monotonic()
+        deadline = start + 90
+        transport_errors = (TimeoutError, URLError, ConnectionError, IncompleteRead)
+        try:
+            status, raw = self.call(
+                DATA[0], "", {"num_shards": self.shards}, request_deadline=start + 8
+            )
+        except transport_errors:
+            # The table may already be committed. Observe the unique name
+            # allocated for this drill without issuing another CREATE.
+            status, table = None, {}
+        else:
+            if status not in (200, 201, 202):
+                raise RuntimeError(f"table create failed with HTTP {status}")
+            table = json.loads(raw, object_pairs_hook=unique_fields)
+            if status == 202 and table.get("status") not in (
+                "committed_visibility_pending",
+                "committed_repair_required",
+            ):
+                raise RuntimeError("unexpected table create outcome")
+        # A missing reply or a committed 202 may leave us without an ID.
+        # Pin the first visible identity through statement readiness.
         table_id = None
-        deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             visible = status in (200, 201)
             if (visible or "name" in table) and table.get("name") != self.table:
@@ -466,7 +392,7 @@ class DataDrill(Drill):
                 break
             try:
                 status, raw = self.call(DATA[0], "", request_deadline=deadline)
-            except (TimeoutError, URLError, ConnectionError):
+            except transport_errors:
                 status = 503
             if status not in (200, 404, 503):
                 raise RuntimeError(f"table observation failed with HTTP {status}")
@@ -582,10 +508,10 @@ class DataDrill(Drill):
                 delay = min(3, delay * 2)
                 continue
             if placement != getattr(self, "data_placement", placement):
-                raise RuntimeError("kind placement generation changed")
+                raise RuntimeError("local placement generation changed")
             self.data_placement = placement
             return reports
-        raise TimeoutError(f"waiting for complete kind voter placements: {reason}")
+        raise TimeoutError(f"waiting for complete local voter placements: {reason}")
 
     def check_rows(self, node, *, local=False):
         for key, expected in self.docs.items():
@@ -651,14 +577,14 @@ class DataDrill(Drill):
                 try:
                     receipt = json.loads(raw, object_pairs_hook=unique_fields)
                 except (ValueError, UnicodeError):
-                    raise RuntimeError("invalid kind batch receipt") from None
+                    raise RuntimeError("invalid local batch receipt") from None
                 counts = dict(inserted=len(inserts), deleted=0, transformed=0)
                 if (
                     receipt != dict(status="committed_pending", **counts)
                     or any(type(receipt[k]) is not int for k in counts)
-                    or node not in self.forwards
+                    or node not in self.api.processes
                 ):
-                    raise RuntimeError("unexpected kind batch receipt")
+                    raise RuntimeError("unexpected local batch receipt")
                 print(
                     f"Checking pending batch on voter {node}",
                     file=sys.stderr,
@@ -699,14 +625,18 @@ class DataDrill(Drill):
                 raise TimeoutError((node, status, "write admission deadline"))
         self.docs.update((key, row["body"]) for key, row in inserts.items())
         for current in DATA:
-            if current in self.forwards:
+            if current in self.api.processes:
                 self.check_rows(current)
                 if status == 202:
                     self.check_rows(current, local=True)
 
     def stores(self, node, *, capture=None):
         pins = sample_initial_wals(
-            run, self.kube, node, self.groups, self.incarnation.encode().hex()
+            self.storage.paths[node],
+            node,
+            self.groups,
+            self.incarnation.encode().hex(),
+            stopped=node not in self.api.processes,
         )
         identity = data_root_id(pins.root).hex()
         if self.data_roots.get(node, identity) != identity or any(
@@ -756,17 +686,12 @@ class DataDrill(Drill):
         progress.sample(before, DATA)
         return self.wait_for_checkpoints(progress.write_observer())
 
-    def rotation(self, node):
-        if node in NODES:
-            return super().rotation(node)
-        return rotation_scripts(CLI, self.targets, wal_pins=self.wal_pins[node])
-
     def verify_fleet(self):
         verified = super().verify_fleet()
         if self.placement() != self.groups:
             raise RuntimeError("unexpected shard placement")
         for voter in DATA:
-            if voter not in self.forwards:
+            if voter not in self.api.processes:
                 raise RuntimeError(f"data voter {voter} unavailable")
             self.check_rows(voter, local=True)
             self.stores(voter)
@@ -779,7 +704,6 @@ class DataDrill(Drill):
 
     def rotate(self, node):
         print(f"Rotating data voter {node}", file=sys.stderr, flush=True)
-        name = f"voter-{node}"
         captures = {"before": {}}
         placements = {"before": self.observe_placement()}
         for voter in DATA:
@@ -789,60 +713,45 @@ class DataDrill(Drill):
         if self.rotation_progress is None:
             self.rotation_progress = DataProgress(self.applications)
         capture = self.rotation_progress.prepare_restart(captures["before"], node)
-        self.disconnect(node)
-        run(self.kube + ["delete", "pod", name, "--wait=true"])
+        self.api.stop(node)
         self.write(next(n for n in DATA if n != node))
         for voter in DATA:
             if voter != node:
                 self.check_rows(voter, local=True)
         captures["during"] = self.wait_for_checkpoints(capture.during, offline=node)
         placements["during"] = self.observe_placement(offline=node)
-        resumed = self.restart_rotation(
-            node, self.targets, wal_pins=self.wal_pins[node]
-        )
+        self.restart_rotation(node, self.targets, wal_pins=self.wal_pins[node])
         self.check_rows(node, local=True)
         placements["after"] = self.observe_placement()
         captures["after"] = self.wait_for_checkpoints(capture.after)
         self.write(node)
-        self.complete_rotation(node, resumed)
+        self.complete_rotation(node)
         self.checkpoints[-1].update(
             data_checkpoints=captures, placement_reports=placements
         )
 
     def cold_reopen(self):
-        # Drain each projection before removing quorum. No peer can supply
-        # missing rows or a replacement snapshot during the cold checks.
         for node in DATA:
             self.check_rows(node, local=True)
-            self.disconnect(node)
-        names = [f"voter-{node}" for node in DATA]
-        run(self.kube + ["delete", "pod", *names, "--wait=true"])
-        run(
-            self.kube
-            + ["delete", "secret", *(name + "-1" for name in names), "--wait=true"]
-        )
+            self.api.stop(node)
         verified = []
         for node in DATA:
-            print(f"Cold reopening data voter {node}", file=sys.stderr, flush=True)
-            name = f"voter-{node}"
-            self.launch(node, 2)
+            # No other data voter can supply missing rows or a snapshot.
+            self.launch_cold(node, self.stores(node))
             self.connect(node)
-            if self.pvc_uid(node) != self.claims[node]:
-                raise RuntimeError("data PVC replaced")
             capture = {}
             self.verify_envelopes(node, self.stores(node, capture=capture))
             self.check_rows(node, local=True)
             verified.append(
                 dict(
                     voter=node,
-                    pvc_uid=self.claims[node],
+                    storage_sha256=self.storage.identities[node],
                     local_rows=len(self.docs),
                     auth_sha256=self.auth[node]["sha256"],
                     data_checkpoints=capture,
                 )
             )
-            self.disconnect(node)
-            run(self.kube + ["delete", "pod", name, "--wait=true"])
+            self.api.stop(node)
         self.rotation_progress.after_isolation(verified)
         return verified
 
@@ -859,7 +768,6 @@ class DataDrill(Drill):
             if time.monotonic() > deadline:
                 raise TimeoutError("data voter placement")
             time.sleep(0.5)
-        self.claims = {node: self.pvc_uid(node) for node in self.diagnostic_nodes}
         self.receipts = self.snapshot(1)
         if int(self.receipts[self.physical]) != self.table_id:
             raise RuntimeError("unexpected table identity")
@@ -875,7 +783,7 @@ class DataDrill(Drill):
             raise RuntimeError("incomplete data rotation")
         self.rotate_catalog(write_during_rotation=False)
         isolated = self.cold_reopen()
-        recovery = self.recover_catalog(self.claims)
+        recovery = self.recover_catalog()
         if self.placement() != self.groups:
             raise RuntimeError("placement changed before data startup")
         # Restore quorum with only generation two mounted. Require a fresh
@@ -889,8 +797,7 @@ class DataDrill(Drill):
         self.write(DATA[0])
         final = self.verify_fleet()
         return {
-            "audit": "kind-data-rotation",
-            "status": "verified",
+            "audit": "local-data-rotation",
             "binary_sha256": self.binary,
             **self.group_fields(),
             "writes": len(self.docs),
@@ -910,14 +817,78 @@ class DataDrill(Drill):
             "post_recovery_checkpoints": self.wait_for_write(before),
         }
 
+    def replace_volumes(self, report):
+        """Authenticate all stopped voters, restore on fresh disks and commit again."""
+        verify_fleet(report, "data", self.shards)
+        for node in self.voters:
+            self.api.stop(node)
+        if self.api.processes:
+            raise RuntimeError("expected a complete voter outage")
+        # Neither side may substitute a different WAL after the observed cut.
+        self.storage.check()
+        if self.storage.identities != self.sources or self.sources != {
+            row["voter"]: row["storage_sha256"] for row in report["rotation_restarts"]
+        }:
+            raise ValueError("voter storage changed before offline copy")
+        pins = self.wal_pins.copy()
+        if {str(voter): pin.encoded() for voter, pin in pins.items()} != report[
+            "post_recovery_checkpoints"
+        ]:
+            raise ValueError("offline WAL differs from the observed recovery cut")
 
-def drill(kubeconfig, cluster, image, *, shards=1, expected_binary=None):
-    """Rotate encrypted QuePaxa shards on three Kubernetes nodes."""
-    scenario = DataDrill(kubeconfig, cluster, image)
-    scenario.binary = expected_binary
-    scenario.shards = shards
-    return scenario.execute()
+        def check_stopped():
+            for voter in DATA:
+                pin = pins[voter]
+                targets = data_targets(
+                    voter, pin.incarnation, self.applications, self.data_roots[voter]
+                )
+                pin.check(self.storage.paths[voter], targets)
 
+        captures = self.storage.replace(
+            archive_bindings(report), verify_stopped=check_stopped
+        )
+        check_stopped()
+        reopens = {}
+        for members in (NODES, DATA):
+            for node in members:
+                self.launch_cold(
+                    node,
+                    self.catalog_stores(node) if node in NODES else self.stores(node),
+                )
+            for node in members:
+                self.connect(node)
+                targets = (
+                    self.catalog_stores(node) if node in NODES else self.stores(node)
+                )
+                self.verify_envelopes(node, targets)
+                if node in DATA:
+                    self.check_rows(node, local=True)
+                reopens[str(node)] = reopened_evidence(
+                    node, self.evidence, self.auth[node]["sha256"]
+                )
+            self.check()
+            if self.placement() != self.groups:
+                raise RuntimeError("restored catalog placement mismatch")
 
-if __name__ == "__main__":
-    main(drill, data=True)
+        restored = self.capture_data_checkpoints()
+        before = len(self.docs)
+        self.write(DATA[0])
+        for node in DATA:
+            self.check_rows(node, local=True)
+        self.storage.check()
+        if self.placement() != self.groups:
+            raise RuntimeError("placement changed after the restored write")
+        result = dict(
+            report,
+            audit="local-volume-recovery",
+            volumes=captures,
+            volume_reopens=reopens,
+            post_restore_placement=self.observe_placement(),
+            restored_checkpoints=restored,
+            post_restore_checkpoints=self.wait_for_write(restored),
+            post_restore_writes=len(self.docs) - before,
+            writes=len(self.docs),
+        )
+        self.storage.check()
+        result["restore_sha256"] = restore_digest(result)
+        return result

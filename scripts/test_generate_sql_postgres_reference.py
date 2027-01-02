@@ -21,6 +21,8 @@ These tests intentionally require PostgreSQL 18+: no skip or substitute oracle.
 from copy import deepcopy
 from contextlib import redirect_stderr
 from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -49,6 +51,20 @@ from generate_sql_postgres_reference import (
 
 
 class ReferenceExtensionTest(unittest.TestCase):
+    def test_explicit_oracle_storage_keeps_data_and_log_off_the_socket_path(self):
+        with TemporaryDirectory(prefix="pg volume ") as root:
+            volume = Path(root).resolve()
+            with postgres(data_parent=volume) as db:
+                data = Path(db.execute("SHOW data_directory").fetchone()[0]).resolve()
+                self.assertEqual(data.parent.parent, volume)
+                self.assertTrue((data.parent / "server.log").is_file())
+                self.assertFalse(Path(db.info.host).resolve().is_relative_to(volume))
+            self.assertEqual(list(volume.iterdir()), [])
+            # An unavailable volume must never redirect test data to /tmp.
+            with self.assertRaises(FileNotFoundError):
+                with postgres(data_parent=volume / "missing"):
+                    self.fail("ran the reference without the requested volume")
+
     def test_exact_numeric_read_reference_retains_digits_scale_and_type(self):
         case = {
             "id": "exact-numeric-average",

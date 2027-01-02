@@ -60,6 +60,7 @@ from tenant_capacity import (
     signed_headers,
 )
 from tenant_capacity import encode as _encode
+from tenant_evidence import _unique_object
 from tenant_peer_links import peer_links
 from test_backup_restore import (
     BACKUP_CONNECTION,
@@ -7022,11 +7023,19 @@ def test_restore_diagnostics():
     }
 
 
-def _commit_failure(cluster, response):
+def _commit_failure_class(response):
     # A failure may include a transaction ID, participant keys or a raw
     # error. Emit only fixed classifications plus redacted server counters.
+    if not isinstance(response, requests.Response) or len(response.content) > 4096:
+        return "unclassified"
     reason = {
         "transaction coordinator is temporarily unavailable": "coordinator",
+        "transaction owner unavailable before dispatch": "undispatched",
+        "transaction ownership or execution changed; reconcile this transaction id": "reconcile",
+        "transaction rejection persistence unavailable; reconcile this transaction id before retrying": "rejection-persistence",
+        "transaction admission requires reconciliation; retry this transaction id": "admission-reconcile",
+        "transaction committed; durable response handoff is pending": "response-pending",
+        "transaction committed; durable repair handoff is pending": "repair-pending",
         "transaction committed; participant recovery is pending": "propagation",
         "transaction authority unavailable; reconcile this transaction id": "authority",
         "transaction outcome is unknown; retry this transaction id": "unknown",
@@ -7037,7 +7046,7 @@ def _commit_failure(cluster, response):
     }.get(response.text, "other")
     try:
         body = response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         body = None
     if isinstance(body, dict) and body.get("code") == "transaction_precommit_aborted":
         reason = (
@@ -7045,32 +7054,210 @@ def _commit_failure(cluster, response):
             if body.get("message") == "Metadata decision admission unavailable."
             else "precommit"
         )
-    counts = _restore_diagnostics(
-        _restore_log_lines([*cluster.metadata_log_paths, *cluster.data_log_paths])
-    )
-    return response.status_code, reason, dict(counts)
+    return reason
 
 
-def _seed_tenant_restore_page(admin, endpoint, docs):
-    """Stage once and reconcile any lost commit reply by the original session."""
-    root = endpoint + "/transactions"
-    opened = admin.post(root + "/begin", json={"sync_level": "write"}, timeout=30)
-    assert opened.status_code == 201, opened.status_code
-    tx = opened.json()["transaction_id"]
-    assert re.fullmatch("[0-9a-f]{32}", tx)
-    session = f"{root}/{tx}"
-    staged = admin.post(
-        session + "/stage",
-        json={"read_set": [], "tables": {"tenant_docs": {"inserts": docs}}},
-        timeout=30,
+def _restore_counts(cluster):
+    paths = [*cluster.metadata_log_paths, *cluster.data_log_paths]
+    return dict(_restore_diagnostics(_restore_log_lines(paths)))
+
+
+def _commit_failure(cluster, response):
+    return (
+        response.status_code,
+        _commit_failure_class(response),
+        _restore_counts(cluster),
     )
-    assert staged.status_code == 200, staged.status_code
-    result = staged.json()
-    assert result["transaction_id"] == tx and result["status"] == "staged"
+
+
+@pytest.mark.parametrize(
+    "body,reason",
+    [
+        (b"transaction coordinator is temporarily unavailable", "coordinator"),
+        (b"transaction outcome is unknown; retry this transaction id", "unknown"),
+        (
+            b'{"code":"transaction_precommit_aborted","message":"sensitive"}',
+            "precommit",
+        ),
+        (b'{"message":"sensitive"}', "other"),
+        (b"transaction coordinator is temporarily unavailable: sensitive", "other"),
+        (b"x" * 4097, "unclassified"),
+    ],
+)
+def test_tenant_restore_page_redacts_commit_errors(body, reason):
+    response = requests.Response()
+    response.status_code = 503
+    response._content = body
+    assert _commit_failure_class(response) == reason
+
+
+_SEED_RETRY_SCOPES = {
+    "topology_changed": "topology",
+    "participant_unavailable": "participant",
+    "doc_identity_unavailable": "doc_identity",
+    "session_lease_lost": "session",
+}
+
+
+def _seed_conflict_delay(receipt):
+    """Only a terminal, retryable TransactionSessionCommitResponse can be restaged."""
+    conflict = receipt.get("conflict")
+    if receipt.keys() != {"transaction_id", "status", "conflict"} or not isinstance(
+        conflict, dict
+    ):
+        return None
+    kind = conflict.get("kind")
+    # Never log the key, participant, raw diagnostic or a server-supplied label.
+    label = (
+        kind
+        if kind
+        in (
+            *_SEED_RETRY_SCOPES,
+            "transaction_conflict",
+            "intent_conflict",
+            "version_conflict",
+            "torn_state",
+        )
+        else "unknown"
+    )
+    print("tenant source conflict", label, flush=True)
+    if (
+        not isinstance(kind, str)
+        or kind not in _SEED_RETRY_SCOPES
+        or conflict.get("retry_scope") != _SEED_RETRY_SCOPES[kind]
+        or conflict.get("retryable") is not True
+        or conflict.get("table") not in ("", "tenant_docs")
+        or not isinstance(conflict.get("key"), str)
+        or not isinstance(conflict.get("message"), str)
+        or conflict.keys()
+        - {
+            "kind",
+            "retry_scope",
+            "retryable",
+            "retry_after_ms",
+            "table",
+            "key",
+            "message",
+            "participant",
+        }
+    ):
+        return None
+    if "participant" in conflict:
+        participant = conflict["participant"]
+        if (
+            not isinstance(participant, dict)
+            or not participant
+            or participant.keys() - {"group_id", "phase"}
+            or participant.get("phase", "begin") not in ("begin", "prepare", "resolve")
+            or type(participant.get("group_id", 1)) is not int
+            or not 0 < participant.get("group_id", 1) < 2**64
+        ):
+            return None
+    delay = conflict.get("retry_after_ms")
+    if type(delay) is not int or not 0 < delay < 2**32:
+        return None
+    return max(0.1, delay / 1000)
+
+
+def _seed_abort_delay(reply, tx):
+    """Accept only an explicit retryable abort for this exact session."""
+    if reply.status_code not in (409, 503) or not isinstance(reply.content, bytes):
+        return None
+    if (
+        len(reply.content) > 4096
+        or reply.headers.get("Content-Type", "").split(";")[0] != "application/json"
+    ):
+        return None
+    try:
+        receipt = json.loads(reply.content, object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError):
+        return None
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("transaction_id") != tx
+        or receipt.get("status") != "aborted"
+    ):
+        return None
+    if reply.status_code == 409:
+        return _seed_conflict_delay(receipt)
+    code = "transaction_precommit_aborted"
+    if receipt.keys() - {
+        "transaction_id",
+        "status",
+        "code",
+        "error",
+        "message",
+        "retryable",
+        "retry_after_ms",
+    }:
+        return None
+    delay = receipt.get("retry_after_ms", 500)
+    if (
+        receipt.get("code") != code
+        or receipt.get("error", code) != code
+        or not isinstance(receipt.get("message"), str)
+        or receipt.get("retryable") is not True
+        or type(delay) is not int
+        or not 0 <= delay < 2**63
+    ):
+        return None
+    return max(0.1, delay / 1000)
+
+
+def _seed_tenant_restore_page(admin, endpoint, docs, *, refresh=None):
+    """Share one deadline across fresh admissions and same-ID reconciliation."""
     deadline = time.monotonic() + 120
+
+    def timeout():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            pytest.fail("tenant source page has no confirmed commit")
+        return min(30, remaining)
+
+    root = endpoint + "/transactions"
+    retired = set()
+    while True:
+        opened = admin.post(
+            root + "/begin",
+            json={"sync_level": "write"},
+            timeout=timeout(),
+            allow_redirects=False,
+        )
+        assert opened.status_code == 201, opened.status_code
+        tx = opened.json(object_pairs_hook=_unique_object)["transaction_id"]
+        if not re.fullmatch("[0-9a-f]{32}", tx) or tx in retired:
+            pytest.fail("invalid or reused tenant source session")
+        session = f"{root}/{tx}"
+        staged = admin.post(
+            session + "/stage",
+            json={"read_set": [], "tables": {"tenant_docs": {"inserts": docs}}},
+            timeout=timeout(),
+            allow_redirects=False,
+        )
+        assert staged.status_code == 200, staged.status_code
+        result = staged.json(object_pairs_hook=_unique_object)
+        if result["transaction_id"] != tx or result["status"] != "staged":
+            pytest.fail("unexpected tenant source staging receipt")
+        delay = _commit_tenant_restore_page(admin, session, tx, timeout)
+        if delay is None:
+            return
+        # A confirmed abort can retire the session before the reply arrives.
+        # Never infer this from a 404 or resubmit after an uncertain outcome.
+        retired.add(tx)
+        if len(retired) >= 4 or time.monotonic() + delay >= deadline:
+            pytest.fail("tenant source page rejected before commit")
+        print("tenant source page confirmed abort", len(retired), flush=True)
+        time.sleep(delay)
+        if refresh is not None:
+            root = refresh(timeout()) + "/transactions"
+
+
+def _commit_tenant_restore_page(admin, session, tx, timeout):
+    """Return a delay only on confirmed abort. Lost replies stay on the same ID."""
     observe = False
-    while time.monotonic() < deadline:
-        remaining = min(30, max(0.001, deadline - time.monotonic()))
+    last_commit = None
+    while True:
+        remaining = timeout()
         try:
             if observe:
                 reply = admin.get(
@@ -7084,16 +7271,27 @@ def _seed_tenant_restore_page(admin, endpoint, docs):
                     allow_redirects=False,
                 )
         except (requests.ConnectionError, requests.Timeout):
+            if not observe:
+                last_commit = "disconnected"
             observe = True
         else:
+            if not observe:
+                last_commit = reply.status_code
+                if (delay := _seed_abort_delay(reply, tx)) is not None:
+                    return delay
+                if reply.status_code in (503, 504):
+                    last_commit = (reply.status_code, _commit_failure_class(reply))
             if reply.status_code in (503, 504):
                 observe = True
             else:
                 assert reply.status_code in ((200,) if observe else (200, 202)), (
-                    reply.status_code
+                    reply.status_code,
+                    "last commit response",
+                    last_commit,
                 )
-                result = reply.json()
-                assert result["transaction_id"] == tx
+                result = reply.json(object_pairs_hook=_unique_object)
+                if result["transaction_id"] != tx:
+                    raise AssertionError("unexpected tenant source commit identity")
                 if observe:
                     assert result["durable"] is True
                     state = result["disposition"]
@@ -7116,8 +7314,230 @@ def _seed_tenant_restore_page(admin, endpoint, docs):
                         "committed_recovery_pending",
                     )
                     observe = True
-        time.sleep(0.5)
-    pytest.fail("tenant source page has no confirmed commit")
+        time.sleep(min(timeout(), 0.5))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "abort",
+        "delay",
+        "reused",
+        "budget",
+        "deadline",
+        "limit",
+        "duplicate",
+        "conflict",
+        "not_aborted",
+        "status_abort",
+        "wrong_id",
+        "wrong_code",
+        "wrong_error",
+        "numeric",
+        "unknown",
+        "wrong_type",
+        "invalid_delay",
+        "missing",
+        "oversize",
+        "lost",
+    ],
+)
+def test_tenant_restore_page_only_restages_a_confirmed_abort(monkeypatch, case):
+    from unittest.mock import Mock
+
+    root = "http://fixture/transactions"
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        time, "sleep", lambda duration: now.__setitem__(0, now[0] + duration)
+    )
+    docs = {"a": {"account": "t0"}}
+    attempts, pages = [], []
+
+    def aborted():
+        code = "transaction_precommit_aborted"
+        receipt = dict(
+            transaction_id=attempts[-1],
+            code=code,
+            error=code,
+            message="Commit preparation temporarily unavailable.",
+            status="aborted",
+            retryable=True,
+        )
+        if case == "delay":
+            del receipt["error"]
+            receipt["retry_after_ms"] = 1250
+        receipt.update(
+            {
+                "budget": {"retry_after_ms": 120_000},
+                "conflict": {"mutation_outcome": "unknown"},
+                "not_aborted": {"status": "committed"},
+                "wrong_id": {"transaction_id": "0" * 32},
+                "wrong_code": {"code": "transaction_precommit_read_unavailable"},
+                "wrong_error": {"error": "unknown"},
+                "numeric": {"retryable": 1},
+                "invalid_delay": {"retry_after_ms": True},
+                "missing": {"retryable": False},
+                "oversize": {"message": "x" * 4096},
+            }.get(case, {})
+        )
+        response = requests.Response()
+        response.status_code = 504 if case == "unknown" else 503
+        response.headers["Content-Type"] = (
+            "text/plain" if case == "wrong_type" else "application/json; charset=utf-8"
+        )
+        response._content = json.dumps(receipt).encode()
+        if case == "duplicate":
+            response._content = b'{"status":"committed",' + response.content[1:]
+        return response
+
+    def post(url, *, json, timeout, allow_redirects):
+        assert not allow_redirects and 0 < timeout <= min(30, 220 - now[0])
+        if url == root + "/begin":
+            tx = "a" * 32 if case == "reused" else f"{len(attempts) + 1:032x}"
+            attempts.append(tx)
+            return Mock(
+                status_code=201, **{"json.return_value": {"transaction_id": tx}}
+            )
+        tx = attempts[-1]
+        if url == f"{root}/{tx}/stage":
+            pages.append(json)
+            return Mock(
+                status_code=200,
+                **{"json.return_value": {"transaction_id": tx, "status": "staged"}},
+            )
+        assert url == f"{root}/{tx}/commit" and json == {}
+        if case in ("lost", "status_abort"):
+            raise requests.Timeout()
+        if case == "deadline":
+            now[0] = 219.75
+        if len(attempts) == 1 or case == "limit":
+            return aborted()
+        return Mock(
+            status_code=200,
+            **{"json.return_value": {"transaction_id": tx, "status": "committed"}},
+        )
+
+    admin = Mock()
+    admin.post.side_effect = post
+    admin.get.side_effect = lambda *args, **kwargs: (
+        aborted()
+        if case == "status_abort" and admin.get.call_count == 1
+        else Mock(status_code=404)
+    )
+    if case in ("abort", "delay"):
+        _seed_tenant_restore_page(admin, "http://fixture", docs)
+        assert len(attempts) == 2 and len(set(attempts)) == 2
+        assert now[0] == (101.25 if case == "delay" else 100.5)
+        admin.get.assert_not_called()
+    elif case in ("reused", "deadline", "budget", "limit"):
+        with pytest.raises(pytest.fail.Exception):
+            _seed_tenant_restore_page(admin, "http://fixture", docs)
+        assert len(attempts) == {"reused": 2, "limit": 4}.get(case, 1)
+        admin.get.assert_not_called()
+    else:
+        with pytest.raises(AssertionError, match="404"):
+            _seed_tenant_restore_page(admin, "http://fixture", docs)
+        assert len(attempts) == 1
+        assert all(
+            call.args == (f"{root}/{attempts[0]}/status",)
+            for call in admin.get.call_args_list
+        )
+    assert pages == [
+        {"read_set": [], "tables": {"tenant_docs": {"inserts": docs}}}
+    ] * len(set(attempts))
+
+
+@pytest.mark.parametrize(
+    "kind,scope",
+    [
+        ("topology_changed", "topology"),
+        ("participant_unavailable", "participant"),
+        ("doc_identity_unavailable", "doc_identity"),
+        ("session_lease_lost", "session"),
+    ],
+)
+def test_tenant_source_conflict_refreshes_only_confirmed_retryable_aborts(
+    monkeypatch, capsys, kind, scope
+):
+    from unittest.mock import Mock
+
+    first, second = "a" * 32, "b" * 32
+    conflict = dict(
+        kind=kind,
+        table="tenant_docs",
+        key="sensitive-key",
+        message="sensitive-message",
+        retryable=True,
+        retry_after_ms=250,
+        retry_scope=scope,
+        participant={"group_id": 4, "phase": "prepare"},
+    )
+    receipt = dict(transaction_id=first, status="aborted", conflict=conflict)
+
+    def response(code, row):
+        reply = requests.Response()
+        reply.status_code = code
+        reply.headers["Content-Type"] = "application/json"
+        reply._content = json.dumps(row).encode()
+        return reply
+
+    for change in (
+        {"status": "committed"},
+        {"transaction_id": second},
+        {"tables": {}},
+        {"conflict": None},
+        *(
+            {"conflict": dict(conflict, **edit)}
+            for edit in (
+                {"kind": "intent_conflict"},
+                {"kind": "sensitive-reason"},
+                {"kind": "torn_state"},
+                {"retry_scope": "other"},
+                {"table": "other"},
+                {"retryable": False},
+                {"retryable": 1},
+                {"retry_after_ms": 0},
+                {"retry_after_ms": True},
+                {"retry_after_ms": 2**32},
+                {"reason": "unique_constraint_violation"},
+                {"participant": {"phase": "other"}},
+                {"participant": {"group_id": False}},
+            )
+        ),
+    ):
+        assert _seed_abort_delay(response(409, dict(receipt, **change)), first) is None
+    assert _seed_abort_delay(response(503, receipt), first) is None
+    duplicate = response(409, receipt)
+    duplicate._content = duplicate.content.replace(
+        b'"retryable": true', b'"retryable": false, "retryable": true'
+    )
+    assert _seed_abort_delay(duplicate, first) is None
+
+    delays = []
+    monkeypatch.setattr(time, "sleep", delays.append)
+    refresh = Mock(return_value="http://replacement")
+    admin = Mock()
+    admin.post.side_effect = [
+        response(201, dict(transaction_id=first)),
+        response(200, dict(transaction_id=first, status="staged")),
+        response(409, receipt),
+        response(201, dict(transaction_id=second)),
+        response(200, dict(transaction_id=second, status="staged")),
+        response(200, dict(transaction_id=second, status="committed")),
+    ]
+    _seed_tenant_restore_page(admin, "http://origin", {"a": {}}, refresh=refresh)
+    calls = admin.post.call_args_list
+    assert [call.args[0] for call in calls] == [
+        f"http://{host}/transactions/{suffix}"
+        for host, tx in (("origin", first), ("replacement", second))
+        for suffix in ("begin", f"{tx}/stage", f"{tx}/commit")
+    ]
+    assert calls[1].kwargs["json"] == calls[4].kwargs["json"]
+    assert delays == [0.25]
+    refresh.assert_called_once()
+    admin.get.assert_not_called()
+    assert "sensitive" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -7254,9 +7674,16 @@ def _check_large_tenant_restore(cluster, archive, properties):
         )
         assert topology, c.debug_logs()
         (group,) = topology[1]
+
         # Keep source Raft proposals near 128 KiB. Archive frames and
         # restore transactions still contain up to 64 rows. Refresh the
         # reported leader before staging each independent source session.
+        def refresh(timeout):
+            report = c.wait_for_group_leader(group, timeout_s=timeout)
+            return c.data_api_urls[
+                c.data_node_ids.index(int(report["leader_store_id"]))
+            ]
+
         batch_size = 32
         for start in range(0, 8192, batch_size):
             if start and start % 1024 == 0:
@@ -7292,7 +7719,13 @@ def _check_large_tenant_restore(cluster, archive, properties):
                 }
                 for i in range(start, start + batch_size)
             }
-            _seed_tenant_restore_page(admin, endpoint, docs)
+            try:
+                _seed_tenant_restore_page(admin, endpoint, docs, refresh=refresh)
+            except (AssertionError, pytest.fail.Exception):
+                print(
+                    "tenant source page failed", start, _restore_counts(c), flush=True
+                )
+                raise
 
             # Confirm each batch is visible before scheduling another.
             # Only the read is repeated, including after a leadership change.

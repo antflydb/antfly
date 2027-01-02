@@ -34,7 +34,7 @@ from . import quepaxa_qualification
 from . import release_progress
 from .authority import PinnedInventory, open_pinned
 from .evidence import canonical_json_sha256, fresh_observation
-from .generations import current_generations, recovery_generation
+from .generations import current_generations
 from .zig_evidence import require_passes
 
 
@@ -171,8 +171,10 @@ def _require_volumes(report, cases, *, remounts=None):
     expected = {
         **local.volume_environment(),
         "verified_cases": len(cases),
-        "verified_remounts": len(cases) if remounts is None else remounts,
     }
+    # A mounted workspace is required even when no cold remount was attempted.
+    if remounts != 0:
+        expected["verified_remounts"] = len(cases) if remounts is None else remounts
     if not _matches_receipt(report.get("volume_recovery"), expected):
         raise ValueError(f"incomplete or mismatched volumes for {report['scope']}")
 
@@ -351,6 +353,33 @@ def _catalog_rotation(report, pins):
     )
 
 
+def _voter_grants(report, pins):
+    # Cover the original reader and the separately authorized control through
+    # replacement and cold rejoin on both backends, for both storage modes.
+    cases = local.VOTER_GRANT_CASES
+    key = "voter_read_grants"
+    require_matrix(
+        report, f"local-loopback/{local.VOTER_GRANT_FOCUS}", pins, cases, key
+    )
+    _require_volumes(report, cases, remounts=0)
+    images = set()
+    for name, row in report[key].items():
+        local.validate_voter_read_grants(name, row, images)
+    drill_report.require_fields(report, "volume_recovery", key)
+
+
+def _managed_grants(report, pins):
+    cases = local.MANAGED_SQL_CASES
+    key = "managed_sql_grants"
+    require_matrix(
+        report, f"local-loopback/{local.MANAGED_SQL_FOCUS}", pins, cases, key
+    )
+    _require_volumes(report, cases, remounts=0)
+    for name, row in report[key].items():
+        local.validate_managed_sql_grants(name.split("::", 1)[1], row)
+    drill_report.require_fields(report, "volume_recovery", key)
+
+
 def _derived_drill(focus, consensus):
     # The backend and full matrix come from the release contract, never the
     # submitted case names. A focused subset can still run independently.
@@ -379,6 +408,32 @@ def _derived_drill(focus, consensus):
     return f"{backend}_derived_grants", focus, verify
 
 
+def verify_storage_report(focus, report, digests):
+    """Validate one complete native storage drill in either audit."""
+    from . import local_cluster
+
+    if focus not in (local.LOCAL_STORAGE_FOCUS, local.LOCAL_VOLUME_FOCUS):
+        raise ValueError("unexpected local storage scope")
+    cases = local.expected_cases(local.FOCUSED[focus])
+    field = "local_storage_recovery"
+    drill_report.require_matrix(
+        report, f"local-loopback/{focus}", digests, cases, field
+    )
+    if focus == local.LOCAL_VOLUME_FOCUS:
+        _require_volumes(report, cases, remounts=0)
+        drill_report.require_fields(report, field, "volume_recovery")
+    else:
+        drill_report.require_fields(report, field)
+    local_cluster.verify_run(report, local.LOCAL_STORAGE_CASES, digests["antfly"])
+
+
+def _storage_drill(name, focus):
+    def check(report, pins):
+        verify_storage_report(focus, report, {"antfly": pins["antfly"][1]})
+
+    return name, focus, check
+
+
 # Run and replay share the same ordered checks. Validate each scope before
 # admitting the next drill. No receipt can replace a missing or partial scope.
 _DRILLS = (
@@ -390,8 +445,12 @@ _DRILLS = (
     ("verifier_archive", local.VERIFIER_FOCUS, _verifier_archive),
     ("statement_paging", local.PAGE_FOCUS, _statement_pages),
     ("catalog_rotation", local.COMPACTED_CATALOG_FOCUS, _catalog_rotation),
+    ("voter_grants", local.VOTER_GRANT_FOCUS, _voter_grants),
+    ("managed_grants", local.MANAGED_SQL_FOCUS, _managed_grants),
     _derived_drill(local.RAFT_DERIVED_FOCUS, "Raft"),
     _derived_drill(local.QUEPAXA_DERIVED_FOCUS, "QuePaxa"),
+    _storage_drill("local_storage", local.LOCAL_STORAGE_FOCUS),
+    _storage_drill("volume_replacement", local.LOCAL_VOLUME_FOCUS),
 )
 _SCOPE = "local-loopback/encryption-release"
 
@@ -421,11 +480,13 @@ def _component_lines(stream, candidate_sha256):
         raise ValueError("missing release candidate binding")
 
 
-def _components(resolved_binary, component_log):
+def _components(resolved_binary, component_log, driver):
     inputs = {
         "antfly": resolved_binary,
         "components": component_log.resolve(strict=True),
-        "hosted_catalog_recovery": rolling.DRIVER.resolve(strict=True),
+        # fingerprint hashes the resolved file. Keep observing the supplied
+        # path too, in case a mount switches to a different generation.
+        "hosted_catalog_recovery": driver.absolute(),
     }
     pins = {key: local.fingerprint(path) for key, path in inputs.items()}
     log = inputs["components"], pins["components"][0]
@@ -447,7 +508,20 @@ def _drill_sources():
         "consensus": rolling.BENCH,
         "e2e": local.E2E,
     }
-    sources = {}
+    # Include indirect imports such as the catalog fixture used by the
+    # stopped-voter inventory helper. Keep the import paths in the bundle
+    # and pin every required file even on a host with a partial checkout.
+    sources = {
+        f"scripts/{name}": modules.parent / name
+        for name in (
+            "fixtures/quepaxa_catalog.py",
+            "test_collect_quepaxa_catalog_inventory.py",
+            "test_collect_quepaxa_data_inventory.py",
+            "test_managed_lifecycle.py",
+            "test_quepaxa_journals.py",
+            "test_verify_gcs_native_copies.py",
+        )
+    }
     for area, root in roots.items():
         operation_control.check()
         for path in root.iterdir():
@@ -467,6 +541,47 @@ def _input_generations(inputs, pins):
     return tuple((path, pins[name][0]) for name, path in inputs.items())
 
 
+def _pin_fixtures():
+    sources = _drill_sources()
+    fixtures = {}
+    for name, path in sources.items():
+        operation_control.check()
+        fixtures[name] = local.fingerprint(path)
+    # Only relative names and content hashes travel between build hosts.
+    # The checkpoint identity below also includes local file generations.
+    digest = canonical_json_sha256({name: pin[1] for name, pin in fixtures.items()})
+    return sources, fixtures, digest
+
+
+def fixture_digest():
+    """Identify a reviewed checkout before starting or auditing a run."""
+    sources, fixtures, digest = _pin_fixtures()
+    _check_inputs(_input_generations(sources, fixtures), sources)
+    return digest
+
+
+def _check_fixture_digest(actual, expected):
+    if not isinstance(actual, str) or not re.fullmatch("[0-9a-f]{64}", actual):
+        raise ValueError("invalid release fixture digest")
+    if expected is not None and actual != expected:
+        raise ValueError("release fixture digest differs from approved inputs")
+
+
+def retained_report_digest(path, driver, fixtures_sha256):
+    """Bind the ladder's saved files to the completed run before logging its digest."""
+    source = PinnedInventory.load(path)
+    generation, digest = local.fingerprint(driver)
+    report = source.document
+    _check_fixture_digest(report["fixtures_sha256"], fixtures_sha256)
+    if (
+        report["sha256"]["hosted_catalog_recovery"] != digest
+        or report["rolling_enrollment"]["sha256"]["hosted_catalog_recovery"] != digest
+    ):
+        raise ValueError("archived enrollment driver differs from the completed run")
+    _check_inputs((*source.pins, (driver, generation)))
+    return source.sha256
+
+
 def _check_inputs(generations, sources=None):
     if sources is not None and sources != _drill_sources():
         raise ValueError("release drill sources changed during verification")
@@ -479,6 +594,7 @@ def _review(pins, started, collect, generations, *, sources=None, boundary=None)
     cursor = started
     reports = {}
     passed = []
+    storage_identities = set()
     for name, focus, verify in _DRILLS:
         # Preserve the caller's original deadline and cancellation. Check
         # the same file generations even when two builds have identical bytes.
@@ -486,10 +602,15 @@ def _review(pins, started, collect, generations, *, sources=None, boundary=None)
         report = collect(name, focus)
         _check_inputs(generations, sources)
         verify(report, pins)
+        if "local_storage_recovery" in report:
+            from .local_cluster import reconcile
+
+            # The volume drill also rotates a whole fleet. Enforce distinct
+            # voters across both independently valid reports.
+            reconcile(report["local_storage_recovery"].values(), storage_identities)
         start = drill_report.run_time(report.get("started_at"))
         finish = drill_report.run_time(report.get("finished_at"))
-        if not cursor <= start <= finish:
-            raise ValueError(f"out of order release drill for {focus}")
+        drill_report.check_order(focus, start, finish, after=cursor)
         cursor = finish
         reports[name] = report
         passed.extend(report["passed"])
@@ -502,6 +623,7 @@ def qualify(
     binary,
     component_log,
     *,
+    fixtures_sha256=None,
     checkpoint_dir=None,
     resume_sha256=None,
     max_age_seconds=None,
@@ -509,31 +631,27 @@ def qualify(
     # Enrollment runs third. Check its dispatch requirement before creating
     # the first disposable volume or publishing any progress.
     candidate = rolling.packaged_executable(binary)
-    inputs, pins, engine = _components(candidate, component_log)
+    inputs, pins, engine = _components(candidate, component_log, rolling.DRIVER)
     # Stop before starting clusters if the archived public proof files are
     # missing or different. An offline audit uses the pinned receipt instead.
     local.released_proof_inputs()
-    generations = _input_generations(inputs, pins)
     if checkpoint_dir is None:
         if resume_sha256 is not None or max_age_seconds is not None:
             raise ValueError("missing release checkpoint directory")
-        # The ordinary CI run launches a fresh interpreter for each drill.
-        # Keep the same fixture generations throughout. Only cross-process
-        # resume also needs durable digests for this inventory.
-        sources = _drill_sources()
-        generations += tuple(recovery_generation(path) for path in sources.values())
-        return _qualify(inputs, pins, engine, generations, sources=sources)
-    if type(max_age_seconds) is not int or max_age_seconds <= 0:
+    elif type(max_age_seconds) is not int or max_age_seconds <= 0:
         raise ValueError("checkpointing requires a positive maximum age")
+    sources, fixtures, digest = _pin_fixtures()
+    _check_fixture_digest(digest, fixtures_sha256)
+    generations = _input_generations(inputs, pins) + _input_generations(
+        sources, fixtures
+    )
+    if checkpoint_dir is None:
+        return _qualify(
+            inputs, pins, engine, generations, sources=sources, fixtures_sha256=digest
+        )
     names = tuple(name for name, _, _ in _DRILLS)
     with release_progress.journal(checkpoint_dir, names) as journal:
         checkpoint = journal.load(resume_sha256)
-        sources = _drill_sources()
-        fixtures = {}
-        for name, path in sources.items():
-            operation_control.check()
-            fixtures[name] = local.fingerprint(path)
-        generations += _input_generations(sources, fixtures)
         # Include physical generations as well as digests. Replacing the
         # candidate with an identical file starts a new qualification.
         identity = {
@@ -587,6 +705,7 @@ def qualify(
             engine,
             generations,
             sources=sources,
+            fixtures_sha256=digest,
             started=started,
             previous=previous,
             boundary=boundary,
@@ -603,6 +722,7 @@ def _qualify(
     generations,
     *,
     sources,
+    fixtures_sha256,
     started=None,
     previous=None,
     boundary=None,
@@ -621,7 +741,12 @@ def _qualify(
         pins, started, run, generations, sources=sources, boundary=boundary
     )
     result = local.report_run(
-        _SCOPE, inputs, pins, started, passed, {**engine, **reports}
+        _SCOPE,
+        inputs,
+        pins,
+        started,
+        passed,
+        {"fixtures_sha256": fixtures_sha256, **engine, **reports},
     )
     if finished > drill_report.run_time(result["finished_at"]):
         raise ValueError("release drill finished outside qualification interval")
@@ -629,13 +754,27 @@ def _qualify(
     return result
 
 
-def audit(binary, component_log, path, sha256, max_age_seconds):
+def audit(
+    binary,
+    component_log,
+    path,
+    sha256,
+    max_age_seconds,
+    *,
+    enrollment_driver=None,
+    fixtures_sha256=None,
+):
     """Reconcile an independently pinned report without running any tools."""
     source = PinnedInventory.load(path)
     if source.sha256 != sha256:
         raise ValueError("release report differs from approved digest")
     report = source.document
-    inputs, pins, engine = _components(binary.resolve(strict=True), component_log)
+    # An archived driver is evidence only. Only qualify() can run drills,
+    # and it always selects the driver in this checkout.
+    driver = rolling.DRIVER if enrollment_driver is None else enrollment_driver
+    inputs, pins, engine = _components(
+        binary.resolve(strict=True), component_log, driver
+    )
     expected = {key: pin[1] for key, pin in pins.items()}
     if (
         not isinstance(report, dict)
@@ -646,6 +785,7 @@ def audit(binary, component_log, path, sha256, max_age_seconds):
             "started_at",
             "finished_at",
             "sha256",
+            "fixtures_sha256",
             "passed",
             *engine,
             *(name for name, _, _ in _DRILLS),
@@ -658,6 +798,7 @@ def audit(binary, component_log, path, sha256, max_age_seconds):
         != canonical_json_sha256(engine)
     ):
         raise ValueError("inconsistent release inputs or component results")
+    _check_fixture_digest(report["fixtures_sha256"], fixtures_sha256)
     start = drill_report.run_time(report["started_at"])
     finish = drill_report.run_time(report["finished_at"])
     generations = (*source.pins, *_input_generations(inputs, pins))
@@ -674,6 +815,7 @@ def audit(binary, component_log, path, sha256, max_age_seconds):
         "started_at": report["started_at"],
         "finished_at": report["finished_at"],
         "sha256": expected,
+        "fixtures_sha256": report["fixtures_sha256"],
         "report_sha256": source.sha256,
         "passed": passed,
         **engine,
@@ -685,7 +827,16 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--component-log", type=Path, required=True)
     parser.add_argument("--audit-report", type=Path)
+    parser.add_argument(
+        "--enrollment-driver",
+        type=Path,
+        help="original enrollment driver to hash during offline audit only",
+    )
     parser.add_argument("--report-sha256")
+    parser.add_argument(
+        "--fixtures-sha256",
+        help="expected SHA-256 of the reviewed fixture names and content hashes",
+    )
     parser.add_argument("--max-age-seconds", type=int)
     parser.add_argument(
         "--checkpoint-dir",
@@ -698,6 +849,8 @@ def main():
     )
     args = parser.parse_args()
     verification = (args.audit_report, args.report_sha256, args.max_age_seconds)
+    if args.enrollment_driver is not None and args.audit_report is None:
+        parser.error("--enrollment-driver requires --audit-report")
     if args.checkpoint_dir is not None:
         if args.audit_report is not None or args.report_sha256 is not None:
             parser.error("a release audit cannot run or resume drills")
@@ -707,19 +860,28 @@ def main():
             args.binary,
             args.component_log,
             checkpoint_dir=args.checkpoint_dir,
+            fixtures_sha256=args.fixtures_sha256,
             resume_sha256=args.resume_sha256,
             max_age_seconds=args.max_age_seconds,
         )
     elif args.resume_sha256 is not None:
         parser.error("resume requires --checkpoint-dir")
     elif all(item is None for item in verification):
-        result = qualify(args.binary, args.component_log)
+        result = qualify(
+            args.binary, args.component_log, fixtures_sha256=args.fixtures_sha256
+        )
     elif any(item is None for item in verification) or args.max_age_seconds <= 0:
         parser.error(
             "audit requires a report, an approved SHA-256 and a positive maximum age"
         )
     else:
-        result = audit(args.binary, args.component_log, *verification)
+        result = audit(
+            args.binary,
+            args.component_log,
+            *verification,
+            enrollment_driver=args.enrollment_driver,
+            fixtures_sha256=args.fixtures_sha256,
+        )
     print(json.dumps(result, sort_keys=True, indent=2))
 
 

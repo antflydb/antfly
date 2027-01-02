@@ -22,7 +22,20 @@ import pytest
 import antfly_embedded as af
 
 
-def test_graph_catalog_writes_and_receipts_survive_reopen(require_native, aflite_path):
+@pytest.mark.parametrize("encrypted_directory", [False, True], ids=["lite", "encrypted-directory"])
+def test_graph_catalog_writes_and_receipts_survive_reopen(require_native, aflite_path, encrypted_directory):
+    from test_file_encryption import write_ring
+
+    options = af.OpenOptions(storage=af.Storage.DIRECTORY, profile=af.Profile.HOSTED)
+    if encrypted_directory:
+        options.directory_owner = "graph-receipts"
+        options.directory_keyring = write_ring(aflite_path.parent / "directory.json")
+
+    def open_database(*, create):
+        if encrypted_directory:
+            return af.open_with_options(aflite_path.parent / "encrypted", options)
+        return af.create_hosted(aflite_path) if create else af.open_hosted(aflite_path)
+
     definition = {
         "labels": [{"name": "Document", "table": "docs"}],
         "relationships": [
@@ -36,7 +49,7 @@ def test_graph_catalog_writes_and_receipts_survive_reopen(require_native, aflite
         ],
     }
     write_id = uuid.uuid4().hex
-    with af.create_hosted(aflite_path) as database:
+    with open_database(create=True) as database:
         database.sql("CREATE TABLE docs (id TEXT, title TEXT)")
         database.sql("INSERT INTO docs (_id,id,title) VALUES ('a','a','Alpha'),('b','b','Beta')")
         with database.open_table("docs") as table:
@@ -68,15 +81,23 @@ def test_graph_catalog_writes_and_receipts_survive_reopen(require_native, aflite
             database.cypher_json("knowledge", write)
         assert duplicate.value.graph_code == "CypherWriteRequestAlreadyUsed"
         assert duplicate.value.diagnostic["write_outcome"] == "unknown"
+        generated = database.cypher_json(
+            "knowledge", {"query": "CREATE (n:Document {id:'auto',title:'graphcedarwillow'}) RETURN n.title"}
+        )
+        assert generated["rows"][0][0]["value"] == "graphcedarwillow"
+        generated_id = generated["commit"]["transaction_id"]
+        assert generated_id and generated_id != write_id
         with pytest.raises(af.GraphError):
             database.cypher_json("knowledge", {"query": "CREATE (n:Document {id:'aborted'}) RETURN 1/0"})
         assert database.cypher_json("knowledge", {"query": "MATCH (n:Document {id:'aborted'}) RETURN n"})["rows"] == []
-    with af.open_hosted(aflite_path) as database:
+    with open_database(create=False) as database:
         rows = database.cypher_json("knowledge", {"query": "MATCH (a)-[r:KNOWS]->(b) RETURN a.id,r.since,b.id"})["rows"]
         assert [[value["value"] for value in row] for row in rows] == [["a", "2020", "b"]]
-        receipt = database.graph_write_status(write_id)
-        assert receipt["disposition"] == "committed" and receipt["durable"]
-        assert "tables" not in receipt and "rows" not in receipt
+        for transaction in (write_id, generated_id):
+            receipt = database.graph_write_status(transaction)
+            assert receipt["disposition"] == "committed" and receipt["durable"]
+            assert "tables" not in receipt and "rows" not in receipt
+        assert database.sql("SELECT title FROM docs WHERE id='auto'")["rows"] == [["graphcedarwillow"]]
         with pytest.raises(af.GraphError):
             database.graph_catalog_json(
                 {"action": "put", "name": "knowledge", "expected_revision": "0", "definition": definition}

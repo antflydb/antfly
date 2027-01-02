@@ -846,8 +846,9 @@ def assert_sha_crypt_interoperability(antfly, reference, psycopg, password):
     for name, prefix, width in (("sha256crypt", "$5$", 43), ("SHA512CRYPT", "$6$", 86)):
         for producer, consumer in ((antfly, reference), (reference, antfly)):
             salts = producer.execute(
-                "SELECT gen_salt(%s), gen_salt(%s,0), gen_salt(%s,1000)",
-                (name, name, name),
+                "SELECT gen_salt(%s), gen_salt(%s,0), gen_salt(%s,1000), "
+                "gen_salt(%s,1000000)",
+                (name, name, name, name),
                 prepare=True,
             ).fetchone()
             assert salts[0] != salts[1]
@@ -855,6 +856,9 @@ def assert_sha_crypt_interoperability(antfly, reference, psycopg, password):
                 len(s) == 31 and s.startswith(prefix + "rounds=5000$")
                 for s in salts[:2]
             )
+            # Exercise the highest accepted setting without hashing at that cost.
+            upper = prefix + "rounds=1000000$"
+            assert salts[3].startswith(upper) and len(salts[3]) == len(upper) + 16
             salt = salts[2]
             assert len(salt) == 31 and salt.startswith(prefix + "rounds=1000$")
             for sample in ("", "é-雪", password, "p" * 128, "p" * 129):
@@ -1065,6 +1069,20 @@ def assert_hash_and_random_interoperability(antfly, reference, psycopg, text, ke
     assert text not in str(failure.value)
 
 
+@pytest.fixture
+def pgcrypto_workspace(request):
+    """Keep both servers and the disposable recipient keys on one test volume."""
+    if os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") != "1":
+        return Path(tempfile.gettempdir())
+
+    from encrypted_volumes import record_volume_evidence
+
+    root = request.getfixturevalue("encrypted_owner_workspace")
+    assert root.is_mount() and Path(tempfile.gettempdir()).samefile(root)
+    record_volume_evidence(request)
+    return root
+
+
 def _postgres_reference(monkeypatch):
     if not (
         os.environ.get("ANTFLY_PG_BIN")
@@ -1080,7 +1098,7 @@ def _postgres_reference(monkeypatch):
 
 @pytest.mark.postgres_integration
 @pytest.mark.e2e_resource("antfly_process")
-def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
+def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch, pgcrypto_workspace):
     psycopg = pytest.importorskip("psycopg")
     postgres = _postgres_reference(monkeypatch)
 
@@ -1099,8 +1117,9 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
         "autocommit": True,
     }
     try:
+        assert server.root.parent.samefile(pgcrypto_workspace)
         with (
-            postgres() as reference,
+            postgres(data_parent=pgcrypto_workspace) as reference,
             psycopg.connect(**connection) as antfly,
         ):
             # The interoperability matrix runs more distinct prepared shapes
@@ -1187,7 +1206,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                         "SELECT pgp_sym_encrypt(%s, %s, %s)", (text, password, weaker)
                     )
                 assert rejected.value.sqlstate == "39000"
-            for data in (text, "", b"\x00\xff\x80\r\n", bytes(range(256)) * 100):
+            for data in (text, "", b"", b"\x00\xff\x80\r\n", bytes(range(256)) * 100):
                 is_text = isinstance(data, str)
                 suffix = "" if is_text else "_bytea"
                 kind = "text" if is_text else "bytea"
@@ -1269,11 +1288,12 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                     assert dst.execute(
                         decrypt, (msg, password, diagnostics), prepare=True
                     ).fetchone() == (data,)
-                    cipher_ids = {"aes128": 7, "aes192": 8, "aes256": 9}
+                    cipher_ids = {"aes": 7, "aes128": 7, "aes192": 8, "aes256": 9}
                     for payload_cipher, wrapping_cipher, packet_size, digest in (
                         ("aes128", "aes256", 30, "sha1"),
                         ("aes192", "aes256", 38, "sha1"),
                         ("aes128", "aes192", 30, "sha1"),
+                        ("aes256", "aes", 46, "sha1"),
                         ("aes256", "aes128", 46, "sha1"),
                         ("aes256", "aes128", 46, "sha512"),
                     ):
@@ -1759,7 +1779,9 @@ def _fragment_rsa_subkey(public, width):
         ("brainpoolP512r1", 3072),
     ],
 )
-def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, primary, width):
+def test_pgcrypto_public_recipient_through_pgwire(
+    monkeypatch, primary, width, pgcrypto_workspace
+):
     """Use a disposable recipient. Only PostgreSQL receives the private key."""
     psycopg = pytest.importorskip("psycopg")
     if width <= 4096 and (not shutil.which("gpg") or not shutil.which("gpgconf")):
@@ -1782,7 +1804,11 @@ def test_pgcrypto_public_recipient_through_pgwire(monkeypatch, primary, width):
         "autocommit": True,
     }
     try:
-        with postgres() as reference, psycopg.connect(**connection) as antfly:
+        assert server.root.parent.samefile(pgcrypto_workspace)
+        with (
+            postgres(data_parent=pgcrypto_workspace) as reference,
+            psycopg.connect(**connection) as antfly,
+        ):
             reference.execute("CREATE EXTENSION pgcrypto")
             if certificate is None:
                 certificate = reference.execute(

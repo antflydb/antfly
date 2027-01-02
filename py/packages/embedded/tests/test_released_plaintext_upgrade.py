@@ -331,21 +331,49 @@ def test_seal_released_lite_export_for_streamed_upgrade(require_native, tmp_path
     assert_protected(path)
 
 
-def test_released_directory_refuses_mixed_revision_export(require_native, tmp_path):
+def _revisions(data, prefix):
+    return {entry[:32]: int.from_bytes(entry[32:40], "little") for entry in data.split(prefix)[1:]}
+
+
+def test_released_directory_converts_revisions_before_writes(require_native, tmp_path):
     assert hashlib.sha256(FIXTURE.read_bytes()).hexdigest() == FIXTURE_SHA256
     with zipfile.ZipFile(FIXTURE) as fixture:
         fixture.extractall(tmp_path)
-    archive = tmp_path / "mixed.afe"
-    ring = write_ring(tmp_path / "archive.json")
-    with af.open(tmp_path / "directory", storage=af.Storage.DIRECTORY) as db:
-        db.batch_json({"inserts": {"fresh": {"note": "currentwriter"}}})
-        with pytest.raises(af.errors.InvalidArgumentError, match="InvalidBackupRequest"):
-            db.backup()
-        with pytest.raises(af.errors.InvalidArgumentError, match="InvalidBackupRequest"):
-            db.backup_to_file(archive, keyring=ring)
-        assert not archive.exists()
-        assert db.lookup("fresh") == {"note": "currentwriter"}
+    live = tmp_path / "directory"
+    with af.open(live, storage=af.Storage.DIRECTORY, mode=af.OpenMode.READONLY) as reader:
+        original = reader.backup()
+    before = _revisions(original, LEGACY)
+    assert len(before) == 3 and CURRENT not in original
+    archive = tmp_path / "converted.afe"
+    transfer = write_ring(tmp_path / "transfer.json")
+    with af.open(live, storage=af.Storage.DIRECTORY) as db:
         assert_rows(db)
+        _write_after_cutover(db)
+        db.batch_json({"inserts": {"fresh": {"note": "currentwriter"}}})
+        db.run_until_idle()
+        current = db.backup()
+        assert LEGACY not in current
+        after = _revisions(current, CURRENT)
+        assert before.keys() < after.keys()
+        assert all(after[key] > value for key, value in before.items())
+        db.backup_to_file(archive, keyring=transfer)
+    assert_protected(archive)
+    shutil.rmtree(live)
+    destination = tmp_path / "destination"
+    options = af.OpenOptions(
+        storage=af.Storage.DIRECTORY,
+        directory_owner="upgraded",
+        directory_keyring=write_ring(tmp_path / "destination.json"),
+    )
+    with af.open_with_options(destination, options) as db:
+        db.import_encrypted_file(archive, keyring=transfer)
+    archive.unlink()
+    transfer.unlink()
+    with af.open_with_options(destination, options) as db:
+        db.run_until_idle()
+        assert db.lookup("fresh") == {"note": "currentwriter"}
+        _assert_updated_rows(db)
+    assert_protected(destination)
 
 
 def test_released_revisions_survive_current_backup_roundtrip(require_native, tmp_path):
@@ -358,11 +386,8 @@ def test_released_revisions_survive_current_backup_roundtrip(require_native, tmp
 
     # Each counter follows the exact SHA-256 document identity. Rebuilding
     # derived indexes may advance it, but a restore must never roll it back.
-    def revisions(data, prefix):
-        return {entry[:32]: int.from_bytes(entry[32:40], "little") for entry in data.split(prefix)[1:]}
-
-    before = revisions(original, LEGACY)
-    after = revisions(current, CURRENT)
+    before = _revisions(original, LEGACY)
+    after = _revisions(current, CURRENT)
     assert LEGACY not in current
     assert len(before) == 3 and before.keys() == after.keys()
     assert all(after[key] >= value for key, value in before.items())

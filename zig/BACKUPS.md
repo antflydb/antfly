@@ -953,6 +953,26 @@ zig/e2e/antfly/.venv/bin/python scripts/bench/cluster_portable_backup.py \
   --restore-wait-seconds 600
 ```
 
+For the protected QuePaxa run above, save stdout in a new report. Use the
+exit status to decide whether the run completed. A failed run can print a
+partial report. Record the CLI digest before the run and the report digest
+only after success. Keep both digests separately. To check the saved
+measurements later, use the original options and those recorded values.
+
+```sh
+zig/e2e/antfly/.venv/bin/python scripts/bench/verify_cluster_portable_backup.py \
+  --report "$REPORT" --report-sha256 "$REPORT_SHA256" --binary-sha256 "$CLI_SHA256" \
+  --backend quepaxa --rows 768 --value-bytes 65536 --trials 2 \
+  --protect-replicas --backup-deadline-seconds 300 --restore-wait-seconds 600
+```
+
+The [reviewer](../scripts/bench/verify_cluster_portable_backup.py) recomputes
+the workload digest and archive costs. It checks the trial order, successful
+job counts, manifest identities, three-way replication and store checks.
+The example requires two complete AFB and AFE pairs, each with 2,304
+verified replica rows per restore. A `consistent` result describes the
+supplied report. It cannot certify the origin of a digest or a backup.
+
 Run with the Python environment for `zig/e2e/antfly` and a filesystem that
 encrypts the temporary cluster directories, snapshots, and scratch files.
 
@@ -971,6 +991,13 @@ and can miss shorter spikes. It may count shared pages in multiple processes.
 `server_rss_by_process` records each server's starting RSS, its own sampled
 peak and its RSS at the highest simultaneous total. Use the simultaneous
 total for the cluster peak. Individual peaks can occur at different times.
+
+The `cold_recovery_server_rss` samples start with the three metadata
+processes. A stopped data voter contributes zero until the new process
+starts. Each trial needs a simultaneous sample of all six live servers
+before verification. Set `--max-restore-server-rss-bytes` and
+`--max-cold-server-rss-bytes` independently on the reviewer to enforce
+ceilings on the two sampled totals. Both checks apply to every trial.
 
 The runner generates deterministic batches on demand and records the
 SHA-256 of the ordered fixture. It regenerates the expected values in

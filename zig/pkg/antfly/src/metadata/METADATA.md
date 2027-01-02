@@ -291,10 +291,15 @@ receives the receipt. It requires exactly one committed response at the
 voters, no subsequent submission, and an explicit unknown outcome at the
 gateway. The checkpoint workload also tracks the first write after election
 and the 64 writes following transfer. It checks the public and decrypted
-values at the same version after cold restart for all 65 keys and for every
-unconfirmed write during compaction. These observations can reconcile fresh
-keys with a single writer. A general client cannot infer which operation
-produced a document from a later read.
+values at the same version after cold restart for all 65 keys. For a
+compaction write with an explicit unknown result, it checks visibility
+before transfer and again before restart. Once a row is visible it must
+retain its value and version. A nonsampled key that never appears needs
+matching authorized public and decrypted absence responses with successful
+control reads. The fixture records these absences separately. Only direct
+confirmations count toward the checkpoint threshold. This comparison works
+for fresh keys with a single writer. A general client cannot infer which
+operation produced a document from a later read.
 
 For an identified relational write, the SQL client keeps the original
 `MANAGED WRITE PREPARE` ticket and bound parameters through `EXECUTE`

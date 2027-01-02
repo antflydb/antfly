@@ -580,7 +580,12 @@ antfly_error_code antfly_db_lookup_json(antfly_db *db, antfly_slice key, antfly_
 antfly_error_code antfly_db_get_raw(antfly_db *db, antfly_slice key, antfly_buffer *out);
 antfly_error_code antfly_db_get_schema_json(antfly_db *db, antfly_buffer *out);
 antfly_error_code antfly_db_set_schema_json(antfly_db *db, antfly_slice schema_json);
+/* A failed capacity reservation during maintenance returns ANTFLY_STALLED.
+ * Inspect antfly_last_error_detail(), restore disk headroom and drain pending
+ * work again. A primary write may already be committed. Do not resubmit it. */
 antfly_error_code antfly_db_run_until_idle(antfly_db *db);
+/* Also returns pending-work statistics or a best-effort diagnostic on failure.
+ * Call antfly_buffer_free(out) for any returned buffer, including on error. */
 antfly_error_code antfly_db_run_until_idle_json(antfly_db *db, antfly_buffer *out);
 antfly_error_code antfly_db_pending_work_stats_json(antfly_db *db, antfly_buffer *out);
 /* Migration progress for artifact seeding: per-enrichment output counts by

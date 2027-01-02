@@ -1208,6 +1208,9 @@ pub const Status = enum(u32) {
     timeline_topology_busy = 1252,
     timeline_unique_constraint_violation = 1253,
     native_snapshot_superseded = 1254,
+    // 1255 is allocated to timeline_history_full.
+    artifact_journal_format_upgrade_required = 1256,
+    materialized_authority_mismatch = 1257,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

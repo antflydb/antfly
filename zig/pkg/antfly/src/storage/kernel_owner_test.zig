@@ -4558,6 +4558,10 @@ const RetainedDonorReads = struct {
             var page = try self.view.next(t.allocator, 1);
             defer page.deinit();
             try borrow.validate(3);
+            try self.checkBody(&page, body);
+        }
+
+        fn checkBody(self: *const Cursor, page: *const native.View.Page, body: []const u8) !void {
             try t.expectEqual(1, page.rows.len);
             try t.expectEqualStrings("a", page.rows[0].id);
             if (self.mode == .relational) {
@@ -4567,6 +4571,69 @@ const RetainedDonorReads = struct {
                 const doc = page.rows[0].document orelse return error.TestExpectedDocument;
                 try t.expectEqualStrings(body, doc.object.get("body").?.string);
             }
+        }
+    };
+
+    // Keep a fifth reader in flight across both failed attempts and the
+    // successful retry. The four original readers still exercise delivery,
+    // revocation, disconnect and expiry independently after publication.
+    const InterruptedRead = struct {
+        const Interruption = @import("quepaxa_enrollment_fixture.zig").Interruption;
+        reads: *RetainedDonorReads,
+        path: []const u8,
+        grant: retained_fixture.Grant = undefined,
+        cursor: Cursor = .{},
+        pending: authority.Registry.Borrow = undefined,
+        page: native.View.Page = undefined,
+        saw_short_read: bool = false,
+
+        fn open(self: *InterruptedRead, mode: ReaderMode) !void {
+            const scope = controlScope(mode);
+            try self.grant.init(scope.table_id, scope.group_id, scope.topology_revision, scope.schema_version);
+            errdefer self.grant.deinit();
+            const registry = &self.reads.registry;
+            try self.cursor.open(registry, self.reads.provider, 5, mode, self.grant.admitted);
+            errdefer registry.close(self.cursor.token, self.cursor.binding) catch unreachable;
+            self.pending = try registry.borrow(self.cursor.token, self.grant.admitted, .cursor, 2);
+            errdefer self.pending.deinit();
+            self.page = try self.cursor.view.next(t.allocator, 1);
+            errdefer self.page.deinit();
+            try self.cursor.checkBody(&self.page, "original-voter-view");
+            try self.pending.validate(2);
+            try self.reads.expectHeld(self.path, initial_pins + 1);
+        }
+
+        fn deinit(self: *InterruptedRead) void {
+            self.page.deinit();
+            self.pending.deinit();
+            self.reads.registry.close(self.cursor.token, self.cursor.binding) catch unreachable;
+            self.grant.deinit();
+        }
+
+        fn observe(raw: *anyopaque, stage: Interruption.Stage) !void {
+            const self: *InterruptedRead = @ptrCast(@alignCast(raw));
+            try self.reads.expectHeld(self.path, initial_pins + 1);
+            switch (stage) {
+                .short_read => {
+                    try self.pending.validate(2);
+                    self.saw_short_read = true;
+                },
+                .abandoned_prepare => {
+                    // Only the projection is installed. Withhold the page
+                    // before the learner can retry promotion of the primary.
+                    try t.expect(self.saw_short_read);
+                    try self.grant.revokePending(&self.reads.registry, self.cursor.token, &self.pending);
+                    try self.expectWithheld();
+                },
+            }
+        }
+
+        fn expectWithheld(self: *InterruptedRead) !void {
+            try t.expect(self.cursor.cancelled.load(.acquire));
+            try t.expectError(error.RetainedReadExpired, self.pending.validate(3));
+            const request: native.View.RequestContext = .{ .cancellation = .fromAtomic(&self.cursor.cancelled) };
+            try t.expectError(error.Canceled, self.cursor.view.nextControlled(t.allocator, 1, &request));
+            try self.reads.expectHeld(self.path, initial_pins + 1);
         }
     };
 
@@ -4585,7 +4652,7 @@ const RetainedDonorReads = struct {
         const provider = try native.acquire(donor.handle);
         const initial = (try provider.readStats()) orelse return error.TestExpectedProtectedGeneration;
         try t.expectEqual(0, initial.retained_snapshots);
-        self.* = .{ .provider = provider, .store_id = initial.store_id, .registry = try authority.Registry.init(t.allocator, t.io, 17, 4, 3, 100) };
+        self.* = .{ .provider = provider, .store_id = initial.store_id, .registry = try authority.Registry.init(t.allocator, t.io, 17, initial_pins + 1, 3, 100) };
         errdefer self.registry.deinit();
         const scope = controlScope(mode);
         try self.grant.init(scope.table_id, scope.group_id, scope.topology_revision, scope.schema_version);
@@ -5030,15 +5097,25 @@ fn checkQuePaxaEnrollment(encrypted: bool, mode: ReaderMode) !void {
     var reads: RetainedDonorReads = undefined;
     if (encrypted) try reads.open(&donor, mode);
     defer if (encrypted) reads.deinit();
-    var write = try applyCommittedOwnerEntry(&donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"protected fixture\"}},\"_timestamp_ns\":\"1234\",\"sync_level\":\"write\"}", 2, 5);
-    write.deinit();
-    const enrollment = @import("quepaxa_enrollment_fixture.zig");
-    const image = try enrollment.checkpoint(scratch, &donor, donor_context.handle, source_projection, transfer, donor_key);
-    if (encrypted) {
-        try std.Io.Dir.rename(tmp.dir, "donor.json", tmp.dir, "retained-donor.json", io);
-        try reads.expectHeld(source_path, RetainedDonorReads.initial_pins);
+    {
+        var interrupted: RetainedDonorReads.InterruptedRead = .{ .reads = &reads, .path = source_path };
+        if (encrypted) try interrupted.open(mode);
+        defer if (encrypted) interrupted.deinit();
+        var write = try applyCommittedOwnerEntry(&donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"protected fixture\"}},\"_timestamp_ns\":\"1234\",\"sync_level\":\"write\"}", 2, 5);
+        write.deinit();
+        const enrollment = @import("quepaxa_enrollment_fixture.zig");
+        const image = try enrollment.checkpoint(scratch, &donor, donor_context.handle, source_projection, transfer, donor_key);
+        if (encrypted) {
+            try std.Io.Dir.rename(tmp.dir, "donor.json", tmp.dir, "retained-donor.json", io);
+            try reads.expectHeld(source_path, RetainedDonorReads.initial_pins + 1);
+        }
+        try enrollment.installCheckpoint(scratch, image, transfer, destination, target_path, disk_keyring, table.schema_json, if (encrypted) .{
+            .context = &interrupted,
+            .observe = RetainedDonorReads.InterruptedRead.observe,
+        } else null);
+        if (encrypted) try interrupted.expectWithheld();
     }
-    try enrollment.installCheckpoint(scratch, image, transfer, destination, target_path, disk_keyring, table.schema_json);
+    if (encrypted) try reads.expectHeld(source_path, RetainedDonorReads.initial_pins);
     try tmp.dir.deleteFile(io, "wire.json");
     const recipient: RetainedDonorReads.Recipient = .{
         .backend = .quepaxa,

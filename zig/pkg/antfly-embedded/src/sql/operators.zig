@@ -785,6 +785,18 @@ pub const Aggregate = struct {
         const support = try self.ensureSupport();
         try self.addDistinctCount(try support.merge(self.alloc, source));
     }
+    /// A compressed contribution may already occupy the entire compact
+    /// counter. A following scalar row has the same semantics as a partial.
+    pub fn ensureWide(self: *Aggregate) !void {
+        if (self.wide != null) return;
+        self.wide = try @import("wide_aggregate.zig").State.fromPartial(self.alloc, self.*);
+        if (self.numeric) |reducer| {
+            reducer.deinit();
+            self.alloc.destroy(reducer);
+            self.numeric = null;
+        }
+        self.count = 1; // presence marker, the exact count lives in wide
+    }
     pub fn update(self: *Aggregate, value: Datum) !void {
         try value.validateTemporal();
         if (self.collection) |state| {
@@ -830,7 +842,11 @@ pub const Aggregate = struct {
             self.distinct_values.appendAssumeCapacity(.{ .row = owned, .next = self.distinct_heads.get(hash) });
             self.distinct_heads.putAssumeCapacity(hash, index);
         }
-        if (!presenceOnly(self.kind) and self.count == std.math.maxInt(i64)) return error.SqlNumericOutOfRange;
+        if (!presenceOnly(self.kind) and self.count == std.math.maxInt(i64)) {
+            if (self.distinct or (self.kind != .avg and self.kind != .sum)) return error.SqlNumericOutOfRange;
+            try self.ensureWide();
+            return self.wide.?.add(value, @import("catalog.zig").Count.one);
+        }
         switch (self.kind) {
             .count => {},
             .sum, .avg => if (self.numeric) |reducer| {
@@ -1216,7 +1232,18 @@ test "SQL bigint SUM partials retain i128 transitions and own numeric output" {
     try std.testing.expectEqualStrings("18446744073709551614", try @import("numeric/value.zig").format(&context, result.numeric.?.*));
 }
 
-pub const AggregateSpec = struct { kind: Aggregate.Kind, input_type: ?ast.ColumnType = null, input_element: ?@import("array/value.zig").ElementType = null, distinct: bool = false };
+pub const AggregateSpec = struct {
+    kind: Aggregate.Kind,
+    input_type: ?ast.ColumnType = null,
+    input_element: ?@import("array/value.zig").ElementType = null,
+    distinct: bool = false,
+
+    /// SUM and typed integer AVG store a wide sum and count. Select this
+    /// transition from the bound type for scalar, vector and partial input.
+    pub fn sumsIntegers(self: AggregateSpec) bool {
+        return Aggregate.sumsIntegers(self.kind, self.input_type, self.input_element);
+    }
+};
 
 /// Associative exact states may use worker and hash-partition reduction.
 /// This is not primitive SIMD eligibility: NUMERIC has its own flat lane.
@@ -1231,7 +1258,7 @@ pub fn exactMergeable(spec: AggregateSpec) bool {
         else => false,
     };
     return spec.kind == .count or spec.kind == .bool_and or spec.kind == .bool_or or
-        Aggregate.sumsIntegers(spec.kind, spec.input_type, spec.input_element) or
+        spec.sumsIntegers() or
         ((spec.kind == .sum or spec.kind == .avg) and spec.input_type == .number and spec.input_element == .numeric);
 }
 pub const GroupBatch = struct {
@@ -2558,7 +2585,7 @@ pub const Grouped = struct {
                 reducer.state.negative_infinity *= weight;
                 for (reducer.state.buckets.items) |*bucket| bucket.* = std.math.mul(i128, bucket.*, weight) catch return error.SqlNumericOutOfRange;
             }
-            if (Aggregate.sumsIntegers(spec.kind, spec.input_type, spec.input_element))
+            if (spec.sumsIntegers())
                 state.integer_sum = std.math.mul(i128, state.integer_sum, weight) catch return error.SqlNumericOutOfRange;
             state.count = weight;
         }
@@ -2586,7 +2613,7 @@ pub const Grouped = struct {
                 reducer.state.negative_infinity *= count;
                 for (reducer.state.buckets.items) |*bucket| bucket.* = std.math.mul(i128, bucket.*, count) catch return error.SqlNumericOutOfRange;
             }
-            if (Aggregate.sumsIntegers(spec.kind, spec.input_type, spec.input_element)) state.integer_sum = std.math.mul(i128, state.integer_sum, count) catch return error.SqlNumericOutOfRange;
+            if (spec.sumsIntegers()) state.integer_sum = std.math.mul(i128, state.integer_sum, count) catch return error.SqlNumericOutOfRange;
             state.count = count;
             return state;
         };
@@ -2956,6 +2983,18 @@ pub const Grouped = struct {
         needed +|= self.key_columns.appendGrowthBytes(additional);
         for (self.state_columns, states) |*column, values| {
             needed +|= column.appendGrowth(additional);
+            if (column.spec.sumsIntegers() or column.values == .exact) {
+                // A fixed batch cannot promote a reducer mid-window. Account
+                // for repeated keys and existing groups before any mutation.
+                var counts: [64]u64 = @splat(0);
+                for (census.representatives, 0..) |entry, index| {
+                    if (entry.existing) |slot| counts[index] = try column.compactCount(slot);
+                }
+                for (values, census.rows) |state, index| {
+                    if (state.count > std.math.maxInt(i64) - counts[index]) return false;
+                    counts[index] += state.count;
+                }
+            }
             if (column.values == .exact) {
                 // Admit the union of all coefficient exponents per destination,
                 // including multiple checkpoints for the same new group.
@@ -5004,6 +5043,72 @@ fn groupBatchScenario(a: Allocator) !void {
 }
 test "SQL grouped result batches preserve null domains and unwind allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, groupBatchScenario, .{});
+}
+
+test "SQL integer AVG treats one row after a full weighted counter like any other partition" {
+    const Count = @import("catalog.zig").Count;
+    const a = std.testing.allocator;
+    const Hook = struct {
+        fn check(_: *anyopaque) anyerror!void {}
+    };
+    const spec: AggregateSpec = .{ .kind = .avg, .input_type = .integer, .input_element = .int64 };
+    const two = Datum.json(.{ .integer = 2 });
+    for ([_]bool{ false, true }) |disk| {
+        for ([_]u64{ 1, 2 }) |tail| {
+            var token: u8 = 0;
+            var manager: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &token, .checkpoint = Hook.check, .async_writes = false };
+            defer manager.deinit();
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const group = try Grouped.create(a, &.{spec}, .{ .spill = if (disk) &manager else null });
+            defer group.deinit();
+            if (disk) try group.startSpill();
+            try group.addCount(&.{}, &.{two}, Count.init((@as(u64, 1) << 63) - tail));
+            try group.addCount(&.{}, &.{.{}}, Count.one);
+            try group.addCount(&.{}, &.{two}, Count.init(tail));
+            const row = (try group.nextResult(arena.allocator())).?;
+            try std.testing.expect(row.aggregates[0].numeric != null);
+            var work: @import("array/value.zig").Budget = .{};
+            const expected = try scalar.numericTextLeaky(arena.allocator(), "2", &work);
+            try std.testing.expectEqual(std.math.Order.eq, try scalar.compareDatums(expected, row.aggregates[0]));
+        }
+    }
+    // COUNT still returns BIGINT, even when AVG can represent a wider bag.
+    var count = try Aggregate.init(a, .count, .integer);
+    defer count.deinit();
+    count.count = std.math.maxInt(i64);
+    try std.testing.expectError(error.SqlNumericOutOfRange, count.update(two));
+}
+
+test "SQL integer AVG declines overflowing checkpoint groups before publishing a batch" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const out = arena.allocator();
+    const spec: AggregateSpec = .{ .kind = .avg, .input_type = .integer, .input_element = .int64 };
+    const half: Aggregate = .{ .alloc = a, .kind = .avg, .input_type = .integer, .input_element = .int64, .count = 1 << 62, .integer_sum = 1 << 63 };
+    const encoded = try @import("aggregate_partial.zig").cell(out, half);
+    const cells = [_]Datum{ encoded, encoded };
+    const keys = [_]Datum{ Datum.json(.{ .integer = 7 }), Datum.json(.{ .integer = 7 }) };
+    for ([_]bool{ true, false }) |existing| {
+        const grouped = try Grouped.create(a, &.{spec}, .{});
+        defer grouped.deinit();
+        if (existing) try grouped.importPartial(keys[0..1], cells[0..1], 0);
+        const n: usize = if (existing) 1 else 2;
+        const Batch = @import("execution_batch.zig").Batch;
+        const k: Batch = .{ .vectors = .{ .values = &.{keys[0..n]}, .count = n } };
+        const v: Batch = .{ .vectors = .{ .values = &.{cells[0..n]}, .count = n } };
+        const ordinals = [_]u64{ 1, 2 };
+        try std.testing.expect(!try grouped.tryImportPartialBatch(&.{k}, &.{v}, n, ordinals[0..n]));
+        try std.testing.expectEqual(@as(usize, @intFromBool(existing)), grouped.groupCount());
+        for (0..n) |i| try grouped.importPartial(keys[0..1], cells[0..1], ordinals[i]);
+        const row = (try grouped.nextTypedPartialResult(out)).?;
+        const wide = row.typed_states.?[0].wide.?;
+        const numeric = @import("numeric/value.zig");
+        var ctx: numeric.Context = .{ .alloc = out };
+        try std.testing.expectEqualStrings("9223372036854775808", try numeric.format(&ctx, wide.count.value));
+        try std.testing.expectEqualStrings("18446744073709551616", try numeric.format(&ctx, wide.total.value));
+    }
 }
 
 test "SQL typed aggregate partial batches preserve i128 sums through cancellation" {

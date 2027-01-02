@@ -18,9 +18,7 @@
 //! Only locally verified acknowledgments are cached. They never cross the
 //! control channel or survive a new election or a changed roster report.
 const std = @import("std");
-const raft = @import("raft_engine").core;
 const Host = @import("../raft/host.zig").Host;
-const Wal = @import("../raft/storage/wal_replica_state.zig").WalReplicaState;
 const activation = @import("../raft/transport/managed_checkpoint_activation.zig");
 const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
 const successor = @import("../metadata/managed_checkpoint_successor.zig");
@@ -29,37 +27,7 @@ const max_replicas = @import("../metadata/managed_replica_cohort.zig").max_repli
 const Mount = @import("runtime.zig").IncomingLearnerMount;
 const A = std.mem.Allocator;
 
-pub const Request = struct {
-    operation: [32]u8,
-    phase: Phase,
-    barrier: activation.Cut,
-    node: u64,
-
-    /// The authenticated peer supplies only the requested cut. The voter
-    /// independently reconstructs the message from its own committed WAL.
-    pub fn acknowledge(
-        self: Request,
-        a: A,
-        io: std.Io,
-        root: []const u8,
-        requester: u64,
-        prepared: *const successor.Prepared,
-        wal: *Wal,
-        status: raft.Status,
-        owner: Wal.PlacementOwner,
-    ) !activation.Approval {
-        if (self.phase == .learner or requester == 0 or requester != self.barrier.leader or
-            self.node != owner.node or owner.replica == 0 or owner.replica > prepared.voters.len or
-            !std.meta.eql(self.operation, prepared.operation))
-            return error.CheckpointActivationChanged;
-        const voter = prepared.voters[@intCast(owner.replica - 1)];
-        const message = try prepared.acknowledgmentMessage(a, wal, status, owner, self.phase);
-        if (!std.meta.eql(message, try voter.message(self.barrier))) return error.CheckpointActivationChanged;
-        var identity = try keys.load(a, io, root);
-        defer std.crypto.secureZero(u8, &identity.seed);
-        return activation.Approval.issue(a, io, root, voter, self.barrier, &identity);
-    }
-};
+pub const Request = successor.MembershipRequest;
 
 /// Only emitted before proposal admission. An uncertain submission can
 /// never turn into a permission to try the same step again.

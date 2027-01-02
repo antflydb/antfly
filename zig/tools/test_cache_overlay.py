@@ -85,7 +85,9 @@ Build Summary: 36/36 steps succeeded
             for path in frozen:
                 self.assertEqual(path.resolve(), path)
                 path.write_text("old")
-                self.assertEqual((source / path.relative_to(overlay)).read_text(), "new")
+                self.assertEqual(
+                    (source / path.relative_to(overlay)).read_text(), "new"
+                )
 
     def phases(self, step, existing, mode="debug"):
         from unittest.mock import patch

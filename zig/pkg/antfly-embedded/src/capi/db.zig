@@ -4001,6 +4001,7 @@ pub fn dbOpenOptionsFromResolved(resolved: LiteResolvedOpenOptions, lite: bool) 
     var opts = db_mod.OpenOptions{
         .open_mode = resolved.open_mode,
         .start_resolver_workers = !lite and resolved.profile == .native,
+        .embedded_directory_upgrade = if (lite) null else .{},
         .online_source_authority = .native,
     };
     if (resolved.map_size) |map_size| opts.map_size = map_size;
@@ -7054,6 +7055,41 @@ pub fn antfly_db_force_sync_for_test(handle_ptr: ?*anyopaque) callconv(.c) capi.
     return .ok;
 }
 
+// Capacity admission can fail after the primary write has committed. Keep
+// the precise reason without suggesting that the caller replay the batch.
+fn maintenanceFailure(err: anyerror) capi.ErrorCode {
+    if (capi.isCapacityAdmissionError(err)) return capi.recordError(.stalled, @errorName(err));
+    return capi.mapError(err);
+}
+
+fn drainMaintenance(handle: *Handle, diagnostics: ?*capi.Buffer) capi.ErrorCode {
+    @import("entity_sink.zig").runUntilIdle(handle) catch |err| {
+        if (diagnostics) |out| {
+            writeRunUntilIdleNoProgressDiagnosticIfAny(handle.database(), out, err);
+            if (out.len == 0) out.* = pendingWorkStatsJson(handle) catch .{};
+        }
+        return maintenanceFailure(err);
+    };
+    return .ok;
+}
+
+test "capi maintenance capacity stalls preserve primary and unknown decisions" {
+    defer capi.clearLastError();
+    for ([_]anyerror{ error.CapacityUnavailable, error.CapacityObservationStale }) |err| {
+        try std.testing.expectEqual(capi.ErrorCode.stalled, maintenanceFailure(err));
+        try std.testing.expectEqual(capi.ErrorCode.stalled, capi.lastErrorCode());
+        try std.testing.expectEqualStrings(@errorName(err), std.mem.span(capi.lastErrorDetail()));
+
+        try std.testing.expectEqual(capi.ErrorCode.stalled, batchFailureCode(err, true));
+        const detail = std.mem.span(capi.lastErrorDetail());
+        try std.testing.expect(std.mem.indexOf(u8, detail, "primary write committed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, detail, "do not retry") != null);
+    }
+    try std.testing.expectEqual(capi.ErrorCode.cancelled, maintenanceFailure(error.Canceled));
+    try std.testing.expectEqual(capi.ErrorCode.busy, maintenanceFailure(error.ReadUnavailable));
+    try std.testing.expectEqual(capi.ErrorCode.outcome_unknown, maintenanceFailure(error.CommitDecisionUnknown));
+}
+
 pub fn antfly_db_run_until_idle(handle_ptr: ?*anyopaque) callconv(.c) capi.ErrorCode {
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_run_until_idle), .{ .name = "antfly_db_run_until_idle" }), .{handle_ptr});
@@ -7064,9 +7100,7 @@ pub fn antfly_db_run_until_idle(handle_ptr: ?*anyopaque) callconv(.c) capi.Error
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
-    @import("entity_sink.zig").runUntilIdle(handle) catch |err| return capi.mapError(err);
-    return .ok;
+    return drainMaintenance(guard.handle, null);
 }
 
 /// A root Lite connection drains every namespace. Report that same scope,
@@ -7173,11 +7207,8 @@ pub fn antfly_db_run_until_idle_json(
     }
     defer guard.leave();
     const handle = guard.handle;
-    @import("entity_sink.zig").runUntilIdle(handle) catch |err| {
-        writeRunUntilIdleNoProgressDiagnosticIfAny(handle.database(), out_buf, err);
-        if (out_buf.len == 0) out_buf.* = pendingWorkStatsJson(handle) catch .{};
-        return capi.mapError(err);
-    };
+    const status = drainMaintenance(handle, out_buf);
+    if (status != .ok) return status;
     out_buf.* = pendingWorkStatsJson(handle) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     return .ok;
 }

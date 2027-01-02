@@ -19,14 +19,18 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
+      python_build: ${{ steps.toolchain.outputs.python_build }}
       matrix: ${{ steps.platforms.outputs.matrix }}
       products: ${{ steps.platforms.outputs.products }}
       build_contract_schema: ${{ steps.platforms.outputs.build_contract_schema }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
+      - name: Load pinned toolchain policy
+        id: toolchain
+        uses: ./.github/actions/load-toolchain-policy
       - name: Select production release platforms and products
         id: platforms
         env:
@@ -221,3 +225,80 @@ jobs:
             ${{ runner.temp }}/antfly-zig-release-*/zig-cache/o/*/libantfly.map
             ${{ github.workspace }}/.zig-cache/release/o/*/libantfly.map
           if-no-files-found: warn
+
+  embedded-upgrade:
+    name: Native writer upgrade / ${{ matrix.artifact_name }}
+    needs: [plan, archives]
+    if: >-
+      inputs.archive_os == 'Linux' &&
+      needs.plan.outputs.build_contract_schema == '7' &&
+      contains(fromJSON(needs.plan.outputs.products), 'embedded')
+    # archive_arch identifies the consumer. The ARM musl builder is x86-64.
+    runs-on: ${{ matrix.archive_arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      TARGET: ${{ matrix.archive_arch }}${{ matrix.archive_suffix }}
+      SOURCE_COMMIT: ${{ inputs.source_commit }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qualification-${{ matrix.artifact_name }}
+          path: ${{ runner.temp }}/archives
+
+      - name: Fetch the matching v0.3.12 writer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.3.12 --repo "$GITHUB_REPOSITORY" \
+            --pattern "antfly-embedded_0.3.12_Linux_${TARGET}.tar.gz" \
+            --dir "$RUNNER_TEMP/archives"
+
+      # Set up the runtime before any code from the requested revision runs.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Install the native interpreter
+        id: runtime
+        env:
+          PYTHON_BUILD: ${{ needs.plan.outputs.python_build }}
+          ABI: ${{ matrix.archive_suffix == '_gnu' && 'gnu' || 'musl' }}
+        run: |
+          set -euo pipefail
+          if [[ "$ABI" == musl ]]; then
+            sudo apt-get update
+            sudo apt-get install -y musl
+          fi
+          request="cpython-${PYTHON_BUILD}-linux-$(uname -m)-${ABI}"
+          uv python install --no-bin "$request"
+          python="$(uv python find --no-project --managed-python "$request")"
+          echo "python=$python" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_commit }}
+          persist-credentials: false
+
+      - name: Exercise the released writer and the qualification library
+        env:
+          PYTHON: ${{ steps.runtime.outputs.python }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          uv sync --project py/packages/embedded --locked --no-install-project --python "$PYTHON"
+          PYTHONPATH=scripts py/packages/embedded/.venv/bin/python -B \
+            scripts/ci/qualify_embedded_upgrade.py "$RUNNER_TEMP/archives" "$TARGET" "$SOURCE_COMMIT" \
+            > "$RUNNER_TEMP/embedded-upgrade.json"
+
+      - name: Upload native writer receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          retention-days: 14
+          name: embedded-upgrade-${{ matrix.artifact_name }}
+          path: ${{ runner.temp }}/embedded-upgrade.json
+          if-no-files-found: error

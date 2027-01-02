@@ -1224,6 +1224,8 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_replica_state, .err = error.InvalidReplicaState },
     .{ .status = .invalid_encrypted_backup, .err = error.InvalidEncryptedBackup },
     .{ .status = .native_snapshot_superseded, .err = error.NativeSnapshotSuperseded },
+    .{ .status = .artifact_journal_format_upgrade_required, .err = error.ArtifactJournalFormatUpgradeRequired },
+    .{ .status = .materialized_authority_mismatch, .err = error.MaterializedAuthorityMismatch },
     .{ .status = .managed_apply_snapshot_protection_required, .err = error.ManagedApplySnapshotProtectionRequired },
     .{ .status = .wrong_application_history, .err = error.WrongApplicationHistory },
     .{ .status = .noncontiguous_application, .err = error.NoncontiguousApplication },
@@ -1552,6 +1554,20 @@ test "sequence catalog native checkpoint requirement is not an opaque provider f
     try validateFailureEnvelope(failure.status, &failure, abi.abi_version);
     try std.testing.expectError(error.SequenceCatalogStateRequired, statusToError(failure.status));
     try std.testing.expectEqualStrings("SequenceCatalogStateRequired", failure.errorName());
+}
+
+test "standby seed refusals preserve reader compatibility and materialization authority failures" {
+    const cases = [_]struct { cause: anyerror, status: Status, code: u32 }{
+        .{ .cause = error.ArtifactJournalFormatUpgradeRequired, .status = .artifact_journal_format_upgrade_required, .code = 1256 },
+        .{ .cause = error.MaterializedAuthorityMismatch, .status = .materialized_authority_mismatch, .code = 1257 },
+    };
+    for (cases) |case| {
+        const failure = failureFromError(case.cause, .storage_owner, abi.abi_version, 23);
+        try validateFailureEnvelope(failure.status, &failure, abi.abi_version);
+        try std.testing.expectEqual(case.status, failure.status);
+        try std.testing.expectEqual(case.code, @backingInt(failure.status));
+        try std.testing.expectError(case.cause, statusToError(failure.status));
+    }
 }
 
 test "seed replica policy mismatch survives compiled runtime boundaries" {

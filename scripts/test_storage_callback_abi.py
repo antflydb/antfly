@@ -27,13 +27,31 @@ def source(name):
 
 
 class StorageCallbackTests(unittest.TestCase):
+    def struct_body(self, code, name):
+        definition = re.search(
+            rf"pub const {re.escape(name)} = struct \{{(.*?)\n\}};", code, re.S
+        )
+        self.assertIsNotNone(definition, f"missing {name} definition")
+        return definition[1]
+
     def test_storage_callbacks_translate_owner_errors(self):
         # Discover the actual types installed in HTTP configuration. A passing
         # same-module handler test cannot detect foreign anyerror values.
+        server = source("http_server.zig")
+        self.assertIn('const server_contract = @import("server_contract.zig");', server)
+        self.assertIn(
+            "pub const ApiHttpServerConfig = server_contract.ApiHttpServerConfig;",
+            server,
+        )
+        self.assertRegex(
+            self.struct_body(server, "ApiHttpServer"),
+            r"(?m)^    cfg: ApiHttpServerConfig,",
+        )
+        config = self.struct_body(source("server_contract.zig"), "ApiHttpServerConfig")
         ports = re.findall(
             r"\b((?:native_point|native_restore|native_primary|managed_point|managed_range)_\w+|native_backup|managed_file_offer|managed_cohort_attest)"
             r':\s*\?@import\("([^"]+)"\)\.([\w.]*Port)\b',
-            source("http_server.zig"),
+            config,
         )
         self.assertLessEqual(
             {
@@ -67,19 +85,13 @@ class StorageCallbackTests(unittest.TestCase):
                 code = source(module)
                 if "." in port:
                     container, port = port.split(".")
-                    code = code.split(f"pub const {container} = struct {{", 1)[1].split(
-                        "\n};", 1
-                    )[0]
+                    code = self.struct_body(code, container)
                 if not re.search(
                     rf"pub const {port} = local\.runtime_callback_abi\.RequestPort\(",
                     code,
                 ):
                     # Ports with a specialized signature supply their own bridge.
-                    definition = re.search(
-                        rf"pub const {port} = struct \{{(.*?)\n\}};", code, re.S
-                    )
-                    self.assertIsNotNone(definition)
-                    body = " ".join(definition[1].split())
+                    body = " ".join(self.struct_body(code, port).split())
                     self.assertIn("runtime_callback_abi.Boundary(", body)
                     self.assertIn(
                         "boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch",

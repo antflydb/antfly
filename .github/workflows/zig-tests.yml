@@ -413,14 +413,8 @@ jobs:
             scripts/ci/test-embedded-sdk-native.sh \
             scripts/ci/test_embedded_sdk_native.py \
             ':(glob)scripts/recovery/**' \
-            scripts/kind_encrypted_recovery.py \
-            scripts/kind_encrypted_voters.py \
-            scripts/kind_encrypted_data.py \
-            scripts/test_kind_recovery.py \
-            scripts/test_kind_receipts.py \
-            scripts/kind_encrypted_volumes.py \
-            scripts/test_kind_volumes.py \
-            scripts/test_kind_wal.py \
+            ':(glob)scripts/test_local_*.py' \
+            scripts/ci/qualify_embedded_upgrade.py \
             scripts/revoke_cluster_access.py \
             scripts/test_revoke_cluster_access.py \
             scripts/managed_fleet.py \
@@ -447,7 +441,6 @@ jobs:
             scripts/test_consensus_rotation.py \
             scripts/test_rewrap_stopped_voter.py \
             scripts/test_retained_voter_rotation.py \
-            scripts/test_local_transport.py \
             scripts/test_encryption_release.py \
             scripts/test_native_primary.py \
             scripts/test_native_report.py \
@@ -996,10 +989,13 @@ jobs:
           flags=(-Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all)
           # admission-api-test has fixed build filters, including the embedding isolation case.
           zig build admission-api-test "${flags[@]}" -Dlocal-inference=false
+          zig build source-value-identity-test "${flags[@]}" -Dlocal-inference=false
           zig build antfly-agent-generation-test "${flags[@]}" -Dlocal-inference=false
           zig build antfly-retrieval-test "${flags[@]}" -Dlocal-inference=false \
             -Dtest-filter='retrieval agent sse distinguishes unsent overload from generator transport failures' \
             -Dtest-filter='retrieval agent revocation' \
+            -Dtest-filter='pipeline memory module' \
+            -Dtest-filter='research agent memory module' \
             -Dtest-filter='research agent request cancellation supersedes queued provider refusal' \
             -Dtest-filter='research agent revocation' \
             -Dtest-filter='research job store survives reopen'
@@ -1054,6 +1050,16 @@ jobs:
           checks=(
             # Physical index files, split, merge and voter rejoin
             test_encrypted_indexes.py
+            test_encrypted_volumes.py::test_apfs_detach_retries_only_transient_busy_mounts
+            test_encrypted_volumes.py::test_apfs_rechecks_encryption_on_reopen
+            test_encrypted_volumes.py::test_apfs_rejects_unencrypted_image
+            test_encrypted_volumes.py::test_apfs_preserves_partial_create
+            test_encrypted_volumes.py::test_apfs_releases_owned_mount_after_failed_attach
+            test_encrypted_volumes.py::test_apfs_cleans_up_confirmed_unattached_image
+            test_encrypted_volumes.py::test_apfs_refuses_ambiguous_partial_attachment
+            test_encrypted_volumes.py::test_apfs_preserves_image_when_release_is_uncertain
+            test_encrypted_volumes.py::test_apfs_rechecks_owner_before_detach_retry
+            test_encrypted_volumes.py::test_apfs_rejects_writes_while_offline
             test_encrypted_mixed_split.py::test_split_rankings_share_one_deadline_across_independent_voter_sessions
             test_encrypted_mixed_split.py::test_split_posting_diagnostics
             test_encrypted_mixed_split.py::test_split_topology_progress_keeps_only_current_owner_signals
@@ -1090,6 +1096,10 @@ jobs:
             test_backup_restore.py::test_setup_batch_retries_explicit_precommit_rejection
             test_backup_restore.py::test_setup_batch_does_not_retry_ambiguous_outcomes
             test_backup_restore.py::test_setup_batch_observes_unknown_outcomes_without_replaying
+            test_backup_restore.py::test_post_roll_batch_requires_complete_current_routes
+            test_backup_restore.py::test_post_roll_metadata_workers_share_read_deadline
+            test_backup_restore.py::test_rolling_upgrade_gates_first_fully_upgraded_batch
+            test_backup_restore.py::test_setup_batch_uncertain_outcome_requires_one_complete_pass
             test_backup_restore.py::test_setup_graph_batch_requires_acknowledgement
             test_backup_restore.py::test_split_graph_waits_for_both_fresh_groups_before_live_writes
             test_backup_restore.py::test_manual_split_lost_reply_observes_the_next_attempt_only
@@ -1102,6 +1112,7 @@ jobs:
             test_backup_restore.py::test_mixed_profile_probe_rejects_retired_runner_up
             test_backup_restore.py::test_released_index_coverage_is_scoped_to_each_source_range
             test_backup_restore.py::test_local_recovery_reads_refresh_service_identity
+            test_backup_restore.py::test_local_cold_failure_reports_only_current_voter_replay
             test_backup_restore.py::test_replay_observation_limits_index_progress_to_the_live_handoff
             test_backup_restore.py::test_replay_observation_classifies_only_known_causes
             test_backup_restore.py::test_replay_observation_separates_dense_owner_waits_after_split
@@ -1147,6 +1158,8 @@ jobs:
             test_tenant_failover.py::test_tenant_sdk_admission_requires_single_pinned_result
             test_tenant_failover.py::test_tenant_restore_progress_redaction
             test_tenant_failover.py::test_tenant_restore_page_reconciles_original_session
+            test_tenant_failover.py::test_tenant_restore_page_only_restages_a_confirmed_abort
+            test_tenant_failover.py::test_tenant_source_conflict_refreshes_only_confirmed_retryable_aborts
             test_tenant_failover.py::test_large_tenant_restore_keeps_enrolled_gateway_across_metadata_election
             test_managed_enrollment.py::test_managed_point_receipt_reconciles_only_the_original_operation
             test_managed_enrollment.py::test_managed_document_get_preserves_the_first_access_decision
@@ -1162,6 +1175,13 @@ jobs:
             test_managed_enrollment.py::test_checkpoint_prefix_requires_all_voters_in_one_report
             test_managed_enrollment.py::test_checkpoint_document_reconciles_only_explicit_unknowns_after_restart
             test_managed_enrollment.py::test_checkpoint_document_recovery_shares_one_deadline_across_rows
+            test_managed_enrollment.py::test_checkpoint_document_tracks_visibility_without_upgrading_unknown_receipts
+            test_managed_enrollment.py::test_checkpoint_document_visible_prefix_cannot_disappear_or_change
+            test_managed_enrollment.py::test_checkpoint_document_only_admits_authorized_absence_for_unknown_prefix
+            test_managed_enrollment.py::test_checkpoint_document_unknown_absence_requires_both_cold_reads
+            test_managed_enrollment.py::test_checkpoint_document_reconciliation_cannot_replace_direct_confirmations
+            test_managed_enrollment.py::test_checkpoint_document_uncertain_sample_still_requires_presence
+            test_managed_enrollment.py::test_checkpoint_document_cannot_skip_pre_transfer_observation
             test_managed_enrollment.py::test_checkpoint_transfer_reconciles_the_first_write_without_replay
             test_managed_enrollment.py::test_managed_pgwire_startup_retries_only_before_a_session_exists
             test_managed_enrollment.py::test_managed_pgwire_startup_propagates_unproven_refusals
@@ -2775,8 +2795,8 @@ jobs:
           sparse-checkout: |
             scripts/ci/install_ubuntu_packages.sh
           sparse-checkout-cone-mode: false
-      - name: Install Nix archive tools
-        run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh xz-utils
+      - name: Install archive and verifier tools
+        run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh xz-utils patchelf
       - name: Install Nix
         uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
@@ -2791,9 +2811,18 @@ jobs:
           openssl_lib="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; lib.getLib openssl')"
           export ANTFLY_PQ_OPENSSL="$openssl_bin/bin/openssl"
           "$ANTFLY_PQ_OPENSSL" version
+          # Antfly uses the runner's glibc. The Nix RUNPATH would also load
+          # Nix's libdl and libpthread, which require a newer glibc ABI.
+          # Only the verifier copy uses the host's system libraries. Keep
+          # the signer and its Nix closure intact.
+          verifier="$RUNNER_TEMP/signed-native-libcrypto.so.3"
+          install -m 600 "$openssl_lib/lib/libcrypto.so.3" "$verifier"
+          patchelf --remove-rpath "$verifier"
+          sha256sum "$openssl_lib/lib/libcrypto.so.3" "$verifier"
+          python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$verifier"
           uv run --locked --project zig/e2e/antfly python -m recovery.local_transport \
             --focus signed-native-primary --binary zig/zig-out/bin/antfly \
-            --openssl-library "$openssl_lib/lib/libcrypto.so.3" \
+            --openssl-library "$verifier" \
             > "$RUNNER_TEMP/signed-native-primary.json"
       - name: Retain native manifest recovery evidence and tool digests
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -2884,15 +2913,19 @@ jobs:
           scripts/test_managed_generations.py
           scripts/test_checkpoint_archive.py
           scripts/test_checkpoint_journal_retention.py
-          scripts/test_kind_recovery.py
-          scripts/test_kind_receipts.py
+          scripts/test_local_cluster.py
+          scripts/test_local_data.py
+          scripts/test_local_embedded_upgrade.py
+          scripts/test_local_lite.py
+          scripts/test_local_receipts.py
+          scripts/test_local_rotation.py
+          scripts/test_local_volumes.py
+          scripts/test_local_wal.py
           zig/bench/consensus/test_packaged_voter_recovery.py
           zig/bench/consensus/test_native_raft_return_live.py
           zig/bench/consensus/test_native_raft_return_donors.py
           zig/bench/consensus/test_native_raft_return_fleet.py
           zig/bench/consensus/test_native_raft_return_repair.py
-          scripts/test_kind_volumes.py
-          scripts/test_kind_wal.py
           scripts/test_revoke_cluster_access.py
           scripts/test_raft_placement.py
           scripts/test_rolling_recovery.py
@@ -3730,7 +3763,7 @@ jobs:
           tar -xzf "${RUNNER_TEMP}/libantfly-e2e-full/libantfly-e2e-${{ inputs.full_validation && 'base' || 'full' }}.tar.gz" -C zig/zig-out
           echo "ANTFLY_LIBRARY=${GITHUB_WORKSPACE}/zig/zig-out/lib/libantfly.so" >> "$GITHUB_ENV"
 
-      - name: Verify vector inventories and kind rotation with the candidate CLI and embedded library
+      - name: Verify vector inventories and local recovery with the candidate CLI and embedded library
         if: matrix.suite == 'antfly-recovery-0'
         env:
           ANTFLY_BIN: ${{ github.workspace }}/zig/zig-out/bin/antfly
@@ -3739,7 +3772,8 @@ jobs:
           test -f "$ANTFLY_LIBRARY"
           uv run --project zig/e2e/antfly python -m pytest -q \
             scripts/test_collect_vector_inventory.py scripts/test_repair_checkpoint_inventory.py \
-            scripts/test_kind_recovery.py::test_kind_rotation_authenticates_real_controls_across_interruption
+            scripts/test_local_rotation.py::test_rotation_authenticates_real_controls_across_interruption \
+            scripts/test_local_data.py::test_local_data_enrollment_matches_packaged_root_proof
 
       - name: Report inference memory baseline
         if: startsWith(matrix.suite, 'inference-')

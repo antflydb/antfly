@@ -106,9 +106,19 @@ def snapshot(root, ref):
     # copies. Refuse to mix versions of assets, submodules or generated data.
     freeze_zig_sources(ROOT, root)
     if ref:
-        changes = git(
-            "diff", "--relative", "--no-renames", "--name-only", "-z", ref, "--", "."
-        ) + new_sources()
+        changes = (
+            git(
+                "diff",
+                "--relative",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                ref,
+                "--",
+                ".",
+            )
+            + new_sources()
+        )
         for name in changes.decode().split("\0"):
             if not name or name.startswith("tools/") or name == "COMPILATION.md":
                 continue
@@ -240,7 +250,9 @@ def main():
     ref = None
     if not args.candidate_only:
         ref = (
-            git("rev-parse", "--verify", "--end-of-options", args.baseline + "^{commit}")
+            git(
+                "rev-parse", "--verify", "--end-of-options", args.baseline + "^{commit}"
+            )
             .decode()
             .strip()
         )

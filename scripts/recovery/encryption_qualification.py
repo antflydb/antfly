@@ -115,6 +115,8 @@ CATALOG_RECOVERY_TESTS = (
 # proof of no effect. Recovery of an uncertain write observes durable state.
 REPLICA_RETRY_TESTS = (
     "retained read client search cohort certifies catalog timeout only before a mounted BEGIN",
+    "retained read client search cohort preserves a cold fence refusal only on internal admission expiry",
+    "distributed txn preparation retries a recovering owner only inside the original read budget",
     "distributed txn topology admits online copy but fences freeze cancellation and stale epochs",
     "bound source admission only certifies stale catalog rejection before BEGIN",
     "std http executor retains socket write failures and uncertain delivery",
@@ -180,6 +182,8 @@ EMBEDDED_RECOVERY_TESTS = (
     "capi native close rejects new work on a stopped open worker",
     "capi resolver replacement public wait requires serving admission after catalog commit",
     "bounded Lite retirement admission is retryable while uncertain publication is not",
+    "capi maintenance capacity stalls preserve primary and unknown decisions",
+    "capi embedded graph capacity admission respects the write receipt",
 )
 
 # Require both file-level checks and full operator executions. An encrypted
@@ -209,9 +213,42 @@ PROTECTED_SCRATCH_TESTS = (
     "SQL managed residual joins preserve same-key ties NULLs and empty sides under protected spill",
 )
 
+# Exercise the transition logic separately from its storage and HTTP adapters.
+BACKUP_COORDINATOR_TESTS = (
+    "backup bounds freeze retries and resets backoff only after progress",
+    "cancellation and lease loss stop before any export",
+    "incomplete and uncertain exports cannot publish",
+    "uncertain publication remains fenced even without a cohort",
+)
+RESTORE_COORDINATOR_TESTS = (
+    "restore owner batches precede publication and parent acknowledgement precedes resolution",
+    "unknown publication is reconciled from durable state even after cancellation",
+    "restore defers cleanup until a durable cancellation and distinguishes rejected input",
+    "a retired worker cannot perform another operation or save a cursor",
+    "bounded resume keeps the verified prefix and resets a stale phase",
+    "a failed publication window checkpoints only earlier receipts",
+    "an unknown delivery after publication retries only the unconfirmed window",
+    "restore scheduler parks unchanged proposals and pending rewrite passes",
+    "a canceled lease cannot abandon activation or erase the published decision",
+    "a failed attempt cancels target owners and records the terminal rejection",
+    "denied checkpoints do not manufacture progress",
+    "unknown worker and phase values fail before issuing an owner command",
+)
+QUERY_COORDINATOR_TESTS = (
+    "graph table queries have one fresh-topology retry",
+    "hosted and local exhaustion translate only their own retryable failures",
+    "partial failure cannot switch a pinned snapshot or retry through revocation",
+    "empty pages require a grant and retained pages require current policy",
+    "a delivered page never consumes a second grant",
+    "shard paging spends one budget and publishes only a complete plan",
+    "empty domains and numeric counts keep their distinct merge contracts",
+)
+
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
+    *BACKUP_COORDINATOR_TESTS,
+    *RESTORE_COORDINATOR_TESTS,
     *CHECKPOINT_HANDOFF_TESTS,
     *EMBEDDED_RECOVERY_TESTS,
     *PROTECTED_SCRATCH_TESTS,
@@ -224,6 +261,7 @@ STORAGE_TESTS = (
     "schema validation publication QuePaxa bootstrap binds the assignment and rejects older work after adoption",
     "schema validation publication retained query recipes bind exact primary text selection",
     "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies",
+    "document mutation revision directory admission resumes atomic pages and fences released writers",
     "managed directory key enrollment reopens after crash and rotates only the envelope",
     "protected owner-local statement pins survive SQL forks and release on failed admission",
     "SQL command producer native population read cancellation retains the parent command through cold and lost replies",
@@ -351,9 +389,18 @@ STORAGE_TESTS = (
 # used. Require the corresponding direct admission and rejection tests too.
 AUTHORIZATION_TESTS = (
     "semantic query planning reuses equivalent embeddings across tables and isolates principals",
+    *QUERY_COORDINATOR_TESTS,
     "retrieval agent revocation while a sink blocks stops further events",
     "retrieval agent revocation stops remote query, tree and web tools before handoff",
     "retrieval agent revocation takes precedence over failed model and owner calls",
+    "pipeline memory module projects only the selected field and verifies the original span",
+    "research agent memory module registers only supported hits and marks gaps",
+    "retrieval agent revocation between memory answer and citations preserves SSE parity",
+    "retrieval agent revocation and cancellation supersede passage provider errors",
+    "httpx agent generation routes planning and background jobs through the configured inference endpoint",
+    "httpx agent generation explicit endpoints do not inherit node credentials",
+    "httpx agent generation enforces remote deadlines and cancellation for foreground and background calls",
+    "httpx agent generation binds passage delivery to foreground job and A2A read grants",
     "httpx agent generation queue releases revoked sources before dispatch",
     "httpx document and artifact release fences buffered ranked, agent and graph replies after regrant",
     "api query contract global distance bounds survive worker transport",
@@ -1201,8 +1248,18 @@ def _validate_standby(expect, row, mode):
         "checkpoints",
         generation=generation,
         sha256=valid_nonempty_pin,
+        topology_sha256=valid_nonempty_pin,
+        checkpoint_sha256=valid_nonempty_pin,
         size_bytes=_positive,
     )
+    capture = row["checkpoints"]
+    if (
+        len({capture[k] for k in ("sha256", "topology_sha256", "checkpoint_sha256")})
+        != 3
+    ):
+        raise ValueError(
+            "standby seed must identify distinct archive, topology and checkpoint"
+        )
     expect(
         "enrollment",
         method="restore_and_seed",
@@ -1290,6 +1347,8 @@ def _validate_standby(expect, row, mode):
         verified_copies=row["retained"]["dependencies"],
         inventory_sha256=valid_nonempty_pin,
         archive_sha256=row["archives"]["sha256"],
+        topology_sha256=capture["topology_sha256"],
+        checkpoint_sha256=capture["checkpoint_sha256"],
         fence_sha256=row["fencing"]["fence_sha256"],
         durable_lsn=row["restart"]["durable_lsn"],
     )

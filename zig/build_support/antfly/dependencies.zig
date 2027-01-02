@@ -554,6 +554,11 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
             "SQL weighted relational operators",
             "SQL managed hash join",
             "SQL managed ordered aggregates",
+            "SQL integer AVG",
+            "SQL native transition finalizers",
+            "SQL partial primitive checkpoint lanes",
+            "SQL physical aggregate kernels",
+            "SQL paged partial merges",
             "SQL managed residual joins",
             "SQL managed nested build",
             "SQL managed join bounds",
@@ -880,13 +885,17 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         });
         contract.linkLibrary(coordinator);
         b.step("runtime-unit-" ++ operation, "Compile the " ++ operation ++ " coordinator").dependOn(&coordinator.step);
-        const tests = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path(path ++ "coordinator_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{.{ .name = name, .module = contract }},
-        }) });
+        // The encrypted recovery gate checks each transition by name.
+        const tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(path ++ "coordinator_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .strip = strip,
+                .imports = &.{.{ .name = name, .module = contract }},
+            }),
+            .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        });
         const check = b.step(operation ++ "-coordinator-test", "Check " ++ operation ++ " transitions and module ownership");
         check.dependOn(&@import("../embedded/embedded_boundary.zig").add(b, owner).step);
         check.dependOn(&b.addRunArtifact(tests).step);

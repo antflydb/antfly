@@ -18,10 +18,11 @@
 import errno
 import json
 import os
+import plistlib
 import stat
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from subprocess import CalledProcessError, CompletedProcess
+from subprocess import CalledProcessError, CompletedProcess, TimeoutExpired
 from types import SimpleNamespace
 
 import encrypted_volumes as volumes
@@ -127,6 +128,206 @@ def test_apfs_detach_retries_only_transient_busy_mounts(
         assert error.value.returncode == code
     assert calls == [("detach", mount)] * expected_calls
     assert len(waits) == expected_calls - 1
+
+
+@pytest.fixture
+def apfs(tmp_path, monkeypatch):
+    root = tmp_path / "private"
+    root.mkdir()
+    mount = root / "data"
+    image = root / "disk.sparseimage"
+    hidden = root / "underlying"
+    state = SimpleNamespace(
+        root=root, mount=mount, image=image, events=[], fault=None, key=None
+    )
+
+    def run(args, *, input, capture_output, timeout, check):
+        assert args[0] == "hdiutil" and capture_output and check and timeout > 0
+        action = args[1]
+        state.events.append(action)
+        result = {}
+        entities = [{"dev-entry": "/dev/disk1"}, {"mount-point": str(mount)}]
+        if action == "create":
+            assert args[args.index("-encryption") + 1] == "AES-256"
+            assert "-stdinpass" in args and args[-1] == str(image)
+            assert input and input.endswith(b"\0")
+            state.key = input
+            if state.fault == "before-create":
+                raise CalledProcessError(1, args)
+            image.touch()
+            if state.fault == "during-create":
+                raise TimeoutExpired(args, timeout)
+        elif action == "isencrypted":
+            result = {"encrypted": state.fault != "plain"}
+        elif action == "attach":
+            assert args[args.index("-mountpoint") + 1] == str(mount)
+            assert args[-1] == str(image) and input == state.key
+            assert not hidden.exists() and not any(mount.iterdir())
+            if state.fault in ("unattached", "device-only"):
+                raise CalledProcessError(1, args)
+            # Hide the original directory and give the mounted root a new inode.
+            mount.rename(hidden)
+            mount.mkdir()
+            if state.fault == "timeout":
+                raise TimeoutExpired(args, timeout)
+            if state.fault in ("foreign", "multiple", "unknown", "nonzero"):
+                raise CalledProcessError(1, args)
+            if state.fault == "wrong-output":
+                entities.pop()
+            result = {"system-entities": entities}
+        elif action == "info":
+            assert args[2:] == ["-plist"]
+            if state.fault == "unknown":
+                raise CalledProcessError(1, args)
+            path = root / "other" if state.fault == "foreign" else image
+            if state.fault == "device-only":
+                entities.pop()
+            if state.fault == "multiple":
+                entities.append({"mount-point": str(root / "other")})
+            entry = {"image-path": str(path), "system-entities": entities}
+            result = {"images": [] if state.fault == "unattached" else [entry]}
+        elif action == "detach":
+            assert args[2:] == [str(mount)] and hidden.exists()
+            if state.fault == "busy":
+                raise CalledProcessError(errno.EBUSY, args)
+            if state.fault == "mounted":
+                raise CalledProcessError(errno.EPERM, args)
+            mount.rmdir()
+            hidden.rename(mount)
+            if state.fault == "unmounted":
+                raise CalledProcessError(errno.EPERM, args)
+        else:
+            pytest.fail(f"unexpected hdiutil operation {action}")
+        return CompletedProcess(args, 0, stdout=plistlib.dumps(result))
+
+    monkeypatch.setattr(volumes.tempfile, "mkdtemp", lambda **kw: root)
+    monkeypatch.setattr(volumes.subprocess, "run", run)
+    monkeypatch.setattr(
+        Path, "is_mount", lambda path: path == mount and hidden.exists()
+    )
+    return state
+
+
+def test_apfs_rechecks_encryption_on_reopen(apfs):
+    with volumes._apfs_disk("data") as (mount, offline):
+        assert mount.is_mount()
+        with offline():
+            assert not mount.is_mount()
+        assert mount.is_mount()
+    assert apfs.events == [
+        "create",
+        "isencrypted",
+        "attach",
+        "detach",
+        "isencrypted",
+        "attach",
+        "detach",
+    ]
+    assert not apfs.root.exists()
+
+
+def test_apfs_rejects_unencrypted_image(apfs):
+    apfs.fault = "plain"
+    with pytest.raises(RuntimeError, match="expected encrypted APFS"):
+        with volumes._apfs_disk("data"):
+            pytest.fail("unencrypted image was mounted")
+    assert apfs.events == ["create", "isencrypted"]
+    assert not apfs.root.exists()
+
+
+@pytest.mark.parametrize(
+    "fault, expected",
+    [("before-create", CalledProcessError), ("during-create", TimeoutExpired)],
+)
+def test_apfs_preserves_partial_create(apfs, fault, expected):
+    apfs.fault = fault
+    with pytest.raises(expected):
+        with volumes._apfs_disk("data"):
+            pytest.fail("failed image creation")
+    assert apfs.events == ["create"]
+    assert apfs.image.exists() == apfs.root.exists() == (fault == "during-create")
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+@pytest.mark.parametrize(
+    "fault, expected",
+    [
+        ("nonzero", CalledProcessError),
+        ("timeout", TimeoutExpired),
+        ("wrong-output", RuntimeError),
+    ],
+)
+def test_apfs_releases_owned_mount_after_failed_attach(apfs, reopen, fault, expected):
+    if not reopen:
+        apfs.fault = fault
+    with pytest.raises(expected):
+        with volumes._apfs_disk("data") as (_, offline):
+            assert reopen
+            with offline():
+                apfs.fault = fault
+    assert apfs.events[-3:] == ["attach", "info", "detach"]
+    assert not apfs.root.exists()
+
+
+def test_apfs_cleans_up_confirmed_unattached_image(apfs):
+    apfs.fault = "unattached"
+    with pytest.raises(CalledProcessError):
+        with volumes._apfs_disk("data"):
+            pytest.fail("missing mount")
+    assert apfs.events[-2:] == ["attach", "info"]
+    assert not apfs.root.exists()
+
+
+@pytest.mark.parametrize("fault", ["foreign", "multiple", "device-only", "unknown"])
+def test_apfs_refuses_ambiguous_partial_attachment(apfs, fault):
+    apfs.fault = fault
+    expected = CalledProcessError if fault == "unknown" else RuntimeError
+    with pytest.raises(expected):
+        with volumes._apfs_disk("data"):
+            pytest.fail("unverified volume")
+    assert apfs.events[-2:] == ["attach", "info"]
+    assert apfs.image.is_file()
+
+
+@pytest.mark.parametrize("offline_failure", [False, True])
+@pytest.mark.parametrize("fault", ["mounted", "unmounted"])
+def test_apfs_preserves_image_when_release_is_uncertain(apfs, fault, offline_failure):
+    with pytest.raises(CalledProcessError):
+        with volumes._apfs_disk("data") as (_, offline):
+            apfs.fault = fault
+            if offline_failure:
+                with offline():
+                    pytest.fail("unconfirmed release")
+    assert apfs.events.count("detach") == 1
+    assert apfs.mount.is_mount() == (fault == "mounted")
+    assert apfs.image.is_file()
+
+
+@pytest.mark.parametrize("replace", ["image", "mount"])
+def test_apfs_rechecks_owner_before_detach_retry(apfs, monkeypatch, replace):
+    def swap(_delay):
+        path = getattr(apfs, replace)
+        path.rename(apfs.root / "original")
+        if replace == "image":
+            path.touch()
+        else:
+            path.mkdir()
+
+    monkeypatch.setattr(volumes.time, "sleep", swap)
+    with pytest.raises(RuntimeError, match="unexpected"):
+        with volumes._apfs_disk("data"):
+            apfs.fault = "busy"
+    assert apfs.events.count("detach") == 1
+    assert apfs.image.is_file()
+
+
+def test_apfs_rejects_writes_while_offline(apfs):
+    with pytest.raises(RuntimeError, match="writes reached the unmounted directory"):
+        with volumes._apfs_disk("data") as (mount, offline):
+            with offline():
+                (mount / "write").touch()
+    assert apfs.events.count("attach") == 1
+    assert (apfs.mount / "write").exists() and apfs.image.is_file()
 
 
 class SimulatedDisk:

@@ -21,6 +21,7 @@ from contextlib import closing
 from math import comb
 
 import pytest
+from embedded_graph_fixture import seed_graph
 
 import antfly_embedded as af
 from antfly_embedded._sql import SQLStateError
@@ -51,26 +52,8 @@ def graph_db(require_native, tmp_path, request):
     # real file format and reopen behavior without fsync on every fixture write;
     # crash durability has separate SDK and recovery coverage.
     with closing(opener(path, af.OpenOptions(storage=storage, no_sync=True))) as db:
-        _seed_graph(db)
+        seed_graph(db)
         yield db
-
-
-def _seed_graph(db):
-    db.sql("CREATE TABLE docs (id TEXT,score BIGINT)")
-    with db.open_table("docs") as table:
-        table.add_index({"name": "links", "kind": "graph", "config_json": "{}"})
-    db.graph_catalog_json(
-        {
-            "action": "put",
-            "name": "g",
-            "definition": {
-                "labels": [{"name": name, "table": "docs"} for name in ("D", "Other")],
-                "relationships": [
-                    {"name": "R", "index": "links", "source_label": "D", "target_label": "D", "stored_type": "link"}
-                ],
-            },
-        }
-    )
 
 
 @pytest.fixture(scope="module", params=[af.Storage.LITE, af.Storage.DIRECTORY])
@@ -81,7 +64,7 @@ def scalar_graph_db(require_native, tmp_path_factory, request):
     path = root / ("graph.aflite" if storage == af.Storage.LITE else "graph")
     opener = af.create_with_options if storage == af.Storage.LITE else af.open_with_options
     with closing(opener(path, af.OpenOptions(storage=storage, no_sync=True))) as db:
-        _seed_graph(db)
+        seed_graph(db)
     # Enforce isolation at the engine boundary. Each query still gets its own
     # planner, limits and execution state; fixture mutation is rejected.
     with closing(af.open_with_options(path, af.OpenOptions(storage=storage, mode=af.OpenMode.READONLY))) as db:
@@ -136,7 +119,7 @@ def _ranked_graph_fixture(tmp_path_factory, storage, *, index_id=False):
     path = root / ("graph.aflite" if storage == af.Storage.LITE else "graph")
     opener = af.create_with_options if storage == af.Storage.LITE else af.open_with_options
     with closing(opener(path, af.OpenOptions(storage=storage, no_sync=True))) as db:
-        _seed_graph(db)
+        seed_graph(db)
         # Keep the population above the unordered-source limit, including
         # native paging and large-offset coverage. Mutation cases build their
         # own writable databases; query limits and state remain per request.
@@ -1765,8 +1748,10 @@ def test_pure_endpoint_expressions_keep_compressed_bags(graph_db):
         f"SELECT sum(d.score) FROM (SELECT CASE WHEN q.e>0 THEN q.e ELSE 1/(q.e-q.e) END AS score FROM {mixed_relation}) d"
     )["rows"] == [[str(total)]]
 
+    derived = f"(SELECT q.e,1/(q.e-q.e) AS quotient FROM {mixed_relation}) d"
+    assert db.sql(f"SELECT sum(d.e) FROM {derived}")["rows"] == [[str(total)]]
     with pytest.raises(SQLStateError, match="22012"):
-        db.sql(f"SELECT sum(d.e) FROM (SELECT q.e,1/(q.e-q.e) AS unused FROM {mixed_relation}) d")
+        db.sql(f"SELECT sum(d.quotient) FROM {derived}")
 
     for statement, expected in (
         (f"SELECT sum(d.e),count(*) FROM (SELECT q.e FROM {mixed_relation} ORDER BY q.e) d", [str(total), str(paths)]),
@@ -3620,6 +3605,25 @@ def test_safe_filter_and_unwind_lineage_keep_moments_compressed(graph_db):
         assert result["rows"][0][0]["value"] == pytest.approx(expected, rel=1e-13)
 
 
+def test_sql_materialized_path_average_preserves_live_ordinals(graph_db):
+    db = graph_db
+    populate_layered_graph(db, layers=6)
+    db.cypher_json("g", {"query": "MATCH (a:D),(b:D) WHERE b.score=a.score+2 CREATE (a)-[:R]->(b)"})
+    # The six layers have 2, 6, 16, 44, 120 and 328 paths from the start.
+    # Their respective hop totals are 2, 10, 40, 144, 488 and 1592.
+    expected = [[numeric(3 * 2276 / 516)]]
+    for columns in (
+        "b.score AS depth,length(p) AS hops,2*length(p) AS twice",
+        "length(p) AS hops,b.score AS depth,2*length(p) AS twice",
+    ):
+        relation = f"GRAPH_TABLE(g MATCH p=(s IS D)-[rs IS R*]->(b IS D) WHERE s.id='start' COLUMNS({columns})) q"
+        assert db.sql(f"SELECT count(*),sum(hops),sum(twice) FROM {relation}")["rows"] == [["516", "2276", "4552"]]
+        # Keep AVG alone. A second reducer can change the negotiated capture.
+        assert db.sql(f"SELECT avg(hops+twice) FROM {relation}")["rows"] == expected
+        query = f"WITH t AS MATERIALIZED (SELECT * FROM {relation}) SELECT avg(hops+twice) FROM t"
+        assert db.sql(query)["rows"] == expected
+
+
 def test_sql_shared_path_marginal_certificates_preserve_correlations(graph_db):
     db = graph_db
     populate_layered_graph(db, layers=6)
@@ -3656,8 +3660,12 @@ def test_sql_shared_path_marginal_certificates_preserve_correlations(graph_db):
         db.sql(
             f"WITH t AS (SELECT hops,twice,(hops+9223372036854775807)-9223372036854775807 AS n FROM {relation}) SELECT avg(n+twice) FROM t"
         )
+    # Pruning can discard an unused expression. Reading that same slot must
+    # retain its inputs and surface the original arithmetic error.
+    cte = f"WITH t AS (SELECT hops,twice,1/(hops-2) AS quotient FROM {relation})"
+    assert db.sql(f"{cte} SELECT avg(hops+twice) FROM t")["rows"] == [[numeric(3 * 2276 / 516)]]
     with pytest.raises(SQLStateError, match="22012"):
-        db.sql(f"WITH t AS (SELECT hops,twice,1/(hops-2) AS unused FROM {relation}) SELECT avg(hops+twice) FROM t")
+        db.sql(f"{cte} SELECT avg(hops+twice+quotient) FROM t")
 
 
 def test_independent_linear_reductions_use_first_moments(graph_db):
@@ -8785,7 +8793,7 @@ def observer_graph_db(require_native, tmp_path_factory, request):
     path = root / ("graph.aflite" if storage == af.Storage.LITE else "graph")
     opener = af.create_with_options if storage == af.Storage.LITE else af.open_with_options
     with closing(opener(path, af.OpenOptions(storage=storage, no_sync=True))) as owner:
-        _seed_graph(owner)
+        seed_graph(owner)
         # Preserve the largest source in these consumers, including the 32k
         # case whose 24 distinct tuples must beat the 256-anchor work ceiling.
         # Only construction is shared; each query has independent limits/state.

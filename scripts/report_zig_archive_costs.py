@@ -69,7 +69,9 @@ def add_samples(stats, memory):
         if name in observed:
             raise ValueError(f"multiple samples for compiler name {name}")
         observed[name] = step["peak_rss_bytes"]
-        stats[name]["sampled_peak_bytes"] = step.get("peak_with_backend_bytes", step["peak_rss_bytes"])
+        stats[name]["sampled_peak_bytes"] = step.get(
+            "peak_with_backend_bytes", step["peak_rss_bytes"]
+        )
         stats[name]["sampled_span_seconds"] = step["observed_span_s"]
 
 
@@ -135,7 +137,11 @@ def measure(paths, stats):
             - row["unique_text_bytes"]
         )
     ranked = sorted(
-        ((sum(v.values()) - max(v.values()), k) for k, v in groups.items() if len(v) > 1),
+        (
+            (sum(v.values()) - max(v.values()), k)
+            for k, v in groups.items()
+            if len(v) > 1
+        ),
         reverse=True,
     )
     # Roll up the complete inventory rather than just the largest 50.

@@ -61,6 +61,7 @@ def record_volume_evidence(
     metadata_key_remount=False,
     migration_remount=False,
     checkpoint_remount=False,
+    maintenance_capacity=False,
 ):
     """Report the filesystem used by this process's encrypted disk fixture."""
     profile = {"darwin": "apfs", "linux": "luks2-ext4"}[sys.platform]
@@ -72,6 +73,7 @@ def record_volume_evidence(
                 metadata_key_remount,
                 migration_remount,
                 checkpoint_remount,
+                maintenance_capacity,
             )
         )
         > 1
@@ -88,6 +90,8 @@ def record_volume_evidence(
         marker = "encrypted_migration_remount"
     elif checkpoint_remount:
         marker = "encrypted_checkpoint_remount"
+    elif maintenance_capacity:
+        marker = "encrypted_maintenance_capacity"
     request.node.user_properties.append((marker, profile))
 
 
@@ -164,6 +168,34 @@ def _detach_apfs(disk, mount):
     disk("detach", mount)
 
 
+def _apfs_mounts(entry):
+    return [
+        entity["mount-point"]
+        for entity in entry["system-entities"]
+        if entity.get("mount-point")
+    ]
+
+
+def _apfs_attached(disk, image, mount):
+    """Reconcile a failed attach without detaching an unrelated volume."""
+    matches = []
+    images = plistlib.loads(disk("info", "-plist"))["images"]
+    if not isinstance(images, list):
+        raise RuntimeError(f"cannot confirm APFS attachment for {image}")
+    for entry in images:
+        points = _apfs_mounts(entry)
+        if entry["image-path"] == str(image):
+            matches.append(points)
+        elif str(mount) in points:
+            raise RuntimeError(f"unexpected APFS image mounted at {mount}")
+    if not matches and not mount.is_mount():
+        return False
+    if matches == [[str(mount)]] and mount.is_mount():
+        return True
+    # An attached device without a mountpoint still needs its backing file.
+    raise RuntimeError(f"cannot confirm APFS attachment for {image}")
+
+
 @contextmanager
 def _apfs_disk(name, size_gib=4):
     # Keep mountpoints out of pytest's recursive tmp_path cleanup. A failed
@@ -172,6 +204,10 @@ def _apfs_disk(name, size_gib=4):
     mount = root / name
     image = root / "disk.sparseimage"
     mount.mkdir()
+    directory = mount.lstat()
+    backing = None
+    mounted = None
+    released = False
     secret = secrets.token_hex(32).encode() + b"\0"
 
     def disk(*args, password=None):
@@ -182,6 +218,88 @@ def _apfs_disk(name, size_gib=4):
             timeout=90,
             check=True,
         ).stdout
+
+    def check_image():
+        current = image.lstat()
+        if (
+            backing is None
+            or not stat.S_ISREG(current.st_mode)
+            or current.st_nlink != 1
+            or not os.path.samestat(backing, current)
+        ):
+            raise RuntimeError(f"unexpected APFS backing image at {image}")
+
+    def check_directory():
+        if mount.is_mount() or not os.path.samestat(directory, mount.lstat()):
+            raise RuntimeError(f"expected the original unmounted directory at {mount}")
+        if any(mount.iterdir()):
+            raise RuntimeError(f"writes reached the unmounted directory at {mount}")
+
+    def mounted_root():
+        current = mount.lstat()
+        if not mount.is_mount() or not stat.S_ISDIR(current.st_mode):
+            raise RuntimeError(f"expected mounted APFS volume at {mount}")
+        return current
+
+    def attach():
+        nonlocal mounted, released
+        check_directory()
+        check_image()
+        if (
+            plistlib.loads(disk("isencrypted", "-plist", image))["encrypted"]
+            is not True
+        ):
+            raise RuntimeError(f"expected encrypted APFS image at {image}")
+        released = False
+        try:
+            result = disk(
+                "attach",
+                "-plist",
+                "-nobrowse",
+                "-noautoopen",
+                "-mountpoint",
+                mount,
+                "-stdinpass",
+                image,
+                password=secret,
+            )
+            if _apfs_mounts(plistlib.loads(result)) != [str(mount)]:
+                raise RuntimeError(f"unexpected APFS attachment for {image}")
+        except BaseException:
+            # hdiutil may have attached the device before returning an error.
+            check_image()
+            if _apfs_attached(disk, image, mount):
+                mounted = mounted_root()
+            else:
+                released = True
+            raise
+        check_image()
+        mounted = mounted_root()
+
+    def detach():
+        nonlocal mounted, released
+        # Consume the pin once. If detach itself fails, even after unmounting,
+        # do not retry in outer cleanup or unlink the possibly attached image.
+        owner, mounted = mounted, None
+
+        def detach_owned(*args):
+            check_image()
+            if owner is None or not os.path.samestat(owner, mounted_root()):
+                raise RuntimeError(f"refusing to detach unexpected volume at {mount}")
+            return disk(*args)
+
+        _detach_apfs(detach_owned, mount)
+        check_directory()
+        check_image()
+        released = True
+
+    @contextmanager
+    def offline():
+        detach()
+        try:
+            yield
+        finally:
+            attach()
 
     try:
         disk(
@@ -201,45 +319,20 @@ def _apfs_disk(name, size_gib=4):
             image,
             password=secret,
         )
-        assert plistlib.loads(disk("isencrypted", "-plist", image))["encrypted"]
-
-        def attach():
-            disk(
-                "attach",
-                "-plist",
-                "-nobrowse",
-                "-noautoopen",
-                "-mountpoint",
-                mount,
-                "-stdinpass",
-                image,
-                password=secret,
-            )
-            assert mount.is_mount()
-
-        @contextmanager
-        def offline():
-            _detach_apfs(disk, mount)
-            try:
-                assert not mount.is_mount()
-                assert not any(mount.iterdir())
-                yield
-                assert not any(mount.iterdir()), (
-                    "writes reached the unmounted directory"
-                )
-            finally:
-                attach()
-
+        backing = image.lstat()
+        released = True
         attach()
-        try:
-            yield mount, offline
-        finally:
-            if mount.is_mount():
-                _detach_apfs(disk, mount)
+        yield mount, offline
     finally:
-        if not mount.is_mount():
+        if mounted is not None:
+            detach()
+        if released or (backing is None and not os.path.lexists(image)):
+            check_directory()
+            if backing is not None:
+                check_image()
             mount.rmdir()
-            image.unlink(missing_ok=True)
+            if backing is not None:
+                image.unlink()
             root.rmdir()
 
 

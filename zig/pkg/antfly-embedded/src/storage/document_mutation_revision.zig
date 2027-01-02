@@ -60,6 +60,238 @@ pub const ArchiveRevisions = struct {
     }
 };
 
+const released_content = "\x00\x00__metadata__:document_content_authority_v1:";
+const UpgradeStore = @import("docstore.zig").DocStore;
+const UpgradeControl = @import("antfly_cancellation").CancellationToken;
+const UpgradeCounter = struct { digest: [32]u8, revision: u64 };
+const upgrade_batch = 256;
+const UpgradePass = enum { counter, cache };
+
+// The exact family prefix lacks a SHA-256 suffix, so it cannot be a
+// document key. Commit this checkpoint atomically with each unfinished
+// page. Ordinary readers and archive validators reject a partial cutover.
+const upgrade_tag = "ADR1";
+const finishing = "ADRF";
+const upgrade_resolver = @import("db/catalog/resolver_catalog.zig");
+
+pub const DirectoryAdmission = struct {
+    control: UpgradeControl = .none,
+    // A lazy named table must fence the database before its first commit.
+    // An interrupted child can be retried by the current owner. A released
+    // owner must never be able to reopen just the untouched root.
+    parent: ?struct {
+        manager: *@import("db/catalog/index_manager.zig").IndexManager,
+        store: *UpgradeStore,
+    } = null,
+};
+
+const UpgradeState = struct {
+    admission: DirectoryAdmission = .{},
+    pending: bool = false,
+    fenced_parent: bool = false,
+    // Only hold the exact next digest in memory. Reopen revalidates the
+    // complete boundary from disk, including both sides of the checkpoint.
+    next: ?[32]u8 = null,
+
+    fn fenceParent(self: *@This()) !void {
+        if (self.fenced_parent) return;
+        if (self.admission.parent) |parent| {
+            try parent.manager.aggregateAuthoritativeReaderVersion(parent.store, upgrade_resolver.directory_revision_reader_version);
+        }
+        self.fenced_parent = true;
+    }
+};
+
+fn validateUpgradeFloor(txn: *UpgradeStore.Txn) !void {
+    if (try upgrade_resolver.readAuthoritativeReaderVersion(txn, upgrade_resolver.supported_reader_version) < upgrade_resolver.directory_revision_reader_version or
+        try upgrade_resolver.readMinimumReaderVersion(txn, upgrade_resolver.supported_reader_version) < upgrade_resolver.directory_revision_reader_version)
+        return error.InvalidDocumentMutationRevision;
+}
+
+/// Run under exclusive primary admission before repair, replay or user
+/// writes can start a second revision history. Read-only export of an
+/// untouched release directory leaves its counters in the released format.
+pub fn admitReleasedDirectory(
+    alloc: std.mem.Allocator,
+    store: *UpgradeStore,
+    read_only: bool,
+    admission: DirectoryAdmission,
+    table_id: u64,
+) !void {
+    const control = admission.control;
+    try control.check();
+    const integrity = @import("db/relational/integrity/catalog.zig");
+    const prepared = if (read_only) null else try integrity.prepareDirectoryUpgrade(alloc, store, table_id);
+    defer if (prepared) |binding| alloc.free(binding);
+    var state = UpgradeState{ .admission = admission };
+    var page: std.ArrayList(UpgradeCounter) = .empty;
+    defer page.deinit(alloc);
+    while (try upgradePage(alloc, store, read_only, &state, &page, .counter)) {}
+    if (read_only) return;
+    // v0.3.12 could backfill content for a document with no mutation
+    // counter. Such cache entries carry no authoritative revision.
+    while (try upgradePage(alloc, store, false, &state, &page, .cache)) {}
+    if (!state.pending and prepared == null) return;
+
+    // Only a fully drained directory may publish its new schema binding
+    // and remove the marker. This also covers empty relational tables.
+    try control.check();
+    if (state.pending) {
+        var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        var cursor = try read.openPhysicalCursorAdapter();
+        defer cursor.close();
+        cursor.setUpperBound(released_prefix[0 .. released_prefix.len - 1] ++ ";");
+        const first = try cursor.seekAtOrAfter(released_prefix) orelse return error.InvalidDocumentMutationRevision;
+        if (!std.mem.eql(u8, first.key, released_prefix) or !std.mem.eql(u8, first.value, finishing))
+            return error.InvalidDocumentMutationRevision;
+        if (try cursor.next()) |row| if (std.mem.startsWith(u8, row.key, released_prefix))
+            return error.InvalidDocumentMutationRevision;
+        if (try read.hasPrefix(released_content)) return error.InvalidDocumentMutationRevision;
+        try validateUpgradeFloor(&read);
+    }
+    try state.fenceParent();
+    var write = try store.beginWriteTxn();
+    errdefer write.abort();
+    if (state.pending) try write.delete(released_prefix) else try fenceReleasedWriter(alloc, &write);
+    if (prepared) |binding| try write.put(integrity.key, binding);
+    try control.check();
+    try write.commit();
+}
+
+fn fenceReleasedWriter(alloc: std.mem.Allocator, write: *UpgradeStore.Txn) !void {
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    try @import("db/artifact_inventory.zig").stageReaderFloor(
+        scratch.allocator(),
+        write,
+        @import("db/catalog/resolver_catalog.zig").directory_revision_reader_version,
+    );
+}
+
+fn dropMetadata(write: *UpgradeStore.Txn, key: []const u8) !void {
+    write.delete(key) catch |err| if (err != error.NotFound) return err;
+}
+
+fn upgradePage(
+    alloc: std.mem.Allocator,
+    store: *UpgradeStore,
+    read_only: bool,
+    state: *UpgradeState,
+    page: *std.ArrayList(UpgradeCounter),
+    comptime pass: UpgradePass,
+) !bool {
+    const control = state.admission.control;
+    try control.check();
+    page.clearRetainingCapacity();
+    const family = if (pass == .counter) released_prefix else released_content;
+    var progress: ?[32]u8 = null;
+    var next_digest: ?[32]u8 = null;
+    const more = scan: {
+        var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        var cursor = try read.openPhysicalCursorAdapter();
+        defer cursor.close();
+        cursor.setUpperBound(family[0 .. family.len - 1] ++ ";");
+        if (pass == .cache) cursor.setKeysOnly();
+        const seek_key = family.* ++ (state.next orelse @as([32]u8, @splat(0)));
+        const start: []const u8 = if (state.next != null) &seek_key else family;
+        var row = try cursor.seekAtOrAfter(start) orelse {
+            if (state.next != null) return error.InvalidDocumentMutationRevision;
+            return false;
+        };
+        if (state.next != null and !std.mem.eql(u8, row.key, start)) return error.InvalidDocumentMutationRevision;
+        if (!std.mem.startsWith(u8, row.key, family)) return false;
+        if (pass == .counter and row.key.len == family.len) {
+            if (read_only) return error.InvalidDocumentMutationRevision;
+            state.pending = true;
+            if (std.mem.eql(u8, row.value, finishing)) {
+                if (try cursor.next()) |extra| if (std.mem.startsWith(u8, extra.key, family))
+                    return error.InvalidDocumentMutationRevision;
+                try validateUpgradeFloor(&read);
+                return false;
+            }
+            if (row.value.len != upgrade_tag.len + 32 or !std.mem.startsWith(u8, row.value, upgrade_tag))
+                return error.InvalidDocumentMutationRevision;
+            progress = row.value[upgrade_tag.len..][0..32].*;
+            row = try cursor.next() orelse return error.InvalidDocumentMutationRevision;
+            if (row.key.len != family.len + 32 or !std.mem.startsWith(u8, row.key, family) or
+                std.mem.order(u8, row.key[family.len..], &progress.?) != .gt)
+                return error.InvalidDocumentMutationRevision;
+        }
+        var has_more = false;
+        while (std.mem.startsWith(u8, row.key, family)) {
+            if (row.key.len != family.len + 32 or (pass == .counter and row.value.len != 8))
+                return error.InvalidDocumentMutationRevision;
+            if (page.items.len == upgrade_batch) {
+                next_digest = row.key[family.len..][0..32].*;
+                has_more = true;
+                break;
+            }
+            try page.append(alloc, .{
+                .digest = row.key[family.len..][0..32].*,
+                .revision = if (pass == .counter) std.mem.readInt(u64, row.value[0..8], .little) else 0,
+            });
+            if (read_only) break;
+            row = try cursor.next() orelse break;
+        }
+        if (pass == .counter and state.next == null) {
+            // The last converted digest must be the high-water mark of
+            // the entire v2 family. This also rejects a released writer
+            // re-entering a converted directory, even for a different key.
+            var current = try read.openPhysicalCursorAdapter();
+            defer current.close();
+            current.setUpperBound(prefix[0 .. prefix.len - 1] ++ ";");
+            if (progress) |last| {
+                const key = keyFromHash(last);
+                const record = try current.seekAtOrAfter(&key) orelse return error.InvalidDocumentMutationRevision;
+                if (!std.mem.eql(u8, record.key, &key) or (try decodeCombined(record.value)).content != null)
+                    return error.InvalidDocumentMutationRevision;
+                if (try current.next()) |next| if (std.mem.startsWith(u8, next.key, prefix))
+                    return error.InvalidDocumentMutationRevision;
+            } else if (try current.seekAtOrAfter(prefix)) |first| {
+                if (std.mem.startsWith(u8, first.key, prefix)) return error.InvalidDocumentMutationRevision;
+            }
+            if (progress != null) try validateUpgradeFloor(&read);
+            if (read_only) return false;
+        }
+        break :scan has_more;
+    };
+    try control.check();
+    try state.fenceParent();
+    var write = try store.beginWriteTxn();
+    errdefer write.abort();
+    if (!state.pending) {
+        try fenceReleasedWriter(alloc, &write);
+        try dropMetadata(&write, backfill_key);
+    }
+    for (page.items, 0..) |item, i| {
+        if (i % 32 == 0) try control.check();
+        const key = keyFromHash(item.digest);
+        if (pass == .counter) {
+            var buf: [encoded_len_with_content]u8 = undefined;
+            try write.put(&key, encodeCombined(&buf, .{ .revision = item.revision, .content = null }));
+            try write.delete(&(released_prefix.* ++ item.digest));
+        } else {
+            // A true orphan cannot share a digest with a v2 record.
+            if (write.get(&key)) |_| return error.InvalidDocumentMutationRevision else |err| if (err != error.NotFound) return err;
+        }
+        try dropMetadata(&write, &(released_content.* ++ item.digest));
+        try dropMetadata(&write, &projection.keyForRevision(key));
+        try dropMetadata(&write, &value_identity.keyForRevision(key));
+    }
+    if (pass == .counter and more) {
+        try write.put(released_prefix, &(upgrade_tag.* ++ page.items[page.items.len - 1].digest));
+    } else if (pass == .counter or !state.pending) {
+        try write.put(released_prefix, finishing);
+    }
+    try control.check();
+    try write.commit();
+    state.pending = true;
+    state.next = next_digest;
+    return more;
+}
+
 pub const Key = [prefix.len + 32]u8;
 pub const Content = struct { revision: u64, bytes: u64, kind: u8, digest: [32]u8 };
 
@@ -625,6 +857,194 @@ pub const Capture = struct {
         self.staged = true;
     }
 };
+
+test "document mutation revision directory admission rejects damaged schema bindings before conversion" {
+    const a = std.testing.allocator;
+    const schema = @import("schema.zig");
+    const integrity = @import("db/relational/integrity/catalog.zig");
+    const frame = schema.testing.released_bigint;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var store = try UpgradeStore.open(a, path.ptr, .{});
+    defer store.close();
+    const old = released_prefix.* ++ @as([32]u8, @splat(7));
+    try store.put(&old, "12345678");
+
+    // Valid checksum, incarnation and schema version, but a digest that
+    // matches neither the stored nor the canonical schema.
+    var wrong = try integrity.prepare(a, null, try integrity.incarnationFromTableId(1), 7, @splat(0x5a), &.{});
+    defer wrong.deinit();
+    try store.put(integrity.key, wrong.value);
+    const Case = struct { bytes: ?[]const u8, failure: anyerror };
+    for ([_]Case{
+        .{ .bytes = null, .failure = error.InvalidBackupRequest },
+        .{ .bytes = "NOPE", .failure = error.InvalidFormat },
+        .{ .bytes = frame[0..8], .failure = error.InvalidFormat },
+        .{ .bytes = frame, .failure = error.InvalidBackupRequest },
+    }) |case| {
+        if (case.bytes) |bytes| try store.put(schema.schema_key, bytes);
+        try std.testing.expectError(case.failure, admitReleasedDirectory(a, &store, false, .{}, 1));
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqualStrings("12345678", try read.get(&old));
+        try std.testing.expectEqualSlices(u8, wrong.value, try read.get(integrity.key));
+        if (case.bytes) |bytes| {
+            try std.testing.expectEqualSlices(u8, bytes, try read.get(schema.schema_key));
+        } else try std.testing.expectError(error.NotFound, read.get(schema.schema_key));
+        try std.testing.expectError(error.NotFound, read.get(released_prefix));
+        try std.testing.expectError(error.NotFound, read.get(upgrade_resolver.minimum_reader_key));
+        try std.testing.expect(!try read.hasPrefix(prefix));
+    }
+}
+
+test "document mutation revision directory admission resumes atomic pages and fences released writers" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    const resolver = @import("db/catalog/resolver_catalog.zig");
+    const Fixture = struct {
+        fn digest(i: usize) [32]u8 {
+            var bytes: [32]u8 = @splat(0);
+            std.mem.writeInt(u64, bytes[0..8], @intCast(i), .big);
+            return bytes;
+        }
+    };
+    const count = upgrade_batch + 3;
+    {
+        var store = try UpgradeStore.open(a, path.ptr, .{});
+        defer store.close();
+        {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            for (0..count) |i| {
+                var counter: [8]u8 = undefined;
+                std.mem.writeInt(u64, &counter, @intCast(i + 17), .little);
+                try txn.put(&(released_prefix.* ++ Fixture.digest(i)), &counter);
+            }
+            // The released backfill may be complete, even for a key with
+            // a zero counter and no corresponding mutation record.
+            for ([_]usize{ 0, count }) |i| {
+                const digest = Fixture.digest(i);
+                const key = keyFromHash(digest);
+                try txn.put(&(released_content.* ++ digest), "stale");
+                try txn.put(&projection.keyForRevision(key), "stale");
+                try txn.put(&value_identity.keyForRevision(key), "stale");
+            }
+            try txn.put(backfill_key, "\x01");
+            try txn.put(resolver.minimum_reader_key, "2");
+            try txn.put(resolver.replacement_reader_base_key, "1");
+            try txn.commit();
+        }
+        try admitReleasedDirectory(a, &store, true, .{}, 1);
+        {
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expect(!try read.hasPrefix(prefix));
+            try std.testing.expectEqualStrings("1", try read.get(resolver.replacement_reader_base_key));
+        }
+        var page: std.ArrayList(UpgradeCounter) = .empty;
+        defer page.deinit(a);
+        var state = UpgradeState{};
+        try std.testing.expect(try upgradePage(a, &store, false, &state, &page, .counter));
+        try std.testing.expectEqual(upgrade_batch, page.items.len);
+        try std.testing.expectError(error.InvalidDocumentMutationRevision, admitReleasedDirectory(a, &store, true, .{}, 1));
+        // Cancel after staging the next batch and before its commit.
+        const Stop = struct {
+            checks: usize = 0,
+            fn canceled(ptr: *const anyopaque) bool {
+                const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+                self.checks += 1;
+                return self.checks == 5;
+            }
+        };
+        var stop = Stop{};
+        try std.testing.expectError(error.Canceled, admitReleasedDirectory(a, &store, false, .{
+            .control = .{ .ptr = &stop, .is_cancelled_fn = Stop.canceled },
+        }, 1));
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqual(resolver.directory_revision_reader_version, try resolver.readAuthoritativeReaderVersion(&read, resolver.supported_reader_version));
+        try std.testing.expectError(error.UnsupportedDatabaseReaderVersion, resolver.readMinimumReaderVersion(&read, resolver.directory_revision_reader_version - 1));
+        try std.testing.expectError(error.NotFound, read.get(&keyFromHash(Fixture.digest(upgrade_batch))));
+        try std.testing.expectEqual(@as(usize, 8), (try read.get(&(released_prefix.* ++ Fixture.digest(upgrade_batch)))).len);
+        try std.testing.expectError(error.NotFound, read.get(backfill_key));
+    }
+    {
+        // Lose process state immediately after the last counter commit.
+        // Even with no v1 counter left, orphan proofs have not been drained.
+        var store = try UpgradeStore.open(a, path.ptr, .{ .create_if_missing = false });
+        defer store.close();
+        var progress = UpgradeState{};
+        var page: std.ArrayList(UpgradeCounter) = .empty;
+        defer page.deinit(a);
+        try std.testing.expect(!try upgradePage(a, &store, false, &progress, &page, .counter));
+        try std.testing.expectEqual(count - upgrade_batch, page.items.len);
+        try std.testing.expectError(error.InvalidDocumentMutationRevision, admitReleasedDirectory(a, &store, true, .{}, 1));
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqualStrings(finishing, try read.get(released_prefix));
+        _ = try read.get(&(released_content.* ++ Fixture.digest(count)));
+    }
+    var reopened = try UpgradeStore.open(a, path.ptr, .{ .create_if_missing = false });
+    defer reopened.close();
+    try admitReleasedDirectory(a, &reopened, false, .{}, 1);
+    try admitReleasedDirectory(a, &reopened, false, .{}, 1);
+    {
+        var read = try reopened.beginReadTxn();
+        defer read.abort();
+        try std.testing.expect(!try read.hasPrefix(released_prefix));
+        try std.testing.expect(!try read.hasPrefix(released_content));
+        for (0..count) |i| {
+            const record = try decodeCombined(try read.get(&keyFromHash(Fixture.digest(i))));
+            try std.testing.expectEqual(@as(u64, @intCast(i + 17)), record.revision);
+            try std.testing.expect(record.content == null);
+        }
+        try std.testing.expectError(error.NotFound, read.get(&keyFromHash(Fixture.digest(count))));
+        for ([_]usize{ 0, count }) |i| {
+            const key = keyFromHash(Fixture.digest(i));
+            try std.testing.expectError(error.NotFound, read.get(&projection.keyForRevision(key)));
+            try std.testing.expectError(error.NotFound, read.get(&value_identity.keyForRevision(key)));
+        }
+    }
+    // Independent histories remain invalid whether or not keys overlap.
+    for ([_]usize{ count + 1, 0 }) |i| {
+        const stale = released_prefix.* ++ Fixture.digest(i);
+        try reopened.put(&stale, "12345678");
+        for ([_]bool{ false, true }) |read_only|
+            try std.testing.expectError(error.InvalidDocumentMutationRevision, admitReleasedDirectory(a, &reopened, read_only, .{}, 1));
+        try reopened.delete(&stale);
+    }
+
+    // The released content backfill can also be the only evidence of
+    // the old writer. Its first page must fence that writer by itself.
+    var second = std.testing.tmpDir(.{});
+    defer second.cleanup();
+    const cache_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}", .{second.sub_path}, 0);
+    defer a.free(cache_path);
+    {
+        var store = try UpgradeStore.open(a, cache_path.ptr, .{});
+        defer store.close();
+        try store.put(&(released_content.* ++ Fixture.digest(0)), "old");
+        var progress = UpgradeState{};
+        var page: std.ArrayList(UpgradeCounter) = .empty;
+        defer page.deinit(a);
+        try std.testing.expect(!try upgradePage(a, &store, false, &progress, &page, .cache));
+    }
+    var cache = try UpgradeStore.open(a, cache_path.ptr, .{ .create_if_missing = false });
+    defer cache.close();
+    try std.testing.expectError(error.InvalidDocumentMutationRevision, admitReleasedDirectory(a, &cache, true, .{}, 1));
+    try admitReleasedDirectory(a, &cache, false, .{}, 1);
+    var cache_read = try cache.beginReadTxn();
+    defer cache_read.abort();
+    try validateUpgradeFloor(&cache_read);
+    try std.testing.expect(!try cache_read.hasPrefix(released_content));
+    try std.testing.expect(!try cache_read.hasPrefix(released_prefix));
+    try std.testing.expect(!try cache_read.hasPrefix(prefix));
+}
 
 test "document mutation revision capture owns allocation failures and coalesces owners" {
     const Case = struct {

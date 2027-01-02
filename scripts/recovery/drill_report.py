@@ -15,7 +15,15 @@
 
 """Strict report fields, case membership and times shared by packaged drills."""
 
+import argparse
 from datetime import UTC, datetime
+from pathlib import Path
+
+from . import operation_control
+from .authority import PinnedInventory
+from .evidence import fresh_observation
+from .generations import current_generations
+from .key_dependency import valid_nonempty_pin
 
 
 def require_matrix(report, scope, digests, cases, key=None):
@@ -60,3 +68,82 @@ def run_time(value):
     if observed.tzinfo != UTC or observed.isoformat() != value:
         raise ValueError("invalid local qualification timestamp")
     return observed
+
+
+def check_order(focus, start, finish, *, after=None):
+    if (after is not None and start < after) or finish < start:
+        raise ValueError(f"out of order release drill for {focus}")
+
+
+def audit_suite(
+    name, receipts, *, focuses, digests, verify, max_age_seconds, ordered=False
+):
+    """Accept files in any order. Ordered suites must run in focus order."""
+    focuses = tuple(focuses)
+    scopes = {f"local-loopback/{focus}": focus for focus in focuses}
+    if (
+        not scopes
+        or len(focuses) != len(scopes)
+        or len(receipts) != len(scopes)
+        or not digests
+        or not all(map(valid_nonempty_pin, digests.values()))
+        or len(set(digests.values())) != len(digests)
+        or type(max_age_seconds) is not int
+        or max_age_seconds <= 0
+    ):
+        raise ValueError(
+            f"expected all {name} reports, distinct package pins and maximum age"
+        )
+    pins = []
+    drills = {}
+    intervals = {}
+    for path, digest in receipts:
+        operation_control.check()
+        if not valid_nonempty_pin(digest):
+            raise ValueError(f"missing {name} report digest")
+        source = PinnedInventory.load(Path(path), limit=1 << 20)
+        if source.sha256 != digest:
+            raise ValueError(f"{name} report differs from approved digest")
+        report = source.document
+        scope = report.get("scope") if isinstance(report, dict) else None
+        if not isinstance(scope, str) or scope not in scopes:
+            raise ValueError(f"unexpected or repeated {name} scope")
+        focus = scopes.pop(scope)
+        verify(focus, report, digests)
+        start = run_time(report.get("started_at"))
+        end = run_time(report.get("finished_at"))
+        if not start <= end <= datetime.now(UTC):
+            raise ValueError(f"inconsistent {name} drill interval")
+        intervals[focus] = (start, end)
+        pins.extend(source.pins)
+        drills[focus] = {"report_sha256": digest, "cases": len(report["passed"])}
+
+    if ordered:
+        cursor = None
+        for focus in focuses:
+            start, end = intervals[focus]
+            check_order(focus, start, end, after=cursor)
+            cursor = end
+    starts, ends = zip(*intervals.values(), strict=True)
+    if not current_generations(pins, check=operation_control.check):
+        raise ValueError(f"{name} reports changed during verification")
+    if not fresh_observation(min(starts), datetime.now(UTC), max_age_seconds):
+        raise ValueError(f"{name} evidence outside the accepted time window")
+    return {
+        "scope": f"local-loopback/{name}-recovery-suite",
+        "status": "consistent",
+        "sha256": digests,
+        "started_at": min(starts).isoformat(),
+        "finished_at": max(ends).isoformat(),
+        "drills": drills,
+    }
+
+
+def suite_parser(description):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument(
+        "--receipt", action="append", required=True, nargs=2, metavar=("FILE", "SHA256")
+    )
+    parser.add_argument("--binary-sha256", required=True)
+    parser.add_argument("--max-age-seconds", required=True, type=int)
+    return parser

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const test_vopr = if (@import("builtin").is_test) @import("vopr_harness.zig") else struct {};
 const build_options = @import("build_options");
 const raft_engine = @import("raft_engine");
 const tracing = @import("../tracing/mod.zig");
@@ -4094,7 +4095,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
         defer projection.deinit();
         var base_store = raft_engine.core.MemoryStorage.init(a);
         defer base_store.deinit();
-        var factory = @import("vopr_harness.zig").SimulationDescriptorFactory{ .alloc = a, .store = &base_store, .peers = &.{ 1, 2 } };
+        var factory = test_vopr.SimulationDescriptorFactory{ .alloc = a, .store = &base_store, .peers = &.{ 1, 2 } };
         const catalog_path = try std.fs.path.join(arena.allocator(), &.{ host_root, "replicas.json" });
         {
             var before_crash = try catalog.FileReplicaCatalog.init(a, catalog_path);
@@ -4163,7 +4164,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
         const wal_cfg: storage.WalReplicaStateConfig = .{ .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = "reconciled-voter", .keyring_path = other } } };
         var base_store = raft_engine.core.MemoryStorage.init(a);
         defer base_store.deinit();
-        var base_factory = @import("vopr_harness.zig").SimulationDescriptorFactory{ .alloc = a, .store = &base_store, .peers = &.{ 1, 2 } };
+        var base_factory = test_vopr.SimulationDescriptorFactory{ .alloc = a, .store = &base_store, .peers = &.{ 1, 2 } };
         var provider = try storage.WalReplicaProvider.init(a, .{ .root_dir = host_root, .state = wal_cfg }, base_factory.iface());
         defer provider.deinit();
         const factory = provider.descriptorFactory();

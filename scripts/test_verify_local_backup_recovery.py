@@ -20,6 +20,7 @@ import json
 
 import pytest
 import verify_local_backup_recovery as local
+from recovery import drills
 from recovery.native_primary import rows_digest
 
 
@@ -521,7 +522,7 @@ def test_unrelated_status_failure_cannot_prove_file_key_required(
         return CompletedProcess(args, code, stdout, diagnostic)
 
     with pytest.raises(local.VerificationError) as error:
-        local.check_lite_document(run, "target", "ring", "record", "digest", ())
+        drills.check_lite_document(run, "target", "ring", "record", "digest", ())
     assert "unexpected output" not in str(error.value)
     assert "FileNotFound" not in str(error.value)
 
@@ -736,14 +737,14 @@ def test_snapshot_pins_size_and_key_mount(tmp_path, monkeypatch, fault):
         assert fault == "stable" and keyring == ring
         return {"sha256": args.archive_sha256}
 
-    monkeypatch.setattr(local, "remaining_seconds", check_time)
-    monkeypatch.setattr(local, "recovery_cli", lambda *_: None)
+    monkeypatch.setattr(drills, "remaining_seconds", check_time)
+    monkeypatch.setattr(drills, "recovery_cli", lambda *_: None)
     monkeypatch.setattr(
-        local,
+        drills,
         "check_lite_document",
         lambda *_: local.lite_probe_digest(args.document_key, args.document_sha256),
     )
-    monkeypatch.setattr(local, "inspect_destination", inspect)
+    monkeypatch.setattr(drills, "inspect_destination", inspect)
     args.file_keyring, observed = local.archive_authority(mount)
     if fault == "stable":
         local.restore_snapshot(args, local.pin_file(source), tmp_path, observed)
@@ -935,8 +936,10 @@ def test_local_snapshot_checks_pinned_reader_before_inspection(
     work = tmp_path / "scratch"
     work.mkdir()
     monkeypatch.setattr(local.time, "monotonic", lambda: now)
-    monkeypatch.setattr(local, "recovery_cli", lambda *_: pytest.fail("unexpected CLI"))
-    original = local.open_pinned
+    monkeypatch.setattr(
+        drills, "recovery_cli", lambda *_: pytest.fail("unexpected CLI")
+    )
+    original = drills.open_pinned
 
     @contextmanager
     def opening(observed):
@@ -967,7 +970,7 @@ def test_local_snapshot_checks_pinned_reader_before_inspection(
 
             yield Reader(), size
 
-    monkeypatch.setattr(local, "open_pinned", opening)
+    monkeypatch.setattr(drills, "open_pinned", opening)
     if fault in ("replacement", "remount"):
         with pytest.raises(ValueError, match="recovery file changed"):
             local.restore_snapshot(args, pins, work, ())
@@ -1019,7 +1022,6 @@ def test_local_copy_retry_keeps_authority_and_uses_fresh_work(
     files, tmp_path, monkeypatch
 ):
     from types import SimpleNamespace
-    from recovery import drills
 
     scope, _, row, _ = files
     options = SimpleNamespace(

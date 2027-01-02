@@ -18,7 +18,7 @@
 The operation spec names an absolute plan and its independent plan_sha256,
 plus exact sorted lists of scopes, keys, and archive_ciphers. Raft and QuePaxa
 also pin clusters. Each must have a complete backend-specific rolling recovery
-report. Hot standby pins standby_refs and an absolute antfly executable for
+report. Hot standby pins standby_bindings and an absolute antfly path for
 offline checkpoint/archive verification. It accepts retained seed inventories,
 never a live voter roster or a promotion request.
 
@@ -60,12 +60,14 @@ def _clock():
     return datetime.now(UTC)
 
 
+def _name(item):
+    return type(item) is str and bool(item.strip()) and item.isprintable()
+
+
 def _names(values):
     return (
         type(values) is list
-        and all(
-            type(item) is str and item.strip() and item.isprintable() for item in values
-        )
+        and all(map(_name, values))
         and values == sorted(set(values))
     )
 
@@ -77,6 +79,120 @@ def _path(path):
         and ".." not in Path(path).parts
         and "\0" not in path
     )
+
+
+def _approved_seeds(bindings, scopes):
+    """Join the operator's capture records to each independent verifier pair."""
+    expected = {}
+    peers = {}
+    roles = {}
+    for pair in bindings.values():
+        require(
+            isinstance(pair, dict)
+            and pair.keys()
+            == {
+                "generation",
+                "topology_sha256",
+                "checkpoint_sha256",
+                "archive_sha256",
+                "seeds",
+            }
+            and _name(pair["generation"])
+            and all(
+                valid_nonempty_pin(pair[k])
+                for k in (
+                    "topology_sha256",
+                    "checkpoint_sha256",
+                    "archive_sha256",
+                )
+            )
+            and isinstance(pair["seeds"], list)
+            and pair["seeds"],
+            "invalid standby generation binding",
+        )
+        generation = (pair["generation"], pair["topology_sha256"])
+        peer = (pair["checkpoint_sha256"], pair["archive_sha256"])
+        require(
+            peers.setdefault(generation, peer) == peer,
+            "conflicting verifier pair for a standby generation",
+        )
+        seen = set()
+        for seed in pair["seeds"]:
+            require(
+                isinstance(seed, dict)
+                and seed.keys() == {"scope_id", "ref", "format", "sha256"}
+                and isinstance(seed["scope_id"], str)
+                and seed["scope_id"] in scopes
+                and _name(seed["ref"])
+                and isinstance(seed["format"], str)
+                and seed["format"] in SEEDS
+                and valid_nonempty_pin(seed["sha256"]),
+                "invalid approved standby seed",
+            )
+            # Capture, activation and mirrored archives can cover the same
+            # generation. Its topology fixes the ciphertext for each role.
+            identity = (seed["scope_id"], seed["ref"])
+            # Only a metadata seed yields the logical checkpoint. Credential
+            # seeds are bound by their generation and topology without exposing
+            # a plaintext digest of credentials.
+            content = (
+                *generation,
+                seed["format"],
+                seed["sha256"],
+                pair["checkpoint_sha256"]
+                if seed["format"] == "metadata_seed"
+                else None,
+            )
+            require(
+                identity not in seen
+                and expected.setdefault(identity, content) == content
+                and roles.setdefault((*generation, seed["format"]), seed["sha256"])
+                == seed["sha256"],
+                "duplicate or conflicting standby seed",
+            )
+            seen.add(identity)
+    return expected
+
+
+def _require_seed_coverage(adapter, manifest, recovery, check):
+    bindings = adapter.spec["standby_bindings"]
+    verified = set()
+    for pair in recovery["copies"]:
+        check()
+        ref = pair["ref"]
+        require(
+            ref not in verified
+            and ref in bindings
+            and all(
+                pair[k] == bindings[ref][k]
+                for k in ("checkpoint_sha256", "archive_sha256")
+            ),
+            "unapproved standby verifier pair",
+        )
+        verified.add(ref)
+    require(
+        verified == bindings.keys() and len(verified) == recovery["copy_count"],
+        "incomplete standby verifier roster",
+    )
+    remaining = adapter.seeds.copy()
+    for scope in manifest["scopes"]:
+        for row in scope["resources"]:
+            check()
+            item = row["resource"]
+            seed = row.get("standby_seed")
+            require(
+                seed is not None
+                and remaining.pop((scope["id"], item["ref"]), None)
+                == (
+                    seed["generation"],
+                    seed["topology_sha256"],
+                    item["format"],
+                    row["sha256"],
+                    seed.get("checkpoint_sha256"),
+                ),
+                "uncovered retained standby seed",
+            )
+    require(not remaining, "approved standby seed missing from inventory")
 
 
 def _require_voters(backend, clusters, recovery, roster):
@@ -198,16 +314,21 @@ class _Cut:
                 all(item["audit"] == audit.LOCAL for item in entries)
                 and "voter_recovery" not in recoveries
                 and "standby_recovery" in recoveries
-                and sorted(recoveries["standby_recovery"]["refs"])
-                == spec["standby_refs"],
+                and sorted(recoveries["standby_recovery"]["refs"]) == adapter.members,
                 "wrong standby recovery cohort",
             )
             standby = recoveries["standby_recovery"]
             require(self.binary not in self.expected, "overlapping standby verifier")
             inventory = read_bytes(pin_file(standby["path"]), limit=allowance.controls)
             self.expect(self.binary, standby["antfly_sha256"])
-            for row in standby_copies(standby, inventory).values():
+            for ref, row in standby_copies(standby, inventory).items():
+                self.check_budget()
+                pair = spec["standby_bindings"][ref]
                 for field in ("checkpoint", "archive"):
+                    require(
+                        pair[field + "_sha256"] == row[field + "_sha256"],
+                        "standby verifier differs from approved generation",
+                    )
                     path = standby["path"].parent / row[field]
                     require(path not in self.expected, "overlapping standby evidence")
                     self.expect(path, row[field + "_sha256"])
@@ -390,19 +511,10 @@ class _Cut:
         elif self.binary:
             # A verifier archive alone cannot clear unrelated retired keys
             # from a live database. This is a retained seed cut only.
-            resources = [
-                r["resource"]
-                for scope in manifest["scopes"]
-                for r in scope["resources"]
-            ]
-            require(
-                resources
-                and all(row.get("format") in SEEDS for row in resources)
-                and fleet["standby_recovery"]["copy_count"]
-                == len(spec["standby_refs"]),
-                "expected only retained standby seed dependencies",
-            )
-            members = fleet["standby_recovery"]["copy_count"]
+            recovery = fleet["standby_recovery"]
+            _require_seed_coverage(self.adapter, manifest, recovery, self.check_budget)
+            observation = dict(standby_bindings_sha256=self.adapter.bindings_digest)
+            members = recovery["copy_count"]
         else:
             recovery = fleet["voter_recovery"]
             require(
@@ -536,7 +648,7 @@ class RetirementAdapter(_EvidenceAdapter):
         self.approved = digest(plan)
         spec = self.spec = deepcopy(plan["spec"])
         standby = self.backend == "hot_standby"
-        members = "standby_refs" if standby else "clusters"
+        members = "standby_bindings" if standby else "clusters"
         require(
             self.backend in ("raft", "quepaxa", "hot_standby")
             and plan["operation"] == self.operation
@@ -546,25 +658,37 @@ class RetirementAdapter(_EvidenceAdapter):
             | ({"antfly"} if standby else set())
             and _path(spec["plan"])
             and valid_nonempty_pin(spec["plan_sha256"])
-            and (not standby or _path(spec["antfly"]))
-            and all(
-                _names(spec[k]) for k in ("scopes", "keys", "archive_ciphers", members)
+            and (
+                (
+                    _path(spec["antfly"])
+                    and isinstance(spec[members], dict)
+                    and all(map(_name, spec[members]))
+                )
+                if standby
+                else _names(spec[members])
             )
+            and all(_names(spec[k]) for k in ("scopes", "keys", "archive_ciphers"))
             and spec["scopes"]
             and spec[members]
             and (spec["keys"] or spec["archive_ciphers"]),
             "invalid replicated retirement operation",
         )
-        self.members = spec[members]
+        self.members = sorted(spec[members])
+        if standby:
+            self.seeds = _approved_seeds(spec[members], set(spec["scopes"]))
+            self.bindings_digest = digest(spec[members])
 
     def describe(self):
+        dependencies = [
+            "plan:" + self.spec["plan_sha256"],
+            "targets:" + digest([self.spec["keys"], self.spec["archive_ciphers"]]),
+        ]
+        if self.backend == "hot_standby":
+            dependencies.append("standby:" + self.bindings_digest)
         return dict(
             scope="retirement:"
             + digest([self.backend, self.members, self.spec["scopes"]]),
-            dependencies=[
-                "plan:" + self.spec["plan_sha256"],
-                "targets:" + digest([self.spec["keys"], self.spec["archive_ciphers"]]),
-            ],
+            dependencies=dependencies,
             estimated=dict(
                 scopes=len(self.spec["scopes"]),
                 keys=len(self.spec["keys"]),

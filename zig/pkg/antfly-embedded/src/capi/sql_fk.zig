@@ -129,7 +129,7 @@ fn publishMode(adapter: anytype, alloc: std.mem.Allocator, target: []const u8, v
     var old = try catalog.decode(alloc, update.expected orelse return error.IntegrityCatalogUnavailable);
     defer old.deinit();
     var id: [16]u8 = undefined;
-    const io = db.backend_runtime.io() orelse return error.UnsupportedSqlExecution;
+    const io = h.statementIo(db) orelse return error.UnsupportedSqlExecution;
     while (true) {
         std.Io.random(io, &id);
         if (std.mem.readInt(u64, id[0..8], .little) != 0 and std.mem.readInt(u64, id[8..16], .little) != 0) break;

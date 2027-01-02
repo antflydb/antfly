@@ -445,7 +445,15 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             or type(copy["size_bytes"]) is not int
             or type(copy["payload_bytes"]) is not int
             or type(manifest) is not int
-            or (metadata and manifest != 8)
+            or ("checkpoint_sha256" in copy) != metadata
+            or (
+                metadata
+                and (
+                    manifest != 8
+                    or not valid_nonempty_pin(copy["checkpoint_sha256"])
+                    or copy["checkpoint_sha256"] == copy.get("expected_sha256")
+                )
+            )
             or not (0 if metadata else 1)
             <= copy["payload_bytes"]
             < copy["size_bytes"] - manifest
@@ -776,6 +784,10 @@ def retirement_result(args, copy, evidence):
         if "format" in evidence and evidence["format"] != copy["format"]:
             raise ValueError("retained evidence differs from inventory format")
         row = {"format": copy["format"], **evidence}
+        if copy["format"] == "metadata_seed":
+            # The collector attaches this inventory pin after classifying
+            # the native receipt. Validate both digests here as in replay.
+            row["expected_sha256"] = copy["sha256"]
         if getattr(args, "require_key_descriptors", False):
             require_descriptors(row)
         dependencies = retained_dependencies(

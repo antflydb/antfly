@@ -56,6 +56,29 @@ def test_profile_preserves_retries_and_forwards_unrelated_diagnostics(capsys):
     }
 
 
+def test_profile_retains_initial_process_high_water_mark():
+    assert parse_profile(profile(peak=9), initial_peak=9)
+    with pytest.raises(ValueError, match="decreasing native restore RSS"):
+        parse_profile(profile(peak=9), initial_peak=10)
+
+
+@pytest.mark.parametrize("platform,maxrss", [("darwin", 16384), ("linux", 16)])
+def test_worker_and_native_profile_compare_peak_rss_in_bytes(
+    monkeypatch, platform, maxrss
+):
+    from types import SimpleNamespace
+    import embedded_archive_restore as bench
+
+    # Match processPeakResidentBytes in zig/lib/platform/src/process_memory.zig.
+    def usage(who):
+        assert who == bench.resource.RUSAGE_SELF
+        return SimpleNamespace(ru_maxrss=maxrss)
+
+    monkeypatch.setattr(bench, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(bench.resource, "getrusage", usage)
+    assert bench.peak_rss_bytes() == 16384
+
+
 @pytest.mark.parametrize(
     "stderr",
     [
@@ -384,30 +407,12 @@ def test_seed_batches_bound_encoded_payload(size, indexed, count):
     assert batches == [[str(i) for i in range(count)], [str(count)]]
 
 
-@pytest.mark.parametrize(
-    "graph, drift",
-    [
-        (False, None),
-        (True, None),
-        (False, "writer"),
-        (True, "exporter"),
-        (False, "library"),
-        (True, "source"),
-        (False, "source_key"),
-        (True, "archive_key"),
-    ],
-)
-def test_export_identifies_its_writer_and_separates_seed_work(
-    tmp_path, monkeypatch, capsys, graph, drift
-):
-    import hashlib
-    import json
+def mock_export(tmp_path, monkeypatch, drift=None):
     import sys
     from contextlib import nullcontext
     from types import SimpleNamespace
     import embedded_archive_restore as bench
 
-    root = tmp_path / "prepare"
     library, other = tmp_path / "library", tmp_path / "other"
     library.write_bytes(b"library")
     other.write_bytes(b"other")
@@ -480,6 +485,31 @@ def test_export_identifies_its_writer_and_separates_seed_work(
         "ProcessPoolExecutor",
         lambda **kw: nullcontext(SimpleNamespace(submit=submit)),
     )
+    monkeypatch.setattr(bench, "peak_rss_bytes", lambda: 33)
+
+
+@pytest.mark.parametrize(
+    "graph, drift",
+    [
+        (False, None),
+        (True, None),
+        (False, "writer"),
+        (True, "exporter"),
+        (False, "library"),
+        (True, "source"),
+        (False, "source_key"),
+        (True, "archive_key"),
+    ],
+)
+def test_export_identifies_its_writer_and_separates_seed_work(
+    tmp_path, monkeypatch, capsys, graph, drift
+):
+    import hashlib
+    import json
+    import embedded_archive_restore as bench
+
+    mock_export(tmp_path, monkeypatch, drift)
+    root = tmp_path / "prepare"
     args = dict(encrypted_source=True, index_searches=2 if graph else 0, graph=graph)
     if drift:
         with pytest.raises(ValueError, match="pinned library|changed during"):
@@ -501,6 +531,62 @@ def test_export_identifies_its_writer_and_separates_seed_work(
     assert report["raw_value_export_bytes_per_second"] == 264
     assert report["archive_export_bytes_per_second"] == 3
     assert "library_sha256" not in json.loads((root / "fixture.json").read_text())
+    assert "export_memory_check" not in report
+
+
+@pytest.mark.parametrize("limit", [32, 33])
+def test_export_limit_reports_the_peak_before_exit(
+    tmp_path, monkeypatch, capsys, limit
+):
+    import json
+    import sys
+    import embedded_archive_restore as bench
+
+    mock_export(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bench",
+            "prepare",
+            str(tmp_path / "prepare"),
+            "--encrypted-source",
+            "--rows",
+            "2",
+            "--max-export-rss-bytes",
+            str(limit),
+        ],
+    )
+    if limit < 33:
+        with pytest.raises(SystemExit, match="export exceeded --max-export-rss-bytes"):
+            bench.main()
+    else:
+        bench.main()
+    assert json.loads(capsys.readouterr().out)["export_memory_check"] == {
+        "limit_bytes": limit,
+        "max_peak_rss_bytes": 33,
+        "passed": limit >= 33,
+    }
+
+
+@pytest.mark.parametrize(
+    "options", [["1"], ["0", "--encrypted-source"], ["-1", "--encrypted-source"]]
+)
+def test_export_limit_requires_isolated_export_and_positive_limit(
+    tmp_path, monkeypatch, options
+):
+    import sys
+    import embedded_archive_restore as bench
+
+    root = tmp_path / "prepare"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bench", "prepare", str(root), "--max-export-rss-bytes", *options],
+    )
+    with pytest.raises(SystemExit, match="2"):
+        bench.main()
+    assert not root.exists()
 
 
 def test_distinct_searches_replay_without_materializing_all_probes():
@@ -1874,9 +1960,9 @@ def profile_fixture(tmp_path, monkeypatch):
     return argv
 
 
-@pytest.mark.parametrize("delta", [0, 1])
+@pytest.mark.parametrize("delta,publish_peak", [(0, 64), (1, 64), (0, 65)])
 def test_profile_identifies_inputs_and_qualifies_measured_size(
-    profile_fixture, tmp_path, monkeypatch, capsys, delta
+    profile_fixture, tmp_path, monkeypatch, capsys, delta, publish_peak
 ):
     import hashlib
     import json
@@ -1934,11 +2020,21 @@ def test_profile_identifies_inputs_and_qualifies_measured_size(
                 verified_source_sha256=digest,
                 destination_denials=DESTINATION_DENIALS,
             )
-        return subprocess.CompletedProcess(
-            command, 0, json.dumps(report), profile() if command[2] == "restore" else ""
-        )
+        stderr = ""
+        if command[2] == "restore":
+            events = profile().splitlines()
+            events[-1] = profile(peak=publish_peak).splitlines()[-1]
+            stderr = "\n".join(events)
+        return subprocess.CompletedProcess(command, 0, json.dumps(report), stderr)
 
     monkeypatch.setattr(subprocess, "run", run)
+    if publish_peak > 64:
+        # Still below the through-close limit. The import itself must cover
+        # the last native phase, even without a separate verification limit.
+        with pytest.raises(ValueError, match="peak_through_import_bytes"):
+            bench.main()
+        assert not capsys.readouterr().out
+        return
     if delta:
         with pytest.raises(SystemExit, match="min-archive-bytes"):
             bench.main()

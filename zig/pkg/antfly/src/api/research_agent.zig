@@ -1981,7 +1981,8 @@ const TestFake = struct {
         return .{ .allocator = a, .content = try a.dupe(u8, reply) };
     }
 
-    fn module(_: *anyopaque, _: std.mem.Allocator, body: []const u8) ![]const u8 {
+    fn module(_: *anyopaque, _: std.mem.Allocator, body: []const u8, authorization: generating.ChainControl) ![]const u8 {
+        try authorization.check();
         try std.testing.expect(std.mem.indexOf(u8, body, "Reciprocal rank fusion") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "my-module") != null);
         if (std.mem.indexOf(u8, body, "When does reranking") != null) return

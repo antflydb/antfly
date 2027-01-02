@@ -16,6 +16,7 @@
 """Exercise encrypted backup and signed restore with local packages and optional released readers."""
 
 import argparse
+import io
 import json
 import os
 import shutil
@@ -32,7 +33,10 @@ from . import go_restore_package, local_transport as local, python_restore_packa
 
 MATRIX = {
     "test_managed_enrollment": {
-        "test_native_encrypted_document_lifecycle": ("signed-cold-worker",),
+        "test_native_encrypted_document_lifecycle": (
+            "signed-cold-worker",
+            "signed-cold-worker-quepaxa",
+        ),
     }
 }
 CLIENTS = {"zig-cli", "go-module", "python-wheel", "npm-esm", "npm-cjs", "rust-crate"}
@@ -157,23 +161,36 @@ def build_rust(root: Path, output: Path):
 
 
 def verify_replays(report, *, released_reads=None):
-    cases, timings = local.verify_results(report, MATRIX)
-    (case,) = ET.parse(report).iter("testcase")
+    # Bind the manifest receipts and every packaged client to the same report.
+    data = Path(report).read_bytes()
+    cases, timings = local.verify_results(io.BytesIO(data), MATRIX)
+    root = ET.fromstring(data)
+    pending = {
+        p
+        for p in root.iter("property")
+        if p.get("name", "").startswith("packaged_")
+        or p.get("name") == "released_python_cold_read"
+    }
+    for case in root.iter("testcase"):
+        _verify_case(case, released_reads, pending)
+    if pending:
+        raise ValueError("misplaced or unexpected packaged SDK receipt")
+    return cases, timings
+
+
+def _verify_case(case, released_reads, pending):
+    def receipts(name):
+        entries = case.findall(f"./properties/property[@name='{name}']")
+        pending.difference_update(entries)
+        return [p.get("value") for p in entries]
+
     for action in ("restore", "backup", "admission"):
-        observed = [
-            p.get("value")
-            for p in case.findall("./properties/property")
-            if p.get("name") == f"packaged_{action}_client"
-        ]
+        observed = receipts(f"packaged_{action}_client")
         if set(observed) != CLIENTS or len(observed) != len(CLIENTS):
             raise ValueError(
-                f"incomplete or repeated packaged {action} clients: {observed}"
+                f"{case.get('name')}: incomplete or repeated packaged {action} clients: {observed}"
             )
-    observers = [
-        p.get("value")
-        for p in case.findall("./properties/property")
-        if p.get("name") == "released_python_cold_read"
-    ]
+    observers = receipts("released_python_cold_read")
     expected = (
         {f"{released_reads}/{client}" for client in CLIENTS}
         if released_reads
@@ -181,9 +198,8 @@ def verify_replays(report, *, released_reads=None):
     )
     if set(observers) != expected or len(observers) != len(expected):
         raise ValueError(
-            "unexpected, missing or repeated released Python SDK cold reads"
+            f"{case.get('name')}: unexpected, missing or repeated released Python SDK cold reads"
         )
-    return cases, timings
 
 
 def qualify(binary, library, *, released_python=None, released_reads=None):
@@ -234,8 +250,8 @@ def qualify(binary, library, *, released_python=None, released_reads=None):
         ):
             raise ValueError("released SDK wheel changed before qualification")
         env["ANTFLY_RESTORE_SDK_PACKAGES"] = str(stage)
+        env["ANTFLY_E2E_QUEPAXA"] = "1"
         report = stage / "results.xml"
-        (selector,) = local.expected_cases(MATRIX)
         run(
             [
                 sys.executable,
@@ -248,7 +264,7 @@ def qualify(binary, library, *, released_python=None, released_reads=None):
                 "-o",
                 "junit_family=xunit1",
                 f"--junitxml={report}",
-                selector,
+                *sorted(local.expected_cases(MATRIX)),
             ],
             local.E2E,
             env=env,

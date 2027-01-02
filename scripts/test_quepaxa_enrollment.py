@@ -104,7 +104,7 @@ def test_case_selection_and_pinned_package(monkeypatch, tmp_path):
     binary.write_bytes(b"package")
     binary.chmod(0o500)
     pin = hashlib.sha256(binary.read_bytes()).hexdigest()
-    monkeypatch.setattr(enrollment.local, "OUT", tmp_path)
+    monkeypatch.setattr(enrollment.local, "OUT", tmp_path / "zig" / "zig-out")
     calls = []
 
     def run(executable, work, root, mode, history):
@@ -138,7 +138,7 @@ def test_case_selection_and_pinned_package(monkeypatch, tmp_path):
     for selected in (pair, [case, "quepaxa-relational-full"], None):
         with pytest.raises(ValueError, match="reused QuePaxa enrollment inventory"):
             enrollment.qualify(binary, pin, selected)
-    assert set(tmp_path.iterdir()) == {binary}
+    assert list(enrollment.local.OUT.iterdir()) == []
 
     def replace(*args):
         alternate = tmp_path / "other"

@@ -16,10 +16,16 @@
 
 # Exercise one disposable local build through progressively more expensive gates.
 set -euo pipefail
-stage=${1:-medium}
-if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|isolation|recovery|topology|release)$ ]]; then
-    echo "usage: $0 [component|small|medium|isolation|recovery|topology|release]" >&2
+requested=${1:-medium}
+if [[ $# -gt 1 ]] || ! [[ "$requested" =~ ^(component|small|medium|isolation|recovery|topology|release|release-components)$ ]]; then
+    echo "usage: $0 [component|small|medium|isolation|recovery|topology|release|release-components]" >&2
     exit 2
+fi
+# A resumable run needs the identical release inventory and instrumented CLI.
+# Only the explicit release-components argument can stop at this boundary.
+stage="$requested"
+if [[ "$requested" == release-components ]]; then
+    stage=release
 fi
 cd "$(dirname "$0")/../../zig"
 build=(python3 tools/run_bounded_zig_build.py -- build -Dlocal-inference=false)
@@ -82,8 +88,34 @@ if [[ "$stage" == release ]]; then
     targets+=(antfly-index-proof-recovery-test antfly-metadata-proof-policy-test antfly-schema-validation-publication-test antfly-catalog-contract-test)
     targets+=(quepaxa-wal-test)
     targets+=(antfly-native-reporter-recovery-test antfly-standalone-native-activation-test antfly-sql-transaction-lifecycle-test)
+    targets+=(backup-coordinator-test restore-coordinator-test query-coordinator-test)
     release_checks+=(
+        "backup bounds freeze retries and resets backoff only after progress"
+        "cancellation and lease loss stop before any export"
+        "incomplete and uncertain exports cannot publish"
+        "uncertain publication remains fenced even without a cohort"
+        "restore owner batches precede publication and parent acknowledgement precedes resolution"
+        "unknown publication is reconciled from durable state even after cancellation"
+        "restore defers cleanup until a durable cancellation and distinguishes rejected input"
+        "a retired worker cannot perform another operation or save a cursor"
+        "bounded resume keeps the verified prefix and resets a stale phase"
+        "a failed publication window checkpoints only earlier receipts"
+        "an unknown delivery after publication retries only the unconfirmed window"
+        "restore scheduler parks unchanged proposals and pending rewrite passes"
+        "a canceled lease cannot abandon activation or erase the published decision"
+        "a failed attempt cancels target owners and records the terminal rejection"
+        "denied checkpoints do not manufacture progress"
+        "unknown worker and phase values fail before issuing an owner command"
+        "graph table queries have one fresh-topology retry"
+        "hosted and local exhaustion translate only their own retryable failures"
+        "partial failure cannot switch a pinned snapshot or retry through revocation"
+        "empty pages require a grant and retained pages require current policy"
+        "a delivered page never consumes a second grant"
+        "shard paging spends one budget and publishes only a complete plan"
+        "empty domains and numeric counts keep their distinct merge contracts"
         "retained read client search cohort certifies catalog timeout only before a mounted BEGIN"
+        "retained read client search cohort preserves a cold fence refusal only on internal admission expiry"
+        "distributed txn preparation retries a recovering owner only inside the original read budget"
         "distributed txn topology admits online copy but fences freeze cancellation and stale epochs"
         "bound source admission only certifies stale catalog rejection before BEGIN"
         "QuePaxa HTTP read admission repairs a local vote that arrived before frozen capture"
@@ -137,6 +169,9 @@ if [[ "$stage" == release ]]; then
         "capi native close rejects new work on a stopped open worker"
         "capi resolver replacement public wait requires serving admission after catalog commit"
         "bounded Lite retirement admission is retryable while uncertain publication is not"
+        "capi maintenance capacity stalls preserve primary and unknown decisions"
+        "capi embedded graph capacity admission respects the write receipt"
+        "document mutation revision directory admission resumes atomic pages and fences released writers"
         "managed directory key enrollment reopens after crash and rotates only the envelope"
         "protected owner-local statement pins survive SQL forks and release on failed admission"
         "SQL command producer native population read cancellation retains the parent command through cold and lost replies"
@@ -354,6 +389,14 @@ if [[ "$stage" == release ]]; then
         "retrieval agent revocation while a sink blocks stops further events"
         "retrieval agent revocation stops remote query, tree and web tools before handoff"
         "retrieval agent revocation takes precedence over failed model and owner calls"
+        "pipeline memory module projects only the selected field and verifies the original span"
+        "research agent memory module registers only supported hits and marks gaps"
+        "retrieval agent revocation between memory answer and citations preserves SSE parity"
+        "retrieval agent revocation and cancellation supersede passage provider errors"
+        "httpx agent generation routes planning and background jobs through the configured inference endpoint"
+        "httpx agent generation explicit endpoints do not inherit node credentials"
+        "httpx agent generation enforces remote deadlines and cancellation for foreground and background calls"
+        "httpx agent generation binds passage delivery to foreground job and A2A read grants"
         "httpx agent generation queue releases revoked sources before dispatch"
         "httpx document and artifact release fences buffered ranked, agent and graph replies after regrant"
         "api query contract global distance bounds survive worker transport"
@@ -821,12 +864,16 @@ if [[ "$stage" == release ]]; then
         -Dtest-filter="capi native close" \
         -Dtest-filter="capi resolver replacement public wait" \
         -Dtest-filter="bounded Lite retirement admission" \
+        -Dtest-filter="capi maintenance capacity" \
         2>&1 | tee -a "$reports/component.log"
     "${build[@]}" admission-api-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
+    "${build[@]}" source-value-identity-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
     "${build[@]}" antfly-agent-generation-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
     "${build[@]}" antfly-retrieval-test "${flags[@]}" \
         -Dtest-filter="retrieval agent sse distinguishes unsent overload from generator transport failures" \
         -Dtest-filter="retrieval agent revocation" \
+        -Dtest-filter="pipeline memory module" \
+        -Dtest-filter="research agent memory module" \
         -Dtest-filter="research agent request cancellation supersedes queued provider refusal" \
         -Dtest-filter="research agent revocation" \
         -Dtest-filter="research job store survives reopen" \
@@ -1291,6 +1338,11 @@ require_tests_passed "$reports/component.log" \
     "statement participant protocol preflight skips busy voters inside one fenced observation" \
     "statement decision protocol preflight reuses votes only across same-owner progress"
 [[ "$stage" != component ]] || exit 0
+if [[ "$requested" == release-components ]]; then
+    [[ -x "$prefix/bin/antfly" ]]
+    echo "Release components verified in $reports. Packaged drills still required."
+    exit 0
+fi
 
 # Every role must use the binary built above and a disposable local endpoint.
 unset ANTFLY_E2E_METADATA_BIN ANTFLY_E2E_DATA_BIN ANTFLY_CLI_BIN ANTFLY_E2E_QUEPAXA \
@@ -1461,9 +1513,30 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         # turn a partial matrix into passing release evidence.
         unset ANTFLY_STATEFUL_URL
         if [[ -n "${ANTFLY_QUALIFY_ENCRYPTED_VOLUMES:-}" ]]; then
-            PYTHONPATH="$PWD/../scripts${PYTHONPATH:+:$PYTHONPATH}" "${runner[@]}" \
-                -B -m recovery.encryption_release --binary "$ANTFLY_BIN" \
-                --component-log "$reports/component.log" > "$reports/encryption-release.json"
+            # Keep both independent pins in the build log. The archived driver
+            # is evidence for offline audit only. Live drills use this checkout.
+            (
+                export PYTHONPATH="$PWD/../scripts${PYTHONPATH:+:$PYTHONPATH}"
+                cp bench/consensus/hosted_catalog_recovery.py "$reports/hosted_catalog_recovery.py"
+                fixtures_sha256=$("${runner[@]}" -B -c \
+                    'from recovery.encryption_release import fixture_digest; print(fixture_digest())')
+                echo "encryption release fixtures_sha256=$fixtures_sha256"
+                "${runner[@]}" -B -m recovery.encryption_release --binary "$ANTFLY_BIN" \
+                    --component-log "$reports/component.log" --fixtures-sha256 "$fixtures_sha256" \
+                    > "$reports/encryption-release.json"
+                "${runner[@]}" -B - "$reports" "$fixtures_sha256" <<'PY'
+import sys
+from pathlib import Path
+
+from recovery.encryption_release import retained_report_digest
+
+root = Path(sys.argv[1])
+digest = retained_report_digest(
+    root / "encryption-release.json", root / "hosted_catalog_recovery.py", sys.argv[2]
+)
+print(f"encryption release report_sha256={digest}")
+PY
+            )
         fi
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_increment_survives_lost_reply_and_restart receipt-recovery test_replication_conformance 4
         ANTFLY_E2E_QUEPAXA=1 run_case test_concurrent_identified_increment_survives_recovery concurrent-receipts test_replication_conformance 4

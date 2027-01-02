@@ -23,6 +23,7 @@ const operators = @import("operators.zig");
 const Datum = @import("scalar.zig").Datum;
 const A = std.mem.Allocator;
 const magic = "AGS\x02";
+const wide_magic = "AGW\x01";
 
 /// One representation contract for every partial consumer. Typed states borrow
 /// page-owned payloads; decoded and reader-produced payloads use caller scratch.
@@ -61,6 +62,21 @@ pub fn finishBorrowed(a: A, state: operators.Aggregate) !Datum {
     return operators.cloneDatum(a, try state.finish());
 }
 
+/// Integer AVG carries an exact sum/count, never a floating transition. A
+/// nonzero sum for an empty bag is invalid even on the direct NULL fast path.
+fn validateIntegerAverage(spec: operators.AggregateSpec, count: u64, sum: i128, numbers: [3]f64, boolean: bool) !void {
+    if (!operators.Aggregate.integerAverage(spec.kind, spec.input_type, spec.input_element)) return;
+    if (boolean) return error.InvalidSqlSpill;
+    for (numbers) |number| if (number != 0) return error.InvalidSqlSpill;
+    const upper: i128 = switch (spec.input_element.?) {
+        .int16 => std.math.maxInt(i16),
+        .int32 => std.math.maxInt(i32),
+        .int64 => std.math.maxInt(i64),
+        else => unreachable,
+    };
+    if (sum < (-upper - 1) * count or sum > upper * count) return error.InvalidSqlSpill;
+}
+
 fn finishIntegerTransition(a: A, spec: operators.AggregateSpec, count: i64, sum: i128) !Datum {
     if (count == 0) return .{};
     if (operators.Aggregate.integerAverage(spec.kind, spec.input_type, spec.input_element))
@@ -86,10 +102,11 @@ pub fn finishPhysical(a: A, block: @import("spill.zig").ColumnarBlock, row: usiz
     const count = try integerLane(block, row, column);
     if (count < 0) return error.InvalidSqlSpill;
     if (spec.kind == .count) return Datum.json(.{ .integer = count });
-    if (spec.input_type == .integer and (spec.kind == .sum or operators.Aggregate.integerAverage(spec.kind, spec.input_type, spec.input_element))) {
+    if (spec.sumsIntegers()) {
         const low: u64 = @bitCast(try integerLane(block, row, column + 1));
         const high: u64 = @bitCast(try integerLane(block, row, column + 2));
         const sum: i128 = @bitCast(@as(u128, high) << 64 | low);
+        try validateIntegerAverage(spec, @intCast(count), sum, @splat(0), false);
         return finishIntegerTransition(a, spec, count, sum);
     }
     if (spec.kind == .bool_and or spec.kind == .bool_or) {
@@ -135,8 +152,9 @@ pub fn physicalOffset(inputs: anytype, column: usize) usize {
     return physicalWidth(inputs[0..column]);
 }
 pub fn physicalCells(a: A, state: operators.Aggregate) ![physical_width]Datum {
-    if (!physicalEligible(.{ .kind = state.kind, .input_type = state.input_type, .input_element = state.input_element, .distinct = state.distinct }) or
-        state.patterns != null or state.collection != null or state.count > std.math.maxInt(i64)) return error.InvalidSqlSpill;
+    const spec: operators.AggregateSpec = .{ .kind = state.kind, .input_type = state.input_type, .input_element = state.input_element, .distinct = state.distinct };
+    if (!physicalEligible(spec) or state.wide != null or state.patterns != null or state.collection != null or state.count > std.math.maxInt(i64)) return error.InvalidSqlSpill;
+    try validateIntegerAverage(spec, state.count, state.integer_sum, .{ state.number_sum, state.compensation, state.mean }, state.boolean);
     const bits: u128 = @bitCast(state.integer_sum);
     var numeric: Datum = .{};
     if (state.numeric) |reducer| {
@@ -182,6 +200,7 @@ pub fn readPhysicalCells(a: A, cells: [physical_width]Datum, spec: operators.Agg
     state.compensation = @bitCast(cells[4].value.integer);
     state.mean = @bitCast(cells[5].value.integer);
     state.boolean = cells[6].value.bool;
+    try validateIntegerAverage(spec, state.count, state.integer_sum, .{ state.number_sum, state.compensation, state.mean }, state.boolean);
     const sql_floating = spec.input_element == .float32 or spec.input_element == .float64;
     for ([_]f64{ state.number_sum, state.compensation, state.mean }, 0..) |number, lane| {
         if (!std.math.isFinite(number) and !(sql_floating and ((lane == 0 and spec.kind == .sum) or (lane == 2 and spec.kind == .avg)))) return error.InvalidSqlSpill;
@@ -222,11 +241,20 @@ pub fn finishPhysicalCells(a: A, cells: [physical_width]Datum, spec: operators.A
     if (!physicalEligible(spec) or counter.sql_null or counter.numeric != null or counter.value != .integer or counter.value.integer < 0) return error.InvalidSqlSpill;
     const count = counter.value.integer;
     if (spec.kind == .count) return counter;
-    if (spec.input_type == .integer and (spec.kind == .sum or operators.Aggregate.integerAverage(spec.kind, spec.input_type, spec.input_element))) {
+    if (spec.sumsIntegers()) {
         for (cells[1..3]) |lane| if (lane.sql_null or lane.value != .integer or lane.numeric != null) return error.InvalidSqlSpill;
         const low: u64 = @bitCast(cells[1].value.integer);
         const high: u64 = @bitCast(cells[2].value.integer);
         const sum: i128 = @bitCast(@as(u128, high) << 64 | low);
+        if (spec.kind == .avg) {
+            var numbers: [3]f64 = undefined;
+            for (cells[3..6], &numbers) |lane, *number| {
+                if (lane.sql_null or lane.value != .integer or lane.numeric != null) return error.InvalidSqlSpill;
+                number.* = @bitCast(lane.value.integer);
+            }
+            if (cells[6].sql_null or cells[6].value != .bool or !cells[7].sql_null or !cells[8].sql_null) return error.InvalidSqlSpill;
+            try validateIntegerAverage(spec, @intCast(count), sum, numbers, cells[6].value.bool);
+        }
         return finishIntegerTransition(a, spec, count, sum);
     }
     if (spec.kind == .bool_and or spec.kind == .bool_or) {
@@ -400,6 +428,14 @@ const Decoder = struct {
         const size = std.math.cast(usize, try self.integer(u64)) orelse return error.InvalidSqlSpill;
         return self.raw(size);
     }
+    fn wideFields(self: *Decoder, spec: operators.AggregateSpec) !struct { count: []const u8, total: []const u8 } {
+        const signature = try self.raw(3);
+        if (signature[0] != kindId(spec.kind) or signature[1] != typeId(spec.input_type) or signature[2] != elementId(spec.input_element) or spec.distinct or (spec.kind != .sum and spec.kind != .avg)) return error.InvalidSqlSpill;
+        const count = try self.text();
+        const total = try self.text();
+        if (count.len == 0 or total.len == 0 or self.position != self.bytes.len) return error.InvalidSqlSpill;
+        return .{ .count = count, .total = total };
+    }
     fn datum(self: *Decoder) !Datum {
         return switch (try self.integer(u8)) {
             0 => .{},
@@ -452,7 +488,7 @@ pub fn cell(a: A, state: operators.Aggregate) !Datum {
         return Datum.json(.{ .string = try encoder.bytes.toOwnedSlice(a) });
     }
     if (state.wide) |wide| {
-        try encoder.raw("AGW\x01");
+        try encoder.raw(wide_magic);
         try encoder.raw(&.{ kindId(state.kind), typeId(state.input_type), elementId(state.input_element) });
         if (state.distinct or (state.kind != .sum and state.kind != .avg)) return error.InvalidSqlSpill;
         var ctx: @import("numeric/value.zig").Context = .{ .alloc = a, .allow_wide_weight = true };
@@ -507,7 +543,14 @@ pub fn decodeFixed(a: A, value: Datum, spec: operators.AggregateSpec) !?Fixed {
     if (!fixedEligible(spec)) return null;
     if (value.sql_null or value.value != .string or value.extension != null or value.array != null or value.numeric != null) return error.InvalidSqlSpill;
     var decoder: Decoder = .{ .a = a, .bytes = value.value.string };
-    if (!std.mem.eql(u8, try decoder.raw(4), magic)) return error.InvalidSqlSpill;
+    const version = try decoder.raw(4);
+    if (std.mem.eql(u8, version, wide_magic)) {
+        // A promoted state cannot fit in Fixed. Check framing and signature
+        // before declining the batch. Scalar replay validates both numbers.
+        _ = try decoder.wideFields(spec);
+        return null;
+    }
+    if (!std.mem.eql(u8, version, magic)) return error.InvalidSqlSpill;
     const signature = try decoder.raw(5);
     if (signature[0] != kindId(spec.kind) or signature[1] != typeId(spec.input_type) or signature[2] != 0 or signature[3] > 1 or signature[4] != elementId(spec.input_element)) return error.InvalidSqlSpill;
     const count = try decoder.integer(u64);
@@ -518,6 +561,7 @@ pub fn decodeFixed(a: A, value: Datum, spec: operators.AggregateSpec) !?Fixed {
         number.* = @bitCast(try decoder.integer(u64));
         if (!std.math.isFinite(number.*)) return error.InvalidSqlSpill;
     }
+    try validateIntegerAverage(spec, count, sum, numbers, signature[3] == 1);
     const exact = spec.input_element == .numeric and (spec.kind == .sum or spec.kind == .avg);
     if (try decoder.integer(u8) != @intFromBool(exact)) return error.InvalidSqlSpill;
     var context: @import("numeric/value.zig").Context = .{ .alloc = a };
@@ -583,17 +627,16 @@ pub fn decode(a: A, value: Datum, spec: operators.AggregateSpec) !operators.Aggr
         if (state.count != count or decoder.position != decoder.bytes.len) return error.InvalidSqlSpill;
         return state;
     }
-    if (std.mem.eql(u8, version, "AGW\x01")) {
-        const signature = try decoder.raw(3);
-        if (signature[0] != kindId(spec.kind) or signature[1] != typeId(spec.input_type) or signature[2] != elementId(spec.input_element) or spec.distinct or (spec.kind != .sum and spec.kind != .avg)) return error.InvalidSqlSpill;
+    if (std.mem.eql(u8, version, wide_magic)) {
+        const fields = try decoder.wideFields(spec);
         var state: operators.Aggregate = .{ .alloc = a, .kind = spec.kind, .input_type = spec.input_type, .input_element = spec.input_element, .count = 1 };
         state.wide = try @import("wide_aggregate.zig").State.create(a);
         errdefer state.deinit();
         var ctx: @import("numeric/value.zig").Context = .{ .alloc = a, .allow_wide_weight = true };
         const wide = state.wide.?;
-        wide.count = try @import("numeric/value.zig").parse(&ctx, try decoder.text());
-        wide.total = try @import("numeric/value.zig").parse(&ctx, try decoder.text());
-        if (decoder.position != decoder.bytes.len or wide.count.value.kind != .finite or wide.count.value.negative or wide.count.value.isZero() or wide.count.value.scale != 0 or (wide.count.value.weight + 1 < wide.count.value.digits.len)) return error.InvalidSqlSpill;
+        wide.count = try @import("numeric/value.zig").parse(&ctx, fields.count);
+        wide.total = try @import("numeric/value.zig").parse(&ctx, fields.total);
+        if (wide.count.value.kind != .finite or wide.count.value.negative or wide.count.value.isZero() or wide.count.value.scale != 0 or (wide.count.value.weight + 1 < wide.count.value.digits.len)) return error.InvalidSqlSpill;
         return state;
     }
     if (!std.mem.eql(u8, version, magic)) return error.InvalidSqlSpill;
@@ -607,25 +650,7 @@ pub fn decode(a: A, value: Datum, spec: operators.AggregateSpec) !operators.Aggr
         v.* = @bitCast(try decoder.integer(u64));
         if (!std.math.isFinite(v.*) and !(sql_floating and ((i == 0 and spec.kind == .sum) or (i == 2 and spec.kind == .avg)))) return error.InvalidSqlSpill;
     }
-    if (operators.Aggregate.integerAverage(spec.kind, spec.input_type, spec.input_element)) {
-        // Integer AVG checkpoints carry only an exact sum/count. Reject a
-        // floating transition or an impossible width/count combination rather
-        // than silently interpreting another reducer's bytes as a zero mean.
-        for (numbers) |number| if (number != 0) return error.InvalidSqlSpill;
-        const lower: i128 = switch (spec.input_element.?) {
-            .int16 => std.math.minInt(i16),
-            .int32 => std.math.minInt(i32),
-            .int64 => std.math.minInt(i64),
-            else => unreachable,
-        };
-        const upper: i128 = switch (spec.input_element.?) {
-            .int16 => std.math.maxInt(i16),
-            .int32 => std.math.maxInt(i32),
-            .int64 => std.math.maxInt(i64),
-            else => unreachable,
-        };
-        if (sum < lower * count or sum > upper * count) return error.InvalidSqlSpill;
-    }
+    try validateIntegerAverage(spec, count, sum, numbers, signature[3] == 1);
     if (spec.kind == .sum and spec.input_element == .float32) {
         const rounded: f32 = @floatCast(numbers[0]);
         if ((numbers[0] != @as(f64, rounded) and !(std.math.isNan(numbers[0]) and std.math.isNan(rounded))) or numbers[1] != 0 or numbers[2] != 0) return error.InvalidSqlSpill;
@@ -834,18 +859,10 @@ pub fn merge(target: *operators.Aggregate, source: operators.Aggregate) !void {
         return;
     }
     if (target.wide != null or source.wide != null or ((target.kind == .sum or target.kind == .avg) and source.count > std.math.maxInt(i64) - target.count)) {
-        if (target.wide == null) {
-            target.wide = try @import("wide_aggregate.zig").State.fromPartial(target.alloc, target.*);
-            if (target.numeric) |reducer| {
-                reducer.deinit();
-                target.alloc.destroy(reducer);
-                target.numeric = null;
-            }
-        }
+        try target.ensureWide();
         const incoming = try @import("wide_aggregate.zig").State.fromPartial(target.alloc, source);
         defer incoming.deinit();
         try target.wide.?.merge(incoming);
-        target.count = 1;
         return;
     }
     const total = std.math.add(u64, target.count, source.count) catch return error.SqlNumericOutOfRange;
@@ -1103,6 +1120,81 @@ test "SQL partial primitive checkpoint lanes validate signatures truncation and 
         wrong.input_type = .json;
         if (fixedEligible(wrong) and spec.input_type != .json) try std.testing.expectError(error.InvalidSqlSpill, decodeFixed(a, encoded, wrong));
     }
+}
+
+test "SQL integer AVG fixed checkpoints defer promoted states to validated scalar replay" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const out = arena.allocator();
+    const spec: operators.AggregateSpec = .{ .kind = .avg, .input_type = .integer, .input_element = .int64 };
+    const narrow: operators.Aggregate = .{ .alloc = a, .kind = .avg, .input_type = .integer, .input_element = .int64, .count = 1, .integer_sum = 1 };
+    var promoted = narrow;
+    promoted.integer_sum = 0;
+    promoted.wide = try @import("wide_aggregate.zig").State.create(a);
+    defer promoted.deinit();
+    try promoted.wide.?.add(Datum.json(.{ .integer = 3 }), @import("catalog.zig").Count.init(1 << 63));
+    const encoded = [_]Datum{ try cell(out, narrow), try cell(out, promoted) };
+    try std.testing.expect((try decodeFixed(a, encoded[1], spec)) == null);
+    try std.testing.expectError(error.InvalidSqlSpill, physicalCells(a, promoted));
+    const bytes = encoded[1].value.string;
+    for (0..bytes.len) |end| try std.testing.expectError(error.InvalidSqlSpill, decodeFixed(a, Datum.json(.{ .string = bytes[0..end] }), spec));
+    var wrong = spec;
+    wrong.kind = .sum;
+    try std.testing.expectError(error.InvalidSqlSpill, decodeFixed(a, encoded[1], wrong));
+
+    // A mixed window must fall back before committing even the first row.
+    const grouped = try operators.Grouped.create(a, &.{spec}, .{});
+    defer grouped.deinit();
+    const batch: @import("execution_batch.zig").Batch = .{ .vectors = .{ .values = &.{&encoded}, .count = encoded.len } };
+    try std.testing.expect(!try grouped.tryImportPartialBatch(&.{}, &.{batch}, encoded.len, &.{ 0, 1 }));
+    try std.testing.expectEqual(@as(usize, 0), grouped.groupCount());
+    for (encoded, 0..) |value, ordinal| try std.testing.expect(try grouped.tryImportPartial(&.{}, &.{value}, ordinal));
+    const row = (try grouped.nextTypedPartialResult(out)).?;
+    const wide = row.typed_states.?[0].wide.?;
+    const numeric = @import("numeric/value.zig");
+    var ctx: numeric.Context = .{ .alloc = out };
+    try std.testing.expectEqualStrings("9223372036854775809", try numeric.format(&ctx, wide.count.value));
+    try std.testing.expectEqualStrings("27670116110564327425", try numeric.format(&ctx, wide.total.value));
+}
+
+test "SQL integer AVG rejects inconsistent checkpoints in scalar fixed and physical readers" {
+    const spilling = @import("spill.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const spec: operators.AggregateSpec = .{ .kind = .avg, .input_type = .integer, .input_element = .int16 };
+    var state: operators.Aggregate = .{ .alloc = a, .kind = .avg, .input_type = .integer, .input_element = .int16, .count = 1 };
+    const empty = try physicalCells(a, state);
+    for ([_]i64{ -32769, 32768, 1 }, [_]u64{ 1, 1, 0 }) |sum, count| {
+        state.count = count;
+        state.integer_sum = sum;
+        const encoded = try cell(a, state);
+        try std.testing.expectError(error.InvalidSqlSpill, decode(a, encoded, spec));
+        try std.testing.expectError(error.InvalidSqlSpill, decodeFixed(a, encoded, spec));
+        var cells = empty;
+        cells[0] = Datum.json(.{ .integer = @intCast(count) });
+        cells[1] = Datum.json(.{ .integer = sum });
+        cells[2] = Datum.json(.{ .integer = if (sum < 0) -1 else 0 });
+        try std.testing.expectError(error.InvalidSqlSpill, readPhysicalCells(a, cells, spec));
+        try std.testing.expectError(error.InvalidSqlSpill, finishPhysicalCells(a, cells, spec));
+        const rows = [_]operators.Row{.{ .values = cells[0..3], .keys = &.{}, .ordinal = 0 }};
+        const bytes = try spilling.encodeColumnarBlockAlloc(a, &rows, 64 * 1024);
+        const block = try spilling.decodeColumnarBlockInArena(a, bytes, 64 * 1024);
+        defer block.deinit();
+        try std.testing.expectError(error.InvalidSqlSpill, readPhysical(a, block, 0, 0, spec));
+        try std.testing.expectError(error.InvalidSqlSpill, finishPhysical(a, block, 0, 0, spec));
+    }
+    state.count = 1;
+    state.integer_sum = 0;
+    state.mean = 42;
+    const stale = try cell(a, state);
+    try std.testing.expectError(error.InvalidSqlSpill, decode(a, stale, spec));
+    try std.testing.expectError(error.InvalidSqlSpill, decodeFixed(a, stale, spec));
+    var cells = empty;
+    cells[5] = Datum.json(.{ .integer = @bitCast(state.mean) });
+    try std.testing.expectError(error.InvalidSqlSpill, readPhysicalCells(a, cells, spec));
+    try std.testing.expectError(error.InvalidSqlSpill, finishPhysicalCells(a, cells, spec));
 }
 
 test "SQL exact NUMERIC checkpoint lanes validate full signatures and truncated coefficients" {

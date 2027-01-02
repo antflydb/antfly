@@ -42,6 +42,18 @@ pub fn pinStaging(io: std.Io, dir: std.Io.Dir, name: []const u8, file: std.Io.Fi
     return selected;
 }
 
+/// APFS can update ctime on unmapping a shared region of a writable
+/// descriptor, even with read-only pages. Keep the verified writer open
+/// until the reader proves it sees exactly that publication.
+pub fn reopenForMapping(io: std.Io, dir: std.Io.Dir, published: Published) !Published {
+    try published.requireCurrent(io, dir);
+    const reader = try Published.openFile(io, dir, published.path, null, error.SourceFileChanged);
+    errdefer reader.file.close(io);
+    if (!sameVersion(published.before, reader.before)) return error.SourceFileChanged;
+    try reader.requireCurrent(io, dir);
+    return reader;
+}
+
 /// A rename changes ctime. Rebind the same open descriptor to its new name
 /// before opening an installer or publishing recovery evidence. Threaded
 /// I/O opens files with delete sharing on Windows. The caller owns the
