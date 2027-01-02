@@ -115,6 +115,33 @@ fn promptIds(buffer: []u32) void {
     for (buffer, 0..) |*id, i| id.* = @intCast(100 + (i * 7919) % 150_000);
 }
 
+/// Total variation between the softmax distributions of two logit rows.
+fn totalVariation(reference: []const f32, candidate: []const f32) f64 {
+    var sums: [2]f64 = .{ 0, 0 };
+    var maxima: [2]f32 = .{ -std.math.inf(f32), -std.math.inf(f32) };
+    for (reference, candidate) |a, b| {
+        maxima[0] = @max(maxima[0], a);
+        maxima[1] = @max(maxima[1], b);
+    }
+    for (reference, candidate) |a, b| {
+        sums[0] += @exp(@as(f64, a - maxima[0]));
+        sums[1] += @exp(@as(f64, b - maxima[1]));
+    }
+    var total: f64 = 0;
+    for (reference, candidate) |a, b| total += @abs(@exp(@as(f64, a - maxima[0])) / sums[0] - @exp(@as(f64, b - maxima[1])) / sums[1]);
+    return total / 2;
+}
+
+/// `expectAgreement`, except that a different winner also passes where the
+/// two distributions are within `max_variation` of each other: the winner of
+/// a nearly flat distribution is not a prediction either engine makes.
+fn expectDistributionAgreement(label: []const u8, reference: []const f32, candidate: []const f32, vocab: usize, bound: f32, max_variation: f64) !void {
+    const result = Comparison.of(reference, candidate, vocab);
+    const variation = totalVariation(reference[0..vocab], candidate[0..vocab]);
+    std.debug.print("Inkling ops {s}: max logit difference {d:.4}, winners {d}/{d}, reference margin {d:.4}, total variation {d:.4}\n", .{ label, result.max_difference, result.reference_best, result.candidate_best, result.margin, variation });
+    try std.testing.expect(result.agrees(bound) or (result.max_difference <= bound and variation <= max_variation));
+}
+
 fn expectAgreement(label: []const u8, reference: []const f32, candidate: []const f32, vocab: usize, bound: f32) !void {
     const result = Comparison.of(reference, candidate, vocab);
     std.debug.print("Inkling ops {s}: max logit difference {d:.4}, winners {d}/{d}, reference margin {d:.4}\n", .{ label, result.max_difference, result.reference_best, result.candidate_best, result.margin });
@@ -369,8 +396,14 @@ test "Inkling 2 ops wide appends past the local window agree with narrower ones"
             filled[variant] += 1;
         }
     }
-    try expectAgreement("650-row against 100-row appends at 1,300 rows", results[1][0], results[0][0], vocab, 4);
-    for (1..suffix.len + 1) |i| try expectAgreement("step after 1,300 appended rows", results[1][i], results[0][i], vocab, 4);
+    // These ids are not text, so most positions are nearly flat: after the
+    // first suffix id the reference's best token has 0.24% of the mass and
+    // vLLM itself ranks 157 over 220 by 0.24 nats under its default schedule
+    // and by 0.33 under 256-token chunks. A different winner is accepted where
+    // the two distributions are as close as vLLM's schedules are to each
+    // other on these ids (total variation up to 0.037 over its top 20).
+    try expectDistributionAgreement("650-row against 100-row appends at 1,300 rows", results[1][0], results[0][0], vocab, 4, 0.02);
+    for (1..suffix.len + 1) |i| try expectDistributionAgreement("step after 1,300 appended rows", results[1][i], results[0][i], vocab, 4, 0.02);
 }
 
 test "Inkling 2 ops planned prefill with another sequence's steps between narrowed appends agrees with a plain prefill" {
@@ -1028,4 +1061,39 @@ test "Inkling 2 ops greedy head chooses the logits' argmax" {
     }
     std.debug.print("Inkling ops greedy head: {d} of {d} steps chose another token than the logits' argmax\n", .{ parted, steps });
     try std.testing.expect(parted <= 2);
+}
+
+test "Inkling 2 ops GGUF NVFP4 expert banks hold the checkpoint's NVFP4 banks" {
+    // The released GGUF's NVFP4 layers are the safetensors checkpoint's banks:
+    // after `Reader.projection` splits its blocks, codes and block scales are
+    // the same bytes, and each expert's F32 scale is the checkpoint's
+    // amax / denominator to the bit. So the routed NVFP4 kernels see the
+    // same operands from either source.
+    try built_architectures.skipUnless(.inkling2);
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const gguf_dir = platform.env.getenv("ANTFLY_INKLING2_GGUF_DIR") orelse return error.SkipZigTest;
+    var source = try checkpoint.Checkpoint.open(allocator, dir);
+    defer source.deinit();
+    var manifest = try @import("models/manifest.zig").loadListingFromDir(allocator, gguf_dir);
+    defer manifest.deinit();
+    var gguf = try @import("architectures/inkling2_gguf.zig").Model.openForInspection(allocator, manifest.gguf_path orelse return error.SkipZigTest);
+    defer gguf.deinit();
+    for ([_]usize{ 0, checkpoint.nvfp4_layers - 1 }) |layer| for ([_]checkpoint.Projection{ .w13, .w2 }) |kind| {
+        const st = try source.experts(layer, kind);
+        var held = try gguf.reader.projection(layer, kind, gguf.text);
+        defer held.deinit();
+        const gg = held.weights();
+        try std.testing.expectEqual(checkpoint.ExpertFormat.nvfp4, gg.format);
+        try std.testing.expectEqualSlices(u8, st.weights, gg.weights);
+        try std.testing.expectEqualSlices(u8, st.block_scales, gg.block_scales);
+        const denominator: f32 = @bitCast(std.mem.readInt(u32, st.outer_denominator.?[0..4], .little));
+        const experts = st.outer_amax.?.len / 4;
+        try std.testing.expectEqual(experts * 4, gg.outer_amax.?.len);
+        for (0..experts) |e| {
+            const amax: f32 = @bitCast(std.mem.readInt(u32, st.outer_amax.?[e * 4 ..][0..4], .little));
+            const scale: f32 = @bitCast(std.mem.readInt(u32, gg.outer_amax.?[e * 4 ..][0..4], .little));
+            try std.testing.expectEqual(amax / denominator, scale);
+        }
+    };
 }
