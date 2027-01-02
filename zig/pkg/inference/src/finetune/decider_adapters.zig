@@ -278,7 +278,9 @@ fn batch(a: A, step: Step, tail: Tail, plan: *BatchPlan, trainer: *controller.Tr
     return metrics;
 }
 
-/// Where a step runs: the CUDA backend directly or through `planned`.
+/// Where a step runs. The trainers always pass `planned`; a step without
+/// one issues its calls on the backend directly and exists only as the
+/// parity tests' reference.
 pub const Step = struct {
     cb: *const ops.ComputeBackend,
     planned: ?*Planned = null,

@@ -3834,6 +3834,12 @@ fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime op: Op, co
         .tensors => for (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))),
         .opt_tensors => for (value) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
         .plain => if (comptime isPlainStruct(T)) {
+            // Field by field only where a field can stand for a step value;
+            // otherwise the same bytes in one update (`hashPlain`).
+            if (self.dynamic_len == 0 and comptime plainBound(T) != 0) {
+                self.sig_scalars +|= comptime plainScalars(T);
+                return hashPlain(hasher, value);
+            }
             inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, op, path ++ "." ++ field_name, field_type, @field(value, field_name));
         } else self.hashScalar(hasher, op, path, value),
         // In a forward with dynamic inputs, host data (a step's token and
@@ -4370,6 +4376,16 @@ fn bindEntries(inner: ?*const VTable, comptime callback: anytype) VTable {
 
 fn hashPlain(hasher: *std.hash.Wyhash, value: anytype) void {
     const T = @TypeOf(value);
+    // A compound value's bytes, gathered and fed in one update: the same
+    // stream as updating field by field (so the same hash), without a
+    // resident instruction's ~40 small updates.
+    if (comptime plainBound(T) > 16 and plainBound(T) <= 1024) {
+        var buffer: [plainBound(T)]u8 = undefined;
+        var at: usize = 0;
+        writePlain(&buffer, &at, value);
+        hasher.update(buffer[0..at]);
+        return;
+    }
     switch (@typeInfo(T)) {
         .void => {},
         .bool => hasher.update(&.{@intFromBool(value)}),
@@ -4398,6 +4414,77 @@ fn hashPlain(hasher: *std.hash.Wyhash, value: anytype) void {
                 inline else => |payload| hashPlain(hasher, payload),
             }
         } else hasher.update(std.mem.asBytes(&value)),
+        else => @compileError("unhashable plain type " ++ @typeName(T)),
+    }
+}
+
+/// How many scalars `hashOperand` counts for a plain struct it walks field
+/// by field (`sig_scalars`).
+fn plainScalars(comptime T: type) u8 {
+    var n: u8 = 0;
+    for (@typeInfo(T).@"struct".field_types) |F| n +|= if (isPlainStruct(F)) plainScalars(F) else 1;
+    return n;
+}
+
+/// The most bytes `hashPlain` feeds for a `T`; 0 for a type it cannot hash.
+fn plainBound(comptime T: type) usize {
+    @setEvalBranchQuota(100_000);
+    return switch (@typeInfo(T)) {
+        .void => 0,
+        .bool => 1,
+        .int => @sizeOf(T),
+        .float => |info| @sizeOf(@Int(.unsigned, info.bits)),
+        .@"enum" => |info| @sizeOf(info.tag_type),
+        .array => |info| info.len * plainBound(info.child),
+        .optional => |info| 1 + plainBound(info.child),
+        .@"struct" => |info| blk: {
+            var n: usize = 0;
+            for (info.field_types) |F| n += plainBound(F);
+            break :blk n;
+        },
+        .@"union" => |info| if (info.tag_type) |tag| blk: {
+            var widest: usize = 0;
+            for (info.field_types) |F| widest = @max(widest, plainBound(F));
+            break :blk @sizeOf(@typeInfo(tag).@"enum".tag_type) + widest;
+        } else @sizeOf(T),
+        else => 0,
+    };
+}
+
+/// Append the bytes `hashPlain` would feed for `value`, in its order.
+fn writePlain(buffer: []u8, at: *usize, value: anytype) void {
+    const T = @TypeOf(value);
+    const put = struct {
+        fn bytes(out: []u8, cursor: *usize, data: []const u8) void {
+            @memcpy(out[cursor.*..][0..data.len], data);
+            cursor.* += data.len;
+        }
+    }.bytes;
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool => put(buffer, at, &.{@intFromBool(value)}),
+        .int => put(buffer, at, std.mem.asBytes(&value)),
+        .float => |info| {
+            const bits: @Int(.unsigned, info.bits) = @bitCast(value);
+            put(buffer, at, std.mem.asBytes(&bits));
+        },
+        .@"enum" => {
+            const tag = @backingInt(value);
+            put(buffer, at, std.mem.asBytes(&tag));
+        },
+        .array => |info| if (comptime wholeBytes(info.child)) put(buffer, at, std.mem.sliceAsBytes(&value)) else for (value) |item| writePlain(buffer, at, item),
+        .optional => if (value) |item| {
+            put(buffer, at, &.{1});
+            writePlain(buffer, at, item);
+        } else put(buffer, at, &.{0}),
+        .@"struct" => |info| inline for (info.field_names) |field_name| writePlain(buffer, at, @field(value, field_name)),
+        .@"union" => |info| if (info.tag_type != null) {
+            const tag = @backingInt(std.meta.activeTag(value));
+            put(buffer, at, std.mem.asBytes(&tag));
+            switch (value) {
+                inline else => |payload| writePlain(buffer, at, payload),
+            }
+        } else put(buffer, at, std.mem.asBytes(&value)),
         else => @compileError("unhashable plain type " ++ @typeName(T)),
     }
 }
@@ -4984,6 +5071,56 @@ fn Wrapper(comptime op: Op) type {
             return call(.{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17 });
         }
     };
+}
+
+/// `hashPlain` before it gathered bytes: one update per leaf.
+fn hashPlainLeaves(hasher: *std.hash.Wyhash, value: anytype) void {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .int => hasher.update(std.mem.asBytes(&value)),
+        .bool => hasher.update(&.{@intFromBool(value)}),
+        .@"enum" => {
+            const tag = @backingInt(value);
+            hasher.update(std.mem.asBytes(&tag));
+        },
+        .float => |info| {
+            const bits: @Int(.unsigned, info.bits) = @bitCast(value);
+            hasher.update(std.mem.asBytes(&bits));
+        },
+        .array => for (value) |item| hashPlainLeaves(hasher, item),
+        .optional => if (value) |item| {
+            hasher.update(&.{1});
+            hashPlainLeaves(hasher, item);
+        } else hasher.update(&.{0}),
+        .@"struct" => |info| inline for (info.field_names) |field_name| hashPlainLeaves(hasher, @field(value, field_name)),
+        .@"union" => {
+            const tag = @backingInt(std.meta.activeTag(value));
+            hasher.update(std.mem.asBytes(&tag));
+            switch (value) {
+                inline else => |payload| hashPlainLeaves(hasher, payload),
+            }
+        },
+        else => unreachable,
+    }
+}
+
+test "plan compute signatures hash a compound plain value in one update to the same value as leaf by leaf" {
+    const Shape = @import("ml").graph.Shape;
+    const instruction = ops.resident_program.Instruction{
+        .op = .{ .reshape = .{ .new_shape = Shape.init(.f32, &.{ 3, 5 }) } },
+        .output = Shape.init(.f32, &.{ 3, 5 }),
+        .inputs = .{ Shape.init(.f32, &.{15}), Shape.init(.i32, &.{ 1, 2, 3 }), .{}, .{} },
+        .num_inputs = 2,
+    };
+    const Mixed = struct { scale: f32, flag: bool, pick: ?u16, dims: [6]i64, tail: [3]bool };
+    const mixed = Mixed{ .scale = -0.5, .flag = true, .pick = null, .dims = .{ 1, -2, 3, 4, 5, 6 }, .tail = .{ true, false, true } };
+    inline for (.{ instruction, mixed, instruction.inputs }) |value| {
+        var gathered = std.hash.Wyhash.init(7);
+        hashPlain(&gathered, value);
+        var leaves = std.hash.Wyhash.init(7);
+        hashPlainLeaves(&leaves, value);
+        try std.testing.expectEqual(leaves.final(), gathered.final());
+    }
 }
 
 test "row-batched cache-attention classifies the same as its single-row counterpart" {
