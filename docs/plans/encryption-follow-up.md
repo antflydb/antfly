@@ -121,21 +121,32 @@ for a CLI without explicit disk opt-in. All 22 plan, selection and
 evidence checks passed (`3491319b110f`). This verifies scheduling
 and prerequisites. It does not count as a Linux recovery result.
 
-[The updated runner](https://github.com/antflydb/antfly/commit/be0b2e5e0a7d5aaefca143e4ae35c068d6e4876b)
-pins 671 inputs (`c9b9ade395f4`), including eight public proof fixtures
+[The updated runner](https://github.com/antflydb/antfly/commit/7559ebd34a7c59a126ec2246641aab4b2e0d3924)
+pins 671 inputs (`c8f1a44a1d20`), including eight public proof fixtures
 from v0.3.12. Both Macs reproduced this inventory. The packaged release
 requires 151 cases in 14 ordered drills. A 12-drill report cannot
-satisfy the current contract.
+satisfy the current contract. For a resumable run, use the
+[release component stage](../../zig/ENCRYPTION.md#resume-a-local-release-run)
+and keep its exact CLI and component log together.
 
 The stripped ReleaseFast CLI `ddb375be3164` passed both scopes on macOS
-arm64 with the updated runner. The first ran with an empty executable
+arm64 with the stricter rotation checks. The first ran with an empty executable
 search path. The second used only the system tool directories for
-encrypted APFS. Both runs used local credentials and loopback listeners. The joint replay verified 294 distinct identities.
+encrypted APFS. Both runs used local credentials and loopback listeners.
+The joint replay verified 294 distinct identities.
 
 | Scope | Result | Report SHA-256 prefix |
 | --- | --- | --- |
-| Ordinary storage | All three cases passed in 134.85 s. The catalog accepted its eighth write after restart. The data fleet reached 24 rows, including nine written during voter outages. | `e9479556a687` |
-| Encrypted APFS | The replacement case passed in 192.43 s. All six voters reopened their restored disks. Three more writes brought the total to 27 rows. | `d5e5365ab5a7` |
+| Ordinary storage | All three cases passed in 78.98 s. The catalog accepted its eighth write after restart. The data fleet reached 24 rows, including nine written during voter outages. | `2b6a520c0168` |
+| Encrypted APFS | The replacement case passed in 128.41 s. All six voters reopened their restored disks. Three more writes brought the total to 27 rows. | `a3ecab3fff5d` |
+
+The runner checks for repeated store identities and envelopes before
+each voter starts rewrapping and again before restart. The check runs
+on resume too. A conflict on the last store leaves even the first file
+unchanged. The packaged rotation, journal and release tests passed
+981 cases (`056bf4304f99`). These include a synthetic build invocation
+for each of the two release stages. ShellCheck passed and Bash
+parsed all five release and local storage examples.
 
 The first volume run stopped when a live QuePaxa voter atomically
 published its next application checkpoint during a read. The
@@ -199,8 +210,10 @@ stopped at an unknown commit followed by a missing session while
 seeding the large database. A session can be retired after a confirmed
 precommit abort. A new transaction now requires an explicit retryable
 abort for the original ID. Lost replies stay on that ID and a missing
-session still fails the run. All 34 focused tests passed (`1cac7fb5d041`).
-The original run did not record the commit response.
+session still fails the run. A subsequent run stopped on HTTP 409.
+Neither run recorded the reason. The fixture now checks the structured
+conflict kind, retry scope and delay before refreshing the group leader.
+All 40 focused tests passed (`4e57397a7e50`).
 
 The last direct-pod run on Linux arm64 restored the six voter volumes
 and checked all 48 envelopes (`b1c3ce300cf7`). The disposable cluster
