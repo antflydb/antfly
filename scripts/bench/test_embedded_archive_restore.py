@@ -62,6 +62,23 @@ def test_profile_retains_initial_process_high_water_mark():
         parse_profile(profile(peak=9), initial_peak=10)
 
 
+@pytest.mark.parametrize("platform,maxrss", [("darwin", 16384), ("linux", 16)])
+def test_worker_and_native_profile_compare_peak_rss_in_bytes(
+    monkeypatch, platform, maxrss
+):
+    from types import SimpleNamespace
+    import embedded_archive_restore as bench
+
+    # Match processPeakResidentBytes in zig/lib/platform/src/process_memory.zig.
+    def usage(who):
+        assert who == bench.resource.RUSAGE_SELF
+        return SimpleNamespace(ru_maxrss=maxrss)
+
+    monkeypatch.setattr(bench, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(bench.resource, "getrusage", usage)
+    assert bench.peak_rss_bytes() == 16384
+
+
 @pytest.mark.parametrize(
     "stderr",
     [
@@ -1943,9 +1960,9 @@ def profile_fixture(tmp_path, monkeypatch):
     return argv
 
 
-@pytest.mark.parametrize("delta", [0, 1])
+@pytest.mark.parametrize("delta,publish_peak", [(0, 64), (1, 64), (0, 65)])
 def test_profile_identifies_inputs_and_qualifies_measured_size(
-    profile_fixture, tmp_path, monkeypatch, capsys, delta
+    profile_fixture, tmp_path, monkeypatch, capsys, delta, publish_peak
 ):
     import hashlib
     import json
@@ -2003,11 +2020,21 @@ def test_profile_identifies_inputs_and_qualifies_measured_size(
                 verified_source_sha256=digest,
                 destination_denials=DESTINATION_DENIALS,
             )
-        return subprocess.CompletedProcess(
-            command, 0, json.dumps(report), profile() if command[2] == "restore" else ""
-        )
+        stderr = ""
+        if command[2] == "restore":
+            events = profile().splitlines()
+            events[-1] = profile(peak=publish_peak).splitlines()[-1]
+            stderr = "\n".join(events)
+        return subprocess.CompletedProcess(command, 0, json.dumps(report), stderr)
 
     monkeypatch.setattr(subprocess, "run", run)
+    if publish_peak > 64:
+        # Still below the through-close limit. The import itself must cover
+        # the last native phase, even without a separate verification limit.
+        with pytest.raises(ValueError, match="peak_through_import_bytes"):
+            bench.main()
+        assert not capsys.readouterr().out
+        return
     if delta:
         with pytest.raises(SystemExit, match="min-archive-bytes"):
             bench.main()

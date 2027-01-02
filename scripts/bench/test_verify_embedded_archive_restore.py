@@ -30,6 +30,9 @@ from test_embedded_archive_restore import mixed_reader, profile
 
 LIBRARY = "a" * 64
 ARCHIVE = "b" * 64
+PRIMARY_FIXTURE = hashlib.sha256(
+    b'{"rows": 5, "value_bytes": 8, "without_text": true}'
+).hexdigest()
 
 
 def reports(*, indexed=False):
@@ -150,6 +153,8 @@ def test_audit_only_needs_reports_and_three_pins(tmp_path, monkeypatch, capsys):
     assert "review_checks" not in summary
     command.extend(
         [
+            "--expected-fixture-sha256",
+            PRIMARY_FIXTURE,
             "--min-archive-bytes",
             "200",
             "--max-export-rss-bytes",
@@ -173,6 +178,43 @@ def test_audit_only_needs_reports_and_three_pins(tmp_path, monkeypatch, capsys):
     assert checks["memory_check"]["max_peak_rss_bytes"] == 12
     assert checks["verification_memory_check"]["max_peak_rss_bytes"] == 20
     assert checks["cold_reopen_memory_check"]["max_peak_rss_bytes"] == 10
+
+
+def test_expected_fixture_rejects_a_different_valid_workload(
+    tmp_path, monkeypatch, capsys
+):
+    pair = reports(indexed=True)
+    args = save(tmp_path, pair)
+    assert audit.verify(**args)["fixture_sha256"] != PRIMARY_FIXTURE
+    command = [
+        "verify_embedded_archive_restore.py",
+        "--expected-fixture-sha256",
+        PRIMARY_FIXTURE,
+    ]
+    for name, value in args.items():
+        command.extend(["--" + name.replace("_", "-"), str(value)])
+    monkeypatch.setattr(sys, "argv", command)
+    with pytest.raises(SystemExit) as exc:
+        audit.main()
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "differs from expected fixture digest" in captured.err
+
+    # Even matching labels in two freshly pinned reports cannot substitute
+    # for the workload reconstructed from the actual settings.
+    for report in pair.values():
+        report["fixture_sha256"] = PRIMARY_FIXTURE
+    with pytest.raises(ValueError, match="inconsistent fixture digest"):
+        audit.verify(**save(tmp_path, pair), expected_fixture_sha256=PRIMARY_FIXTURE)
+
+
+@pytest.mark.parametrize(
+    "pin", [False, "", "a" * 63, "A" * 64, "0" * 64, hashlib.sha256(b"").hexdigest()]
+)
+def test_expected_fixture_rejects_invalid_pins(tmp_path, pin):
+    with pytest.raises(ValueError, match="invalid expected fixture digest"):
+        audit.verify(**save(tmp_path, reports()), expected_fixture_sha256=pin)
 
 
 @pytest.mark.parametrize(
@@ -297,6 +339,23 @@ def profiled_reports(*, indexed=True):
     )
     pair["restore"]["restore_phases"] = bench.parse_profile(trace)
     return pair
+
+
+def test_saved_profile_requires_import_peak_to_cover_native_publication(tmp_path):
+    pair = profiled_reports()
+    report = pair["restore"]
+    phases = report["restore_phases"]
+    phases[-1]["peak_rss_bytes"] = report["peak_through_import_bytes"]
+    report.update(bench.profile_metrics(phases))
+    result = audit.verify(**save(tmp_path, pair), require_native_resources=True)
+    assert result["status"] == "consistent"
+
+    # Keep the close peak, all derived profile metrics and both report
+    # digests consistent so only the import boundary can reject this sample.
+    phases[-1]["peak_rss_bytes"] += 1
+    report.update(bench.profile_metrics(phases))
+    with pytest.raises(ValueError, match="peak_through_import_bytes"):
+        audit.verify(**save(tmp_path, pair), require_native_resources=True)
 
 
 def test_current_native_resources_cover_each_open_and_all_manager_peaks(

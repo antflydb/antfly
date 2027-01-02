@@ -2480,11 +2480,15 @@ shasum -a 256 "$ANTFLY_LIBRARY" "$REPORTS/prepare.json" "$REPORTS/restore.json"
 
 Save these three digests in the build record. Keep the original JSON
 bytes. On a separate host or after detaching the volume, use the digests
-from that record to check the saved results.
+from that record to check the saved results. The fixture digest below
+comes from the row count, value size and index settings in this recipe.
+Use it independently of the reports so a smaller workload cannot stand
+in for the intended one even when it meets the same memory limits.
 
 ```sh
 python3 scripts/bench/verify_embedded_archive_restore.py \
   --require-native-resources \
+  --expected-fixture-sha256 ab6ab690985080b22253d9b4d375611aabd27c3f79d5bb8206a5c45e661cca87 \
   --prepare-report "$REPORTS/prepare.json" --prepare-sha256 "$PREPARE_SHA256" \
   --restore-report "$REPORTS/restore.json" --restore-sha256 "$RESTORE_SHA256" \
   --library-sha256 "$LIBRARY_SHA256" --max-export-rss-bytes 1073741824 \
@@ -2925,7 +2929,9 @@ shasum -a 256 "$ANTFLY_LIBRARY" "$REPORTS/prepare.json" "$REPORTS/restore.json"
 
 Recheck the saved reports with the [offline verifier](../scripts/bench/verify_embedded_archive_restore.py).
 Use the same five size and memory limits and the independently saved
-digests for this trial. The export limit applies to the shared input.
+digests for this trial. Pass
+`--expected-fixture-sha256 451ada5bd979e86f64803e0bdeedf3f7cb418e44c2f371be5261e497a8fa8ae2`
+for this indexed workload. The export limit applies to the shared input.
 In `compare` mode the restore limits apply to every candidate trial.
 
 Two alternating pairs on a fresh archive (`52fd25d75505`) tested

@@ -20,6 +20,7 @@ The producer must use --source-sha256, --min-archive-bytes and the three
 restore RSS limits. The isolated export can also use --max-export-rss-bytes.
 Recompute the recorded checks and apply any independently supplied review
 limits without loading an SDK, key or archive.
+Use --expected-fixture-sha256 to require an independently chosen workload.
 Use --require-native-resources to require current per-table activation and
 drain evidence, including the allocator mode observed at each generation open.
 """
@@ -319,6 +320,7 @@ def verify(
     prepare_sha256,
     restore_sha256,
     library_sha256,
+    expected_fixture_sha256=None,
     min_archive_bytes=None,
     max_export_rss_bytes=None,
     max_peak_rss_bytes=None,
@@ -333,6 +335,13 @@ def verify(
     restored = PinnedInventory.load(restore_report, _decode)
     if source.sha256 != prepare_sha256 or restored.sha256 != restore_sha256:
         raise ValueError("benchmark report differs from approved digest")
+    if expected_fixture_sha256 is not None:
+        if not valid_nonempty_pin(expected_fixture_sha256):
+            raise ValueError("invalid expected fixture digest")
+        # Reject a different workload before evaluating its row inventory.
+        # _workload still reconstructs fixture.json and checks both reports.
+        if source.document.get("fixture_sha256") != expected_fixture_sha256:
+            raise ValueError("benchmark workload differs from expected fixture digest")
     try:
         metrics = _measurements(source.document, restored.document, library_sha256)
         if require_native_resources:
@@ -367,6 +376,10 @@ def main():
         parser.add_argument(f"--{phase}-report", type=Path, required=True)
         parser.add_argument(f"--{phase}-sha256", required=True)
     parser.add_argument("--library-sha256", required=True)
+    parser.add_argument(
+        "--expected-fixture-sha256",
+        help="require the lowercase SHA-256 of the expected fixture.json workload",
+    )
     review = parser.add_argument_group(
         "independent review limits", "Apply these in addition to the recorded checks."
     )
