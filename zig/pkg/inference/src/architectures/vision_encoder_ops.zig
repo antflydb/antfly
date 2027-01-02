@@ -448,7 +448,59 @@ pub const Encoder = struct {
     fn clippedProjection(self: Encoder, input: CT, p: ClippedLinear, rows: usize, in_width: usize, out_width: usize) !CT {
         const cb = self.cb;
         if (!p.clipsInput() and !p.clipsOutput()) return cb.linearNoBias(input, p.weight, rows, in_width, out_width);
-        if (try cb.clippedLinear(input, p.weight, .{
+        if (try self.fusedClippedLinear(input, p, rows, in_width, out_width)) |result| return result;
+        const clamped = if (p.clipsInput()) (try cb.clampScalar(input, p.input_min, p.input_max)) orelse return error.UnsupportedOperation else input;
+        defer if (clamped != input) cb.free(clamped);
+        const output = try cb.linearNoBias(clamped, p.weight, rows, in_width, out_width);
+        if (!p.clipsOutput()) return output;
+        defer cb.free(output);
+        return (try cb.clampScalar(output, p.output_min, p.output_max)) orelse error.UnsupportedOperation;
+    }
+
+    /// Projections of one input, each clipping it to the same scalar bounds
+    /// (Gemma 4's Q, K and V, or its gate and up): where the backend's
+    /// clipped linear declines (it would clip in its own load), the input is
+    /// clipped once and every projection reads that copy. `out` receives the
+    /// projections in order; the caller frees them.
+    fn sharedClippedProjections(self: Encoder, input: CT, ps: []const ClippedLinear, rows: usize, in_width: usize, out_width: usize, out: []CT) !void {
+        const cb = self.cb;
+        const same_bounds = for (ps) |p| {
+            if (!p.clipsInput() or p.input_min != ps[0].input_min or p.input_max != ps[0].input_max) break false;
+        } else true;
+        const shared = ps.len > 1 and same_bounds;
+        var made: usize = 0;
+        errdefer for (out[0..made]) |t| cb.free(t);
+        if (!shared) {
+            for (ps, out) |p, *slot| {
+                slot.* = try self.clippedProjection(input, p, rows, in_width, out_width);
+                made += 1;
+            }
+            return;
+        }
+        // The first projection asks for the fused clipped linear; a backend
+        // that serves it serves the rest the same way.
+        if (try self.fusedClippedLinear(input, ps[0], rows, in_width, out_width)) |first| {
+            out[0] = first;
+            made = 1;
+            for (ps[1..], out[1..]) |p, *slot| {
+                slot.* = try self.clippedProjection(input, p, rows, in_width, out_width);
+                made += 1;
+            }
+            return;
+        }
+        const clamped = (try cb.clampScalar(input, ps[0].input_min, ps[0].input_max)) orelse return error.UnsupportedOperation;
+        defer cb.free(clamped);
+        for (ps, out) |p, *slot| {
+            var unclipped_input = p;
+            unclipped_input.input_min = null;
+            unclipped_input.input_max = null;
+            slot.* = try self.clippedProjection(clamped, unclipped_input, rows, in_width, out_width);
+            made += 1;
+        }
+    }
+
+    fn fusedClippedLinear(self: Encoder, input: CT, p: ClippedLinear, rows: usize, in_width: usize, out_width: usize) !?CT {
+        return self.cb.clippedLinear(input, p.weight, .{
             .rows = std.math.cast(u32, rows) orelse return error.InvalidShape,
             .in_dim = std.math.cast(u32, in_width) orelse return error.InvalidShape,
             .out_dim = std.math.cast(u32, out_width) orelse return error.InvalidShape,
@@ -457,13 +509,7 @@ pub const Encoder = struct {
             .input_max = p.input_max orelse 0,
             .output_min = p.output_min orelse 0,
             .output_max = p.output_max orelse 0,
-        })) |result| return result;
-        const clamped = if (p.clipsInput()) (try cb.clampScalar(input, p.input_min, p.input_max)) orelse return error.UnsupportedOperation else input;
-        defer if (clamped != input) cb.free(clamped);
-        const output = try cb.linearNoBias(clamped, p.weight, rows, in_width, out_width);
-        if (!p.clipsOutput()) return output;
-        defer cb.free(output);
-        return (try cb.clampScalar(output, p.output_min, p.output_max)) orelse error.UnsupportedOperation;
+        });
     }
 
     /// Per-head RMS norm (`weight`, `[head_dim]`) and two-axis rotary
@@ -559,15 +605,12 @@ pub const Encoder = struct {
             defer for ([_]?CT{ q, k, v }) |t| if (t) |x| cb.free(x);
             {
                 defer cb.free(normalized);
-                const raw_q = try self.clippedProjection(normalized, l.q, rows, w, w);
-                defer cb.free(raw_q);
-                q = try self.headNormRotary(raw_q, l.q_norm, true);
-                const raw_k = try self.clippedProjection(normalized, l.k, rows, w, w);
-                defer cb.free(raw_k);
-                k = try self.headNormRotary(raw_k, l.k_norm, false);
-                const raw_v = try self.clippedProjection(normalized, l.v, rows, w, w);
-                defer cb.free(raw_v);
-                v = try self.headNorm(raw_v, l.v_norm);
+                var raw: [3]CT = undefined;
+                try self.sharedClippedProjections(normalized, &.{ l.q, l.k, l.v }, rows, w, w, &raw);
+                defer for (raw) |t| cb.free(t);
+                q = try self.headNormRotary(raw[0], l.q_norm, true);
+                k = try self.headNormRotary(raw[1], l.k_norm, false);
+                v = try self.headNorm(raw[2], l.v_norm);
             }
             self.mark(.projections);
             const attended = try self.sandwichAttention(q.?, k.?, v.?);
@@ -580,12 +623,42 @@ pub const Encoder = struct {
         };
         defer cb.free(after_attention);
         const normalized = try cb.rmsNorm(after_attention, l.mlp_norm, w, c.epsilon);
+        // A backend with the bounded product applies the gate and up output
+        // clips and the down projection's input clip in the product's pass.
+        const bounded = cb.vtable.activationMultiplyBounded != null and
+            (l.gate.clipsOutput() or l.up.clipsOutput() or l.down.clipsInput());
+        var down_linear = l.down;
         const gated = blk: {
             defer cb.free(normalized);
-            const gate = try self.clippedProjection(normalized, l.gate, rows, w, c.inner);
-            defer cb.free(gate);
-            const up = try self.clippedProjection(normalized, l.up, rows, w, c.inner);
-            defer cb.free(up);
+            var gate_up: [2]CT = undefined;
+            var gate_linear = l.gate;
+            var up_linear = l.up;
+            if (bounded) {
+                gate_linear.output_min = null;
+                gate_linear.output_max = null;
+                up_linear.output_min = null;
+                up_linear.output_max = null;
+            }
+            try self.sharedClippedProjections(normalized, &.{ gate_linear, up_linear }, rows, w, c.inner, &gate_up);
+            defer for (gate_up) |t| cb.free(t);
+            if (bounded) {
+                if (try cb.activationMultiplyBounded(&.{
+                    .gate = gate_up[0],
+                    .up = gate_up[1],
+                    .activation = .gelu,
+                    .gate_bounds = .{ .min = l.gate.output_min, .max = l.gate.output_max },
+                    .up_bounds = .{ .min = l.up.output_min, .max = l.up.output_max },
+                    .output_bounds = .{ .min = l.down.input_min, .max = l.down.input_max },
+                })) |product| {
+                    down_linear.input_min = null;
+                    down_linear.input_max = null;
+                    break :blk product;
+                }
+            }
+            const gate = if (bounded and l.gate.clipsOutput()) (try cb.clampScalar(gate_up[0], l.gate.output_min, l.gate.output_max)) orelse return error.UnsupportedOperation else gate_up[0];
+            defer if (gate != gate_up[0]) cb.free(gate);
+            const up = if (bounded and l.up.clipsOutput()) (try cb.clampScalar(gate_up[1], l.up.output_min, l.up.output_max)) orelse return error.UnsupportedOperation else gate_up[1];
+            defer if (up != gate_up[1]) cb.free(up);
             if (try cb.activationMultiply(gate, up, .gelu)) |product| break :blk product;
             const activated = try cb.gelu(gate);
             defer cb.free(activated);
@@ -593,7 +666,7 @@ pub const Encoder = struct {
         };
         const down = blk: {
             defer cb.free(gated);
-            break :blk try self.clippedProjection(gated, l.down, rows, c.inner, w);
+            break :blk try self.clippedProjection(gated, down_linear, rows, c.inner, w);
         };
         defer cb.free(down);
         self.mark(.projections);

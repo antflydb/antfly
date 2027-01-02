@@ -25,7 +25,12 @@ pub const MappedGguf = struct {
         var mmap_region = try c_file.MmapRegion.init(allocator, path);
         errdefer mmap_region.deinit();
 
-        var parsed = try format.parse(allocator, mmap_region.data);
+        // A mapped model keeps this header for its lifetime. The tokenizer
+        // loader parses its vocabulary arrays from the file itself, so the
+        // retained copy skips them (a 262k-piece vocabulary with 515k merges
+        // is about 90 MB of small allocations) and keeps scalar tokenizer
+        // keys such as special-token ids and the chat template.
+        var parsed = try format.parseWithExternalTokenizer(allocator, mmap_region.data);
         errdefer parsed.deinit(allocator);
         try format.validateTensorDataRanges(&parsed, mmap_region.data.len);
 

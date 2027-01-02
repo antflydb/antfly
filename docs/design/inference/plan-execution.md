@@ -29886,6 +29886,295 @@ from the Linux allocator and predates this branch.
     the Q8_0 embedding, or the BF16 self-conditioning tensors are read
     wrong. Then validate against CUDA BF16 served output.
 
+## Gemma 4 on Metal: A4B's MoE issue order, the tower's clips, the retained vocabulary, the head screen opt-in, 2027-01-01 (4)
+
+Branch `plan-2106-gemma-metal5` (on plan-2106 3e2773c172). stinkbug (M4 Max,
+36 GB), ReleaseFast `bench-server` against `llama-server` 1.2.0 with
+`--reasoning-budget 0`, the method of the sections above: warm, prompt cache
+off, first token the median of `max_tokens` 1 requests, a decode token
+(N-token request − first token) / (N − 1), N = 65 for E2B and E4B and 129 for
+A4B. b0 is plan-2106 3e2773c172 built the same way. Each table's arms ran in
+one hold of the host's GPU lock with no build running (`mac-build-slot.sh
+--timing`). Session 1 was quiet; session 2 ran 0.3–0.4 ms a token slower for
+every server, ours and llama.cpp alike. Every row is the planned route.
+
+### A4B decode at short depth, attributed
+
+In session 1 round 3's head decoded at 9.57–9.69 ms a token at 194 tokens
+against llama.cpp's 9.54–9.69: the gap was smaller than round 3 measured,
+but there. llama.cpp's own switches show where it gains:
+
+| llama.cpp arm, 197 tokens | decode ms a token |
+| --- | --- |
+| default | 9.67–9.69, 9.54–9.60 |
+| `GGML_METAL_CONCURRENCY_DISABLE=1` | 10.34–10.43 |
+| `GGML_METAL_GRAPH_OPTIMIZE_DISABLE=1` (no reordering for concurrency) | 10.14–10.19 |
+| `GGML_METAL_FUSION_DISABLE=1` | 11.35–11.52 |
+
+Reordering independent nodes next to each other is worth 0.5 ms a token to
+it. Our families in place (`ANTFLY_METAL_TRACE_DISPATCH_REPEAT=<family>=2`,
+round 3's head, 194 tokens; a repeat issues a family twice with no barrier
+between, so it shows what the family costs in bandwidth, not its latency):
+
+| family (dispatches a token) | added ms a token |
+| --- | --- |
+| routed gate/up GEMV (30) | +0.85 |
+| routed down GEMV (30) | +0.45 |
+| Q4_0 row GEMV: attention and shared down (90) | +0.5 |
+| Q6_K vocabulary head (1) | +1.6 |
+| shared gate/up with activation (30) | +0.05 |
+| router F32 GEMV, route select, triple norm | ≈0 |
+
+The small kernels cost nothing in bandwidth; they cost their place in the
+dependency chain. Each routed layer issued: triple norm | shared gate/up |
+shared down ∥ router | route select (a whole-encoder barrier) | gate/up |
+activation | down | weighted sum | parallel post norm | layer scale.
+
+### A4B: the router before the shared FFN, a declared route select, the layer scale in the epilogue
+
+Three changes, each giving the same texts as b0:
+- **The router projection is issued before the shared expert FFN**
+  (`moeRouterLogits`, Metal only). It reads only its own pre-norm, so the
+  concurrent encoder runs it beside the shared gate/up, and route selection
+  then runs beside the shared down projection instead of after it.
+- **Route selection declares its ranges** (the logits it reads, the route ids
+  and weights it writes) on the concurrent planned encoder instead of a
+  whole-encoder `memoryBarrierWithScope`. The slot-map pass keeps the barrier.
+- **The parallel FFN epilogue applies the layer output scale.** The Metal
+  rewrite `parallel-ffn-post-residual-scale` matches the epilogue followed by
+  the scale multiply and passes the scale in the request
+  (`ParallelFfnPostResidualRequest.output_scale`). The kernel's last pass
+  rounds the sum through memory, as before, and multiplies it, as the
+  separate scale kernel did (test "metal parallel FFN epilogue applies the
+  layer scale as a separate scale pass would", bit for bit, host and device
+  scale). One dispatch a layer fewer. CUDA declines the field.
+
+Two fused epilogues already in the tree were measured in place and not
+adopted: gate, up and activation in one dispatch
+(`antfly_q4_0_pair_activation_id`) and the down projection with the weighted
+sum (`antfly_q4_0_linear_id_a4b_down_reduce`). Both were slower.
+
+Session 1, served A4B decode, ms a token (the measurement switches are gone
+from the branch):
+
+| arm | 194 / 197 tokens | 3,477 / 3,480 tokens |
+| --- | --- | --- |
+| b0 | 9.72, 9.68, 9.64 | 10.20, 10.21, 10.26 |
+| head | 9.30, 9.31, 9.31 | 9.85, 9.89, 9.88 |
+| head + fused gate/up/activation | 9.85, 9.38, 9.40 | 9.96, 9.98, 9.99 |
+| head + fused down and weighted sum | 10.18, 9.57, 9.57 | 10.13, 10.14, 10.14 |
+| head, router after the shared FFN | 9.59, 9.61, 9.59 | 10.16, 10.15, 10.14 |
+| head, route-select barrier | 9.50, 9.54, 9.49 | 10.07, 10.08, 10.08 |
+| llama.cpp | 9.41, 9.41, 9.39 | 10.10, 10.12, 10.11 |
+
+The two issue-order changes need each other: either alone gains 0.1–0.2 ms,
+together 0.37 ms at 194 tokens and 0.35 at 3,477.
+
+Session 2, the final head (ms a token; first token in ms):
+
+| prompt tokens | b0 decode | head decode | llama.cpp decode | first token b0 / head / llama.cpp |
+| --- | --- | --- | --- | --- |
+| 194 / 197 | 10.06, 10.09 | 9.69, 9.70 | 9.80, 9.81 | 201.7 / 202.0 / 204.9 |
+| 797 / 800 | 10.33, 10.34 | 9.94, 9.96 | 10.12, 10.03 | 588.9 / 590.2 / 652.4 |
+| 3,477 / 3,480 | 10.62, 10.66 | 10.24, 10.27 | 10.55, 10.54 | 2,655 / 2,658 / 2,744 |
+| 8,067 / 8,070 | 10.90 | 10.28 | 11.00 | 6,474 / 6,474 / 6,657 |
+| 32,227 / 32,230 | 12.60 | 12.30 | 13.52 | 33,029 / 33,014 / 35,049 |
+
+Same texts as b0 on every row. A4B is ahead of llama.cpp at every measured
+depth.
+
+### E2B image first token: the tower's clips
+
+With `ANTFLY_SERVER_GENERATE_TIMING=1` b0 spent 158 ms in multimodal
+preparation and 50 ms in prefill. `ANTFLY_METAL_TRACE_ENCODER_TIMING=1` puts
+the tower in one 138.5 ms frame; with per-scope encoders its 16 layers split
+into 4.0 ms attention halves and 4.75 ms FFN halves (7.5–7.8 TFLOP/s). The
+dispatch profile of that frame:
+
+| kernel | dispatches | elements |
+| --- | --- | --- |
+| `antfly_gemma4_audio_clamp` (clips) | 224 | 686.8 M |
+| MPP BF16 GEMM (`antfly_lightonocr3_mpp_float_32_64_two_groups`) | 113 | |
+| RMS norm rows | 81 | 19.9 M |
+| add | 32 | 59.7 M |
+| vision norm and rope | 32 | |
+| activation multiply | 16 | 119.4 M |
+| flash attention, HD64 | 16 | |
+
+Every tower linear clips its input and its output to scalar bounds (QAT's
+`input_min/max`, `output_min/max`): 14 clip passes a layer, 5.5 GB of reads
+and writes over the tower. E2B's mmproj gives Q, K and V one input bound and
+gate and up one input bound and one output bound. Two changes in the shared
+sandwich layer (`vision_encoder_ops.zig`, the shared vision encoder block):
+- **An input that projections clip to equal bounds is clipped once**
+  (`sharedClippedProjections`): Q/K/V and gate/up read one clipped copy. A
+  backend whose clipped linear clips in its own load (CUDA) keeps serving
+  each projection; the first projection asks.
+- **The FFN's gate and up output clips, the gated product and the down
+  projection's input clip run as one pass**: a backend entry,
+  `activationMultiplyBounded`, and the Metal kernel
+  `antfly_apply_activation_multiply_bounded_1x` (precise library; the clips'
+  `max`/`min` order and the activation multiply's arithmetic). Test "metal
+  bounded activation multiply equals the clip, product and clip passes" (bit
+  for bit over three bound combinations). Backends without the entry keep
+  the four passes.
+
+| row (session 2) | b0 | head | llama.cpp |
+| --- | --- | --- | --- |
+| E2B image first token (285 / 292 tokens) | 220.0 ms | 209.6 ms | 213.2 ms |
+| E4B image first token | 325.1 ms | 318.3 ms | 329.3 ms |
+
+The texts after the image are b0's on both models (`f2c4e8968bfa`,
+`f997a1df02a8`), so the tower's rows did not change the greedy ids. (Session 1
+had E2B's image at 223.0 / 220.9 ms for b0 / round-3 head against llama.cpp's
+209.4.)
+
+### Short-prompt memory: the retained vocabulary arrays and dirty freed blocks
+
+A symbolized heap census (an unstripped head dev CLI, `MallocStackLogging=1`,
+`heap -s` mid-generation) and the stripped server's census name two owners of
+the memory earlier rounds left unattributed:
+- **The GGUF header a mapped model keeps** (`MappedGguf`, the tensor store's
+  `parsed`) held the tokenizer's vocabulary arrays: 262,144 tokens, scores and
+  types and 514,906 merges as one `MetadataValue` and one string allocation
+  each (the 781,883 small nodes of the round-3 census). The tokenizer loader
+  parses those arrays from the file itself, so the retained header now skips
+  them (`parseWithExternalTokenizer`; scalar tokenizer keys such as
+  special-token ids and the chat template stay). The dev CLI holds 70,019 live
+  nodes.
+- **Freed large blocks kept dirty**: 138–146 MB of `MALLOC_LARGE (empty)` in
+  `vmmap` after load. A warmed generator now calls
+  `reclaimUnusedProcessMemory` once its warm request is done.
+What is left of the heap is the tokenizer (merge-rank string map 22 MB,
+packed merge table 17.8 MB, vocabulary and id maps 11 MB each, string storage
+8.6 MB) and Metal's pipeline and library caches.
+
+190-token requests only (footprint of the serving process after the arm;
+llama.cpp's figure is its process less the 1.0 GB of untagged memory its
+`--mmproj` tower holds, which ours maps from the file):
+
+| model, phys / peak | b0 | head | llama.cpp |
+| --- | --- | --- | --- |
+| E2B | 654 / 683 MB | 636 / 665 MB | ~364 MB |
+| E4B | 1,072 / 1,096 MB | 697 / 740 MB (no head copy, below) | ~441 MB |
+
+Categories (head, E2B): Metal-owned 298 MB (llama.cpp 136), `MALLOC_LARGE`
+211 MB (153), `MALLOC_SMALL` 49 MB (61). A buffer trace
+(`ANTFLY_METAL_TRACE_BUFFER_ALLOC_MIN_MB=0.5`) puts the runtime's own Metal
+buffers of half a MiB or more at 72 MB peak and 52 MB live, so most of the
+298 MB is outside them (smaller buffers, driver-side pipeline and library
+state). Not attributed further; the short-prompt bar is not met.
+
+### E4B's head without the Q4_0 copy
+
+Session 1, E4B decode, ms a token (head h1 is the branch before this change;
+"screen off" is `ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN=off`):
+
+| prompt tokens | b0 (screen) | h1 (screen) | h1, screen off | llama.cpp |
+| --- | --- | --- | --- | --- |
+| 190 / 197 | 11.07, 10.96 | 11.21, 11.16 | 11.37, 11.36 | 11.31, 11.30 |
+| 793 / 800 | 11.02, 11.01 | 11.04, 11.05 | 11.41, 11.39 | 11.30, 11.30 |
+| 3,473 / 3,480 | 11.13, 11.22 | 11.40, 11.28 | 11.57, 11.54 | 11.59, 11.57 |
+| image | 11.08, 11.09 | 11.19, 11.15 | 11.36, 11.36 | 11.29, 11.29 |
+| audio | 11.18, 11.07 | 11.15, 11.16 | 11.43, 11.40 | 11.38, 11.35 |
+
+The copy is 360 MB for 0.2–0.35 ms a token, against llama.cpp's whole
+short-prompt process of about 441 MB. The measurement bar admits
+memory-hungry fast paths only as an opt-in, so the screen is now off for
+every model unless `ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN=q4` asks for it
+(`metalGreedyHeadScreenByDefault` and its session policy are deleted).
+Session 2, final head (no copy), ms a token:
+
+| prompt tokens | b0 (screen) | head | llama.cpp |
+| --- | --- | --- | --- |
+| 190 / 197 | 11.63, 11.54 | 11.52, 11.57 | 11.77, 11.75 |
+| 793 / 800 | 11.56, 11.56 | 11.62, 11.56 | 11.86, 11.87 |
+| 3,473 / 3,480 | 11.71, 11.69 | 11.70, 11.74 | 12.07, 12.07 |
+| 8,063 / 8,070 | 12.10 | 12.43 | 12.53 |
+| 32,223 / 32,230 | 13.98 | 14.25 | 14.78 |
+
+A separate 190-token arm of the same session gave 11.87–11.89 (head) against
+11.56–11.61 (b0). Without the copy E4B is between level with and 1% behind
+llama.cpp in session 1 and ahead in session 2, with the same texts as b0; a
+faster exhaustive Q6_K GEMV (the A4B head costs 1.6 ms a token in place) is
+what would put it clearly ahead again. Not done.
+
+### E2B, served (session 2)
+
+| prompt tokens | b0 decode | head decode | llama.cpp decode | first token b0 / head / llama.cpp |
+| --- | --- | --- | --- | --- |
+| 190 / 197 | 6.75, 6.93 | 6.86, 6.93 | 6.85, 6.79 | 39.8 / 40.8 / 41.7 |
+| 793 / 800 | 6.96, 6.94 | 6.95, 6.97 | 6.95, 6.87 | 109.5 / 109.1 / 123.8 |
+| 3,473 / 3,480 | 7.12, 7.14 | 7.11, 7.15 | 7.30, 7.28 | 459.4 / 459.2 / 500.8 |
+| 8,063 / 8,070 | 7.30 | 7.32 | 7.76 | 1,103 / 1,103 / 1,252 |
+| 32,223 / 32,230 | 8.47 | 8.47 | 9.61 | 5,864 / 5,873 / 7,634 |
+| audio (754 / 761) | 6.95, 6.95 | 6.96, 6.95 | 7.27, 7.24 | 183.3 / 182.8 / 233.1 |
+
+Session 1 had E2B at 190 tokens at 6.58/6.53 (b0), 6.58/6.53 (h1) against
+llama.cpp's 6.90/6.86; session 2's 190-token row is level within its
+spread. Same texts as b0 on every row.
+
+The context-limit rows (130,891 tokens) were not rerun this round: the branch
+does not touch the KV planes or the long-prompt chunking, and the session
+queued for them did not get the host in time. Round 2's figures stand.
+
+### DiffusionGemma on Metal: not the expert schedule
+
+Round 4's dev CLI (`~/gm4-dg`, Q4_0 banks admitted), the Q4_0 GGUF, the
+prompt "What is the capital of France? Answer in one sentence." (raw, 12
+tokens), `--full-generate --max-tokens 32`:
+
+| arm | text |
+| --- | --- |
+| default (grouped Q4_0 routed prefill schedule) | `-text 1, and 11-{\text{Example}} \text----1111- \text{-} \` |
+| `ANTFLY_INFERENCE_MOE_TUNED_SCHEDULES=0` (generic routed experts) | `--111-----,,-11th-century-AD, and -12th-century--,` |
+
+Both expert schedules give wrong text, so the grouped A4B schedule is not the
+cause. The Q4_0 file matches the BF16 checkpoint it was made from (gguf-py
+dequantization on the GB10, the first 8 M values of each tensor):
+`token_embd` Q8_0 cosine 0.99998; attention, shared FFN and expert banks
+Q4_0 0.9952–0.9962 (relative error 8.7–9.8%); router, expert scales and the
+`self_cond_*` tensors exact; no tensor missing or extra. Those Q4_0 errors are
+round-to-nearest on weights that were not trained for Q4_0 (the Gemma 4 A4B
+checkpoint is QAT; DiffusionGemma's is not).
+
+The CUDA reference (the BF16 checkpoint, and the Q4_0 values written back as
+BF16 so the CUDA BF16 forward reads them) was queued on the GB10 and had not
+run at hand-back. Whether Q4_0 round-to-nearest alone breaks the model, or
+the Metal forward also does, is still open; BF16 on Metal was not run (the
+checkpoint does not fit stinkbug).
+
+### Tests and checks
+
+- Filtered Metal Debug tests (stinkbug, `-Dtest-architectures=gpt`, head
+  tree): 599 selected, 506 passed, 91 skipped, 4 failed. The failures are two
+  tests of architectures the pruned binary does not build (`ModelManager loads
+  split gliner gguf-head bundle`, `exported clap gguf loads and runs`:
+  `ArchitectureNotBuilt`, each also counted for its error logs), matched by
+  the `gguf` filter. Filters: "split decode attention", "wide decode
+  attention", "Metal paged attention", "metal_kv", "Metal paged KV", "Gemma
+  4", "26B-A4B", "prefill attention", "storage runtime", "bounded activation
+  multiply", "parallel FFN epilogue", "long prompts go without", "activation
+  multiply", "rewrite", "routed", "vision", "gguf", "tensor store".
+- `zig build test-tokenizer` (stinkbug): pass.
+- `zig build check -Dstrip=true`, with and without `-Dcuda=true`: pass
+  (laptop on the head; glowworm on the tree before the head-screen commit).
+- `scripts/check_pruned_builds.sh --jobs 2` (glowworm, the tree before the
+  head-screen commit): 68 builds, 0 failed.
+- Tile codegen (`tile-kernel-codegen -- --write`, twice): no change.
+  Precompiled Metal libraries regenerated (laptop, Xcode toolchain).
+
+### Not done
+
+- E2B and E4B short-prompt memory: 636 and 697 MB against llama.cpp's ~364
+  and ~441. Metal-owned memory (298 MB on E2B against 136) is mostly outside
+  the runtime's traced buffers; the tokenizer's maps are ~70 MB.
+- A faster exhaustive Q6_K vocabulary GEMV, so E4B without the copy is
+  clearly ahead of llama.cpp.
+- The four output clips of Q, K, V and O remain separate passes (about 2.5 ms
+  of the E2B tower); an MPP epilogue with bounds would fold them.
+- DiffusionGemma on Metal: see above.
+
 ## Training on plans, S0: the optimizer entries as plan operations, 2027-01-01
 
 Training moves onto plans (`PlanCompute` over `ComputeBackend`) like

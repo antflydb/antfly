@@ -22464,8 +22464,27 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.retireTemporaryWorkspaceValue(&residual);
         const rows: usize = if (shared.ndim() == 2) @intCast(shared.dim(0)) else 0;
         if (rows == 0 or rows > 32) return null;
+        var scale_tensor: ?MetalTensor = null;
+        defer if (scale_tensor) |*value| self.retireTemporaryWorkspaceValue(value);
+        const output_scale: metal_runtime.ParallelFfnOutputScale = if (request.output_scale) |scalar| blk: {
+            // A model weight: read where it lives (one F32 on the device, or
+            // its host value), as the norm-add-scale entry reads it.
+            const buf = toBuf(scalar);
+            if (buf.mutable_state or buf.lazy_multiply != null or buf.integer_storage or bufHasAnyQuantizedStorage(buf)) return null;
+            if (buf.metal_tensor == null and buf.lazy_entry == null and !hasHostView(buf) and buf.native_dense_bytes == null and buf.data.len == 1) {
+                if (!std.math.isFinite(buf.data[0])) return null;
+                break :blk .{ .host = buf.data[0] };
+            }
+            scale_tensor = self.ownedMetalTensorFromCt(scalar) catch return null;
+            const resolved = &scale_tensor.?;
+            if (resolved.elemCount() != 1 or resolved.dtype != .f32) return null;
+            if (resolved.isDevice()) break :blk .{ .device = resolved.* };
+            const host = resolved.toHostSlice() catch return null;
+            if (host.len != 1 or !std.math.isFinite(host[0])) return null;
+            break :blk .{ .host = host[0] };
+        } else .none;
 
-        const result = (try metal_runtime.decoderRuntimeApplyParallelFfnPostResidualWeightDevice(
+        const result = (try metal_runtime.decoderRuntimeApplyParallelFfnPostResidualScaledDevice(
             self.provider_impl,
             shared,
             shared_weight,
@@ -22475,6 +22494,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             residual,
             request.dim,
             request.eps,
+            output_scale,
         )) orelse return null;
         return self.takeTensor(result);
     }
@@ -34772,6 +34792,22 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(output);
     }
 
+    fn activationMultiplyBoundedOp(ctx: *anyopaque, request: *const ops.ActivationMultiplyBoundedRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const gate_tensor = denseDeviceF32(request.gate) orelse return null;
+        const up_tensor = denseDeviceF32(request.up) orelse return null;
+        const output = (try metal_runtime.decoderRuntimeApplyActivationMultiplyBounded(
+            self.provider_impl,
+            gate_tensor,
+            up_tensor,
+            request.activation,
+            request.gate_bounds,
+            request.up_bounds,
+            request.output_bounds,
+        )) orelse return null;
+        return self.takeTensor(output);
+    }
+
     /// `(activation(x G^T) * rhs) P^T` for one row whose two weights are
     /// Q4_0 (the plan's `gated-rhs-projection` rewrite): two launches
     /// through the weights' linear slots, the gate's activation and
@@ -42994,6 +43030,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // Consume packed gate/up rows on device without separate slice buffers.
         vt.packedGeluMultiply = packedGeluMultiplyOp;
         vt.activationMultiply = activationMultiplyOp;
+        vt.activationMultiplyBounded = activationMultiplyBoundedOp;
         vt.debugTimingSnapshot = debugTimingSnapshotOp;
         vt.directFamilyTimingSnapshot = directFamilyTimingSnapshotOp;
         vt.resetDebugTimingStats = resetDebugTimingStatsOp;
