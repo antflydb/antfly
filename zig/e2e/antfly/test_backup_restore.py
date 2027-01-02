@@ -3537,8 +3537,13 @@ class ThreeByThreeBackupCluster:
         )
 
     def metadata_snapshots(
-        self, *, request_timeout_s: float = 1.0, annotate_names: bool = True
+        self,
+        *,
+        request_timeout_s: float = 1.0,
+        annotate_names: bool = True,
+        deadline: float | None = None,
     ) -> list[dict | None]:
+        assert deadline is None or not annotate_names
         observations: list[dict] = [
             {"node_id": index + 1, "elapsed_ms": 0, "error": None}
             for index in range(len(self.metadata_admin_urls))
@@ -3555,8 +3560,16 @@ class ThreeByThreeBackupCluster:
                         index, request_timeout_s=request_timeout_s
                     )
                 else:
+                    # Probe workers may start at different points in the
+                    # caller's read barrier. Never reset its budget per peer.
+                    timeout = request_timeout_s
+                    if deadline is not None:
+                        timeout = min(timeout, deadline - started)
+                        if timeout <= 0:
+                            observations[index]["error"] = "deadline expired"
+                            return None
                     response = self.metadata_snapshot_response(
-                        index, request_timeout_s=request_timeout_s
+                        index, request_timeout_s=timeout
                     )
                     if response.status_code in (502, 503, 504):
                         observations[index]["error"] = f"HTTP {response.status_code}"
@@ -3664,6 +3677,7 @@ class ThreeByThreeBackupCluster:
         offline_data: tuple[int, ...] = (),
         physical_only: bool = False,
         fixed_topology: tuple[int, set[int]] | None = None,
+        deadline: float | None = None,
     ) -> tuple[int, set[int]] | None:
         # Cold-quorum recovery intentionally leaves a minority down.
         # Still require the complete voter roster on every metadata replica.
@@ -3681,9 +3695,12 @@ class ThreeByThreeBackupCluster:
         if physical_only:
             assert table_name in self.table_ids
             snapshots = self.metadata_snapshots(
-                request_timeout_s=3.0, annotate_names=False
+                request_timeout_s=3.0,
+                annotate_names=False,
+                **({"deadline": deadline} if deadline is not None else {}),
             )
         else:
+            assert deadline is None
             snapshots = self.metadata_snapshots()
         # After cutover the voter heartbeats can still be catching up. Keep
         # the table, groups and exact roster fixed on every observation.
@@ -27888,8 +27905,16 @@ def _restore_documents_after_roll(
 
 
 def _seed_after_raft_roll(
-    cluster, session, table, original, first_group, probes, batch
-):
+    cluster,
+    session,
+    table,
+    original,
+    first_group,
+    probes,
+    batch,
+    *,
+    restarted_voter=None,
+) -> tuple[int, int]:
     """Fence the first fully upgraded writes on the last verified rows."""
     deadline = time.monotonic() + 30
     groups = original[1]
@@ -27898,9 +27923,9 @@ def _seed_after_raft_roll(
         if time.monotonic() >= deadline:
             return None
         observed = cluster.fully_replicated_topology(
-            table, shard_count=len(groups), physical_only=True
+            table, shard_count=len(groups), physical_only=True, deadline=deadline
         )
-        if observed is None:
+        if observed is None or time.monotonic() >= deadline:
             return None
         assert observed == original, "post-roll topology changed"
         agreed = None
@@ -27922,13 +27947,13 @@ def _seed_after_raft_roll(
         if not routes:
             return None
         # A stale local projection can outlive its quorum. Check every voter,
-        # then route the same positive reads through the intended coordinator.
+        # then read through the same gateway that will receive the write.
         _assert_group_local_rows(
             cluster, original, probes, consistency="read_index", deadline=deadline
         )
-        ingress = cluster.data_api_urls[
-            cluster.data_node_ids.index(routes[first_group])
-        ]
+        leader = routes[first_group]
+        target = leader if restarted_voter is None else restarted_voter
+        ingress = cluster.data_api_urls[cluster.data_node_ids.index(target)]
         for key, expected in probes.items():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -27950,24 +27975,30 @@ def _seed_after_raft_roll(
             if response.json() != expected:
                 raise AssertionError("post-roll progress row mismatch")
         if leaders() == routes:
-            return ingress
+            return leader, target, ingress
 
     # A leader change invalidates the entire probe. Never put a mutation in
     # this loop, even if the old coordinator returned no receipt.
-    ingress = wait_until(ready_ingress, timeout_s=30, interval_s=0.25)
-    assert ingress and time.monotonic() < deadline, "post-roll read barrier expired"
+    route = wait_until(
+        ready_ingress, timeout_s=deadline - time.monotonic(), interval_s=0.25
+    )
+    assert route and time.monotonic() < deadline, "post-roll read barrier expired"
+    leader, target, ingress = route
     _seed_cluster_docs_when_writable(cluster, session, table, batch, api_url=ingress)
+    return leader, target
 
 
 @pytest.mark.parametrize(
     "case",
     [
         "handoff",
+        "restarted_handoff",
         "disagree",
         "unavailable",
         "missing",
         "wrong",
         "expired",
+        "metadata_expired",
         "replaced",
         "unknown",
     ],
@@ -27991,9 +28022,13 @@ def test_post_roll_batch_requires_complete_current_routes(monkeypatch, case):
     local = []
     reads = []
 
-    def topology(table, *, shard_count, physical_only):
+    def topology(table, *, shard_count, physical_only, deadline):
+        nonlocal now
         assert table == "rows" and shard_count == 3 and physical_only
-        first = 5 if case == "handoff" and not samples else 6
+        assert deadline == 130
+        if case == "metadata_expired" and samples:
+            now = deadline
+        first = 5 if case.endswith("handoff") and not samples else 6
         samples.append(first)
         cluster.last_metadata_snapshots = [
             {
@@ -28077,10 +28112,22 @@ def test_post_roll_batch_requires_complete_current_routes(monkeypatch, case):
         "missing": "404",
         "wrong": "row mismatch",
         "expired": "barrier expired",
+        "metadata_expired": "barrier expired",
         "unknown": "write outcome unknown",
     }.get(case)
+    restarted = 4 if case == "restarted_handoff" else None
     with pytest.raises(AssertionError, match=failure) if failure else nullcontext():
-        _seed_after_raft_roll(cluster, session, "rows", original, 9, probes, batch)
+        route = _seed_after_raft_roll(
+            cluster,
+            session,
+            "rows",
+            original,
+            9,
+            probes,
+            batch,
+            restarted_voter=restarted,
+        )
+        assert route == (6, restarted or 6)
     if failure and case != "unknown":
         session.post.assert_not_called()
         if case in ("disagree", "replaced"):
@@ -28088,15 +28135,168 @@ def test_post_roll_batch_requires_complete_current_routes(monkeypatch, case):
         return
     expected = [(base, key) for base in cluster.data_urls for key in probes]
     assert local == expected * (1 if case == "unknown" else 2)
-    assert reads[-3:] == [("http://six", key) for key in probes]
-    if case == "handoff":
-        assert reads[:3] == [("http://five", key) for key in probes]
+    target = "http://four" if restarted else "http://six"
+    assert reads[-3:] == [(target, key) for key in probes]
+    if case.endswith("handoff"):
+        previous = target if restarted else "http://five"
+        assert reads[:3] == [(previous, key) for key in probes]
     session.post.assert_called_once()
-    assert session.post.call_args.args == ("http://six/tables/rows/batch",)
+    assert session.post.call_args.args == (f"{target}/tables/rows/batch",)
     assert session.post.call_args.kwargs["json"] == {
         "sync_level": "write",
         "inserts": batch,
     }
+
+
+def test_post_roll_metadata_workers_share_read_deadline(monkeypatch):
+    from types import SimpleNamespace
+
+    now = 10
+    calls = []
+
+    def fetch(index, *, request_timeout_s):
+        nonlocal now
+        calls.append((index, request_timeout_s))
+        now += min(2.5, request_timeout_s)
+        return SimpleNamespace(status_code=503)
+
+    # Run workers serially so each sees a different amount of time left.
+    cluster = SimpleNamespace(
+        metadata_admin_urls=["first", "second", "third"],
+        _metadata_probe_executor=SimpleNamespace(map=map),
+        metadata_snapshot_response=fetch,
+        table_ids={"rows": 12},
+        assert_processes_alive=lambda: None,
+    )
+    cluster.metadata_snapshots = ThreeByThreeBackupCluster.metadata_snapshots.__get__(
+        cluster
+    )
+    monkeypatch.setitem(globals(), "time", SimpleNamespace(monotonic=lambda: now))
+    assert (
+        ThreeByThreeBackupCluster.fully_replicated_topology(
+            cluster, "rows", physical_only=True, deadline=14
+        )
+        is None
+    )
+    assert calls == [(0, 3), (1, 1.5)]
+    assert cluster.last_metadata_snapshots == [None, None, None]
+
+
+@pytest.mark.parametrize("order", ["metadata-first", "data-first"])
+@pytest.mark.parametrize("forward", [False, True])
+def test_rolling_upgrade_gates_first_fully_upgraded_batch(monkeypatch, order, forward):
+    from unittest.mock import MagicMock, Mock
+
+    # Exercise the actual six-step orchestration without processes or disks.
+    class Volume(type(Path())):
+        def is_dir(self):
+            return self.name == "table-db"
+
+        def exists(self):
+            return self.is_dir()
+
+    groups = {7, 8, 9}
+    cluster = Mock(
+        data_node_ids=[4, 5, 6],
+        data_api_urls=["http://four", "http://five", "http://six"],
+        metadata_procs=[Mock() for _ in range(3)],
+        data_procs=[Mock() for _ in range(3)],
+    )
+    cluster.fully_replicated_topology.return_value = (12, groups)
+    cluster.last_metadata_snapshots = [
+        {
+            "ranges": [
+                {"table_id": 12, "group_id": 9, "start_key": "", "end_key": "4"},
+                {"table_id": 12, "group_id": 7, "start_key": "4", "end_key": "c"},
+                {"table_id": 12, "group_id": 8, "start_key": "c", "end_key": None},
+            ]
+        }
+    ]
+    cluster.metadata_stable_leader_id.return_value = 1
+    cluster.wait_for_group_leader.return_value = {"leader_store_id": 4}
+    cluster._data_volume.side_effect = lambda node: Volume(f"voter-{node}")
+    cluster.root.rglob.return_value = [
+        cluster._data_volume(node) / f"data-{node}-replicas/group-{group}/table-db"
+        for node in cluster.data_node_ids
+        for group in groups
+    ]
+    session = MagicMock()
+    session.__enter__.return_value = session
+    session.post.return_value.json.return_value = {
+        "code": "transaction_precommit_aborted"
+    }
+    table = Mock(status_code=200)
+    table.json.return_value = {"schema": {"version": 1}}
+    session.get.side_effect = lambda url, **_: (
+        table if url.endswith("/tables/rows") else Mock(status_code=404)
+    )
+    monkeypatch.setattr(requests, "Session", lambda: session)
+    monkeypatch.setitem(
+        globals(), "ThreeByThreeBackupCluster", lambda *a, **kw: cluster
+    )
+    for name in (
+        "_create_cluster_table_when_admitted",
+        "_assert_group_local_rows",
+        "_assert_indexed_relational_rows",
+        "_cold_restart_raft_roster",
+        "precommit_batch_retry_delay",
+    ):
+        monkeypatch.setitem(globals(), name, Mock())
+
+    stored = {}
+    guarded = []
+
+    def ordinary(_cluster, _session, _table, batch, *, api_url=None):
+        assert cluster.restart_crashed_node.call_count < 6
+        stored.update(batch)
+
+    def guarded_write(
+        _cluster,
+        _session,
+        _table,
+        original,
+        first,
+        probes,
+        batch,
+        *,
+        restarted_voter=None,
+    ):
+        assert cluster.restart_crashed_node.call_count == 6
+        assert original == (12, groups) and first == 9
+        suffix = "after" if len(guarded) == 2 else "progress"
+        assert probes == {p + suffix: stored[p + suffix] for p in ("0:", "8:", "z:")}
+        guarded.append((len(batch), restarted_voter))
+        stored.update(batch)
+        # Leadership has moved since the last ordinary routing sample.
+        return 5, restarted_voter or 5
+
+    monkeypatch.setitem(globals(), "_seed_cluster_docs_when_writable", ordinary)
+    monkeypatch.setitem(globals(), "_seed_after_raft_roll", guarded_write)
+    evidence = {}
+    with _rolled_plaintext_raft(
+        None,
+        "released",
+        "current",
+        "rows",
+        "relational",
+        order,
+        3,
+        through_restarted_voter=forward,
+        roll_evidence=evidence,
+    ):
+        pass
+    restarted = 4 if order == "metadata-first" and forward else None
+    assert guarded == [(6, restarted), (3, None), (3, None)]
+    assert evidence["steps"][-1] == {
+        "voter": 4 if order == "metadata-first" else 1,
+        "leader": 5,
+        "ingress": restarted or 5,
+        "batches": 1,
+        "rejected": 0,
+    }
+    assert [step["batches"] for step in evidence["steps"]] == (
+        [1, 1, 1, 3, 3, 1] if order == "metadata-first" else [3, 3, 3, 3, 3, 1]
+    )
 
 
 @contextmanager
@@ -28243,10 +28443,24 @@ def _rolled_plaintext_raft(
                     role = "metadata" if metadata else "data"
                     step = f"{role}-{index}"
                     changes = rows(step, "progress")
+                    if metadata:
+                        upgraded_metadata.add(index)
+                    else:
+                        upgraded_data.add(index)
+                    fully_upgraded = len(upgraded_data) == len(
+                        cluster.data_procs
+                    ) and len(upgraded_metadata) == len(cluster.metadata_procs)
+                    # Keep the deliberate forwarding case even if a different
+                    # data voter takes leadership during the read barrier.
+                    restarted_voter = (
+                        cluster.data_node_ids[index]
+                        if not metadata and through_restarted_voter
+                        else None
+                    )
                     # A stale projection can be readable before the new term
                     # has a quorum. Require a read-index barrier before using
                     # the reported route for a non-replayable mutation.
-                    if not metadata:
+                    if not metadata and not fully_upgraded:
                         _assert_group_local_rows(
                             cluster,
                             original,
@@ -28254,16 +28468,11 @@ def _rolled_plaintext_raft(
                             voters=[index],
                             consistency="read_index",
                         )
-                    active = cluster.wait_for_group_leader(group)["leader_store_id"]
-                    # Writing only through the incumbent can hide a newer
-                    # gateway sending an unreadable batch to a released leader.
-                    target = cluster.data_node_ids.index(int(active))
-                    if not metadata and through_restarted_voter:
-                        target = index
-                    if metadata:
-                        upgraded_metadata.add(index)
-                    else:
-                        upgraded_data.add(index)
+                    if not fully_upgraded:
+                        active = int(
+                            cluster.wait_for_group_leader(group)["leader_store_id"]
+                        )
+                        ingress = active if restarted_voter is None else restarted_voter
                     # An upgraded coordinator needs both the participant
                     # fence and decision admission from current metadata.
                     # An all-released metadata roster cannot authorize the
@@ -28295,31 +28504,49 @@ def _rolled_plaintext_raft(
                             )
                             assert response.status_code == 404, response.status_code
                         check_rows()
-                    # A metadata election can move admission between old
-                    # and new leaders. Keep the denied request intact and
-                    # use independent per-shard writes until both sets roll.
-                    if (
-                        shard_count > 1
-                        and upgraded_data
-                        and (
-                            mixed_data
-                            or len(upgraded_metadata) < len(cluster.metadata_procs)
-                        )
-                    ):
-                        batches = [
-                            {k: v for k, v in changes.items() if k.startswith(prefix)}
-                            for prefix in prefixes
-                        ]
-                    else:
-                        batches = [changes]
-                    for batch in batches:
-                        _seed_cluster_docs_when_writable(
+                    if fully_upgraded:
+                        # The last restart itself submits the first atomic
+                        # batch on an all-current roster. Prove the previous
+                        # step's progress before replacing it on every shard.
+                        progress = {
+                            p + "progress": retained[p + "progress"] for p in prefixes
+                        }
+                        active, ingress = _seed_after_raft_roll(
                             cluster,
                             session,
                             table,
-                            batch,
-                            api_url=cluster.data_api_urls[target],
+                            original,
+                            group,
+                            progress,
+                            changes,
+                            restarted_voter=restarted_voter,
                         )
+                        batch_count = 1
+                    else:
+                        target = cluster.data_node_ids.index(ingress)
+                        # A metadata election can move admission between old
+                        # and new leaders. Once data starts upgrading, keep
+                        # writes independent until both sets have rolled.
+                        if shard_count > 1 and upgraded_data:
+                            batches = [
+                                {
+                                    k: v
+                                    for k, v in changes.items()
+                                    if k.startswith(prefix)
+                                }
+                                for prefix in prefixes
+                            ]
+                        else:
+                            batches = [changes]
+                        for batch in batches:
+                            _seed_cluster_docs_when_writable(
+                                cluster,
+                                session,
+                                table,
+                                batch,
+                                api_url=cluster.data_api_urls[target],
+                            )
+                        batch_count = len(batches)
                     retained.update(changes)
                     # A later roll must not mask a partial commit. Check every
                     # voter again after the per-shard writes have applied.
@@ -28330,10 +28557,10 @@ def _rolled_plaintext_raft(
                             voter=index + 1
                             if metadata
                             else cluster.data_node_ids[index],
-                            leader=int(active),
-                            ingress=cluster.data_node_ids[target],
+                            leader=active,
+                            ingress=ingress,
                             rejected=len(denied),
-                            batches=len(batches),
+                            batches=batch_count,
                         )
                     )
                     if observe_step is not None:

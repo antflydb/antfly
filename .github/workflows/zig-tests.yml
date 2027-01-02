@@ -1049,6 +1049,7 @@ jobs:
           checks=(
             # Physical index files, split, merge and voter rejoin
             test_encrypted_indexes.py
+            test_encrypted_volumes.py
             test_encrypted_mixed_split.py::test_split_rankings_share_one_deadline_across_independent_voter_sessions
             test_encrypted_mixed_split.py::test_split_posting_diagnostics
             test_encrypted_mixed_split.py::test_split_topology_progress_keeps_only_current_owner_signals
@@ -1086,6 +1087,8 @@ jobs:
             test_backup_restore.py::test_setup_batch_does_not_retry_ambiguous_outcomes
             test_backup_restore.py::test_setup_batch_observes_unknown_outcomes_without_replaying
             test_backup_restore.py::test_post_roll_batch_requires_complete_current_routes
+            test_backup_restore.py::test_post_roll_metadata_workers_share_read_deadline
+            test_backup_restore.py::test_rolling_upgrade_gates_first_fully_upgraded_batch
             test_backup_restore.py::test_setup_batch_uncertain_outcome_requires_one_complete_pass
             test_backup_restore.py::test_setup_graph_batch_requires_acknowledgement
             test_backup_restore.py::test_split_graph_waits_for_both_fresh_groups_before_live_writes
