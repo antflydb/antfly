@@ -103,6 +103,26 @@ passed on encrypted APFS with independent remounts (`2057f6756b64`).
 The offline architecture run passed 16,526 tests (`5b390e468094`).
 These results predate the new task and transport checks.
 
+### Paired backup recovery measurements
+
+Two 24-document APFS drills with stripped Debug CLI `a78022f51d89`
+checked AFE and AFB on each backend. Each restore completed 72 replica
+reads and verified 42 protected stores after restart, including nine
+journals. QuePaxa exercised one owner refusal per archive. The replay
+checker matched the staged manifest within each pair. All four cold
+intervals contained at least four observations with six live servers.
+
+| Backend | Report SHA-256 prefix | Offline replay SHA-256 prefix |
+| --- | --- | --- |
+| Raft | `057ad5daf925` | `1f098bb88b27` |
+| QuePaxa | `6b88656f59b5` | `e57d9ab6c9ee` |
+
+The [benchmark and reviewer](../../zig/BACKUPS.md) passed 178 checks on
+each of Python 3.12.11 and 3.14.11. The live runs preceded the additional
+producer check for the same manifest across trials. The final reviewer
+accepted both reports. Use stripped ReleaseFast runs for performance
+comparisons. A 250 ms RSS sampler can miss shorter peaks.
+
 ### SQL regressions before #2105
 
 The stripped Debug CLI `a78022f51d89` and library `10ef6a3863be` matched

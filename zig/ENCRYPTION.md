@@ -1786,6 +1786,11 @@ mismatch. The rerun used AFE first and retained the same assertion
 deadline. The cause of the earlier failure remains unresolved.
 [Cluster benchmark](../scripts/bench/cluster_portable_backup.py)
 
+Current reports separate restore RSS from cold data-voter restart RSS.
+Use the [offline checker](../scripts/bench/verify_cluster_portable_backup.py)
+with the recorded workload, CLI and report digests as described in the
+[backup guide](BACKUPS.md). The table above predates cold RSS sampling.
+
 Stripped macOS arm64 CLI `d931fb94bf77` inspected fresh and migrated
 encrypted standalone Lite databases with the scratch path set to a regular
 file. The inventory included documents and SQL rows. Tables with
