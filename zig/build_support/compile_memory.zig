@@ -56,10 +56,10 @@ pub const StrippedRemote = enum {
     const MB = 1_000_000;
     const GB = 1_000_000_000;
     const measurements = [_]Measurement{
-        // API Fast and restore from the f468048e69 / 3a5df98bd5 comparison.
+        // API and operation peaks through the bdbd142d48 comparison.
         // Linux Fast storage kernel and serverless from jobs in 53072200036.
         // Use the larger of sampled RSS and the single-job process high water mark.
-        .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 25_219_956_736, .linux_fast = 11_289_653_248 },
+        .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 25_219_956_736, .linux_fast = 11_290_796_032 },
         // Short-lived operation owners use the next MB above Zig's MaxRSS.
         .{ .name = "antfly-restore-coordinator", .darwin_debug = 100 * MB, .linux_debug = 125 * MB, .darwin_fast = 111 * MB, .linux_fast = 134 * MB },
         .{ .name = "antfly-backup-coordinator", .darwin_debug = 102 * MB, .linux_debug = 124 * MB, .darwin_fast = 109 * MB, .linux_fast = 132 * MB },

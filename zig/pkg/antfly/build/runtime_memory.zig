@@ -448,7 +448,9 @@ pub fn testCompileMaxRss(name: []const u8, host: std.Target, target: std.Target,
             // bytes on Zig 0.17/macOS arm64; +10%, rounded to 128 MiB.
             .{ .name = "api-derived-coverage-tests", .mib = 19_328 },
             .{ .name = test_owner_names.root_unit, .mib = 18_816 },
-            .{ .name = test_owner_names.api_storage_authority, .mib = 12_672 },
+            // Stripped backup and storage authority tests peaked at
+            // 14,983,462,912 bytes. Use the operation owners' 20% margin.
+            .{ .name = test_owner_names.api_storage_authority, .mib = 17_152 },
             // Native SDK 26.6.2 cold contracts reached 19,145,900,032 bytes
             // locally and 18,984,730,624 bytes in the consumer. Reserve the
             // larger peak plus 10%, rounded up to 128 MiB. Qualified local
@@ -1103,16 +1105,16 @@ test "expanded Darwin Debug claims cover complete peaks with bounded headroom" {
     const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
     const gib = 1024 * 1024 * 1024;
     const quantum = 128 * 1024 * 1024;
-    for ([_]struct { name: []const u8, peak: usize }{
+    for ([_]struct { name: []const u8, peak: usize, margin_percent: usize = 10 }{
         .{ .name = test_owner_names.root_unit, .peak = 17_932_107_776 },
-        .{ .name = test_owner_names.api_storage_authority, .peak = 12_037_652_480 },
+        .{ .name = test_owner_names.api_storage_authority, .peak = 14_983_462_912, .margin_percent = 20 },
         .{ .name = test_owner_names.capi_contract, .peak = 19_145_900_032 },
         .{ .name = "api-docid-tests", .peak = 20_845_002_752 },
         .{ .name = "data-runtime-tests", .peak = 14_813_134_848 },
         .{ .name = "data-runtime-implementation-tests", .peak = 20_858_257_408 },
     }) |sample| {
         const claim = testCompileMaxRss(sample.name, macos, macos, .debug, 0);
-        const required = sample.peak + (sample.peak + 9) / 10;
+        const required = sample.peak + @divCeil(sample.peak * sample.margin_percent, 100);
         try std.testing.expect(claim >= required and claim < required + quantum);
         try std.testing.expectEqual(@as(usize, 0), claim % quantum);
         try std.testing.expectEqual(24 * gib, testCompileMaxRss(sample.name, macos, macos, .debug, 24 * gib));

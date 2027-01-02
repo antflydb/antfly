@@ -536,10 +536,12 @@ measurement leaves the existing reservation in place.
 | --- | ---: | ---: | ---: | ---: |
 | API kernel | 13.29 | 16.76 | 28.19 | 12.62 |
 | Staged restore coordinator | 0.11 | 0.14 | 0.12 | 0.15 |
-| Storage adapter | 11.59 | 14.53 | 26.63 | 12.56 |
+| Backup coordinator | 0.11 | 0.14 | 0.12 | 0.15 |
+| Query coordinator | 0.11 | 0.14 | 0.12 | 0.15 |
+| Storage adapter | 12.57 | 14.53 | 26.63 | 12.56 |
 | Storage engine | 12.29 | 14.53 | 25.01 | 8.94 |
-| Distributed | 9.21 | 11.18 | 17.99 | — |
-| Serverless | 5.29 | 6.71 | 8.63 | 5.06 |
+| Distributed | 9.79 | 11.18 | 21.70 | 9.95 |
+| Serverless | 5.34 | 6.71 | 8.63 | 5.06 |
 | CLI | 2.73 | 3.35 | 4.00 | — |
 | Local query | 0.19 | 0.21 | 0.16 | — |
 | Enrichment | 1.48 | 2.24 | 1.63 | 0.79 |
@@ -553,9 +555,17 @@ measurement leaves the existing reservation in place.
 | Native compiler runtime | 0.26 | — | 0.26 | — |
 | Zig executable link | — | 4.47 | 2.09 | — |
 
-A cold stripped Debug repeat of `runtime-unit-serverless` on Apple Silicon
-at `9d54228e16` sampled 4,730,421,248 bytes with local inference disabled.
-The table uses this higher peak across the two candidate runs.
+The [operation unit measurements](../docs/design/compilation/operation-boundaries.md#stripped-operation-unit-builds)
+raised the Apple Silicon Debug peaks for serverless, distributed and
+storage adapter compilers. They also supplied the Linux ReleaseFast
+distributed peak and raised the Linux ReleaseFast API peak to
+11,290,796,032 bytes. The Darwin ReleaseFast distributed compile at
+`bdbd142d48` reported a peak of 19,395,936,256 bytes against its former
+19,318,486,016-byte reservation. The control at `7755b76494` also
+exceeded this limit, peaking at 19,417,579,520 bytes. The table uses
+the larger exact peak from Zig with 20% headroom. Higher historical
+measurements remain in effect. All three coordinators use the same
+rounding policy as staged restore below.
 
 The [Linux Debug job](https://github.com/antflydb/antfly/actions/runs/52357493112/job/161941604148)
 used the baseline GNU target and included local inference. We use its
@@ -2459,9 +2469,14 @@ The expanded CAPI consumer also exceeded its 14 GiB reservation in observed
 physical footprint: 15,545,119,176 bytes during completed model qualification.
 Its native Darwin Debug floor is 16 GiB, applying the same 10% / 128 MiB rule
 to that kernel high-water observation. Other profiles retain their authored
-reservations. The consumer and API storage-authority claims sum to 28.375 GiB
-and still fit the unchanged 28.8 GiB aggregate budget. The independently
-qualified CAPI physical partition retains its larger 17 GiB floor.
+reservations. The independently qualified CAPI physical partition
+retains its larger 17 GiB floor.
+
+The native Apple Silicon Debug storage-authority test reached
+14,983,462,912 bytes during the stripped backup checks. Its updated
+17,152 MiB floor includes the operation owners' 20% margin, rounded
+up to the test scheduler's 128 MiB unit. This test and the CAPI
+consumer now run separately under a 28.8 GiB aggregate budget.
 
 ### ARM64 Linux release API admission after document jobs
 

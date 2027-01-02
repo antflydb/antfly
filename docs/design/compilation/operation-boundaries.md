@@ -397,13 +397,23 @@ growth, hits and misses across three types.
 
 ## Backup and ranked reads
 
-The API and storage adapter use one query coordinator archive per target
-and profile. The API also uses separate backup and restore archives.
+The API, storage adapter and distributed runtime use one query coordinator
+archive per target and profile. The API also uses separate backup and
+restore archives.
 Each contract has concrete C-compatible data and hidden versioned
 functions. Calls are synchronous. A callback may borrow the adapter,
 its request and the owner’s allocator only for that operation. The
 adapter keeps the original Zig error and owns any partial response.
-Neither server coordinator introduces a dependency into the Lite link.
+Lite links independently of all three server coordinators.
+
+The distributed runtime previously imported the HTTP implementation
+through its bootstrap types and an import for table write tests. Both
+paths brought the restore driver into its compiler inputs. The distributed
+root now selects `api/server_contract.zig` for shared configuration and
+callbacks. The API re-exports those types under the existing names.
+Test roots that construct a server still select the concrete HTTP handler.
+The cache check exercises the production distributed archive alongside
+the API so a new dependency on either implementation will fail the check.
 
 * Both table and cluster backup enter the same workflow after admission.
   The coordinator orders preparation slices, waits, snapshots and aggregate
@@ -511,18 +521,18 @@ new reader. Segment construction and remote artifact fetches are excluded.
 
 ### Backup and read adapter measurements
 
-Darwin arm64, stripped Debug, 101 alternating pairs after warmup against
-`7755b76494`. The same temporary instrumentation counted successful
-allocations and requested bytes through the fixture allocator, excluding
+Darwin arm64, stripped Debug, 501 alternating pairs after warmup against
+`7755b76494` with the compiler idle. The same temporary instrumentation counted
+successful allocations and requested bytes through the fixture allocator, excluding
 resize and remap. Each latency is a median in µs. Intervals are 95% sign
 intervals for the paired change. Rates are operations/s at median latency.
 
 | Adapter fixture | Latency | Paired change | Rate | Calls | Bytes |
 |---|---:|---:|---:|---:|---:|
-| Single-group provisioned query | 29.74 → 29.26 | −0.61 [−0.72, −0.33] | 33,627 → 34,179 | 12 → 11 | 2,182 → 1,966 |
-| Authorized count, two pinned readers | 489 → 481 | −10 [−14, −5] | 2,045 → 2,079 | 47 → 47 | 171,874 → 171,874 |
-| Zero-window count after replacement | 273 → 273 | +2 [−1, 4] | 3,663 → 3,663 | 42 → 42 | 242,907 → 242,907 |
-| Single-table cluster backup | 10,425 → 10,419 | −28 [−128, 62] | 95.9 → 96.0 | 198 → 194 | 150,282 → 150,182 |
+| Single-group provisioned query | 26.84 → 26.49 | −0.39 [−0.51, −0.29] | 37,253 → 37,753 | 12 → 11 | 2,182 → 1,966 |
+| Authorized count, two pinned readers | 442 → 437 | −4 [−7, −3] | 2,262 → 2,288 | 47 → 46 | 171,874 → 171,842 |
+| Zero-window count after replacement | 240 → 240 | +1 [−1, 2] | 4,167 → 4,167 | 42 → 41 | 242,907 → 242,875 |
+| Single-table cluster backup | 9,467 → 9,420 | −78 [−144, −29] | 105.6 → 106.2 | 198 → 191 | 150,282 → 150,109 |
 
 The single-group test runs 256 requests per sample against a controlled
 local provider. The two-owner test uses real local DBs, a wire round
@@ -531,12 +541,155 @@ remain 24 and 23 on the respective cuts. The backup test times the
 successful HTTP request after a simulated metadata timeout and verifies
 the committed manifest. These tests isolate adapters without network
 latency. The linked instrumented Debug test fell from 245,171,336 to
-245,040,088 bytes.
+245,023,784 bytes.
 
 The original single-group trial cost 0.27 µs more per call over 101
 pairs. Borrowing the untimed request did not help. The retained change
 moves the owned routes into the span after the last budget check and
 indexes each catalog key in one lookup. It preserves the original
-owner on timeout or allocation failure. A single-table backup now
-uses one stack entry for its synchronous manifest input. This removed
-a 28-byte increase in requested heap space in the first trial.
+owner on timeout or allocation failure.
+
+After splitting the bootstrap types, the zero-window case cost 4 µs
+more per call in 501 pairs. Putting all the small arrays on the stack
+increased requested bytes by 5,896 in that case. The final implementation
+writes identities directly into the result receipts and transfers them
+only after authorization, merge and deadline checks. The backup fixture
+was 152–192 µs slower while compiling in two earlier trials and 110 µs
+faster with the compiler idle. The retained adapter borrows the table
+selection for the duration of the operation and keeps the single-table
+status, attempt and manifest input on the stack. Generalizing the arena
+to hold every temporary ID increased requested bytes, so the journal IDs
+keep their own allocation and cleanup.
+
+### Stripped operation unit builds
+
+Use the tree at `bdbd142d48` to reproduce the comparison before integrating
+main. The profiler checks for changes to non-Zig inputs and rejects a mixed
+control. These probes compare the first staged restore split at `7755b76494`
+with the backup, query and ranking changes. The API, storage adapter
+and distributed measurements include the final receipt change at
+`bdbd142d48`. The unchanged serverless implementation was measured
+separately at `01bf54153f` on Darwin and `a942425584` on Linux.
+
+Run one consumer at a time from `zig/` and put each report in a separate
+directory so its phase logs are preserved. For example, run
+
+```sh
+python3 tools/measure_restore_units.py \
+  --baseline 7755b764949178f6741ca6ee8fd10ccc9200955e \
+  --unit runtime-unit-distributed --optimize debug \
+  --report .zig-cache/profile/distributed/debug.json
+```
+
+Repeat for `runtime-unit-api_kernel`, `runtime-unit-storage-adapter` and
+`runtime-unit-serverless`, using `--optimize fast` for ReleaseFast.
+The Linux workflow uses `--linux-baseline` on x86_64 GNU Linux. Darwin
+uses native arm64. Each cold command used the pinned Zig 0.17.0,
+a fresh local cache, the shared toolchain cache, one job, `-Dstrip=true`,
+and disabled local inference, Metal, CUDA and system BLAS. Time reports
+were off. The `--candidate-only` option reuses a previously measured
+control. All compared flag lists match.
+
+Each row shows control → candidate. Times include graph setup. CPU is
+summed child CPU in seconds. Process and tree show peak RSS in GiB for
+the largest process and the build tree at one instant. Code and archive
+columns count bytes for the named consumer plus its operation archives.
+The API includes staged restore on both sides. Its candidate adds backup
+and query. The storage and distributed candidates also include query.
+
+| Unit | Wall s | CPU s | Process | Tree | Code bytes | Archive bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Darwin Debug API | 119.15 → 119.49 | 127.70 → 128.76 | 10.10 → 7.90 | 10.18 → 7.98 | 135,907,656 → 135,765,584 | 245,097,064 → 244,923,472 |
+| Darwin Debug Storage | 121.25 → 121.13 | 129.86 → 129.39 | 10.48 → 9.52 | 10.55 → 9.53 | 138,283,044 → 138,279,252 | 246,453,464 → 246,458,368 |
+| Darwin Debug Distributed | 103.64 → 113.16 | 111.23 → 120.34 | 8.16 → 8.14 | 8.24 → 8.21 | 101,632,388 → 101,630,396 | 197,362,048 → 197,367,384 |
+| Darwin Debug Serverless | 66.81 → 66.64 | 74.24 → 74.09 | 4.45 → 4.44 | 4.52 → 4.52 | 40,676,960 → 40,653,684 | 73,250,352 → 73,208,064 |
+| Darwin ReleaseFast API | 992.12 → 1,039.55 | 999.61 → 1,048.85 | 19.65 → 23.45 | 19.72 → 23.53 | 77,056,272 → 77,017,856 | 116,277,152 → 116,238,592 |
+| Darwin ReleaseFast Storage | 964.92 → 1,019.39 | 972.87 → 1,020.64 | 17.78 → 18.83 | 17.79 → 18.83 | 73,437,248 → 73,433,712 | 111,176,256 → 111,175,064 |
+| Darwin ReleaseFast Distributed | 721.05 → 690.49 | 729.35 → 699.47 | 18.08 → 18.04 | 18.16 → 18.12 | 56,977,444 → 56,976,088 | 93,984,696 → 93,986,056 |
+| Darwin ReleaseFast Serverless | 319.44 → 310.60 | 319.12 → 317.24 | 4.57 → 5.31 | 4.65 → 5.31 | 19,839,840 → 19,835,532 | 30,125,960 → 30,121,544 |
+| Linux Debug API | 489.33 → 492.65 | 503.48 → 504.27 | 9.12 → 9.12 | 9.19 → 9.19 | 153,708,642 → 153,549,623 | 223,574,586 → 223,413,176 |
+| Linux Debug Storage | 431.87 → 417.01 | 467.02 → 432.25 | 9.79 → 9.78 | 9.87 → 9.86 | 155,172,662 → 155,164,068 | 310,772,706 → 310,773,412 |
+| Linux Debug Distributed | 386.30 → 347.24 | 409.33 → 364.48 | 7.29 → 7.25 | 7.36 → 7.33 | 112,262,147 → 112,256,583 | 179,071,802 → 179,073,004 |
+| Linux Debug Serverless | 204.04 → 184.96 | 223.67 → 205.51 | 4.03 → 4.03 | 4.10 → 4.10 | 46,649,565 → 46,622,605 | 67,427,324 → 67,395,196 |
+| Linux ReleaseFast API | 3,808.30 → 3,702.57 | 3,822.05 → 3,715.10 | 10.52 → 10.49 | 10.59 → 10.56 | 91,234,916 → 91,192,623 | 127,117,842 → 127,077,768 |
+| Linux ReleaseFast Storage | 3,383.07 → 3,296.10 | 3,403.27 → 3,312.32 | 10.42 → 10.42 | 10.50 → 10.49 | 86,438,856 → 86,434,088 | 144,746,082 → 144,743,916 |
+| Linux ReleaseFast Distributed | 2,631.10 → 2,751.51 | 2,647.64 → 2,648.82 | 8.29 → 8.23 | 8.36 → 8.30 | 65,361,520 → 65,357,944 | 99,681,090 → 99,680,172 |
+| Linux ReleaseFast Serverless | 1,103.74 → 1,062.61 | 1,123.96 → 1,083.80 | 4.20 → 4.19 | 4.27 → 4.27 | 23,400,032 → 23,395,904 | 33,115,060 → 33,110,828 |
+
+Counting the shared query archive once across all four consumers gives
+the following reductions. The small increases in the individual Debug
+storage and distributed archives include their copy of the new dependency
+in the table above. These are pre-link totals. They do not predict an
+equivalent change in executable size.
+
+| Profile | Fewer code bytes | Fewer archive bytes |
+|---|---:|---:|
+| Darwin Debug | 175,244 | 217,480 |
+| Linux Debug | 202,673 | 201,474 |
+| Darwin ReleaseFast | 49,032 | 46,568 |
+| Linux ReleaseFast | 55,933 | 51,058 |
+
+The material benefit is the reduction in work after an edit. Cold
+compilation and memory varied. Darwin ReleaseFast storage and API took
+5.6% and 4.8% longer. The first Darwin API candidate took 1,426.51 s
+wall versus 1,066.37 s CPU. The table uses a serial repeat in reverse
+order for that unit and distributed. The first Darwin Debug control
+sampled 7.01 GiB for API and 8.09 GiB for storage, below the later
+controls shown here. The scheduler retains larger measured peaks across
+trials and earlier revisions, with 20% headroom.
+
+Cross-run comparisons on Linux gave misleading estimates of cold time.
+Separate ReleaseFast runs took 3,039 → 4,158 s for API and
+2,850 → 3,576 s for storage. The table uses same-job comparisons for
+[API Debug](https://github.com/antflydb/antfly/actions/runs/53198360113),
+[API ReleaseFast](https://github.com/antflydb/antfly/actions/runs/53205135882)
+and [storage ReleaseFast](https://github.com/antflydb/antfly/actions/runs/53205138508).
+Both ReleaseFast commands were about 3% faster on the paired runners.
+The remaining Linux controls come from the
+[Debug profiles](https://github.com/antflydb/antfly/actions/runs/53176036342),
+[serverless ReleaseFast](https://github.com/antflydb/antfly/actions/runs/53176033054)
+and distributed [Debug](https://github.com/antflydb/antfly/actions/runs/53186900767)
+and [ReleaseFast](https://github.com/antflydb/antfly/actions/runs/53186895881)
+runs. The final [storage Debug](https://github.com/antflydb/antfly/actions/runs/53196053334),
+[distributed Debug](https://github.com/antflydb/antfly/actions/runs/53196055945)
+and [distributed ReleaseFast](https://github.com/antflydb/antfly/actions/runs/53196048016)
+profiles reused the recorded controls.
+
+### Operation rebuild checks
+
+In a separate stripped Debug run at `62245e3fce` the cache probe checked
+the compiler status of 14 units and tracked the embedded link separately.
+Both Darwin and [Linux](https://github.com/antflydb/antfly/actions/runs/53186905919)
+passed all nine phases. A repeat on Darwin after merging main at
+`4411ba98da` confirmed the same rebuild and link decisions. Each row
+reports wall seconds for the entire command, including test runs. The warm run gives the cost when every
+compiler hits its cache.
+
+| Edit | Recompiled | Embedded link | Darwin | Linux |
+|---|---|---|---:|---:|
+| Initial | All 14 | Linked | 407.12 | 1,699.06 |
+| Warm | None | Cached | 34.86 | 12.09 |
+| HTTP | API | Cached | 101.61 | 378.24 |
+| Raft | Distributed and Raft test | Cached | 83.27 | 296.61 |
+| Private backup | Backup coordinator | Cached | 34.81 | 11.72 |
+| Private query | Query coordinator | Cached | 33.63 | 11.39 |
+| Private restore | Restore coordinator | Cached | 34.83 | 11.23 |
+| Restore plan | API | Cached | 112.31 | 379.24 |
+| Lite staging | Storage adapter and embedded engine | Linked | 180.64 | 682.90 |
+
+The single-consumer probes also timed an edit in each original Debug
+caller and an edit in the corresponding private implementation. The
+API control touched the HTTP handler and the other controls touched
+`table_reads.zig`. The test mutates a comment in a private copy of each
+file and checks the actual Zig compiler summaries. The consumer stayed
+cached on every private edit in both Debug and ReleaseFast.
+
+| Debug caller and change | Darwin wall s | Linux wall s |
+|---|---:|---:|
+| API, backup | 102.94 → 22.46 | 417.81 → 0.51 |
+| API, query | 102.94 → 22.63 | 417.81 → 0.51 |
+| Storage adapter, query | 101.78 → 22.61 | 382.12 → 0.51 |
+| Distributed, query | 81.25 → 23.65 | 357.43 → 0.51 |
+
+These times cover rebuilding archives. The server executable was never
+built or linked for these comparisons.
