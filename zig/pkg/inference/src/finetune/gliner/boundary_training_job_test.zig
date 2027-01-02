@@ -271,7 +271,6 @@ fn timedJob(source_path: []const u8, execution: Execution, mode: @import("bounda
         .expected_source = expected,
         .execution = execution,
         .run = .{ .mode = mode, .epochs = epochs, .batch_size = 1, .accumulation = 2, .scheduler = .constant, .seed = 42, .shuffle = false, .warmup_steps = 0 },
-        .source_limits = .{ .max_auxiliary_bytes = 128 * mib },
         .dataset_limits = .{ .max_file_bytes = mib, .max_host_bytes = 32 * mib },
         .timeout_seconds = 1800,
     };

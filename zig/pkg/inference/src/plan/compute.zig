@@ -3894,7 +3894,7 @@ fn translateOperand(self: *PlanCompute, comptime T: type, value: T) !T {
     switch (comptime paramKind(T)) {
         .tensor => {
             const handle = try self.operandHandle(value);
-            return handle.inner orelse if (self.inChain(handle)) chain_value else error.PlanValueUnavailable;
+            return handle.inner orelse if (self.inChain(handle)) chain_value else unavailable(self, handle);
         },
         .opt_tensor => return if (value) |tensor| (try self.operandHandle(tensor)).inner orelse return error.PlanValueUnavailable else null,
         .tensors => {
@@ -3931,6 +3931,13 @@ fn translateOperand(self: *PlanCompute, comptime T: type, value: T) !T {
         .control => return value orelse self.inner.execution_control,
         else => return value,
     }
+}
+
+/// An operand whose tensor does not exist: named, with its state, since
+/// the caller only sees the error.
+fn unavailable(self: *const PlanCompute, handle: *const Handle) error{PlanValueUnavailable} {
+    std.log.warn("plan: value unavailable in {s}: id={d} local={d} pending={} freed={} uses={d} external={} forward={d}", .{ runningOpName(), handle.id, self.localId(handle), handle.pending, handle.freed, handle.pending_uses, handle.external, self.stats.forwards });
+    return error.PlanValueUnavailable;
 }
 
 fn countOperand(comptime T: type, value: T) usize {
@@ -4563,6 +4570,8 @@ fn Wrapper(comptime op: Op) type {
                 return zero();
             };
             defer _ = self.scratch.reset(.retain_capacity);
+            running_op = op;
+            defer running_op = null;
             var host_start = if (self.options.profile) monotonicNs() else 0;
             defer if (self.options.profile) {
                 self.stats.eager_ns += monotonicNs() -| host_start;
