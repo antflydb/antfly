@@ -23,6 +23,7 @@ const payload = @import("artifact_payload.zig");
 const native = @import("vector_block_store.zig");
 const source_control = @import("source_vector_control.zig");
 const SourceControl = source_control.Buffer;
+const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const lsm = @import("lsm_backend/mod.zig");
 const codec = @import("db/enrichment/artifact_codec.zig");
 const erased = @import("backend_erased.zig");
@@ -1506,6 +1507,7 @@ pub const Store = struct {
         checkpoint_receipts: bool = false,
         inventory_read_only: bool = true,
         managed_checkpoint: bool = false,
+        cancellation: CancellationToken = .none,
         pub fn fromEnvironment() OpenPolicy {
             return .{ .checkpoint_receipts = experimentEnabled("ANTFLY_SOURCE_VECTOR_GC_RECEIPTS") };
         }
@@ -1568,25 +1570,29 @@ pub const Store = struct {
         const profile_open = @import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE");
         const start = if (profile_open) time.monotonicNs() else 0;
         const opened = blk: {
-            var current = try native.Store.openReaders(alloc, storage, root, binding, false, null);
+            var current = try native.Store.openReadersCancellable(alloc, storage, root, binding, false, null, policy.cancellation);
             if (current.store.manifest != null) break :blk current;
             defer current.deinit();
+            try policy.cancellation.check();
             try current.store.publishEmptyBase(1, 0, .{ .shard_count = if (sizing.target_bytes == 0) 128 else sizing.min_shards, .encoding = encoding });
-            break :blk try native.Store.openReaders(alloc, storage, root, binding, false, null);
+            break :blk try native.Store.openReadersCancellable(alloc, storage, root, binding, false, null, policy.cancellation);
         };
         var result: Store = .{ .alloc = alloc, .opened = opened, .read_only = false, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts, .ann_owner = if (policy.protection.directory) |parent| parent.* else null };
         errdefer result.deinit();
         const blocks_end = if (profile_open) time.monotonicNs() else 0;
         if (restart_trace) |*trace| trace.mark("source_blocks");
+        try policy.cancellation.check();
         const has_receipt = try result.loadCheckpointReceipt();
-        if (!has_receipt and !experimentEnabled("ANTFLY_SOURCE_VECTOR_INCREMENTAL_INVENTORY")) try result.inventoryRetainedPayloads();
+        if (!has_receipt and !experimentEnabled("ANTFLY_SOURCE_VECTOR_INCREMENTAL_INVENTORY")) try result.inventoryRetainedPayloadsCancellable(policy.cancellation);
         result.background_checkpoint = @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_SOURCE_VECTOR_BACKGROUND_CHECKPOINT", policy.managed_checkpoint);
         const inventory_end = if (profile_open) time.monotonicNs() else 0;
         if (restart_trace) |*trace| trace.mark("source_inventory");
         // This is the table's writable startup owner, before any builder can
         // reserve a generation. A clean liveness receipt must not hide files
         // left by a crash during an unpublished incremental copy.
+        try policy.cancellation.check();
         _ = try result.opened.store.reclaimStartupFiles(.source);
+        try policy.cancellation.check();
         const reclaim_end = if (profile_open) time.monotonicNs() else 0;
         if (restart_trace) |*trace| trace.mark("source_reclaim");
         try result.configureLocationCache();
@@ -1614,16 +1620,24 @@ pub const Store = struct {
     const InventoryTotals = struct { count: u64, bytes: u64 };
 
     fn inventoryRetainedPayloads(self: *Store) !void {
-        const totals = try self.physicalInventory(&self.opened);
+        return self.inventoryRetainedPayloadsCancellable(.none);
+    }
+
+    fn inventoryRetainedPayloadsCancellable(self: *Store, cancellation: CancellationToken) !void {
+        const totals = try self.physicalInventoryCancellable(&self.opened, cancellation);
         self.stats.retained_payloads = totals.count;
         self.stats.retained_payload_bytes = totals.bytes;
     }
 
     fn physicalInventory(self: *Store, opened: *const native.Opened) !InventoryTotals {
+        return self.physicalInventoryCancellable(opened, .none);
+    }
+
+    fn physicalInventoryCancellable(self: *Store, opened: *const native.Opened, cancellation: CancellationToken) !InventoryTotals {
         const started = time.monotonicNs();
         defer self.stats.inventory_update_ns += time.monotonicNs() -| started;
         self.stats.inventory_updates += 1;
-        return InventoryMerge.count(self.alloc, opened, &self.stats.inventory_rows_scanned);
+        return InventoryMerge.countCancellable(self.alloc, opened, &self.stats.inventory_rows_scanned, cancellation);
     }
 
     // Immutable blocks, the replay index and the persistent WAL tree are all
@@ -1659,15 +1673,21 @@ pub const Store = struct {
         heads: std.PriorityQueue(Head, void, Head.order) = .empty,
         parents: std.ArrayList(*Wal.Node) = .empty,
         totals: InventoryTotals = .{ .count = 0, .bytes = 0 },
+        cancellation: CancellationToken,
 
         fn count(alloc: Allocator, opened: *const native.Opened, rows_scanned: *u64) !InventoryTotals {
-            var m = InventoryMerge{ .alloc = alloc, .opened = opened };
+            return countCancellable(alloc, opened, rows_scanned, .none);
+        }
+
+        fn countCancellable(alloc: Allocator, opened: *const native.Opened, rows_scanned: *u64, cancellation: CancellationToken) !InventoryTotals {
+            var m = InventoryMerge{ .alloc = alloc, .opened = opened, .cancellation = cancellation };
             defer m.heads.deinit(alloc);
             defer m.parents.deinit(alloc);
             if (opened.wal_order.items.len == 0 and opened.wal_tree == null) {
                 // Shards have disjoint hash spaces. Most reopened stores have
                 // a checkpointed WAL, so only one shard's cursors are needed.
                 for (opened.shard_offsets[0 .. opened.shard_offsets.len - 1], opened.shard_offsets[1..]) |lo, hi| {
+                    try cancellation.check();
                     if (hi == lo + 1) {
                         const reader = opened.readers[opened.reader_order[lo]];
                         if (reader.distinct_digest_vector_bytes) |bytes| {
@@ -1690,6 +1710,7 @@ pub const Store = struct {
 
         fn addBlocks(m: *InventoryMerge, readers: []const usize) !void {
             for (readers) |i| {
+                try m.cancellation.check();
                 if (m.opened.readers[i].count != 0) try m.heads.push(m.alloc, Head.block(m.opened, i, 0));
             }
         }
@@ -1710,7 +1731,10 @@ pub const Store = struct {
         fn drain(m: *InventoryMerge, rows_scanned: *u64) !void {
             var previous_key: []const u8 = &.{};
             var previous_dims: u32 = 0;
+            var next_check: u10 = 0;
             while (m.heads.pop()) |head| {
+                if (next_check == 0) try m.cancellation.check();
+                next_check +%= 1;
                 if (head.dims) |dims| {
                     if (head.key.len != @sizeOf(payload.Digest)) return error.InvalidVectorReference;
                     // The payload digest includes its envelope and dimensions.

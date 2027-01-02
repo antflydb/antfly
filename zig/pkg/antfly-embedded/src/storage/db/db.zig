@@ -6262,6 +6262,14 @@ pub const DB = struct {
         source_policy.protection = protection.vectors();
         if (self.restore_source_vector_lease != null) source_policy.protection.directory = protection.owner();
         source_policy.inventory_read_only = self.open_mode != .query_readonly;
+        // Startup owner opens run on jobs that shutdown must join. Borrow
+        // the process stop signal only for this unpublished source store.
+        // Restore, Raft apply and an existing writer's checkpoint handoff
+        // do not use this observer and keep their own durability fences.
+        if (primary_observer != null) {
+            if (self.core.index_manager.resource_manager) |manager|
+                source_policy.cancellation = .fromAtomic(&manager.physical_maintenance_stopping);
+        }
         source_policy.managed_checkpoint = !builtin.single_threaded and builtin.os.tag != .freestanding and
             self.start_index_workers and self.start_independent_maintenance;
         {
@@ -147728,6 +147736,7 @@ test "resident writer resumes derived embeddings with a scoped primary reader du
             publications: usize = 0,
             before_source: usize = 0,
             withdrawals: usize = 0,
+            stop_at_publication: bool = false,
             version: u64 = 0,
             failure: ?anyerror = null,
 
@@ -147753,6 +147762,10 @@ test "resident writer resumes derived embeddings with a scoped primary reader du
                 try std.testing.expect((try reader.lookup(a, "absent", .{})) == null);
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reader.lookup(a, "ack", .{ .fields = &.{"_embeddings"} }));
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reader.lookup(a, public_schema_json_key, .{}));
+                if (self.stop_at_publication) {
+                    const manager = owner.core.index_manager.resource_manager orelse return error.MissingResourceManager;
+                    manager.physical_maintenance_stopping.store(true, .release);
+                }
             }
         };
         const early: usize = @intFromBool(settings.dense_embeddings == .vector_store);
@@ -147766,6 +147779,17 @@ test "resident writer resumes derived embeddings with a scoped primary reader du
             probe.version = try db.getTimestamp(alloc, "ack");
             try db.core.store.put(internal_keys.owner_catalog_initialized_key, indexes);
             observer = .{ .ptr = &probe, .change = Probe.change, .table = "docs", .namespace = db.core.identity_namespace, .root_generation = db.core.root_generation, .schema_json = "", .indexes_json = indexes };
+        }
+        if (early != 0) {
+            // Shutdown after primary publication but before the source
+            // vector scan must release the borrowed reader, including on
+            // failure. Reopen below checks the acknowledged document.
+            probe.stop_at_publication = true;
+            try std.testing.expectError(error.Canceled, DB.open(alloc, path, .{ .primary_open_observer = observer }));
+            if (probe.failure) |err| return err;
+            try std.testing.expectEqual(@as(usize, 1), probe.before_source);
+            try std.testing.expectEqual(@as(usize, 1), probe.withdrawals);
+            probe = .{ .version = probe.version };
         }
         {
             var db = try DB.open(alloc, path, .{ .primary_open_observer = observer });
