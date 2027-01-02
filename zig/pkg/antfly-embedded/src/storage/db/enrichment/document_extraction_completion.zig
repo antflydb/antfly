@@ -218,6 +218,34 @@ pub fn previousGeneration(a: std.mem.Allocator, manifest: ?[]const u8) !u64 {
     return parsed.value.generation;
 }
 
+/// Only page-local, deterministic failures can survive a delivery retry.
+/// Do not admit provider, configuration, admission or transport errors here.
+pub const terminal_page_causes = [_]anyerror{
+    error.ReadOutputTruncated,
+    error.RenderedPageOutputTooLarge,
+    error.InvalidVisualDescription,
+    error.DocumentUnresolved,
+    error.OcrPromptEcho,
+    error.TrivialOcrOutput,
+    error.InvalidImageDimensions,
+    error.ImageAspectRatioExceeded,
+    error.GeneratedTextRequestTooLarge,
+    error.EncodedAttachmentTooLarge,
+    error.InferenceDecodedPixelsExceeded,
+    error.ReaderRequestTooLarge,
+    error.DocumentTokenLimitExceeded,
+    error.ImageTooLarge,
+    error.DocumentPixelLimitExceeded,
+    error.DocumentOutputTooLarge,
+    error.DocumentSourceLimitExceeded,
+};
+
+pub fn terminalPageCause(code: []const u8) ?anyerror {
+    inline for (terminal_page_causes) |cause|
+        if (std.mem.eql(u8, code, @errorName(cause))) return cause;
+    return null;
+}
+
 /// An unchanged source may reuse a fully published diagnostic. Keep this
 /// separate from completion: the caller must still publish terminal coverage.
 pub fn reusableForUnchangedSource(alloc: std.mem.Allocator, manifest: []const u8, fingerprint: []const u8, terminal_execution: ?[]const u8) !bool {
@@ -232,6 +260,7 @@ pub fn reusableHeader(alloc: std.mem.Allocator, h: *const ManifestHeader, manife
     // older publications may rely on a sidecar alone.
     if (h.manifest_version >= 2 and (h.generation == 0 or h.source_fingerprint.len == 0 or
         h._parent_doc_key.len == 0 or h._artifact_name.len == 0 or h.mergeState() != .complete)) return false;
+    if (h.retryable_unit_error != null) return false;
     const coverage = h.coverage();
     if (!coverage.failed) {
         if (h.last_error != null or std.mem.eql(u8, h.route_type orelse "", "error")) return false;
@@ -255,12 +284,10 @@ pub fn reusableHeader(alloc: std.mem.Allocator, h: *const ManifestHeader, manife
             previous_page = number;
         }
         const code = detail.error_code orelse return false;
-        if (std.mem.eql(u8, code, "ReadOutputTruncated") or std.mem.eql(u8, code, "RenderedPageOutputTooLarge")) continue;
-        // An unresolved reading can also result from interrupted recovery.
-        // Require an explicit terminal receipt before suppressing work on
-        // consumer replay. Explicit operator retries still run.
-        if ((h.manifest_version >= 2 and h.ocr_failed_page_numbers.len == 0) or detail.retryable != false or h.retryable_unit_error != null or
-            !(std.mem.eql(u8, code, "DocumentUnresolved") or std.mem.eql(u8, code, "InvalidVisualDescription"))) return false;
+        const cause = terminalPageCause(code) orelse return false;
+        // Legacy output-limit receipts predate per-page retry flags.
+        if (h.manifest_version < 2 and (cause == error.ReadOutputTruncated or cause == error.RenderedPageOutputTooLarge)) continue;
+        if ((h.manifest_version >= 2 and (h.ocr_failed_page_numbers.len == 0 or h.unit_count == 0)) or detail.retryable != false) return false;
     }
     const merge = h.merge_plan orelse h.merge;
     if (merge) |m| if (!std.mem.eql(u8, m.status orelse "", "converged")) return false;
