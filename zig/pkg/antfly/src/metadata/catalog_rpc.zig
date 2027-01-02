@@ -96,6 +96,10 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
             ctx.header(authority.header_name) orelse return ctx.status(403).text("setting authority grant required"),
         ) catch return ctx.status(403).text("invalid setting authority grant");
     }
+    // A signed administrator grant cannot substitute for a local
+    // scheduler's assignment. Refuse while the response still proves
+    // that no command was submitted.
+    if (input.policy().requiresLocalAssignment()) return ctx.status(403).text("local catalog work assignment required");
     const forwarding = (raft_mutation_forwarding.parseValues(
         ctx.header(routes.Routes.raft_mutation_remaining_ms_header),
         ctx.header(routes.Routes.raft_mutation_forwards_remaining_header),
@@ -224,6 +228,8 @@ pub fn requestContext(ctx: *httpx.Context) operation.RequestContext {
             }.call,
         } else .none,
         .request_id = ctx.header("x-request-id") orelse "",
+        // The ingress cutoff is meaningful only on its originating clock.
+        // Handlers that tightened it to platform time already cleared the I/O.
         .deadline_ns = ctx.application_deadline_ns,
         .deadline_io = if (ctx.application_deadline_io) |io| @import("antfly_runtime_abi").io_abi.Borrow.init(&io) else null,
     };
@@ -273,7 +279,7 @@ pub fn metadataMutationError(ctx: *httpx.Context, err: anyerror) !httpx.Response
     if (err == error.MetadataMutationNotApplied) {
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_applied);
         try ctx.setHeader("Retry-After", "1");
-        return ctx.status(503).text("metadata mutation was superseded before application; retry on the current leader");
+        return ctx.status(503).text(routes.Routes.mutation_not_applied_message);
     }
     if (err == error.UnsupportedOperation) return ctx.status(405).text("unsupported operation");
     if (err == error.InvalidRestoreProgressRequest)
@@ -296,7 +302,7 @@ pub fn metadataMutationError(ctx: *httpx.Context, err: anyerror) !httpx.Response
             routes.Routes.raft_mutation_outcome_header,
             routes.Routes.raft_mutation_outcome_not_proposed,
         );
-        return ctx.status(413).text("table topology exceeds the 3 MiB metadata command limit; reduce the initial shard count or table definition size");
+        return ctx.status(413).text(routes.Routes.topology_command_too_large_message);
     }
     if (metadata_authority.isMutationNotAdmittedError(err)) {
         // Raft rejected this command before assigning a log index. Only

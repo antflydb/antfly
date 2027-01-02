@@ -349,7 +349,8 @@ pub const RequestContext = struct {
     /// Nonblocking transport probe. Keep explicit parent probes separate from
     /// fallible checkpoints, which can renew leases or use task-local I/O.
     pub fn isCancellationRequested(self: RequestContext) bool {
-        if (self.cancellation.isCancelled()) return true;
+        // isCancelled() otherwise falls back to the owner's check_fn.
+        if (self.cancellation.is_cancelled_fn != null and self.cancellation.isCancelled()) return true;
         self.ensureDeadlineActive() catch return true;
         return false;
     }
@@ -418,7 +419,17 @@ pub const RequestContext = struct {
 };
 
 pub const RowPolicyProofProvider = struct {
-    pub const Result = union(enum) { unhandled, handled: ?[]u8 };
+    /// A durable request must replay authorization at the exact instant
+    /// used to sign it, even if the wall clock moves before submission.
+    pub const Admission = struct {
+        proof: []u8,
+        admitted_at_seconds: i64,
+
+        pub fn bytes(value: ?Admission) ?[]u8 {
+            return if (value) |signed| signed.proof else null;
+        }
+    };
+    pub const Result = union(enum) { unhandled, handled: ?Admission };
     ptr: *const anyopaque,
     sign: *const fn (*const anyopaque, std.mem.Allocator, u64, []const u8, []const u8, ?u32, @import("../usermgr/row_policy_authority.zig").Purpose) anyerror!Result,
 };
@@ -493,6 +504,57 @@ test "request context observes cancellation before deadline" {
         .deadline_ns = 0,
     };
     try std.testing.expectError(error.Canceled, request.ensureActive());
+}
+
+test "request context observes cancellation before deadline without renewing leases in probes" {
+    const Owner = struct {
+        checks: usize = 0,
+        lost: bool = false,
+        disconnected: bool = false,
+
+        fn renew(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.checks += 1;
+            if (self.lost) return error.Forbidden;
+        }
+
+        fn probe(raw: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return self.disconnected;
+        }
+    };
+    const t = std.testing;
+    var owner = Owner{};
+    const parent = RequestContext{ .cancellation = .{ .ptr = &owner, .check_fn = Owner.renew } };
+    try t.expect(!parent.isCancellationRequested());
+    var bounded = parent;
+    bounded.deadline_ns = std.math.maxInt(u64);
+    const transport = bounded.deadlineCancellation();
+    try t.expect(!transport.isCancelled());
+    try t.expectEqual(@as(usize, 0), owner.checks);
+
+    try bounded.ensureActive();
+    owner.lost = true;
+    try t.expect(!transport.isCancelled());
+    try t.expectEqual(@as(usize, 1), owner.checks);
+    try t.expectError(error.Forbidden, transport.check());
+    try t.expectError(error.Canceled, bounded.ensureActive());
+    try t.expectEqual(@as(usize, 3), owner.checks);
+
+    owner.lost = false;
+    var expired = parent;
+    expired.deadline_ns = 0;
+    try t.expect(expired.deadlineCancellation().isCancelled());
+    try t.expectEqual(@as(usize, 3), owner.checks);
+    try t.expectError(error.DeadlineExceeded, expired.deadlineCancellation().check());
+
+    var connected = bounded;
+    connected.cancellation.is_cancelled_fn = Owner.probe;
+    const live = connected.deadlineCancellation();
+    try t.expect(!live.isCancelled());
+    owner.disconnected = true;
+    try t.expect(live.isCancelled());
+    try t.expectEqual(@as(usize, 4), owner.checks);
 }
 
 test "admission reservation releases exactly once" {

@@ -93,6 +93,29 @@ fn row(comptime ln: LayerNorm, a: Args, r: usize) void {
 
 /// RMS keeps a separate uncentered, single-accumulator reduction. It must not
 /// be implemented as LayerNorm with a disabled mean (which changes the tree).
+/// Thread schedule of the SIMD-group row RMS reduction. A few rows spread
+/// each row over several SIMD groups (wider for a wide hidden vector); many
+/// rows already fill the device, so each row takes one group.
+pub const RowRmsSchedule = struct {
+    pub const few_rows = 32;
+    pub const narrow_hidden = 512;
+
+    pub fn threads(rows: usize, hidden: usize) u32 {
+        return if (rows > few_rows) 32 else if (hidden <= narrow_hidden) 128 else 256;
+    }
+
+    pub const contract_header = std.fmt.comptimePrint(
+        "#define ANTFLY_ROW_RMS_SIMD_THREADS(rows, hidden) ((rows) > {d}u ? 32u : (hidden) <= {d}u ? 128u : 256u)\n",
+        .{ few_rows, narrow_hidden },
+    );
+};
+
+test "row RMS schedule narrows to one SIMD group for many rows" {
+    try std.testing.expectEqual(@as(u32, 256), RowRmsSchedule.threads(1, 2048));
+    try std.testing.expectEqual(@as(u32, 128), RowRmsSchedule.threads(32, 256));
+    try std.testing.expectEqual(@as(u32, 32), RowRmsSchedule.threads(512, 2048));
+}
+
 pub const RmsNorm = struct { name: []const u8, eps: f32 = 1e-5, threads: u32 = 128 };
 pub const RmsArgs = struct {
     x: []const f32,

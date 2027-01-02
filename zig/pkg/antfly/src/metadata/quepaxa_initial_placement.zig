@@ -210,9 +210,25 @@ fn CaptureFor(comptime Store: type) type {
     };
 }
 
+/// Only a committed voter set admits an immediate successor. A blocked
+/// decoder or prerequisite change also invalidates the scan cursor, but
+/// must yield to the next scheduled reconciliation.
+pub const Progress = union(enum) {
+    published,
+    deferred,
+    idle: u64,
+
+    pub fn cursor(self: Progress) ?u64 {
+        return switch (self) {
+            .idle => |cut| cut,
+            .published, .deferred => null,
+        };
+    }
+};
+
 /// The driver pins the assignment with the work read. It uses that cut for
 /// both relation backfill and placement publication.
-pub fn run(group: anytype, previous: ?u64, backend: ?initial.Backend, profile: ?@import("antfly_local_sources").common_config.TenantProfile, comptime publish: anytype) !?u64 {
+pub fn run(group: anytype, previous: ?u64, backend: ?initial.Backend, profile: ?@import("antfly_local_sources").common_config.TenantProfile, comptime publish: anytype) !Progress {
     const cfg = group.peer.log.config;
     var arena = std.heap.ArenaAllocator.init(group.peer.alloc);
     defer arena.deinit();
@@ -222,9 +238,9 @@ pub fn run(group: anytype, previous: ?u64, backend: ?initial.Backend, profile: ?
     if (capture.foreign_keys) |expected| {
         const bytes = try (relation_command.Command{ .foreign_keys = expected }).encodeAlloc(a);
         try publish(group, cut, .{ .apply_relation_reconciliation = bytes });
-        return null;
+        return .deferred;
     }
-    if (capture.ranges.len == 0 and capture.private_ranges.len == 0) return cut.index;
+    if (capture.ranges.len == 0 and capture.private_ranges.len == 0) return .{ .idle = cut.index };
 
     var active_nodes: std.AutoHashMapUnmanaged(u64, void) = .empty;
     for (capture.nodes) |node| {
@@ -237,7 +253,7 @@ pub fn run(group: anytype, previous: ?u64, backend: ?initial.Backend, profile: ?
         if (active_nodes.contains(store.node_id) and store.api_url.len != 0 and store.raft_url.len != 0) try available.append(a, store);
     }
     const candidates = try state.deriveStoreCandidateInfo(a, capture.nodes, available.items);
-    if (candidates.len == 0) return cut.index;
+    if (candidates.len == 0) return .{ .idle = cut.index };
     const node_ids = try a.alloc(u64, candidates.len);
     const domains = try a.alloc(placement.CandidateDomain, candidates.len);
     for (candidates, node_ids, domains) |candidate, *node_id, *domain| {
@@ -300,7 +316,7 @@ pub fn run(group: anytype, previous: ?u64, backend: ?initial.Backend, profile: ?
                 else => return err,
             };
             // Enrollment changes the prefix. Rebuild the placement from a fresh cut.
-            if (enrolled) return null;
+            if (enrolled) return .deferred;
         }
         const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
         publish(group, cut, .{ .apply_initial_placements = bytes }) catch |err| {
@@ -308,9 +324,9 @@ pub fn run(group: anytype, previous: ?u64, backend: ?initial.Backend, profile: ?
             blocked_hidden = true;
             continue;
         };
-        return null;
+        return .published;
     }
-    return if (blocked_hidden) null else cut.index;
+    return if (blocked_hidden) .deferred else .{ .idle = cut.index };
 }
 
 fn splitDestinationPlacement(placements: []const PlacementIntent, source: u64, destination: u64, output: []PlacementIntent) bool {

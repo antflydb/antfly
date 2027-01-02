@@ -17,7 +17,6 @@
 //! immutable checksummed chunks own file/version membership. A prefix without
 //! this commit protocol continues to require a complete object listing.
 const std = @import("std");
-const stable_sort = @import("../../common/stable_sort.zig");
 const record_reader = @import("antfly-json").records;
 const external = @import("../external_source/types.zig");
 const storage = @import("../../storage/object_storage.zig");
@@ -172,11 +171,7 @@ fn readChunk(a: A, request: Request, chunk: Chunk) !external.Inventory {
         count += 1;
         try out.validate();
     }
-    stable_sort.sort(external.FileEntry, files, {}, struct {
-        fn less(_: void, l: external.FileEntry, r: external.FileEntry) bool {
-            return std.mem.lessThan(u8, l.file_id, r.file_id);
-        }
-    }.less);
+    external.FileEntry.sortById(files);
     var view = inventory;
     view.files = files;
     try view.validateAlloc(a);
@@ -293,11 +288,7 @@ pub fn plan(a: A, request: Request, bytes: []const u8) !iceberg.SnapshotWithDele
         files[count] = try cloneFile(a, file);
         count += 1;
     };
-    stable_sort.sort(external.FileEntry, files, {}, struct {
-        fn less(_: void, l: external.FileEntry, r: external.FileEntry) bool {
-            return std.mem.lessThan(u8, l.file_id, r.file_id);
-        }
-    }.less);
+    external.FileEntry.sortById(files);
     var view = inventory;
     view.files = files;
     try view.validateAlloc(a);

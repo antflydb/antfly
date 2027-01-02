@@ -4651,6 +4651,7 @@ test {
     _ = @import("worker_pool.zig");
     _ = @import("region_plan.zig");
     _ = @import("source_watch.zig");
+    _ = @import("discovery_journal.zig");
     _ = @import("spill.zig");
     _ = @import("ranked.zig");
     _ = @import("batch_store.zig");

@@ -156,3 +156,13 @@ func TestQualificationJournalRecheckUsesFinalVersion(t *testing.T) {
 		}
 	})
 }
+
+func TestCredentialExpiredOnLastReceipt(t *testing.T) {
+	checks := verificationChecks{versions: map[string]string{"https://example.invalid/journal": "7"}}
+	client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})}
+	if err := checks.recheck(t.Context(), client); !qualificationUnauthorized(err) {
+		t.Fatalf("credential expiry lost during journal recheck: %v", err)
+	}
+}

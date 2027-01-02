@@ -125,7 +125,9 @@ fn batchPool(node: *Node, transport: *Loopback, directory: []const u8, comptime 
         try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
         std.debug.print("production_metal_batch role={s} items={d} reverse={} pass={d} buffers={d} serial_buffers={d} parity=true leases_released=true\n", .{ @tagName(role), n, reverse, pass, work, serial_work });
     };
-    const limit = if (role == .decide) server.max_serial_family_batch_items else 8;
+    // Extraction requests above the 8-row physical cohort run as several
+    // cohorts; the request ceiling is the public parser's input limit.
+    const limit = if (role == .decide) server.max_serial_family_batch_items else (@import("../extractors/extraction_v2.zig").Limits{}).max_inputs;
     const oversized = try batch.batchBody(a, name, cases, limit + 1, false);
     defer a.free(oversized);
     try rejectBeforeDeviceWork(node, transport, oversized);
@@ -163,11 +165,12 @@ fn additionalMultilingualProfiles(node: *Node, transport: *Loopback, directory: 
             1 => try batchPool(node, transport, directory, .multi, cases, &batch_sizes),
             4 => {
                 for ([_]usize{ 0, 2 }) |i| {
-                    // The one-byte diagnostic remains outside the serving
-                    // profile. Exercise its rejection and the clean floor.
-                    const invalid = try batch.batchBody(a, std.fs.path.basename(directory), cases[i..][0..1], 2, false);
-                    defer a.free(invalid);
-                    try rejectBeforeDeviceWork(node, transport, invalid);
+                    // The one-byte diagnostic is outside the measured rows,
+                    // yet serving bounds geometry by exact plans rather than
+                    // capture floors: it is served. Then the clean floor.
+                    const diagnostic = try batch.batchBody(a, std.fs.path.basename(directory), cases[i..][0..1], 2, false);
+                    defer a.free(diagnostic);
+                    a.free(try response(transport, diagnostic));
                     var cohort = [_]batch.BatchCase{ cases[i], cases[i + 1] };
                     cohort[0].text = "a.";
                     try batchPool(node, transport, directory, .multi, &cohort, &batch_sizes);
@@ -297,9 +300,14 @@ fn lifecycle(node: *Node, transport: *Loopback, directory: []const u8, comptime 
         try std.testing.expectEqual(before, metal.memoryStatsSnapshot());
         const waiting = domain.admission.snapshot();
         try std.testing.expect(waiting.host_scratch_bytes > retained.host_scratch_bytes);
-        // Boundary waiters cannot admit their workspace until the snapshot
-        // lock is available. Decide may admit the front batch's workspace.
-        if (role != .decide) try std.testing.expectEqual(retained.backend_scratch_bytes, waiting.backend_scratch_bytes);
+        // Only the front waiter of the model's GLiNER lane admits its device
+        // ceiling (encoder and head); the other waits unadmitted, so the two
+        // queued requests hold at most one ceiling. Decide may admit the
+        // front batch's workspace.
+        if (role != .decide) {
+            const limits = @import("../architectures/gliner/boundary_request_device.zig").Limits{};
+            try std.testing.expect(waiting.backend_scratch_bytes - retained.backend_scratch_bytes <= limits.max_encoder_device_bytes + limits.head.max_device_bytes);
+        }
         std.debug.print("production_metal_batch_queue role={s} admitted_requests=2 tokenized=true no_gpu_work=true\n", .{@tagName(role)});
         barrier.unlock();
         for (&futures, 0..) |*slot, i| {
@@ -471,33 +479,43 @@ fn parity(comptime role: Role, environment: [:0]const u8, comptime lifecycle_onl
 }
 
 test "GLiNER production Metal distinct input batches base FP32" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.base, "ANTFLY_GLINER25_BASE_MODEL_DIR", false);
 }
 
 test "GLiNER production Metal distinct input batches Decide FP32" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.decide, "ANTFLY_GLINER_DECIDE_MODEL", false);
 }
 
 test "GLiNER production Metal distinct input batches multilingual FP32" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.multi, "ANTFLY_GLINER25_MULTI_V1_MODEL_DIR", false);
 }
 
 test "GLiNER production Metal batch lifecycle base FP32" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.base, "ANTFLY_GLINER25_BASE_MODEL_DIR", true);
 }
 
 test "GLiNER production Metal batch lifecycle multilingual FP32" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.multi, "ANTFLY_GLINER25_MULTI_V1_MODEL_DIR", true);
 }
 
 test "GLiNER production Metal batch lifecycle Decide FP32" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.decide, "ANTFLY_GLINER_DECIDE_MODEL", true);
 }
 
 test "GLiNER production Metal distinct input batches Decide Q8" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.decide, "ANTFLY_GLINER_DECIDE_Q8_MODEL", false);
 }
 
 test "GLiNER production Metal batch lifecycle Decide Q8" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.decide, "ANTFLY_GLINER_DECIDE_Q8_MODEL", true);
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -143,7 +143,7 @@ fn readFieldDeclarations(a: A, txn: anytype, namespace: [24]u8, indexes_bytes: [
         defer bound.deinit();
         for (bound.value.fields orelse &.{}) |field| {
             if (fields.items.len >= 64) return error.GraphConstraintCapacity;
-            try fields.append(a, .{ .domain = try authority.domain(bound.value.table_identity, index.generation, index.name, field.edge_type), .authority_namespace = bound.value.authority_namespace orelse namespace, .field = try a.dupe(u8, field.field_name), .index = try a.dupe(u8, index.name), .edge_type = try a.dupe(u8, field.edge_type), .generation = index.generation });
+            try fields.append(a, .{ .domain = try authority.domain(bound.value.table_identity, index.generation, index.name, field.edge_type), .authority_namespace = bound.value.authorityKey(namespace), .field = try a.dupe(u8, field.field_name), .index = try a.dupe(u8, index.name), .edge_type = try a.dupe(u8, field.edge_type), .generation = index.generation });
         }
     }
     return fields.toOwnedSlice(a);
@@ -418,7 +418,7 @@ pub fn collectBoundArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, ch
                         try cached.value_ptr.ensureTotalCapacity(alloc, @intCast(binding.value.edge_types.len));
                         for (binding.value.edge_types) |edge_type| {
                             const id = try authority.domain(binding.value.table_identity, generation, parsed.index_name, edge_type);
-                            cached.value_ptr.putAssumeCapacityNoClobber(edge_type, .{ .id = id, .namespace = binding.value.authority_namespace orelse namespace });
+                            cached.value_ptr.putAssumeCapacityNoClobber(edge_type, .{ .id = id, .namespace = binding.value.authorityKey(namespace) });
                         }
                     }
                 }
@@ -608,6 +608,7 @@ pub const PreparedSource = struct {
     }
 
     fn requireAcceptanceCoverage(self: PreparedSource, txn: anytype, acceptances: []const Acceptance) !void {
+        var local_key: ?[24]u8 = null;
         var start: usize = 0;
         for (acceptances) |acceptance| {
             const vote = acceptance.vote;
@@ -615,11 +616,13 @@ pub const PreparedSource = struct {
                 return error.GraphConstraintAttemptConflict;
             var end = start + 1;
             while (end < self.changes.len and std.mem.eql(u8, &self.changes[end].domain, &vote.domain)) : (end += 1) {}
-            const acceptance_namespace = acceptance.authority_namespace orelse self.namespace;
+            if (acceptance.remote_receipt == null and local_key == null)
+                local_key = try @import("artifact_publication.zig").LocalDagBinding.localSourceKey(txn, self.namespace);
+            const acceptance_namespace = acceptance.authority_namespace orelse (if (acceptance.remote_receipt == null) local_key.? else self.namespace);
             for (self.changes[start..end]) |change| {
                 const expected = change.authority_namespace orelse continue;
                 if (!std.mem.eql(u8, &expected, &acceptance_namespace) or
-                    (acceptance.remote_receipt == null and !std.mem.eql(u8, &expected, &self.namespace)))
+                    (acceptance.remote_receipt == null and !std.mem.eql(u8, &expected, &local_key.?)))
                     return error.GraphConstraintOwnerChanged;
             }
             const receipt = acceptance.remote_receipt orelse try authority.Storage.requireAccepted(txn, vote.domain, vote.revision, vote.attempt);
@@ -931,6 +934,7 @@ pub fn publicationTransaction(publication: authority.Digest) authority.Transacti
 
 pub fn stageLocalArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, entries: []const BoundReplacement, publication: ?authority.Digest, budget: *validation.Budget) !void {
     if (entries.len == 0) return;
+    const local_key = try @import("artifact_publication.zig").LocalDagBinding.localSourceKey(txn, namespace);
     const source_digest = try sourceChangesDigest(namespace, entries);
     var replacements: std.ArrayList(Replacement) = .empty;
     defer replacements.deinit(alloc);
@@ -943,7 +947,7 @@ pub fn stageLocalArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, entr
         // In particular, a removal on a remote source cannot be a local no-op.
         for (entries[start..end]) |entry| {
             if (entry.authority_namespace) |owner_namespace| {
-                if (!std.mem.eql(u8, &owner_namespace, &namespace)) return error.GraphConstraintNotReady;
+                if (!std.mem.eql(u8, &owner_namespace, &local_key)) return error.GraphConstraintNotReady;
             }
         }
         const state = try authority.Storage.requireActive(txn, domain);

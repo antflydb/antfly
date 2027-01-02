@@ -19,6 +19,77 @@ const std = @import("std");
 const callbacks = @import("../runtime_callback_abi.zig");
 const types = @import("../storage/db/types.zig");
 
+fn checkActive(deadline_ns: ?u64, cancellation: ?types.CancellationToken) !void {
+    if (cancellation) |token| if (token.isCancelled()) return error.Cancelled;
+    const deadline = deadline_ns orelse return;
+    if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.Timeout;
+}
+
+pub fn checkDeadline(req: *const types.SearchRequest) !void {
+    try checkActive(req.execution_deadline_ns, req.cancellation);
+}
+
+fn checkGrant(grant: ?types.SearchRequest.DerivedRelease, deadline_ns: ?u64, cancellation: ?types.CancellationToken) !void {
+    try checkActive(deadline_ns, cancellation);
+    if (grant) |release| {
+        try release.revalidate();
+        try checkActive(deadline_ns, cancellation);
+    }
+}
+
+/// A nested read borrows its coordinator's grant synchronously. Never
+/// forward the callback as authority to another shard or retain it on a
+/// shared reader. Live authorization can itself block past cancellation.
+pub fn checkCoordinator(req: *const types.SearchRequest) !void {
+    try checkGrant(req.derived_release, req.execution_deadline_ns, req.cancellation);
+}
+
+/// A physical owner can outlive the stack frame that admitted a read.
+/// Keep the membership, producer audience, privacy fence and budget intact.
+/// Only the coordinator invokes the borrowed release callback.
+pub fn ownerRequest(input: types.SearchRequest) types.SearchRequest {
+    var owner = input;
+    owner.derived_release = null;
+    return owner;
+}
+
+/// Providers may translate or retry an attempt failure. Keep the first
+/// rejected admission local to one request, across cache and media callbacks.
+pub const ProviderAdmission = struct {
+    release: ?types.SearchRequest.DerivedRelease,
+    deadline_ns: ?u64 = null,
+    cancellation: ?types.CancellationToken = null,
+    failure: ?anyerror = null,
+
+    pub fn revalidate(self: *@This()) !void {
+        if (self.failure) |err| return err;
+        checkGrant(self.release, self.deadline_ns, self.cancellation) catch |err| {
+            self.failure = err;
+            return err;
+        };
+    }
+
+    pub fn check(raw: *anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        try self.revalidate();
+    }
+};
+
+pub fn permissionFailure(failure: anyerror) bool {
+    return switch (failure) {
+        error.AccessDenied, error.Forbidden, error.Unauthorized, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => true,
+        else => false,
+    };
+}
+
+/// A transient owner failure must not route a revoked request to another
+/// replica. Keep a decisive permission failure from the owner unchanged.
+pub fn coordinatorFailure(req: *const types.SearchRequest, failure: anyerror) anyerror {
+    if (permissionFailure(failure)) return failure;
+    checkCoordinator(req) catch |err| return err;
+    return failure;
+}
+
 pub const QueryResponse = struct {
     /// Internal group-query response header used to carry the storage snapshot
     /// selected by the shard. This stays outside the public query JSON contract.
@@ -134,6 +205,9 @@ pub const Delivery = struct {
 
     pub const Writer = struct {
         sink: Delivery,
+        /// Local request controls only. The read owner and the coordinator
+        /// validate the prepared result once before headers are committed.
+        progress: ?DeliveryValidation = null,
         buffer: [16 * 1024]u8 = undefined,
         writer: std.Io.Writer = undefined,
         failure: ?anyerror = null,
@@ -142,6 +216,13 @@ pub const Delivery = struct {
             self.writer = .{ .vtable = &.{ .drain = drain }, .buffer = &self.buffer };
         }
         fn send(self: *@This(), bytes: []const u8) std.Io.Writer.Error!void {
+            if (bytes.len == 0) return;
+            // A single drain may make several blocking writes, even when
+            // it was entered from one already-checked plan segment.
+            if (self.progress) |guard| guard.validate() catch |err| {
+                self.failure = err;
+                return error.WriteFailed;
+            };
             self.sink.write(bytes) catch |err| {
                 self.failure = err;
                 return error.WriteFailed;

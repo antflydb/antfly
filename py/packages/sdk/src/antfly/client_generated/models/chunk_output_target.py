@@ -38,7 +38,7 @@ class ChunkOutputTarget:
             nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers
             are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source.
             Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged
-            labels and speakers_saturated=true.
+            labels, speakers_saturated=true and, once a voice without a slot is heard, speakers_dropped=true.
         top_k (int | Unset):  Default: 5.
     """
 

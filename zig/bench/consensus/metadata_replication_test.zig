@@ -682,6 +682,118 @@ test "QuePaxa HTTP session compare marks only the matching proposal and preserve
     try std.testing.expect(!submitted);
 }
 
+test "QuePaxa HTTP a fresh catalog mutation does not enter an occupied preferred slot" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const Driver = antfly.metadata.quepaxa_catalog_http.TestDriver;
+    const group = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/preferred", .{cluster.dir.sub_path});
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var first = try Catalog.open(&cluster.peers[0], &store, .enroll);
+    try first.activate();
+    const cut = try first.readCut();
+    const earlier: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "earlier", .schema_json = relational_row_schema } };
+    const next: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 8, .name = "next", .schema_json = relational_row_schema } };
+
+    // Even a request which acquired a read cut in time can expire
+    // during encoding or while waiting for the mutation lock. Neither
+    // form may retain a payload or clear an earlier submission witness.
+    const before = first.peer.log.payloads.count();
+    for ([_]bool{ false, true }) |prior| {
+        var expired = prior;
+        try std.testing.expectError(error.ProposalNotStarted, first.proposeFreshAfterObserved(null, cut, 92, next, &expired, 0));
+        try std.testing.expectEqual(prior, expired);
+        try std.testing.expectError(error.ProposalNotStarted, first.proposeJournaledAfterUntil(cut, next, &expired, 0));
+        try std.testing.expectEqual(prior, expired);
+        try std.testing.expectEqual(before, first.peer.log.payloads.count());
+        try std.testing.expectEqual(cut.index, first.peer.log.committed);
+    }
+
+    // Stop after binding, before any recorder receives a vote. A later
+    // caller may help this slot, but can never replace the first choice.
+    const bytes = try antfly.metadata.encodeTransitionCommand(tmp, earlier);
+    const pending = try first.peer.start(91, bytes);
+    try std.testing.expectEqual(cut.index + 1, pending.proposal.slot.index);
+    const value = fixture.Log.digest(91, bytes);
+    const different = fixture.Log.digest(92, bytes);
+    // A binding, or even a vote, is not a durable decision.
+    try std.testing.expectError(error.Canceled, first.peer.resolveInterruptedFreshDecision(cut.index + 1, different, error.Canceled));
+    const count = first.peer.log.payloads.count();
+    const rounds = first.max_rounds;
+    first.max_rounds = 0;
+    var submitted = false;
+    const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .sql_completion_submission = &submitted };
+    for ([_]bool{ false, true }) |prior| {
+        submitted = prior;
+        try std.testing.expectError(error.MetadataMutationNotApplied, Driver.transitionAt(&first, context, cut, next));
+        try std.testing.expectEqual(prior, submitted);
+        try std.testing.expectError(error.MetadataMutationNotApplied, Driver.journaledAt(&first, context, cut, next));
+        try std.testing.expectEqual(prior, submitted);
+        try std.testing.expectEqual(count, first.peer.log.payloads.count());
+        try std.testing.expectEqual(cut.index, first.peer.log.committed);
+    }
+    // Resume the original command, then admit the new one only on a
+    // recaptured cut. Helping the other request grants no new authority.
+    submitted = false;
+    first.max_rounds = rounds;
+    try std.testing.expectError(error.MetadataMutationNotApplied, Driver.transitionAt(&first, context, cut, next));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqual(count, first.peer.log.payloads.count());
+    const current = try first.readCut();
+    try std.testing.expectEqual(cut.index + 1, current.index);
+    // Once a decision is durable, distinguish a lost response from a
+    // competing command in that exact slot. Never wait for a busy driver.
+    {
+        try first.peer.mutex.lock(first.peer.io);
+        defer first.peer.mutex.unlock(first.peer.io);
+        try std.testing.expectError(error.QuorumUnavailable, first.peer.resolveInterruptedFreshDecision(current.index, different, error.QuorumUnavailable));
+    }
+    for ([_]anyerror{ error.Canceled, error.QuorumUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted }) |failure| {
+        try std.testing.expectEqual(current.index, try first.peer.resolveInterruptedFreshDecision(current.index, value, failure));
+        try std.testing.expectError(error.PrefixChanged, first.peer.resolveInterruptedFreshDecision(current.index, different, failure));
+        try std.testing.expectError(failure, first.peer.resolveInterruptedFreshDecision(current.index + 1, value, failure));
+    }
+    try std.testing.expectError(error.RecoveryRequired, first.peer.resolveInterruptedFreshDecision(current.index, value, error.RecoveryRequired));
+    try std.testing.expect((try store.getTable(tmp, group, 7)) != null);
+    try std.testing.expect((try store.getTable(tmp, group, 8)) == null);
+
+    // Once this request can actually enter its own slot, interruption
+    // remains ambiguous until its original decision is known.
+    first.max_rounds = 0;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, Driver.transitionAt(&first, context, current, next));
+    try std.testing.expect(submitted);
+    first.max_rounds = rounds;
+    const third: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 9, .name = "third", .schema_json = relational_row_schema } };
+    try std.testing.expectError(error.MetadataMutationNotApplied, Driver.transitionAt(&first, context, current, third));
+    try std.testing.expect(submitted);
+    const recovered = try first.readCut();
+    try std.testing.expectEqual(current.index + 1, recovered.index);
+    try std.testing.expect((try store.getTable(tmp, group, 8)) != null);
+    try std.testing.expect((try store.getTable(tmp, group, 9)) == null);
+
+    // A journaled operation also has a fresh nonce. Once it enters its
+    // own slot it must retain the original slot-bound identity on recovery.
+    first.max_rounds = 0;
+    submitted = false;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, Driver.journaledAt(&first, context, recovered, third));
+    try std.testing.expect(submitted);
+    first.max_rounds = rounds;
+    submitted = false;
+    try std.testing.expectError(error.MetadataMutationNotApplied, Driver.journaledAt(&first, context, recovered, earlier));
+    try std.testing.expect(!submitted);
+    const last = try first.readCut();
+    try std.testing.expectEqual(recovered.index + 1, last.index);
+    try std.testing.expect((try store.getTable(tmp, group, 9)) != null);
+}
+
 test "QuePaxa HTTP named-type retry uses its catalog journal after voter recovery" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
@@ -1052,7 +1164,18 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
 
     const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true };
     const Result = struct { schema_version: u32, stamp: ?antfly.metadata.api.CatalogMutationStamp };
+    // This is the first guarded replacement. A lagging voter must block
+    // activation, and the same request can proceed once it catches up.
+    const naming = antfly.metadata.topology_protocol.constraint_occupancy_decoder_version;
+    {
+        const last = &cluster.peers[2];
+        CatalogProbe.decoder(last, naming - 1);
+        defer CatalogProbe.decoder(last, antfly.metadata.topology_protocol.statement_version);
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, context, describe));
+        if (try first_store.topologyActivation(group)) |active| try std.testing.expect(active.version < naming);
+    }
     const description_json = try call(source.ptr, tmp, context, describe);
+    try std.testing.expect((try first_store.topologyActivation(group)).?.version >= naming);
     const described = try std.json.parseFromSliceLeaky(Result, tmp, description_json, .{});
     try std.testing.expectEqual(@as(u32, 0), described.schema_version);
     try std.testing.expectEqual((try first_store.latestCheckpoint(group)).?.commit_index, described.stamp.?.index);
@@ -2970,6 +3093,25 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
         report.status_generation += 1;
         try Fixture.apply(&survivor, .{ .register_store = report });
     }
+    {
+        // Keep evidence for the active split, even though the control view
+        // must not copy the per-index diagnostics used by the admin view.
+        const read_control = admin.vtable.control_snapshot orelse return error.MissingControlSnapshot;
+        var control = try read_control(admin.ptr);
+        defer admin.freeAdminSnapshot(&control);
+        try std.testing.expectEqual(data_voters.len, control.stores.len);
+        for (control.stores) |store_record| {
+            try std.testing.expectEqual(0, store_record.runtime_statuses.len);
+            try std.testing.expectEqual(1, store_record.group_statuses.len);
+            try std.testing.expectEqual(source, store_record.group_statuses[0].group_id);
+        }
+        var detailed = try admin.adminSnapshot();
+        defer admin.freeAdminSnapshot(&detailed);
+        for (detailed.stores) |store_record| {
+            try std.testing.expectEqual(1, store_record.runtime_statuses.len);
+            try std.testing.expect(store_record.runtime_statuses[0].doc_identity.rebuild_required);
+        }
+    }
     const Data = struct {
         observed: bool = false,
         rolled_back: bool = false,
@@ -3437,7 +3579,7 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
     try std.testing.expectEqualStrings(admitted, try restored.quepaxaReplicaAdmissionJson(temp, group, query));
 }
 
-test "QuePaxa HTTP catalog publishes a native return through the authenticated control operation" {
+test "experimental native return HTTP catalog publishes a native return through the authenticated control operation" {
     const fixture = @import("http_cluster.zig");
     const metadata = antfly.metadata;
     const catalog = metadata.quepaxa_catalog;
@@ -4682,6 +4824,10 @@ test "QuePaxa HTTP catalog voter requires its enrolled projection before mountin
         const registration = try voter.mount(&genesis, &router);
         defer registration.unmount() catch unreachable;
         try std.testing.expect(!genesis.pending);
+        // No other quorum can serve if this sole voter drains. A failed
+        // attempt must clear its mark, including after a cold reopen.
+        try std.testing.expectError(error.ApplicationDecoderUnavailable, voter.peer.checkMaintenanceQuorum());
+        for (0..2) |_| try std.testing.expectError(error.ApplicationDecoderUnavailable, voter.peer.beginMaintenanceDrain());
         if (mode == .provision) {
             try voter.catalog.activate();
             receipt = try proposeFirstDocumentUpsert(&voter.catalog, 1, table);
@@ -4925,7 +5071,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const key: [32]u8 = @splat(89);
     const profile: host_module.Profile = .{ .group = group, .incarnation = @splat('3'), .mode = .provision };
     var roots: [3][]const u8 = undefined;
-    var locks: [3]?std.Io.File = @splat(null);
+    var locks: [3]?runtime.MetadataRootLock = @splat(null);
     var hosts: [3]?*Server.Host = @splat(null);
     var servers: [3]?*Server = @splat(null);
     const shutdown = antfly.common.runtime_lifecycle.ShutdownDeadline;
@@ -5151,6 +5297,9 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
             .campaign_allowed = false,
         }, true);
         a.free(upgraded);
+        // Enrollment advances the registration floor beyond the initial
+        // split-vector probe when all voters support lifetime evidence.
+        try std.testing.expectEqual(wire.native_fk_lifetime_version, try client.storeRootActivatedVersion(leader_uri));
         // Once the proof decoder is active, an unenrolled root still has no
         // authority even when it supplies both signatures.
         var other_store = enrollment.identity;
@@ -5371,7 +5520,8 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const capabilities = try client.fetchCapabilities(follower_uri, null);
     try std.testing.expect(capabilities.supportsCatalogRouting(antfly.metadata_api.catalog_routing_protocol_current));
     if (history == .paired_root) {
-        try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(follower_uri));
+        try std.testing.expectEqual(wire.native_fk_lifetime_version, try client.storeRootActivatedVersion(follower_uri));
+        try std.testing.expectEqual(registration_cut.index, (try hosts[1].?.voter.catalog.readCut()).index);
         var downgraded = signed_retirement_page;
         downgraded.mldsa87 = null;
         try std.testing.expectError(error.Forbidden, client.retirementPage(follower_uri, downgraded, 5000));
@@ -5478,7 +5628,18 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try std.testing.expectEqualStrings("draining", admin.value.nodes[0].lifecycle);
     try std.testing.expect(admin.value.stores[0].drain_requested);
     try std.testing.expect(antfly.metadata.table_manager.storeRegistrationVisible(admin.value.stores, registration));
-    try std.testing.expectEqual(3, admin.value.stores[0].group_statuses[0].raft_term);
+    // Group 700 has a durable report but no catalog route. Control reads
+    // retain the registered store and omit its unrelated report. A diagnostic
+    // read at the same voter still returns the report in full.
+    try std.testing.expect(selected_range.group_id != group_facts[0].group_id);
+    try std.testing.expectEqual(0, admin.value.stores[0].group_statuses.len);
+    try std.testing.expectEqual(0, admin.value.stores[0].runtime_statuses.len);
+    var diagnostic = try client.fetchPagedSnapshot(follower_uri, false, false, null);
+    defer diagnostic.deinit();
+    try std.testing.expectEqual(1, diagnostic.value.stores.len);
+    try std.testing.expectEqual(1, diagnostic.value.stores[0].group_statuses.len);
+    try std.testing.expectEqual(700, diagnostic.value.stores[0].group_statuses[0].group_id);
+    try std.testing.expectEqual(3, diagnostic.value.stores[0].group_statuses[0].raft_term);
     try std.testing.expectEqualDeep(@as(?@TypeOf(replacement), replacement), try hosts[1].?.voter.catalog.store.reportCursor(group, registration.store_id));
     group_facts[0].raft_term = 4;
     try client.reportNodeHeartbeat(follower_uri, try std.json.Stringify.valueAlloc(tmp, report, .{}));
@@ -6965,6 +7126,11 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         try std.testing.expectEqual(grant.generation, row.lease_term);
     }
     try cluster.recover(0);
+    // Claims and CAS effects live in the job projection. Reopening the
+    // owner must not rebuild a permanent request index for those commands.
+    try std.testing.expectEqual(0, cluster.logs[0].indexedRequestCount());
+    const returned_owner = try cluster.logs[0].committedPosition(generation);
+    try std.testing.expect(try cluster.logs[0].matchesCommittedSlotBound(generation, returned_owner.value));
     {
         var store = try MetadataStore.init(a, .{ .root_dir = path_a });
         defer store.deinit();
@@ -7010,6 +7176,7 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         cluster.stop(2);
         try std.testing.expectError(error.QuorumUnavailable, b.claim(last.generation));
         try std.testing.expectError(error.ReadUnavailable, b.workAuthority().acquire());
+        try std.testing.expectEqual(0, cluster.logs[1].indexedRequestCount());
     }
 }
 
@@ -7045,6 +7212,7 @@ test "QuePaxa HTTP membership cut revokes inherited worker grants on a retained 
     defer fresh.deinit();
     var second = try Authority.init(&fresh.peers[0], &store);
     try std.testing.expectEqual(null, try second.owner());
+    try std.testing.expectEqual(0, fresh.logs[0].indexedRequestCount());
     const hash = antfly.metadata.job_state.digest(active);
     try std.testing.expectError(error.NotLeader, second.persistence().compareExchange(key, &hash, done, grant.generation));
     const current = try second.claim(0);
@@ -7053,6 +7221,7 @@ test "QuePaxa HTTP membership cut revokes inherited worker grants on a retained 
     try std.testing.expectError(error.NotLeader, second.persistence().compareExchange(key, &hash, done, grant.generation));
     try std.testing.expect(try second.persistence().compareExchange(key, &hash, done, current.generation));
     try std.testing.expectEqualStrings(done, (try second.persistence().get(work, key)) orelse return error.MissingJob);
+    try std.testing.expectEqual(0, fresh.logs[0].indexedRequestCount());
 }
 
 test "QuePaxa HTTP metadata equal generations in different incarnations reject a delayed worker" {

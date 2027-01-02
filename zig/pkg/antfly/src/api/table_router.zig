@@ -474,6 +474,20 @@ pub fn placementRoute(
     group_id: u64,
     after: ?u64,
 ) !?GroupRoute {
+    return placementRouteExcluding(alloc, catalog, router, group_id, if (after) |previous| &.{previous} else &.{});
+}
+
+/// Membership discovery can reorder the same set between observations.
+/// Start after the latest rejection and skip all prior rejections before
+/// resolving a URI, even if a voter moved past the previous starting point.
+pub fn placementRouteExcluding(
+    alloc: std.mem.Allocator,
+    catalog: table_catalog.CatalogSource,
+    router: HostedGroupRouter,
+    group_id: u64,
+    rejected: []const u64,
+) !?GroupRoute {
+    const after: ?u64 = if (rejected.len != 0) rejected[rejected.len - 1] else null;
     try router.budget.check();
     const local_node_id = router.localNodeId();
     const maybe_router_node_ids = try router.groupNodeIds(alloc, group_id);
@@ -491,7 +505,7 @@ pub fn placementRoute(
     for (0..placement_node_ids.len) |offset| {
         try router.budget.check();
         const node_id = placement_node_ids[(start + offset) % placement_node_ids.len];
-        if (node_id == after) continue;
+        if (std.mem.indexOfScalar(u64, rejected, node_id) != null) continue;
         if (node_id == local_node_id) {
             if (after != null and router.localStatus(group_id) == .active) return .local;
             continue;

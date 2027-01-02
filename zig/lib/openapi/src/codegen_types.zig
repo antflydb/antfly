@@ -204,6 +204,7 @@ pub const TypeGenerator = struct {
         try self.w.line("inline for (struct_info.field_names, struct_info.field_types, struct_info.field_attrs, openapi_fields, 0..) |field_name_zig, Field, field_attrs, openapi_field, i| {{", .{});
         self.w.indent();
         try self.w.line("if (comptime !std.mem.eql(u8, field_name_zig, openapi_field[1])) @compileError(\"OpenAPI object field descriptor order does not match the generated struct\");", .{});
+        try self.w.line("if (comptime openApiPreloadDefaults(T) and field_attrs.defaultValue(Field) != null) continue;", .{});
         try self.w.line("if (!fields_seen[i]) {{", .{});
         self.w.indent();
         try self.w.line("if (field_attrs.defaultValue(Field)) |default| @field(result, field_name_zig) = default else return error.MissingField;", .{});

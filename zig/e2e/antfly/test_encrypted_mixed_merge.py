@@ -16,10 +16,12 @@
 """Recover generated and external vectors after guarded merges and QuePaxa rollback."""
 
 import base64
+import hashlib
 import os
 import secrets
 import struct
 import time
+from functools import partial
 from pathlib import Path
 from urllib.parse import quote
 
@@ -154,6 +156,57 @@ def test_encrypted_mixed_merge_retries_after_generated_page_refusal(
     )
 
 
+def _assert_statement_seal(seal):
+    """Direct parent replies carry the full ML-DSA-87 witness, even on retry."""
+    assert isinstance(seal, dict)
+    assert set(seal) == {"classical", "digest", "witness"}
+
+    def decode(field, size):
+        encoded = seal[field]
+        assert isinstance(encoded, str) and len(encoded) == (size * 8 + 5) // 6, field
+        raw = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
+        assert base64.b64encode(raw).rstrip(b"=") == encoded.encode(), field
+        assert len(raw) == size and any(raw), field
+        return raw
+
+    classical = decode("classical", 64)
+    witness = decode("witness", 2592 + 4627)
+    assert any(witness[:2592]) and any(witness[2592:])
+    assert (
+        decode("digest", 32)
+        == hashlib.sha256(
+            b"antfly/statement/evidence/v1" + classical + witness
+        ).digest()
+    )
+
+
+def test_merge_requires_bound_statement_witness():
+    def encode(value):
+        return base64.b64encode(value).rstrip(b"=").decode()
+
+    classical = b"c" * 64
+    witness = b"p" * 2592 + b"s" * 4627
+    seal = {
+        "classical": encode(classical),
+        "witness": encode(witness),
+        "digest": encode(
+            hashlib.sha256(
+                b"antfly/statement/evidence/v1" + classical + witness
+            ).digest()
+        ),
+    }
+    _assert_statement_seal(seal)
+    for invalid in (
+        list(classical),
+        {k: v for k, v in seal.items() if k != "witness"},
+        {**seal, "witness": encode(witness[:-1])},
+        {**seal, "witness": encode(witness[:-1] + b"x")},
+        {**seal, "classical": encode(b"a" * 64)},
+    ):
+        with pytest.raises(AssertionError):
+            _assert_statement_seal(invalid)
+
+
 class _ParentReplies:
     """Observe signed parent outcomes and lose a receiver seal after apply."""
 
@@ -218,7 +271,7 @@ class _ParentReplies:
         # FrozenWire signs the committed prefix only for QuePaxa. Raft
         # signs the ordered term/index and explicitly sends a null prefix.
         assert backend in ("raft", "quepaxa")
-        widths = {"plan": 32, "bounds": 32, "copy": 32, "signature": 64}
+        widths = {"plan": 32, "bounds": 32, "copy": 32}
         if backend == "quepaxa":
             widths["prefix_hash"] = 32
         for proof in (left, right):
@@ -226,6 +279,7 @@ class _ParentReplies:
             assert proof["index"] > 0 and proof["term"] > 0
             if backend == "raft":
                 assert proof["prefix_hash"] is None
+            _assert_statement_seal(proof["signature"])
             for field, width in widths.items():
                 value = proof[field]
                 assert isinstance(value, list) and len(value) == width, field
@@ -247,7 +301,7 @@ class _ParentReplies:
             group, proof = self.ineligible
         assert group == expected_group and proof["sequence"] == 0
         owner = proof["owner"]
-        assert any(owner["signature"])
+        _assert_statement_seal(owner["signature"])
         assert bool(owner.get("quepaxa")) == (backend == "quepaxa")
         if backend == "raft":
             assert owner["term"] > 0
@@ -548,14 +602,14 @@ def _merge_generated_sparse(cluster, session, provider, atomic, fault):
             },
         )
 
-    def check(topology, winner, floor=None, previous=None):
+    def check(topology, winner, floor=None, previous=None, *, cold=False):
         ranges = _ranges(cluster, topology)
         for api in cluster.data_api_urls:
             coverage(api, ranges)
         backups._check_vector_probes(
             cluster, session, table, [("generated", query, winner)]
         )
-        _check_local_postings(
+        postings = _check_local_postings(
             cluster,
             session,
             topology,
@@ -567,6 +621,15 @@ def _merge_generated_sparse(cluster, session, provider, atomic, fault):
             phase="merge",
         )
         backups._assert_group_local_rows(cluster, topology, rows, voters=voters)
+        if cold:
+            cluster.mixed_index_recovery = {
+                "groups": list(ranges),
+                "restarts": 1,
+                "stopped": sorted(audited),
+                "rotated": [],
+                "quorums": [],
+                "cold": postings,
+            }
         return backups._restored_split_statement(
             session,
             cluster.data_api_urls[0],
@@ -575,6 +638,7 @@ def _merge_generated_sparse(cluster, session, provider, atomic, fault):
             rows,
             floor=floor,
             previous=previous,
+            admission_log=cluster.data_log_paths[0],
         )
 
     backups._seed_online_merge_setup_docs(cluster, session, table, rows)
@@ -629,6 +693,8 @@ def _merge_generated_sparse(cluster, session, provider, atomic, fault):
     provider.arm_transient_embedding_failures(model)
     cut = len(provider.received_model_identities)
 
+    audited = []
+
     def audit():
         stopped()
         default_ring = Path(
@@ -645,13 +711,14 @@ def _merge_generated_sparse(cluster, session, provider, atomic, fault):
                 backups.verify_index_lsm(
                     cluster.cli_binary, primary, owner, ring, "generated", "sparse"
                 )
+                audited.append([group, node])
 
     cluster.restart_cold_majority(metadata=False, voters=voters, inspect_stopped=audit)
     restored = wait_until(
         lambda: cluster.fully_replicated_topology(table, shard_count=2), timeout_s=90
     )
     assert restored == merged, cluster.debug_logs()
-    check(restored, "8:base", floor)
+    check(restored, "8:base", floor, cold=True)
     quiet()
     return cut
 
@@ -841,19 +908,26 @@ def _merge_and_rejoin(
     )
     assert original, cluster.debug_logs()
     before = _ranges(cluster, original)
+    endpoint = cluster.data_api_urls[0]
+    read_statement = partial(
+        backups._restored_split_statement,
+        session,
+        endpoint,
+        table,
+        admission_log=cluster.data_log_paths[0],
+    )
+    # A full placement roster can precede statement admission on a newly
+    # mounted owner. Require an empty, ordered cut across every shard before
+    # submitting the first batch. Carry its floor through the entire merge.
+    floor = read_statement(original[1], {})
     first = {large: documents[large]}
     backups._seed_cluster_docs_when_writable(cluster, session, table, first)
-    endpoint = cluster.data_api_urls[0]
-    floor = backups._restored_split_statement(
-        session, endpoint, table, original[1], first, previous={}
-    )
+    floor = read_statement(original[1], first, floor=floor, previous={})
     backups._seed_online_merge_setup_docs(
         cluster, session, table, {key: documents[key] for key in generated}
     )
     expected = dict(documents)
-    floor = backups._restored_split_statement(
-        session, endpoint, table, original[1], expected, floor=floor, previous=first
-    )
+    floor = read_statement(original[1], expected, floor=floor, previous=first)
     for key in profiles:
         profile = profile_doc(key)
         if sparse and key == old:
@@ -863,15 +937,7 @@ def _merge_and_rejoin(
         )
         previous = expected
         expected = {**previous, key: {"body": profile["body"]}}
-        floor = backups._restored_split_statement(
-            session,
-            endpoint,
-            table,
-            original[1],
-            expected,
-            floor=floor,
-            previous=previous,
-        )
+        floor = read_statement(original[1], expected, floor=floor, previous=previous)
     rankings(table, all_voters, before)
     if sparse:
         # Split the donor's three physical versions. Its original dense
@@ -885,15 +951,7 @@ def _merge_and_rejoin(
         backups._seed_cluster_docs_when_writable(
             cluster, session, table, {old: expected[old]}, sync_level="full_index"
         )
-        floor = backups._restored_split_statement(
-            session,
-            endpoint,
-            table,
-            original[1],
-            expected,
-            floor=floor,
-            previous=previous,
-        )
+        floor = read_statement(original[1], expected, floor=floor, previous=previous)
         rankings(table, all_voters, before)
         retired_terms.update(term_ids(old))
         term_seeds[old] = 53
@@ -905,9 +963,7 @@ def _merge_and_rejoin(
             {old: {"_embeddings": {"terms": replacement}}},
             sync_level="full_index",
         )
-        floor = backups._restored_split_statement(
-            session, endpoint, table, original[1], expected, floor=floor
-        )
+        floor = read_statement(original[1], expected, floor=floor)
         rankings(table, all_voters, before)
     # Carry a paginated read's actual token across the physical cover change.
     page, issue = hourly_read_response(
@@ -992,15 +1048,7 @@ def _merge_and_rejoin(
         previous = expected
         expected = {**previous, old: {"body": changed["body"]}}
         del expected[discarded]
-        floor = backups._restored_split_statement(
-            session,
-            endpoint,
-            table,
-            original[1],
-            expected,
-            floor=floor,
-            previous=previous,
-        )
+        floor = read_statement(original[1], expected, floor=floor, previous=previous)
         cluster.restart_cold_majority(metadata=True, voters=all_voters)
         cluster.restart_cold_majority(
             metadata=False, voters=all_voters, inspect_stopped=inspect_stopped
@@ -1020,9 +1068,7 @@ def _merge_and_rejoin(
     )
     _, groups = topology
     ranges = _ranges(cluster, topology)
-    floor = backups._restored_split_statement(
-        session, endpoint, table, groups, expected, floor=floor
-    )
+    floor = read_statement(groups, expected, floor=floor)
     (profile_group,) = [
         group for group, bounds in ranges.items() if _owned([old], bounds)
     ]
@@ -1105,6 +1151,7 @@ def _merge_and_rejoin(
         {key: value for key, value in expected.items() if value is not None},
         floor=floor,
         previous=previous,
+        admission_log=cluster.data_log_paths[2],
     )
     assert all(not path.exists() for path in staged)
     recovery = _recover_placement_indexes(
@@ -1141,6 +1188,7 @@ def test_merged_postings_check_each_voter_and_owner(monkeypatch, fault):
 
     def post(url, *, headers, json, timeout, allow_redirects):
         assert headers["Authorization"] == "service" and not allow_redirects
+        assert int(headers["X-Antfly-Timeout-Ms"]) == int(timeout * 1000) > 0
         assert json["limit"] >= 5
         (name,) = json["indexes"]
         calls.add((url, name))

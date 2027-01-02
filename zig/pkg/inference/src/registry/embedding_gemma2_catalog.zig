@@ -109,6 +109,7 @@ pub fn validate() !void {
 }
 
 test "EmbeddingGemma 2 catalog pins the complete executable contract" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try validate();
     const bundle = findBundleForHubRef("google", "embeddinggemma-2", bf16_bundle_variant).?;
     try std.testing.expectEqual(@as(usize, 13), bundle.artifacts().len);
@@ -125,3 +126,5 @@ test "EmbeddingGemma 2 catalog pins the complete executable contract" {
         url,
     );
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -26,7 +26,7 @@ from array import array
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from benchmark_cuda_gqa_decode_fused_prototype import Cuda, ptr, u32
+from cuda_driver import Cuda, ptr, u32
 
 
 KEYS, HEADS, CHANNELS = 567, 16, 72

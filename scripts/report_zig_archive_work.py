@@ -24,11 +24,11 @@ compiler time. Input archives may be installed products or cached build outputs.
 """
 
 import argparse
-from collections import defaultdict
 import json
-from pathlib import Path
 import re
 import subprocess
+from collections import defaultdict
+from pathlib import Path
 
 
 def parse_text_symbols(output):
@@ -85,6 +85,32 @@ def family(name):
 
 def category(name):
     lowered = name.lower()
+    prefix = lowered.removeprefix("l_").removeprefix("_")
+    if re.search(r"(?:^|\.)(?:array_)?hash_map\.", prefix):
+        return "hash_maps"
+    if re.search(
+        r"(?:^|\.)(?:array_list|multi_array_list|segmented_list|priority_queue)\.",
+        prefix,
+    ):
+        return "collections"
+    if re.search(r"(?:^|\.)(?:stable_sort\.|sort\.|mem\.sort)", prefix):
+        return "sorting"
+    if re.search(r"(?:^|\.)(?:log|logging)\.", prefix):
+        return "logging"
+    if re.search(r"(?:^|\.)fmt\.", prefix) or "printvalue" in prefix:
+        return "formatting"
+    if any(
+        token in prefix
+        for token in (
+            "panic.",
+            "debug.assert",
+            "errorreturntrace",
+            "debug.panic",
+            "debug.fullpanic",
+            "errorreturn",
+        )
+    ):
+        return "safety_and_errors"
     if "json.Stringify" in name or "json.stringify" in name:
         return "json_encoding"
     if "json.static" in name or "json.parse" in name or "json.Scanner" in name:

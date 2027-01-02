@@ -1440,6 +1440,14 @@ fn hydrateMemberRows(req: types.SearchRequest, alloc: Allocator, stored_alloc: A
                     if (comptime @TypeOf(hit) == *types.ChunkHit) hit.projected_match = project != null;
                 }
             }
+            if (full) |bytes| {
+                if (primary == null and hit.unit_metadata_json.len == 0 and
+                    (!req.include_stored or !req.include_all_fields or project != null) and
+                    internal_keys.isChunkArtifactRecordKey(key))
+                {
+                    hit.unit_metadata_json = try hierarchy_navigation.unitMetadataAlloc(alloc, bytes);
+                }
+            }
             const payload = full orelse hit.stored_data;
             if (payload) |bytes| try hydrateArtifactRevision(alloc, scratch, hit, bytes, loader, &states, common);
             if (!ancestors) continue;
@@ -4180,6 +4188,7 @@ test "reshapeChunkBackedResult hydrates direct chunk ancestors" {
     try std.testing.expectEqual(@as(usize, 1), result.hits.len);
     try std.testing.expectEqualStrings(chunk_key, result.hits[0].id);
     try std.testing.expect(result.hits[0].stored_data == null);
+    try std.testing.expectEqualStrings("{\"artifact_name\":\"document_units_v1\"}", result.hits[0].unit_metadata_json);
     try std.testing.expectEqualStrings("{\"title\":\"source\"}", result.hits[0].ancestor_source_data.?);
     try std.testing.expectEqualStrings("{\"unit_id\":\"page:000001\",\"text\":\"unit text\"}", result.hits[0].ancestor_unit_data.?);
 }

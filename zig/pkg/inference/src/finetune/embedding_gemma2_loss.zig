@@ -161,6 +161,7 @@ fn normalizationVjp(normalized: []const f64, gradient: []const f64, inverses: []
 }
 
 test "EG2 asymmetric MRL objective gradients match central differences" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var q = [_]f64{ 0.3, -0.7, 1.1, 0.5, -0.2, 0.9, -0.4, 0.7 };
     var c = [_]f64{ 0.7, -0.3, 0.5, 0.1, -0.4, 0.8, -0.6, 0.2, 0.9, 0.1, -0.7, 0.3 };
@@ -195,6 +196,7 @@ test "EG2 asymmetric MRL objective gradients match central differences" {
 }
 
 test "EG2 objective masks alternate positives and explicit negatives get gradients" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var r = try evaluate(std.testing.allocator, &.{ 1, 0 }, &.{ 1, 0, 1, 0, 0, 1 }, 2, &.{0}, &.{ 1, 0, 1 }, .{ .temperature = 0.5, .dimensions = &.{2} });
     defer r.deinit();
     try std.testing.expectApproxEqAbs(@log(1 + @exp(@as(f64, -2))), r.loss, 1e-12);
@@ -203,3 +205,5 @@ test "EG2 objective masks alternate positives and explicit negatives get gradien
     try std.testing.expect(r.candidate_grad[4] != 0);
     try std.testing.expectError(error.ContrastiveBatchHasNoNegatives, evaluate(std.testing.allocator, &.{ 1, 0 }, &.{ 1, 0 }, 2, &.{0}, &.{1}, .{ .dimensions = &.{2} }));
 }
+
+const built_architectures = @import("../architectures/built.zig");

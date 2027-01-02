@@ -39,11 +39,7 @@ pub fn bindDocumentAuthorityToGroup(req: db_mod.types.SearchRequest, group_id: u
 }
 
 pub fn checkQueryDeadline(req: db_mod.types.SearchRequest) !void {
-    if (req.cancellation) |value| {
-        if (value.isCancelled()) return error.Cancelled;
-    }
-    const deadline_ns = req.execution_deadline_ns orelse return;
-    if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+    return @import("query_response.zig").checkDeadline(&req);
 }
 
 pub const algebraic_law = db_mod.algebraic.law;
@@ -3763,6 +3759,12 @@ fn encodeOwnerQuery(
         // Exact-ID primary hydration has no scoring relation. Encoding its
         // implicit match-all as full_text_search would normalize into an
         // explicit text query, which the primary-only lookup gate rejects.
+    } else if (req.graph_metric_queries.len != 0 and req.graph_queries.len == 0 and
+        req.graph_retrievers.len == 0 and req.query == .match_all)
+    {
+        // Metric-only requests read the published graph. Synthesizing a
+        // scoring relation here makes the owner request a ranked text cut.
+        // Explicit text (including match_all) is encoded by the cases above.
     } else if ((dense_queries.len > 0 or sparse_queries.len > 0) and req.query == .match_all) {
         // The storage request defaults to match-all, but a vector-only query
         // has no text retrieval component. Serializing that default would make
@@ -3774,6 +3776,24 @@ fn encodeOwnerQuery(
 
     try out.append(alloc, '}');
     return try out.toOwnedSlice(alloc);
+}
+
+test "owner wire preserves the absence of text for a graph metric" {
+    const a = std.testing.allocator;
+    var req = db_mod.types.SearchRequest{
+        .graph_metric_queries = &.{.{ .name = "rank", .query = .{ .index_name = "edges", .metric_name = "rank" } }},
+        .query = .match_all,
+        .limit = 0,
+    };
+    for ([_]bool{ false, true }) |explicit| {
+        if (explicit) req.full_text = .{ .match_all = {} };
+        const wire = try encodeStorageKernelQueryRequest(a, req);
+        defer a.free(wire);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, wire, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(explicit, parsed.value.object.contains("full_text_search"));
+        try std.testing.expect(std.mem.indexOf(u8, wire, "\"rank\"") != null);
+    }
 }
 
 pub fn encodeStorageKernelQueryRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) ![]u8 {
@@ -8041,6 +8061,54 @@ pub fn hasBackgroundAnchor(req: db_mod.types.SearchRequest) bool {
     return statementPrimaryComponent(req) != null;
 }
 
+/// Lists that score the same primary can share a document predicate
+/// reader. A dense list joins that population only after capture proves
+/// its revision and identity generation match the text reader's cut.
+pub fn sharesPrimaryForTextFilters(req: db_mod.types.SearchRequest) bool {
+    if (req.doc_filter_bindings.len != 0 or req.aggregations_json.len != 0) return false;
+    // One unnamed text partner is already the selected reader.
+    if (req.full_text_queries.len == 0) return req.full_text != null and req.dense_queries.len != 0;
+    const primary = req.primary_text_index_name orelse return false;
+    if (primary.len == 0) return false;
+    if (req.index_name) |name| if (!std.mem.eql(u8, name, primary)) return false;
+    for (req.full_text_queries) |list| {
+        if (!std.mem.eql(u8, list.index_name, primary)) return false;
+    }
+    return true;
+}
+
+test "local query contract shares the predicate reader only for lists on the same bound primary" {
+    const first = db_mod.types.NamedFullTextQuery{ .name = "first", .index_name = "main", .query = .match_all };
+    var second = first;
+    second.name = "second";
+    var req: db_mod.types.SearchRequest = .{
+        .primary_text_index_name = "main",
+        .full_text_queries = &.{ first, second },
+        .list_filters = &.{.{ .list = "first", .filter_query_json = "{}" }},
+    };
+    try std.testing.expect(sharesPrimaryForTextFilters(req));
+    try std.testing.expect(!hasUniqueHybridPrimary(req));
+    req.dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 1, 0 }, .k = 1 } }};
+    try std.testing.expect(sharesPrimaryForTextFilters(req));
+    var single = req;
+    single.full_text_queries = &.{};
+    try std.testing.expect(!sharesPrimaryForTextFilters(single));
+    single.full_text = .{ .match = .{ .field = "body", .text = "alpha" } };
+    try std.testing.expect(sharesPrimaryForTextFilters(single));
+    req.aggregations_json = "{}";
+    try std.testing.expect(!sharesPrimaryForTextFilters(req));
+    req.aggregations_json = "";
+    req.index_name = "different";
+    try std.testing.expect(!sharesPrimaryForTextFilters(req));
+    req.index_name = "main";
+    second.index_name = "different";
+    req.full_text_queries = &.{ first, second };
+    try std.testing.expect(!sharesPrimaryForTextFilters(req));
+    try std.testing.expect(hasUniqueHybridPrimary(req));
+    req.primary_text_index_name = null;
+    try std.testing.expect(!sharesPrimaryForTextFilters(req));
+}
+
 pub fn hasUniqueHybridPrimary(req: db_mod.types.SearchRequest) bool {
     const primary = statementPrimaryComponent(req) orelse return false;
     const lists = req.full_text_queries;
@@ -8094,8 +8162,11 @@ pub fn primaryMembershipPage(req: db_mod.types.SearchRequest) bool {
 pub fn primaryStatementRows(req: db_mod.types.SearchRequest) bool {
     if (req.order_by.len != 0 and (req.order_by.len != 1 or req.order_by[0].desc or
         !std.mem.eql(u8, req.order_by[0].field, "_id"))) return false;
+    if (req.search_after.len != 0 and
+        (req.order_by.len != 1 or req.offset != 0 or req.limit == 0 or req.count_only or req.include_stored or
+            req.search_after.len != 1 or req.search_after[0] != .string)) return false;
     return req.aggregations_json.len == 0 and req.relation_aggregations_json.len == 0 and
-        req.search_after.len == 0 and req.search_before.len == 0 and req.index_name == null and req.primary_text_index_name == null and
+        req.search_before.len == 0 and req.index_name == null and req.primary_text_index_name == null and
         (req.return_mode == .parent or req.return_mode == .member) and !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and req.hierarchy_children == null and
         req.highlight == null and supportsPrimaryRowFilters(req) and req.query == .match_all and
         (req.full_text == null or req.full_text.? == .match_all) and req.full_text_queries.len == 0 and
@@ -8126,6 +8197,20 @@ test "local query contract recognizes an ID ordered graph-only statement across 
     try std.testing.expect(primaryMembershipPage(remote.req));
     try std.testing.expect(!remote.req.include_stored);
     try std.testing.expectEqualStrings("_id", remote.req.order_by[0].field);
+    var next = remote.req;
+    next.search_after = &.{.{ .string = "row-4096" }};
+    try std.testing.expect(primaryMembershipPage(next));
+    const after = try encodeQueryRequest(a, next);
+    defer a.free(after);
+    var page = try query_contract.parseQueryRequest(a, null, "docs", after);
+    defer page.deinit(a);
+    try std.testing.expect(primaryMembershipPage(page.req));
+    try std.testing.expectEqualStrings("row-4096", page.req.search_after[0].string);
+    next.search_after = &.{.{ .integer = 1 }};
+    try std.testing.expect(!primaryMembershipPage(next));
+    next.search_after = page.req.search_after;
+    next.order_by = &.{};
+    try std.testing.expect(!primaryMembershipPage(next));
     reservation.order_by = &.{.{ .field = "_id", .desc = true }};
     try std.testing.expect(!primaryMembershipPage(reservation));
     reservation.order_by = &.{};

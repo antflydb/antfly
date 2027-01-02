@@ -24,9 +24,15 @@ from recovery.quepaxa_journals import (
     HISTORY_PACKAGE,
     check_result_journals,
     require_transfer_coverage,
+    resolve_catalog_generation,
     resolve_generation,
 )
-from recovery.quepaxa import CheckpointPrefixes, Shard, parse_consensus_owner
+from recovery.quepaxa import (
+    CATALOG_GROUP,
+    CheckpointPrefixes,
+    Shard,
+    parse_consensus_owner,
+)
 from recovery.quepaxa_history import HistoryDirectory, history_fields
 from recovery.replica_directories import Directory
 from recovery.replica_inventory import collect_stopped
@@ -66,6 +72,18 @@ def generation_fields(target, generation, scope, generations, cache):
     }
 
 
+def catalog_fields(target, generation, voters, voter_generation, generations, cache):
+    """Pin the encrypted projection and the exact roster for the metadata MAC."""
+    package = generation.snapshot
+    _, digest = pin_inventory_file(package, generations[package], cache)
+    return {
+        "quepaxa_generation": generation.catalog_pin(
+            target.owner, voters, voter_generation
+        ),
+        "quepaxa_package_sha256": digest,
+    }
+
+
 def collect_replicas(
     incarnation,
     members,
@@ -76,19 +94,38 @@ def collect_replicas(
     validate_root=None,
     data_snapshot_scope=None,
     validate_catalog=None,
+    retained_catalog_voters=(),
+    catalog_snapshot_profiles=(),
     indexes=None,
     retired_members=(),
     replica_envelopes_pin=None,
     auth_roots=(),
+    retained_returns=None,
 ):
     """Collect the exact directory set for live and explicitly retired QuePaxa voters."""
     if not re.fullmatch(r"[0-9a-f]{32}", incarnation):
         raise ValueError("expected the 32-character catalog incarnation")
     scope = incarnation.encode().hex()
     prefixes = CheckpointPrefixes()
+    historical = {}
+    for path, roster in retained_catalog_voters:
+        root = Path(path).absolute()
+        if root in historical:
+            raise ValueError("duplicate retained catalog roster")
+        historical[root] = roster
+
+    snapshot_profiles = {}
+    for path, profile in catalog_snapshot_profiles:
+        root = Path(path).absolute()
+        if root in snapshot_profiles:
+            raise ValueError("duplicate catalog snapshot profile")
+        snapshot_profiles[root] = profile
 
     def prepare(node, root, options, generations, cache, retained):
-        targets = list(derive_targets(node, scope, root, *options))
+        # Only registered, stopped donors can simultaneously retain a sealed
+        # archive and its old WAL. Decide from the same pinned disk walk.
+        extra = {"generations": generations} if retained_returns else {}
+        targets = list(derive_targets(node, scope, root, *options, **extra))
         manifests = {
             (root / target.path).parent / "archive.v1.json"
             for _, target, _ in targets
@@ -104,19 +141,46 @@ def collect_replicas(
         selected = {}
         if validate_root is not None:
             selected = select_data_wals(root, targets, generations, data_snapshot_scope)
+        fields = {}
+        if validate_catalog is not None:
+            rebuilt = validate_catalog(root, generations, retained=retained)
+            catalog = resolve_catalog_generation(root, generations)
+            if rebuilt is not None and catalog.snapshot is None:
+                fields["wal"] = {"quepaxa_voter_generation": rebuilt}
+            if catalog.snapshot is not None:
+                (position,) = (
+                    i for i, (_, t, _) in enumerate(targets) if t.role == "wal"
+                )
+                label, target, profile = targets[position]
+                if parse_consensus_owner(target.owner)[2] != CATALOG_GROUP:
+                    raise ValueError("agent cannot select a catalog snapshot")
+                path = str(catalog.wal.relative_to(root))
+                targets[position] = label, target._replace(path=path), profile
+                roster = historical.pop(root, None) if retained else None
+                fields[path] = catalog_fields(
+                    target,
+                    catalog,
+                    sorted(members) if roster is None else roster,
+                    rebuilt,
+                    generations,
+                    cache,
+                )
+                fields[path]["catalog_recovery_profile"] = snapshot_profiles.pop(
+                    root, options[1]
+                )
         packages = {
             (root / t.path).parent / HISTORY_PACKAGE
             for _, t, _ in targets
             if isinstance(t, HistoryDirectory) and "snapshot_index" in t.quepaxa_history
         }
         packages.update(g.snapshot for g in selected.values())
+        if validate_catalog is not None and catalog.snapshot is not None:
+            packages.add(catalog.snapshot)
         require_transfer_coverage(generations, packages)
         if validate_root is not None:
             check_result_journals(
                 root, generations, (t for _, t, _ in targets), prefixes=prefixes
             )
-        if validate_catalog is not None:
-            validate_catalog(root, generations, retained=retained)
         history = {}
         if validate_root is not None:
             validate_root(root, generations, cache, *options)
@@ -138,7 +202,6 @@ def collect_replicas(
                         profile,
                     )
                 )
-        fields = {}
         for _, target, _ in targets:
             if isinstance(target, HistoryDirectory):
                 fields[target.path] = history_fields(root, target, generations, cache)
@@ -161,7 +224,7 @@ def collect_replicas(
                 )
         return targets, history, fields
 
-    return collect_stopped(
+    manifest = collect_stopped(
         "QuePaxa",
         members,
         voters,
@@ -174,7 +237,13 @@ def collect_replicas(
         auth_roots=auth_roots,
         indexes=indexes,
         data_roots=validate_root is not None,
+        retained_returns=retained_returns,
     )
+    if snapshot_profiles:
+        raise ValueError("recovery profile without a matching selected catalog")
+    if historical:
+        raise ValueError("retained roster without a matching selected catalog")
+    return manifest
 
 
 def validate_collection(manifest):

@@ -338,6 +338,7 @@ pub fn exportBundle(allocator: Allocator, io: std.Io, source_dir: []const u8, ou
 }
 
 test "gliner boundary private publication cleanup preserves pending cancellation and published files" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const test_io = std.testing.io;
     var temporary = std.testing.tmpDir(.{});
@@ -406,6 +407,7 @@ test "gliner boundary private publication cleanup preserves pending cancellation
 }
 
 test "gliner boundary conversion rejects invalid destination and cancellation before files" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     try std.testing.expectError(error.InvalidOutputPath, exportBundle(a, std.testing.io, "/unused", "", .{}));
     const Cancel = struct {
@@ -417,6 +419,7 @@ test "gliner boundary conversion rejects invalid destination and cancellation be
 }
 
 test "gliner boundary conversion pinned small FP32 roundtrip and same size substitution" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const source = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -457,6 +460,7 @@ test "gliner boundary conversion pinned small FP32 roundtrip and same size subst
 // unreviewed HuggingFace pull's -- the conversion tool itself grants no
 // execution permission either way; only the production table does.
 test "gliner boundary conversion synthesizes a manifest gated on reviewed qualification, never a mutation after publish" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const source = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_BASE_MODEL_DIR") orelse return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -486,3 +490,5 @@ test "gliner boundary conversion synthesizes a manifest gated on reviewed qualif
     try std.testing.expect(std.mem.indexOf(u8, unqualified_manifest_bytes, "\"tasks\":[]") != null);
     try std.testing.expect(std.mem.indexOf(u8, unqualified_manifest_bytes, "\"capabilities\":") == null);
 }
+
+const built_architectures = @import("architectures/built.zig");

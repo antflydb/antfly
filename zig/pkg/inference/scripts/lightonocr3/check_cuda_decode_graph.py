@@ -40,13 +40,13 @@ D = Driver(cli.artifact)
 results = []
 functions = {}
 for name in [
-    "lighton_attention_write_suffix",
-    "lighton_attention_chunks",
-    "lighton_attention_chunks128",
-    "lighton_attention_grouped_chunks32",
-    "lighton_attention_grouped_chunks128",
+    "antfly_paged_kv_write_f32_f16",
+    "antfly_paged_attention_chunks32_d256",
+    "antfly_paged_attention_chunks128_d256",
+    "antfly_paged_gqa4_chunks32_d256",
+    "antfly_paged_gqa4_chunks128_d256",
     "antfly_paged_attention_combine_partials_d256",
-    "lighton_graph_advance",
+    "antfly_decode_graph_advance_positions",
 ]:
     f = c.c_void_p()
     D.call("cuModuleGetFunction", c.byref(f), D.module, c.c_char_p(name.encode()))
@@ -172,20 +172,20 @@ try:
                             ) or (heads == 16 and chunk == 128 and p.items >= 16)
                             packet_chunk_name = (
                                 (
-                                    "lighton_attention_grouped_chunks128"
+                                    "antfly_paged_gqa4_chunks128_d256"
                                     if chunk == 128
-                                    else "lighton_attention_grouped_chunks32"
+                                    else "antfly_paged_gqa4_chunks32_d256"
                                 )
                                 if grouped_packet
                                 else (
-                                    "lighton_attention_chunks128"
+                                    "antfly_paged_attention_chunks128_d256"
                                     if chunk == 128
-                                    else "lighton_attention_chunks"
+                                    else "antfly_paged_attention_chunks32_d256"
                                 )
                             )
                             args = (c.c_void_p * 1)(c.addressof(p))
                             launch(
-                                "lighton_attention_write_suffix",
+                                "antfly_paged_kv_write_f32_f16",
                                 (math.ceil(kh * 256 / 128), p.items),
                                 args,
                                 stream,
@@ -212,7 +212,11 @@ try:
                             c.addressof(pos), c.addressof(counter), c.addressof(count)
                         )
                         launch(
-                            "lighton_graph_advance", (1, 1), advance_args, stream, 512
+                            "antfly_decode_graph_advance_positions",
+                            (1, 1),
+                            advance_args,
+                            stream,
+                            512,
                         )
                 max_error = 0.0
                 for index in range(replays + 1):

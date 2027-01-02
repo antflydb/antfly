@@ -44,12 +44,16 @@ pub const source_0 =
     \\
 ;
 
-const grouped_projection = @import("std").mem.cutPrefix(
-    u8,
-    @embedFile("metal/grouped_q4_0_projection.metal"),
-    @import("../../source_boundary.zig").apache_header,
-).?;
+// The plane-table kernels live in `lib/tile`'s `grouped_q4_0_projection.zig`.
+const grouped_projection = @import("antfly_tile").grouped_q4_0_projection.metal_source;
+// The ordered pair lives in `lib/tile`'s `q4_0_ordered_pair.zig`.
+const ordered_pair = @import("antfly_tile").q4_0_ordered_pair.metal_source;
 
-const directory = @import("std").mem.cutPrefix(u8, @embedFile("metal/grouped_route_directory.metal"), @import("../../source_boundary.zig").apache_header).?;
+// The A4B MoE block's expert count (128) and gathered FP32 input row width
+// (2816) are this family's shape; the routed-grouping description itself
+// (first-use expert order, stable within-expert rank) lives in
+// `lib/tile`'s `quant_matmul.zig` (`routeDirectoryMetalSource`), shared
+// with any other caller needing the same first-use-ordered directory.
+const directory = @import("antfly_tile").quant_matmul.routeDirectoryMetalSource(.{ .experts = 128, .input_width = 2816, .short_limit = 8 });
 
-pub const source_1 = program.join(&.{ program.render(program_0, .{ .name = "antfly_q4_0_linear_mm_sg_unrolled", .literal_0 = "2u" }), program.render(program_0, .{ .name = "antfly_q4_0_linear_mm_sg_aligned", .literal_0 = "0u" }), aligned_tail, program.render(program_0, .{ .name = "q4_0_f32_dense_projection_64x64", .literal_0 = "3u" }), program.metal(grouped_projection), program.metal(directory) });
+pub const source_1 = program.join(&.{ program.render(program_0, .{ .name = "antfly_q4_0_linear_mm_sg_unrolled", .literal_0 = "2u" }), program.render(program_0, .{ .name = "antfly_q4_0_linear_mm_sg_aligned", .literal_0 = "0u" }), aligned_tail, program.render(program_0, .{ .name = "q4_0_f32_dense_projection_64x64", .literal_0 = "3u" }), program.metal(grouped_projection), program.metal(ordered_pair), program.metal(directory) });

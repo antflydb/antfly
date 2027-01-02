@@ -47,13 +47,21 @@ pub fn sessionPhysicalRecoveryFailure(err: anyerror) anyerror {
 
 /// The driver supplies authenticated retained-state observation and one existing
 /// recovery quantum. There is deliberately no SQL execution or plan-refresh
-/// callback. Pending replies may yield; every other failure retains its class.
+/// callback. The outer budget covers multiple bounded delivery attempts.
 pub fn drainSealedSession(driver: anytype) !void {
     var quanta: u8 = 0;
     while (true) {
         try driver.check();
         const complete = driver.step() catch |err| switch (err) {
             error.MetadataMutationOutcomeUnknown => false,
+            // A participant pass may have a shorter deadline than the
+            // owning command. Only reobserve the same durable seal while
+            // the original budget and cancellation token still permit it.
+            error.DeadlineExceeded => {
+                try driver.check();
+                try driver.pause();
+                continue;
+            },
             else => return err,
         };
         if (complete) return;
@@ -80,15 +88,24 @@ test "SQL implicit abort rejoins exact owned terminal abort after sealed rejecti
         acknowledged: bool = false,
         lose_reply: bool = true,
         lost_handoff: bool = false,
+        timed_out_pass: bool = false,
+        expired: bool = false,
+        expire_during_pass: bool = false,
         replace_after_handoff: bool = false,
         pub fn check(self: *@This()) !void {
             self.checks += 1;
             if (self.canceled or self.checks > 40) return error.Canceled;
+            if (self.expired) return error.DeadlineExceeded;
         }
         pub fn step(self: *@This()) !bool {
             self.calls += 1;
             if (!std.mem.eql(u8, &self.expected, &self.retained)) return error.ExternalTransactionDecisionChanged;
             if (self.acknowledged) return true;
+            if (self.timed_out_pass and self.calls == 1) {
+                if (self.replace_after_handoff) self.retained = @splat(8);
+                if (self.expire_during_pass) self.expired = true;
+                return error.DeadlineExceeded;
+            }
             if (self.lost_handoff and self.calls == 1) {
                 if (self.replace_after_handoff) self.retained = @splat(8);
                 return sessionPhysicalRecoveryFailure(error.SqlPreparedTransactionNotFound);
@@ -132,6 +149,18 @@ test "SQL implicit abort rejoins exact owned terminal abort after sealed rejecti
     var replaced: Driver = .{ .committed = true, .lost_handoff = true, .replace_after_handoff = true };
     try std.testing.expectError(error.ExternalTransactionDecisionChanged, drainSealedSession(&replaced));
     try std.testing.expect(!replaced.acknowledged);
+    // A two-second participant delivery pass can expire before the
+    // caller's budget. Retry observation, including the seal check.
+    var delayed: Driver = .{ .timed_out_pass = true };
+    try drainSealedSession(&delayed);
+    try std.testing.expect(delayed.acknowledged);
+    try std.testing.expectEqual(19, delayed.release_quanta);
+    var changed: Driver = .{ .timed_out_pass = true, .replace_after_handoff = true };
+    try std.testing.expectError(error.ExternalTransactionDecisionChanged, drainSealedSession(&changed));
+    try std.testing.expectEqual(0, changed.release_quanta);
+    var expired: Driver = .{ .timed_out_pass = true, .expire_during_pass = true };
+    try std.testing.expectError(error.DeadlineExceeded, drainSealedSession(&expired));
+    try std.testing.expectEqual(1, expired.calls);
     var foreign: Driver = .{ .retained = @splat(8) };
     try std.testing.expectError(error.ExternalTransactionDecisionChanged, drainSealedSession(&foreign));
     try std.testing.expectEqual(@as(usize, 0), foreign.release_quanta);

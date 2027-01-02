@@ -1,0 +1,67 @@
+[
+ {
+  "name": "warmup-320x240",
+  "images": [
+   "scene-320x240.png"
+  ],
+  "text": "Describe this image in two sentences. What number is on the sign?",
+  "max_tokens": 16
+ },
+ {
+  "name": "640x480",
+  "images": [
+   "scene-640x480.png"
+  ],
+  "text": "Describe this image in two sentences. What number is on the sign?",
+  "max_tokens": 64
+ },
+ {
+  "name": "1000x750-padded",
+  "images": [
+   "scene-1000x750.png"
+  ],
+  "text": "Describe this image in two sentences. What number is on the sign?",
+  "max_tokens": 64
+ },
+ {
+  "name": "invoice-1200x360-rgba",
+  "images": [
+   "invoice.png"
+  ],
+  "text": "Transcribe the text in this image.",
+  "max_tokens": 64
+ },
+ {
+  "name": "two-images",
+  "images": [
+   "scene-640x480.png",
+   "scene-320x240.png"
+  ],
+  "text": "What numbers are on the signs in the two images, in order?",
+  "max_tokens": 64
+ },
+ {
+  "name": "1280x960",
+  "images": [
+   "scene-1280x960.png"
+  ],
+  "text": "Describe this image in two sentences. What number is on the sign?",
+  "max_tokens": 64
+ },
+ {
+  "name": "2048x1536",
+  "images": [
+   "scene-2048x1536.png"
+  ],
+  "text": "Describe this image in two sentences. What number is on the sign?",
+  "max_tokens": 64
+ },
+ {
+  "name": "4096x4096",
+  "images": [
+   "scene-4096x4096.png"
+  ],
+  "text": "Describe this image in two sentences. What number is on the sign?",
+  "max_tokens": 64
+ }
+]

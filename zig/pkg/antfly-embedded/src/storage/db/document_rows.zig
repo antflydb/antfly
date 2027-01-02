@@ -95,7 +95,7 @@ pub const Implementation = struct {
         if (input.fields.len > 256 or input.conditions.len > 256 or input.index != null or input.after != null or input.lower != null or input.upper != null) return error.InvalidRelationalRowsRequest;
         if (input.text_filter) |filter| {
             if (text == null or !text.?.matches(filter)) return error.InvalidTextFilterOwner;
-            if (!input.auto_index) return error.UnsupportedSqlExecution;
+            if (input.auto_index != (filter.format == .query_string)) return error.UnsupportedSqlExecution;
         } else if (text != null) return error.InvalidTextFilterOwner;
         const version = if (schema) |view| view.version() else 0;
         if (input.schema_version) |expected| if (expected != version) return error.PreparedGenerationChanged;

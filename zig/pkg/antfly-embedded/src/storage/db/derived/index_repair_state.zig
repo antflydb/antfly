@@ -62,21 +62,22 @@ pub const Location = struct {
     lock_key: []const u8,
     path: []const u8,
     storage: ?storage_io.Storage = null,
-    parent: ?*const Protection = null,
+    /// Required even for a plaintext checkpoint. It must be chosen at
+    /// acquisition, before a missing checkpoint can be created.
+    parent: ?*const Protection,
     /// Native checkpoint operations borrow their caller's runtime. The
     /// process-wide debug runtime is retained only for compatibility callers
     /// that do not yet have an owning runtime to pass.
     io: std.Io = std.Options.debug_io,
 
-    pub fn native(path: []const u8) Location {
-        return .{
-            .lock_key = path,
-            .path = path,
-        };
+    fn native(path: []const u8) Location {
+        if (!builtin.is_test) @compileError("use the mounted repair checkpoint location");
+        return nativeWithIo(path, std.testing.io, null);
     }
 
-    pub fn nativeWithIo(path: []const u8, io: std.Io) Location {
+    pub fn nativeWithIo(path: []const u8, io: std.Io, parent: ?*const Protection) Location {
         return .{
+            .parent = parent,
             .lock_key = path,
             .path = path,
             .io = io,
@@ -395,7 +396,7 @@ pub const ExpectedTransition = struct {
 
 const checkpoint_alloc = std.heap.page_allocator;
 var checkpoint_registry_mutex: std.atomic.Mutex = .unlocked;
-var checkpoint_locks: std.StringHashMapUnmanaged(*CheckpointLock) = .empty;
+var checkpoint_locks: @import("../../../common/string_pointer_map.zig").StringPointerMap(CheckpointLock) = .empty;
 
 const CheckpointLock = struct {
     path: []u8,
@@ -440,9 +441,9 @@ fn acquire(path: []const u8) !Guard {
         };
         lock.* = .{ .path = owned_path };
         gop.key_ptr.* = owned_path;
-        gop.value_ptr.* = lock;
+        gop.set(lock);
     }
-    const lock = gop.value_ptr.*;
+    const lock = gop.value();
     lock.refs += 1;
     checkpoint_registry_mutex.unlock();
     platform_sync.lockYielding(&lock.mutex);
@@ -1274,6 +1275,7 @@ test "index repair state persists through backend storage" {
         .lock_key = "memory-replica:index-repair",
         .path = "/replica/index_repair.checkpoint",
         .storage = memory.storage(),
+        .parent = null,
     };
 
     var initial = try loadOrCreateAt(alloc, location, 8);

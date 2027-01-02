@@ -1097,11 +1097,7 @@ pub const ServingSource = struct {
             };
             initialized += 1;
         }
-        stable_sort.sort(external_source_api.FileEntry, files, {}, struct {
-            fn less(_: void, l: external_source_api.FileEntry, r: external_source_api.FileEntry) bool {
-                return std.mem.lessThan(u8, l.file_id, r.file_id);
-            }
-        }.less);
+        external_source_api.FileEntry.sortById(files);
         view.inventory.files = files;
         view.scanner.inventory = view.inventory;
         view.catalog_files = true;

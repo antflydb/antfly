@@ -77,7 +77,12 @@ fn keyEnvelope(managed: Managed) Envelope {
     return .{ .provider = managed.provider, .identity = managed.identity() };
 }
 
+pub const Wrapped = record.SealedEnvelope;
+
 pub const Material = struct {
+    // open owns the registration. The zero-copy unlock API returns a
+    // borrowed descriptor to callers retaining the authenticated bytes.
+    registration: ?record.KeyDependency.Registration = null,
     key: record.DataKey,
     store_id: [16]u8,
     index_format: IndexFormat = .primary,
@@ -93,9 +98,22 @@ pub const Material = struct {
 
     pub fn deinit(self: *Material) void {
         std.crypto.secureZero(u8, &self.key);
+        if (self.registration) |*entry| entry.deinit();
+        self.registration = null;
+    }
+
+    pub fn takeRegistration(self: *Material) !record.KeyDependency.Registration {
+        const entry = self.registration orelse return error.MissingDirectoryKeyDependency;
+        self.registration = null;
+        return entry;
     }
 
     pub fn wrap(self: *const Material, alloc: std.mem.Allocator, io: std.Io, managed: Managed) ![]u8 {
+        if (!@import("builtin").is_test) @compileError("use wrapTracked and retain the directory key dependency");
+        return (try self.wrapTracked(alloc, io, managed)).encoded;
+    }
+
+    pub fn wrapTracked(self: *const Material, alloc: std.mem.Allocator, io: std.Io, managed: Managed) !Wrapped {
         if (!self.index_format.includes(managed.minimum_index_format)) return error.LsmDirectoryIndexProtectionRequired;
         var payload: [pinned_payload_bytes]u8 = undefined;
         defer std.crypto.secureZero(u8, &payload);
@@ -103,17 +121,20 @@ pub const Material = struct {
         @memcpy(payload[16..payload_bytes], &self.key);
         payload[payload_bytes] = @backingInt(self.index_format);
         std.mem.writeInt(u16, payload[payload_bytes + 1 ..][0..2], @backingInt(WalCipher.aes256_gcm), .little);
-        return keyEnvelope(managed).wrap(alloc, io, &payload);
+        return keyEnvelope(managed).wrapTracked(alloc, io, &payload);
     }
 };
 
-pub fn open(_: std.mem.Allocator, managed: Managed, encoded: []const u8) !Material {
+pub fn open(alloc: std.mem.Allocator, managed: Managed, encoded: []const u8) !Material {
     var dependency: record.KeyDependency = undefined;
-    return unlock(managed, encoded, &dependency);
+    var opened = try unlock(managed, encoded, &dependency);
+    errdefer opened.deinit();
+    opened.registration = try dependency.register(alloc);
+    return opened;
 }
 
-/// The dependency borrows the authenticated input. Only the key material
-/// outlives the envelope on a normal directory mount.
+/// The dependency borrows the authenticated input. Mounted directories
+/// retain both under the backend lock until rewrap or close.
 pub fn unlock(managed: Managed, encoded: []const u8, dependency: *record.KeyDependency) !Material {
     if (encoded.len > max_envelope_bytes) return error.CorruptInput;
     var payload: [pinned_payload_bytes]u8 = undefined;
@@ -129,6 +150,28 @@ pub fn unlock(managed: Managed, encoded: []const u8, dependency: *record.KeyDepe
 /// An owned public receipt for one authenticated envelope. Its identity
 /// survives closure and rewrap of the writer. It carries no key material.
 pub const Inventory = struct {
+    /// One entry per immutable envelope. Multiple exports of one generation
+    /// retain the same bytes and contribute independent pins.
+    pub const Retained = struct {
+        registration: record.KeyDependency.Registration,
+        digest: [32]u8,
+        size_bytes: usize,
+        pins: usize,
+
+        pub fn lessThan(_: void, a: Retained, b: Retained) bool {
+            return std.mem.lessThan(u8, &a.digest, &b.digest);
+        }
+
+        pub fn jsonStringify(self: Retained, stream: anytype) @TypeOf(stream.*).Error!void {
+            try self.registration.value.writeReport(stream, .directory, .{
+                .sha256 = std.fmt.bytesToHex(self.digest, .lower)[0..],
+                .size_bytes = self.size_bytes,
+                .pins = self.pins,
+            }, .{});
+        }
+    };
+
+    pinned_checkpoints: []Retained = &.{},
     dependency: record.KeyDependency,
     size_bytes: usize,
     digest: [32]u8,
@@ -158,6 +201,8 @@ pub const Inventory = struct {
     }
 
     pub fn deinit(self: *Inventory, a: std.mem.Allocator) void {
+        for (self.pinned_checkpoints) |*item| item.registration.deinit();
+        a.free(self.pinned_checkpoints);
         self.dependency.free(a);
         self.* = undefined;
     }
@@ -170,8 +215,9 @@ pub const Inventory = struct {
             .sha256 = std.fmt.bytesToHex(self.digest, .lower)[0..],
             .store_id = std.fmt.bytesToHex(self.store_id, .lower)[0..],
             .index_format = @tagName(self.index_format),
-            .required_wal_cipher = if (self.required_wal_cipher) |suite| suite.name() else null,
-        }, .{});
+            .required_wal_cipher = if (self.required_wal_cipher) |suite| std.json.Value{ .string = suite.name() } else std.json.Value.null,
+            .pinned_checkpoints = if (self.pinned_checkpoints.len != 0) self.pinned_checkpoints else null,
+        }, .{ .emit_null_optional_fields = false });
     }
 };
 
@@ -249,6 +295,21 @@ test "managed directory key binds the owner and preserves store identity across 
     var current = try open(alloc, old, envelope);
     defer current.deinit();
     try std.testing.expect(current.index_format == .primary);
+    {
+        var receipt = blk: {
+            const temporary = try alloc.dupe(u8, envelope);
+            defer alloc.free(temporary);
+            var donor = try open(alloc, old, temporary);
+            defer donor.deinit();
+            var transferred = try donor.takeRegistration();
+            errdefer transferred.deinit();
+            try std.testing.expectError(error.MissingDirectoryKeyDependency, donor.takeRegistration());
+            break :blk transferred;
+        };
+        defer receipt.deinit();
+        try std.testing.expect(receipt.value.eql(current.registration.?.value));
+        try std.testing.expectEqualStrings("a", receipt.value.key_id);
+    }
     // Rewrap preserves coverage. Only an indexed owner satisfies a table mount.
     var requested = new;
     requested.index_format = IndexFormat.current;
@@ -266,7 +327,7 @@ test "managed directory key binds the owner and preserves store identity across 
     std.mem.writeInt(u16, payload[payload_bytes + 1 ..][0..2], @backingInt(WalCipher.aes256_gcm), .little);
     for ([_]u8{ 1, 11, 13, 255 }) |tag| {
         payload[payload_bytes] = tag;
-        const unknown = try keyEnvelope(new).wrap(alloc, io, &payload);
+        const unknown = (try keyEnvelope(new).wrapTracked(alloc, io, &payload)).encoded;
         defer alloc.free(unknown);
         try std.testing.expectError(error.CorruptInput, open(alloc, new, unknown));
         try std.testing.expectError(error.CorruptInput, verifyRetainedEnvelopeJson(alloc, new, unknown));

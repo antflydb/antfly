@@ -35,6 +35,34 @@ fn cache(comptime T: type, a: std.mem.Allocator, keys: *const [128][8]u8) !u64 {
     return sum;
 }
 
+// Exercise the insert and existing-key paths used by projection tries and
+// registries, then retrieve each canonical key together with its pointer.
+fn slots(comptime T: type, a: std.mem.Allocator, keys: *const [128][8]u8) !u64 {
+    const Map = if (baseline) std.StringHashMapUnmanaged(*T) else @import("pointer_map").StringPointerMap(T);
+    var map: Map = .empty;
+    defer map.deinit(a);
+    var rows: [128]T = undefined;
+    var sum: u64 = 0;
+    for (0..2) |_| {
+        for (&rows, keys, 0..) |*row, *key, i| {
+            const slot = try map.getOrPut(a, key);
+            if (slot.found_existing) {
+                sum +%= (if (baseline) slot.value_ptr.* else slot.value()).index;
+            } else {
+                row.* = .{ .index = @intCast(i) };
+                if (baseline) slot.value_ptr.* = row else slot.set(row);
+            }
+        }
+    }
+    for (keys) |*key| {
+        const entry = map.getEntry(key).?;
+        const name = if (baseline) entry.key_ptr.* else entry.key;
+        sum +%= name[0];
+        sum +%= (if (baseline) entry.value_ptr.* else entry.value).index;
+    }
+    return sum;
+}
+
 fn envelope(comptime T: type, a: std.mem.Allocator, sequence: usize) !u64 {
     const writer = if (baseline) std.json.Stringify else @import("json").recordWriter;
     const value: T = .{ .schema_version = 3, .request = .{}, .payload = .{ .sequence = @intCast(sequence) } };
@@ -57,6 +85,16 @@ pub fn run(comptime now: fn () u64) !void {
         }
     }
     std.debug.print("cache-cycle {d} {d}\n", .{ (now() - start) / rounds, sum });
+
+    sum = 0;
+    const slot_start = now();
+    for (0..rounds) |_| {
+        inline for (.{ u16, u32, u64 }) |I| {
+            pool.reset();
+            sum +%= try slots(struct { index: I }, pool.allocator(), &keys);
+        }
+    }
+    std.debug.print("map-slots {d} {d}\n", .{ (now() - slot_start) / rounds, sum });
 
     sum = 0;
     const write_start = now();

@@ -313,6 +313,7 @@ const CancellationBarrier = struct {
 };
 
 test "gliner boundary socket transport gate disconnect retry metrics and shutdown without model" {
+    try built_architectures.skipUnless(.gliner);
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
@@ -402,6 +403,7 @@ test "gliner boundary socket transport gate disconnect retry metrics and shutdow
 }
 
 test "gliner boundary socket pinned small real HTTP success atomic recovery and metrics" {
+    try built_architectures.skipUnless(.gliner);
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     const requested = platform.env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -527,3 +529,5 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
     };
     return &result;
 }
+
+const built_architectures = @import("../architectures/built.zig");

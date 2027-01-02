@@ -23,7 +23,7 @@ Native extraction still runs first. A page whose only trigger is `too_short` can
 | region | A compact interior envelope around **all** nonwhite pixels, including faint marks. Keep padding and decline extreme aspect ratios. | One standard reader request with `ink_region:left:top:right:bottom` in the trigger reasons |
 | uncertain | Any remaining case, including ambiguous photographs, transparent pixels, excessive size and unsupported codecs | Original page sent to the configured reader |
 
-A pinned grounded reader without a separate detector can also receive a full-width footer strip for an opaque black panel. Require one visible native identifier, matching print within its page coordinates, a white seam and a solid black interior in every omitted row. Permit only a narrow monotone grayscale edge and a white top margin. Keep at least one quarter of the page width in vertical context, map the result back through the normal region path and keep footer-only results under review. The trigger records `panel_footer:left:top:right:bottom`. Only a complete literal match before stamp repair, without warnings or generated descriptions, records `panel_footer_match` to avoid a redundant alternate read. This never classifies a page as blank or certifies a redaction.
+A grounded Antfly reader without a separate detector can also receive a full-width footer strip for an opaque black panel. Require one visible native identifier, matching print within its page coordinates, a white seam and a solid black interior in every omitted row. Permit only a narrow monotone grayscale edge and a white top margin. Keep at least one quarter of the page width in vertical context, map the result back through the normal region path and keep footer-only results under review. The trigger records `panel_footer:left:top:right:bottom`. Only a complete literal match before stamp repair, without warnings or generated descriptions, records `panel_footer_match` to avoid a redundant alternate read. This never classifies a page as blank or certifies a redaction.
 
 A crop contains all disconnected marks together to preserve order and table structure. The detector never estimates a negative from downsampled pixels. It does not infer the absence of text on a photograph. An optional learned detector can provide complementary evidence. There is no requirement to install a second reader.
 
@@ -92,7 +92,7 @@ The v5 mobile managed pull pins revision `e6f4fa85f00e168c862bc462aebca69eef9b3d
 }
 ```
 
-Use installed model IDs. To use a different recovery reader, pin both the primary and `ocr.recovery_model` to immutable revisions and set a positive `max_ocr_recovery_regions` execution budget. Enabling a detector implies content-aware routing. Forced reads and explicit `content_aware: false` reject a detector.
+Use installed model IDs. To use a different recovery reader, set `ocr.recovery_model` to a model name or explicit registry revision and set a positive `max_ocr_recovery_regions` execution budget. Enabling a detector implies content-aware routing. Forced reads and explicit `content_aware: false` reject a detector.
 
 The database requests the typed image task `detect` through the [shared reader contract](../inference/shared-document-throughput.md#text-detection-and-composition). Its per-call view disables recognition, ordering and layout without modifying the shared model. A detector returns empty text, image-pixel boxes in top-left coordinates and confidence scores. An invalid, empty or unavailable detection cannot authorize a skip. The database keeps the original coordinate frame for detector comparisons. Opaque blank and fully covered native pages can still bypass inference. Without grounding, high-confidence boxes corroborated by trusted native spans can avoid another read. With grounding, a visual page still needs a reader even if its only detected text is a stamp.
 
@@ -139,7 +139,7 @@ A caption can succeed while OCR remains partial. In a ten-page mixed-image failu
 
 Check coverage against the **retained** literal bytes after quality selection. Map detections from the original raster to PDF points with the page rotation. Require a meaningful, in-bounds text span and a matching region. Apply this rule to transcription and grounding. Order detected regions outside every valid literal span first, then ambiguous overlaps in detector order. An overlap alone cannot clear a region. A generated block that quotes missing words can supply a lower-priority recovery box, even if detection missed the sign. Recognize straight and typographic single quotes as well as double quotes. Ignore apostrophes within words. The quoted words never become literal evidence. A clean response without text can still complete when no contrary evidence exists.
 
-For eligible review pages with stored missing regions, prefer a bounded recovery-only retry. Match the source digest, page, geometry and pinned readers first. Retain the transcript, descriptions and any prior candidates. A conflicting identifier or a previous attempt must not cause an automatic overwrite. Copy, charge and release the complete evidence with the unit at every staging and cache boundary.
+For eligible review pages with stored missing regions, prefer a bounded recovery-only retry. Match the source digest, page, geometry and configured readers first. Retain the transcript, descriptions and any prior candidates. A conflicting identifier or a previous attempt must not cause an automatic overwrite. Copy, charge and release the complete evidence with the unit at every staging and cache boundary.
 
 Plan recovery in the displayed raster. Normalize inherited PDF rotations
 modulo 360 and accept only quarter turns with a finite, positive-area page
@@ -155,7 +155,7 @@ stamp or a footer echo, and report a review suggestion only if a
 candidate was retained. On continuation, match prior candidates in order
 against distinct completed crop slots. Rejected slots can leave gaps.
 
-The unit stores detections and rendered dimensions for durable page recovery. An enrichment runtime can also reuse validated detection responses across work on the same raster. Its cache has 64 direct-mapped entries of at most 64 KiB each. A versioned digest binds exact trusted input bytes, MIME type, dimensions, immutable detector model revision and configuration. Bump the domain version when preprocessing or decoding changes. Mutable model references, untrusted media, oversized responses and contention bypass caching. Entries never outlive the runtime. A miss falls back to normal detection. Reader and caption changes always require a new coverage decision.
+The unit stores detections and rendered dimensions for durable page recovery. An enrichment runtime can also reuse validated detection responses across work on the same raster. Its cache has 64 direct-mapped entries of at most 64 KiB each. A versioned digest binds exact trusted input bytes, MIME type, dimensions, detector selector and configuration. Compare the dispatch revision or provider observation when available. Bump the domain version when preprocessing or decoding changes. Unacknowledged dispatch, untrusted media, oversized responses and contention bypass caching. Entries never outlive the runtime. A miss falls back to normal detection. Reader and caption changes always require a new coverage decision.
 
 For qualification, track calls avoided, reasons for each skip, detector errors, missing boxes, crop count, model revisions and elapsed time by stage. Measure decode, preprocessing, graph execution and postprocessing separately from transport and end-to-end time. Compare recall on small labels, handwriting, tables, photographed text and redactions. Keep a learned classifier optional until it improves the measured cost at the same recall.
 
@@ -190,7 +190,11 @@ Pairing both v6 outputs with ten saved grounding responses from the same image b
 A successful grounding pass may still omit words. Compare the detected
 regions to literal spans, excluding generated descriptions. A retained
 rectangular HTML table can account for a group of cell detections only
-when its grid and the geometry agree. Keep uncertain cells in the
+when its grid and the geometry agree. Count a populated header as one
+row and require its boxes to align with the body. Ignore a completely
+empty generated header. Mixed headers, merged cells and missing boxes
+remain ambiguous. Count the header toward the 1,024-cell limit and
+require at least two body rows. Keep uncertain cells in the
 unresolved evidence and flag the page for review. A coarse table box alone
 cannot localize missing text to a particular cell. Plan recovery for
 independent uncovered regions outside the table, and keep unrelated
@@ -258,7 +262,7 @@ retry narrows to a photograph.
 
 ### Preserving grounded evidence
 
-In auto mode a pinned content-aware reader using the grounding prompt can
+In auto mode a content-aware Antfly reader using the grounding prompt can
 produce a good description with only a footer, garbled text or a table
 fragment. Mark literal OCR partial even when captioning succeeded. With a
 configured alternate reader and a nonzero region budget, allow one plain
@@ -278,7 +282,13 @@ the comparison holds only one previous payload at a time. If literal evidence
 is lost, stop with `OcrEvidenceRegression` and retain the prior generation.
 When two terminal native fallbacks for the same PDF and geometry differ
 only in the placement of detached marks, keep the original failed page
-and its geometry. Never count that as a successful transcription.
+and its span geometry. Carry a fresh review suggestion with its own
+render, reader, failure and recovery receipt. Never count that as a
+successful transcription. On a failed retry, a corroborated reference
+can replace the fallback only if it covers that fallback. Otherwise
+keep the native page available for review. The final check against the
+published transcript still rejects any loss, including changes to
+identifiers, cell order and row boundaries.
 
 For local extraction, commit a terminal rejection with its repair debt in
 the accepted request's bounded receipt. A published generation can have
@@ -299,7 +309,7 @@ receipts to the verified predecessor without repeating the rejected read.
 A newer primary or a fresh ticket invalidates the old witness.
 
 An explicit review retry reuses the published primary only after verifying
-the source bytes, position and geometry. Match the saved route, pinned
+the source bytes, position and geometry. Match the saved route, configured
 alternate and logical invocation count. Retry a transient failed crop at its
 own position. If the detail budget expired between calls, start at the next
 position. Carry forward earlier candidates. Truncation, disagreement,
@@ -376,7 +386,7 @@ then verify page text and citations against the saved baseline.
 
 For frozen readings without authority to supply text, set
 `ocr.compare_with` to one through four distinct physical producer names
-on a pinned, content-aware grounded reader. For example, a candidate
+on a content-aware grounded Antfly reader. For example, a candidate
 can compare its fresh page against both previous generations.
 
 ```json
@@ -387,7 +397,7 @@ can compare its fresh page against both previous generations.
 }
 ```
 
-This fragment supplements the pinned reader configuration. Comparison
+This fragment supplements the reader configuration. Comparison
 order never determines precedence. The collector binds each manifest for
 the current document, loads comparison pages one at a time, and records
 only the producer, generation, available unit fingerprint and outcome in
@@ -482,7 +492,7 @@ whole-page suggestion under the existing recovery budget. Require its
 stamp to match. Keep the original literal partial until verification.
 An equipment code, a numbered filename or route details in a description
 may also point to a region to inspect. One visual box can contain an
-entire sheet. In automatic mode with a pinned grounded reader and no
+entire sheet. In automatic mode with a grounded Antfly reader and no
 detector, request plain transcription of a crop only when the primary
 text already contains at least two numbered photo labels. Preserve
 grounding for other crops, where it separates descriptions from visible
@@ -527,7 +537,7 @@ and expected selection to test private regressions offline.
 The primary render defines the pixel coordinates for grounded evidence.
 An optional `ocr.recovery_render` sets a separate bounded PDF render policy
 for grounded alternate review. It requires content-aware extraction and
-a pinned alternate, and participates in the producer fingerprint. Keep the
+a configured alternate, and participates in the producer fingerprint. Keep the
 ordinary render when the field is absent. Admit one page at a time using
 the alternate policy, with an upper bound of 40 million pixels and 8,192
 pixels per side. Preserve the PDF rotation and reject incompatible aspect
@@ -814,9 +824,12 @@ search alias.
 
 For a LightOnOCR grounded read, periodically check a bounded suffix of
 generated tokens for a short cycle. Stop only on a degenerate image list,
-a solid run of mask characters, or an uninterrupted run of identical clock
-readings in a small, narrow text block. Keep decoding repeated table cells
-and ordinary numeric rows. A stop reports output truncation and preserves
+a solid run of mask characters, an uninterrupted run of identical clock
+readings in a small, narrow text block, or a zero fill in a tiny image.
+The last case requires one image at most 160 pixels on each axis,
+a valid grounded text box, a single numeric line and at least 256
+consecutive zero tokens. Unknown dimensions disable this check.
+Keep decoding repeated table cells and ordinary numeric rows. A stop reports output truncation and preserves
 the recovery path. It never turns a partial generation into a transcript.
 
 A scanned page can have just two short hidden text lines and a visible

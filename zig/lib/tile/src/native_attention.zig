@@ -114,7 +114,7 @@ pub fn cudaOnlineRow64() []const u8 {
 /// bank per in-flight Metal command buffer. Admission and the producer share
 /// the maximum sequence and row alignment, independent of a tuning preset.
 pub const PackedVisionQkv = struct {
-    pub const max_rows: usize = 16_384;
+    pub const max_rows: usize = 65_536;
     pub const min_rows: usize = 257;
     pub const row_tile: usize = 128;
     pub const max_batch: usize = 4;

@@ -265,13 +265,15 @@ test "history control entry root policy requires its complete activation floor" 
     const a = std.testing.allocator;
     const command: control.Command = .{ .configure_policy = .{ .namespace = @splat(1), .authority = @splat(2), .previous_revision = 0, .revision = 1, .limit = 16 * 1024 * 1024 } };
     var entry: Entry = .{ .table = "docs", .protocol = requiredProtocol(command), .storage_owner = .{ .lsm_root_generation = 0, .identity = .{ .table_id = 0x0101010101010101, .shard_id = 0x0101010101010101, .range_id = 0x0101010101010101 }, .schema_json = "{}", .indexes_json = "{}" }, .history_control = .{ .command = command } };
-    try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, encode(a, entry, required_protocol_version));
-    const bytes = try encode(a, entry, requiredProtocol(command));
+    // Policy and history control share the first all-member activation.
+    try std.testing.expectEqual(@as(u16, 35), entry.protocol);
+    try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, encode(a, entry, entry.protocol - 1));
+    const bytes = try encode(a, entry, entry.protocol);
     defer a.free(bytes);
     var decoded = try decode(a, bytes);
     defer decoded.deinit();
     try std.testing.expectEqualDeep(entry, decoded.value());
-    entry.protocol = required_protocol_version;
+    entry.protocol -= 1;
     try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, entry.validate());
 }
 

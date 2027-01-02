@@ -2034,12 +2034,14 @@ fn testScratchDir(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
 }
 
 test "module name detection matches layoutlmv3 lora targets" {
+    try built_architectures.skipUnless(.layoutlmv3);
     try std.testing.expectEqualStrings("query", moduleNameForTensor("encoder.layer.0.attention.self.query.weight").?);
     try std.testing.expectEqualStrings("intermediate.dense", moduleNameForTensor("encoder.layer.0.intermediate.dense.weight").?);
     try std.testing.expect(moduleNameForTensor("embeddings.word_embeddings.weight") == null);
 }
 
 test "parse adapter tensor names" {
+    try built_architectures.skipUnless(.layoutlmv3);
     const parsed = parseLoRAAdapterTensorName("encoder.layer.0.attention.self.query.lora_A.weight").?;
     try std.testing.expectEqualStrings("encoder.layer.0.attention.self.query", parsed.base_tensor_base_name);
     try std.testing.expectEqualStrings("query", parsed.module_name);
@@ -2047,6 +2049,7 @@ test "parse adapter tensor names" {
 }
 
 test "layoutlmv3 scope presets match expected layers" {
+    try built_architectures.skipUnless(.layoutlmv3);
     try std.testing.expect(layerMatchesScope(
         "encoder.layer.11.attention.self.query",
         "@layoutlmv3_token_top1",
@@ -2062,6 +2065,7 @@ test "layoutlmv3 scope presets match expected layers" {
 }
 
 test "bootstrap save and materialize layoutlmv3 lora bundle" {
+    try built_architectures.skipUnless(.layoutlmv3);
     const allocator = std.testing.allocator;
     const root_dir = try testScratchDir(allocator, "layoutlmv3-materialize");
     defer allocator.free(root_dir);
@@ -2209,6 +2213,7 @@ test "bootstrap save and materialize layoutlmv3 lora bundle" {
 }
 
 test "train eval layoutlmv3 sequence lora bundle saves sequence head" {
+    try built_architectures.skipUnless(.layoutlmv3);
     const allocator = std.testing.allocator;
     const root_dir = try testScratchDir(allocator, "layoutlmv3-sequence-train");
     defer allocator.free(root_dir);
@@ -2293,6 +2298,7 @@ test "train eval layoutlmv3 sequence lora bundle saves sequence head" {
 }
 
 test "train eval layoutlmv3 token lora bundle saves and reloads token head" {
+    try built_architectures.skipUnless(.layoutlmv3);
     const allocator = std.testing.allocator;
     const root_dir = try testScratchDir(allocator, "layoutlmv3-token-train");
     defer allocator.free(root_dir);
@@ -2368,3 +2374,5 @@ test "train eval layoutlmv3 token lora bundle saves and reloads token head" {
     try std.testing.expectEqual(@as(usize, 8), loaded_head.hidden_size);
     try std.testing.expectEqual(@as(usize, 2), loaded_head.num_labels);
 }
+
+const built_architectures = @import("../architectures/built.zig");

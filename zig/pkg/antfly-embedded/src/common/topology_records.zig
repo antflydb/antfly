@@ -123,23 +123,31 @@ pub const TableRecord = struct {
             self.restore_backup_id.len == 0 and self.restore_location.len == 0;
     }
 
+    /// The native integrity writer reflects members recursively. A default
+    /// added since the v0.3.12 restore plan must not change its digest. All
+    /// fields that existed then (including the empty derived projection)
+    /// remain in that encoding, even when ordinary catalog JSON omits them.
     pub fn nativeJsonSkipField(self: TableRecord, comptime name: []const u8) bool {
+        if (comptime std.mem.eql(u8, name, "sql_persistence")) return self.sql_persistence == null;
+        if (comptime std.mem.eql(u8, name, "sql_materialized_view_id")) return self.sql_materialized_view_id == null;
+        if (comptime std.mem.eql(u8, name, "sql_native_indexes_json")) return self.sql_native_indexes_json.len == 0;
+        if (comptime std.mem.eql(u8, name, "schema_reader_requirements")) return self.schema_reader_requirements == null;
+        if (comptime std.mem.eql(u8, name, "full_text_read_index")) return self.full_text_read_index == null;
+        if (comptime std.mem.eql(u8, name, "routing_storage_binding")) return self.routing_storage_binding == null;
+        if (comptime std.mem.eql(u8, name, "routing_has_dag")) return !self.routing_has_dag;
         if (comptime std.mem.eql(u8, name, "requires_statement_timeline")) return !self.requires_statement_timeline;
         return std.mem.eql(u8, name, "statement_timeline") and self.statement_timeline == null;
     }
 
     pub fn jsonStringify(self: TableRecord, jw: anytype) !void {
         try jw.beginObject();
-        inline for (@typeInfo(TableRecord).@"struct".field_names) |field_name| {
-            const reader_field = comptime std.mem.eql(u8, field_name, "schema_reader_requirements");
-            const text_field = comptime std.mem.eql(u8, field_name, "full_text_read_index");
-            if (comptime std.mem.eql(u8, field_name, "query_indexes_json")) continue;
-            const routing_field = comptime std.mem.eql(u8, field_name, "routing_storage_binding");
-            const object_field = comptime std.mem.eql(u8, field_name, "object_storage_generation") or std.mem.eql(u8, field_name, "object_storage_identity");
-            const dag_field = comptime std.mem.eql(u8, field_name, "routing_has_dag");
-            if (!self.nativeJsonSkipField(field_name) and (!dag_field or self.routing_has_dag) and (!routing_field or self.routing_storage_binding != null) and (!std.mem.eql(u8, field_name, "sql_persistence") or self.sql_persistence != null) and (!std.mem.eql(u8, field_name, "sql_native_indexes_json") or self.sql_native_indexes_json.len != 0) and (!std.mem.eql(u8, field_name, "sql_materialized_view_id") or self.sql_materialized_view_id != null) and (!reader_field or self.schema_reader_requirements != null) and (!text_field or self.full_text_read_index != null) and (!object_field or self.storage.engine == .object) and (!std.mem.eql(u8, field_name, "lake_index_catalog_json") or self.lake_index_catalog_json.len != 0)) {
-                try jw.objectField(field_name);
-                try jw.write(@field(self, field_name));
+        inline for (@typeInfo(TableRecord).@"struct".field_names) |name| {
+            if (comptime std.mem.eql(u8, name, "query_indexes_json")) continue;
+            const object_only = comptime std.mem.eql(u8, name, "object_storage_generation") or std.mem.eql(u8, name, "object_storage_identity");
+            const lake = comptime std.mem.eql(u8, name, "lake_index_catalog_json");
+            if (!self.nativeJsonSkipField(name) and (!object_only or self.storage.engine == .object) and (!lake or self.lake_index_catalog_json.len != 0)) {
+                try jw.objectField(name);
+                try jw.write(@field(self, name));
             }
         }
         try jw.endObject();

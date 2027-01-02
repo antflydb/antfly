@@ -39,8 +39,13 @@ pub const max_manifest_bytes: usize = 8 * 1024;
 /// receipt before it renames the canonical directory into its final place.
 pub const Context = struct {
     files: ?Storage = null,
-    parent: ?*const Protection = null,
+    parent: ?*const Protection,
     publication_path: ?[]const u8 = null,
+
+    fn fixture() Context {
+        if (!@import("builtin").is_test) @compileError("bind a generation to its storage mount");
+        return .{ .parent = null };
+    }
 
     fn derive(self: Context, path: []const u8) !?Protection {
         const parent = self.parent orelse return null;
@@ -142,7 +147,7 @@ pub fn writeReadyForPhysicalFormat(
     ready_applied_sequence: u64,
     physical_format: PhysicalFormat,
 ) !void {
-    return writeReadyForPhysicalFormatWithStorage(.{}, alloc, index_path, generation_id, index_name, config_hash, ready_applied_sequence, physical_format);
+    return writeReadyForPhysicalFormatWithStorage(.fixture(), alloc, index_path, generation_id, index_name, config_hash, ready_applied_sequence, physical_format);
 }
 
 pub fn writeReadyForPhysicalFormatWithStorage(
@@ -211,7 +216,7 @@ pub fn writeReadyForPhysicalFormatWithStorage(
 }
 
 pub fn load(alloc: Allocator, index_path: []const u8) !Manifest {
-    return loadWithStorage(.{}, alloc, index_path);
+    return loadWithStorage(.fixture(), alloc, index_path);
 }
 
 pub fn loadWithStorage(context: Context, alloc: Allocator, index_path: []const u8) !Manifest {
@@ -264,7 +269,7 @@ pub fn validateReady(
     expected_index_name: []const u8,
     expected_config_hash: u64,
 ) !u64 {
-    return validateReadyWithStorage(.{}, alloc, index_path, expected_generation_id, expected_index_name, expected_config_hash);
+    return validateReadyWithStorage(.fixture(), alloc, index_path, expected_generation_id, expected_index_name, expected_config_hash);
 }
 
 pub fn validateReadyWithStorage(
@@ -325,7 +330,7 @@ pub fn certifyReady(
     expected_index_name: []const u8,
     expected_config_hash: u64,
 ) !ReadyCertification {
-    return certifyReadyWithStorage(.{}, alloc, index_path, expected_generation_id, expected_index_name, expected_config_hash);
+    return certifyReadyWithStorage(.fixture(), alloc, index_path, expected_generation_id, expected_index_name, expected_config_hash);
 }
 
 pub fn certifyReadyWithStorage(
@@ -527,16 +532,16 @@ test "index generation manifest external storage preserves certification (#1210)
     var files = @import("../../lsm_backend/mod.zig").MemoryStorage.init(alloc);
     defer files.deinit();
     const path = "/virtual/shadow/indexes/img";
-    try writeReadyForPhysicalFormatWithStorage(.{ .files = files.storage() }, alloc, path, 91, "img", 44, 123, .dense_native_v2);
-    try std.testing.expectEqual(@as(u64, 123), try validateReadyWithStorage(.{ .files = files.storage() }, alloc, path, 91, "img", 44));
-    try std.testing.expectError(error.IndexGenerationManifestMismatch, validateReadyWithStorage(.{ .files = files.storage() }, alloc, path, 92, "img", 44));
+    try writeReadyForPhysicalFormatWithStorage(.{ .files = files.storage(), .parent = null }, alloc, path, 91, "img", 44, 123, .dense_native_v2);
+    try std.testing.expectEqual(@as(u64, 123), try validateReadyWithStorage(.{ .files = files.storage(), .parent = null }, alloc, path, 91, "img", 44));
+    try std.testing.expectError(error.IndexGenerationManifestMismatch, validateReadyWithStorage(.{ .files = files.storage(), .parent = null }, alloc, path, 92, "img", 44));
     const manifest_path = try manifestPathAlloc(alloc, path);
     defer alloc.free(manifest_path);
     const raw = try files.storage().readFileAlloc(alloc, manifest_path, max_manifest_bytes);
     defer alloc.free(raw);
     raw[0] ^= 1;
     try files.storage().writeFileAbsolute(manifest_path, raw);
-    try std.testing.expectError(error.InvalidIndexGenerationManifest, validateReadyWithStorage(.{ .files = files.storage() }, alloc, path, 91, "img", 44));
+    try std.testing.expectError(error.InvalidIndexGenerationManifest, validateReadyWithStorage(.{ .files = files.storage(), .parent = null }, alloc, path, 91, "img", 44));
 }
 
 test "index generation manifest inherits directory protection through staging and publication" {
@@ -582,7 +587,7 @@ test "index generation manifest inherits directory protection through staging an
         wire[wire.len - 1] ^= 1;
         try storage.writeFileAbsolute(target, wire);
         try std.testing.expectError(error.InvalidIndexGenerationManifest, loadWithStorage(context, a, path));
-        try writeReadyForPhysicalFormatWithStorage(.{ .files = storage }, a, path, 42, name, 44, 123, .dense_native_v2);
+        try writeReadyForPhysicalFormatWithStorage(.{ .files = storage, .parent = null }, a, path, 42, name, 44, 123, .dense_native_v2);
         try std.testing.expectError(error.InvalidIndexGenerationManifest, validateReadyWithStorage(context, a, path, 42, name, 44));
     }
 }

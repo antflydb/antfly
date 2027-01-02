@@ -38,6 +38,10 @@ pub const retained_payload_protocol_version: u16 = 255;
 pub const payload_prewrite_protocol_version: u16 = 258;
 pub const epoch_attempt_retirement_protocol_version: u16 = 259;
 pub const epoch_attempt_progress_protocol_version: u16 = 260;
+pub const stream_progress_protocol_version: u16 = 403;
+/// Enroll the decoders needed through the first streaming commit before
+/// publishing any snapshot page. A successor may have only a quorum.
+pub const native_bootstrap_decoder_floor = @max(payload_prewrite_protocol_version, stream_progress_protocol_version);
 pub const max_payload_cleanup_cursor_bytes = 2048;
 pub const completion_wait_timeout_ms = 30 * std.time.ms_per_s;
 pub const completion_wait_error = "SourceOutcomeUnresolved";
@@ -198,6 +202,9 @@ pub fn replacementTransactionId(purpose: Digest, prior: Digest, token: u64) [16]
 
 pub const Reservation = struct {
     sequence: u64,
+    /// Null for bootstrap pages and keepalives. A change whose provider
+    /// supplied no timestamp still advances the applied clock with zero.
+    source_commit_at_ms: ?u64 = null,
     batch_id: []const u8,
     checkpoint: []const u8,
     expected_checkpoint: ?[]const u8 = null,
@@ -250,7 +257,9 @@ pub const Reservation = struct {
         });
         const prior = if (self.artifact) |spec| hashValue(.{ .domain = "antfly:source-reservation:v2", .legacy = legacy, .artifact = spec }) else legacy;
         const retained = if (self.retain_manifest) hashValue(.{ .domain = "antfly:source-reservation:v3", .prior = prior, .retain_manifest = true }) else prior;
-        return if (self.retain_payload) hashValue(.{ .domain = "antfly:source-reservation:v4", .prior = retained, .retain_payload = true }) else retained;
+        const prior_payload = if (self.retain_payload) hashValue(.{ .domain = "antfly:source-reservation:v4", .prior = retained, .retain_payload = true }) else retained;
+        if (self.source_commit_at_ms) |time| return hashValue(.{ .domain = "antfly:source-reservation:v5", .prior = prior_payload, .source_commit_at_ms = time });
+        return prior_payload;
     }
 };
 pub const Frontier = struct {
@@ -262,11 +271,45 @@ pub const Frontier = struct {
 };
 pub const Accepted = struct {
     sequence: u64,
+    source_commit_at_ms: ?u64 = null,
+
     checkpoint: []const u8,
     reservation_digest: Digest,
     payload_digest: Digest,
     receipt: []const u8,
+
+    pub fn jsonStringify(self: Accepted, stream: anytype) @TypeOf(stream.*).Error!void {
+        return writeArtifactFields(self, stream);
+    }
 };
+pub fn lastChange(entries: []const Accepted) ?Accepted {
+    var i = entries.len;
+    while (i > 0) {
+        i -= 1;
+        if (entries[i].source_commit_at_ms != null) return entries[i];
+    }
+    return null;
+}
+
+pub const StreamChange = struct {
+    sequence: u64,
+    source_commit_at_ms: u64,
+    applied_at_ms: u64,
+};
+
+pub const Commit = struct {
+    sequence: u64,
+    receipt_digest: Digest,
+    reference: []const u8,
+    /// The publisher samples this only after verifying destination
+    /// completion. Replicas and duplicate commits never sample a clock.
+    applied_at_ms: ?u64 = null,
+
+    pub fn jsonStringify(self: Commit, stream: anytype) @TypeOf(stream.*).Error!void {
+        return writeArtifactFields(self, stream);
+    }
+};
+
 pub const StreamFailure = struct {
     code: []const u8,
     terminal: bool,
@@ -295,6 +338,7 @@ pub const State = struct {
     payload_cleanup_cursor: ?[]const u8 = null,
     accepted: Frontier = .{},
     committed: Frontier = .{},
+    last_stream_change: ?StreamChange = null,
     outstanding: []const Accepted = &.{},
     retired: bool = false,
     closing: bool = false,
@@ -378,6 +422,10 @@ pub const State = struct {
         }
         if (self.scope_fencing and (self.checkpoint_authority == null or self.scope == null or self.scope.?.destination != .native)) return error.InvalidSourceControl;
         if (self.committed.sequence > self.accepted.sequence) return error.InvalidSourceControl;
+        if (self.last_stream_change) |last| {
+            if (last.sequence == 0 or last.sequence > self.committed.sequence or last.applied_at_ms == 0)
+                return error.InvalidSourceControl;
+        }
         for ([_]Frontier{ self.accepted, self.committed }) |frontier| {
             if (!text(frontier.checkpoint, 1024, frontier.sequence == 0) or !text(frontier.reference, 8192, frontier.sequence == 0)) return error.InvalidSourceControl;
             if ((frontier.sequence == 0) != (frontier.checkpoint.len == 0)) return error.InvalidSourceControl;
@@ -624,7 +672,7 @@ pub const Mutation = union(enum) {
         /// Only a proven authoritative commit supplies this reference.
         commit_reference: ?[]const u8 = null,
     },
-    commit: struct { sequence: u64, receipt_digest: Digest, reference: []const u8 },
+    commit: Commit,
     retire: struct { receipt: []const u8 },
     /// The adapter must prove the original attempt was rejected/fenced and
     /// source-owned retirement is complete. An ambiguous attempt cannot use
@@ -677,7 +725,7 @@ pub const Mutation = union(enum) {
                 if (!nonzero(accepted.reservation_digest) or !text(accepted.receipt, 8192, false)) return error.InvalidSourceControl;
                 if (accepted.commit_reference) |ref| if (!text(ref, 8192, false)) return error.InvalidSourceControl;
             },
-            .commit => |committed| if (committed.sequence == 0 or !nonzero(committed.receipt_digest) or !text(committed.reference, 8192, false)) return error.InvalidSourceControl,
+            .commit => |committed| if (committed.applied_at_ms == 0 or committed.sequence == 0 or !nonzero(committed.receipt_digest) or !text(committed.reference, 8192, false)) return error.InvalidSourceControl,
             .retire => |retirement| if (!text(retirement.receipt, 8192, false)) return error.InvalidSourceControl,
             .reject_and_retire => |retirement| if (!nonzero(retirement.reservation_digest) or !text(retirement.receipt, 8192, false)) return error.InvalidSourceControl,
         }
@@ -1083,6 +1131,7 @@ pub const Mutation = union(enum) {
                 @memcpy(outstanding[0..state.outstanding.len], state.outstanding);
                 outstanding[state.outstanding.len] = .{
                     .sequence = pending.sequence,
+                    .source_commit_at_ms = pending.source_commit_at_ms,
                     .checkpoint = pending.checkpoint,
                     .reservation_digest = id,
                     .payload_digest = pending.payload_digest,
@@ -1112,6 +1161,16 @@ pub const Mutation = union(enum) {
                 const accepted = state.outstanding[index];
                 if (!std.mem.eql(u8, &digest(accepted.receipt), &committed.receipt_digest)) return error.SourcePayloadConflict;
                 next.committed = .{ .sequence = accepted.sequence, .checkpoint = accepted.checkpoint, .receipt_digest = committed.receipt_digest, .reservation_digest = accepted.reservation_digest, .reference = committed.reference };
+                // An advancing checkpoint can cover several transactions and
+                // idle polls. Report the last actual change in that prefix.
+                const changed = lastChange(state.outstanding[0 .. index + 1]);
+                if (changed) |change| {
+                    next.last_stream_change = .{
+                        .sequence = change.sequence,
+                        .source_commit_at_ms = change.source_commit_at_ms.?,
+                        .applied_at_ms = committed.applied_at_ms orelse return error.InvalidSourceControl,
+                    };
+                } else if (committed.applied_at_ms != null) return error.InvalidSourceControl;
                 next.outstanding = state.outstanding[index + 1 ..];
                 if (committed.sequence == state.accepted.sequence and state.completion_wait_since_ms != null) {
                     next.completion_wait_since_ms = null;
@@ -1273,6 +1332,63 @@ test "source control persists pending identity and separates acceptance from aut
     state = try (Mutation{ .reseed = replacement }).apply(ca, state);
     try std.testing.expectEqual(@as(u64, 0), state.accepted.sequence);
     try std.testing.expectEqual(@as(u64, 2), state.scope.?.generation);
+}
+
+test "source control checkpoints report only completed stream changes across recovery and idle polls" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const scope: Scope = .{ .table_id = 8, .source_id = @splat(1), .source_ordinal = 0, .generation = 1, .definition = @splat(2), .provider = @splat(3), .destination = .native, .destination_binding = @splat(7) };
+    var state = try (Mutation{ .configure = scope }).apply(a, .{});
+    var change: Reservation = .{
+        .sequence = 1,
+        .batch_id = "one",
+        .checkpoint = "one",
+        .source_commit_at_ms = 250,
+        .accepted_at_ns = 300 * std.time.ns_per_ms,
+        .payload_digest = @splat(4),
+        .plan_digest = @splat(5),
+        .transaction_id = @splat(6),
+        .destination = .native,
+        .delivery_manifest = "delivery",
+    };
+    var write: Write = .{ .table_id = scope.table_id, .source_id = scope.source_id, .expected_revision = state.revision, .expected_binding = scope.identity(), .expected_catalog_digest = @splat(9), .mutation = .{ .reserve = change } };
+    try std.testing.expectEqual(stream_progress_protocol_version, requiredProtocolEncoded(try encodeWrite(a, write)));
+    state = try write.mutation.apply(a, state);
+    var retimed = change;
+    retimed.source_commit_at_ms = 251;
+    try std.testing.expectError(error.SourcePayloadConflict, (Mutation{ .reserve = retimed }).apply(a, state));
+    state = try (Mutation{ .accept = .{ .reservation_digest = change.identity(scope), .receipt = "receipt" } }).apply(a, state);
+    var recovered = try parse(a, try encode(a, state));
+    defer recovered.deinit();
+    state = recovered.value;
+    try std.testing.expect(state.last_stream_change == null);
+    var commit: Commit = .{ .sequence = 1, .receipt_digest = state.accepted.receipt_digest, .reference = "verified" };
+    try std.testing.expectError(error.InvalidSourceControl, (Mutation{ .commit = commit }).apply(a, state));
+    commit.applied_at_ms = 380;
+    write.expected_revision = state.revision;
+    write.mutation = .{ .commit = commit };
+    try std.testing.expectEqual(stream_progress_protocol_version, requiredProtocolEncoded(try encodeWrite(a, write)));
+    state = try write.mutation.apply(a, state);
+    const progress: StreamChange = .{ .sequence = 1, .source_commit_at_ms = 250, .applied_at_ms = 380 };
+    try std.testing.expectEqual(progress, state.last_stream_change.?);
+    commit.applied_at_ms = 999;
+    state = try (Mutation{ .commit = commit }).apply(a, state);
+    try std.testing.expectEqual(progress, state.last_stream_change.?);
+
+    change.sequence = 2;
+    change.batch_id = "heartbeat";
+    change.expected_checkpoint = "one";
+    change.checkpoint = "idle";
+    change.source_commit_at_ms = null;
+    state = try (Mutation{ .reserve = change }).apply(a, state);
+    state = try (Mutation{ .accept = .{ .reservation_digest = change.identity(scope), .receipt = "idle-receipt", .commit_reference = "verified-idle" } }).apply(a, state);
+    var cold = try parse(a, try encode(a, state));
+    defer cold.deinit();
+    try std.testing.expectEqualStrings("idle", cold.value.committed.checkpoint);
+    try std.testing.expectEqual(progress, cold.value.last_stream_change.?);
+    cold.value.last_stream_change.?.sequence = 3;
+    try std.testing.expectError(error.InvalidSourceControl, cold.value.validate());
 }
 
 test "source control bounds accepted backlog without weakening original pending reservations" {
@@ -1878,7 +1994,15 @@ test "source control replans only proven unadmitted delivery while retaining log
 fn writeArtifactFields(value: anytype, stream: anytype) @TypeOf(stream.*).Error!void {
     try stream.beginObject();
     inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
-        const include = if (comptime std.mem.eql(u8, name, "closing") or std.mem.eql(u8, name, "scope_fencing") or std.mem.eql(u8, name, "manifest_retention") or std.mem.eql(u8, name, "retain_manifest") or std.mem.eql(u8, name, "retain_payload") or std.mem.eql(u8, name, "completion_wait_independent")) @field(value, name) else if (comptime std.mem.eql(u8, name, "artifact") or std.mem.eql(u8, name, "artifact_control") or std.mem.eql(u8, name, "checkpoint_authority") or std.mem.eql(u8, name, "checkpoint_transfer_merge_id") or std.mem.eql(u8, name, "checkpoint_transfer_target") or std.mem.eql(u8, name, "checkpoint_preparation") or std.mem.eql(u8, name, "checkpoint_install_receipt") or std.mem.eql(u8, name, "native_bootstrap_checkpoint") or std.mem.eql(u8, name, "native_bootstrap_first_page") or std.mem.eql(u8, name, "payload_cleanup_cursor") or std.mem.eql(u8, name, "payload_prewrite") or std.mem.eql(u8, name, "superseded_payload") or std.mem.eql(u8, name, "epoch_retirement_next_member") or std.mem.eql(u8, name, "pending_no_admission_receipt") or std.mem.eql(u8, name, "stream_failure") or std.mem.eql(u8, name, "completion_wait_since_ms") or std.mem.eql(u8, name, "completion_stalled_at_ms")) @field(value, name) != null else true;
+        // Keep the original explicitly present fields byte-for-byte. All
+        // later optional evidence and flags are omitted when absent.
+        const include = switch (@typeInfo(@TypeOf(@field(value, name)))) {
+            .bool => (comptime std.mem.eql(u8, name, "retired")) or @field(value, name),
+            .optional => (comptime std.mem.eql(u8, name, "scope") or
+                std.mem.eql(u8, name, "pending") or
+                std.mem.eql(u8, name, "expected_checkpoint")) or @field(value, name) != null,
+            else => true,
+        };
         if (include) {
             try stream.objectField(name);
             try stream.write(@field(value, name));
@@ -1898,7 +2022,8 @@ pub fn requiredProtocol(mutation: Mutation) u16 {
         .certify_native_snapshot_pages => scoped_snapshot_protocol_version,
         .bind_checkpoint, .fence_checkpoint => checkpoint_authority.protocol_version,
         .begin_checkpoint_transfer, .prepare_checkpoint_successor, .adopt_checkpoint_successor => checkpoint_authority.successor_protocol_version,
-        .reserve => |reservation| if (reservation.retain_payload) retained_payload_protocol_version else if (reservation.retain_manifest) manifest_protocol_version else if (reservation.artifact != null) artifact_control.protocol_version else protocol_version,
+        .commit => |commit| if (commit.applied_at_ms != null) stream_progress_protocol_version else protocol_version,
+        .reserve => |reservation| if (reservation.source_commit_at_ms != null) stream_progress_protocol_version else if (reservation.retain_payload) retained_payload_protocol_version else if (reservation.retain_manifest) manifest_protocol_version else if (reservation.artifact != null) artifact_control.protocol_version else protocol_version,
         .replan => |plan| if (plan.retain_payload) retained_payload_protocol_version else if (plan.retain_manifest) manifest_protocol_version else if (plan.artifact != null) artifact_control.protocol_version else protocol_version,
         .fence_unsealed_delivery_attempt, .fence_delivery_attempt, .reclaim_superseded_payload, .checkpoint_payload_cleanup, .discard_fenced_pending => retained_payload_protocol_version,
         .checkpoint_epoch_retirement => epoch_attempt_progress_protocol_version,
@@ -1911,13 +2036,14 @@ pub fn requiredProtocolEncoded(bytes: []const u8) u16 {
     var write = parseWrite(std.heap.page_allocator, bytes) catch return manifest_protocol_version;
     defer write.deinit();
     switch (write.value.mutation) {
-        .reserve, .replan => {
+        .reserve, .replan, .commit => {
             // Presence is a decoder requirement even for an explicit false.
             // Parse field names so escaped keys cannot bypass negotiation.
             var json = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, bytes, .{ .duplicate_field_behavior = .@"error" }) catch return manifest_protocol_version;
             defer json.deinit();
             const mutation = json.value.object.get("mutation").?.object;
             const payload = mutation.get(@tagName(write.value.mutation)).?;
+            if (payload.object.contains("source_commit_at_ms") or payload.object.contains("applied_at_ms")) return stream_progress_protocol_version;
             if (payload.object.contains("retain_payload")) return retained_payload_protocol_version;
             if (payload.object.contains("retain_manifest")) return manifest_protocol_version;
         },

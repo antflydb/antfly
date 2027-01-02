@@ -372,6 +372,28 @@ pub const Source = struct {
         } };
     }
 
+    const split_wire = @import("history_control_operations.zig").wire;
+
+    // A split can move the owner between accepting a control and observing
+    // its result. Look up that exact entry once. Unresolved progress is
+    // retried from a fresh catalog cut, with the same durable split grant.
+    fn submitSplitControl(self: Source, a: A, successor: Root, request: split_wire.Request, context: Context) !split_wire.Response {
+        std.debug.assert(request.operation == .submit and (request.command == .inspect_policy or request.command == .enroll));
+        var input = request;
+        while (true) {
+            const result = self.controls.execute(a, successor.fence, successor.table_name, input, context) catch |err| switch (err) {
+                error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWriteTransportOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
+                else => return err,
+            };
+            try result.validate(input);
+            if (result.confirmed()) return result;
+            if (input.operation == .recover or result.outcome != null) return error.MetadataMutationOutcomeUnknown;
+            input.receipt = result.receipt orelse return error.MetadataMutationOutcomeUnknown;
+            input.operation = .recover;
+            try context.ensureActive();
+        }
+    }
+
     pub fn enrollSplitSuccessor(self: Source, a: A, captured: *const Captured, state: control.State, root: control.Root, context: Context) !control.Mutation {
         const handoff = root.split_handoff orelse return error.ChangefeedConflict;
         const grant_sequence = root.split_grant_sequence orelse return error.ChangefeedConflict;
@@ -382,20 +404,18 @@ pub const Source = struct {
         } else return error.ChangefeedResynchronizationRequired;
         const successor = try captured.findPhysical(table_id, handoff.successor.group_id, handoff.successor.range_id);
         if (!std.mem.eql(u8, &successor.namespace, &root.storageNamespace())) return error.ChangefeedResynchronizationRequired;
-        const wire = @import("history_control_operations.zig").wire;
-        const inspect: wire.Request = .{ .version = 1, .operation = .submit, .command = .{ .inspect_policy = .{
+        const inspect: split_wire.Request = .{ .version = 1, .operation = .submit, .command = .{ .inspect_policy = .{
             .namespace = root.storageNamespace(),
             .authority = state.authority,
         } } };
-        const observed = try self.controls.execute(a, successor.fence, successor.table_name, inspect, context);
-        if (!observed.confirmed()) return error.RaftBatchWriteOutcomeUnknown;
+        const observed = try self.submitSplitControl(a, successor, inspect, context);
         if (observed.outcome.? == .rejected) {
             const err = observed.outcome.?.rejected.asError();
             std.log.debug("split successor history control rejected phase=inspect_policy group={} err={s}", .{ successor.fence.route.group_id, @errorName(err) });
             return err;
         }
         const policy = observed.outcome.?.applied.policy orelse return error.HistoryCorrupt;
-        const command: wire.Request = .{ .version = 1, .operation = .submit, .command = .{ .enroll = .{
+        const command: split_wire.Request = .{ .version = 1, .operation = .submit, .command = .{ .enroll = .{
             .namespace = root.storageNamespace(),
             .authority = state.authority,
             .sequence = grant_sequence,
@@ -413,8 +433,7 @@ pub const Source = struct {
                 .successor_group = handoff.successor.group_id,
             },
         } } };
-        const enrolled = try self.controls.execute(a, successor.fence, successor.table_name, command, context);
-        if (!enrolled.confirmed()) return error.RaftBatchWriteOutcomeUnknown;
+        const enrolled = try self.submitSplitControl(a, successor, command, context);
         if (enrolled.outcome.? == .rejected) {
             const err = enrolled.outcome.?.rejected.asError();
             std.log.debug("split successor history control rejected phase=enroll group={} err={s}", .{ successor.fence.route.group_id, @errorName(err) });
@@ -973,7 +992,10 @@ pub fn driveRoot(client: *MetadataClient, policy: anytype, a: A, state: control.
     if ((command == .enroll or command == .capture_bootstrap or progress) and (result.status == .accepted or result.status == .superseded))
         result = try enrollment.reconcile(client, policy, policy.source.grants, a, state.id, namespace, request);
     result = result.forPending(pending);
-    if (tracing) final = @tagName(result.status);
+    if (tracing) {
+        final = @tagName(result.status);
+        if (result.deferred_error) |cause| deferred = @errorName(cause);
+    }
     switch (result.status) {
         .settled => {
             const effect = result.settlement.?.effect;
@@ -1135,6 +1157,7 @@ pub const test_support = if (@import("builtin").is_test) struct {
             },
         };
         try physical.validateInstalledRoutes(installed_state);
+        try splitControlReceipts(a, split_fixture.source(), &physical, planned, installed[0]);
         try std.testing.expectEqual(@as(u64, 71), (try physical.findInstalled(installed[0])).fence.route.group_id);
         installed[0].split_handoff.?.successor.range_id = 73;
         try std.testing.expectError(error.ChangefeedResynchronizationRequired, physical.validateInstalledRoutes(installed_state));
@@ -1189,6 +1212,66 @@ pub const test_support = if (@import("builtin").is_test) struct {
         try std.testing.expectError(error.ChangefeedResynchronizationRequired, allocation_fixture.source().resolveRootFence(a, state, root.namespace, wrong_fence, root.table_name, .{}));
         try enrollmentCut(a, arena.allocator(), state, &captured, allocation_fixture.source());
         try std.testing.checkAllAllocationFailures(a, captureAllocations, .{ &allocation_fixture, definition });
+    }
+
+    fn splitControlReceipts(a: A, source: Source, captured: *const Captured, state: control.State, predecessor: control.Root) !void {
+        const wire = @import("history_control_operations.zig").wire;
+        const Replies = struct {
+            mode: enum { recover, unconfirmed, changed_receipt, lost_receipt, transport_unknown },
+            submits: usize = 0,
+            recoveries: usize = 0,
+            last: ?wire.Request = null,
+
+            fn execute(raw: *anyopaque, _: A, fence: metadata.CatalogRouteFence, table: []const u8, input: wire.Request, _: Context) !wire.Response {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                try std.testing.expectEqual(@as(u64, 72), fence.route.group_id);
+                try std.testing.expectEqualStrings("zeta", table);
+                const inspecting = input.command == .inspect_policy;
+                var response: wire.Response = .{ .version = 1, .receipt = .{ .term = 3, .index = if (inspecting) 10 else 11 } };
+                if (input.operation == .submit) {
+                    self.submits += 1;
+                    try std.testing.expect(input.receipt == null and self.last == null);
+                    if (!inspecting and self.mode == .lost_receipt) return .{ .version = 1 };
+                    if (!inspecting and self.mode == .transport_unknown) return error.RaftBatchWriteOutcomeUnknown;
+                    self.last = input;
+                    return response;
+                }
+                self.recoveries += 1;
+                try std.testing.expectEqualDeep(self.last.?.command, input.command);
+                try std.testing.expectEqualDeep(response.receipt, input.receipt);
+                self.last = null;
+                if (!inspecting) switch (self.mode) {
+                    .recover => {},
+                    .unconfirmed => return response,
+                    .changed_receipt => response.receipt.?.index += 1,
+                    .lost_receipt, .transport_unknown => unreachable,
+                };
+                response.outcome = .{ .applied = if (inspecting)
+                    .{ .policy = .{ .revision = 1, .limit = 1024 } }
+                else
+                    .{ .consumer = .{ .id = input.command.enroll.consumer, .epoch = 9, .expires_at_seconds = 60, .policy_revision = input.command.enroll.policy_revision } } };
+                return response;
+            }
+        };
+        var root = predecessor;
+        root.split_grant_sequence = 7;
+        var owner = source;
+        for (std.enums.values(@FieldType(Replies, "mode"))) |mode| {
+            var replies: Replies = .{ .mode = mode };
+            owner.controls = .{ .ptr = &replies, .execute_fn = Replies.execute };
+            const result = owner.enrollSplitSuccessor(a, captured, state, root, .{});
+            switch (mode) {
+                .recover => {
+                    const confirmed = (try result).confirm_split_successor;
+                    try std.testing.expectEqual(@as(u64, 7), confirmed.grant_sequence);
+                    try std.testing.expectEqual(@as(u64, 9), confirmed.consumer_epoch);
+                },
+                .changed_receipt => try std.testing.expectError(error.InvalidHistoryControlWire, result),
+                else => try std.testing.expectError(error.MetadataMutationOutcomeUnknown, result),
+            }
+            try std.testing.expectEqual(@as(usize, 2), replies.submits);
+            try std.testing.expectEqual(@as(usize, if (mode == .lost_receipt or mode == .transport_unknown) 1 else 2), replies.recoveries);
+        }
     }
 
     fn enrollmentCut(a: A, scratch: A, planned: control.State, captured: *const Captured, source: Source) !void {

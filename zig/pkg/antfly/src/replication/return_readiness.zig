@@ -95,15 +95,10 @@ pub const Receipt = struct {
     }
 };
 
-/// Verify that every intended voter has a receipt from a distinct enrolled
-/// physical root. The caller supplies the enrolled identities at its catalog cut.
-pub fn verifyAll(plan: handoff.ReturnPlan, scope: Scope, enrolled: []const Destination, ready: []const Receipt) !void {
-    if (scope.target_group != plan.target_group or
-        !std.mem.eql(u8, &scope.plan_digest, &try plan.digest()))
-        return error.ConflictingReturnReadiness;
-    if (ready.len != plan.target_voters.len or enrolled.len != plan.target_voters.len)
-        return error.IncompleteReturnReadiness;
-    var seen: [255]bool = @splat(false);
+/// A protected reservation has no receipts yet. Use the same ordered,
+/// distinct physical roster at preflight and at final publication.
+pub fn verifyDestinations(plan: handoff.ReturnPlan, enrolled: []const Destination) !void {
+    if (enrolled.len != plan.target_voters.len) return error.IncompleteReturnReadiness;
     for (enrolled, plan.target_voters, 0..) |destination, node_id, index| {
         if (destination.node_id != node_id) return error.ConflictingReturnReadiness;
         const pin = destination.pq_key_id orelse return error.InvalidReturnReadinessSignature;
@@ -114,6 +109,18 @@ pub fn verifyAll(plan: handoff.ReturnPlan, scope: Scope, enrolled: []const Desti
                 return error.ConflictingReturnReadiness;
         }
     }
+}
+
+/// Verify that every intended voter has a receipt from a distinct enrolled
+/// physical root. The caller supplies the enrolled identities at its catalog cut.
+pub fn verifyAll(plan: handoff.ReturnPlan, scope: Scope, enrolled: []const Destination, ready: []const Receipt) !void {
+    if (scope.target_group != plan.target_group or
+        !std.mem.eql(u8, &scope.plan_digest, &try plan.digest()))
+        return error.ConflictingReturnReadiness;
+    if (ready.len != plan.target_voters.len)
+        return error.IncompleteReturnReadiness;
+    try verifyDestinations(plan, enrolled);
+    var seen: [255]bool = @splat(false);
     for (ready) |*receipt| {
         const index = std.mem.indexOfScalar(u64, plan.target_voters, receipt.node_id) orelse
             return error.ConflictingReturnReadiness;

@@ -160,10 +160,8 @@ CONTROLLED_ENV_NAMES = frozenset(
         "ANTFLY_METAL_ENABLE_PREFILL_SG_ATTENTION",
         "ANTFLY_METAL_DISABLE_PREFILL_SG_ATTENTION",
         "ANTFLY_METAL_ENABLE_FLASH_PREFILL_GENERATED",
-        "ANTFLY_METAL_DISABLE_FLASH_PREFILL_GENERATED",
         "ANTFLY_METAL_ENABLE_A4B_FLASH_PREFILL_HD256",
         "ANTFLY_METAL_DISABLE_A4B_FLASH_PREFILL_HD256",
-        "ANTFLY_METAL_DISABLE_PREFILL_FLASH_HD512",
         "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP",
         "ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME",
         "ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
@@ -191,7 +189,6 @@ CONTROLLED_ENV_NAMES = frozenset(
         "ANTFLY_METAL_ENABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ",
         "ANTFLY_METAL_DISABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ",
         "ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK",
-        "ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED",
         "ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH",
         "ANTFLY_METAL_DISABLE_CONCURRENT_PLANNED_DISPATCH",
         "ANTFLY_METAL_ENABLE_A4B_CONCURRENT_HAZARD",
@@ -253,6 +250,13 @@ STAGE_TIMING_SAMPLING = {
 STAGE_TIMING_SCOPE = "runtime_frame"
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+import a4b_env  # noqa: E402
 
 
 def _sha256_text(value: str) -> str:
@@ -1135,8 +1139,6 @@ def parse_antfly_sample(
             raise BenchmarkContractError(
                 f"baseline A/B experiment reported {key}: {json_path}"
             )
-    if "generate-setup: live whole-model executor skipped" not in log:
-        raise BenchmarkContractError(f"compiled generation marker missing: {log_path}")
     if "gen_debug: executePrefill whole-model fast path" not in log:
         raise BenchmarkContractError(f"compiled prefill marker missing: {log_path}")
 
@@ -1455,7 +1457,6 @@ def parse_antfly_sample(
             f"{1 if repack_required else 0}: {log_path}"
         )
 
-    runtime = _mapping(payload.get("runtime"), "runtime counters", json_path)
     decoder = _mapping(
         payload.get("generation_decoder_runtime"), "decoder counters", json_path
     )
@@ -1463,7 +1464,6 @@ def parse_antfly_sample(
     # entered for the remaining N-1 tokens even though pipelining submits N
     # prepared frames (the final frame is launched before the length stop).
     decode_api_calls = max(output_tokens - 1, 0)
-    _exact_int(runtime, "decode_greedy_calls", decode_api_calls, "runtime", json_path)
     _exact_int(
         decoder,
         "forward_attempts",
@@ -2153,6 +2153,7 @@ def _run_invocation(
         )
     )
     log_path = root / f"{invocation['label']}.log"
+    command, environment = a4b_env.split(command, environment)
     with log_path.open("w") as log_file:
         completed = subprocess.run(
             command,

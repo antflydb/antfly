@@ -193,7 +193,7 @@ fn tupleUnionAlloc(alloc: Allocator, left: ?[]const u8, right: ?[]const u8) !?[]
     defer parts.deinit(alloc);
     var it = values.iterator();
     while (it.next()) |entry| try parts.append(alloc, entry.key_ptr.*);
-    stable_sort.sort([]const u8, parts.items, {}, lessString);
+    stable_sort.strings(parts.items);
     return try token.canonicalTupleAlloc(alloc, parts.items);
 }
 
@@ -211,10 +211,6 @@ fn addTupleValues(alloc: Allocator, values: *std.StringHashMapUnmanaged(void), e
         errdefer alloc.free(owned);
         try values.put(alloc, owned, {});
     }
-}
-
-fn lessString(_: void, lhs: []const u8, rhs: []const u8) bool {
-    return std.mem.order(u8, lhs, rhs) == .lt;
 }
 
 test "law descriptors expose algebraic structure and invertibility" {

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const FixtureDirectory = @import("../fixture_directory.zig");
 const record_reader = @import("antfly-json").records;
 const platform_sync = @import("antfly_platform").sync;
 const Allocator = std.mem.Allocator;
@@ -26,21 +27,15 @@ const head_coordination = @import("../head_coordination.zig");
 
 pub const FsProgressStore = struct {
     alloc: Allocator,
-    root_dir: []u8,
+    directory: FixtureDirectory,
     mutex: std.atomic.Mutex = .unlocked,
 
     pub fn init(alloc: Allocator, root_dir: []const u8) !FsProgressStore {
-        var io_impl = threadedIo();
-        defer io_impl.deinit();
-        try fs_paths.createDirPathPortable(io_impl.io(), root_dir);
-        return .{
-            .alloc = alloc,
-            .root_dir = try alloc.dupe(u8, root_dir),
-        };
+        return .{ .alloc = alloc, .directory = try FixtureDirectory.forTest(alloc, root_dir) };
     }
 
     pub fn deinit(self: *FsProgressStore) void {
-        self.alloc.free(self.root_dir);
+        self.directory.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -71,7 +66,7 @@ pub const FsProgressStore = struct {
         var lock_io_impl = threadedIo();
         defer lock_io_impl.deinit();
         const lock_io = lock_io_impl.io();
-        var namespace_lock = try openNamespaceLock(self.alloc, self.root_dir, namespace, lock_io);
+        var namespace_lock = try openNamespaceLock(self.alloc, self.directory.path, namespace, lock_io);
         defer namespace_lock.close(lock_io);
         try namespace_lock.lock(lock_io, .exclusive);
         defer namespace_lock.unlock(lock_io);
@@ -89,7 +84,7 @@ pub const FsProgressStore = struct {
     }
 
     fn readHeadUnlocked(self: *FsProgressStore, namespace: []const u8) !std.json.Parsed(head_coordination.Record) {
-        const path = try headPathAlloc(self.alloc, self.root_dir, namespace);
+        const path = try headPathAlloc(self.alloc, self.directory.path, namespace);
         defer self.alloc.free(path);
         const raw = readFileAlloc(self.alloc, path) catch |err| switch (err) {
             error.FileNotFound => return record_reader.parseFromSlice(head_coordination.Record, self.alloc, "{}", .{}),
@@ -103,7 +98,7 @@ pub const FsProgressStore = struct {
     }
 
     fn writeHeadUnlocked(self: *FsProgressStore, namespace: []const u8, record: head_coordination.Record) !void {
-        const path = try headPathAlloc(self.alloc, self.root_dir, namespace);
+        const path = try headPathAlloc(self.alloc, self.directory.path, namespace);
         defer self.alloc.free(path);
         try ensureParentDir(path);
         const payload = try std.json.Stringify.valueAlloc(self.alloc, record, .{});
@@ -111,7 +106,7 @@ pub const FsProgressStore = struct {
         try writeFileAtomically(path, payload);
         var sync_io = threadedIo();
         defer sync_io.deinit();
-        try fs_paths.syncDirPortable(sync_io.io(), self.root_dir);
+        try fs_paths.syncDirPortable(sync_io.io(), self.directory.path);
     }
 
     fn requireFence(record: head_coordination.Record, owner: []const u8, token: u64) !void {
@@ -139,7 +134,7 @@ pub const FsProgressStore = struct {
         var io_impl = threadedIo();
         defer io_impl.deinit();
         const io = io_impl.io();
-        var file_lock = try openNamespaceLock(self.alloc, self.root_dir, ns, io);
+        var file_lock = try openNamespaceLock(self.alloc, self.directory.path, ns, io);
         defer file_lock.close(io);
         try file_lock.lock(io, .exclusive);
         defer file_lock.unlock(io);
@@ -168,7 +163,7 @@ pub const FsProgressStore = struct {
         var io_impl = threadedIo();
         defer io_impl.deinit();
         const io = io_impl.io();
-        var file_lock = try openNamespaceLock(self.alloc, self.root_dir, ns, io);
+        var file_lock = try openNamespaceLock(self.alloc, self.directory.path, ns, io);
         defer file_lock.close(io);
         try file_lock.lock(io, .exclusive);
         defer file_lock.unlock(io);
@@ -212,7 +207,7 @@ pub const FsProgressStore = struct {
         var lock_io_impl = threadedIo();
         defer lock_io_impl.deinit();
         const lock_io = lock_io_impl.io();
-        var namespace_lock = try openNamespaceLock(self.alloc, self.root_dir, namespace, lock_io);
+        var namespace_lock = try openNamespaceLock(self.alloc, self.directory.path, namespace, lock_io);
         defer namespace_lock.close(lock_io);
         try namespace_lock.lock(lock_io, .exclusive);
         defer namespace_lock.unlock(lock_io);
@@ -239,7 +234,7 @@ pub const FsProgressStore = struct {
     fn readDeadlinePathAlloc(self: *FsProgressStore, namespace: []const u8, version: u64) ![]u8 {
         const leaf = try std.fmt.allocPrint(self.alloc, "READ_PINS/{d}", .{version});
         defer self.alloc.free(leaf);
-        return std.fs.path.join(self.alloc, &.{ self.root_dir, namespace, leaf });
+        return std.fs.path.join(self.alloc, &.{ self.directory.path, namespace, leaf });
     }
 
     fn readDeadlineUnlocked(self: *FsProgressStore, path: []const u8) !?u64 {
@@ -266,7 +261,7 @@ pub const FsProgressStore = struct {
         var io_impl = threadedIo();
         defer io_impl.deinit();
         const io = io_impl.io();
-        var namespace_lock = try openNamespaceLock(self.alloc, self.root_dir, namespace, io);
+        var namespace_lock = try openNamespaceLock(self.alloc, self.directory.path, namespace, io);
         defer namespace_lock.close(io);
         try namespace_lock.lock(io, .exclusive);
         defer namespace_lock.unlock(io);
@@ -279,10 +274,10 @@ pub const FsProgressStore = struct {
         try writeFileAtomically(path, payload);
         // Also persist newly created READ_PINS and namespace directory entries,
         // not only the pin file's rename inside READ_PINS.
-        const namespace_path = try std.fs.path.join(self.alloc, &.{ self.root_dir, namespace });
+        const namespace_path = try std.fs.path.join(self.alloc, &.{ self.directory.path, namespace });
         defer self.alloc.free(namespace_path);
         try fs_paths.syncDirPortable(io, namespace_path);
-        try fs_paths.syncDirPortable(io, self.root_dir);
+        try fs_paths.syncDirPortable(io, self.directory.path);
         return true;
     }
 
@@ -290,7 +285,7 @@ pub const FsProgressStore = struct {
         var io_impl = threadedIo();
         defer io_impl.deinit();
         const io = io_impl.io();
-        const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, namespace, "READ_PINS" });
+        const path = try std.fs.path.join(self.alloc, &.{ self.directory.path, namespace, "READ_PINS" });
         defer self.alloc.free(path);
         var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return,
@@ -321,7 +316,7 @@ pub const FsProgressStore = struct {
         var lock_io_impl = threadedIo();
         defer lock_io_impl.deinit();
         const lock_io = lock_io_impl.io();
-        var namespace_lock = try openNamespaceLock(self.alloc, self.root_dir, namespace, lock_io);
+        var namespace_lock = try openNamespaceLock(self.alloc, self.directory.path, namespace, lock_io);
         defer namespace_lock.close(lock_io);
         try namespace_lock.lock(lock_io, .exclusive);
         defer namespace_lock.unlock(lock_io);
@@ -361,7 +356,7 @@ pub const FsProgressStore = struct {
         var lock_io_impl = threadedIo();
         defer lock_io_impl.deinit();
         const lock_io = lock_io_impl.io();
-        var namespace_lock = try openNamespaceLock(self.alloc, self.root_dir, namespace, lock_io);
+        var namespace_lock = try openNamespaceLock(self.alloc, self.directory.path, namespace, lock_io);
         defer namespace_lock.close(lock_io);
         try namespace_lock.lock(lock_io, .exclusive);
         defer namespace_lock.unlock(lock_io);
@@ -388,7 +383,7 @@ pub const FsProgressStore = struct {
     };
 
     fn readOptionalU64Unlocked(self: *FsProgressStore, namespace: []const u8, kind: Kind) !u64 {
-        const path = try pathForAlloc(self.alloc, self.root_dir, namespace, kind);
+        const path = try pathForAlloc(self.alloc, self.directory.path, namespace, kind);
         defer self.alloc.free(path);
         const raw = try readFileAlloc(self.alloc, path);
         defer self.alloc.free(raw);
@@ -396,7 +391,7 @@ pub const FsProgressStore = struct {
     }
 
     fn writeU64Unlocked(self: *FsProgressStore, namespace: []const u8, kind: Kind, value: u64) !void {
-        const path = try pathForAlloc(self.alloc, self.root_dir, namespace, kind);
+        const path = try pathForAlloc(self.alloc, self.directory.path, namespace, kind);
         defer self.alloc.free(path);
         try ensureParentDir(path);
         const payload = try std.fmt.allocPrint(self.alloc, "{d}", .{value});
@@ -409,7 +404,7 @@ pub const FsProgressStore = struct {
         namespace: []const u8,
         stage: catalog_types.EnrichmentStage,
     ) !progress_store.EnrichmentStageProgress {
-        const path = try stagePathAlloc(self.alloc, self.root_dir, namespace, stage, "STATE");
+        const path = try stagePathAlloc(self.alloc, self.directory.path, namespace, stage, "STATE");
         defer self.alloc.free(path);
         var io_impl = threadedIo();
         defer io_impl.deinit();
@@ -424,7 +419,7 @@ pub const FsProgressStore = struct {
         stage: catalog_types.EnrichmentStage,
         value: progress_store.EnrichmentStageProgress,
     ) !void {
-        const path = try stagePathAlloc(self.alloc, self.root_dir, namespace, stage, "STATE");
+        const path = try stagePathAlloc(self.alloc, self.directory.path, namespace, stage, "STATE");
         defer self.alloc.free(path);
         try ensureParentDir(path);
         const payload = try value.encodeAlloc(self.alloc);

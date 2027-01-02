@@ -59,6 +59,14 @@ FILES = {
     "onnx/tokenizer.json": b"{}",
 }
 MODE = sys.argv[2]
+if MODE == "memory-module":
+    FILES = {
+        "config.json": b'{"memory_module_version":1,"architecture":"memorilla","embedder":"lab/e","generator":"lab/g"}',
+        "module/config.json": b"{}",
+        "module/manifest.json": b"{}",
+        "module/memory.safetensors": b"custom checkpoint",
+        "unrelated.safetensors": b"not part of the module",
+    }
 if MODE == "lighton-template":
     FILES = {
         "config.json": b'{"model_type":"qwen3_5"}',

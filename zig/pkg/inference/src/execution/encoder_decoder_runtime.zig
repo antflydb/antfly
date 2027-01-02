@@ -16,6 +16,7 @@
 //! Encoder/decoder stage placement. Tasks keep token acceptance, stopping and
 //! text publication; this owner keeps hidden activations in a shared context.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const backends = @import("../backends/backends.zig");
 const session_mod = @import("../backends/session.zig");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
@@ -1008,7 +1009,7 @@ test "encoder decoder resident stages retain hidden state and materialize only t
                     try std.testing.expectEqual(@as(i32, 1), token);
                 }
             };
-            try std.testing.checkAllAllocationFailures(a, Case.run, .{ decoder, @as(*const EncoderOutputs, &encoded) });
+            try platform.allocator.checkAllAllocationFailures(a, Case.run, .{ decoder, @as(*const EncoderOutputs, &encoded) });
         }
     }
 }
@@ -1047,7 +1048,7 @@ test "decoder input owner borrows real token hidden and encoder mask storage and
             try std.testing.expectEqualSlices(i64, &.{ 1, 1 }, rebound[0].shape);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{ @as([]const backends.TensorInfo, &signature), @as([]const i64, &tokens), @as([]const i64, &mask), hidden });
+    try platform.allocator.checkAllAllocationFailures(a, Case.run, .{ @as([]const backends.TensorInfo, &signature), @as([]const i64, &tokens), @as([]const i64, &mask), hidden });
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, hidden.asFloat32());
     try std.testing.expectEqualSlices(i64, &.{ 7, 9 }, &tokens);
     try std.testing.expectEqualSlices(i64, &.{ 1, 0 }, &mask);

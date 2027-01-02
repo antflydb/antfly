@@ -18,8 +18,8 @@
 
 const std = @import("std");
 const compiler = @import("quant_kernel_compiler.zig");
-const cuda_renderer = @import("quant_kernel_cuda_renderer.zig");
-const op = @import("quant_kernel_op.zig");
+const cuda_renderer = @import("antfly_tile").quant_cuda_renderer;
+const op = @import("antfly_tile").quant_kernel_op;
 
 pub const cuda_sm89_target = compiler.cuda_sm89_promotion_target;
 
@@ -93,29 +93,6 @@ fn registryBinding(comptime kernel_id: []const u8) RegistryBinding {
     };
 }
 
-fn q4MmvEntry(input_dim: u32, output_dim: u32) compiler.CatalogEntry {
-    const binding = registryBinding(compiler.first_general_cuda_q4_0_mmv_kernel_id);
-    return .{
-        .signature = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .dispatch = .mmv,
-            .epilogue = .none,
-        } },
-        .runtime = .exactMatmul(1, input_dim, output_dim),
-        .target = cuda_sm89_target,
-        .schedule = .{
-            .family = "q4_0_mmv_c4_w8",
-            .threads_per_block = 256,
-            .cols_per_block = 4,
-            .resources = .{ .static_shared_memory_bytes = 128 },
-        },
-        .kernel_id = compiler.first_general_cuda_q4_0_mmv_kernel_id,
-        .source_fingerprint = binding.source_fingerprint,
-        .production_enabled = binding.production_enabled,
-    };
-}
-
 fn q4KMmvEntry(input_dim: u32, output_dim: u32) compiler.CatalogEntry {
     const binding = registryBinding(compiler.first_general_cuda_q4_k_mmv_kernel_id);
     return .{
@@ -134,37 +111,6 @@ fn q4KMmvEntry(input_dim: u32, output_dim: u32) compiler.CatalogEntry {
             .resources = .{ .static_shared_memory_bytes = 1024 },
         },
         .kernel_id = compiler.first_general_cuda_q4_k_mmv_kernel_id,
-        .source_fingerprint = binding.source_fingerprint,
-        .production_enabled = binding.production_enabled,
-    };
-}
-
-fn q6KQ8ArgmaxEntry(
-    input_dim: u32,
-    output_dim: u32,
-    threads: u16,
-    comptime kernel_id: []const u8,
-) compiler.CatalogEntry {
-    const binding = registryBinding(kernel_id);
-    return .{
-        .signature = .{ .small_batch_matmul = .{
-            .format = .q6_k,
-            .row_bucket = .rows_1,
-            .dispatch = .mmv,
-            .epilogue = .argmax,
-            .activation = .q8_1,
-            .output = .i32,
-        } },
-        .runtime = .exactMatmul(1, input_dim, output_dim),
-        .target = cuda_sm89_target,
-        .schedule = .{
-            .family = "q6_k_q8_1_argmax_tile8",
-            .threads_per_block = threads,
-            .cols_per_block = 8,
-            .vector_width = 4,
-            .resources = .{ .static_shared_memory_bytes = threads },
-        },
-        .kernel_id = kernel_id,
         .source_fingerprint = binding.source_fingerprint,
         .production_enabled = binding.production_enabled,
     };
@@ -196,38 +142,6 @@ fn q4Q8ArgmaxEntry(input_dim: u32, output_dim: u32) compiler.CatalogEntry {
     };
 }
 
-fn pairQ8Entry(
-    hidden_dim: u32,
-    intermediate_dim: u32,
-    threads: u16,
-    comptime kernel_id: []const u8,
-) compiler.CatalogEntry {
-    const binding = registryBinding(kernel_id);
-    return .{
-        .signature = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .dispatch = .mmv,
-            .epilogue = .pair_activation,
-            .activation = .q8_1,
-            .function = .gelu_new,
-            .output = .q8_1,
-        } },
-        .runtime = .exactMatmul(1, hidden_dim, intermediate_dim),
-        .target = cuda_sm89_target,
-        .schedule = .{
-            .family = "q4_0_pair_activation_q8_1",
-            .threads_per_block = threads,
-            .cols_per_block = 32,
-            .vector_width = 4,
-            .resources = .{ .static_shared_memory_bytes = @as(u32, threads / 128) * 128 + 128 },
-        },
-        .kernel_id = kernel_id,
-        .source_fingerprint = binding.source_fingerprint,
-        .production_enabled = binding.production_enabled,
-    };
-}
-
 fn downQ8Entry(
     intermediate_dim: u32,
     hidden_dim: u32,
@@ -251,122 +165,6 @@ fn downQ8Entry(
             .cols_per_block = 4,
             .vector_width = 4,
             .resources = .{ .static_shared_memory_bytes = @as(u32, threads / 32) * 4 * @sizeOf(f32) },
-        },
-        .kernel_id = kernel_id,
-        .source_fingerprint = binding.source_fingerprint,
-        .production_enabled = binding.production_enabled,
-    };
-}
-
-fn pairGgmlQ8_1Entry(
-    hidden_dim: u32,
-    intermediate_dim: u32,
-    comptime kernel_id: []const u8,
-) compiler.CatalogEntry {
-    var entry = pairQ8Entry(hidden_dim, intermediate_dim, 384, kernel_id);
-    entry.schedule.family = "q4_0_pair_activation_ggml_q8_1_c32_sm89";
-    return entry;
-}
-
-fn downGgmlQ8_1Entry(
-    intermediate_dim: u32,
-    hidden_dim: u32,
-    comptime kernel_id: []const u8,
-) compiler.CatalogEntry {
-    var entry = downQ8Entry(intermediate_dim, hidden_dim, 128, kernel_id);
-    entry.schedule.family = "q4_0_down_ggml_q8_1_mmvq_c1_w4_sm89";
-    entry.schedule.cols_per_block = 1;
-    entry.schedule.resources.static_shared_memory_bytes = 4 * @sizeOf(f32);
-    return entry;
-}
-
-/// The exact F32 candidates intentionally model the handwritten FFN ABI rather
-/// than the Q8_1 intermediate route. They are cataloged for inventory and
-/// validation only; both artifacts remain production-disabled.
-fn pairF32ExactEntry(
-    hidden_dim: u32,
-    intermediate_dim: u32,
-    comptime kernel_id: []const u8,
-) compiler.CatalogEntry {
-    const binding = registryBinding(kernel_id);
-    return .{
-        .signature = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .dispatch = .mmv,
-            .epilogue = .pair_activation,
-            .activation = .f32,
-            .function = .gelu_new,
-            .output = .f32,
-        } },
-        .runtime = .exactMatmul(1, hidden_dim, intermediate_dim),
-        .target = cuda_sm89_target,
-        .schedule = .{
-            .family = "q4_0_pair_activation_f32_exact_c4_w4",
-            .threads_per_block = 128,
-            .cols_per_block = 4,
-            .vector_width = 4,
-            .resources = .{ .static_shared_memory_bytes = 128 },
-        },
-        .kernel_id = kernel_id,
-        .source_fingerprint = binding.source_fingerprint,
-        .production_enabled = binding.production_enabled,
-    };
-}
-
-fn downF32ExactEntry(
-    intermediate_dim: u32,
-    hidden_dim: u32,
-    comptime kernel_id: []const u8,
-) compiler.CatalogEntry {
-    const binding = registryBinding(kernel_id);
-    return .{
-        .signature = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .dispatch = .mmv,
-            .epilogue = .gated_down,
-            .activation = .f32,
-            .output = .f32,
-        } },
-        .runtime = .exactMatmul(1, intermediate_dim, hidden_dim),
-        .target = cuda_sm89_target,
-        .schedule = .{
-            .family = "q4_0_down_f32_exact_c4_w8",
-            .threads_per_block = 256,
-            .cols_per_block = 4,
-            .vector_width = 4,
-            .resources = .{ .static_shared_memory_bytes = 128 },
-        },
-        .kernel_id = kernel_id,
-        .source_fingerprint = binding.source_fingerprint,
-        .production_enabled = binding.production_enabled,
-    };
-}
-
-fn attentionEntry(
-    head_dim: u32,
-    query_heads: u32,
-    kv_heads: u32,
-    comptime kernel_id: []const u8,
-) compiler.CatalogEntry {
-    const binding = registryBinding(kernel_id);
-    return .{
-        .signature = .{ .attention = .{ .kind = .decode_1x } },
-        .runtime = .{
-            .rows = .exact(1),
-            .head_dim = .exact(head_dim),
-            .query_heads = .exact(query_heads),
-            .kv_heads = .exact(kv_heads),
-            .sequence_length = .{ .min = 1, .max = 262_144 },
-        },
-        .target = cuda_sm89_target,
-        .schedule = .{
-            .family = "attention_query_head_split8",
-            .threads_per_block = @intCast(head_dim),
-            .cols_per_block = @intCast(head_dim),
-            .split_count = 8,
-            .resources = .{ .static_shared_memory_bytes = if (head_dim == 256) 384 else 640 },
         },
         .kernel_id = kernel_id,
         .source_fingerprint = binding.source_fingerprint,
@@ -411,53 +209,6 @@ fn scorePreworkDecodeEntry(
             .cols_per_block = 1,
             .split_count = cuda_renderer.generated_attention_score_prework_chunks,
             .resources = .{ .static_shared_memory_bytes = if (head_dim == 256) 32 else 64 },
-        },
-        .kernel_id = kernel_id,
-        .source_fingerprint = binding.source_fingerprint,
-        .production_enabled = binding.production_enabled,
-    };
-}
-
-fn splitkOnlineDecodeEntry(
-    head_dim: u32,
-    comptime kernel_id: []const u8,
-) compiler.CatalogEntry {
-    const binding = registryBinding(kernel_id);
-    return .{
-        .signature = .{ .attention = .{
-            .kind = .decode_1x,
-            .query = .f32,
-            .key = .paged_f16,
-            .value = .paged_f16,
-            .output = .f32,
-        } },
-        .runtime = .{
-            .rows = .exact(1),
-            .head_dim = .exact(head_dim),
-            .query_heads = .exact(8),
-            .kv_heads = .exact(1),
-            // RuntimeShape carries total logical sequence length. HD256 still
-            // limits the visible interval to SWA512 in its typed lowering;
-            // it must remain catalog-resolvable for the same 2k+ contexts as
-            // the HD512 global layers.
-            .sequence_length = .{
-                .min = 1,
-                .max = cuda_renderer.generated_splitk_online_decode_max_sequence_tokens,
-            },
-        },
-        .target = cuda_sm89_target,
-        .schedule = .{
-            .family = if (head_dim == 256)
-                "gqa_decode_splitk_online_sm89_hd256_swa512_f16"
-            else
-                "gqa_decode_splitk_online_sm89_hd512_global_f16",
-            .threads_per_block = cuda_renderer.generated_splitk_online_decode_threads,
-            .rows_per_block = 1,
-            .cols_per_block = @intCast(head_dim),
-            .split_count = cuda_renderer.generated_splitk_online_decode_splits,
-            .resources = .{
-                .static_shared_memory_bytes = cuda_renderer.generated_splitk_online_decode_static_shared_memory_bytes,
-            },
         },
         .kernel_id = kernel_id,
         .source_fingerprint = binding.source_fingerprint,
@@ -520,20 +271,6 @@ fn flashPrefillEntry(
 }
 
 pub const entries = [_]compiler.CatalogEntry{
-    // Q4_0 projection signatures observed in the E2B QAT checkpoint.
-    q4MmvEntry(256, 1536),
-    q4MmvEntry(2048, 1536),
-    q4MmvEntry(12_288, 1536),
-    q4MmvEntry(1536, 8960),
-    q4MmvEntry(1536, 256),
-    q4MmvEntry(1536, 512),
-    q4MmvEntry(1536, 2048),
-    q4MmvEntry(1536, 4096),
-    q4MmvEntry(1536, 6144),
-    q4MmvEntry(1536, 12_288),
-    q4MmvEntry(4096, 1536),
-    q4MmvEntry(6144, 1536),
-
     // Q4_K decode shapes used by dense E4B and 12B checkpoints. One generated
     // body serves every entry; exact AOT rows keep selection deterministic.
     q4KMmvEntry(2560, 2048),
@@ -558,33 +295,9 @@ pub const entries = [_]compiler.CatalogEntry{
     // Greedy LM-head stage 1. Semantic keys record Q8_1 input and argmax output
     // so neither candidate can resolve as a general logits projection.
     q4Q8ArgmaxEntry(1536, 262_144),
-    q6KQ8ArgmaxEntry(2560, 262_144, 160, compiler.first_cuda_q6_k_q8_1_argmax_k2560_kernel_id),
-    q6KQ8ArgmaxEntry(3840, 262_144, 256, compiler.first_cuda_q6_k_q8_1_argmax_k3840_kernel_id),
 
-    // Fused FFN signatures. The 2560x10240 route is already production;
-    // 1536-wide candidates remain disabled pending model-level evidence.
-    pairQ8Entry(2560, 10_240, 640, compiler.first_general_cuda_q4_0_pair_q8_kernel_id),
+    // Fused FFN down signature for the E4B 2560x10240 FFN.
     downQ8Entry(10_240, 2560, 256, compiler.first_general_cuda_q4_0_down_q8_kernel_id),
-    pairQ8Entry(1536, 6144, 384, compiler.first_e2b_cuda_q4_0_pair_q8_6144_kernel_id),
-    pairQ8Entry(1536, 12_288, 384, compiler.first_e2b_cuda_q4_0_pair_q8_12288_kernel_id),
-    downQ8Entry(6144, 1536, 128, compiler.first_e2b_cuda_q4_0_down_q8_6144_kernel_id),
-    downQ8Entry(12_288, 1536, 256, compiler.first_e2b_cuda_q4_0_down_q8_12288_kernel_id),
-
-    // Exact F32 E2B FFN candidates retain the production activation boundary.
-    // They are optional semantic entries; the runtime direct route remains
-    // gated by ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT.
-    pairF32ExactEntry(1536, 6144, compiler.first_e2b_cuda_q4_0_pair_f32_6144_exact_kernel_id),
-    pairF32ExactEntry(1536, 12_288, compiler.first_e2b_cuda_q4_0_pair_f32_12288_exact_kernel_id),
-    downF32ExactEntry(6144, 1536, compiler.first_e2b_cuda_q4_0_down_f32_6144_exact_kernel_id),
-    downF32ExactEntry(12_288, 1536, compiler.first_e2b_cuda_q4_0_down_f32_12288_exact_kernel_id),
-
-    // Gemma 4 E2B, E4B, and 12B sliding/global attention topologies.
-    attentionEntry(256, 8, 1, compiler.first_decode_attention_1x_cuda_kernel_id),
-    attentionEntry(512, 8, 1, compiler.first_decode_attention_1x_cuda_hd512_kernel_id),
-    attentionEntry(256, 8, 2, compiler.first_decode_attention_1x_cuda_kernel_id),
-    attentionEntry(512, 8, 2, compiler.first_decode_attention_1x_cuda_hd512_kernel_id),
-    attentionEntry(256, 16, 8, compiler.first_decode_attention_1x_cuda_kernel_id),
-    attentionEntry(512, 16, 1, compiler.first_decode_attention_1x_cuda_hd512_kernel_id),
 
     // Promoted paged exact score-prework decode composites for the qualified
     // SM89 Gemma 4 F16 geometry (8 query heads over 1 or 2 KV heads). The
@@ -596,15 +309,9 @@ pub const entries = [_]compiler.CatalogEntry{
     scorePreworkDecodeEntry(512, 8, 1, compiler.first_decode_attention_1x_cuda_score_prework_hd512_kernel_id),
     scorePreworkDecodeEntry(512, 8, 2, compiler.first_decode_attention_1x_cuda_score_prework_hd512_kernel_id),
 
-    // Qualified SM89 Gemma 4 q=1 split-K online-softmax candidates. They are
-    // separate catalog identities from the portable generated decode family.
-    splitkOnlineDecodeEntry(256, compiler.first_decode_splitk_online_cuda_hd256_kernel_id),
-    splitkOnlineDecodeEntry(512, compiler.first_decode_splitk_online_cuda_hd512_kernel_id),
-
     // Promoted single-launch Flash-prefill topology for the qualified SM89
     // Gemma 4 F16 geometry. The production runtime attempts it automatically
-    // whenever the full eligibility contract holds (rollback:
-    // ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE=off). Runtime constraints
+    // whenever the full eligibility contract holds. Runtime constraints
     // express query length and total-length/prefix buckets; the exact page-16,
     // sliding/global policy, format tags, and SM89 contract remain owned by the
     // typed renderer plan and the fail-closed runtime selector.
@@ -616,19 +323,6 @@ pub const entries = [_]compiler.CatalogEntry{
 
 pub const catalog = compiler.Catalog{ .entries = &entries };
 
-/// Layout-qualified candidate suite. The generic Q8_1 semantic ABI predates
-/// explicit activation-layout typing, so these entries live in a dedicated
-/// resolver rather than making the primary catalog ambiguous with the legacy
-/// zero-sum routes at identical shapes.
-pub const ggml_q8_1_entries = [_]compiler.CatalogEntry{
-    pairGgmlQ8_1Entry(1536, 6144, compiler.first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_kernel_id),
-    pairGgmlQ8_1Entry(1536, 12_288, compiler.first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_kernel_id),
-    downGgmlQ8_1Entry(6144, 1536, compiler.first_e2b_cuda_q4_0_down_ggml_q8_1_6144_kernel_id),
-    downGgmlQ8_1Entry(12_288, 1536, compiler.first_e2b_cuda_q4_0_down_ggml_q8_1_12288_kernel_id),
-};
-
-pub const ggml_q8_1_catalog = compiler.Catalog{ .entries = &ggml_q8_1_entries };
-
 fn rendererDimensionMatches(constraint: anytype, value: u32) bool {
     if (value == 0) return false;
     if (constraint.fixed != 0 and value != constraint.fixed) return false;
@@ -639,13 +333,9 @@ fn rendererDimensionMatches(constraint: anytype, value: u32) bool {
 
 fn expectedCudaVectorWidth(plan: anytype) u8 {
     return switch (plan.lowering) {
-        .q4_k_small_batch, .q4_k_projection, .q4_0_projection => 1,
-        .q4_0_pair_activation_q8_1,
+        .q4_k_small_batch, .q4_k_projection => 1,
         .q4_0_down_q8_1,
-        .q4_0_pair_activation_f32_exact,
-        .q4_0_down_f32_exact,
         .q4_0_q8_1_argmax,
-        .q6_k_q8_1_argmax,
         => 4,
     };
 }
@@ -781,75 +471,11 @@ fn validateFlashPrefillSemanticAndSchedule(
     }
 }
 
-fn validateSplitkOnlineDecodeSemanticAndSchedule(
-    entry: compiler.CatalogEntry,
-    signature: op.AttentionSpecialization,
-    artifact: compiler.GeneratedArtifact,
-) !void {
-    const artifact_op = artifact.attentionOp() orelse return error.CatalogArtifactOperationKindMismatch;
-    const plan = compiler.cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact) orelse
-        return error.CatalogArtifactCudaRenderPlanMissing;
-    if (signature.kind != artifact_op.kind or
-        signature.query != activationEncodingForAttentionStorage(plan.lowering.query_storage) or
-        signature.key != activationEncodingForAttentionStorage(plan.lowering.key_storage) or
-        signature.value != activationEncodingForAttentionStorage(plan.lowering.value_storage) or
-        signature.output != outputEncodingForAttentionStorage(plan.lowering.output_storage))
-    {
-        return error.CatalogArtifactSemanticAbiMismatch;
-    }
-
-    const rows = entry.runtime.rows.exactValue() orelse return error.CatalogRuntimeShapeMismatch;
-    const head_dim = entry.runtime.head_dim.exactValue() orelse return error.CatalogRuntimeShapeMismatch;
-    const query_heads = entry.runtime.query_heads.exactValue() orelse return error.CatalogRuntimeShapeMismatch;
-    const kv_heads = entry.runtime.kv_heads.exactValue() orelse return error.CatalogRuntimeShapeMismatch;
-    const expected_sequence = op.RuntimeDimensionConstraint{
-        .min = 1,
-        .max = cuda_renderer.generated_splitk_online_decode_max_sequence_tokens,
-    };
-    if (rows != 1 or
-        !rendererDimensionMatches(plan.launch.rows, rows) or
-        !rendererDimensionMatches(plan.launch.input_dim, head_dim) or
-        head_dim != plan.lowering.head_dim or
-        query_heads != plan.lowering.query_heads or
-        kv_heads != plan.lowering.kv_heads or
-        !std.meta.eql(entry.runtime.sequence_length, expected_sequence) or
-        plan.lowering.kv_splits != cuda_renderer.generated_splitk_online_decode_splits or
-        plan.lowering.page_size_tokens != cuda_renderer.generated_splitk_online_decode_page_size_tokens or
-        plan.lowering.sliding_window != @as(u16, if (head_dim == 256) 512 else 0) or
-        plan.lowering.format != cuda_renderer.generated_splitk_online_decode_format_f16 or
-        plan.lowering.value_format != cuda_renderer.generated_splitk_online_decode_format_f16 or
-        plan.lowering.required_compute_major != 8 or
-        plan.lowering.required_compute_minor != 9 or
-        compiler.targetFingerprint(entry.target) != compiler.targetFingerprint(cuda_sm89_target))
-    {
-        return error.CatalogRuntimeShapeMismatch;
-    }
-
-    const expected_family: []const u8 = if (head_dim == 256)
-        "gqa_decode_splitk_online_sm89_hd256_swa512_f16"
-    else
-        "gqa_decode_splitk_online_sm89_hd512_global_f16";
-    if (!std.mem.eql(u8, entry.schedule.family, expected_family) or
-        entry.schedule.threads_per_block != plan.launch.threads_per_block or
-        entry.schedule.rows_per_block != plan.launch.output_rows_per_block or
-        entry.schedule.cols_per_block != plan.launch.output_cols_per_block or
-        entry.schedule.vector_width != 1 or
-        entry.schedule.split_count != plan.lowering.kv_splits or
-        entry.schedule.resources.static_shared_memory_bytes != plan.launch.static_shared_memory_bytes or
-        entry.schedule.resources.dynamic_shared_memory_bytes != plan.launch.dynamic_shared_memory_bytes)
-    {
-        return error.CatalogCudaLaunchScheduleMismatch;
-    }
-}
-
 fn validateAttentionSemanticAndSchedule(
     entry: compiler.CatalogEntry,
     signature: op.AttentionSpecialization,
     artifact: compiler.GeneratedArtifact,
 ) !void {
-    if (artifact.cuda_splitk_online_decode_kernel != null) {
-        return validateSplitkOnlineDecodeSemanticAndSchedule(entry, signature, artifact);
-    }
     if (signature.kind == .prefill_flash) {
         return validateFlashPrefillSemanticAndSchedule(entry, signature, artifact);
     }
@@ -894,17 +520,14 @@ fn validateAttentionSemanticAndSchedule(
 /// host relies on: the score producer plus serial and tiled64 consumer entry
 /// points, the typed score-capacity/threshold rules and paged K/V storage in
 /// its checked-in schedule, runtime linkage, and a tiled64 consumer inventory
-/// record bound to the same generated source and target. Only the exact
-/// score-prework composites satisfy this; dense split candidates keep their
-/// host-owned rules outside the catalog and stay unpromotable.
+/// record bound to the same generated source and target.
 fn decodeCompositeContractComplete(
     entry: compiler.CatalogEntry,
     artifact: compiler.GeneratedArtifact,
 ) bool {
     if (!compiler.cudaAttentionArtifactRuntimeWired(artifact)) return false;
     const attention = artifact.attentionOp() orelse return false;
-    const plan = compiler.cudaAttentionRenderPlanForArtifact(artifact) orelse return false;
-    if (plan.lowering.split_variant != .score_prework) return false;
+    _ = compiler.cudaAttentionRenderPlanForArtifact(artifact) orelse return false;
     const schedule = attention.schedule;
     if (schedule.attention_serial_threads_per_threadgroup == 0 or
         schedule.attention_stage2_threads_per_threadgroup == 0 or
@@ -985,7 +608,6 @@ fn validateEntryAgainstArtifact(
             try validateCudaLaunchSchedule(entry, plan);
         },
         .attention => |signature| try validateAttentionSemanticAndSchedule(entry, signature, artifact),
-        .microkernel => return error.CatalogArtifactOperationKindMismatch,
     }
 
     if (!entry.production_enabled) return;
@@ -1012,8 +634,6 @@ pub fn validateEntryAgainstRegistry(entry: compiler.CatalogEntry) !void {
 pub fn validateCheckedInCatalog() !void {
     try catalog.validate();
     for (entries) |entry| try validateEntryAgainstRegistry(entry);
-    try ggml_q8_1_catalog.validate();
-    for (ggml_q8_1_entries) |entry| try validateEntryAgainstRegistry(entry);
 }
 
 comptime {
@@ -1025,7 +645,7 @@ comptime {
 /// This is execution support, independent of the GPU named by benchmark
 /// evidence. Loaded-symbol and operation ABI checks remain at the call site.
 pub fn portableCudaDeviceSupported(major: i32, minor: i32) bool {
-    return @import("cuda_execution_contract.zig").CudaExecutionContract.portable_simt_sm75.supportsDevice(major, minor);
+    return @import("antfly_tile").cuda_execution_contract.CudaExecutionContract.portable_simt_sm75.supportsDevice(major, minor);
 }
 
 fn executionSupported(entry: compiler.CatalogEntry, major: i32, minor: i32) bool {
@@ -1059,10 +679,6 @@ pub fn resolve(signature: op.SpecializationSignature, shape: op.RuntimeShape, ma
     return resolveForDevice(catalog, signature, shape, major, minor);
 }
 
-pub fn resolveGgmlQ8_1(signature: op.SpecializationSignature, shape: op.RuntimeShape, major: i32, minor: i32) !?compiler.CatalogEntry {
-    return resolveForDevice(ggml_q8_1_catalog, signature, shape, major, minor);
-}
-
 test "checked-in CUDA AOT catalog is unambiguous" {
     try validateCheckedInCatalog();
     for (entries) |entry| {
@@ -1077,8 +693,13 @@ test "checked-in CUDA AOT catalog is unambiguous" {
     }
 }
 
+fn firstProductionEntry() compiler.CatalogEntry {
+    for (entries) |entry| if (entry.production_enabled) return entry;
+    unreachable;
+}
+
 test "catalog rejects registry provenance promotion ABI and schedule drift" {
-    const production_entry = entries[0];
+    const production_entry = firstProductionEntry();
     const production_artifact = compiler.generatedRegistryArtifactForKernel(
         production_entry.target.backend,
         production_entry.kernel_id,
@@ -1140,7 +761,7 @@ test "catalog rejects registry provenance promotion ABI and schedule drift" {
 }
 
 test "catalog enforces production evidence and runtime wiring policy" {
-    const entry = entries[0];
+    const entry = firstProductionEntry();
     const artifact = compiler.generatedRegistryArtifactForKernel(entry.target.backend, entry.kernel_id) orelse
         return error.CatalogArtifactMissing;
 
@@ -1158,10 +779,12 @@ test "catalog enforces production evidence and runtime wiring policy" {
         validateEntryAgainstArtifact(entry, missing_promotion_evidence),
     );
 
+    // Promotion is production_enabled; an artifact no benchmark record
+    // matches has no attested target and is still rejected.
     var rejected_evidence = artifact;
     rejected_evidence.source_path = "src/ops/cuda/generated/not_the_promoted_source.cu";
     try std.testing.expectError(
-        error.ProductionCatalogArtifactPromotionEvidenceRejected,
+        error.ProductionCatalogArtifactMissingTargetEvidence,
         validateEntryAgainstArtifact(entry, rejected_evidence),
     );
 
@@ -1186,22 +809,28 @@ test "catalog enforces production evidence and runtime wiring policy" {
         validateEntryAgainstArtifact(unwired_production, q4_k_artifact),
     );
 
+    // The remaining decode attention entries (score prework) carry their
+    // composite contract; dropping one of its host-owned limits must make the
+    // same entry unpromotable.
     var attention_entry_value: ?compiler.CatalogEntry = null;
+    var attention_artifact_value: ?compiler.GeneratedArtifact = null;
     for (entries) |candidate| switch (candidate.signature) {
         .attention => {
+            const candidate_artifact = compiler.generatedRegistryArtifactForKernel(candidate.target.backend, candidate.kernel_id) orelse continue;
+            const attention = candidate_artifact.attentionOp() orelse continue;
+            if (attention.kind != .decode_1x) continue;
             attention_entry_value = candidate;
+            attention_artifact_value = candidate_artifact;
             break;
         },
         else => {},
     };
     var attention_entry = attention_entry_value orelse return error.MissingCatalogEntry;
-    var attention_artifact = compiler.generatedRegistryArtifactForKernel(
-        attention_entry.target.backend,
-        attention_entry.kernel_id,
-    ) orelse return error.CatalogArtifactMissing;
+    var attention_artifact = attention_artifact_value orelse return error.CatalogArtifactMissing;
     try std.testing.expectEqual(compiler.OpKind.attention, attention_artifact.opKind());
     attention_entry.production_enabled = true;
     attention_artifact.production_enabled = true;
+    attention_artifact.op.attention.schedule.attention_tiled64_max_kv_tokens = 0;
     try std.testing.expectError(
         error.ProductionAttentionCompositeContractIncomplete,
         validateEntryAgainstArtifact(attention_entry, attention_artifact),
@@ -1232,8 +861,8 @@ test "catalog validates Q8_1 activation and output ABI from typed artifacts" {
     var pair_entry: ?compiler.CatalogEntry = null;
     var argmax_entry: ?compiler.CatalogEntry = null;
     for (entries) |entry| {
-        if (std.mem.eql(u8, entry.kernel_id, compiler.first_general_cuda_q4_0_pair_q8_kernel_id)) pair_entry = entry;
-        if (std.mem.eql(u8, entry.kernel_id, compiler.first_cuda_q6_k_q8_1_argmax_k2560_kernel_id)) argmax_entry = entry;
+        if (std.mem.eql(u8, entry.kernel_id, compiler.first_general_cuda_q4_0_down_q8_kernel_id)) pair_entry = entry;
+        if (std.mem.eql(u8, entry.kernel_id, compiler.first_e2b_cuda_q4_0_q8_1_argmax_kernel_id)) argmax_entry = entry;
     }
 
     const pair = pair_entry orelse return error.MissingCatalogEntry;
@@ -1257,245 +886,6 @@ test "catalog validates Q8_1 activation and output ABI from typed artifacts" {
         error.CatalogArtifactSemanticAbiMismatch,
         validateEntryAgainstArtifact(bad_argmax, argmax_artifact),
     );
-}
-
-test "catalog resolves exact F32 E2B FFN candidates without promotion" {
-    const pair_signature = op.SpecializationSignature{ .small_batch_matmul = .{
-        .format = .q4_0,
-        .row_bucket = .rows_1,
-        .dispatch = .mmv,
-        .epilogue = .pair_activation,
-        .activation = .f32,
-        .function = .gelu_new,
-        .output = .f32,
-    } };
-    const down_signature = op.SpecializationSignature{ .small_batch_matmul = .{
-        .format = .q4_0,
-        .row_bucket = .rows_1,
-        .dispatch = .mmv,
-        .epilogue = .gated_down,
-        .activation = .f32,
-        .output = .f32,
-    } };
-    const expected = [_]struct {
-        signature: op.SpecializationSignature,
-        input_dim: u32,
-        output_dim: u32,
-        kernel_id: []const u8,
-        threads: u16,
-        family: []const u8,
-    }{
-        .{
-            .signature = pair_signature,
-            .input_dim = 1536,
-            .output_dim = 6144,
-            .kernel_id = compiler.first_e2b_cuda_q4_0_pair_f32_6144_exact_kernel_id,
-            .threads = 128,
-            .family = "q4_0_pair_activation_f32_exact_c4_w4",
-        },
-        .{
-            .signature = pair_signature,
-            .input_dim = 1536,
-            .output_dim = 12_288,
-            .kernel_id = compiler.first_e2b_cuda_q4_0_pair_f32_12288_exact_kernel_id,
-            .threads = 128,
-            .family = "q4_0_pair_activation_f32_exact_c4_w4",
-        },
-        .{
-            .signature = down_signature,
-            .input_dim = 6144,
-            .output_dim = 1536,
-            .kernel_id = compiler.first_e2b_cuda_q4_0_down_f32_6144_exact_kernel_id,
-            .threads = 256,
-            .family = "q4_0_down_f32_exact_c4_w8",
-        },
-        .{
-            .signature = down_signature,
-            .input_dim = 12_288,
-            .output_dim = 1536,
-            .kernel_id = compiler.first_e2b_cuda_q4_0_down_f32_12288_exact_kernel_id,
-            .threads = 256,
-            .family = "q4_0_down_f32_exact_c4_w8",
-        },
-    };
-    for (expected) |item| {
-        const resolved = (try resolve(item.signature, .{
-            .rows = 1,
-            .input_dim = item.input_dim,
-            .output_dim = item.output_dim,
-        }, 8, 9)) orelse return error.MissingCatalogEntry;
-        try std.testing.expectEqualStrings(item.kernel_id, resolved.kernel_id);
-        try std.testing.expect(!resolved.production_enabled);
-        try std.testing.expectEqual(item.threads, resolved.schedule.threads_per_block);
-        try std.testing.expectEqual(@as(u8, 4), resolved.schedule.cols_per_block);
-        try std.testing.expectEqual(@as(u8, 4), resolved.schedule.vector_width);
-        try std.testing.expectEqual(@as(u32, 128), resolved.schedule.resources.static_shared_memory_bytes);
-        try std.testing.expectEqualStrings(item.family, resolved.schedule.family);
-    }
-
-    // The F32 entries are semantically disjoint from the Q8_1 route used by
-    // the catalog-driven FFN selector, so merely cataloging them cannot alter
-    // that selector's resolution.
-    var q8_pair_signature = pair_signature;
-    q8_pair_signature.small_batch_matmul.activation = .q8_1;
-    q8_pair_signature.small_batch_matmul.output = .q8_1;
-    const q8_pair = (try resolve(q8_pair_signature, .{
-        .rows = 1,
-        .input_dim = 1536,
-        .output_dim = 6144,
-    }, 8, 9)) orelse return error.MissingCatalogEntry;
-    try std.testing.expectEqualStrings(compiler.first_e2b_cuda_q4_0_pair_q8_6144_kernel_id, q8_pair.kernel_id);
-}
-
-test "catalog resolves llama CUDA Q8_1 E2B candidates only through typed catalog" {
-    const pair_signature = op.SpecializationSignature{ .small_batch_matmul = .{
-        .format = .q4_0,
-        .row_bucket = .rows_1,
-        .dispatch = .mmv,
-        .epilogue = .pair_activation,
-        .activation = .q8_1,
-        .function = .gelu_new,
-        .output = .q8_1,
-    } };
-    const down_signature = op.SpecializationSignature{ .small_batch_matmul = .{
-        .format = .q4_0,
-        .row_bucket = .rows_1,
-        .dispatch = .mmv,
-        .epilogue = .gated_down,
-        .activation = .q8_1,
-    } };
-    const pair = (try resolveGgmlQ8_1(
-        pair_signature,
-        .{ .rows = 1, .input_dim = 1536, .output_dim = 6144 },
-        8,
-        9,
-    )) orelse return error.MissingCatalogEntry;
-    try std.testing.expectEqualStrings(
-        compiler.first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_kernel_id,
-        pair.kernel_id,
-    );
-    try std.testing.expectEqualStrings("q4_0_pair_activation_ggml_q8_1_c32_sm89", pair.schedule.family);
-    try std.testing.expect(!pair.production_enabled);
-
-    const down = (try resolveGgmlQ8_1(
-        down_signature,
-        .{ .rows = 1, .input_dim = 12_288, .output_dim = 1536 },
-        8,
-        9,
-    )) orelse return error.MissingCatalogEntry;
-    try std.testing.expectEqualStrings(
-        compiler.first_e2b_cuda_q4_0_down_ggml_q8_1_12288_kernel_id,
-        down.kernel_id,
-    );
-    try std.testing.expectEqual(@as(u16, 128), down.schedule.threads_per_block);
-    try std.testing.expectEqual(@as(u16, 1), down.schedule.cols_per_block);
-    try std.testing.expect(!down.production_enabled);
-
-    try std.testing.expect((try resolveGgmlQ8_1(
-        pair_signature,
-        .{ .rows = 2, .input_dim = 1536, .output_dim = 6144 },
-        8,
-        9,
-    )) == null);
-}
-
-test "catalog resolves model-neutral Gemma 4 attention topologies" {
-    const signature = op.SpecializationSignature{ .attention = .{ .kind = .decode_1x } };
-    const resolved = (try resolve(signature, .{
-        .rows = 1,
-        .head_dim = 512,
-        .query_heads = 16,
-        .kv_heads = 1,
-        .sequence_length = 256,
-    }, 8, 9)) orelse return error.MissingCatalogEntry;
-    try std.testing.expectEqualStrings(compiler.first_decode_attention_1x_cuda_hd512_kernel_id, resolved.kernel_id);
-    try std.testing.expect(!resolved.production_enabled);
-
-    const artifact = compiler.generatedRegistryArtifactForKernel(resolved.target.backend, resolved.kernel_id) orelse
-        return error.CatalogArtifactMissing;
-    var workspace_overflow = resolved;
-    workspace_overflow.runtime.query_heads = .exact(64);
-    workspace_overflow.runtime.kv_heads = .exact(4);
-    try std.testing.expectError(
-        error.CatalogRuntimeShapeMismatch,
-        validateEntryAgainstArtifact(workspace_overflow, artifact),
-    );
-
-    try std.testing.expect((try resolve(signature, .{
-        .rows = 1,
-        .head_dim = 128,
-        .query_heads = 8,
-        .kv_heads = 1,
-        .sequence_length = 256,
-    }, 8, 9)) == null);
-    // Execution eligibility is portable; benchmark evidence stays bound
-    // to its original target instead of being relabelled for these devices.
-    for ([_][2]i32{ .{ 7, 5 }, .{ 8, 0 }, .{ 9, 0 }, .{ 12, 1 } }) |device| {
-        const portable = (try resolve(signature, .{
-            .rows = 1,
-            .head_dim = 512,
-            .query_heads = 16,
-            .kv_heads = 1,
-            .sequence_length = 256,
-        }, device[0], device[1])) orelse return error.MissingPortableCatalogEntry;
-        try std.testing.expectEqualStrings(resolved.kernel_id, portable.kernel_id);
-        try std.testing.expectEqualDeep(resolved.target, portable.target);
-        try std.testing.expectEqual(resolved.fingerprint(), portable.fingerprint());
-        try std.testing.expect(!portable.production_enabled);
-    }
-}
-
-test "catalog resolves long-context SM89 split-K online decode without widening visibility" {
-    const signature = op.SpecializationSignature{ .attention = .{
-        .kind = .decode_1x,
-        .query = .f32,
-        .key = .paged_f16,
-        .value = .paged_f16,
-        .output = .f32,
-    } };
-    const expected = [_]struct {
-        head_dim: u32,
-        kernel_id: []const u8,
-        sliding_window: u16,
-        max_visible_tokens: u16,
-    }{
-        .{ .head_dim = 256, .kernel_id = compiler.first_decode_splitk_online_cuda_hd256_kernel_id, .sliding_window = 512, .max_visible_tokens = 512 },
-        .{ .head_dim = 512, .kernel_id = compiler.first_decode_splitk_online_cuda_hd512_kernel_id, .sliding_window = 0, .max_visible_tokens = 4096 },
-    };
-    for (expected) |item| {
-        const resolved = (try resolve(signature, .{
-            .rows = 1,
-            .head_dim = item.head_dim,
-            .query_heads = 8,
-            .kv_heads = 1,
-            .sequence_length = 2432,
-        }, 8, 9)) orelse return error.MissingCatalogEntry;
-        try std.testing.expectEqualStrings(item.kernel_id, resolved.kernel_id);
-        try std.testing.expectEqual(@as(u32, 4096), resolved.runtime.sequence_length.max);
-        const artifact = compiler.generatedRegistryArtifactForKernel(resolved.target.backend, resolved.kernel_id) orelse
-            return error.CatalogArtifactMissing;
-        const plan = compiler.cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact) orelse
-            return error.CatalogArtifactCudaRenderPlanMissing;
-        try std.testing.expectEqual(item.sliding_window, plan.lowering.sliding_window);
-        try std.testing.expectEqual(item.max_visible_tokens, plan.lowering.max_visible_tokens);
-        try std.testing.expect(compiler.cudaSplitkOnlineDecodeArtifactRuntimeWired(artifact));
-        try std.testing.expect(!artifact.production_enabled);
-        try validateEntryAgainstArtifact(resolved, artifact);
-    }
-
-    var outside = op.RuntimeShape{
-        .rows = 1,
-        .head_dim = 512,
-        .query_heads = 8,
-        .kv_heads = 1,
-        .sequence_length = 4097,
-    };
-    try std.testing.expect((try resolve(signature, outside, 8, 9)) == null);
-    outside.sequence_length = 2432;
-    outside.query_heads = 16;
-    try std.testing.expect((try resolve(signature, outside, 8, 9)) == null);
-    outside.query_heads = 8;
-    try std.testing.expect((try resolve(signature, outside, 8, 0)) != null);
 }
 
 test "catalog resolves qualified SM89 F16 Flash-prefill buckets" {
@@ -1685,69 +1075,10 @@ test "catalog inventories tiled64 score-prework consumers as composite candidate
     }
 }
 
-test "catalog resolves exact SM89 Q6_K Q8_1 argmax family shapes" {
-    const signature = op.SpecializationSignature{ .small_batch_matmul = .{
-        .format = .q6_k,
-        .row_bucket = .rows_1,
-        .dispatch = .mmv,
-        .epilogue = .argmax,
-        .activation = .q8_1,
-        .output = .i32,
-    } };
-    const resolved = (try resolve(signature, .{
-        .rows = 1,
-        .input_dim = 2560,
-        .output_dim = 262_144,
-    }, 8, 9)) orelse return error.MissingCatalogEntry;
-    try std.testing.expectEqualStrings(compiler.first_cuda_q6_k_q8_1_argmax_k2560_kernel_id, resolved.kernel_id);
-    try std.testing.expectEqual(@as(u16, 160), resolved.schedule.threads_per_block);
-    try std.testing.expect(!resolved.production_enabled);
-
-    const resolved_k3840 = (try resolve(signature, .{
-        .rows = 1,
-        .input_dim = 3840,
-        .output_dim = 262_144,
-    }, 8, 9)) orelse return error.MissingCatalogEntry;
-    try std.testing.expectEqualStrings(compiler.first_cuda_q6_k_q8_1_argmax_k3840_kernel_id, resolved_k3840.kernel_id);
-    try std.testing.expectEqual(@as(u16, 256), resolved_k3840.schedule.threads_per_block);
-    try std.testing.expectEqual(@as(u32, 256), resolved_k3840.schedule.resources.static_shared_memory_bytes);
-    try std.testing.expect(!resolved_k3840.production_enabled);
-
-    try std.testing.expect((try resolve(signature, .{
-        .rows = 1,
-        .input_dim = 4096,
-        .output_dim = 262_144,
-    }, 8, 9)) == null);
-    // Execution eligibility follows the actual portable artifact contract;
-    // its immutable benchmark evidence remains scoped to SM89.
-    const portable = (try resolve(signature, .{
-        .rows = 1,
-        .input_dim = 2560,
-        .output_dim = 262_144,
-    }, 8, 0)) orelse return error.MissingPortableCatalogEntry;
-    try std.testing.expectEqualStrings(resolved.kernel_id, portable.kernel_id);
-    try std.testing.expectEqual(resolved.fingerprint(), portable.fingerprint());
-    try std.testing.expectEqualStrings("sm_89", portable.target.architecture);
-    try std.testing.expect(!portable.production_enabled);
-    try std.testing.expect((try resolve(signature, .{
-        .rows = 1,
-        .input_dim = 2560,
-        .output_dim = 262_144,
-    }, 7, 0)) == null);
-
-    var f32_signature = signature;
-    f32_signature.small_batch_matmul.activation = .f32;
-    f32_signature.small_batch_matmul.output = .f32;
-    try std.testing.expect((try resolve(f32_signature, .{
-        .rows = 1,
-        .input_dim = 2560,
-        .output_dim = 262_144,
-    }, 8, 9)) == null);
-}
-
 test "CUDA catalog separates portable matmul execution from immutable benchmark evidence" {
+    // entries[0] is the portable Q4_K mmv at 2560 -> 2048.
     const baseline = entries[0];
-    const shape = op.RuntimeShape{ .rows = 1, .input_dim = 256, .output_dim = 1536 };
+    const shape = op.RuntimeShape{ .rows = 1, .input_dim = 2560, .output_dim = 2048 };
     for ([_][2]i32{ .{ 7, 5 }, .{ 8, 0 }, .{ 8, 6 }, .{ 8, 9 }, .{ 9, 0 }, .{ 12, 1 } }) |cc| {
         const selected = (try resolve(baseline.signature, shape, cc[0], cc[1])) orelse return error.ExpectedPortableMatmul;
         try std.testing.expectEqualStrings(baseline.kernel_id, selected.kernel_id);
@@ -1756,7 +1087,7 @@ test "CUDA catalog separates portable matmul execution from immutable benchmark 
         try validateEntryAgainstRegistry(selected);
     }
     try std.testing.expect((try resolve(baseline.signature, shape, 7, 0)) == null);
-    try std.testing.expect((try resolve(baseline.signature, .{ .rows = 2, .input_dim = 256, .output_dim = 1536 }, 8, 0)) == null);
+    try std.testing.expect((try resolve(baseline.signature, .{ .rows = 2, .input_dim = 2560, .output_dim = 2048 }, 8, 0)) == null);
     var excessive = baseline;
     excessive.schedule.resources.static_shared_memory_bytes = 49 * 1024;
     try std.testing.expect(!executionSupported(excessive, 8, 0));

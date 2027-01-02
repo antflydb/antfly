@@ -151,12 +151,6 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         const part = parts.getPtr(plan.route.table).?;
         var guard: docs.Predicate = undefined;
         const one = (try docs.pointMutation(part.x, plan.route, plan.body, &guard)) orelse return error.VersionConflict;
-        guard.row_policy_requirement = switch (plan.route.op) {
-            .insert => .insert_select,
-            .update => .update_select,
-            .delete => .delete_select,
-            else => unreachable,
-        };
         try part.guards.append(a, guard);
         if (plan.route.op == .delete) {
             try part.deletes.append(a, plan.route.key);
@@ -172,7 +166,7 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         try @import("tenant_replica.zig").admit(part.x, stream, &tx);
         request.* = try docs.prepareParticipant(part.x, cuts, .{ .table = part.name, .op = .transaction }, part.batch, part.guards.items, stream, &.{}, &tx);
     }
-    requests[parts.count()] = .{ .table_name = control, .writes = tx.writes.items, .deletes = tx.deletes, .predicates = tx.guards.items };
+    requests[parts.count()] = tx.participant(control);
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
         // The participant predicates, receipt key and stream fragment guards

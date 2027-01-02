@@ -258,6 +258,30 @@ noinline fn cleanupArenas(arenas: *const [arena_batch]*std.heap.ArenaAllocator, 
     return nowNs() - start;
 }
 
+// As with cleanup, keep the timed dispatch loop on its own cache line
+// when the generated request decoder changes size.
+noinline fn dispatchResponses(arenas: *const [arena_batch]*std.heap.ArenaAllocator, a: Allocator) align(64) !u64 {
+    // A no-op response hook separates successful HTTP dispatch from JSON
+    // decoding. Each result uses an arena allocated in the setup phase and
+    // released by the cleanup phase below. The benchmark is single-threaded.
+    const Dispatch = union(enum) {
+        code: u16,
+        var ready: *std.heap.ArenaAllocator = undefined;
+        pub noinline fn parseResponse(_: Allocator, status: u16, _: []const u8) !std.json.Parsed(@This()) {
+            return .{ .arena = ready, .value = .{ .code = status } };
+        }
+    };
+    const start = nowNs();
+    for (arenas) |arena| {
+        Dispatch.ready = arena;
+        var http = @import("httpx").Response.init(a, 200);
+        http.body = "{}";
+        const result = try @import("client").ApiResponse(Dispatch).fromResponse(a, &http);
+        std.mem.doNotOptimizeAway(&result);
+    }
+    return nowNs() - start;
+}
+
 // Batch the phases so reading the clock is outside the per-request cost.
 // Deinitialize in reverse order to allow the fixed buffer to reclaim storage.
 fn arenaPhases() !void {
@@ -269,16 +293,6 @@ fn arenaPhases() !void {
     var storage: [1024 * 1024]u8 align(64) = undefined;
     var pool = std.heap.FixedBufferAllocator.init(&storage);
     const a = pool.allocator();
-    // A no-op response hook separates successful HTTP dispatch from JSON
-    // decoding. Each result uses an arena allocated in the setup phase and
-    // released by the cleanup phase below. The benchmark is single-threaded.
-    const Dispatch = union(enum) {
-        code: u16,
-        var ready: *Arena = undefined;
-        pub noinline fn parseResponse(_: Allocator, status: u16, _: []const u8) !std.json.Parsed(@This()) {
-            return .{ .arena = ready, .value = .{ .code = status } };
-        }
-    };
     var elapsed = [_]u64{ 0, 0, 0, 0 };
     for (0..rounds) |_| {
         pool.reset();
@@ -288,13 +302,7 @@ fn arenaPhases() !void {
             slot.*.* = Arena.init(a);
         }
         const t1 = nowNs();
-        for (arenas) |arena| {
-            Dispatch.ready = arena;
-            var http = @import("httpx").Response.init(a, 200);
-            http.body = "{}";
-            const result = try @import("client").ApiResponse(Dispatch).fromResponse(a, &http);
-            std.mem.doNotOptimizeAway(&result);
-        }
+        elapsed[3] += try dispatchResponses(&arenas, a);
         const classified = nowNs();
         for (arenas) |arena| {
             const request = try probe.openApi.parseFromSliceLeaky(client.QueryRequest, arena.allocator(), data.query, .{ .ignore_unknown_fields = true });
@@ -302,7 +310,6 @@ fn arenaPhases() !void {
         }
         const t2 = nowNs();
         elapsed[2] += cleanupArenas(&arenas, a);
-        elapsed[3] += classified - t1;
         elapsed[1] += t2 - classified;
         elapsed[0] += t1 - t0;
     }

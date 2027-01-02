@@ -895,9 +895,52 @@ pub const Function = enum {
     get_bit,
     set_bit,
     bit_count,
+    convert,
+
+    // The binder has already resolved the name. Classify the ordinal
+    // without formatting and looking it up again on every evaluated row.
+    fn effect(self: Function, comptime T: type) ?T {
+        const table = comptime blk: {
+            var entries: [std.meta.tags(Function).len]?T = @splat(null);
+            for (std.meta.tags(T)) |tag| {
+                const id = @field(Function, @tagName(tag));
+                entries[@backingInt(id)] = tag;
+            }
+            break :blk entries;
+        };
+        return table[@backingInt(self)];
+    }
+
+    pub fn decisionDescriptor(self: Function) ?decisions.Descriptor {
+        const decision = self.effect(decisions.Function) orelse return null;
+        return decisions.describeFunction(decision);
+    }
+
+    pub fn advisoryEffect(self: Function) ?@import("advisory_effects.zig").Function {
+        return self.effect(@import("advisory_effects.zig").Function);
+    }
+
+    pub fn sequenceEffect(self: Function) ?@import("sequence_effects.zig").Function {
+        return self.effect(@import("sequence_effects.zig").Function);
+    }
 
     pub fn volatility(self: Function) Volatility {
-        if (@import("advisory_effects.zig").function(@tagName(self)) != null) return .@"volatile";
+        // Function is dense. Fold effect classification once, including
+        // advisory functions, without adding metadata to each instruction.
+        const classes = comptime blk: {
+            @setEvalBranchQuota(20_000);
+            var entries: [std.meta.tags(Function).len]Volatility = undefined;
+            for (std.meta.tags(Function)) |id| entries[@backingInt(id)] = id.classifyVolatility();
+            for (std.meta.tags(@import("advisory_effects.zig").Function)) |tag| {
+                const id = @field(Function, @tagName(tag));
+                entries[@backingInt(id)] = .@"volatile";
+            }
+            break :blk entries;
+        };
+        return classes[@backingInt(self)];
+    }
+
+    fn classifyVolatility(self: Function) Volatility {
         return switch (self) {
             .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_pub_encrypt, .pgp_pub_encrypt_bytea, .gen_random_bytes, .gen_salt, .fips_mode, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
             .now, .transaction_timestamp, .@"$current_timestamp", .@"$current_date", .@"$current_user", .auth_attribute, .current_setting, .date_part, .extract, .date_trunc, .to_jsonb, .jsonb_build_object, .concat, .concat_ws, .current_schemas, .col_description, .pg_get_serial_sequence, .has_schema_privilege, .pg_current_wal_lsn => .stable,
@@ -953,6 +996,12 @@ fn byteaBitCount(bytes: []const u8, work: *@import("numeric/value.zig").Context)
         remaining = remaining[n..];
     }
     return total;
+}
+
+/// Key, password and cipher-parameter operands have row-local lifetimes.
+/// A managed expression must never source them from an aggregate state.
+pub fn takesKeyMaterial(function: Function) bool {
+    return rawCipher(function) or pgpSignature(function) != null or function == .hmac or function == .crypt;
 }
 
 fn rawCipher(function: Function) bool {
@@ -1510,8 +1559,13 @@ pub fn validateTypedInstructions(instructions: []const Instruction, root: u32, o
                     .@"$array_subscript" => {
                         const array_type = instructions[op.args[0]].type;
                         const element = array_type.element_type orelse return error.InvalidSqlProgram;
-                        if (array_type.kind != .array or instruction.type.kind != arrayScalarType(element) or instruction.type.element_type != element) return error.InvalidSqlProgram;
+                        if (array_type.kind != .array or instruction.type.kind != ast.scalarTypeOf(element) or instruction.type.element_type != element) return error.InvalidSqlProgram;
                         for (op.args[1..]) |ordinal| try requireInstructionKind(instructions[ordinal].type, .integer);
+                    },
+                    .convert => {
+                        try requireInstructionKind(instructions[op.args[0]].type, .bytea);
+                        for (op.args[1..]) |ordinal| try requireInstructionKind(instructions[ordinal].type, .string);
+                        if (instruction.type.kind != .bytea) return error.InvalidSqlProgram;
                     },
                     .get_byte, .set_byte, .get_bit, .set_bit, .bit_count => {
                         try requireInstructionKind(instructions[op.args[0]].type, .bytea);
@@ -1548,13 +1602,32 @@ const ConstantPool = struct {
 };
 
 pub const Program = struct {
+    /// Keep a discarded output's type and parameter frame in an ordinal
+    /// plan without retaining its execution state or demanding input cells.
+    /// This replacement borrows the original statement's arena.
+    pub fn nullOutput(self: *const Program, alloc: Allocator) !Program {
+        const instructions = try alloc.alloc(Instruction, 1);
+        instructions[0] = .{ .type = self.output_type, .operation = .{ .literal = .null } };
+        return .{
+            .arena = self.arena,
+            .instructions = instructions,
+            .root = 0,
+            .output_type = self.output_type,
+            .parameter_types = self.parameter_types,
+            .parameter_descriptors = self.parameter_descriptors,
+            .required_columns = &.{},
+            .settings = self.settings,
+            .invocation = self.invocation,
+        };
+    }
+
     pub fn orderedEffects(self: Program) bool {
         return self.uses_sequences or self.uses_advisory or self.uses_nested_ordered_effects;
     }
     pub fn externalEffects(self: Program) bool {
         if (self.bound_external_effects) |effects| return effects;
         if (self.orderedEffects() or self.uses_nested_effects) return true;
-        for (self.instructions) |instruction| if (instruction.operation == .call and decisions.descriptor(@tagName(instruction.operation.call.function)) != null) return true;
+        for (self.instructions) |instruction| if (instruction.operation == .call and instruction.operation.call.function.decisionDescriptor() != null) return true;
         return false;
     }
     /// Bound once with the immutable instruction vector. Hand-built programs
@@ -2463,7 +2536,7 @@ pub fn validateParameterType(descriptor: Type) !void {
     if (descriptor.kind == .array) {
         if (descriptor.element_type == null) return error.InvalidSqlParameters;
     } else if (descriptor.element_type) |element| {
-        if (arrayScalarType(element) != descriptor.kind.?) return error.InvalidSqlParameters;
+        if (ast.scalarTypeOf(element) != descriptor.kind.?) return error.InvalidSqlParameters;
     }
 }
 
@@ -2752,7 +2825,7 @@ fn bindDescriptors(alloc: Allocator, expression: *const ast.Scalar, columns: []c
     for (parameter_types, parameter_descriptors) |*kind, descriptor| kind.* = descriptor.kind;
     const required_columns = try binder.dependencies.toOwnedSlice(binder.alloc);
     const external_effects = binder.uses_sequences or binder.uses_advisory or binder.uses_nested_effects or for (instructions) |instruction| {
-        if (instruction.operation == .call and decisions.descriptor(@tagName(instruction.operation.call.function)) != null) break true;
+        if (instruction.operation == .call and instruction.operation.call.function.decisionDescriptor() != null) break true;
     } else false;
     var program: Program = .{
         .bound_external_effects = external_effects,
@@ -3667,16 +3740,6 @@ fn arrayElementType(kind: ast.ColumnType) !arrays.ElementType {
         .datetime, .array, .numrange, .daterange, .tsrange, .tstzrange, .enumeration, .bytea => error.UnsupportedSqlShape,
     };
 }
-fn arrayScalarType(kind: arrays.ElementType) ast.ColumnType {
-    return switch (kind) {
-        .text => .string,
-        .uuid => .uuid,
-        .int16, .int32, .int64 => .integer,
-        .float32, .float64, .numeric => .number,
-        .boolean => .boolean,
-        .jsonb => .json,
-    };
-}
 
 fn mixedNumberQuantified(value: arrays.Value, probe: arrays.Element, op: arrays.Comparison, every: bool, work: *arrays.Budget) !?bool {
     var unknown = false;
@@ -3826,6 +3889,27 @@ pub fn builtinFunction(name: []const u8) bool {
     return true;
 }
 
+// Only the field ordinal crosses the private native-unit boundary.
+// Aliases, catalog rules and errors stay with the binder.
+pub fn exactFunction(name: []const u8) ?Function {
+    const root = @import("root");
+    if (@hasDecl(root, "antfly_shared_functions") and root.antfly_shared_functions and !@inComptime()) {
+        const native_lookup = @extern(*const fn ([*]const u8, usize) callconv(.c) u16, .{ .name = "antfly_sql_function_v1", .visibility = .hidden });
+        const id = native_lookup(name.ptr, name.len);
+        return if (id == std.math.maxInt(u16)) null else @fromBackingInt(@intCast(id));
+    }
+    return std.meta.stringToEnum(Function, name);
+}
+
+fn lookupNativeFunction(ptr: [*]const u8, len: usize) callconv(.c) u16 {
+    const function = exactFunction(ptr[0..len]) orelse return std.math.maxInt(u16);
+    return @backingInt(function);
+}
+
+pub fn provideNativeLookup() void {
+    @export(&lookupNativeFunction, .{ .name = "antfly_sql_function_v1", .visibility = .hidden });
+}
+
 fn functionId(name: []const u8) !Function {
     // PostgreSQL has starts_with(text,text), not a symmetric ends_with
     // builtin. Do not accidentally promise a nonstandard overload.
@@ -3845,7 +3929,7 @@ fn functionId(name: []const u8) !Function {
         return builtin;
     }
     if (std.mem.eql(u8, name, "$regex_operator")) return .regexp_like;
-    inline for (@typeInfo(Function).@"enum".field_names, @typeInfo(Function).@"enum".field_values) |reflected_name, field_value| if (std.mem.eql(u8, name, reflected_name)) return @fromBackingInt(field_value);
+    if (exactFunction(name)) |function| return function;
     if (std.mem.eql(u8, name, "char_length") or std.mem.eql(u8, name, "character_length")) return .length;
     if (std.mem.eql(u8, name, "ceiling")) return .ceil;
     if (std.mem.eql(u8, name, "substr")) return .substring;
@@ -4281,7 +4365,7 @@ test "SQL scalar regex functions preserve PostgreSQL values OIDs NULLs and error
 }
 
 pub fn validateFunctionArity(function: Function, count: usize) !void {
-    if (@import("advisory_effects.zig").function(@tagName(function))) |advisory| {
+    if (function.advisoryEffect()) |advisory| {
         if (!advisory.validArity(count)) return error.SqlUndefinedFunction;
         return;
     }
@@ -4305,7 +4389,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         .armor => count == 1 or count == 3,
         .gen_salt => count == 1 or count == 2,
         .digest, .crypt, .get_byte, .get_bit => count == 2,
-        .hmac, .encrypt, .decrypt, .set_byte, .set_bit => count == 3,
+        .hmac, .encrypt, .decrypt, .set_byte, .set_bit, .convert => count == 3,
         .encrypt_iv, .decrypt_iv => count == 4,
         .dearmor, .pgp_key_id, .gen_random_bytes, .sha224, .sha256, .sha384, .sha512, .bit_count => count == 1,
         .fips_mode => count == 0,
@@ -4323,7 +4407,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_advisory_unlock_all, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared => unreachable,
         .@"$routine" => false,
         .numrange, .daterange, .tsrange, .tstzrange, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => unreachable,
-        .armor, .dearmor, .pgp_key_id, .get_byte, .set_byte, .get_bit, .set_bit, .bit_count => unreachable,
+        .armor, .dearmor, .pgp_key_id, .get_byte, .set_byte, .get_bit, .set_bit, .bit_count, .convert => unreachable,
         .convert_from, .convert_to, .encode, .decode => count == 2,
         .lastval => count == 0,
         .nextval, .currval => count == 1,
@@ -4719,7 +4803,7 @@ const Binder = struct {
                     break :blk (try self.resolveCallable(call.name, call.args, call.operator, depth + 1)).output;
                 };
                 try validateFunctionArity(function, call.args.len);
-                if (@import("advisory_effects.zig").function(@tagName(function))) |advisory| {
+                if (function.advisoryEffect()) |advisory| {
                     for (call.args) |arg| {
                         const input = try self.infer(arg, depth + 1);
                         const unknown = arg.* == .literal and arg.literal == .string;
@@ -4728,7 +4812,7 @@ const Binder = struct {
                     }
                     break :blk .{ .kind = if (advisory.booleanResult()) .boolean else .void, .nullable = call.args.len != 0 };
                 }
-                if (@import("sequence_effects.zig").function(@tagName(function)) != null) {
+                if (function.sequenceEffect() != null) {
                     for (call.args, 0..) |arg, ordinal| {
                         const input = try self.infer(arg, depth + 1);
                         const unknown = arg.* == .literal and arg.literal == .string;
@@ -4823,10 +4907,10 @@ const Binder = struct {
                 }
                 const pgp = pgpSignature(function);
                 const fixed_digest = byteaDigest(function) != null;
-                const binary_input = fixed_digest or function == .convert_from or function == .encode or function == .armor or function == .pgp_key_id;
+                const binary_input = fixed_digest or function == .convert or function == .convert_from or function == .encode or function == .armor or function == .pgp_key_id;
                 if (pgp != null or binary_input or function == .decode or function == .convert_to or function == .dearmor) {
                     const first: ast.ColumnType = if (pgp) |sig| sig.input else if (binary_input) .bytea else .string;
-                    const result: ast.ColumnType = if (pgp) |sig| sig.result else if (binary_input and !fixed_digest) .string else .bytea;
+                    const result: ast.ColumnType = if (pgp) |sig| sig.result else if (binary_input and !fixed_digest and function != .convert) .string else .bytea;
                     var nullable = false;
                     for (call.args, 0..) |arg, i| {
                         const input = try self.infer(arg, depth + 1);
@@ -5044,7 +5128,7 @@ const Binder = struct {
                         const actual = try self.infer(index, depth + 1);
                         if (actual.kind != null and !numeric(actual.kind)) return error.SqlTypeMismatch;
                     }
-                    break :blk .{ .kind = arrayScalarType(input.element_type.?), .element_type = input.element_type, .numeric_modifier = input.numeric_modifier, .nullable = true };
+                    break :blk .{ .kind = ast.scalarTypeOf(input.element_type.?), .element_type = input.element_type, .numeric_modifier = input.numeric_modifier, .nullable = true };
                 }
                 if (function == .@"$array_quantified" or function == .cardinality or function == .array_ndims or function == .array_length or function == .array_lower or function == .array_upper) {
                     const array_index: usize = if (function == .@"$array_quantified") 1 else 0;
@@ -5053,7 +5137,7 @@ const Binder = struct {
                     for (call.args, 0..) |arg, i| {
                         if (i == array_index) continue;
                         const actual = try self.infer(arg, depth + 1);
-                        const desired: ast.ColumnType = if (function == .@"$array_quantified") (if (i == 0) arrayScalarType(input.element_type.?) else if (i == 2) .integer else .boolean) else .integer;
+                        const desired: ast.ColumnType = if (function == .@"$array_quantified") (if (i == 0) ast.scalarTypeOf(input.element_type.?) else if (i == 2) .integer else .boolean) else .integer;
                         if (actual.kind != null and actual.kind != desired and !(numeric(actual.kind) and numeric(desired))) return error.SqlTypeMismatch;
                     }
                     // PostgreSQL array dimensions, bounds and cardinality are
@@ -5099,7 +5183,7 @@ const Binder = struct {
                         else => return error.SqlTypeMismatch,
                     }
                 };
-                if (decisions.descriptor(@tagName(function))) |desc| {
+                if (function.decisionDescriptor()) |desc| {
                     for (call.args, 0..) |arg, i| {
                         const actual = try self.infer(arg, depth + 1);
                         if (i > 0 and !statementConstant(arg)) return error.UnsupportedSqlShape;
@@ -5527,7 +5611,7 @@ const Binder = struct {
                 }
                 break :blk .{ .call = .{ .function = .@"$routine", .args = args, .routine = routine } };
             };
-            if (@import("advisory_effects.zig").function(@tagName(function)) != null) {
+            if (function.advisoryEffect() != null) {
                 const args = try self.alloc.alloc(u32, call.args.len);
                 for (call.args, args) |arg, *out| {
                     const coercion = try self.alloc.create(ast.Scalar);
@@ -5536,7 +5620,7 @@ const Binder = struct {
                 }
                 break :blk .{ .call = .{ .function = function, .args = args } };
             }
-            if (@import("sequence_effects.zig").function(@tagName(function)) != null) {
+            if (function.sequenceEffect() != null) {
                 try validateFunctionArity(function, call.args.len);
                 const args = try self.alloc.alloc(u32, call.args.len);
                 for (call.args, args, 0..) |arg, *out, ordinal| {
@@ -5648,7 +5732,7 @@ const Binder = struct {
                 for (call.args, args, 0..) |arg, *out, i| {
                     const start = function == .array_position and i == 2;
                     const target: arrays.ElementType = if (start) .int32 else element;
-                    const desired: ast.ColumnType = if (arrayArgument(function, i)) .array else arrayScalarType(target);
+                    const desired: ast.ColumnType = if (arrayArgument(function, i)) .array else ast.scalarTypeOf(target);
                     const coercion = try self.alloc.create(ast.Scalar);
                     coercion.* = .{ .cast = .{ .operand = arg, .type = desired, .element_type = target } };
                     out.* = try self.compileArrayContext(coercion, desired, target, depth + 1);
@@ -5695,7 +5779,7 @@ const Binder = struct {
                     .sha224, .sha256, .sha384, .sha512 => .bytea,
                     .pgp_pub_encrypt => if (i == 1) .bytea else .string,
                     .pgp_pub_encrypt_bytea => if (i < 2) .bytea else .string,
-                    .pgp_key_id, .encode, .convert_from, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea, .pgp_sym_encrypt_bytea => if (i == 0) .bytea else .string,
+                    .pgp_key_id, .encode, .convert, .convert_from, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea, .pgp_sym_encrypt_bytea => if (i == 0) .bytea else .string,
                     .armor => if (i == 0) .bytea else .array,
                     .dearmor, .decode, .convert_to, .pgp_sym_encrypt => .string,
                     .@"$record_validate" => .json,
@@ -5708,8 +5792,8 @@ const Binder = struct {
                     .@"$document_patch" => .json,
                     .@"$contains", .@"$overlaps" => (try common(try self.infer(call.args[0], depth + 1), try self.infer(call.args[1], depth + 1))).kind,
                     .array_to_string => if (i == 0) .array else .string,
-                    .@"$array" => if (nested_constructor) .array else arrayScalarType(kind.element_type orelse return error.InvalidSqlProgram),
-                    .@"$array_quantified" => if (i == 0) (if ((try self.infer(arg, depth + 1)).kind == .number) .number else arrayScalarType((try self.infer(call.args[1], depth + 1)).element_type.?)) else if (i == 1) .array else if (i == 2) .integer else .boolean,
+                    .@"$array" => if (nested_constructor) .array else ast.scalarTypeOf(kind.element_type orelse return error.InvalidSqlProgram),
+                    .@"$array_quantified" => if (i == 0) (if ((try self.infer(arg, depth + 1)).kind == .number) .number else ast.scalarTypeOf((try self.infer(call.args[1], depth + 1)).element_type.?)) else if (i == 1) .array else if (i == 2) .integer else .boolean,
                     .@"$array_subscript", .cardinality, .array_ndims, .array_length, .array_lower, .array_upper => if (i == 0) .array else .integer,
                     .ai_decide, .ai_choice, .ai_score, .ai_probability => if ((try self.infer(arg, depth + 1)).kind == .json) .json else .string,
                     .@"$single" => if (i == 0) kind.kind else .integer,
@@ -5779,7 +5863,7 @@ const Binder = struct {
                 if (function == .@"$array" and self.explicit_arrays.contains(expression) and actual.kind != null) {
                     const target = kind.element_type orelse return error.InvalidSqlProgram;
                     const coercion = try self.alloc.create(ast.Scalar);
-                    coercion.* = .{ .cast = .{ .operand = arg, .type = if (nested_constructor) .array else arrayScalarType(target), .element_type = target } };
+                    coercion.* = .{ .cast = .{ .operand = arg, .type = if (nested_constructor) .array else ast.scalarTypeOf(target), .element_type = target } };
                     out.* = try self.compileArrayContext(coercion, desired, target, depth + 1);
                     continue;
                 }
@@ -6102,9 +6186,10 @@ const Binder = struct {
         instruction.input_function = instruction.type.domainView() == null and expression.* == .cast and expression.cast.operand.* == .literal and expression.cast.operand.literal == .string;
         const index: u32 = @intCast(self.instructions.items.len);
         try self.instructions.append(self.alloc, instruction);
-        if (instruction.operation == .call and @import("sequence_effects.zig").function(@tagName(instruction.operation.call.function)) != null) self.uses_sequences = true;
-        if (instruction.operation == .call and @import("advisory_effects.zig").function(@tagName(instruction.operation.call.function)) != null) self.uses_advisory = true;
-        if (!self.allow_unresolved and self.uses_sequences and instruction.operation == .call and @import("sequence_effects.zig").function(@tagName(instruction.operation.call.function)) != null and expression.* == .call and expression.call.args.len != 0) {
+        const sequence_call = instruction.operation == .call and instruction.operation.call.function.sequenceEffect() != null;
+        if (sequence_call) self.uses_sequences = true;
+        if (instruction.operation == .call and instruction.operation.call.function.advisoryEffect() != null) self.uses_advisory = true;
+        if (!self.allow_unresolved and sequence_call and expression.* == .call and expression.call.args.len != 0) {
             const name = expression.call.args[0];
             if (name.* == .literal and name.literal == .string) {
                 const invocation = self.limits.invocation orelse return error.SequenceProviderUnavailable;
@@ -6496,7 +6581,7 @@ const Evaluator = struct {
     }
 
     fn runOutput(self: *Evaluator, index: u32, depth: usize) anyerror!Output {
-        const instruction = self.program.instructions[index];
+        const instruction = &self.program.instructions[index];
         // Typed coercions and modifiers must always use the regular VM.
         if (instruction.type.kind == .json) switch (instruction.operation) {
             .column => |ordinal| if (self.limits.output_column_loader) |loader| {
@@ -6532,13 +6617,14 @@ const Evaluator = struct {
         if (depth >= self.limits.depth) return self.workOwner().limit();
         try self.workOwner().charge(1);
         if (self.folded_values) |values| if (index < values.len) if (values[index]) |value| return value;
-        const instruction = self.program.instructions[index];
-        if (instruction.operation == .call and instruction.operation.call.function.volatility() == .@"volatile") {
-            if (self.limits.volatile_values) |values| {
-                if (index >= values.len) return error.InvalidSqlProgram;
-                if (values[index]) |value| return value;
-            }
-        }
+        const instruction = &self.program.instructions[index];
+        // Resolve the frame slot once. Publish only after all result checks.
+        const volatile_slot: ?*?Datum = if (self.limits.volatile_values) |values| blk: {
+            if (instruction.operation != .call or instruction.operation.call.function.volatility() != .@"volatile") break :blk null;
+            if (index >= values.len) return error.InvalidSqlProgram;
+            if (values[index]) |value| return value;
+            break :blk &values[index];
+        } else null;
         if (self.program.constant_numerics.get(index)) |number| return Datum.typedNumeric(number);
         var result: Datum = switch (instruction.operation) {
             .parameter => |slot| blk: {
@@ -6872,7 +6958,7 @@ const Evaluator = struct {
                     break :blk try callee.runDatum(routine.program.root, depth + 1);
                 }
                 if (call.function == .@"$routine") return error.InvalidSqlProgram;
-                if (@import("advisory_effects.zig").function(@tagName(call.function))) |advisory| {
+                if (call.function.advisoryEffect()) |advisory| {
                     if (self.limits.advisory_values) |values| if (values[index]) |value| break :blk value;
                     for (call.args) |arg| if (self.literalNull(arg)) break :blk .{};
                     const args = try self.alloc.alloc(Datum, call.args.len);
@@ -6885,7 +6971,7 @@ const Evaluator = struct {
                     if (self.limits.advisory_demand) |pending| pending.* = .{ .instruction = index, .destination = if (self.limits.advisory_values) |values| &values[index] else null, .function = advisory, .args = args };
                     return error.AdvisoryNotEvaluated;
                 }
-                if (@import("sequence_effects.zig").function(@tagName(call.function))) |sequence_function| {
+                if (call.function.sequenceEffect()) |sequence_function| {
                     if (self.limits.sequence_values) |values| if (values[index]) |value| break :blk value;
                     // PostgreSQL simplifies strict calls with a constant NULL
                     // before executing volatile siblings. A row/parameter NULL
@@ -7246,6 +7332,27 @@ const Evaluator = struct {
                     owned.* = .{ .bytes = bytes };
                     break :blk Datum.typedBytes(owned);
                 }
+                if (call.function == .convert) {
+                    var inputs: [3]Datum = undefined;
+                    if (!try self.strictCryptoInputs(call.args, &inputs, depth)) break :blk .{};
+                    const bytes = inputs[0].bytes() orelse return error.SqlTypeMismatch;
+                    if (inputs[1].value != .string or inputs[2].value != .string) return error.SqlTypeMismatch;
+                    var work = self.workBudget();
+                    try self.charge(@sizeOf(Bytea.Value));
+                    const limit = self.limits.output_bytes -| self.outputBytes().*;
+                    const output = try @import("text_conversion.zig").transcodeAlloc(self.alloc, bytes, inputs[1].value.string, inputs[2].value.string, limit, &work) orelse {
+                        try self.charge(bytes.len);
+                        break :blk inputs[0];
+                    };
+                    errdefer {
+                        std.crypto.secureZero(u8, output);
+                        self.alloc.free(output);
+                    }
+                    try self.charge(output.len);
+                    const owned = try self.alloc.create(Bytea.Value);
+                    owned.* = .{ .bytes = output };
+                    break :blk Datum.typedBytes(owned);
+                }
                 if (call.function == .convert_from or call.function == .convert_to or call.function == .encode or call.function == .decode) {
                     const binary_input = call.function == .convert_from or call.function == .encode;
                     const input = try self.runDatum(call.args[0], depth + 1);
@@ -7319,7 +7426,7 @@ const Evaluator = struct {
                     } else 6;
                     break :blk Datum.typedTemporal(if (call.function == .@"$current_date") &frame.transaction_date else try frame.value(function, precision));
                 }
-                if (decisions.descriptor(@tagName(call.function))) |desc| {
+                if (call.function.decisionDescriptor()) |desc| {
                     if (self.limits.decision_values) |values| if (index < values.len) if (values[index]) |value| break :blk value;
                     const args = try self.alloc.alloc(Json, call.args.len);
                     for (call.args, args) |arg, *out| {
@@ -7488,7 +7595,7 @@ const Evaluator = struct {
                         const array = input.array orelse return error.SqlTypeMismatch;
                         if (probe.array != null or op != .integer or every != .bool) return error.SqlTypeMismatch;
                         const compare_op = std.enums.fromInt(arrays.Comparison, op.integer) orelse return error.InvalidSqlProgram;
-                        const mixed_number = probe.value == .float and arrayScalarType(array.element_type) == .integer;
+                        const mixed_number = probe.value == .float and ast.scalarTypeOf(array.element_type) == .integer;
                         const exact_number = probe.numeric != null or array.element_type == .numeric;
                         const element: arrays.Element = if (exact_number) probe else if (probe.sql_null) .{} else if (mixed_number or builtin_cast.floating(array.element_type))
                             try self.castDatumBuiltin(probe, self.program.instructions[call.args[0]].type.element_type, .float64)
@@ -7497,7 +7604,7 @@ const Evaluator = struct {
                             // particular, a string is not serialized JSON text.
                             probe
                         else
-                            arrays.Element.json(try self.convert(probe.value, arrayScalarType(array.element_type)));
+                            arrays.Element.json(try self.convert(probe.value, ast.scalarTypeOf(array.element_type)));
                         const accepted = if (exact_number) try self.numericQuantified(probe, array.*, compare_op, every.bool) else ordinary: {
                             var work = self.workBudget();
                             if (!mixed_number and ((compare_op == .eq and !every.bool) or (compare_op == .ne and every.bool))) {
@@ -7876,10 +7983,7 @@ const Evaluator = struct {
         // already-domain provenance. Qualify it only after fresh validation.
         if (instruction.operation == .parameter) if (instruction.type.domainView()) |view|
             try self.validateDomainDatum(view, result, null);
-        if (instruction.operation == .call and instruction.operation.call.function.volatility() == .@"volatile")
-            if (self.limits.volatile_values) |values| {
-                values[index] = result;
-            };
+        if (volatile_slot) |slot| slot.* = result;
         return result;
     }
 
@@ -7890,7 +7994,7 @@ const Evaluator = struct {
     }
 
     fn runLegacy(self: *Evaluator, index: u32, depth: usize) anyerror!Json {
-        const instruction = self.program.instructions[index];
+        const instruction = &self.program.instructions[index];
         return switch (instruction.operation) {
             .literal => |value| value,
             .column => |ordinal| (try (try self.loadColumn(ordinal)).demand()).value,
@@ -8182,7 +8286,7 @@ const Evaluator = struct {
     // composes these lossless conversions; fallible/modifier/constant-owner
     // boundaries still execute before later operands in the original tree.
     fn concatNode(self: *const Evaluator, index: u32, kind: arrays.ElementType) ?u32 {
-        const instruction = self.program.instructions[index];
+        const instruction = &self.program.instructions[index];
         if (instruction.type.kind != .array or instruction.type.element_type == null) return null;
         const node_kind = instruction.type.element_type.?;
         if (node_kind != kind and !totalArrayWidening(node_kind, kind)) return null;
@@ -8299,7 +8403,7 @@ const Evaluator = struct {
         return .{ .sql_null = false, .shape = try arrays.ConcatLayout.from(array.*) };
     }
     fn planAppend(self: *Evaluator, index: u32, kind: arrays.ElementType, depth: usize, plan: *ConcatPlan) anyerror!ConcatNode {
-        const instruction = self.program.instructions[index];
+        const instruction = &self.program.instructions[index];
         const call = instruction.operation.call;
         const prepend = call.function == .array_prepend;
         const first = plan.count;
@@ -11199,7 +11303,7 @@ test "SQL fused scalar leaves preserve native prepared NULL text floats and wide
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const region = arena.allocator();
-        const scalar_kind = arrayScalarType(kind);
+        const scalar_kind = ast.scalarTypeOf(kind);
         var numeric_work: arrays.Budget = .{};
         const x = if (kind == .numeric) try numericTextLeaky(region, "12.340", &numeric_work) else Datum.json(switch (kind) {
             .boolean => .{ .bool = true },
@@ -11345,7 +11449,7 @@ test "SQL fused append widening writes packed scalar and array leaves directly" 
         const sql = if (kind == .float32) "array_prepend(x,array_append(a,x))::float8[]" else if (kind == .int16) "array_prepend(x,array_append(a,x))::int4[]::int8[]" else "array_prepend(x,array_append(a,x))::int8[]";
         var compiled = try @import("compiler.zig").compileScalar(a, sql, .{});
         defer compiled.deinit();
-        var program = try bind(a, compiled.expression, &.{ .{ .name = "a", .type = .array, .element_type = kind }, .{ .name = "x", .type = arrayScalarType(kind), .element_type = kind } }, &.{}, .{});
+        var program = try bind(a, compiled.expression, &.{ .{ .name = "a", .type = .array, .element_type = kind }, .{ .name = "x", .type = ast.scalarTypeOf(kind), .element_type = kind } }, &.{}, .{});
         defer program.deinit();
         const actual = (try program.evaluate(region, &.{ Datum.typedArray(&source), probe }, &.{}, .{})).array.?;
         var work: arrays.Budget = .{};
@@ -12077,6 +12181,59 @@ test "SQL bytea conversions own typed parameters and compose with JSON predicate
     var wrong = try compiler.compileScalar(a, "convert_from('text'::text,'UTF8')", .{});
     defer wrong.deinit();
     try std.testing.expectError(error.SqlUndefinedFunction, bindTyped(a, wrong.expression, &.{}, &.{}, .{}));
+}
+
+test "pgcrypto SQL bytea convert binds binary data and strict text operands" {
+    const a = std.testing.allocator;
+    const compiler = @import("compiler.zig");
+    const Frame = @import("parameter_frame.zig").Frame;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var parsed = try compiler.compileScalar(a, "pg_catalog.convert($1,$2,$3)", .{});
+    defer parsed.deinit();
+    var bound = try bindTyped(a, parsed.expression, &.{}, &.{}, .{});
+    defer bound.deinit();
+    try std.testing.expect(bound.output_type.kind == .bytea);
+    try std.testing.expect(bound.parameter_descriptors[0].kind == .bytea);
+    for (bound.parameter_descriptors[1..]) |descriptor| try std.testing.expect(descriptor.kind == .string);
+    var frame = try Frame.prepare(a, bound.parameter_descriptors, &.{ .{ .text = "\\x80e9" }, .{ .text = "Windows 1252" }, .{ .text = "UTF-8" } }, .{});
+    defer frame.deinit();
+    const ready = try bound.bindParameters(&frame);
+    const converted = try ready.evaluate(arena.allocator(), &.{}, .{});
+    try std.testing.expectEqualSlices(u8, "€é", converted.bytes().?);
+    try std.testing.expectEqualSlices(u8, "\x80\xe9", frame.values[0].bytes().?);
+    try std.testing.expectError(error.SqlProgramLimitExceeded, ready.evaluate(std.testing.failing_allocator, &.{}, .{ .output_bytes = @sizeOf(Bytea.Value) + 4 }));
+    // A previous expression consumed one byte. Reject the five-byte
+    // conversion before allocation even when the nominal limit would fit.
+    var shared: EvaluationBudget = .{ .work = .{ .alloc = a }, .output_bytes = 1 };
+    const limits: EvalLimits = .{ .output_bytes = @sizeOf(Bytea.Value) + 5, .shared_budget = &shared };
+    try std.testing.expectError(error.SqlProgramLimitExceeded, ready.evaluate(std.testing.failing_allocator, &.{}, limits));
+
+    var identity = try Frame.prepare(a, bound.parameter_descriptors, &.{ .{ .text = "\\x81" }, .{ .text = "WIN1250" }, .{ .text = "SQL_ASCII" } }, .{});
+    defer identity.deinit();
+    const borrowed = try (try bound.bindParameters(&identity)).evaluate(std.testing.failing_allocator, &.{}, .{});
+    try std.testing.expect(borrowed.bytes().?.ptr == identity.values[0].bytes().?.ptr);
+    for ([_][]const u8{
+        "convert(NULL::bytea, 'bad', 'unknown')",
+        "convert(gen_random_bytes(0), NULL::text, 'UTF8')",
+        "convert(gen_random_bytes(0), 'UTF8', NULL::text)",
+    }) |sql| {
+        var expression = try compiler.compileScalar(a, sql, .{});
+        defer expression.deinit();
+        var program = try bindTyped(a, expression.expression, &.{}, &.{}, .{});
+        defer program.deinit();
+        try std.testing.expect((try program.evaluate(arena.allocator(), &.{}, &.{}, .{})).sql_null);
+    }
+    for ([_][]const u8{
+        "convert('x'::text, 'UTF8', 'UTF8')",
+        "convert('x', 'UTF8')",
+        "convert('x', 1, 'UTF8')",
+        "convert('x', 'UTF8', 1)",
+    }) |sql| {
+        var expression = try compiler.compileScalar(a, sql, .{});
+        defer expression.deinit();
+        try std.testing.expectError(error.SqlUndefinedFunction, bindTyped(a, expression.expression, &.{}, &.{}, .{}));
+    }
 }
 
 test "SQL bytea PostgreSQL reference preserves strict codecs types and diagnostics" {

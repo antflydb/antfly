@@ -133,6 +133,19 @@ A video whose boundary target consumes audio (a transcriber or an audio embedder
 
 Adding a diarization output preserves existing parent IDs. Selecting `audio_speaker_turns` changes the plan, which includes the diarizer's revision and settings. Each diarized output also hashes those dependencies into its own `recipe_id`. `diarization.model_identity` optionally pins the diarizer revision, including when it accompanies a transcription target. On a transcription target, `diarization.model` selects the diarizer; on a `diarize` target, use the target's `model`.
 
+### Shot boundaries
+
+Set `video_shot_cuts` to close video windows at shot boundaries instead of at fixed `window_ns` intervals. The server runs TransNet V2, a small shot-boundary model, on 48×27 frames sampled every 40 ms. A hard cut, or the end of a gradual transition such as a fade or dissolve, closes the current window. The next window starts at the first frame of the new shot. As with speaker turns, a cut less than one picture step (`step_ns`) after the window start stays inside the window, and `window_ns` remains the upper limit. You can combine it with `audio_speaker_turns`; each window then closes at whichever boundary comes first.
+
+```json
+{
+  "input": {"type": "media", "mime_type": "video/mp4", "data": "<base64>"},
+  "policy": {"video_shot_cuts": true, "window_ns": 10000000000, "step_ns": 500000000}
+}
+```
+
+Pull the model once with `antfly-inference pull edgetools/transnetv2:transnetv2.onnx@4b2cef0e4f246904228785e9f0a693a2363e0a6b` (the `transnetv2` runtime alias resolves to that pinned export); without it, requests fail with `ShotModelUnavailable`. The SHA-256 of the export enters plan identity, so selecting `video_shot_cuts` changes parent IDs. The video is analyzed only as far as window placement needs, about three seconds ahead of the window being planned. Shot cuts need zero `overlap_ns`. Video read through a transport without buffering keeps fixed placement. To list a file's shots from the command line, run `antfly-inference shots <video> --model <transnetv2.onnx>`.
+
 Analysis finalizes speaker activity at 10 ms resolution, a chunk of about 27 seconds at a time, so the first window of a source analyzes up to half a minute ahead. Transcription phrases split at word timestamps when words change speaker; a phrase with no usable word alignment goes to whoever spoke longest in it and lists everyone heard.
 
 ## Failures and Status

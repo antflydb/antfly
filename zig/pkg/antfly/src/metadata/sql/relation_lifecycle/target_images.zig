@@ -500,7 +500,15 @@ test "SQL native image attempts durably supersede an uninitialized reservation a
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
     const root: @import("antfly_local_sources").storage_db_root_signing_identity.State = .{ .root_incarnation = 11, .seed = seed, .public_key = pair.public_key.toBytes() };
     const scope: attestation.CreationScope = .{ .plan_id = @splat(1), .plan_digest = @splat(2) };
-    const before = try attestation.SignedBinding.sign(.{ .kind = .initialized, .metadata_group_id = 1, .boot_generation = 1, .identity = .{ .metadata_incarnation = @splat('a'), .node_id = 9, .store_id = 11, .root_incarnation = root.root_incarnation, .public_key = root.public_key }, .reporter_incarnation = 1, .creation_scope = scope, .binding = .{ .descriptor = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(1), .data_generation = 1 }, .native_instance = @splat(1), .table_id = 201, .shard_id = 202, .range_id = 202, .physical_root_incarnation = std.math.maxInt(u128) - 1, .schema_version = 1, .schema_digest = @splat(5), .catalog_generation = 1, .catalog_fingerprint = @splat(6) } }, root);
+    const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+    const enrollment = @import("../../store_root_enrollment.zig");
+    const pq_seed: [32]u8 = @splat(42);
+    var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+    const public = pq_pair.public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
+    var before = try attestation.SignedBinding.sign(.{ .kind = .initialized, .metadata_group_id = 1, .boot_generation = 1, .identity = .{ .metadata_incarnation = @splat('a'), .node_id = 9, .store_id = 11, .root_incarnation = root.root_incarnation, .public_key = root.public_key }, .reporter_incarnation = 1, .creation_scope = scope, .binding = .{ .descriptor = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(1), .data_generation = 1 }, .native_instance = @splat(1), .table_id = 201, .shard_id = 202, .range_id = 202, .physical_root_incarnation = std.math.maxInt(u128) - 1, .schema_version = 1, .schema_digest = @splat(5), .catalog_generation = 1, .catalog_fingerprint = @splat(6) } }, root);
+    const before_signature = try before.signHybrid(root, &pq);
     const origin: Origin = .{ .schema_only_snapshot = .{ .manifest_digest = @splat(3), .schema_digest = before.binding.schema_digest, .source_table_id = 7 } };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -513,6 +521,14 @@ test "SQL native image attempts durably supersede an uninitialized reservation a
     {
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
+        var enrolled = before.identity;
+        enrolled.pq_key_id = pq.key_id;
+        const record_bytes = try std.json.Stringify.valueAlloc(a, enrolled, .{});
+        defer a.free(record_bytes);
+        try txn.put(try enrollment.key(&key_buffer, 1, enrolled.store_id, enrolled.root_incarnation), record_bytes);
+        try txn.put(try enrollment.pqKey(&key_buffer, 1, enrolled.store_id, enrolled.root_incarnation), &public);
+        try txn.put(try attestation.floorKey(&key_buffer, 1, enrolled.store_id), &.{2});
+        try txn.put(try before.proofKey(&key_buffer), &before_signature);
         const encoded = try std.json.Stringify.valueAlloc(a, before, .{});
         defer a.free(encoded);
         try txn.put(try staging.nativeBindingKey(&key_buffer, 1, scope.plan_id, before.binding.table_id), encoded);
@@ -562,28 +578,26 @@ test "SQL native image attempts durably supersede an uninitialized reservation a
     successor.binding.native_instance = boot.instance;
     successor.binding.physical_root_incarnation = 123;
     successor = try attestation.SignedBinding.sign(successor, root);
-    // Attempt validation checks the version chain before detached proof
-    // verification. Both replacement and subsequent adoption are monotonic.
+    const successor_signature = try successor.signHybrid(root, &pq);
+    // A separately signed classical binding cannot replace an enrolled
+    // image or be presented as its adopted successor.
     {
-        var upgraded = third;
-        var image = successor;
-        image.version = 2;
-        image = try attestation.SignedBinding.sign(image, root);
-        upgraded.image = image;
-        upgraded.initialized = image;
-        try upgraded.validate();
-        upgraded.initialized = successor;
-        try std.testing.expectError(error.InvalidSqlRelationPersistence, upgraded.validate());
-        upgraded.previous_initialized.version = 2;
-        upgraded.previous_initialized = try attestation.SignedBinding.sign(upgraded.previous_initialized, root);
-        try std.testing.expectError(error.SqlRelationOwnerChanged, upgraded.requireInitialized(successor));
-        upgraded.initialized = image;
-        try upgraded.validate();
+        var changed = third;
+        changed.image = successor;
+        changed.initialized = successor;
+        try changed.validate();
+        var stripped = successor;
+        stripped.version = 1;
+        stripped = try stripped.sign(root);
+        changed.initialized = stripped;
+        try std.testing.expectError(error.InvalidSqlRelationPersistence, changed.validate());
+        try std.testing.expectError(error.SqlRelationOwnerChanged, changed.requireInitialized(stripped));
     }
     {
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
         try std.testing.expectError(error.SqlRelationOwnerChanged, stageInitialized(a, &txn, 1, scope, second.number, try second.digest(), successor));
+        try txn.put(try successor.proofKey(&key_buffer), &successor_signature);
         try stageInitialized(a, &txn, 1, scope, third.number, try third.digest(), successor);
         try stageInitialized(a, &txn, 1, scope, third.number, try third.digest(), successor);
         try txn.commit();
@@ -601,6 +615,8 @@ test "SQL native image attempts durably supersede an uninitialized reservation a
         reused.binding.native_instance = boot.instance;
         reused.binding.physical_root_incarnation = before.binding.physical_root_incarnation;
         reused = try attestation.SignedBinding.sign(reused, root);
+        const reused_signature = try reused.signHybrid(root, &pq);
+        try txn.put(try reused.proofKey(&key_buffer), &reused_signature);
         // The immediately prior UUID differs, so only the persistent inverse
         // image index catches accidental reuse of the older original image.
         try std.testing.expectError(error.SqlRelationOwnerChanged, stageInitialized(a, &txn, 1, scope, next.number, try next.digest(), reused));
@@ -617,8 +633,7 @@ test "SQL native image attempts durably supersede an uninitialized reservation a
         try std.testing.expectEqual(@as(u64, 3), accepted.number);
         try std.testing.expectEqual(@as(u128, 123), accepted.initialized.?.binding.physical_root_incarnation);
     }
-    // Try both historical policies and commit the countersigned variant.
-    try testArchiveAcceptance(a, &store, successor, try third.digest(), boot, origin, root);
+    try testArchiveAcceptance(a, &store, successor, try third.digest(), boot, origin, root, pq);
     try store.sync(true);
     store.close();
     open = false;
@@ -634,7 +649,7 @@ test "SQL native image attempts durably supersede an uninitialized reservation a
     try std.testing.expectError(error.InvalidSqlRelationPersistence, currentAttempt(a, &txn, 1, scope, before.binding.table_id));
 }
 
-fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding, digest: [32]u8, boot: boots.Record, origin: Origin, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
+fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding, digest: [32]u8, boot: boots.Record, origin: Origin, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, pq: @import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity) !void {
     const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
     const enrollment = @import("../../store_root_enrollment.zig");
     const scope = before.creation_scope.?;
@@ -655,9 +670,11 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
         .proof = .{ .identity = before.identity, .reporter_incarnation = before.reporter_incarnation, .authority = .{ .native = try attestation.nativeAuthorityDigest(before.identity, pin) }, .native_pin = pin, .root_generation = 1, .signature = @splat(0) },
     };
     receipt.proof = try receipt.proof.sign(root, try receipt.digest());
-    var owner: staging.OwnerReceipt = .{ .group_id = receipt.group_id, .range_id = receipt.range_id, .plan_digest = receipt.plan_digest, .completion_digest = try receipt.completionDigest(), .native_empty_acceptance = receipt };
-    const historical = try owner.encodeDurable(a);
-    defer a.free(historical);
+    const public = try pq.verifier();
+    try receipt.countersign(&pq, pq.key_id);
+    const owner: staging.OwnerReceipt = .{ .group_id = receipt.group_id, .range_id = receipt.range_id, .plan_digest = receipt.plan_digest, .completion_digest = try receipt.completionDigest(), .native_empty_acceptance = receipt };
+    const bytes = try owner.encodeDurable(a);
+    defer a.free(bytes);
     // A valid historical signature under a different root of the same
     // store cannot attest the initialized image, even with an identical pin.
     const other_seed: [32]u8 = @splat(77);
@@ -668,26 +685,19 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
     substituted.proof.identity.public_key = other.public_key;
     substituted.proof.authority.native = try attestation.nativeAuthorityDigest(substituted.proof.identity, pin);
     substituted.proof = try substituted.proof.sign(other, try substituted.digest());
+    var other_pair_pq = try signing.MLDSA87.KeyPair.generateDeterministic(other_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&other_pair_pq.secret_key));
+    const other_public = other_pair_pq.public_key.toBytes();
+    const other_pq: signing.PqIdentity = .{ .root_incarnation = other.root_incarnation, .seed = other_seed, .key_id = signing.pqKeyId(&other_public) };
+    try substituted.countersign(&other_pq, other_pq.key_id);
+    try substituted.verifyPq(&other_public);
     try substituted.requireImage(binding, receipt.attempt);
     var foreign = owner;
     foreign.native_empty_acceptance = substituted;
     foreign.completion_digest = try substituted.completionDigest();
     const foreign_bytes = try foreign.encodeDurable(a);
     defer a.free(foreign_bytes);
-    const seed: [32]u8 = @splat(42);
-    var pair = try signing.MLDSA87.KeyPair.generateDeterministic(seed);
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
-    const public = pair.public_key.toBytes();
-    const pq: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = seed, .key_id = signing.pqKeyId(&public) };
-    try receipt.countersign(&pq, pq.key_id);
-    owner.native_empty_acceptance = receipt;
-    owner.completion_digest = try receipt.completionDigest();
-    const hybrid = try owner.encodeDurable(a);
-    defer a.free(hybrid);
-    var enrolled = before.identity;
-    enrolled.pq_key_id = pq.key_id;
-    const record_bytes = try std.json.Stringify.valueAlloc(a, enrolled, .{});
-    defer a.free(record_bytes);
+    const enrolled = before.identity;
     var key: [320]u8 = undefined;
     // Retry reads use the process receipt without changing the attempt
     // digest. A different valid signature over the same physical pin must
@@ -696,9 +706,6 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
         var txn = try store.beginWriteTxn();
         defer txn.abort();
         const table = before.binding.table_id;
-        try txn.put(try enrollment.key(&key, 1, enrolled.store_id, enrolled.root_incarnation), record_bytes);
-        try txn.put(try enrollment.pqKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &public);
-        try txn.put(try attestation.floorKey(&key, 1, enrolled.store_id), &.{2});
         var attempt = (try currentAttempt(a, &txn, 1, scope, table)).?;
         var adopted = before;
         adopted.kind = .adopted;
@@ -734,8 +741,7 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
             defer a.free(encoded);
             try std.testing.expectError(error.InvalidRestoreStaging, reserve(a, &txn, 1, scope, table, boot, origin, encoded));
         }
-        // A v1 image may be adopted under the new verifier. Both the
-        // detached signature and the predecessor link are indispensable.
+        // Both the detached signature and the predecessor link are indispensable.
         const first_sig = try adopted.signHybrid(root, &pq);
         try txn.put(try adopted.proofKey(&key), &first_sig);
         try std.testing.expect(try stageAdopted(a, &txn, 1, scope, adopted));
@@ -787,14 +793,17 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
             try std.testing.expectError(error.InvalidSqlRelationPersistence, effectiveInitialized(a, &txn, 1, scope, table));
         }
     }
-    for ([_]bool{ false, true }) |countersigned| {
-        const bytes = if (countersigned) hybrid else historical;
+    {
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
-        try txn.put(try enrollment.key(&key, 1, enrolled.store_id, enrolled.root_incarnation), record_bytes);
+        try std.testing.expectError(error.InvalidSqlRelationPersistence, reserve(a, &txn, 1, scope, binding.table_id, boot, origin, bytes));
         try txn.put(try enrollment.nativeRestorePqRequiredKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &pq.key_id);
-        try std.testing.expectError(error.InvalidSqlRelationPersistence, reserve(a, &txn, 1, scope, binding.table_id, boot, origin, hybrid));
-        try txn.put(try enrollment.pqKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &public);
+        var stripped = owner;
+        stripped.native_empty_acceptance.?.native_restore_mldsa87 = null;
+        stripped.completion_digest = try receipt.digest();
+        const incomplete = try std.json.Stringify.valueAlloc(a, stripped, .{});
+        defer a.free(incomplete);
+        try std.testing.expectError(error.InvalidRestoreStaging, reserve(a, &txn, 1, scope, binding.table_id, boot, origin, incomplete));
         try std.testing.expectError(error.InvalidGenerationPublication, reserve(a, &txn, 1, scope, binding.table_id, boot, origin, foreign_bytes));
         // Recompute the enclosing completion digest. The inner ML-DSA
         // verification must independently reject the altered signature.
@@ -815,16 +824,14 @@ fn testArchiveAcceptance(a: A, store: anytype, before: attestation.SignedBinding
         try txn.delete(archived);
         try std.testing.expectError(error.InvalidSqlRelationPersistence, effectiveAttempt(a, &txn, 1, scope, binding.table_id));
         // A different, valid receipt cannot replace the committed bytes.
-        try txn.put(archived, if (countersigned) historical else hybrid);
+        try txn.put(archived, foreign_bytes);
         try std.testing.expectError(error.InvalidSqlRelationPersistence, currentAttempt(a, &txn, 1, scope, binding.table_id));
         try txn.put(archived, bytes);
         try txn.delete(try enrollment.pqKey(&key, 1, enrolled.store_id, enrolled.root_incarnation));
-        if (countersigned) {
-            try std.testing.expectError(error.InvalidSqlRelationPersistence, currentAttempt(a, &txn, 1, scope, binding.table_id));
-            try std.testing.expectError(error.InvalidSqlRelationPersistence, reserve(a, &txn, 1, scope, binding.table_id, boot, origin, null));
-            try txn.put(try enrollment.pqKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &public);
-        }
+        try std.testing.expectError(error.InvalidSqlRelationPersistence, currentAttempt(a, &txn, 1, scope, binding.table_id));
+        try std.testing.expectError(error.InvalidSqlRelationPersistence, reserve(a, &txn, 1, scope, binding.table_id, boot, origin, null));
+        try txn.put(try enrollment.pqKey(&key, 1, enrolled.store_id, enrolled.root_incarnation), &public);
         try std.testing.expectEqualDeep(next, (try currentAttempt(a, &txn, 1, scope, binding.table_id)).?);
-        if (countersigned) try txn.commit() else txn.abort();
+        try txn.commit();
     }
 }

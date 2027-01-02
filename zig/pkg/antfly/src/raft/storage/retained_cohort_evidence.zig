@@ -106,7 +106,7 @@ fn verifyInto(a: A, io: std.Io, input: Input, comptime output: enum { json, inve
 
     var verified = Snapshot{
         .sha256 = audit.hasher.finalResult(),
-        .snapshot = stream(.raft_snapshot, audit.dependency(), opened.cipher.suite.name()),
+        .snapshot = stream(.raft_snapshot, body.opened.envelope.dependency(), body.opened.cipher.suite.name()),
         .manifest = single(.raft_manifest, manifest_record),
         .projection = stream(.raft_projection, .{ .identity = projection_identity, .key_id = projection.wrapping_key_id, .cipher = projection.envelope_cipher }, cipherName(projection.cipher)),
         .primary = stream(.raft_primary, .{ .identity = primary_identity, .key_id = primary.wrapping_key_id, .cipher = primary.envelope_cipher }, cipherName(primary.cipher)),

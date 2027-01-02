@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -32,6 +33,21 @@ import requests
 
 HTTP_SERVER_POLL_INTERVAL_S = 0.02
 T = TypeVar("T")
+
+
+def local_address_unavailable(error):
+    # requests wraps the socket error inside urllib3 exceptions. Follow
+    # the causal chain. A reset, a refused connection or an HTTP response
+    # is not evidence that the local socket could not bind.
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, requests.RequestException) and error.response is not None:
+            return False
+        if isinstance(error, OSError) and error.errno is not None:
+            return error.errno == errno.EADDRNOTAVAIL
+        error = error.__cause__ or error.__context__
+    return False
 
 
 def independent_batch(api, name, docs, barrier=None):
@@ -173,6 +189,31 @@ def create_index_payload(payload: dict, index_name: str) -> dict:
     repeated_name = body.pop("name", index_name)
     assert repeated_name == index_name, "index payload name must match the path name"
     return body
+
+
+def table_create_not_applied(response: requests.Response) -> bool:
+    """A 503 alone cannot distinguish a refused CREATE from a lost reply."""
+    if response.status_code != 503:
+        return False
+    outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
+    if outcome in (None, "not-proposed-v1"):
+        return (
+            response.headers.get("X-Antfly-Metadata-Mutation-Not-Admitted", "")
+            .strip()
+            .lower()
+            == "true"
+        )
+    if outcome != "not-applied-v1":
+        return False
+    try:
+        detail = response.json()
+    except ValueError:
+        return False
+    return (
+        isinstance(detail, dict)
+        and detail.get("error") == "metadata_mutation_not_applied"
+        and detail.get("retryable") is True
+    )
 
 
 def create_index_with_retry(api, table_name: str, index_name: str, payload: dict):
@@ -447,6 +488,46 @@ def precommit_batch_retry_delay(response) -> float | None:
     return max(0.1, delay_ms / 1000)
 
 
+def post_dag_batch(session, url, batch, *, timeout_s=30, request_s=30):
+    """Wait through recovery only on explicit, safe precommit responses."""
+    deadline = time.monotonic() + timeout_s
+    remaining = timeout_s
+    while True:
+        response = session.post(url, json=batch, timeout=min(request_s, remaining))
+        delay = precommit_batch_retry_delay(response)
+        if delay is None:
+            if response.status_code != 503:
+                return response
+            try:
+                outcome = response.json()
+            except ValueError:
+                return response
+            code = "graph_constraint_not_ready"
+            if (
+                not isinstance(outcome, dict)
+                or outcome.get("code") != code
+                or outcome.get("retryable") is not True
+            ):
+                return response
+            # The table endpoint returns a compact refusal. The multi-table
+            # endpoint can certify an abort before issuing a transaction ID.
+            # An identified transaction must reconcile its original outcome.
+            if len(outcome) != 2 and not (
+                outcome.keys() == {"status", "error", "code", "message", "retryable"}
+                and outcome["status"] == "aborted"
+                and outcome["error"] == code
+                and isinstance(outcome["message"], str)
+            ):
+                return response
+            delay = 1.0
+        if time.monotonic() + delay >= deadline:
+            return response
+        time.sleep(delay)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return response
+
+
 def _idle_without_sql_result(diagnostic):
     return (
         diagnostic.get("retryable") is True
@@ -469,6 +550,17 @@ def ddl_publication_pending(diagnostic):
         and diagnostic.get("message")
         == "The relation catalog publication is not ready to authorize this DDL. "
         "No schema change was admitted. Wait for catalog publication, "
+        "then retry the complete DDL."
+    )
+
+
+def ddl_topology_pending(diagnostic):
+    return (
+        _idle_without_sql_result(diagnostic)
+        and diagnostic.get("code") == "53300"
+        and diagnostic.get("message")
+        == "The metadata cluster is not yet ready for coordinated catalog publication. "
+        "No schema change was admitted. Upgrade all metadata voters and learners, "
         "then retry the complete DDL."
     )
 

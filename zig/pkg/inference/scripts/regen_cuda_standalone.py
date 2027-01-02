@@ -18,6 +18,11 @@
 
 Run tile-kernel-codegen first. Compilation is offline; no CUDA context is used.
 Scratch and compiler caches stay inside the selected worktree.
+
+Pinned toolchain: NVCC 13.0.88 for every standalone PTX, and Triton 3.7.1
+for the Python producers. Run this script with an interpreter that has that
+Triton (e.g. a venv: `uv venv && uv pip install triton==3.7.1`); the Python
+producers run under the same interpreter.
 """
 
 import argparse
@@ -28,6 +33,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+
+TRITON_RELEASE = "3.7.1"
 import tempfile
 
 
@@ -87,6 +94,17 @@ def main():
     version = subprocess.check_output([args.nvcc, "--version"], text=True)
     if "V13.0.88" not in version:
         raise RuntimeError("Standalone regeneration requires NVCC 13.0.88")
+    if any(Path(spec["producer"]).suffix == ".py" for spec in specs):
+        try:
+            import triton
+        except ImportError:
+            raise RuntimeError(
+                f"Standalone regeneration requires Triton {TRITON_RELEASE} in {sys.executable}"
+            ) from None
+        if triton.__version__ != TRITON_RELEASE:
+            raise RuntimeError(
+                f"Standalone regeneration requires Triton {TRITON_RELEASE}, found {triton.__version__}"
+            )
     cache = root / ".zig-cache/cuda-standalone"
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="generate-", dir=cache) as temporary:

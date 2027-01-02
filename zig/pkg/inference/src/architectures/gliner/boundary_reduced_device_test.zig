@@ -26,6 +26,7 @@ const parity = @import("boundary_parity_test.zig");
 const Precision = ops.gliner_boundary_device.WeightPrecision;
 
 test "gliner boundary device reduced weight ownership survives failed preparation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const native = @import("../../ops/native_compute.zig");
     var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -34,14 +35,13 @@ test "gliner boundary device reduced weight ownership survives failed preparatio
     defer backend.deinit();
     var cb = backend.computeBackend();
     const Fake = struct {
-        fn execute(ctx: *anyopaque, request: *const ops.gliner_boundary_device.Request) anyerror!ops.CT {
+        fn weight(ctx: *anyopaque, call: *const ops.gliner_boundary_device.WeightCall) anyerror!ops.CT {
             const native_backend: *native.NativeCompute = @ptrCast(@alignCast(ctx));
             const original = native_backend.computeBackend();
-            return switch (request.*) {
-                .load_matrix => original.fromFloat32Shape(&.{1}, &.{1}),
-                .embedding_reduced => error.UnsupportedGlinerBoundaryDevice,
-                else => error.UnexpectedDeviceOperation,
-            };
+            return if (call.source == .matrix) original.fromFloat32Shape(&.{1}, &.{1}) else error.UnexpectedDeviceOperation;
+        }
+        fn embedding(_: *anyopaque, _: *const ops.gliner_boundary_device.EmbeddingCall) anyerror!ops.CT {
+            return error.UnsupportedGlinerBoundaryDevice;
         }
         fn check(allocator: std.mem.Allocator, backend_: *const ops.ComputeBackend) !void {
             const math = try math_mod.Context.create(allocator, backend_, .{}, null);
@@ -55,7 +55,8 @@ test "gliner boundary device reduced weight ownership survives failed preparatio
         }
     };
     var vt = cb.vtable.*;
-    vt.regions.relative_boundary.device = Fake.execute;
+    vt.boundaryWeight = Fake.weight;
+    vt.boundaryEmbedding = Fake.embedding;
     cb.vtable = &vt;
     try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Fake.check, .{&cb});
 }
@@ -88,6 +89,7 @@ fn quantType(precision: Precision) gguf.TensorType {
 }
 
 test "gliner boundary device Metal reduced linear and embedding preserve native bytes" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -130,7 +132,7 @@ test "gliner boundary device Metal reduced linear and embedding preserve native 
         defer math.destroy();
         math.encoder_precision = precision;
         const wrong: Precision = if (precision == .f16) .q8_0 else .f16;
-        try std.testing.expectError(error.InvalidGlinerBoundaryTensorPrecision, cb.glinerBoundaryDevice(&.{ .load_matrix = .{ .name = weight_name, .rows = out_dim, .columns = width, .precision = wrong } }));
+        try std.testing.expectError(error.InvalidGlinerBoundaryTensorPrecision, cb.boundaryWeight(&.{ .source = .matrix, .name = weight_name, .rows = out_dim, .columns = width, .precision = wrong }));
         for ([_]usize{ 1, 3, 129 }) |rows| {
             errdefer std.debug.print("boundary reduced linear precision={s} rows={d} in={d} out={d}\n", .{ @tagName(precision), rows, width, out_dim });
             const input_values = try a.alloc(f32, rows * width);
@@ -165,3 +167,5 @@ test "gliner boundary device Metal reduced linear and embedding preserve native 
         try std.testing.expectEqual(checkpoint, math.stats.result_download_bytes);
     }
 }
+
+const built_architectures = @import("../../architectures/built.zig");

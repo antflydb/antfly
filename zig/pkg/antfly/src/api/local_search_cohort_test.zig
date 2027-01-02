@@ -361,6 +361,45 @@ test "retained read client search cohort distinguishes transaction debt from pri
         try std.testing.expectEqual(@as(u64, 1), primary.conflictCount(reason));
 }
 
+test "retained read client search cohort retains protected storage only with a captured ranked snapshot" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Protection = @import("antfly_local_sources").storage_lsm_backend_mod.WalProtection;
+    var dir = try TestDirectory.init("protected-ranked-frontier");
+    defer dir.cleanup();
+    var protection = Protection.initForDirectory(t.io, &@splat(41), @splat(12));
+    defer protection.deinit();
+    var db = try db_mod.DB.open(a, dir.path(), .{
+        .primary_backend = .{ .lsm = .{ .wal_protection = &protection } },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    const retained = db.core.primary_store_owner.lsmBackend().?.statementReadStats().?.readers;
+    {
+        const empty_req = db_mod.types.SearchRequest{
+            .index_name = "text",
+            .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+            .limit = 2,
+        };
+        var empty_reader = blk: {
+            var empty_fence = (try db.tryRankedStatementReadFence()) orelse return error.Backpressured;
+            defer empty_fence.release();
+            try t.expectEqual(0, retained.load(.acquire));
+            break :blk try db.captureRankedStatementAtFence(a, empty_req, &empty_fence);
+        };
+        defer empty_reader.deinit();
+        try t.expectEqual(1, retained.load(.acquire));
+        const empty_stats = try empty_reader.componentStats(a, 0);
+        defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(a, empty_stats);
+    }
+    try t.expectEqual(0, retained.load(.acquire));
+}
+
 test "retained read client search cohort ranked captures share exclusion until the last release" {
     var path = try TestDirectory.init("ranked-shared-capture");
     defer path.cleanup();
@@ -507,7 +546,11 @@ test "retained read client search cohort intersects native primary pins after co
     const migration = @import("../metadata/storage/statement_activation.zig");
     var store_path = try TestDirectory.init("cold-signing-root");
     defer store_path.cleanup();
-    const signer = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, store_path.path());
+    var signer = migration.StatementSigner{
+        .root = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, store_path.path()),
+        .pq = try imports.storage_db_root_signing_identity.preparePqIdentity(a, std.testing.io, store_path.path()),
+    };
+    defer signer.deinit();
     var owners: [2]migration.Range = undefined;
     for (&owners, ids, 0..) |*route, id, i| route.* = .{
         .group = id,
@@ -515,7 +558,7 @@ test "retained read client search cohort intersects native primary pins after co
         .range = id,
         .bounds = native.RankedRead.rangeDigest(if (i == 0) "" else "m", if (i == 0) "m" else ""),
         .primary_root = if (i == 0) left.root_incarnation else right.root_incarnation,
-        .placement = .{ .node = 1, .store = 2, .replica = id, .version = 1, .root = signer.root_incarnation },
+        .placement = .{ .node = 1, .store = 2, .replica = id, .version = 1, .root = signer.root.root_incarnation },
     };
     const intent = migration.Intent{
         .metadata_group = 1,
@@ -536,11 +579,15 @@ test "retained read client search cohort intersects native primary pins after co
         defer peer_path.cleanup();
         var signing_path = try TestDirectory.init("cold-following-store");
         defer signing_path.cleanup();
-        const peer_signer = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, signing_path.path());
+        var peer_signer = migration.StatementSigner{
+            .root = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, signing_path.path()),
+            .pq = try imports.storage_db_root_signing_identity.preparePqIdentity(a, std.testing.io, signing_path.path()),
+        };
+        defer peer_signer.deinit();
         var peer = try db_mod.DB.open(a, peer_path.path(), .{ .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 }, .start_optional_runtimes = false, .start_index_workers = false });
         defer peer.close();
         var mounted = owners[0];
-        mounted.placement = .{ .node = 8, .store = 9, .replica = 100, .version = 2, .root = peer_signer.root_incarnation };
+        mounted.placement = .{ .node = 8, .store = 9, .replica = 100, .version = 2, .root = peer_signer.root.root_incarnation };
         mounted.primary_root = peer.root_incarnation;
         const receipt = receipts.OrderedApplyReceipt{ .term = 1, .index = 3 };
         var bad = mounted;
@@ -559,15 +606,15 @@ test "retained read client search cohort intersects native primary pins after co
         const installed = try intent.installReplica(a, mounted, &peer, receipt, 0);
         try std.testing.expectEqual(timeline.lineage, installed.progress.owner.lineage);
         try std.testing.expect(!std.meta.eql(domains[0], installed.progress.owner.incarnation));
-        try std.testing.expectError(error.InvalidTimelineBaseline, migration.Ack.sign(a, intent, 0, installed, peer_signer));
+        try std.testing.expectError(error.InvalidTimelineBaseline, migration.Ack.sign(a, intent, 0, installed, &peer_signer));
         var rebound = intent;
         rebound.previous = digest;
         rebound.placement_epoch = 1;
         rebound.ranges = &.{ mounted, owners[1] };
         try std.testing.expect(rebound.sameCut(intent));
-        const replacement = try migration.Ack.install(a, rebound, 21, mounted.placement, &peer, receipt, 0, peer_signer);
-        try replacement.verify(try rebound.digest(a), mounted, peer_signer.public_key);
-        try std.testing.expectError(error.InvalidTimelineBaseline, replacement.verify(digest, mounted, peer_signer.public_key));
+        const replacement = try migration.Ack.install(a, rebound, 21, mounted.placement, &peer, receipt, 0, &peer_signer);
+        try replacement.verify(try rebound.digest(a), mounted, peer_signer.pin());
+        try std.testing.expectError(error.InvalidTimelineBaseline, replacement.verify(digest, mounted, peer_signer.pin()));
     }
     for ([_]*db_mod.DB{ &left, &right }, 0..) |database, i| {
         const owner = receipts.visibility.Owner{ .lineage = timeline.lineage, .incarnation = domains[i] };
@@ -579,10 +626,10 @@ test "retained read client search cohort intersects native primary pins after co
         try std.testing.expectError(error.InvalidTimelineOwner, database.applyOrderedTimelineBaseline(wrong, instant, owners[i].bounds));
         const pos = receipts.OrderedApplyReceipt{ .term = 1, .index = index };
         const route = owners[i];
-        try std.testing.expectError(error.InvalidTimelineOwner, migration.Ack.install(a, intent, ids[1 - i], owners[1 - i].placement, database, pos, 0, signer));
-        const proof = try migration.Ack.install(a, intent, ids[i], route.placement, database, pos, 0, signer);
-        try proof.verify(digest, route, signer.public_key);
-        try std.testing.expectEqualDeep(proof, try migration.Ack.install(a, intent, ids[i], route.placement, database, pos, 0, signer));
+        try std.testing.expectError(error.InvalidTimelineOwner, migration.Ack.install(a, intent, ids[1 - i], owners[1 - i].placement, database, pos, 0, &signer));
+        const proof = try migration.Ack.install(a, intent, ids[i], route.placement, database, pos, 0, &signer);
+        try proof.verify(digest, route, signer.pin());
+        try std.testing.expectEqualDeep(proof, try migration.Ack.install(a, intent, ids[i], route.placement, database, pos, 0, &signer));
         const ack = try database.applyOrderedTimelineBaseline(entry, instant, route.bounds);
         try std.testing.expectEqual(instant, ack.progress.closed);
         try std.testing.expectEqual(index, ack.progress.position.index);

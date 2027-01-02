@@ -83,6 +83,10 @@ pub const LazyWeightEntry = struct {
     /// Quantize the dense source to Q8_0 when it loads (Laya
     /// `weight_quantization`). Reloads after eviction quantize again.
     quantize_q8_0: bool = false,
+    /// A Qwen 3.5 GGUF `ssm_a` over this many heads: every load converts it
+    /// to `A_log` (`weight_source.ggufSsmAToALog`), as the host loader does.
+    /// Zero for every other tensor.
+    gguf_ssm_a_heads: u32 = 0,
     active_tier: ResidencyTier = .disk,
     last_access_epoch: u64 = 0,
 };
@@ -254,7 +258,7 @@ pub const WeightStore = struct {
     reader_page_published_bytes: std.atomic.Value(usize) = .init(0),
     prefix: []const u8,
     lazy_weights: std.StringHashMapUnmanaged(LazyWeightEntry),
-    prefetch: PrefetchQueue = undefined,
+    prefetch: PrefetchQueue = .uninstalled,
     prefetch_initialized: bool = false,
     tensor_store: ?tensor_store_mod.TensorStore = null,
     moe_num_experts: usize = 0,
@@ -502,8 +506,6 @@ pub fn simplePrefetchProcess(ctx: *anyopaque, entry: *LazyWeightEntry) void {
 
 pub fn sharedBf16ProjectionAvailable() bool {
     if (comptime !supports_native_metal_provider) return false;
-    const env = @import("antfly_platform").env;
-    if (env.getenvBool("ANTFLY_METAL_PREFER_HOST_LOADED_WEIGHTS") or env.getenvBool("ANTFLY_METAL_DISABLE_SHARED_BF16_PROJECTIONS")) return false;
     const metal = @import("../backends/metal_runtime.zig");
     var device: metal.MetalDeviceInfo = .{};
     return metal.antfly_metal_device_info_get(&device) == 0 and device.has_unified_memory != 0;
@@ -749,6 +751,7 @@ pub fn ensureHostLazyWeightLoadedSimple(data: *WeightStore, entry: *LazyWeightEn
         entry.host_loaded.?.quantized_storage = null;
         entry.host_loaded.?.quantized = false;
     }
+    if (entry.gguf_ssm_a_heads != 0) try @import("../models/weight_source.zig").ggufSsmAToALog(data.allocator, &entry.host_loaded.?, entry.gguf_ssm_a_heads);
     if (data.jina_lora_adapter) |adapter| {
         try adapter.mergeIntoLoadedWeight(entry.tensor_ref.name, &entry.host_loaded.?);
     }

@@ -185,6 +185,7 @@ def recover_copy(options, prepared, observed):
     args.deadline = time.monotonic() + options.timeout_seconds
     if not current_generations(prepared.pins):
         raise VerificationError("local recovery inputs changed before restore")
+    remaining_seconds(args.deadline)
     with tempfile.TemporaryDirectory(
         dir=options.scratch_dir, prefix="antfly-local-"
     ) as tmp:
@@ -213,6 +214,7 @@ def recover_copy(options, prepared, observed):
     remaining_seconds(args.deadline)
     if not current_generations(prepared.pins):
         raise VerificationError("local recovery inputs changed during scratch cleanup")
+    remaining_seconds(args.deadline)
     if recovery is not None:
         # Include external observations from earlier interrupted attempts too.
         recovery.check_inputs()
@@ -338,6 +340,9 @@ def verify(options):
             row["lite_probe_sha256"] = scan["lite_probe_sha256"]
             row["lite_scan"] = scan["file_protection"]
         row["recovered_at"] = audit_timestamp()
+        # Validate and timestamp this proof within its own budget before the
+        # next copy receives a fresh deadline.
+        remaining_seconds(prepared.args.deadline)
     if not rows or not current_generations(observed):
         raise VerificationError("empty recovery or inputs changed during verification")
     for row in rows:

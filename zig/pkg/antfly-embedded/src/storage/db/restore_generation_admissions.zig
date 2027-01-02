@@ -20,6 +20,9 @@ const stable_sort = @import("../../common/stable_sort.zig");
 const contract = @import("restore_staging_contract.zig");
 const admission = @import("relational/integrity/generation_admission.zig");
 const portable = @import("../portable_backup.zig");
+const authority = @import("../source_authority.zig");
+const stamp = @import("receipt_position.zig");
+const Namespace = @import("doc_identity_namespace.zig").Namespace;
 
 pub fn loadReceipt(txn: anytype) !?contract.GenerationAdmissionReceipt {
     const bytes = txn.get(contract.generation_admission_receipt_key) catch |err| switch (err) {
@@ -82,12 +85,44 @@ pub fn verifyImportedProofSummary(
         return error.RestoreSourceProofMissing;
 }
 
+/// An existing receipt is an admission proof only for the owner that
+/// committed it. Check the clock even when serving a lost-reply retry.
+pub fn ownerReceipt(txn: anytype, namespace: Namespace) !?contract.GenerationAdmissionReceipt {
+    const receipt = (try loadReceipt(txn)) orelse return null;
+    const position = try receipt.position();
+    try position.requireNamespace(namespace);
+    switch (position) {
+        .raft => try authority.requireRaftMarkerAllowed(txn),
+        .native => |value| {
+            const state = try authority.require(txn, .native, @import("online_source_contract.zig").namespaceBytes(namespace));
+            if (value.sequence > state.sequence) return error.InvalidControlReceiptPosition;
+        },
+    }
+    return receipt;
+}
+
+/// Reserve the native position in the transaction that consumes the imported
+/// proof. An aborted install consumes no sequence. A replay must use the
+/// primary's exact next sequence, while a retry keeps the original receipt.
+pub fn nativePosition(txn: anytype, namespace: Namespace, replay: ?stamp.Native) !stamp.Native {
+    if (replay) |value| {
+        try value.validate();
+        if (!value.namespace.eql(namespace)) return error.IdentityNamespaceMismatch;
+    }
+    if (try ownerReceipt(txn, namespace)) |prior| {
+        const original = prior.native_position orelse return error.InvalidControlReceiptPosition;
+        if (replay) |value| if (value.sequence != original.sequence) return error.InvalidControlReceiptPosition;
+        return original;
+    }
+    const bytes = @import("online_source_contract.zig").namespaceBytes(namespace);
+    return .{ .namespace = namespace, .sequence = try authority.advance(txn, bytes, if (replay) |value| value.sequence else null) };
+}
+
 pub fn stageInstall(
     alloc: std.mem.Allocator,
     txn: anytype,
     command: contract.InstallGenerationAdmissions,
-    applied_term: u64,
-    applied_index: u64,
+    position: stamp.Position,
 ) !contract.GenerationAdmissionReceipt {
     try command.validate();
     const logical_digest = try contract.admissionReceiptDigest(command);
@@ -100,7 +135,9 @@ pub fn stageInstall(
     if (!std.mem.eql(u8, &progress.value.scope.digest(), &command.scope) or
         progress.value.scope.empty_generation or progress.value.scope.rewrite != null)
         return error.RestoreStagingScopeChanged;
+    try position.requireNamespace(progress.value.scope.target_namespace);
     if (try loadReceipt(txn)) |existing| {
+        if (!std.meta.eql(existing.native_position, position.nativePosition())) return error.InvalidControlReceiptPosition;
         if (!std.mem.eql(u8, &existing.scope, &command.scope) or
             !std.mem.eql(u8, &existing.source_summary_digest, &command.source_summary_digest) or
             !std.mem.eql(u8, &existing.logical_digest, &logical_digest) or
@@ -116,7 +153,7 @@ pub fn stageInstall(
         }
         return existing;
     }
-    if (progress.value.phase != .validated or !progress.value.source_generation_proofs_complete or applied_term == 0 or applied_index == 0)
+    if (progress.value.phase != .validated or !progress.value.source_generation_proofs_complete)
         return error.RestoreStagingInProgress;
 
     const source_entries = try alloc.alloc(portable.SourceGenerationAdmissionSummaryEntry, command.mappings.len);
@@ -196,8 +233,9 @@ pub fn stageInstall(
         .scope = command.scope,
         .source_summary_digest = command.source_summary_digest,
         .logical_digest = logical_digest,
-        .applied_term = applied_term,
-        .applied_index = applied_index,
+        .applied_term = position.term(),
+        .applied_index = position.index(),
+        .native_position = position.nativePosition(),
     };
     const encoded_receipt = try receipt.encode();
     try txn.put(contract.generation_admission_receipt_key, &encoded_receipt);
@@ -205,6 +243,15 @@ pub fn stageInstall(
 }
 
 test "mapped restore admission install requires exact imported proof and persists atomically" {
+    try exerciseMappedInstall(.ordered);
+}
+
+test "mapped restore admission preserves the native receipt on retry and standby replay" {
+    try exerciseMappedInstall(.native);
+    try exerciseMappedInstall(.standby);
+}
+
+fn exerciseMappedInstall(mode: enum { ordered, native, standby }) !void {
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -213,6 +260,7 @@ test "mapped restore admission install requires exact imported proof and persist
     defer alloc.free(path);
     const options: db_mod.OpenOptions = .{
         .identity_namespace = .{ .table_id = 20, .shard_id = 21, .range_id = 21 },
+        .online_source_authority = if (mode == .ordered) .raft else .native,
         .primary_backend = .{ .lsm = .{} },
         .start_index_workers = false,
         .start_optional_runtimes = false,
@@ -274,10 +322,160 @@ test "mapped restore admission install requires exact imported proof and persist
         var open = true;
         defer if (open) txn.abort();
         try txn.put(contract.key, progress);
+        const bootstrap = try (contract.OwnerBootstrap{
+            .scope = scope,
+            .table_name = "parent",
+            .schema_json = "{}",
+            .indexes_json = "{}",
+            .byte_range = .{ .start = "", .end = "" },
+            .source_generation_proof_digest = command.source_summary_digest,
+            .generation_admission = .{
+                .source_summary_digest = command.source_summary_digest,
+                .expected_receipt_digest = try contract.admissionReceiptDigest(command),
+            },
+        }).encode(alloc);
+        defer alloc.free(bootstrap);
+        try txn.put(contract.bootstrap_key, bootstrap);
         try txn.put(&proof_key, source_bytes);
         try txn.commit();
         open = false;
     }
+    const request: @import("types.zig").BatchRequest = .{
+        .restore_staging = .{ .install_generation_admissions = command },
+        .restore_staging_scope = command.scope,
+        .restore_staging_plan_id = scope.plan_id,
+    };
+    const namespace = scope.target_namespace;
+    const native: stamp.Native = .{ .namespace = namespace, .sequence = 1 };
+    if (mode != .ordered) {
+        // Roll back both the receipt clock and proof consumption on an invalid
+        // install, even if a native position has already been reserved.
+        {
+            var txn = try db.core.store.beginWriteTxn();
+            defer txn.abort();
+            const position = try nativePosition(&txn, namespace, null);
+            try std.testing.expectEqualDeep(native, position);
+            try txn.delete(&proof_key);
+            try std.testing.expectError(error.RestoreSourceProofMissing, stageInstall(alloc, &txn, command, .{ .native = position }));
+        }
+        if (mode == .native) {
+            const publisher = @import("replication_contract.zig");
+            const outbox = @import("durable_outbox.zig");
+            const Journal = struct {
+                cluster_id: u64 = 1,
+                blocked: bool = true,
+                emitted: usize = 0,
+
+                fn next(_: *anyopaque) u64 {
+                    return 1;
+                }
+                fn identity(ptr: *anyopaque) publisher.Publisher.Identity {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return .{ .cluster_id = self.cluster_id, .table_id = 20, .shard_id = 21, .timeline_id = 1, .epoch = 1 };
+                }
+                fn publish(_: publisher.AsyncEffectMirror, _: outbox.Kind, _: []const u8, _: Namespace) !u64 {
+                    return error.UnexpectedPublish;
+                }
+                fn recover(mirror: publisher.AsyncEffectMirror, kind: outbox.Kind, pending: outbox.DurableReplicationOutbox, ns: Namespace) !u64 {
+                    const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
+                    try std.testing.expectEqual(outbox.Kind.restore_batch, kind);
+                    if (self.blocked) return error.TestPublisherUnavailable;
+                    const effects = @import("replication_effects.zig");
+                    var decoded = try effects.decodeBatchMutationRequest(std.testing.allocator, .{
+                        .kind = .batch_mutation,
+                        .payload_codec = .json,
+                        .cluster_id = 1,
+                        .timeline_id = 1,
+                        .epoch = 1,
+                        .lsn = pending.from_lsn,
+                        .previous_lsn = 0,
+                        .payload = pending.payload,
+                    });
+                    defer decoded.deinit();
+                    const original = decoded.value.native_topology_position orelse return error.InvalidControlReceiptPosition;
+                    try std.testing.expect(original.namespace.eql(ns));
+                    try std.testing.expectEqual(1, original.sequence);
+                    self.emitted += 1;
+                    return pending.from_lsn;
+                }
+                fn preflight(_: publisher.AsyncEffectMirror, _: bool) !void {}
+                fn complete(_: publisher.AsyncEffectMirror, _: u64) !void {}
+                fn bind(self: *@This()) publisher.AsyncEffectMirror {
+                    return .{ .publisher = .{ .ptr = self, .vtable = &.{
+                        .next_lsn = next,
+                        .identity = identity,
+                        .publish = publish,
+                        .recover = recover,
+                        .preflight = preflight,
+                        .complete = complete,
+                    } } };
+                }
+            };
+            var journal: Journal = .{};
+            db.local_execution.replication_async_batch_mirror = journal.bind();
+            defer db.local_execution.replication_async_batch_mirror = null;
+            try std.testing.expectError(error.TestPublisherUnavailable, db.batch(request));
+            // A status probe must not turn a failed append into a successful
+            // install just because the data and local receipt committed.
+            try std.testing.expectError(error.TestPublisherUnavailable, db.restoreGenerationAdmissionReceipt());
+            journal.blocked = false;
+            // A replacement with the same local table, timeline and epoch
+            // cannot claim the original cluster's pending publication.
+            journal.cluster_id = 2;
+            try std.testing.expectError(error.PrimaryFenced, db.restoreGenerationAdmissionReceipt());
+            try std.testing.expectEqual(0, journal.emitted);
+            journal.cluster_id = 1;
+            try std.testing.expect(try db.restoreGenerationAdmissionReceipt() != null);
+            try std.testing.expectEqual(1, journal.emitted);
+            try db.batch(request);
+            try std.testing.expectEqual(1, journal.emitted);
+        } else {
+            const effects = @import("replication_effects.zig");
+            const payload = try effects.encodeNativeRestoreAdmissionAlloc(alloc, request, native);
+            defer alloc.free(payload);
+            const record: @import("replication_record.zig").RecordView = .{
+                .kind = .batch_mutation,
+                .payload_codec = .json,
+                .cluster_id = 1,
+                .timeline_id = 1,
+                .epoch = 1,
+                .lsn = 1,
+                .previous_lsn = 0,
+                .payload = payload,
+            };
+            var decoded = try effects.decodeBatchMutationRequest(alloc, record);
+            defer decoded.deinit();
+            const batch = try @import("replication_ingress.zig").normalizeBatch(decoded.value);
+            try std.testing.expectEqualDeep(native, batch.receipt.native);
+            var invalid = batch;
+            invalid.receipt = .none;
+            try std.testing.expectError(error.InvalidControlReceiptPosition, db.applyReplicatedBatch(invalid, 1));
+            invalid = batch;
+            invalid.receipt.native.namespace.shard_id += 1;
+            try std.testing.expectError(error.IdentityNamespaceMismatch, db.applyReplicatedBatch(invalid, 1));
+            invalid = batch;
+            invalid.receipt.native.sequence += 1;
+            try std.testing.expectError(error.OnlineSourceScopeChanged, db.applyReplicatedBatch(invalid, 1));
+            try std.testing.expectEqual(@as(u64, 0), try db.replicationAppliedSequence());
+            try std.testing.expect(try db.restoreGenerationAdmissionReceipt() == null);
+            try @import("replication_ingress.zig").applyRecord(&db, record);
+            try @import("replication_ingress.zig").applyRecord(&db, record);
+            try std.testing.expectEqual(@as(u64, 1), try db.replicationAppliedSequence());
+        }
+        const receipt = (try db.restoreGenerationAdmissionReceipt()) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualDeep(native, receipt.native_position.?);
+        try std.testing.expectEqual(0, receipt.applied_index);
+        try std.testing.expectEqual(0, receipt.applied_term);
+        try std.testing.expectEqualDeep(try contract.admissionReceiptDigest(command), receipt.logical_digest);
+        var txn = try db.core.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expectEqual(1, (try authority.load(&txn)).?.sequence);
+        try std.testing.expectError(error.NotFound, txn.get(&proof_key));
+        const target = (try admission.load(&txn, "target_child", "fk_parent")) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u64, 20), target.child_table_id);
+        return;
+    }
+    try std.testing.expectError(error.OnlineSourceScopeChanged, db.batch(request));
     {
         var txn = try db.core.store.beginWriteTxn();
         defer txn.abort();
@@ -285,7 +483,7 @@ test "mapped restore admission install requires exact imported proof and persist
         damaged[0].source_scope_digest[0] ^= 1;
         var bad = command;
         bad.mappings = &damaged;
-        try std.testing.expectError(error.RestoreSourceProofMissing, stageInstall(alloc, &txn, bad, 2, 3));
+        try std.testing.expectError(error.RestoreSourceProofMissing, stageInstall(alloc, &txn, bad, .{ .raft = .{ .term = 2, .index = 3 } }));
     }
     {
         var txn = try db.core.store.beginWriteTxn();
@@ -295,7 +493,7 @@ test "mapped restore admission install requires exact imported proof and persist
         const changed_bytes = try changed.encode(alloc);
         defer alloc.free(changed_bytes);
         try txn.put(&proof_key, changed_bytes);
-        try std.testing.expectError(error.RestoreSourceProofMissing, stageInstall(alloc, &txn, command, 2, 3));
+        try std.testing.expectError(error.RestoreSourceProofMissing, stageInstall(alloc, &txn, command, .{ .raft = .{ .term = 2, .index = 3 } }));
     }
     {
         var txn = try db.core.store.beginWriteTxn();
@@ -309,13 +507,13 @@ test "mapped restore admission install requires exact imported proof and persist
         const extra_bytes = try extra.encode(alloc);
         defer alloc.free(extra_bytes);
         try txn.put(&extra_proof_key, extra_bytes);
-        try std.testing.expectError(error.RestoreSourceProofMissing, stageInstall(alloc, &txn, command, 2, 3));
+        try std.testing.expectError(error.RestoreSourceProofMissing, stageInstall(alloc, &txn, command, .{ .raft = .{ .term = 2, .index = 3 } }));
     }
     {
         var txn = try db.core.store.beginWriteTxn();
         var open = true;
         defer if (open) txn.abort();
-        const receipt = try stageInstall(alloc, &txn, command, 2, 3);
+        const receipt = try stageInstall(alloc, &txn, command, .{ .raft = .{ .term = 2, .index = 3 } });
         try std.testing.expectEqual(@as(u64, 3), receipt.applied_index);
         try txn.commit();
         open = false;
@@ -323,7 +521,7 @@ test "mapped restore admission install requires exact imported proof and persist
     {
         var txn = try db.core.store.beginWriteTxn();
         defer txn.abort();
-        const receipt = try stageInstall(alloc, &txn, command, 2, 4);
+        const receipt = try stageInstall(alloc, &txn, command, .{ .raft = .{ .term = 2, .index = 4 } });
         try std.testing.expectEqual(@as(u64, 3), receipt.applied_index);
         const target = (try admission.load(&txn, "target_child", "fk_parent")) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(u64, 20), target.child_table_id);

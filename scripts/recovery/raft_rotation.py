@@ -20,6 +20,7 @@ from pathlib import Path
 from .envelope_rotation import keyring_ids, require
 from .key_dependency import (
     EnvelopeDependency,
+    raft_return_binding,
     transfer_descriptors,
     valid_nonempty_pin,
     validate_wal_owner,
@@ -28,10 +29,15 @@ from .replica_roster import planned_node
 from .retained_bindings import match_raft_snapshot
 
 
+def snapshot_receipt(receipt):
+    """Absent and null are equivalent for an ordinary snapshot."""
+    return dict(receipt, native_return=raft_return_binding(receipt))
+
+
 def commitment(receipt):
     # The outer envelope and its length can change when the key ID changes.
     wrapper = {"changed", "size_bytes", "sha256", "wrapping_key_id", "key_dependency"}
-    return {k: v for k, v in receipt.items() if k not in wrapper}
+    return {k: v for k, v in snapshot_receipt(receipt).items() if k not in wrapper}
 
 
 def _receipt(row, item, keys, transfers):
@@ -146,13 +152,13 @@ def reconcile(entry, copies, report, document, fingerprints):
             final = after[name]
             _receipt(receipt, item, old, transfer)
             _receipt(final, item, new, transfer)
-            audit = receipts[item["ref"]]
+            audit = snapshot_receipt(receipts[item["ref"]])
             require(
                 commitment(receipt) == commitment(final)
                 and receipt["sha256"] != final["sha256"] == item["sha256"]
                 and all(
                     k in audit and audit[k] == v
-                    for k, v in final.items()
+                    for k, v in snapshot_receipt(final).items()
                     if k not in ("changed", "sha256")
                 ),
                 "audited snapshot differs from approved rotation",

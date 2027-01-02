@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const graph = @import("graph.zig");
 const node = @import("node.zig");
 const Shape = @import("shape.zig").Shape;
@@ -85,7 +86,7 @@ test "segment training attention graph preserves all three VJPs and integer cont
 }
 
 test "segment training attention graph allocation failures preserve caller ownership" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, exercise, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, exercise, .{});
 }
 
 test "segment training attention graph rejects malformed shapes and unsafe dimensions" {

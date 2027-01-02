@@ -1977,7 +1977,7 @@ pub const PendingDocumentUnitDenseChunkEmbedding = struct {
 };
 
 pub const PendingDocumentUnitSparseChunkEmbedding = struct {
-    revision: ??[32]u8 = null,
+    generation: ?embedder_mod.SparseEmbedder.Generation = null,
     reprocess_generation: ?u64 = null,
     embedding_name: []const u8,
     producer_json: []const u8,
@@ -2453,7 +2453,7 @@ pub const GeneratedEmbeddingMemo = struct {
         var sparse_generations = self.sparse_generations.iterator();
         while (sparse_generations.next()) |entry| {
             const provider = sparse_provider orelse return error.MissingSparseEmbedder;
-            try provider.withRequestContext(self.context).requireRevision(self.alloc, entry.key_ptr.*, entry.value_ptr.revision);
+            try provider.withRequestContext(self.context).withGeneration(entry.value_ptr.*).requireRevision(self.alloc, entry.key_ptr.*, entry.value_ptr.revision);
         }
     }
 
@@ -2642,6 +2642,15 @@ pub const PreparedEnrichments = struct {
     seed_only_documents: []const []const u8 = &.{},
 
     pub const Mode = enum { direct, seeds };
+
+    /// A guard-only packet freezes the input to an ordinary statement vote.
+    /// It has no generated output to reserve. The transaction still accounts
+    /// for its intents, predicates, packet bytes and retained rows at prepare.
+    pub fn needsOutputReservation(self: *const PreparedEnrichments) bool {
+        return self.mode == .direct or self.artifact_writes.len != 0 or self.artifact_deletes.len != 0 or
+            self.pending.len != 0 or self.coverage.len != 0 or self.producers.len != 0 or
+            self.pending_children or self.seeds.len != 0 or self.seed_only_documents.len != 0;
+    }
 
     pub fn supportedVersion(self: *const PreparedEnrichments) bool {
         return self.version == 1 or self.version == @import("artifact_seeds.zig").seed_effects_packet_version;

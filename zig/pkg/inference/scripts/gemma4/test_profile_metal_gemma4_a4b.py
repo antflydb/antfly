@@ -443,9 +443,8 @@ class A4BProfileParserTest(unittest.TestCase):
                         "metal_a4b_concurrent_hazard: enabled=1 dispatch=concurrent "
                         "barrier_mode=range_tracked "
                         "rollback=ANTFLY_METAL_DISABLE_A4B_CONCURRENT_HAZARD\n"
-                        "generate-setup: live whole-model executor handled request\n"
                         if prepared
-                        else "generate-setup: live whole-model executor skipped\n"
+                        else ""
                     )
                     + "1048576 maximum resident set size\n"
                 )

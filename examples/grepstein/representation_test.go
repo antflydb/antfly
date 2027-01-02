@@ -17,19 +17,27 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-func TestLedgerProjectionPreservesEveryRow(t *testing.T) {
+func ledgerFrames() (old, next, a, b string) {
 	const head = "<thead><tr style=\"text-align: right;\">"
 	const end = "</tr></thead><tbody>"
 	const tail = "</tbody></table>\nEFTA00000001" + embeddedRows + "1 01 9 15\n1 02 10 25\n1 03 7 32"
-	const a = "<td>1</td><td>02</td><td>10</td><td>25</td></tr>"
-	const b = "<td>1</td><td>03</td><td>7</td><td>32</td></tr>"
-	const old = frameStart + head + "<th></th><th>1</th><th>01</th><th>9</th><th>15</th>" + end + "<tr><th>0</th>" + a + "<tr><th>1</th>" + b + tail
-	const next = frameStart + head + "<th></th><th></th><th></th><th></th>" + end + "<tr><td>1</td><td>01</td><td>9</td><td>15</td></tr><tr>" + a + "<tr>" + b + tail
+	a = "<td>1</td><td>02</td><td>10</td><td>25</td></tr>"
+	b = "<td>1</td><td>03</td><td>7</td><td>32</td></tr>"
+	old = frameStart + head + "<th></th><th>1</th><th>01</th><th>9</th><th>15</th>" + end + "<tr><th>0</th>" + a + "<tr><th>1</th>" + b + tail
+	next = frameStart + head + "<th></th><th></th><th></th><th></th>" + end + "<tr><td>1</td><td>01</td><td>9</td><td>15</td></tr><tr>" + a + "<tr>" + b + tail
+	return old, next, a, b
+}
+
+func TestLedgerProjectionPreservesEveryRow(t *testing.T) {
+	old, next, a, b := ledgerFrames()
 	if !ledgerPreserved(old, next) {
 		t.Fatal("exact four-column rows")
 	}
@@ -45,6 +53,70 @@ func TestLedgerProjectionPreservesEveryRow(t *testing.T) {
 		if ledgerPreserved(old, bad) {
 			t.Fatal("changed cells")
 		}
+	}
+}
+
+func TestPartialLedgerAvailabilityKeepsReviewEvidence(t *testing.T) {
+	old, next, _, _ := ledgerFrames()
+	for _, tc := range []string{"reclassified", "complete policy", "different cell", "missing stamp", "unrelated reason", "extra warning", "missing diagnostics", "incomplete native", "missing native task", "reviewed", "not a ledger"} {
+		t.Run(tc, func(t *testing.T) {
+			row := scanPageForTest()
+			p := row["provenance"].(map[string]any)
+			p["method"], p["ocr_used"], p["extraction_status"], p["extraction_warning"] = "ocr_text", true, "completed", "ocr_numeric_table_hybrid"
+			p["tasks"].(map[string]any)["ocr"] = "partial"
+			quality := p["quality"].(map[string]any)
+			quality["status"], quality["reasons"] = "needs_review", []string{"unverified_text_layer"}
+			row["text"] = next
+			delete(p, "ocr_output_quality")
+			refs := comparisonSet{
+				primary:     &literalBaseline{pages: []string{old}, ledgers: map[int]bool{1: true}},
+				secondary:   &literalBaseline{pages: []string{next}},
+				availableV1: tc != "complete policy", checkDecisions: true,
+			}
+			switch tc {
+			case "different cell":
+				row["text"] = strings.Replace(next, "<td>02", "<td>20", 1)
+			case "missing stamp":
+				row["text"] = strings.Replace(next, "EFTA00000001", "", 1)
+			case "unrelated reason":
+				quality["reasons"] = []string{"unverified_text_layer", "redaction_marker"}
+			case "extra warning":
+				p["extraction_warning"] = "ocr_numeric_table_hybrid;ocr_output_limit"
+			case "missing diagnostics":
+				delete(p, "native_text_diagnostics")
+			case "incomplete native":
+				p["native_text_diagnostics"].(map[string]any)["extraction_complete"] = false
+			case "missing native task":
+				delete(p["tasks"].(map[string]any), "native_text")
+			case "reviewed":
+				quality["partial_review"] = true
+			case "not a ledger":
+				refs.primary.ledgers = nil
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := json.Marshal(row)
+				fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","_source":%s}]}}]}`, raw)
+			}))
+			defer srv.Close()
+			reviewed := false
+			check := func(n int, text, reason string, proof reviewProof) error {
+				reviewed = true
+				if proof.allowMissing != (tc == "reclassified") {
+					t.Fatalf("unexpected availability for %q, primary issue %q", reason, proof.primaryIssue)
+				}
+				if tc == "reclassified" {
+					change, binding, issue, err := refs.assess(1, next, false)
+					if err != nil || n != 1 || text != next || reason != "unverified_text_layer" || issue != "literal_regression" || proof.primaryIssue != "" || proof.Change != change || change == "" || proof.Comparison != binding || binding == "" {
+						t.Fatalf("lost review evidence: %q change %q issue %q, %v", reason, proof.Change, issue, err)
+					}
+				}
+				return nil
+			}
+			_, err := walkLiteralPages(t.Context(), srv.Client(), srv.URL+"/tables/source", "doc", p["source_url"].(string), 1, corpusProfile{Evidence: pdfPageEvidence}, correctedUnits, nil, 1, true, nil, nil, check, nil, refs)
+			if err != nil || !reviewed {
+				t.Fatalf("expected review callback: %v", err)
+			}
+		})
 	}
 }
 

@@ -242,6 +242,26 @@ and Discord use full polling with resumable pages; Slack Events, Discord Gateway
 Drive changes cursors, and shared installation-wide rate-limit coordination remain
 additional scale work. Do not advertise event-driven or unlimited backfills.
 
+### Gmail recovery across worker replacement
+
+A failed parent read can indicate that a message disappeared between the
+listing and the fetch. During discovery, verify the content grant and account
+again and exhaust a fresh listing with the original label filters. During
+publication, apply the same checks to the pinned inventory. A partial listing,
+a different mailbox or a missing attachment cannot establish parent removal.
+
+A worker can store each failed parent's opaque `SelectionKey` in the private
+run manifest before retrying a transient audit. Its successor must check every
+key with `SelectionChangeError.ConfirmsKey`. If A failed and only B disappears,
+keep the failure unresolved. Never log these keys or use them to grant access.
+Even confirmed removal only justifies a new inventory. It never advances the
+published cursor or renews the old permission lease.
+
+Before reusing text, check the current viewer-independent acquisition scope
+and compare the stored content, identity and projection with the original
+publication proof. Fetch changed or unverified rows from Gmail. Require a
+fresh permission check before activating the replacement generation.
+
 ## Tests and release sequence
 
 | Layer | Required acceptance |

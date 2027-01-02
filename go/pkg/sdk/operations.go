@@ -651,7 +651,8 @@ func (c *AntflyClient) LookupKeyWithFields(ctx context.Context, tableName, key, 
 
 // LookupKeyWithOptions requests a projected document. Decrypt must be true
 // to read protected fields on a managed table. An empty Fields string means
-// every field authorized for this read.
+// every field authorized for this read. FilterQuery takes raw JSON for an
+// exact public-field filter on a managed document. Leave it nil to omit it.
 func (c *AntflyClient) LookupKeyWithOptions(ctx context.Context, tableName, key string, opts LookupKeyParams) (map[string]any, error) {
 	doc, _, err := c.LookupKeyWithVersionAndOptions(ctx, tableName, key, opts)
 	return doc, err
@@ -1755,16 +1756,44 @@ func (c *AntflyClient) LookupKeyWithVersionAndOptions(ctx context.Context, table
 	if opts != (LookupKeyParams{}) {
 		params = &opts
 	}
-	// The generated client serializes optional zero-value strings. Omit
-	// them so the server can distinguish no projection from fields=.
-	resp, err := c.client.LookupKey(ctx, tableName, key, params, func(_ context.Context, req *http.Request) error {
-		if params == nil {
-			return nil
-		}
+	return readLookupResponse(c.client.LookupKey(ctx, tableName, key, params, lookupQueryEditor(opts.Fields, opts.FilterQuery)))
+}
+
+// LookupNamespaceTableDocument applies the same lookup options in an explicit
+// database and namespace, including the optional raw JSON FilterQuery.
+func (c *AntflyClient) LookupNamespaceTableDocument(ctx context.Context, database, namespace, table, key string, opts LookupNamespaceTableDocumentParams) (map[string]any, error) {
+	doc, _, err := c.LookupNamespaceTableDocumentWithVersion(ctx, database, namespace, table, key, opts)
+	return doc, err
+}
+
+// LookupNamespaceTableDocumentWithVersion returns the document and its version
+// from one scoped read.
+func (c *AntflyClient) LookupNamespaceTableDocumentWithVersion(ctx context.Context, database, namespace, table, key string, opts LookupNamespaceTableDocumentParams) (map[string]any, uint64, error) {
+	if database == "" || namespace == "" {
+		return nil, 0, errors.New("document lookup requires both database and namespace")
+	}
+	var params *oapi.LookupNamespaceTableDocumentParams
+	if opts != (LookupNamespaceTableDocumentParams{}) {
+		params = &opts
+	}
+	return readLookupResponse(c.client.LookupNamespaceTableDocument(ctx, database, namespace, table, key, params, lookupQueryEditor(opts.Fields, opts.FilterQuery)))
+}
+
+func lookupQueryEditor(fields string, filter *string) oapi.RequestEditorFn {
+	return func(_ context.Context, req *http.Request) error {
 		q := req.URL.Query()
-		if opts.Fields != "" && (len(q["fields"]) != 1 || q.Get("fields") != opts.Fields) {
+		if fields != "" && (len(q["fields"]) != 1 || q.Get("fields") != fields) {
 			return errors.New("lookup field projection changed during request encoding")
 		}
+		// Never turn a present but invalid filter into an unfiltered read.
+		if filter == nil && q.Has("filter_query") {
+			return errors.New("unexpected lookup filter during request encoding")
+		}
+		if filter != nil && (*filter == "" || len(q["filter_query"]) != 1 || q.Get("filter_query") != *filter) {
+			return errors.New("lookup filter changed during request encoding")
+		}
+		// The generated client serializes optional zero-value strings.
+		// Explicitly empty fields are invalid on managed reads.
 		changed := false
 		for _, name := range []string{"fields", "artifact_view", "consistency"} {
 			if len(q[name]) == 1 && q.Get(name) == "" {
@@ -1776,7 +1805,10 @@ func (c *AntflyClient) LookupKeyWithVersionAndOptions(ctx context.Context, table
 			req.URL.RawQuery = q.Encode()
 		}
 		return nil
-	})
+	}
+}
+
+func readLookupResponse(resp *http.Response, err error) (map[string]any, uint64, error) {
 	if err != nil {
 		return nil, 0, fmt.Errorf("looking up key: %w", err)
 	}

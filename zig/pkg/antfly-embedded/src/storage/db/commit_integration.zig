@@ -36,6 +36,7 @@ pub const ReplicationDeferredCommitGates = struct {
     transition_mutex: ?*std.atomic.Mutex = null,
     transition_locked: bool = false,
     gates: [2]ReplicationDeferredCommitGate = undefined,
+    bindings: [2]durable_outbox.RecoveryBinding = undefined,
     gate_count: usize = 0,
 
     pub fn begin(transition_mutex: ?*std.atomic.Mutex) @This() {
@@ -50,6 +51,7 @@ pub const ReplicationDeferredCommitGates = struct {
         const item = gate orelse return;
         std.debug.assert(self.gate_count < self.gates.len);
         self.gates[self.gate_count] = item;
+        self.bindings[self.gate_count] = item.mirror.recoveryBinding();
         self.gate_count += 1;
     }
 
@@ -78,6 +80,9 @@ pub const ReplicationDeferredCommitGates = struct {
         }
         defer self.releaseTransition();
         try enforceReplicationWriteGateOptional(write_gate);
+        for (self.gates[0..self.gate_count], self.bindings[0..self.gate_count]) |gate, binding| {
+            try gate.mirror.requireRecoveryBinding(binding);
+        }
     }
 };
 
@@ -140,14 +145,16 @@ pub fn recoverDurableOutbox(
     outbox: durable_outbox.DurableReplicationOutbox,
     kind: durable_outbox.Kind,
 ) !void {
-    // Check before finding or appending a record. Every drain path (open,
-    // background, and receipt replay) must leave an unmet obligation intact.
-    if (outbox.acknowledgement) |minimum| {
+    var deferred = ReplicationDeferredCommitGates.begin(context.transition_mutex);
+    defer deferred.releaseTransition();
+    // Bind before finding or appending. AHO2 can attest the original
+    // acknowledgement policy but predates the physical identity binding.
+    if (outbox.authority) |authority| {
+        try mirror.requireRecoveryBinding(.{ .authority = authority, .acknowledgement = outbox.acknowledgement });
+    } else if (outbox.acknowledgement) |minimum| {
         if (!mirror.requirements.durable_outbox or !mirror.requirements.synchronous or
             !minimum.satisfiedBy(mirror.requirements.acknowledgement)) return error.SyncPolicyUnsatisfied;
     }
-    var deferred = ReplicationDeferredCommitGates.begin(context.transition_mutex);
-    defer deferred.releaseTransition();
 
     const lsn = blk: {
         lockAtomic(context.log_mutex);
@@ -380,6 +387,8 @@ const TestPublisher = struct {
     fail_completion: bool = false,
     preflight_locked: bool = false,
     recovered: bool = false,
+    authority: durable_outbox.Authority = .{ .cluster_id = 8, .table_id = 1, .shard_id = 2, .timeline_id = 3, .epoch = 4 },
+    promote_during_wait: bool = false,
 
     fn cast(ptr: *anyopaque) *@This() {
         return @ptrCast(@alignCast(ptr));
@@ -390,8 +399,8 @@ const TestPublisher = struct {
     fn next(_: *anyopaque) u64 {
         return 7;
     }
-    fn identity(_: *anyopaque) replication_contract.Publisher.Identity {
-        return .{ .table_id = 1, .shard_id = 2, .timeline_id = 3, .epoch = 4 };
+    fn identity(raw: *anyopaque) replication_contract.Publisher.Identity {
+        return cast(raw).authority;
     }
     fn publish(_: ReplicationAsyncEffectMirror, _: durable_outbox.Kind, _: []const u8, _: Namespace) !u64 {
         return 7;
@@ -421,6 +430,7 @@ const TestPublisher = struct {
         try std.testing.expect(self.log.tryLock());
         self.log.unlock();
         self.completed = true;
+        if (self.promote_during_wait) self.authority.epoch += 1;
         if (self.fail_completion) return error.CommitCompletionPending;
     }
     fn check(ptr: *const anyopaque) !void {
@@ -450,6 +460,41 @@ test "storage.hot_standby engine recovery releases locks for durability and rech
     try std.testing.expect(publisher.recovered and publisher.completed);
     try std.testing.expect(publisher.transition.tryLock());
     publisher.transition.unlock();
+}
+
+test "storage.hot_standby engine recovery keeps the original authority through the remote acknowledgement" {
+    const t = std.testing;
+    var publisher: TestPublisher = .{};
+    publisher.authority.log_store_id = @as([16]u8, @splat(5));
+    publisher.authority.slot_store_id = @as([16]u8, @splat(6));
+    const original = publisher.authority;
+    var mirror = publisher.mirror();
+    mirror.requirements.acknowledgement = .{ .level = .received, .required = 1, .electorate = @splat(7) };
+    const encoded = try mirror.pending(t.allocator, 5, "payload");
+    defer t.allocator.free(encoded.value);
+    const pending = try durable_outbox.decodeDurableReplicationOutbox(encoded.value);
+    const context: RecoveryContext = .{ .transition_mutex = &publisher.transition, .log_mutex = &publisher.log, .namespace = .{ .table_id = 1, .shard_id = 2 }, .write_gate = publisher.gate() };
+    mirror.requirements.acknowledgement.?.level = .applied;
+    inline for (.{ "cluster_id", "table_id", "shard_id", "timeline_id", "epoch" }) |field| {
+        publisher.authority = original;
+        @field(publisher.authority, field) += 1;
+        try t.expectError(error.PrimaryFenced, recoverDurableOutbox(context, mirror, pending, .replay));
+    }
+    inline for (.{ "log_store_id", "slot_store_id" }) |field| {
+        publisher.authority = original;
+        @field(publisher.authority, field) = null;
+        try t.expectError(error.PrimaryFenced, recoverDurableOutbox(context, mirror, pending, .replay));
+        @field(publisher.authority, field) = @as([16]u8, @splat(8));
+        try t.expectError(error.PrimaryFenced, recoverDurableOutbox(context, mirror, pending, .replay));
+    }
+    try t.expect(!publisher.completed and !publisher.recovered);
+    publisher.authority = original;
+    publisher.promote_during_wait = true;
+    try t.expectError(error.PrimaryFenced, recoverDurableOutbox(context, mirror, pending, .replay));
+    try t.expect(publisher.completed and publisher.recovered);
+    publisher.promote_during_wait = false;
+    publisher.authority = original;
+    try recoverDurableOutbox(context, mirror, pending, .replay);
 }
 
 test "storage.hot_standby engine pending durability releases the transition fence without acknowledging" {

@@ -31,6 +31,7 @@ pub const IoHttpExecutorConfig = struct {
     write_timeout_ms: u64 = 30_000,
     keep_alive: bool = false,
     tls_key_exchange: @FieldType(httpx.ClientConfig, "tls_key_exchange") = .hybrid_on_tls,
+    https_profile: @FieldType(httpx.ClientConfig, "https_profile") = .inherit,
     /// Borrowed for the lifetime of the transport, like StdHttpExecutorConfig.
     tls_ca_file: ?[]const u8 = null,
     cache_resolved_addresses: bool = true,
@@ -62,6 +63,7 @@ pub const IoHttpExecutor = struct {
             .max_response_size = std.math.maxInt(usize),
             .keep_alive = cfg.keep_alive,
             .tls_key_exchange = cfg.tls_key_exchange,
+            .https_profile = cfg.https_profile,
             .tls_ca_file = cfg.tls_ca_file,
             .pool_max_connections = cfg.pool_max_connections,
             .pool_max_per_host = cfg.pool_max_per_host,
@@ -147,9 +149,11 @@ pub const IoHttpExecutor = struct {
         var adapter = Adapter{ .alloc = response_alloc, .downstream = downstream };
         var options = wire.requestOptions(req, headers);
         options.max_response_size = if (req.max_response_bytes != null) req.responseLimit(self.max_response_bytes) else null;
+        try wire.checkOwnerCancellation(req);
         var response = self.client.requestToWriter(wire.requestMethod(req.method), req.uri, options, &adapter, null, null) catch |err|
             return common.canonicalTransportError(err);
         defer response.deinit();
+        try wire.checkOwnerCancellation(req);
         try downstream.flush();
         return true;
     }
@@ -165,13 +169,46 @@ pub const IoHttpExecutor = struct {
         defer self.alloc.free(headers_in);
         var options = wire.requestOptions(req, headers_in);
         options.max_response_size = req.responseLimit(self.max_response_bytes);
+        try wire.checkOwnerCancellation(req);
         var response = self.client.request(wire.requestMethod(req.method), req.uri, options) catch |err|
             return common.canonicalTransportError(err);
         defer response.deinit();
-
+        try wire.checkOwnerCancellation(req);
         return wire.takeResponse(response_alloc, &response);
     }
 };
+
+test "I/O HTTP executor checks owner-only admission before HTTPX dispatch" {
+    const Owner = struct {
+        checks: usize = 0,
+
+        fn checkpoint(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.checks += 1;
+            if (self.checks > 1) return error.DeadlineExceeded;
+        }
+    };
+    const t = std.testing;
+    var executor = IoHttpExecutor.init(t.allocator, t.io, .{});
+    defer executor.deinit();
+    var owner = Owner{};
+    const cancellation = common.RequestCancellation.fromToken(.{ .ptr = &owner, .check_fn = Owner.checkpoint });
+    var tracker = common.RequestDeliveryTracker{};
+    const request = common.HttpRequest{
+        .method = .POST,
+        .uri = "invalid",
+        .cancellation = &cancellation,
+        .delivery_tracker = &tracker,
+    };
+    try t.expectError(error.Cancelled, executor.executor().execute(t.allocator, request));
+    try t.expectEqual(@as(usize, 2), owner.checks);
+    try t.expectEqual(.not_sent, tracker.load());
+    owner.checks = 0;
+    try t.expectError(error.Cancelled, executor.executor().executeStream(t.allocator, request, undefined));
+    try t.expectEqual(@as(usize, 2), owner.checks);
+    try t.expectEqual(.not_sent, tracker.load());
+    try t.expectEqual(@as(usize, 0), executor.activeRequestCount());
+}
 
 test "I/O HTTP executor rejects an already-cancelled request without transport work" {
     var cancelled = std.atomic.Value(bool).init(true);

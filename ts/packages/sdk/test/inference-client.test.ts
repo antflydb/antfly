@@ -305,6 +305,27 @@ describe("InferenceClient with mock fetch", () => {
       messages: [{ role: "user" as const, content: "hello" }],
     };
 
+    it("sends memory module options through ordinary generation and returns citations", async () => {
+      const memory_module = {
+        model: "lab/m",
+        embedder: "lab/e",
+        read_mode: "auto" as const,
+        passages: [{ id: "p1", text: "Jo holds the key." }],
+      };
+      const messages = [{ role: "user" as const, content: "Who holds the key?" }];
+      const citations = [{ passage_id: "p1", start_byte: 0, end_byte: 2, text: "Jo" }];
+      vi.mocked(fetch).mockResolvedValueOnce(
+        new Response(JSON.stringify({ choices: [], citations }), {
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+      const client = new InferenceClient({ baseUrl: "http://localhost:8080" });
+      const response = await client.generate({ model: "lab/g", messages, memory_module });
+      const wire = await lastFetchJSONBody();
+      expect(wire).toMatchObject({ model: "lab/g", messages, memory_module, stream: false });
+      expect(response.citations).toEqual(citations);
+    });
+
     it("forwards developer instructions during context preparation and returns diagnostics", async () => {
       const messages = [
         { role: "developer" as const, content: "Preserve these instructions." },

@@ -31,6 +31,7 @@
 //! the durable job store) can carry forward.
 
 const std = @import("std");
+const agent_errors = @import("agent_errors.zig");
 const record_reader = @import("antfly-json").records;
 const agent_tools = @import("agent_tools.zig");
 const retrieval_agent = @import("retrieval_agent.zig");
@@ -199,7 +200,12 @@ const Registry = struct {
     /// Add or merge a hit; returns its evidence ID or null when the registry
     /// is full.
     fn addHit(self: *Registry, arena: std.mem.Allocator, hit: QueryHit, table: ?[]const u8, sub_question_id: []const u8) !?[]const u8 {
-        const candidate = try evidenceFromHit(arena, hit, table);
+        return self.addHitWithSpan(arena, hit, table, sub_question_id, null);
+    }
+
+    fn addHitWithSpan(self: *Registry, arena: std.mem.Allocator, hit: QueryHit, table: ?[]const u8, sub_question_id: []const u8, span: ?[]const u8) !?[]const u8 {
+        var candidate = try evidenceFromHit(arena, hit, table);
+        if (span) |text| candidate.snippet = try arena.dupe(u8, boundedUtf8(text, max_snippet_bytes));
         const key = try dedupKey(arena, candidate);
         if (self.by_key.get(key)) |i| {
             var existing = &self.items.items[i];
@@ -836,7 +842,11 @@ const Run = struct {
         if (self.raw.get("context_management")) |config| try body.put(self.arena, "context_management", config);
         var generation = std.json.ObjectMap.empty;
         const instructions = if (self.request.steps) |steps| if (steps.research) |r| r.instructions else null else null;
-        try generation.put(self.arena, "system_prompt", .{ .string = if (instructions) |extra| try std.fmt.allocPrint(self.arena, "{s}\nAdditional instructions: {s}", .{ researcher_prompt, extra }) else researcher_prompt });
+        const module = if (raw_research) |r| r.get("memory_module") else null;
+        if (module) |value| {
+            try generation.put(self.arena, "memory_module", value);
+        }
+        if (module == null or !pipeline) try generation.put(self.arena, "system_prompt", .{ .string = if (instructions) |extra| try std.fmt.allocPrint(self.arena, "{s}\nAdditional instructions: {s}", .{ researcher_prompt, extra }) else researcher_prompt });
         var steps = std.json.ObjectMap.empty;
         if (retrieval.count() > 0) try steps.put(self.arena, "retrieval", .{ .object = retrieval });
         try steps.put(self.arena, "generation", .{ .object = generation });
@@ -881,6 +891,17 @@ const Run = struct {
             try self.live.progress("sub_question_started", .{ .sub_question_id = sub.id, .question = sub.question, .round = self.round + 1 });
         }
         const outcomes = try runResearchers(self.arena, self.query_runner, self.generator, bodies, per_tools, self.budget.max_parallel);
+        // When the entire round was refused locally, keep its checkpoint.
+        // A partial round can contain completed model calls and must not be
+        // replayed on the strength of a single worker refusal.
+        if (outcomes.len > 0) {
+            for (outcomes) |outcome| {
+                if (outcome.body) |_| break else |err| if (err != error.GeneratorOutboundOverloaded) break;
+            } else {
+                try self.generator.check();
+                return error.GeneratorOutboundOverloaded;
+            }
+        }
         // Charge every attempt before deciding on retries: a success costs
         // what it reports, and a failure is charged its whole allocation
         // because it may have used all of it before failing.
@@ -972,7 +993,7 @@ const Run = struct {
         self.llm_calls += outcome.llm_calls;
         self.tool_calls += outcome.tool_calls;
         const encoded = outcome.body catch |err| {
-            if (isRequestError(err) or (self.retry_connection_refusal and err == error.ConnectionRefused)) return err;
+            if (isRequestError(err) or (self.retry_connection_refusal and (err == error.ConnectionRefused or err == error.GeneratorConnectionRefused))) return err;
             sub.status = "failed";
             const finding = Finding{
                 .sub_question_id = sub.id,
@@ -988,11 +1009,15 @@ const Run = struct {
         const parsed = record_reader.parseFromSliceLeaky(metadata.RetrievalAgentResult, self.arena, encoded, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidResearchAgentRequest;
         const llm_used = outcome.llm_calls;
 
+        const use_module = if (self.stepConfig("research")) |step| step.memory_module != null else false;
         var evidence_ids = std.ArrayListUnmanaged([]const u8).empty;
         for (parsed.hits, 0..) |hit, hit_index| {
             // Retrieval reports each hit's table; web and fetched pages have none.
             const table: ?[]const u8 = if (hit_index < outcome.tables.len) outcome.tables[hit_index] else self.single_table;
-            if (try self.registry.addHit(self.arena, hit, table, sub.id)) |id| {
+            const cited = if (use_module) for (parsed.memory_citations orelse &.{}) |citation| {
+                if (citation.hit_index == hit_index) break citation.text;
+            } else continue else null;
+            if (try self.registry.addHitWithSpan(self.arena, hit, table, sub.id, cited)) |id| {
                 var dup = false;
                 for (evidence_ids.items) |existing| if (std.mem.eql(u8, existing, id)) {
                     dup = true;
@@ -1005,7 +1030,14 @@ const Run = struct {
         var summary: []const u8 = boundedUtf8(std.mem.trim(u8, text, " \t\r\n"), 6000);
         var claims = std.ArrayListUnmanaged(Claim).empty;
         var open_questions: []const []const u8 = &.{};
-        if (parseJsonObject(self.arena, text)) |obj| {
+        if (use_module) {
+            if (evidence_ids.items.len == 0 or summary.len == 0) {
+                summary = "No supporting passage was found for this sub-question.";
+                open_questions = try self.arena.dupe([]const u8, &.{sub.question});
+            } else {
+                try claims.append(self.arena, .{ .text = summary, .evidence_ids = evidence_ids.items });
+            }
+        } else if (parseJsonObject(self.arena, text)) |obj| {
             if (jsonString(obj, "summary")) |value| summary = boundedUtf8(value, 6000);
             open_questions = try jsonStrings(self.arena, obj, "open_questions", 10);
             if (obj.get("claims")) |items| if (items == .array) for (items.array.items) |item| {
@@ -1554,19 +1586,35 @@ fn runResearchers(
             .arena_impl = std.heap.ArenaAllocator.init(if (concurrent_io != null) std.heap.smp_allocator else arena),
         };
         defer for (jobs) |*job| job.arena_impl.deinit();
+        var join_failure: ?anyerror = null;
         if (concurrent_io) |io| {
             var group: std.Io.Group = .init;
             for (jobs) |*job| group.concurrent(io, Job.run, .{job}) catch job.run();
-            group.await(io) catch {};
+            group.await(io) catch |err| {
+                join_failure = err;
+            };
         } else for (jobs) |*job| job.run();
         // Check the whole batch before accepting evidence, retrying a
         // failed tool loop or dispatching the next group of researchers.
-        try query_runner.authorization.check();
+        for (jobs) |*job| {
+            if (job.result) |_| {} else |err| {
+                if (@import("antfly_local_sources").api_query_response.permissionFailure(err)) return err;
+            }
+        }
         for (jobs) |*job| {
             if (job.result) |_| {} else |err| {
                 if (retrieval_agent.isReadPolicyError(err)) return err;
             }
         }
+        try query_runner.authorization.check();
+        if (join_failure) |err| return err;
+        // The HTTP request's cancellation lives on the generation runner,
+        // independently of the query grant. Do not turn a cancelled parent
+        // into a partial checkpoint or start more researchers. Deadlines
+        // still let the round record completed siblings before pausing.
+        generator.check() catch |err| {
+            if (!deadlineFailure(err)) return err;
+        };
         for (jobs, outcomes[offset..end]) |*job, *outcome| {
             const tables = try arena.alloc(?[]const u8, job.tables.items.len);
             for (job.tables.items, tables) |table, *copy| copy.* = if (table) |name| try arena.dupe(u8, name) else null;
@@ -1711,7 +1759,7 @@ pub fn run(
     var run_state = Run{
         .arena = arena,
         .query_runner = query_runner,
-        .generator = generator,
+        .generator = try generator.forRead(query_runner),
         .request = request,
         .raw = parsed.raw,
         .budget = budget,
@@ -1732,6 +1780,9 @@ pub fn run(
     var phases: usize = 0;
     var status: AgentStatus = .completed;
     while (run_state.phase != .done) {
+        // A resumed checkpoint and a previous phase may both contain
+        // private snippets. Check before preparing the next model input.
+        try query_runner.authorization.check();
         if (options.max_phases) |limit| if (phases >= limit) {
             status = .in_progress;
             break;
@@ -1773,7 +1824,10 @@ pub fn run(
 
     try query_runner.authorization.check();
     var state = run_state.snapshot();
-    if (options.state_key) |key| state.signature = try signState(arena, key, state);
+    if (options.state_key) |key| {
+        state.signature = try signState(arena, key, state);
+        try query_runner.authorization.check();
+    }
     const now_s: i64 = @intCast(@divTrunc(platform_time.realtimeNs(), std.time.ns_per_s));
     var id_hash = std.hash.Wyhash.init(started);
     id_hash.update(request.query);
@@ -1834,8 +1888,8 @@ pub fn execute(
     } else |err| {
         // A buffered transcript can already contain private evidence. A
         // denied read must drop the transcript instead of appending an error.
-        if (retrieval_agent.isReadPolicyError(err)) return err;
-        if (agent_context.failure(err)) |detail| {
+        if (retrieval_agent.abortsDerivation(err)) return err;
+        if (agent_errors.failure(err)) |detail| {
             try active.emitValue(arena, query_runner.authorization, "error", detail.payload(err));
         } else try active.emitValue(arena, query_runner.authorization, "error", .{ .@"error" = @errorName(err) });
     }
@@ -1927,10 +1981,21 @@ const TestFake = struct {
         return .{ .allocator = a, .content = try a.dupe(u8, reply) };
     }
 
+    fn module(_: *anyopaque, _: std.mem.Allocator, body: []const u8) ![]const u8 {
+        try std.testing.expect(std.mem.indexOf(u8, body, "Reciprocal rank fusion") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "my-module") != null);
+        if (std.mem.indexOf(u8, body, "When does reranking") != null) return
+        \\{"choices":[{"message":{"content":"Unsupported"}}],"memory_diagnostics":{"model":"my-module","embedder":"e","abstained":false},"citations":[]}
+        ;
+        return
+        \\{"choices":[{"message":{"content":"Reciprocal rank fusion"}}],"memory_diagnostics":{"model":"my-module","embedder":"e","abstained":false},"citations":[{"passage_id":"0","start_byte":0,"end_byte":22,"text":"Reciprocal rank fusion"}]}
+        ;
+    }
+
     fn runners(self: *TestFake, io: ?std.Io) struct { QueryRunner, GenerationRunner } {
         return .{
             .{ .ptr = self, .vtable = &.{ .run_query = query }, .io = io },
-            .{ .ptr = self, .vtable = &.{ .execute_chain = generate } },
+            .{ .ptr = self, .vtable = &.{ .execute_chain = generate, .memory_module = module } },
         };
     }
 };
@@ -1945,6 +2010,22 @@ fn runJson(fake: *TestFake, io: ?std.Io, body: []const u8, options: Options) !st
     defer std.testing.allocator.free(encoded.body);
     try std.testing.expectEqualStrings("application/json", encoded.content_type);
     return record_reader.parseFromSlice(Result, std.testing.allocator, encoded.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+}
+
+test "research agent memory module registers only supported hits and marks gaps" {
+    var fake = TestFake{};
+    const a = std.testing.allocator;
+    const body = try std.mem.replaceOwned(u8, a, test_request, "\"verify\":",
+        \\"research":{"memory_module":{"model":"my-module","embedder":"e","field":"body"}},"verify":
+    );
+    defer a.free(body);
+    const parsed = try runJson(&fake, null, body, .{});
+    defer parsed.deinit();
+    const findings = parsed.value.findings.?;
+    try std.testing.expectEqualStrings("Reciprocal rank fusion", findings[0].summary);
+    try std.testing.expectEqualStrings("E1", findings[0].evidence_ids.?[0]);
+    try std.testing.expectEqual(@as(usize, 0), findings[1].evidence_ids.?.len);
+    try std.testing.expectEqual(@as(usize, 1), findings[1].open_questions.?.len);
 }
 
 test "research agent plans, researches, reflects, writes a cited report and verifies it" {
@@ -2144,6 +2225,89 @@ test "research job advances phase by phase through the durable store to a cited 
     try std.testing.expectEqual(@as(i64, 8), job.result.?.usage.?.llm_calls.?);
 }
 
+test "research job preserves unsent work on outbound overload but keeps partial rounds" {
+    const jobs = @import("research_jobs.zig");
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    const Busy = struct {
+        fake: TestFake = .{},
+        submitted: std.atomic.Value(bool) = .init(false),
+        refusals: usize = 2,
+
+        fn generate(raw: *anyopaque, a: std.mem.Allocator, chain: []const generating.ChainLink, messages: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.fake.planner_calls.load(.monotonic) != 0 and self.refusals != 0) {
+                self.refusals -= 1;
+                if (self.submitted.load(.acquire)) return error.GeneratorTransportFailure;
+                return error.GeneratorOutboundOverloaded;
+            }
+            self.submitted.store(true, .release);
+            return TestFake.generate(&self.fake, a, chain, messages);
+        }
+    };
+    var busy = Busy{};
+    const query = busy.fake.runners(null)[0];
+    const generator = GenerationRunner{
+        .ptr = &busy,
+        .vtable = &.{ .execute_chain = Busy.generate },
+        .submitted_since_checkpoint = &busy.submitted,
+    };
+    const alloc = std.testing.allocator;
+    var store = jobs.Store.init(alloc, .{});
+    defer store.deinit();
+    alloc.free(try store.create(alloc, "rsj_overload", "alice", "synthetic", test_request));
+    const claim = (try store.begin(arena, "rsj_overload", "alice", 60_000)).?.started;
+    // Planning submits a model call. Both researchers are refused in the
+    // same pass, after the planning checkpoint has been persisted.
+    const refused = try jobs.advanceClaimed(&store, arena, query, generator, claim, 10, null, 60_000);
+    try std.testing.expectEqual(jobs.JobState.queued, refused.state);
+    try std.testing.expectEqualStrings("research", refused.phase);
+    try std.testing.expectEqualStrings("GeneratorOutboundOverloaded", refused.last_error.?);
+    try std.testing.expect(!busy.submitted.load(.acquire));
+    busy.refusals = 1;
+    const partial = try jobs.advance(arena, query, generator, refused.request, 1, null);
+    try std.testing.expectEqualStrings("reflect", partial.phase);
+    try std.testing.expect(partial.last_error == null);
+    try std.testing.expectEqual(@as(usize, 1), busy.fake.planner_calls.load(.monotonic));
+}
+
+test "research agent request cancellation supersedes queued provider refusal" {
+    const Fixture = struct {
+        fake: TestFake = .{},
+        cancellation: anyerror,
+        refused: bool = false,
+
+        fn check(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.refused) return self.cancellation;
+        }
+
+        fn generate(raw: *anyopaque, a: std.mem.Allocator, chain: []const generating.ChainLink, messages: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            // One sibling already has private evidence. The next wait ends
+            // with a local refusal just as the client cancels the request.
+            if (self.fake.queries.load(.monotonic) != 0 and messages[messages.len - 1].role != .tool) {
+                self.refused = true;
+                return error.GeneratorOutboundOverloaded;
+            }
+            return TestFake.generate(&self.fake, a, chain, messages);
+        }
+    };
+    const a = std.testing.allocator;
+    const stream = try std.mem.replaceOwned(u8, a, test_request, "\"stream\":false", "\"stream\":true");
+    defer a.free(stream);
+    for ([_]anyerror{ error.Canceled, error.Cancelled }) |cancel| for ([_][]const u8{ test_request, stream }) |request| {
+        var fixture = Fixture{ .cancellation = cancel };
+        const query = fixture.fake.runners(null)[0];
+        const generator = GenerationRunner{ .ptr = &fixture, .vtable = &.{ .execute_chain = Fixture.generate, .check = Fixture.check } };
+        try std.testing.expectError(cancel, execute(a, query, generator, request, null, .{}));
+        try std.testing.expect(fixture.refused);
+        try std.testing.expectEqual(@as(usize, 1), fixture.fake.queries.load(.monotonic));
+        try std.testing.expectEqual(@as(i64, 0), fixture.fake.max_tokens_seen.load(.monotonic));
+    };
+}
+
 test "research job connection refusal preserves its checkpoint for an explicit retry" {
     const jobs = @import("research_jobs.zig");
     const a = std.testing.allocator;
@@ -2235,6 +2399,14 @@ test "research agent revocation stops report generation on first pass and model 
         denied: anyerror,
         reads: usize = 0,
 
+        fn check(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (self.reads < 2) return;
+            // A request cancellation stops the entire derivation. An
+            // isolated child deadline still preserves a resumable state.
+            if (self.denied == error.Canceled or self.denied == error.Cancelled) return self.denied;
+        }
+
         fn query(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, body: []const u8) !query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.reads += 1;
@@ -2252,13 +2424,19 @@ test "research agent revocation stops report generation on first pass and model 
         .{ .fallback = false, .denied = error.CatalogGenerationChanged },
         .{ .fallback = true, .denied = error.TableGenerationChanged },
         .{ .fallback = true, .denied = error.InferenceAttributionDenied },
+        .{ .fallback = false, .denied = error.Cancelled },
+        .{ .fallback = true, .denied = error.Canceled },
     }) |case| {
         for ([_][]const u8{ test_request, stream_request }) |request| {
             var fixture = Fixture{
                 .fake = .{ .fail_tool_calls = case.fallback },
                 .denied = case.denied,
             };
-            const query_runner: QueryRunner = .{ .ptr = &fixture, .vtable = &.{ .run_query = Fixture.query } };
+            const query_runner: QueryRunner = .{
+                .ptr = &fixture,
+                .vtable = &.{ .run_query = Fixture.query },
+                .authorization = .{ .context = &fixture, .check_fn = Fixture.check },
+            };
             const generator = fixture.fake.runners(null)[1];
             try std.testing.expectError(fixture.denied, execute(std.testing.allocator, query_runner, generator, request, null, .{}));
             try std.testing.expectEqual(@as(usize, 2), fixture.reads);

@@ -1025,6 +1025,16 @@ pub const WAL = struct {
         }
     }
 
+    /// The authenticated directory UUID survives a KEK rewrap. Neither the
+    /// wrapping key name nor the local mount path identifies a WAL history.
+    pub fn directoryStoreId(self: *const WAL) !?[16]u8 {
+        const backend = self.store_owner.lsm.backend;
+        if (backend.owned_directory_protection) |protection| return protection.scope_id;
+        if (self.directory_keys_mount != null or backend.options.wal_protection != null)
+            return error.LsmDirectoryKeyRequired;
+        return null;
+    }
+
     /// Current highest LSN (0 if empty).
     pub fn lastLsn(self: *const WAL) u64 {
         return self.nextLsn() -| 1;
@@ -1301,6 +1311,12 @@ pub const WAL = struct {
 };
 
 fn openStoreOwner(alloc: Allocator, path: [*:0]const u8, opts: WalOptions) !StoreOwner {
+    var lsm_options = opts.lsm_options;
+    lsm_options.storage = opts.storage orelse lsm_options.storage;
+    lsm_options.background_executor = null;
+    if (lsm_options.run_partition_key == null and lsm_options.run_partition_prefix_bytes == 0) {
+        lsm_options.run_partition_key = walRunPartition;
+    }
     return switch (opts.resolvedBackend()) {
         .lsm => blk: {
             const path_slice = std.mem.span(path);
@@ -1327,13 +1343,10 @@ fn openStoreOwner(alloc: Allocator, path: [*:0]const u8, opts: WalOptions) !Stor
                 if (debug_open) std.log.info("wal lsm open ensured dir path={s}", .{path_owned});
             }
 
-            var lsm_options = opts.lsm_options;
             if (opts.disable_compression) lsm_options.table_block_compression = .none;
             lsm_options.backend.read_only = opts.read_only;
             if (opts.read_only) lsm_options.backend.create_if_missing = false;
             lsm_options.backend.durability = if (opts.no_sync) .none else lsm_options.backend.durability;
-            lsm_options.storage = opts.storage orelse lsm_options.storage;
-            lsm_options.background_executor = null;
             if (debug_open) {
                 std.log.info(
                     "wal lsm backend handle open begin path={s} lsm_storage_provided={any} create_if_missing={any} durability={s}",
@@ -1351,10 +1364,7 @@ fn openStoreOwner(alloc: Allocator, path: [*:0]const u8, opts: WalOptions) !Stor
             break :blk .{ .lsm = handle };
         },
         .lsm_memory => blk: {
-            var lsm_options = opts.lsm_options;
             lsm_options.backend.durability = .none;
-            lsm_options.storage = opts.storage orelse lsm_options.storage;
-            lsm_options.background_executor = null;
             var handle = try lsm_backend.BackendHandle.init(alloc, lsm_options);
             errdefer handle.close();
             break :blk .{ .lsm = handle };
@@ -1434,6 +1444,14 @@ fn putEncodedEntry(txn: anytype, lsn: u64, data: []const u8) !void {
 
     encodeEntryValue(buf, data_len, data, checksum);
     try putWalValue(txn, &key, buf);
+}
+
+// Every append atomically writes the one-byte cursor and an eight-byte
+// big-endian LSN. Keep the cursor in its own compaction domain so it
+// cannot make otherwise disjoint runs overlap on the foreground writer.
+// A two-byte prefix is contiguous even for the idempotency keyspace.
+fn walRunPartition(key: []const u8) []const u8 {
+    return key[0..@min(2, key.len)];
 }
 
 const meta_next_lsn_key = [_]u8{0};
@@ -2691,6 +2709,74 @@ test "wal modeled storage survives crash before close after acknowledged append"
     try std.testing.expectEqualStrings("committed-before-crash", entries[0].data);
 }
 
+test "wal modeled power loss preserves compacted payloads, cursor and retry identities together" {
+    var runtime = storage_sim.Runtime.init(std.testing.allocator);
+    defer runtime.deinit();
+    var device = storage_sim.ModeledDevice.init(std.testing.allocator);
+    defer device.deinit();
+    const path = "/wal-compacted-power-loss";
+    const options: WalOptions = .{
+        .storage = device.storage(),
+        .clock = runtime.clock(),
+        .commit_scheduler = runtime.completionScheduler(),
+        .model_commit_backend_completions = true,
+    };
+    const count = 96;
+    {
+        var wal = try WAL.open(path, options);
+        defer wal.abandonAfterCrash();
+        for (1..count + 1) |lsn| {
+            const key = std.mem.toBytes(std.mem.nativeToBig(u64, lsn));
+            const ack = try wal.appendIdempotent(&key, &key, &key);
+            try std.testing.expect(ack.appended);
+            try std.testing.expectEqual(lsn, ack.lsn);
+        }
+        try std.testing.expect(wal.store_owner.lsm.backend.snapshotWriteStats().compactions > 0);
+        try wal.truncate(count / 2);
+        device.injectSyncFailure();
+        try std.testing.expectError(error.InjectedSyncFault, wal.appendIdempotent("last", "digest", "pending"));
+        try device.device().crash();
+    }
+
+    // The failed sync may have published its entire transaction or none
+    // of it. Check the physical payload before resolving the original key.
+    {
+        var wal = try WAL.open(path, options);
+        defer wal.abandonAfterCrash();
+        const pending = try wal.readAt(std.testing.allocator, count + 1);
+        if (pending) |entry| {
+            defer std.testing.allocator.free(entry.data);
+            try std.testing.expectEqualStrings("pending", entry.data);
+        }
+        try std.testing.expectEqual(@as(u64, count + 1) + @intFromBool(pending != null), wal.nextLsn());
+        const result = try wal.appendIdempotent("last", "digest", "pending");
+        try std.testing.expectEqual(pending == null, result.appended);
+        try std.testing.expectEqual(count + 1, result.lsn);
+        try device.device().crash();
+    }
+    var recovered = try WAL.open(path, options);
+    defer recovered.close();
+    for (1..count + 1) |lsn| {
+        const key = std.mem.toBytes(std.mem.nativeToBig(u64, lsn));
+        const retry = try recovered.appendIdempotent(&key, &key, &key);
+        try std.testing.expect(!retry.appended);
+        try std.testing.expectEqual(lsn, retry.lsn);
+        const entry = try recovered.readAt(std.testing.allocator, lsn);
+        if (entry) |item| {
+            defer std.testing.allocator.free(item.data);
+            try std.testing.expectEqualSlices(u8, &key, item.data);
+        }
+        try std.testing.expectEqual(lsn > count / 2, entry != null);
+    }
+    const last = try recovered.appendIdempotent("last", "digest", "pending");
+    try std.testing.expect(!last.appended);
+    try std.testing.expectEqual(count + 1, last.lsn);
+    try std.testing.expectEqual(count + 2, recovered.nextLsn());
+    const entry = (try recovered.readAt(std.testing.allocator, last.lsn)).?;
+    defer std.testing.allocator.free(entry.data);
+    try std.testing.expectEqualStrings("pending", entry.data);
+}
+
 test "wal modeled storage preserves acknowledged append across segment rotation crash" {
     var runtime = storage_sim.Runtime.init(std.testing.allocator);
     defer runtime.deinit();
@@ -3033,6 +3119,86 @@ test "wal append and last lsn" {
     const lsn2 = try wal.append("world");
     try std.testing.expectEqual(@as(u64, 2), lsn2);
     try std.testing.expectEqual(@as(u64, 2), wal.lastLsn());
+}
+
+test "wal compaction keeps the advancing cursor separate from disjoint history" {
+    var buf: [256]u8 = undefined;
+    const path = walTmpPath(&buf);
+    defer cleanupWalDir(path);
+    const options: WalOptions = .{ .disable_compression = true };
+    const count = 160;
+    var payload: [32 * 1024]u8 = @splat(0x37);
+    {
+        var wal = try WAL.open(path, options);
+        defer wal.close();
+        for (1..count + 1) |lsn| {
+            payload[0] = @intCast(lsn);
+            try std.testing.expectEqual(lsn, try wal.appendSynced(&payload));
+        }
+
+        // Force multiple pressure cycles. An overlapping cursor in every
+        // run makes a single foreground merge revisit most of the log.
+        const stats = wal.store_owner.lsm.backend.snapshotWriteStats();
+        try std.testing.expect(stats.compactions >= 2);
+        try std.testing.expect(stats.compaction_max_input_bytes > 0);
+        try std.testing.expect(stats.compaction_max_input_bytes < count * payload.len / 2);
+    }
+
+    var recovered = try WAL.open(path, options);
+    defer recovered.close();
+    try std.testing.expectEqual(count + 1, recovered.nextLsn());
+    for (1..count + 1) |lsn| {
+        payload[0] = @intCast(lsn);
+        const entry = (try recovered.readAt(std.testing.allocator, lsn)).?;
+        defer std.testing.allocator.free(entry.data);
+        try std.testing.expectEqualSlices(u8, &payload, entry.data);
+    }
+}
+
+test "wal reopens mixed cursor runs, truncates and recovers without a clean close" {
+    var buf: [256]u8 = undefined;
+    const path = walTmpPath(&buf);
+    defer cleanupWalDir(path);
+    {
+        // A one-byte prefix places the cursor and these LSNs in the same run.
+        var wal = try WAL.open(path, .{ .lsm_options = .{ .run_partition_prefix_bytes = 1 } });
+        defer wal.close();
+        try std.testing.expect(wal.store_owner.lsm.backend.options.run_partition_key == null);
+        const first = try wal.appendIdempotent("request", "digest", "old");
+        try std.testing.expect(first.appended);
+        try std.testing.expectEqual(1, first.lsn);
+        for (2..36) |lsn| try std.testing.expectEqual(lsn, try wal.appendSynced("old"));
+        try std.testing.expect(wal.store_owner.lsm.backend.snapshotWriteStats().flushes > 0);
+    }
+    {
+        var wal = try WAL.open(path, .{});
+        defer wal.abandonAfterCrash();
+        for (36..129) |lsn| try std.testing.expectEqual(lsn, try wal.appendSynced("new"));
+        try std.testing.expect(wal.store_owner.lsm.backend.snapshotWriteStats().compactions > 0);
+        try wal.truncate(20);
+        try wal.truncateAfter(120);
+        try std.testing.expectEqual(121, try wal.appendSynced("replacement"));
+    }
+
+    var recovered = try WAL.open(path, .{});
+    defer recovered.close();
+    // The first payload was truncated, but its identity must survive the
+    // mixed-run compaction and continue to reject a conflicting digest.
+    const retry = try recovered.appendIdempotent("request", "digest", "old");
+    try std.testing.expect(!retry.appended);
+    try std.testing.expectEqual(1, retry.lsn);
+    try std.testing.expectError(error.IdempotencyConflict, recovered.appendIdempotent("request", "other", "changed"));
+    try std.testing.expectEqual(122, recovered.nextLsn());
+    const entries = try recovered.iterateFrom(std.testing.allocator, 1);
+    defer {
+        for (entries) |entry| std.testing.allocator.free(entry.data);
+        std.testing.allocator.free(entries);
+    }
+    try std.testing.expectEqual(101, entries.len);
+    for (entries, 21..) |entry, lsn| {
+        try std.testing.expectEqual(lsn, entry.lsn);
+        try std.testing.expectEqualStrings(if (lsn < 36) "old" else if (lsn == 121) "replacement" else "new", entry.data);
+    }
 }
 
 test "wal append batch assigns contiguous lsns" {

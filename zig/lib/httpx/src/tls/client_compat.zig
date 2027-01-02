@@ -1575,7 +1575,17 @@ const HelloBuffer = struct {
     }
 };
 
-fn clientHello(policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *const KeyShare, options: Options, host_len: u16) []const u8 {
+// Only the public ClientHello prefix is shared. Keep the key material,
+// hostname, session state and verification in the calling TLS client.
+const HelloPrefix = extern struct {
+    record: usize,
+    handshake: usize,
+    extensions: usize,
+    end: usize,
+};
+
+fn beginHello(buf: *[4096]u8, random: *const [64]u8, policy_id: u8) callconv(.c) HelloPrefix {
+    const policy: KeyExchangePolicy = @fromBackingInt(@intCast(policy_id));
     const capabilities = switch (policy) {
         inline else => |selected| helloCapabilities(selected),
     };
@@ -1587,14 +1597,33 @@ fn clientHello(policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *const KeyS
     const handshake_len = out.pos;
     out.pos += 3;
     out.append(&int(u16, @backingInt(tls.ProtocolVersion.tls_1_2)));
-    out.append(options.entropy[0..32]);
+    out.append(random[0..32]);
     out.append(&.{32});
-    out.append(options.entropy[32..64]);
+    out.append(random[32..64]);
     out.append(&cipher_suites);
     out.append(&array(u8, tls.CompressionMethod, .{.null}));
     const extensions_len = out.pos;
     out.pos += 2;
     out.append(capabilities);
+    return .{ .record = record_len, .handshake = handshake_len, .extensions = extensions_len, .end = out.pos };
+}
+
+pub fn provideNativePrefix() void {
+    @export(&beginHello, .{ .name = "antfly_tls_begin_hello_v1", .visibility = .hidden });
+}
+
+pub fn helloPrefix(buf: *[4096]u8, random: *const [64]u8, policy: KeyExchangePolicy) HelloPrefix {
+    const root = @import("root");
+    const start = if (@hasDecl(root, "antfly_shared_functions") and root.antfly_shared_functions)
+        @extern(*const @TypeOf(beginHello), .{ .name = "antfly_tls_begin_hello_v1", .visibility = .hidden })
+    else
+        &beginHello;
+    return start(buf, random, @backingInt(policy));
+}
+
+fn clientHello(policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *const KeyShare, options: Options, host_len: u16) []const u8 {
+    const prefix = helloPrefix(buf, options.entropy[0..64], policy);
+    var out = HelloBuffer{ .buf = buf, .pos = prefix.end };
     out.append(&int(u16, @backingInt(tls.ExtensionType.key_share)));
     const key_extension_len = out.pos;
     out.pos += 4; // Extension length and length of the vector inside it.
@@ -1624,9 +1653,9 @@ fn clientHello(policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *const KeyS
     const suffix_len = alpn.len + server_name_extension_len;
 
     const total_len = out.pos + suffix_len;
-    out.length(u16, extensions_len, total_len);
-    out.length(u24, handshake_len, total_len);
-    out.length(u16, record_len, total_len);
+    out.length(u16, prefix.extensions, total_len);
+    out.length(u24, prefix.handshake, total_len);
+    out.length(u16, prefix.record, total_len);
     out.append(alpn);
     // The hostname follows in the caller's separate write and transcript update.
     if (options.host == .explicit) out.append(&server_name_extension);

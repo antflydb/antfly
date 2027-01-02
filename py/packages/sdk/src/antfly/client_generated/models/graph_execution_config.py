@@ -26,7 +26,9 @@ class GraphExecutionConfig:
             max_scanned_anchors (int | Unset): Cumulative source anchors scanned by exact MATCH operations in one request.
                 Default: 1000000.
             max_intermediate_states (int | Unset): Maximum simultaneously live traversal, pathfinding, or MATCH frontier
-                states. Default: 100000.
+                states. In Cypher this also bounds evaluation work that outgrows the rows a statement reads, such as generated
+                rows and path multiplicity. Evaluating a bounded expression over each row or edge read is covered by
+                `max_scanned_anchors` and `max_explored_edges` and does not count here. Default: 100000.
             max_retained_state_bytes (int | Unset): Maximum simultaneously retained bytes of admitted graph execution state.
                 Default: 67108864.
             max_distinct_identities (int | Unset): Cumulative exact-distinct identities admitted across all named aggregates

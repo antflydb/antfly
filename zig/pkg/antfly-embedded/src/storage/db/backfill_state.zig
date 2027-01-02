@@ -57,7 +57,10 @@ pub const LoadResult = union(enum) {
 
     pub fn deinit(self: *LoadResult, alloc: Allocator) void {
         switch (self.*) {
-            .valid => |key| alloc.free(key),
+            .valid => |key| {
+                std.crypto.secureZero(u8, key);
+                alloc.free(key);
+            },
             else => {},
         }
         self.* = undefined;
@@ -78,7 +81,10 @@ const DecodedLoadResult = union(enum) {
 
     pub fn deinit(self: *DecodedLoadResult, alloc: Allocator) void {
         switch (self.*) {
-            .valid => |cursor| alloc.free(cursor.key),
+            .valid => |cursor| {
+                std.crypto.secureZero(u8, cursor.key);
+                alloc.free(cursor.key);
+            },
             else => {},
         }
         self.* = undefined;
@@ -93,13 +99,33 @@ pub const RebuildState = struct {
     /// a cursor that the replacement generation will accept.
     owner_generation: ?u64 = null,
 
-    protection: ?struct { parent: *const Protection, identity: [32]u8 } = null,
+    /// A path alone authorizes status inspection. Only the index owner can
+    /// enable publication, automatic migration or removal of a cursor.
+    protection: union(enum) {
+        inspection,
+        plaintext,
+        directory: struct { parent: *const Protection, identity: [32]u8 },
+    } = .inspection,
+
+    pub fn forPlaintext(self: RebuildState) RebuildState {
+        var state = self;
+        if (state.protection == .inspection) state.protection = .plaintext;
+        return state;
+    }
+
+    fn requireWriter(self: RebuildState) !void {
+        if (self.protection == .inspection) return error.RebuildStateOwnerRequired;
+    }
 
     /// Only borrow the mount. Configuration names can be released before
     /// the next batch, so commit them and the generation to a fixed identity.
-    pub fn withProtection(self: RebuildState, parent: ?*const Protection, index_name: []const u8, kind: []const u8) RebuildState {
-        const owner = parent orelse return self;
+    pub fn withProtection(self: RebuildState, owner: *const Protection, index_name: []const u8, kind: []const u8) RebuildState {
         var state = self;
+        state.protection = .{ .directory = .{ .parent = owner, .identity = self.indexIdentity(index_name, kind) } };
+        return state;
+    }
+
+    fn indexIdentity(self: RebuildState, index_name: []const u8, kind: []const u8) [32]u8 {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         var fields: [16]u8 = undefined;
         std.mem.writeInt(u64, fields[0..8], self.owner_generation orelse 0, .little);
@@ -107,12 +133,37 @@ pub const RebuildState = struct {
         hash.update(&fields);
         hash.update(kind);
         hash.update(index_name);
-        state.protection = .{ .parent = owner, .identity = hash.finalResult() };
-        return state;
+        return hash.finalResult();
+    }
+
+    /// Check an already bound cursor before opening a detached projection.
+    /// The cursor cannot acquire write authority from a path or a missing key.
+    pub fn requireIndexOwner(self: RebuildState, owner: ?*const Protection, index_name: []const u8, kind: []const u8) !void {
+        if ((self.owner_generation orelse 0) == 0) return error.RebuildStateOwnerRequired;
+        switch (self.protection) {
+            .inspection => return error.RebuildStateOwnerRequired,
+            .plaintext => if (owner != null) return error.LsmDirectoryIndexProtectionRequired,
+            .directory => |binding| {
+                if (owner == null or binding.parent != owner.? or binding.parent.index_format != .graph)
+                    return error.LsmDirectoryIndexProtectionRequired;
+                if (!std.mem.eql(u8, &binding.identity, &self.indexIdentity(index_name, kind)))
+                    return error.InvalidRebuildState;
+            },
+        }
     }
 
     fn decode(self: RebuildState, alloc: Allocator, encoded: []const u8) !DecodedLoadResult {
-        const binding = self.protection orelse return decodeStateLoadResult(alloc, encoded);
+        const binding = switch (self.protection) {
+            .directory => |binding| binding,
+            .inspection, .plaintext => {
+                // Status probes can report an active marker without its key.
+                // A plaintext writer must never migrate a sealed cursor as
+                // though its ciphertext were a released raw resume key.
+                if (frame.isAesVersion(frame.version(encoded)))
+                    return if (self.protection == .inspection) .legacy else .corrupt;
+                return decodeStateLoadResult(alloc, encoded);
+            },
+        };
         var scope = binding.parent.deriveIndex(&binding.identity, "antfly/directory/index-rebuild-cursor/v1");
         defer scope.deinit();
         const plain = frame.open(alloc, &scope, encoded) catch |err| switch (err) {
@@ -155,28 +206,14 @@ pub const RebuildState = struct {
         // Freestanding stores have no crash recovery boundary: every open
         // rebuilds in memory, so no durable cursor is required.
         if (builtin.os.tag == .freestanding) return null;
-        var loaded = try self.loadDecodedWithIo(alloc, io);
-        defer loaded.deinit(alloc);
-        return switch (loaded) {
+        return switch (try self.loadWithIo(alloc, io)) {
             .absent => null,
-            .valid => |cursor| blk: {
-                if (self.owner_generation) |expected_owner| {
-                    if (cursor.owner_generation != expected_owner) {
-                        // A legacy cursor or a cursor from a same-name prior
-                        // generation is never a valid resume point. Publish an
-                        // owned restart marker before exposing the empty key.
-                        try self.restartWithIo(io);
-                        break :blk try alloc.dupe(u8, "");
-                    }
-                }
-                if (cursor.complete) break :blk null;
-                break :blk try alloc.dupe(u8, cursor.key);
-            },
+            .valid => |key| key,
             .legacy => blk: {
-                // Pre-v1 cursors have no integrity envelope. Their position
-                // cannot be trusted after an upgrade, so preserve the active
-                // marker while forcing a safe rebuild from the beginning.
-                try self.restartWithIo(io);
+                // Status callers only need to know that a rebuild is active.
+                // Its owner must publish a safe restart before resuming a
+                // legacy cursor or one from a prior catalog generation.
+                if (self.protection != .inspection) try self.restartWithIo(io);
                 break :blk try alloc.dupe(u8, "");
             },
             .corrupt => error.InvalidRebuildState,
@@ -195,7 +232,10 @@ pub const RebuildState = struct {
                     if (cursor.owner_generation != expected_owner) break :blk .legacy;
                 }
                 if (cursor.complete) break :blk .absent;
-                break :blk .{ .valid = try alloc.dupe(u8, cursor.key) };
+                // Transfer the decoded key without a second plaintext copy.
+                const key = cursor.key;
+                decoded = .absent;
+                break :blk .{ .valid = key };
             },
         };
     }
@@ -246,6 +286,7 @@ pub const RebuildState = struct {
 
     pub fn updateWithIo(self: RebuildState, io: std.Io, key: []const u8) !void {
         if (builtin.os.tag == .freestanding) return;
+        try self.requireWriter();
         const alloc = std.heap.page_allocator;
         const encoded = try encodeState(alloc, self.owner_generation, false, key);
         defer alloc.free(encoded);
@@ -276,6 +317,7 @@ pub const RebuildState = struct {
 
     pub fn clearWithIo(self: RebuildState, io: std.Io) !void {
         if (builtin.os.tag == .freestanding) return;
+        try self.requireWriter();
         const path = try self.pathAlloc(std.heap.page_allocator);
         defer std.heap.page_allocator.free(path);
         if (self.storage) |storage| {
@@ -306,11 +348,12 @@ pub const RebuildState = struct {
     pub fn estimateProgress(self: RebuildState, range_start: []const u8, range_end: []const u8, alloc: Allocator) !?f64 {
         const resume_key = (try self.check(alloc)) orelse return null;
         defer alloc.free(resume_key);
+        defer if (self.protection == .directory) std.crypto.secureZero(u8, resume_key);
         return estimateProgressForKey(range_start, range_end, resume_key);
     }
 
     pub fn pathAlloc(self: RebuildState, alloc: Allocator) ![]u8 {
-        if (self.protection) |binding| try binding.parent.requireIndexMetadata();
+        if (self.protection == .directory) try self.protection.directory.parent.requireIndexMetadata();
         if (self.owner_generation) |owner| {
             return try std.fmt.allocPrint(
                 alloc,
@@ -334,6 +377,7 @@ pub const RebuildState = struct {
     }
 
     fn removeLegacyAfterMigrationWithIo(self: RebuildState, io: std.Io) !void {
+        try self.requireWriter();
         if (self.owner_generation == null) return;
         const alloc = std.heap.page_allocator;
         const path = try self.legacyPathAlloc(alloc);
@@ -357,15 +401,17 @@ pub const RebuildState = struct {
     }
 
     fn publishEncodedWithIo(self: RebuildState, alloc: Allocator, io: std.Io, plain: []u8) !void {
-        defer if (self.protection != null) std.crypto.secureZero(u8, plain);
+        try self.requireWriter();
+        defer if (self.protection == .directory) std.crypto.secureZero(u8, plain);
         const path = try self.pathAlloc(alloc);
         defer alloc.free(path);
-        const encoded = if (self.protection) |binding| sealed: {
+        const encoded = if (self.protection == .directory) sealed: {
+            const binding = self.protection.directory;
             var scope = binding.parent.deriveIndex(&binding.identity, "antfly/directory/index-rebuild-cursor/v1");
             defer scope.deinit();
             break :sealed try frame.seal(alloc, &scope, plain);
         } else plain;
-        defer if (self.protection != null) alloc.free(encoded);
+        defer if (self.protection == .directory) alloc.free(encoded);
         if (self.storage) |storage| {
             var sink = try storage.beginAtomicWrite(alloc, path);
             var sink_active = true;
@@ -406,7 +452,6 @@ pub fn verifyRetainedCursor(alloc: Allocator, parent: *const Protection, name: [
         var cursor = try raw.withProtection(parent, name, @tagName(kind)).decode(alloc, wire);
         defer cursor.deinit(alloc);
         if (cursor == .valid) {
-            defer std.crypto.secureZero(u8, cursor.valid.key);
             if (cursor.valid.owner_generation != raw.owner_generation) return error.InvalidRebuildState;
             return;
         }
@@ -647,6 +692,18 @@ test "protected rebuild state binds index kind name generation and mounted owner
     try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, state.checkWithIo(a, io));
     parent.index_format = .graph;
     foreign.index_format = .graph;
+    const graph = raw.withProtection(&parent, "people", "graph");
+    try graph.requireIndexOwner(&parent, "people", "graph");
+    try raw.forPlaintext().requireIndexOwner(null, "people", "graph");
+    try std.testing.expectError(error.RebuildStateOwnerRequired, raw.requireIndexOwner(null, "people", "graph"));
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, raw.forPlaintext().requireIndexOwner(&parent, "people", "graph"));
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, graph.requireIndexOwner(null, "people", "graph"));
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, graph.requireIndexOwner(&foreign, "people", "graph"));
+    try std.testing.expectError(error.InvalidRebuildState, graph.requireIndexOwner(&parent, "other", "graph"));
+    try std.testing.expectError(error.InvalidRebuildState, state.requireIndexOwner(&parent, "people", "graph"));
+    var stale = graph;
+    stale.owner_generation = 42;
+    try std.testing.expectError(error.InvalidRebuildState, stale.requireIndexOwner(&parent, "people", "graph"));
     const path = try state.pathAlloc(a);
     defer a.free(path);
     const marker = "private-rebuild-resume-key";
@@ -661,6 +718,18 @@ test "protected rebuild state binds index kind name generation and mounted owner
         try std.testing.expectError(error.InvalidRebuildState, verifyRetainedCursor(a, &parent, "people", 42, wire));
         try std.testing.expectError(error.InvalidRebuildState, verifyRetainedCursor(a, &foreign, "people", 41, wire));
         try std.testing.expectEqual(suite == .aes256_gcm, frame.isAesVersion(frame.version(wire)));
+        // A status probe can observe the in-flight rebuild without migrating
+        // the ciphertext as a raw key or gaining a writable handle.
+        const pending = (try raw.checkWithIo(a, io)).?;
+        defer a.free(pending);
+        try std.testing.expectEqualStrings("", pending);
+        try std.testing.expectError(error.RebuildStateOwnerRequired, raw.updateWithIo(io, "blocked"));
+        try std.testing.expectError(error.RebuildStateOwnerRequired, raw.restartWithIo(io));
+        try std.testing.expectError(error.RebuildStateOwnerRequired, raw.clearAllWithIo(io));
+        try std.testing.expectError(error.InvalidRebuildState, raw.forPlaintext().checkWithIo(a, io));
+        const after = try storage.readFileAlloc(a, path, rebuild_state_max_read_bytes);
+        defer a.free(after);
+        try std.testing.expectEqualSlices(u8, wire, after);
         const loaded = (try state.checkWithIo(a, io)).?;
         defer a.free(loaded);
         try std.testing.expectEqualStrings(marker, loaded);
@@ -676,7 +745,7 @@ test "protected rebuild state binds index kind name generation and mounted owner
         try std.testing.expectError(error.InvalidRebuildState, verifyRetainedCursor(a, &parent, "people", 41, wire));
         try storage.writeFileAbsolute(path, wire);
         try std.testing.expectError(error.InvalidRebuildState, state.checkWithIo(a, io));
-        try raw.updateWithIo(io, marker);
+        try raw.forPlaintext().updateWithIo(io, marker);
         try std.testing.expectError(error.InvalidRebuildState, state.checkWithIo(a, io));
     }
 }
@@ -687,7 +756,7 @@ test "rebuild state round trips and clears" {
     const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/rebuild-state", .{tmp.sub_path});
     defer std.testing.allocator.free(path);
 
-    const state = RebuildState.init(path);
+    const state = RebuildState.init(path).forPlaintext();
     try std.testing.expect((try state.check(std.testing.allocator)) == null);
     try createTestStateRoot(path);
     try state.update("doc:m");
@@ -708,7 +777,7 @@ test "rebuild state rejects key corruption" {
     const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/rebuild-state-corrupt", .{tmp.sub_path});
     defer std.testing.allocator.free(path);
 
-    const state = RebuildState.init(path);
+    const state = RebuildState.init(path).forPlaintext();
     try createTestStateRoot(path);
     try state.update("doc:m");
     const state_path = try state.pathAlloc(std.testing.allocator);
@@ -734,7 +803,7 @@ test "rebuild state rejects truncation" {
     const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/rebuild-state-truncated", .{tmp.sub_path});
     defer std.testing.allocator.free(path);
 
-    const state = RebuildState.init(path);
+    const state = RebuildState.init(path).forPlaintext();
     try createTestStateRoot(path);
     try state.update("doc:m");
     const state_path = try state.pathAlloc(std.testing.allocator);
@@ -758,7 +827,7 @@ test "rebuild state upgrades legacy cursor by restarting from scratch" {
     defer std.testing.allocator.free(path);
     try createTestStateRoot(path);
 
-    const state = RebuildState.init(path);
+    const state = RebuildState.init(path).forPlaintext();
     const state_path = try state.pathAlloc(std.testing.allocator);
     defer std.testing.allocator.free(state_path);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = state_path, .data = "doc:m" });
@@ -787,7 +856,7 @@ test "rebuild state update does not recreate vanished owner directory" {
     try createTestStateRoot(path);
     try std.Io.Dir.cwd().deleteTree(std.testing.io, path);
 
-    const state = RebuildState.init(path);
+    const state = RebuildState.init(path).forPlaintext();
     try std.testing.expectError(error.RebuildStateOwnerStale, state.updateWithIo(std.testing.io, "doc:m"));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, path, .{}));
 }
@@ -797,7 +866,7 @@ test "rebuild state uses injected durable storage" {
     var memory = lsm_backend.MemoryStorage.init(alloc);
     defer memory.deinit();
     const storage = memory.storage();
-    const state = RebuildState.initWithStorage("__test/indexes/search", storage);
+    const state = RebuildState.initWithStorage("__test/indexes/search", storage).forPlaintext();
 
     try std.testing.expect((try state.checkWithIo(alloc, std.testing.io)) == null);
     try state.updateWithIo(std.testing.io, "doc:m");
@@ -822,8 +891,8 @@ test "rebuild state generation owner fences same-name replacement ABA" {
     defer std.testing.allocator.free(path);
     try createTestStateRoot(path);
 
-    const old_generation = RebuildState.initOwned(path, null, 41);
-    const replacement = RebuildState.initOwned(path, null, 42);
+    const old_generation = RebuildState.initOwned(path, null, 41).forPlaintext();
+    const replacement = RebuildState.initOwned(path, null, 42).forPlaintext();
     try old_generation.updateWithIo(std.testing.io, "doc:m");
 
     // The replacement cannot even observe the old generation's plausible
@@ -850,8 +919,8 @@ test "rebuild state owned completion cannot erase replacement cursor" {
     defer std.testing.allocator.free(path);
     try createTestStateRoot(path);
 
-    const old_generation = RebuildState.initOwned(path, null, 71);
-    const replacement = RebuildState.initOwned(path, null, 72);
+    const old_generation = RebuildState.initOwned(path, null, 71).forPlaintext();
+    const replacement = RebuildState.initOwned(path, null, 72).forPlaintext();
     try old_generation.updateWithIo(std.testing.io, "doc:b");
     try old_generation.clearWithIo(std.testing.io);
     try std.testing.expect((try old_generation.checkWithIo(std.testing.allocator, std.testing.io)) == null);
@@ -872,10 +941,10 @@ test "rebuild state owned migration safely restarts an in-flight legacy cursor" 
     defer std.testing.allocator.free(path);
     try createTestStateRoot(path);
 
-    const legacy = RebuildState.init(path);
+    const legacy = RebuildState.init(path).forPlaintext();
     try legacy.updateWithIo(std.testing.io, "doc:m");
 
-    const owned = RebuildState.initOwned(path, null, 91);
+    const owned = RebuildState.initOwned(path, null, 91).forPlaintext();
     const restart = (try owned.checkWithIo(std.testing.allocator, std.testing.io)) orelse
         return error.TestExpectedEqual;
     defer std.testing.allocator.free(restart);
@@ -900,7 +969,7 @@ test "rebuild state nonmutating load reports owned legacy without migration" {
     defer alloc.free(path);
     try createTestStateRoot(path);
 
-    const legacy = RebuildState.init(path);
+    const legacy = RebuildState.init(path).forPlaintext();
     try legacy.updateWithIo(std.testing.io, "doc:m");
     const legacy_path = try legacy.pathAlloc(alloc);
     defer alloc.free(legacy_path);
@@ -911,6 +980,9 @@ test "rebuild state nonmutating load reports owned legacy without migration" {
     var loaded = try owned.loadWithIo(alloc, std.testing.io);
     defer loaded.deinit(alloc);
     try std.testing.expect(loaded == .legacy);
+    const pending = (try owned.checkWithIo(alloc, std.testing.io)).?;
+    defer alloc.free(pending);
+    try std.testing.expectEqualStrings("", pending);
 
     const owned_path = try owned.pathAlloc(alloc);
     defer alloc.free(owned_path);
@@ -918,6 +990,13 @@ test "rebuild state nonmutating load reports owned legacy without migration" {
     const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, legacy_path, alloc, .limited(rebuild_state_max_encoded_bytes));
     defer alloc.free(after);
     try std.testing.expectEqualStrings(before, after);
+    // Resolving this index as plaintext grants migration to its owner.
+    const writer = owned.forPlaintext();
+    const restart = (try writer.checkWithIo(alloc, std.testing.io)).?;
+    defer alloc.free(restart);
+    try std.testing.expectEqualStrings("", restart);
+    try std.Io.Dir.cwd().access(std.testing.io, owned_path, .{});
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, legacy_path, .{}));
 }
 
 test "rebuild state publication crash boundaries preserve a valid state" {
@@ -927,7 +1006,7 @@ test "rebuild state publication crash boundaries preserve a valid state" {
     defer std.testing.allocator.free(path);
     try createTestStateRoot(path);
 
-    const state = RebuildState.initOwned(path, null, 101);
+    const state = RebuildState.initOwned(path, null, 101).forPlaintext();
     try state.updateWithIo(std.testing.io, "doc:a");
 
     test_publish_fault = .after_temp_sync;

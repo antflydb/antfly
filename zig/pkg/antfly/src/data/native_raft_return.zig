@@ -23,47 +23,115 @@ const receipts = @import("storage/raft_return_receipts.zig");
 const wire = @import("antfly_local_sources").storage_db_native_raft_snapshot_contract;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-/// Check the current QuePaxa placement before staging a disjoint Raft roster.
-/// The caller has already verified the sealed image and read metadata at quorum.
-pub fn prepublicationStore(
-    snapshot: *const @import("../metadata/api.zig").AdminSnapshot,
-    table: *const @import("../metadata/table_manager.zig").TableRecord,
-    plan: handoff.ReturnPlan,
-    node_id: u64,
-    store_id: u64,
-) !*const @import("../metadata/table_manager.zig").StoreRecord {
-    const admin = @import("../metadata/admin.zig");
-    const manager = @import("../metadata/table_manager.zig");
+const return_source = @import("../replication/return_source_control.zig");
+const successor = @import("../metadata/quepaxa_successor_plan.zig");
+const placement = @import("../metadata/initial_placement.zig");
+const admin = @import("../metadata/admin.zig");
+const manager = @import("../metadata/table_manager.zig");
+const AdminSnapshot = @import("../metadata/api.zig").AdminSnapshot;
+
+/// Resolve the original assignment and the active commit from a catalog
+/// read at this incarnation. The activation, the routing snapshot and
+/// the caller's approved roster must describe the same physical voters.
+pub fn sourceMembership(
+    a: std.mem.Allocator,
+    remote: anytype,
+    context: @import("antfly_local_sources").api_operation.RequestContext,
+    snapshot: *const AdminSnapshot,
+    table: *const manager.TableRecord,
+    group: u64,
+    voters: []const u64,
+    targets: []const u64,
+    approval: ?handoff.ReturnPlan,
+) !return_source.Membership {
     const incarnation = snapshot.status.metadata_incarnation orelse return error.WrongReplicaPlacement;
-    // The catalog currently provisions the original epoch with a fixed roster.
-    if (plan.source_group != plan.target_group or plan.source_epoch != 1 or
-        !std.mem.eql(u8, &incarnation, &plan.source_incarnation))
+    const application = try @import("../replication/quepaxa_table_identity.zig").routed(snapshot.status.metadata_group_id, incarnation, table.table_id, table.name);
+    if (voters.len == 0 or voters.len > 255) return error.WrongReplicaPlacement;
+    const first = for (snapshot.placement_intents) |intent| {
+        if (intent.record.group_id == group and intent.record.local_node_id == voters[0]) break intent;
+    } else return error.WrongReplicaPlacement;
+    const catalog = @import("../metadata/api.zig").CatalogIdentity{
+        .metadata_group_id = snapshot.status.metadata_group_id,
+        .metadata_incarnation = incarnation,
+    };
+    // The first placement selects a catalog row, not a live donor. The
+    // sealed sources can all be offline by the time a destination restarts.
+    const bytes = try remote.readSystemCatalogAtIdentity(a, context, .{ .quepaxa_replica_admission = .{
+        .group_id = group,
+        .node_id = voters[0],
+        .store_id = first.store_id,
+        .native_return_source = true,
+    } }, catalog);
+    defer a.free(bytes);
+    if (bytes.len > placement.Admission.max_wire_bytes) return error.WrongReplicaPlacement;
+    var parsed = std.json.parseFromSlice(?placement.NativeReturnSource, a, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.WrongReplicaPlacement,
+    };
+    defer parsed.deinit();
+    const assignment = parsed.value orelse return error.WrongReplicaPlacement;
+    if (!std.meta.eql(assignment.placement.record, first.record) or assignment.placement.store_id != first.store_id or
+        assignment.original.restore_reservation != null or assignment.original.split_reservation != null)
         return error.WrongReplicaPlacement;
-    for (plan.target_voters) |target| {
-        if (std.mem.indexOfScalar(u64, plan.source_voters, target) != null)
+    const epoch: u64 = if (assignment.successor != null) 2 else 1;
+    const boundary: ?successor.ReadyCut.Cut = if (approval) |plan| blk: {
+        if (plan.source_epoch != epoch or plan.source_application != application or
+            plan.source_group != group or plan.target_group != group or plan.cut == 0 or
+            !std.mem.eql(u8, &plan.source_incarnation, &incarnation) or
+            !std.mem.eql(u64, plan.source_voters, voters) or !std.mem.eql(u64, plan.target_voters, targets))
             return error.WrongReplicaPlacement;
-    }
+        break :blk .{ .index = plan.cut - 1, .hash = plan.prefix_hash };
+    } else null;
+    const source: @import("../metadata/native_return_cutover.zig").Source = .{
+        .metadata_group = catalog.metadata_group_id,
+        .metadata_incarnation = incarnation,
+        .table_id = table.table_id,
+        .group = group,
+        .epoch = epoch,
+        .application = application,
+        .voters = voters,
+        // The mounted checkpoint owner must independently require protection
+        // for a replacement, including when a draft has no plan yet.
+        .protected_native = if (approval) |plan| plan.protected_native else epoch > 1,
+    };
+    const serving = source.assignment(assignment.original, assignment.successor, targets, boundary) catch return error.WrongReplicaPlacement;
+    if (assignment.successor != null) {
+        if (!serving.matchesSuccessorPlacement(assignment.placement)) return error.WrongReplicaPlacement;
+    } else if (!serving.matchesPlacement(assignment.placement)) return error.WrongReplicaPlacement;
     var seen: [255]bool = @splat(false);
     var count: usize = 0;
-    if (plan.source_voters.len > seen.len) return error.WrongReplicaPlacement;
     for (snapshot.placement_intents) |intent| {
-        const record = intent.record;
-        if (record.group_id != plan.source_group) continue;
-        const slot = std.mem.indexOfScalar(u64, plan.source_voters, record.local_node_id) orelse
-            return error.WrongReplicaPlacement;
-        if (seen[slot] or record.replica_id != slot + 1 or record.metadata_version != 1 or
-            record.bootstrap_mode != .quepaxa_genesis or record.initial_fk_root_generation != 0 or
-            record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null or
-            record.native_return_plan != null or intent.store_id == 0 or intent.learner_node_ids.len != 0 or
-            intent.serving_state != .serving or intent.relocation_generation != 0 or
-            !std.mem.eql(u64, intent.peer_node_ids, plan.source_voters))
-            return error.WrongReplicaPlacement;
+        if (intent.record.group_id != group) continue;
+        const slot = std.mem.indexOfScalar(u64, voters, intent.record.local_node_id) orelse return error.WrongReplicaPlacement;
+        const store = admin.findStore(snapshot, intent.store_id) orelse return error.WrongReplicaPlacement;
+        const matches = if (assignment.successor != null) serving.matchesSuccessorPlacement(intent) else serving.matchesPlacement(intent);
+        if (seen[slot] or intent.record.native_return_plan != null or !matches or
+            !serving.members[slot].matchesStore(store.*)) return error.WrongReplicaPlacement;
         seen[slot] = true;
         count += 1;
     }
-    if (count != plan.source_voters.len or count == 0)
-        return error.WrongReplicaPlacement;
+    if (count != voters.len) return error.WrongReplicaPlacement;
+    return .{
+        .group = group,
+        .epoch = epoch,
+        .application = application,
+        .incarnation = incarnation,
+        .voters = voters,
+        .parent = if (assignment.successor) |active| .{ .index = active.ready.cut.index, .hash = active.ready.cut.hash } else null,
+    };
+}
 
+/// Caller has already verified the sealed image and read metadata at quorum.
+pub fn prepublicationStore(
+    a: std.mem.Allocator,
+    remote: anytype,
+    snapshot: *const AdminSnapshot,
+    table: *const manager.TableRecord,
+    plan: handoff.ReturnPlan,
+    node_id: u64,
+    store_id: u64,
+) !*const manager.StoreRecord {
+    _ = try sourceMembership(a, remote, .{}, snapshot, table, plan.source_group, plan.source_voters, plan.target_voters, plan);
     const store = admin.findStore(snapshot, store_id) orelse return error.WrongReplicaPlacement;
     if (store.node_id != node_id or store.drain_requested or
         !manager.placementRoleCompatible(table.placement_role, store.role))
@@ -73,6 +141,99 @@ pub fn prepublicationStore(
     }
     return error.WrongReplicaPlacement;
 }
+
+/// Shared by the stopped inventory and the staging command. Open controls
+/// first, then resolve authorization before opening any snapshot bytes.
+/// Keep the descriptors until both the content and the publication names
+/// have been checked. Only the staging command materializes the payload.
+pub const BundleSource = struct {
+    const Published = @import("../storage/snapshot_files.zig").Published;
+    const Dir = std.Io.Dir;
+
+    directory: []const u8,
+    root: Dir,
+    controls: Published,
+
+    pub fn open(io: std.Io, directory: []const u8, max_metadata: u64) !BundleSource {
+        const root = try Dir.cwd().openDir(io, directory, .{ .iterate = true, .follow_symlinks = false });
+        errdefer root.close(io);
+        const controls = try Published.openFile(io, root, "return.json", max_metadata, error.InvalidHandoff);
+        return .{ .directory = directory, .root = root, .controls = controls };
+    }
+
+    pub fn close(self: BundleSource, io: std.Io) void {
+        self.controls.file.close(io);
+        self.root.close(io);
+    }
+
+    pub const Members = struct {
+        payload: Published,
+        manifest: ?Published,
+        protected: bool,
+
+        pub fn close(self: Members, io: std.Io) void {
+            if (self.manifest) |m| m.file.close(io);
+            self.payload.file.close(io);
+        }
+    };
+
+    pub fn openMembers(self: BundleSource, io: std.Io, protected: bool) !Members {
+        const limits = @import("../replication/return_image.zig");
+        if (protected) {
+            if (self.controls.before.size > TransferRequest.max_metadata) return error.HandoffSnapshotTooLarge;
+            try requireMembers(io, self.root);
+        }
+        const maximum = if (protected) @as(u64, limits.max_source_snapshot_bytes) else @import("../raft/storage/snapshot_payload_store.zig").max_payload_bytes;
+        const payload = try Published.openFile(io, self.root, "snapshot.bin", maximum, error.InvalidHandoff);
+        errdefer payload.file.close(io);
+        if (payload.before.size == 0) return error.HandoffSnapshotUnavailable;
+        const manifest: ?Published = Published.openFile(io, self.root, "snapshot-manifest.bin", limits.max_manifest_bytes, error.InvalidHandoff) catch |err| switch (err) {
+            error.FileNotFound => if (protected) return error.IncompleteHandoff else null,
+            else => return err,
+        };
+        return .{ .payload = payload, .manifest = manifest, .protected = protected };
+    }
+
+    pub fn requireCurrent(self: BundleSource, io: std.Io, members: Members) !void {
+        const current = try Dir.cwd().openDir(io, self.directory, .{ .iterate = true, .follow_symlinks = false });
+        defer current.close(io);
+        if (members.protected) try requireMembers(io, current);
+        try self.controls.requireCurrent(io, current);
+        try members.payload.requireCurrent(io, current);
+        if (members.manifest) |manifest| {
+            try manifest.requireCurrent(io, current);
+        } else if (current.statFile(io, "snapshot-manifest.bin", .{ .follow_symlinks = false })) |_| {
+            return error.SourceFileChanged;
+        } else |err| if (err != error.FileNotFound) return err;
+    }
+
+    fn requireMembers(io: std.Io, dir: std.Io.Dir) !void {
+        var members = dir.iterate();
+        var seen: u8 = 0;
+        while (try members.next(io)) |entry| {
+            if (entry.kind != .file) return error.InvalidHandoff;
+            const bit: u8 = if (std.mem.eql(u8, entry.name, "snapshot.bin"))
+                1
+            else if (std.mem.eql(u8, entry.name, "snapshot-manifest.bin"))
+                2
+            else if (std.mem.eql(u8, entry.name, "return.json"))
+                4
+            else
+                return error.InvalidHandoff;
+            if (seen & bit != 0) return error.InvalidHandoff;
+            seen |= bit;
+        }
+        if (seen != 7) return error.IncompleteHandoff;
+    }
+
+    pub fn read(a: std.mem.Allocator, io: std.Io, member: Published) ![]u8 {
+        if (member.before.size == 0) return error.IncompleteHandoff;
+        const bytes = try a.alloc(u8, @intCast(member.before.size));
+        errdefer a.free(bytes);
+        if (try member.file.readPositionalAll(io, bytes, 0) != bytes.len) return error.SourceFileChanged;
+        return bytes;
+    }
+};
 
 /// The approved plan and verification key are supplied separately.
 pub const Bundle = struct {
@@ -86,22 +247,26 @@ pub const Bundle = struct {
         receipts: []const handoff.ReplayReceipt,
     };
 
-    pub fn open(allocator: std.mem.Allocator, io: std.Io, directory: []const u8) !Bundle {
+    pub fn open(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, approved: []const @import("../raft/return_admission.zig").NativeAuthorization) !Bundle {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const alloc = arena.allocator();
-        var dir = try std.Io.Dir.cwd().openDir(io, directory, .{});
-        defer dir.close(io);
-        const encoded = try dir.readFileAlloc(io, "return.json", alloc, .limited(64 * 1024 * 1024));
+        const source = try BundleSource.open(io, directory, 64 * 1024 * 1024);
+        defer source.close(io);
+        const encoded = try BundleSource.read(allocator, io, source.controls);
+        defer allocator.free(encoded);
         const metadata = try record_reader.parseFromSliceLeaky(Metadata, alloc, encoded, .{ .allocate = .alloc_always });
         if (metadata.target_group == 0) return error.InvalidHandoffPlan;
-        const limits = @import("../raft/storage/snapshot_payload_store.zig");
-        const bytes = try dir.readFileAlloc(io, "snapshot.bin", alloc, .limited(limits.max_payload_bytes));
-        if (bytes.len == 0) return error.HandoffSnapshotUnavailable;
-        const manifest = dir.readFileAlloc(io, "snapshot-manifest.bin", alloc, .limited(limits.max_application_manifest_bytes)) catch |err| switch (err) {
-            error.FileNotFound => "",
-            else => return err,
-        };
+        const protected = for (approved) |entry| {
+            if (entry.plan.target_group != metadata.target_group) continue;
+            try entry.validate();
+            break entry.plan.protected_native;
+        } else return error.RaftReturnAuthorizationRequired;
+        const members = try source.openMembers(io, protected);
+        defer members.close(io);
+        const bytes = try BundleSource.read(alloc, io, members.payload);
+        const manifest = if (members.manifest) |m| try BundleSource.read(alloc, io, m) else "";
+        try source.requireCurrent(io, members);
         return .{ .arena = arena, .metadata = metadata, .image = .{ .bytes = bytes, .manifest = manifest } };
     }
 
@@ -109,6 +274,16 @@ pub const Bundle = struct {
         self.arena.deinit();
         self.* = undefined;
     }
+};
+
+/// The public proof and replay descriptors are small compared with the
+/// native stream. The ABI passes both ciphertext slices by reference.
+pub const TransferRequest = struct {
+    plan: handoff.ReturnPlan,
+    approved: [32]u8,
+    rows: []const handoff.ReplayReceipt,
+
+    pub const max_metadata = 4 * 1024 * 1024;
 };
 
 pub const Prepared = struct {
@@ -129,6 +304,7 @@ pub fn derive(
     source: Image,
     rows: []const handoff.ReplayReceipt,
 ) !Prepared {
+    if (plan.protected_native) return error.ManagedApplySnapshotProtectionRequired;
     if (plan.cut == 0) return error.InvalidHandoffPlan;
     // Native files are addressed by the shard's numeric identity.
     if (plan.source_group != plan.target_group) return error.WrongHandoffGroup;
@@ -154,11 +330,14 @@ pub fn derive(
     var encoded = std.Io.Writer.Allocating.init(alloc);
     defer encoded.deinit();
     try encoded.writer.writeAll(source.bytes[0 .. controls.pos - 1]);
-    try appendReceiptControls(alloc, &encoded.writer, plan_digest, plan.cut, .{
+    const slots = try alloc.alloc(u32, rows.len);
+    defer alloc.free(slots);
+    const ordered = try handoff.OrderedReceipts.init(rows, plan.cut, slots);
+    try appendReceiptControls(&encoded.writer, plan_digest, .{
         .namespace = original.namespace,
         .index = original.native_index,
         .term = original.native_term,
-    }, rows);
+    }, ordered);
     try encoded.writer.writeByte(0);
     try encoded.writer.writeAll(source.bytes[controls.pos..]);
     const result = try encoded.toOwnedSlice();
@@ -226,49 +405,24 @@ fn advanceWitness(
     return std.json.Stringify.valueAlloc(alloc, witness, .{});
 }
 
-fn appendReceiptControls(
-    alloc: std.mem.Allocator,
+pub fn appendReceiptControls(
     writer: *std.Io.Writer,
     plan: [32]u8,
-    cut: u64,
     native_floor: receipts.NativeFloor,
-    rows: []const handoff.ReplayReceipt,
+    ordered: handoff.OrderedReceipts,
 ) !void {
-    const ordered = try alloc.dupe(handoff.ReplayReceipt, rows);
-    defer alloc.free(ordered);
-    std.mem.sortUnstable(handoff.ReplayReceipt, ordered, {}, struct {
-        fn lessThan(_: void, left: handoff.ReplayReceipt, right: handoff.ReplayReceipt) bool {
-            return left.request < right.request;
-        }
-    }.lessThan);
-    var stream = receipts.Stream.init();
-    var controls = std.Io.Writer.Allocating.init(alloc);
-    defer controls.deinit();
-    for (ordered) |row| {
-        if (row.outcome.len != 4) return error.UnsupportedReturnOutcome;
-        const record: receipts.Record = .{
-            .index = row.index,
-            .value = row.value,
-            .outcome = row.outcome[0..4].*,
-            .request_digest = row.request_digest,
-        };
-        var buffer: [receipts.max_record_len]u8 = undefined;
-        const encoded = record.encode(&buffer);
-        const key = receipts.keyFor(row.request);
-        try stream.add(cut, &key, encoded);
-        try writeControl(&controls.writer, &key, encoded);
-    }
     const manifest: receipts.Manifest = .{
         .plan = plan,
-        .cut = cut,
-        .count = stream.count,
-        .digest = stream.finish(),
-        .identified = stream.identified,
+        .cut = ordered.cut,
+        .count = ordered.rows.len,
+        .digest = ordered.digest,
+        .identified = ordered.identified,
         .native_floor = native_floor,
     };
     var buffer: [receipts.Manifest.max_encoded_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
     try writeControl(writer, receipts.manifest_key, manifest.encode(&buffer));
-    try writer.writeAll(controls.written());
+    try ordered.write(writer, writeControl);
 }
 
 fn writeControl(writer: *std.Io.Writer, key: []const u8, value: []const u8) !void {

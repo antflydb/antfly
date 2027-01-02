@@ -731,7 +731,7 @@ pub const Handle = struct {
         return try self.native_docstore.?.replaceWithPreparedGeneration(prepared.native_docstore.?);
     }
 
-    fn checkWithCancel(self: *Handle, cancel: ?*const maintenance.CancelToken) !CheckReport {
+    pub fn checkWithCancel(self: *Handle, cancel: ?*const maintenance.CancelToken) !CheckReport {
         return switch (self.engine) {
             .bridge_lsm_container => blk: {
                 if (cancel) |token| try token.check();
@@ -828,10 +828,14 @@ pub const Handle = struct {
     }
 
     pub fn copyStableSnapshotWithKeys(self: *Handle, dest_path: []const u8, replace: bool, keys: native.SnapshotKeyOptions) !StableSnapshotReport {
+        return self.copyStableSnapshotWithLimits(dest_path, replace, keys, std.math.maxInt(u64), null);
+    }
+
+    pub fn copyStableSnapshotWithLimits(self: *Handle, dest_path: []const u8, replace: bool, keys: native.SnapshotKeyOptions, limit: u64, cancel: ?*const maintenance.CancelToken) !StableSnapshotReport {
         if (!isAflitePath(dest_path)) return error.InvalidArgument;
         return switch (self.engine) {
             .bridge_lsm_container => error.UnsupportedLiteSnapshot,
-            .native_single_file => try self.native_docstore.?.copyStableSnapshotWithKeys(dest_path, replace, keys),
+            .native_single_file => try self.native_docstore.?.copyStableSnapshotWithLimits(dest_path, replace, keys, limit, cancel),
         };
     }
 };

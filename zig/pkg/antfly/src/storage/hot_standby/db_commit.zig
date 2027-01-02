@@ -149,7 +149,15 @@ fn nextLsn(ptr: *anyopaque) u64 {
 
 fn identity(ptr: *anyopaque) replication_contract.Publisher.Identity {
     const primary: *hot_standby_primary_mod.Primary = @ptrCast(@alignCast(ptr));
-    return .{ .table_id = primary.identity.table_id, .shard_id = primary.identity.shard_id, .timeline_id = primary.identity.timeline_id, .epoch = primary.identity.epoch };
+    return .{
+        .cluster_id = primary.identity.cluster_id,
+        .table_id = primary.identity.table_id,
+        .shard_id = primary.identity.shard_id,
+        .timeline_id = primary.identity.timeline_id,
+        .epoch = primary.identity.epoch,
+        .log_store_id = primary.log.directory_store_id,
+        .slot_store_id = primary.slots.directory_store_id,
+    };
 }
 
 fn admitRecord(mirror: ReplicationAsyncEffectMirror, request: replication_contract.Publisher.RecordAdmission) !void {

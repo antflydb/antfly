@@ -134,7 +134,6 @@ pub const CapturedArena = struct {
 
 pub const Request = union(enum) {
     audio_learning: struct { key: u64, declared_cold: bool = false },
-    external_prefill: @import("prefill_workspace.zig").Request,
     derived_weight: DerivedWeight,
     captured_storage: CapturedStorage,
     captured_arena: CapturedArena,
@@ -259,10 +258,6 @@ pub const Builder = struct {
                     else => false,
                 },
                 .ocr_retention => prior == .ocr_retention,
-                .external_prefill => |value| switch (prior) {
-                    .external_prefill => |old| old.kind == value.kind,
-                    else => false,
-                },
                 .captured_storage => prior == .captured_storage,
                 .captured_arena => prior == .captured_arena,
                 .auxiliary => |value| switch (prior) {
@@ -548,9 +543,6 @@ pub const Funding = struct {
                 try value.validate();
                 if (entry.miss and !std.meta.eql(entry.amounts, value.amounts())) return error.InvalidPreparedCacheAmount;
             },
-            .external_prefill => |value| {
-                if (value.kind != .attention or entry.miss and !std.meta.eql(entry.amounts, value.amounts())) return error.InvalidPreparedCacheAmount;
-            },
             else => return error.UnsupportedPreparedCacheWorkload,
         };
         if (retention_count != 1) return error.InvalidPreparedCacheState;
@@ -571,7 +563,7 @@ pub const Funding = struct {
             };
             self.deny_constants = constant_source == null;
         }
-        for (self.entries) |*entry| if (entry.miss and entry.request != .auxiliary and entry.request != .derived_weight and entry.request != .external_prefill) {
+        for (self.entries) |*entry| if (entry.miss and entry.request != .auxiliary and entry.request != .derived_weight) {
             if (entry.request == .constant and self.deny_constants) continue;
             const source = if (entry.request == .ocr_retention) &retention_source else &constant_source;
             if (entry.temporary_host_bytes != 0) return error.InvalidPreparedCacheAmount;
@@ -582,7 +574,7 @@ pub const Funding = struct {
         };
         // Preserve already accepted retention and norm banks. Each optional
         // workspace has its own original reservation and can decline alone.
-        for (self.entries) |*entry| if (entry.miss and (entry.request == .auxiliary or entry.request == .derived_weight or entry.request == .external_prefill)) {
+        for (self.entries) |*entry| if (entry.miss and (entry.request == .auxiliary or entry.request == .derived_weight)) {
             if (entry.temporary_host_bytes != 0) return error.InvalidPreparedCacheAmount;
             entry.failure = try retirement.PreparedCharge.prepare(0);
             entry.lease = actual.controller.tryAcquire(.gpu, actual.limits, entry.amounts, actual.check_live_memory) catch |err| switch (err) {

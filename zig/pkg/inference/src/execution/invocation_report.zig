@@ -68,8 +68,6 @@ pub const Report = struct {
     native_attention_programs: ?@import("runtime_observation.zig").NativeAttentionPrograms = null,
     native_definition_templates: ?@import("diagnostics.zig").NativeDefinitionTemplates = null,
     native_program_construction: ?@import("diagnostics.zig").NativeProgramConstruction = null,
-    authored_native_programs: ?@import("runtime_observation.zig").NativePrograms = null,
-    authored_native_program_bank: ?@import("runtime_observation.zig").NativeProgramBank = null,
     native_activation_programs: ?@import("runtime_observation.zig").NativeActivationPrograms = null,
     owned_native_fallbacks: ?@import("runtime_observation.zig").NativeFallbacks = null,
     device_allocator_roots: ?@import("device_allocation_registry.zig").Summary = null,
@@ -106,7 +104,7 @@ pub const Report = struct {
     program_storage_reuse_hits: ?u64 = null,
     program_storage_allocations: ?u64 = null,
     program_storage_requested_allocation_bytes: ?u64 = null,
-    program_storage_counter_scope: enum { unavailable, corresponding_program_physical_frame_publication, latest_entered_native_call_acquire_prepare_run } = .unavailable,
+    program_storage_counter_scope: enum { unavailable, corresponding_program_physical_frame_publication } = .unavailable,
     specialization_scope: enum { unavailable, corresponding_program_publication } = .unavailable,
     specializations: ?Specializations = null,
     actual_interpreter_fallback_dispatches: ?u64 = null,
@@ -120,8 +118,6 @@ pub const Report = struct {
     cuda_audio_workspace: ?@import("runtime_observation.zig").CudaAudioWorkspace = null,
     cuda_vendor_convolution: ?@import("runtime_observation.zig").CudaVendorConvolution = null,
     cuda_decoder_workspace: ?@import("runtime_observation.zig").CudaDecoderWorkspace = null,
-    cuda_decoder_declines: ?@import("runtime_observation.zig").CudaDecoderDeclines = null,
-    cuda_decoder_retirements: ?@import("runtime_observation.zig").CudaDecoderRetirements = null,
     /// Available from the corresponding successfully published physical Frame.
     assigned_regions: ?@import("stats.zig").AssignedRegions = null,
     owned_program_fallbacks: ?ProgramFallbacks = null,
@@ -139,8 +135,6 @@ pub const Report = struct {
         report.native_quant_worker_callbacks = value.runtime.native_quant_worker_callbacks;
         report.native_attention_programs = value.runtime.native_attention_programs;
         report.native_activation_programs = value.runtime.native_activation_programs;
-        report.authored_native_programs = value.runtime.authored_native_programs;
-        report.authored_native_program_bank = value.runtime.authored_native_program_bank;
         report.native_definition_templates = value.native_definition_templates;
         report.native_program_construction = value.native_program_construction;
         report.owned_native_fallbacks = value.runtime.owned_native_fallbacks;
@@ -160,8 +154,6 @@ pub const Report = struct {
         report.cuda_audio_workspace = value.runtime.cuda_audio_workspace;
         report.cuda_vendor_convolution = value.runtime.cuda_vendor_convolution;
         report.cuda_decoder_workspace = value.runtime.cuda_decoder_workspace;
-        report.cuda_decoder_declines = value.runtime.cuda_decoder_declines;
-        report.cuda_decoder_retirements = value.runtime.cuda_decoder_retirements;
         if (value.pending_interval != null) report.synchronous_interval = .pending_phase_only;
         if (value.error_name) |failure| report.failure = @import("runtime_observation.zig").FailureText.init(failure.view());
         if (value.program_error) |failure| {
@@ -231,22 +223,6 @@ pub const Report = struct {
                 report.transfers_scope = .last_program_only;
             }
         }
-        // An execution publication retains its original precedence. The
-        // Native sample remains separately visible if both producers exist.
-        if (value.execution == null) if (report.authored_native_program_bank) |bank| {
-            if (bank.prepared_payload_coverage) |coverage| report.payload_admission_coverage = .{ .scope = .latest_entered_native_call_prepared_metadata, .value = coverage };
-            report.program_storage_reuse_hits = bank.frame_reuse_accesses;
-            report.program_storage_allocations = bank.frame_allocations;
-            report.program_storage_requested_allocation_bytes = bank.frame_requested_allocation_bytes;
-            report.program_storage_counter_scope = .latest_entered_native_call_acquire_prepare_run;
-            if (bank.owned_ledger) |owned| {
-                report.program_storage_scope = @tagName(bank.ledger_scope);
-                report.program_constants = owned.constant;
-                report.program_activations = owned.activation;
-                report.program_workspace = owned.workspace;
-                report.program_host_workspace = owned.host_workspace;
-            }
-        };
         if (value.specializations) |specializations| {
             report.specializations = specializations;
             report.specialization_scope = .corresponding_program_publication;
@@ -276,7 +252,7 @@ pub const ProgramOutputCopies = struct {
 /// Inline value only; copied coverage never borrows a Pool or graph and never
 /// substitutes for the actual current admission/source capability check.
 pub const PayloadAdmissionCoverage = struct {
-    scope: enum { corresponding_program_last_finished_frame_prepared_metadata, latest_entered_native_call_prepared_metadata },
+    scope: enum { corresponding_program_last_finished_frame_prepared_metadata },
     value: @import("owned_coverage.zig").Coverage,
 };
 
@@ -435,7 +411,6 @@ test "uniform report retains bounded CUDA decoder workspace after completed publ
     source.publish(.{});
     try std.testing.expect(source.snapshot().?.report.?.cuda_decoder_workspace == null);
     try std.testing.expect(source.snapshot().?.report.?.cuda_decoder_replay_scratch == null);
-    try std.testing.expect(source.snapshot().?.report.?.cuda_decoder_declines == null);
     const workspace: observation.CudaDecoderWorkspace = .{
         .route = .replayed,
         .plan_origin = .observed,
@@ -456,8 +431,6 @@ test "uniform report retains bounded CUDA decoder workspace after completed publ
     };
     var scope: observation.KernelScope = undefined;
     scope.begin();
-    observation.cudaDecoderDeclined(.missing_kv_binding);
-    observation.cudaDecoderRetired(.{ .reason = .page_state_cleanup, .stage = .before_recording, .rows = 113 });
     var warmed = workspace;
     warmed.route = .warmed;
     warmed.plan_origin = null;
@@ -474,18 +447,11 @@ test "uniform report retains bounded CUDA decoder workspace after completed publ
     {
         var nested: observation.KernelScope = undefined;
         nested.begin();
-        observation.cudaDecoderDeclined(.admission_or_revalidation);
-        observation.cudaDecoderDeclined(.unbacked_kv_pages);
-        observation.cudaDecoderDeclined(.workspace_admission);
-        const retired: observation.CudaDecoderRetirements.Event = .{ .reason = .binding_changed, .stage = .before_replay, .rows = 96 };
-        observation.cudaDecoderRetired(retired);
         observation.cudaDecoderWorkspace(workspace);
         _ = nested.finish();
         var replayed = workspace;
         replayed.replayed_bursts = 1;
         try std.testing.expectEqual(replayed, nested.cuda_decoder_workspace.?);
-        try std.testing.expectEqualDeep(observation.CudaDecoderRetirements{ .before_replay = 1, .last = retired }, nested.cuda_decoder_retirements.?);
-        try std.testing.expectEqualDeep(observation.CudaDecoderDeclines{ .admission_or_revalidation = 1, .unbacked_kv_pages = 1, .workspace_admission = 1 }, nested.cuda_decoder_declines.?);
     }
     _ = scope.finish();
     var sample: runtime.Snapshot = .{};
@@ -500,13 +466,6 @@ test "uniform report retains bounded CUDA decoder workspace after completed publ
     expected.recorded_bursts = 1;
     expected.replayed_bursts = 1;
     try std.testing.expectEqual(expected, source.snapshot().?.report.?.cuda_decoder_workspace.?);
-    try std.testing.expectEqualDeep(observation.CudaDecoderRetirements{
-        .before_recording = 1,
-        .before_replay = 1,
-        .last = .{ .reason = .binding_changed, .stage = .before_replay, .rows = 96 },
-    }, source.snapshot().?.report.?.cuda_decoder_retirements.?);
-
-    try std.testing.expectEqualDeep(observation.CudaDecoderDeclines{ .missing_kv_binding = 1, .admission_or_revalidation = 1, .unbacked_kv_pages = 1, .workspace_admission = 1 }, source.snapshot().?.report.?.cuda_decoder_declines.?);
 }
 
 test "uniform report separates planned literal publication from opaque Metal output copies" {
@@ -525,35 +484,6 @@ test "uniform report separates planned literal publication from opaque Metal out
     try std.testing.expectEqual(retained.total_owned, retained.planned_literal + retained.opaque_metal_graph_output);
 }
 
-test "uniform Native Call bank report preserves unavailable classes and execution publication precedence" {
-    const std = @import("std");
-    var source = @import("diagnostics.zig").Diagnostics{};
-    source.configure(true);
-    const bank = @import("runtime_observation.zig").NativeProgramBank{
-        .frame_allocations = 2,
-        .frame_requested_allocation_bytes = 64,
-        .frame_reuse_accesses = 3,
-        .owned_ledger = null,
-    };
-    source.publish(.{ .runtime = .{ .authored_native_program_bank = bank } });
-    const unavailable = source.snapshot().?.report.?;
-    try std.testing.expect(unavailable.program_constants == null and unavailable.program_activations == null);
-    try std.testing.expect(unavailable.program_workspace == null and unavailable.program_host_workspace == null);
-    try std.testing.expectEqualStrings("unavailable", unavailable.program_storage_scope);
-    try std.testing.expectEqual(@as(u64, 64), unavailable.program_storage_requested_allocation_bytes.?);
-    source.publish(.{ .runtime = .{ .authored_native_program_bank = bank }, .execution = .{ .physical_storage_allocations = 7, .physical_storage_bytes = 128, .physical_storage_reuses = 9 } });
-    const simultaneous = source.snapshot().?.report.?;
-    try std.testing.expectEqual(@as(u64, 7), simultaneous.program_storage_allocations.?);
-    try std.testing.expectEqual(@as(u64, 128), simultaneous.program_storage_requested_allocation_bytes.?);
-    try std.testing.expectEqual(@as(u64, 9), simultaneous.program_storage_reuse_hits.?);
-    try std.testing.expectEqualDeep(bank, simultaneous.authored_native_program_bank.?);
-    const interval = (runtime.Snapshot{ .authored_native_program_bank = bank }).since(.{});
-    try std.testing.expectEqualDeep(bank, interval.authored_native_program_bank.?);
-    source.configure(false);
-    try std.testing.expect(source.snapshot() == null);
-    try std.testing.expectEqualDeep(bank, unavailable.authored_native_program_bank.?);
-}
-
 test "coverage publication preserves absence and corresponding program precedence without inventing quota" {
     const std = @import("std");
     const D = @import("diagnostics.zig");
@@ -563,19 +493,13 @@ test "coverage publication preserves absence and corresponding program precedenc
     const unavailable = diagnostics.snapshot().?.report.?;
     try std.testing.expect(unavailable.payload_admission_coverage == null);
     try std.testing.expect(unavailable.metal_region_policy == null);
-    const bank = @import("runtime_observation.zig").NativeProgramBank{ .prepared_payload_coverage = .{ .complete = .{ .epoch = 19 } }, .frame_allocations = 0, .frame_requested_allocation_bytes = 0, .frame_reuse_accesses = 0, .owned_ledger = null };
-    diagnostics.publish(.{ .execution = .{ .prepared_payload_coverage = .{ .compatibility = .alias } }, .runtime = .{ .authored_native_program_bank = bank } });
+    diagnostics.publish(.{ .execution = .{ .prepared_payload_coverage = .{ .compatibility = .alias } } });
     const program = diagnostics.snapshot().?.report.?;
     try std.testing.expectEqual(.corresponding_program_last_finished_frame_prepared_metadata, program.payload_admission_coverage.?.scope);
     try std.testing.expectEqual(@import("owned_coverage.zig").Reason.alias, program.payload_admission_coverage.?.value.compatibility);
-    diagnostics.publish(.{ .execution = .{}, .runtime = .{ .authored_native_program_bank = bank } });
+    diagnostics.publish(.{ .execution = .{} });
     try std.testing.expect(diagnostics.snapshot().?.report.?.payload_admission_coverage == null);
-    diagnostics.publish(.{ .runtime = .{ .authored_native_program_bank = bank } });
-    const native = diagnostics.snapshot().?.report.?;
     diagnostics.configure(false);
-    try std.testing.expectEqual(.latest_entered_native_call_prepared_metadata, native.payload_admission_coverage.?.scope);
-    try std.testing.expectEqual(@as(u64, 19), native.payload_admission_coverage.?.value.complete.epoch);
-    try std.testing.expectEqual(@import("owned_coverage.zig").Reason.alias, program.payload_admission_coverage.?.value.compatibility);
 }
 
 test "program transfers retain audited device copy counts and distinguish unavailable samples" {

@@ -1975,6 +1975,8 @@ fn exerciseMetadataAdminListener(reject_supervisor: bool) !void {
     }
     try server.start();
 
+    var stage: []const u8 = "metadata bootstrap";
+    errdefer std.debug.print("metadata admin listener test failed during {s}\n", .{stage});
     _ = try server.svc.ensureMetadataReplica(.{
         .group_id = 1990,
         .replica_id = 1,
@@ -1986,19 +1988,32 @@ fn exerciseMetadataAdminListener(reject_supervisor: bool) !void {
         if (try server.svc.metadataIncarnation() != null) break;
         try server.runRound();
     } else return error.MetadataIncarnationUnavailable;
+
+    // The incarnation alone does not pin the decoder floor. Maintenance
+    // can activate a higher floor between session admission and Raft append.
+    // Await this voter's durable activation before exercising the journal.
+    stage = "decoder activation";
+    const setup: api_operation.RequestContext = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 30 * std.time.ns_per_s };
+    try service.ensureDurableDecoderActivation(server.svc, setup, @import("topology_protocol.zig").current_version);
+    stage = "session creation";
     const api = server.owned_public_http_server.?;
     const durable_session = try api.txn_sessions.begin(std.heap.page_allocator, .{}, public_cfg.session_router.?.localNodeId());
     var persisted = (try api.txn_sessions.durable.?.load(durable_session.txn_id)).?;
     persisted.deinit(std.heap.page_allocator);
     // Retire the fixture record after proving the default store is durable.
+    stage = "session retirement";
     const guard = try api.txn_sessions.mutation(std.heap.page_allocator, durable_session.txn_id, public_cfg.session_router.?.localNodeId());
     try std.testing.expect(try api.txn_sessions.retireBeforeExecution(std.heap.page_allocator, guard, durable_session.version, false));
 
-    try server.svc.upsertTable(.{ .table_id = 77, .requires_statement_timeline = true, .name = "docs" });
+    stage = "table publication";
+    const table_receipt = try service.proposeCatalogWithContext(server.svc, setup, .{ .upsert_table = .{
+        .table_id = 77,
+        .requires_statement_timeline = true,
+        .name = "docs",
+    } });
+    try server.svc.waitForTransitionAppliedWithContext(table_receipt, setup);
 
-    var rounds: usize = 0;
-    while (rounds < 8) : (rounds += 1) try server.runRound();
-
+    stage = "admin HTTP";
     const admin_base_uri = try server.adminBaseUri(std.heap.page_allocator);
     defer std.heap.page_allocator.free(admin_base_uri);
 
@@ -2130,6 +2145,7 @@ fn exerciseMetadataAdminListener(reject_supervisor: bool) !void {
     try std.testing.expectEqual(@as(u16, 401), forged_scope.status);
     var scope_client = metadata_http_client.MetadataHttpClient.init(std.heap.page_allocator, executor.executor());
     _ = scope_client.withInternalServiceAuth("metadata-service-secret-0123456789abcdef", "metadata-node");
+    stage = "source scope";
     try @import("source_scope_http_native_test.zig").verify(std.heap.page_allocator, server.svc, &scope_client, admin_base_uri);
 }
 

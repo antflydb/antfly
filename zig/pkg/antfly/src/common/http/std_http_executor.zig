@@ -45,6 +45,7 @@ pub const StdHttpExecutorConfig = struct {
     /// cancellation path and is required for long-lived HA replication loops.
     resolve_before_connect: bool = false,
     tls_key_exchange: httpx.tls.KeyExchangePolicy = .hybrid_on_tls,
+    https_profile: @FieldType(httpx.ClientConfig, "https_profile") = .inherit,
     /// An absolute PEM path replaces the platform trust roots for this transport.
     tls_ca_file: ?[]const u8 = null,
     /// Retain a successfully connected DNS result across requests. Keep this
@@ -241,13 +242,15 @@ pub const StdHttpExecutor = struct {
         if (effective_req.cancellation) |cancellation| {
             if (cancellation.isCancelled()) return error.Cancelled;
         }
+        // The foreign callback serializes errors before the outer RequestExecutor
+        // can see them. Normalize peer I/O here, as in IoHttpExecutor.
         if (effective_req.timeout_ms != null or effective_req.cancellation != null)
-            return try self.executeWithControl(alloc, effective_req);
+            return self.executeWithControl(alloc, effective_req) catch |err| return common.canonicalTransportError(err);
         const io = self.io_impl.io();
         const mutex = self.pooledClient(effective_req.uri);
         if (mutex) |m| try m.lock(io);
         defer if (mutex) |m| m.unlock(io);
-        return try self.executeTransport(alloc, effective_req);
+        return self.executeTransport(alloc, effective_req) catch |err| return common.canonicalTransportError(err);
     }
 
     fn executeStream(
@@ -272,9 +275,9 @@ pub const StdHttpExecutor = struct {
             // The httpx transport owns an interruptible request task and can
             // therefore stream while honoring a deadline/cancellation source.
             // std.http's direct reader has no equivalent lifetime control.
-            try self.executeResolvedStream(alloc, effective_req, writer);
+            self.executeResolvedStream(alloc, effective_req, writer) catch |err| return common.canonicalTransportError(err);
         } else {
-            try self.executeDirectStream(alloc, effective_req, writer);
+            self.executeDirectStream(alloc, effective_req, writer) catch |err| return common.canonicalTransportError(err);
         }
         return true;
     }
@@ -324,8 +327,10 @@ pub const StdHttpExecutor = struct {
         var adapter = Adapter{ .alloc = alloc, .downstream = downstream };
         var options = wire.requestOptions(req, header_pairs);
         options.max_response_size = if (req.max_response_bytes != null) req.responseLimit(self.cfg.max_response_bytes) else null;
+        try wire.checkOwnerCancellation(req);
         var response = try client.requestToWriter(wire.requestMethod(req.method), req.uri, options, &adapter, null, null);
         defer response.deinit();
+        try wire.checkOwnerCancellation(req);
         try downstream.flush();
     }
 
@@ -475,6 +480,7 @@ pub const StdHttpExecutor = struct {
             .keep_alive = cfg.keep_alive and cfg.reuse_resolved_connections,
             .cache_resolved_addresses = cfg.cache_resolved_addresses,
             .tls_key_exchange = cfg.tls_key_exchange,
+            .https_profile = cfg.https_profile,
             .tls_ca_file = cfg.tls_ca_file,
         };
     }
@@ -517,6 +523,9 @@ pub const StdHttpExecutor = struct {
             })
         else
             null;
+        // The buffered transport runs in a child task. The owner already
+        // polls during the wait and arbitrates completion after joining it.
+        if (self.cfg.usesHttpx(req.uri)) try wire.checkOwnerCancellation(req);
         const mutex = self.pooledClient(req.uri);
         if (mutex) |m| {
             while (!m.tryLock()) {
@@ -917,11 +926,13 @@ fn shouldForwardRequestHeader(headers: []const common.RequestHeader, name: []con
 
 test "std http executor retains socket write failures and uncertain delivery" {
     const Inject = struct {
+        var disconnected: bool = false;
         var writes: std.atomic.Value(usize) = .init(0);
         var upstream: @FieldType(std.Io.VTable, "operate") = undefined;
         fn operate(context: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
             if (operation == .net_write) {
                 _ = writes.fetchAdd(1, .monotonic);
+                if (disconnected) return .{ .net_write = error.SocketUnconnected };
                 return .{ .net_write = error.ConnectionResetByPeer };
             }
             return upstream(context, operation);
@@ -939,12 +950,27 @@ test "std http executor retains socket write failures and uncertain delivery" {
         executor.io_vtable.operate = Inject.operate;
         Inject.writes.store(0, .monotonic);
         var delivery: common.RequestDeliveryTracker = .{};
-        try std.testing.expectError(error.ConnectionResetByPeer, executor.executor().execute(std.testing.allocator, .{
+        Inject.disconnected = method == .POST;
+        const request: common.HttpRequest = .{
             .method = method,
             .uri = uri,
             .body = if (method == .POST) "body" else "",
             .delivery_tracker = &delivery,
-        }));
+        };
+        const iface = executor.executor();
+        if (method == .POST) {
+            // Force the ABI round trip. The outer executor cannot recover a
+            // platform-specific error once it has been serialized as unknown.
+            const Bridge = @import("antfly_runtime_abi").callback_abi.Boundary(common.RequestExecutor.VTable);
+            try std.testing.expectError(error.ConnectionResetByPeer, Bridge.callRemote(
+                "execute",
+                iface.boundary_dispatch,
+                iface.vtable.execute,
+                .{ iface.ptr, std.testing.allocator, request },
+            ));
+        } else {
+            try std.testing.expectError(error.ConnectionResetByPeer, iface.execute(std.testing.allocator, request));
+        }
         try std.testing.expectEqual(@as(usize, 1), Inject.writes.load(.monotonic));
         try std.testing.expectEqual(@as(usize, 0), executor.client.connection_pool.free_len);
         try std.testing.expectEqual(common.RequestDeliveryTracker.State.may_have_been_sent, delivery.load());

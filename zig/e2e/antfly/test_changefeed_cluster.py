@@ -82,13 +82,23 @@ def test_changefeed_reader_preserves_explicit_service_identity(
         assert reader.prepare_request(service).headers[header] == "explicit-service"
 
 
-def _restart_data_voters(cluster):
+def _restart_data_voters(cluster, *, elect_without=None):
+    previous = catalog = None
+    if elect_without is not None and cluster.data_backend == "raft":
+        report = cluster.wait_for_group_leader(elect_without)
+        previous = cluster.data_node_ids.index(int(report["leader_store_id"]))
+        catalog = cluster.wait_for_metadata_work_owner()
     for process in cluster.data_procs:
         process.kill()
     for process in cluster.data_procs:
         process.wait(timeout=10)
     for index in range(len(cluster.data_procs)):
-        cluster.restart_crashed_node(metadata=False, index=index)
+        if index != previous:
+            cluster.restart_crashed_node(metadata=False, index=index)
+    if previous is not None:
+        # Force the merge's original signer to return as a follower.
+        cluster.wait_for_group_leader(elect_without, catalog=catalog, excluded=previous)
+        cluster.restart_crashed_node(metadata=False, index=previous)
 
 
 @backups._replication_backends()
@@ -653,6 +663,130 @@ def test_changefeed_pressure_reconciles_with_strong_reads_only():
     with pytest.raises(AssertionError, match="Wrong marker"):
         _reconcile_pressure_write(client, tables, 16, "unknown", str)
     assert client.get.call_count == 1
+    found.json.return_value = {"ordinal": False}
+    client.get.side_effect = [found]
+    with pytest.raises(AssertionError, match="Wrong marker"):
+        _reconcile_pressure_write(client, tables, 0, "unknown", str)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["observed", "absent", "disconnect", "mixed", "redirect", "throttle", "late"],
+)
+def test_changefeed_pressure_routes_only_fresh_raft_writes(monkeypatch, outcome):
+    apis = ("http://a", "http://b", "http://c")
+    client = Mock(spec_set=["get", "post", "request"])
+    now = 0.0
+    budgets = []
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", advance)
+
+    def owner(remaining):
+        budgets.append(remaining)
+        advance(remaining if outcome == "late" and len(budgets) == 15 else 0.25)
+        return (len(budgets) - 1) % len(apis)
+
+    def reply(status, value):
+        response = requests.Response()
+        response.status_code = status
+        response._content = (
+            value.encode() if isinstance(value, str) else json.dumps(value).encode()
+        )
+        return response
+
+    client.request.side_effect = [
+        reply(201, {"id": "feed", "cursor": "cursor"}),
+        reply(409, {"error": "changefeed_resynchronization_required"}),
+    ]
+    refusal = {
+        "code": "transaction_precommit_read_unavailable",
+        "retryable": True,
+        "retry_after_ms": 1250,
+    }
+    uncertain = reply(409, "write outcome unknown")
+    if outcome == "disconnect":
+        uncertain = requests.ReadTimeout()
+    if outcome == "mixed":
+        uncertain = reply(503, refusal | {"mutation_outcome": "unknown"})
+    if outcome == "redirect":
+        uncertain = reply(307, "different leader")
+    backpressure = {"code": "table_backpressured", "retryable": True}
+    if outcome == "throttle":
+        backpressure["mutation_outcome"] = "unknown"
+    throttled = reply(429, backpressure)
+    throttled.headers["Retry-After"] = "1"
+    accepted = reply(201, {"status": "committed"})
+    client.post.side_effect = (
+        [accepted] * 13
+        + [reply(503, refusal), uncertain]
+        + [accepted] * 8
+        + [throttled]
+        + [accepted] * 7
+    )
+    missing = reply(404, {})
+    client.get.side_effect = [missing, missing, reply(200, {"ordinal": 13})] + [
+        reply(200, {"ordinal": i}) for i in range(29)
+    ]
+    if outcome == "absent":
+        client.get.side_effect = None
+        client.get.return_value = missing
+
+    def run():
+        _exercise_changefeed_pressure(
+            client,
+            apis[0],
+            "docs",
+            str,
+            read_state=lambda _: {"phase": "reset_required", "reset_reason": "quota"},
+            cold_restart=lambda: apis,
+            observation_apis=apis[1:],
+            raft_writer=owner,
+        )
+
+    if outcome == "late":
+        with pytest.raises(AssertionError, match="Write 13 routing timed out"):
+            run()
+        assert client.post.call_count == 14
+        assert budgets[13:15] == [60, 58.5]
+        return
+    if outcome == "absent":
+        with pytest.raises(pytest.fail.Exception, match="Write 13 remained uncertain"):
+            run()
+        assert len(budgets) == client.post.call_count == 15
+        assert client.get.call_count >= 3
+        assert now == pytest.approx(15 * 0.25 + 1.25 + 30)
+    elif outcome in ("redirect", "throttle"):
+        with pytest.raises(
+            AssertionError, match="HTTP 307|Unrecognized write backpressure"
+        ):
+            run()
+        assert client.post.call_count == (15 if outcome == "redirect" else 24)
+    else:
+        run()
+        assert len(budgets) == client.post.call_count == 31
+        writers = {
+            next(iter(call.kwargs["json"]["inserts"])): call.args[0].removesuffix(
+                "/batch"
+            )
+            for call in client.post.call_args_list
+        }
+        for i, call in enumerate(client.get.call_args_list[3:]):
+            assert call.args[0].endswith(f"/documents/row-{i}")
+            assert not call.args[0].startswith(writers[f"row-{i}"])
+        assert client.get.call_count == 3 + 29
+    assert budgets[13:15] == [60, 58.5]
+    before, after = client.post.call_args_list[13:15]
+    assert before.args[0] == f"{apis[1]}/tables/docs/batch"
+    assert after.args[0] == f"{apis[2]}/tables/docs/batch"
+    assert before.kwargs["json"] == after.kwargs["json"]
+    assert after.kwargs["allow_redirects"] is False
+    assert after.kwargs["timeout"] == 58.25
+    assert after.kwargs["headers"] is None
 
 
 @backups.both_replication_backends
@@ -673,20 +807,39 @@ def test_distributed_changefeed_releases_history_pressure(
         assert topology, cluster.debug_logs()
         (group,) = topology[1]
 
+        def raft_writer(remaining):
+            return cluster.wait_for_group_work_owner(
+                client, table, group, timeout_s=remaining
+            )
+
         def cold_restart():
             cluster.assert_processes_alive()
             _restart_data_voters(cluster)
-            return cluster.data_api_urls[1]
+            return cluster.data_api_urls
+
+        def debug_logs():
+            # Diagnostic reports can explain lag or an election. They do
+            # not establish either acceptance or rejection of this row.
+            try:
+                reports = backups._membership_observation(
+                    cluster.metadata_snapshots(annotate_names=False),
+                    group,
+                    cluster.data_node_ids,
+                )
+            except (AssertionError, ValueError, requests.RequestException) as exc:
+                reports = type(exc).__name__
+            return f"data group {group}: {reports}\n{cluster.debug_logs()}"
 
         _exercise_changefeed_pressure(
             client,
             cluster.data_api_urls[0],
             table,
-            cluster.debug_logs,
+            debug_logs,
             _changefeed_state_reader(cluster.metadata_admin_urls[1]),
             cold_restart=cold_restart,
             write_group=group if cluster.supports_identified_document_batches else None,
             observation_apis=cluster.data_api_urls[1:],
+            raft_writer=raft_writer if cluster.data_backend == "raft" else None,
         )
 
 
@@ -977,9 +1130,11 @@ def test_changefeed_drains_donor_before_online_merge_publishes(
                     for record in snapshot["merge_transitions"]:
                         if int(record["donor_group_id"]) != donor:
                             continue
-                        state = record.get("online")
-                        if state and state["phase"] == "cutover":
-                            return state
+                        assert record.get("online") is None, record
+                        assert int(record["receiver_group_id"]) == receiver
+                        assert record.get("rollback_reason") is None, record
+                        if record["phase"] == "cutover_pending":
+                            return record
                 return None
 
             state = wait_until(cutover, timeout_s=90)
@@ -989,13 +1144,16 @@ def test_changefeed_drains_donor_before_online_merge_publishes(
             assert {
                 event["key"]["value"]: event["after"] for event in page.json()["events"]
             } == pending
-            _restart_data_voters(owner)
+            _restart_data_voters(owner, elect_without=donor)
             replay = _feed_page(reader, feed, cursor)
             assert replay.content == page.content
             assert (
                 replay.headers["Antfly-Changefeed-Cursor"]
                 == page.headers["Antfly-Changefeed-Cursor"]
             )
+            # A replayable response alone is insufficient. The old range must
+            # remain installed after the cold restart until this cursor is acked.
+            assert wait_until(cutover, timeout_s=30), owner.debug_logs()
             cursor = page.headers["Antfly-Changefeed-Cursor"]
             _changefeed_call(reader, "POST", f"{feed}/ack", json={"cursor": cursor})
 
@@ -1005,10 +1163,10 @@ def test_changefeed_drains_donor_before_online_merge_publishes(
                 return owner.fully_replicated_topology(table, shard_count=2)
 
             assert wait_until(drained_cutover, timeout_s=90), owner.debug_logs()
-            return state
 
         table = backups._exercise_online_document_merge(
             cluster,
+            expect_statement=True,
             before_merge=create_feed,
             after_accept=drain_donor,
             request_auth=distributed_feed_principal,

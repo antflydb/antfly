@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const block = @import("block.zig");
 const block_table = @import("block_table.zig");
 const writable = @import("writable_blocks.zig");
@@ -1290,7 +1291,7 @@ test "manager shared KV source and retained prefix writes preserve all layers wi
     try exerciseSharedKvWrites(std.testing.allocator);
 }
 test "manager shared KV COW and retained owners unwind every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseSharedKvWrites, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, exerciseSharedKvWrites, .{});
 }
 
 test "manager shared partial tail allocation failure leaves source and logical derived state unchanged" {
@@ -1369,7 +1370,7 @@ test "manager noncontiguous sequence retirement and reuse require no allocator c
     try exerciseRetiredSequenceMetadata(std.testing.allocator);
 }
 test "manager sequence and recycler publication unwind every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseRetiredSequenceMetadata, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, exerciseRetiredSequenceMetadata, .{});
 }
 
 test "manager cold recycler metadata failure publishes no sequence or ID gap" {

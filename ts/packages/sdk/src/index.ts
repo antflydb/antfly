@@ -58,6 +58,7 @@ export {
   type SourceDiagnostic,
   SQLExecutionError,
   StorageResourceExhaustedError,
+  verifyRestoreProgress,
 } from "./client.js";
 export {
   GRAPH_IDENTIFIER_POLICY_VERSION,
@@ -140,6 +141,9 @@ export type {
   GeneratedDecideRequest,
   GeneratedExtractRequest,
   GenerateRequest,
+  MemoryModuleDiagnostics,
+  MemoryModuleOptions,
+  MemoryModuleSpan,
   GenerateResponse,
   ImageURL,
   ImageURLContentPart,

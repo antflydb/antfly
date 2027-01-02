@@ -41,14 +41,16 @@ pub fn hasRootVector(request: db.SearchRequest) bool {
         request.query == .dense_knn or request.query == .sparse_knn;
 }
 
-fn usesIndex(request: db.SearchRequest, name: []const u8, config: std.json.Value) bool {
+fn usesIndex(request: db.SearchRequest, name: []const u8, config: std.json.Value, ranked_text: bool) bool {
     return switch (indexes.inferIndexType(name, config) orelse return false) {
         .full_text => blk: {
             if (request.hierarchy_children) |children| {
                 if (children.literal_hint) |hint| if (same(name, hint.index)) break :blk true;
             }
             for (request.full_text_queries) |search| if (same(name, search.index_name)) break :blk true;
-            if (!tables_api.queryNeedsPrimaryTextIndex(request) and request.filter_text == null and request.exclusion_text == null and request.doc_filter_bindings.len == 0) break :blk false;
+            // The filter resolver already selected its own text producer.
+            // A named vector or graph lane supplies no additional text read.
+            if (!ranked_text) break :blk false;
             const requested = request.index_name orelse request.primary_text_index_name orelse break :blk true;
             break :blk same(name, requested) or same(name, request.primary_text_index_name orelse requested);
         },
@@ -238,41 +240,72 @@ pub fn deferredMatchFields(a: Allocator, request: db.SearchRequest, entry: db.Na
     return fields.keys();
 }
 
-// Empty denotes a wildcard. Use the same selector when binding the
-// audience and when checking a worker's final projection before fanout.
-fn projectedProducer(loaded: SpecialFields, field: []const u8) ?[]const u8 {
-    // Storage loads the entire synthetic collection before projecting the
-    // combined document. A sibling "*" can therefore widen a named read.
-    // Match document_query's tokenization, including empty path segments.
-    var parts = std.mem.tokenizeScalar(u8, field, '.');
-    const root = parts.next() orelse return null;
-    const generated = same(root, "*") or
-        (loaded.all_artifacts and same(root, "_artifacts")) or
-        (loaded.all_chunks and same(root, "_chunks")) or
-        (loaded.all_embeddings and same(root, "_embeddings"));
-    if (!generated) return null;
-    const name = parts.next() orelse return "";
-    return if (std.mem.indexOfScalar(u8, name, '*') != null) "" else name;
-}
+// Admission, retained owners and cross-table hydration must interpret
+// positive selectors and wildcard siblings identically.
+const projectedProducer = local.storage_db_query_projection.projectedProducer;
+pub const requireProjectionAudience = local.storage_db_query_projection.requireProjectionAudience;
 
-pub fn requireProjectionAudience(fields: []const []const u8, audience: db.RecordedContextAudience) !void {
-    try audience.validate();
-    if (audience.all_artifacts) return;
-    const loaded = generatedSelection(fields);
-    if (!loaded.any()) return;
-    for (fields) |field| {
-        const name = projectedProducer(loaded, field) orelse continue;
-        if (name.len == 0) return error.Forbidden;
-        for (audience.artifacts) |granted| {
-            if (same(granted, name)) break;
-        } else return error.Forbidden;
+pub const GroupedParentProjection = struct {
+    fields: []const []const u8 = &.{},
+    include_all_fields: bool = false,
+};
+
+/// A shard can project the parent before returning a group. Include the
+/// reranker input in that projection without changing the public output.
+/// Null leaves the original mask in place, including on a retained carrier
+/// which plans its own scoring inputs over the entire cover.
+pub fn groupedParentProjection(a: Allocator, request: *const db.SearchRequest) !?GroupedParentProjection {
+    const cfg = request.reranker orelse return null;
+    if (!request.hierarchy_grouped_matches or request.include_all_fields or request.usesRetainedQueryCarrier()) return null;
+    // Templates can use any field. An exclusion mask starts from the full
+    // document and adding a positive selector would change its meaning.
+    if (cfg.template.len != 0) return .{ .include_all_fields = true };
+    var present = false;
+    for (request.fields) |field| {
+        if (std.mem.startsWith(u8, field, "-")) return .{ .include_all_fields = true };
+        if (same(field, cfg.field)) present = true;
     }
+    if (present) return null;
+    return .{ .fields = try std.mem.concat(a, []const u8, &.{ request.fields, &.{cfg.field} }) };
 }
 
 const GeneratedProjections = struct {
     roots: *std.StringArrayHashMapUnmanaged(void),
     requested: bool = false,
     wildcard: bool = false,
+
+    // A live document statement reads this value from the same pinned
+    // posting that supplied the hit. Only that producer's lineage is needed.
+    // The owner rechecks the physical index incarnation, producer name and
+    // recorded audience. Other readers can hydrate a whole collection.
+    fn pinnedEmbedding(self: *const @This(), active: bool, request: db.SearchRequest, catalog: std.json.Value) bool {
+        if (!tables_api.liveDocumentStatement(active, request) or self.roots.count() != 1 or
+            !request.include_stored or request.include_all_fields or request.dense_queries.len != 1 or
+            request.highlight != null or request.aggregations_json.len != 0 or
+            request.hierarchy_grouped_matches or request.hierarchy_include_source or request.hierarchy_include_unit or
+            request.hierarchy_source_fields.len != 0 or request.hierarchy_match_fields.len != 0 or
+            request.hierarchy_unit_fields.len != 0) return false;
+        const direct = local.storage_db_query_control_contract.directSingleVectorRequest(request) orelse return false;
+        const name = direct.index_name orelse return false;
+        const config = catalog.object.get(name) orelse return false;
+        if (config != .object or indexes.inferIndexType(name, config) != .embeddings or
+            local.api_coverage_policy.incarnation(config) == null) return false;
+        if (config.object.get("sparse")) |sparse| if (sparse != .bool or sparse.bool) return false;
+        const sources = config.object.get("sources") orelse return false;
+        if (sources != .array or sources.array.items.len != 1 or sources.array.items[0] != .object) return false;
+        const producer = sources.array.items[0].object.get("artifact") orelse return false;
+        if (producer != .string or !same(producer.string, self.roots.keys()[0])) return false;
+
+        const special = generatedSelection(request.fields);
+        if (!special.all_embeddings or special.all_artifacts or special.all_chunks) return false;
+        for (request.fields) |field| {
+            const selected = projectedProducer(special, field) orelse continue;
+            const prefix = "_embeddings.";
+            if (!std.mem.startsWith(u8, field, prefix) or field.len != prefix.len + selected.len or
+                !same(selected, producer.string)) return false;
+        }
+        return true;
+    }
 
     fn collect(self: *@This(), a: Allocator, fields: []const []const u8) !void {
         // Retain explicit names for historical audience checks even when
@@ -285,19 +318,35 @@ const GeneratedProjections = struct {
             if (name.len == 0) self.wildcard = true else try self.roots.put(a, name, {});
         }
     }
+
+    fn collectStored(self: *@This(), a: Allocator, request: *const db.SearchRequest, fields: []const []const u8, include_all: bool) !void {
+        try self.collect(a, fields);
+        if (!self.requested or include_all or !request.include_stored or !request.defer_stored_projection) return;
+        if (request.hierarchy_children == null and !request.hierarchy_omit_implicit_source_ancestor_document and
+            !request.hierarchy_grouped_matches and request.hierarchy_group_level != .unit) return;
+        // Group and member workers preserve array positions for the final
+        // projection. A wildcard like "*.old.1" can become "*" in transit.
+        var deferred = try local.storage_hierarchy_navigation.DeferredFields.init(a, fields, false, true);
+        defer deferred.deinit(a);
+        if (deferred.fields.ptr != fields.ptr) try self.collect(a, deferred.fields);
+    }
 };
 
 fn collectGeneratedDocuments(a: Allocator, roots: *std.StringArrayHashMapUnmanaged(void), request: db.SearchRequest) !GeneratedProjections {
     var projections: GeneratedProjections = .{ .roots = roots };
-    try projections.collect(a, request.fields);
+    try projections.collectStored(a, &request, request.fields, request.include_all_fields);
     // Highlights can read unprojected documents independently of hit fields.
     if (request.highlight) |highlight| try projections.collect(a, highlight.fields);
-    // A grouped reranker can fall back from the best chunk to the parent.
-    // Include its input before groupedRerankerReadRequest widens the shard
-    // projection. Custom templates replace the field selector and only see
-    // generated values selected through the other explicit projections.
     if (request.reranker) |cfg| {
         if (cfg.template.len == 0) try projections.collect(a, &.{cfg.field});
+        // A wildcard can select siblings only once the hidden field causes
+        // the worker to load a synthetic collection. Authorize that combined
+        // mask, including historical producers no longer in the catalog.
+        if (projections.requested) {
+            if (try groupedParentProjection(a, &request)) |parent| {
+                try projections.collectStored(a, &request, parent.fields, parent.include_all_fields);
+            }
+        }
     }
     try projections.collect(a, request.hierarchy_source_fields);
     try projections.collect(a, request.hierarchy_match_fields);
@@ -378,14 +427,19 @@ const IndexInputs = struct {
 /// request's active text index and resolved physical alias names are used
 /// instead of interpreting public index selectors a second time.
 pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchRequest) !Selection {
+    // A private producer or legacy reader has no catalog proof of an
+    // active timeline. Keep every possible default text input.
+    return selectForStatementAlloc(a, indexes_json, request, false);
+}
+
+pub fn selectForStatementAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchRequest, active: bool) !Selection {
     var roots: std.StringArrayHashMapUnmanaged(void) = .empty;
     var scans_all_children = false;
-    if (request.hierarchy_children) |children| {
-        // Scoped member and unit scans both name the physical producer
-        // after alias resolution. Retain its audience even after removal.
-        if (children.artifact_name orelse children.unit_artifact_name) |name| {
+    if (try local.api_table_read_source.HierarchyInputs.select(request)) |inputs| {
+        if (inputs.primary) |name| {
             try roots.put(a, name, {});
         } else scans_all_children = true;
+        if (inputs.companion) |name| try roots.put(a, name, {});
     }
     const generated = try collectGeneratedDocuments(a, &roots, request);
     const all_artifacts = scans_all_children or generated.wildcard;
@@ -393,12 +447,21 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
     const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, indexes_json, .{});
     if (catalog != .object) return error.InvalidTableIndexMetadata;
     var membership: FilterIndexes = .empty;
-    try collectFilterTextIndex(a, &membership, request, catalog);
+    // A reachable primary page resolves its membership on the captured graph
+    // and primary rows. Neither the empty reservation nor the resolved IDs
+    // use a default text index. A graph-only identity stamp also has no text
+    // ranking, though a real node filter can still require a text producer.
+    const primary_graph = tables_api.liveDocumentStatement(active, request) and
+        try tables_api.primaryReachablePage(a, request);
+    if (!primary_graph) try collectFilterTextIndex(a, &membership, request, catalog);
+    const control = local.storage_db_query_control_contract;
+    const ranked_text = request.hierarchy_children == null and !primary_graph and !(active and tables_api.graphIdentityOnly(request)) and
+        control.readsRankedRootText(control.directSingleVectorRequest(request) orelse request);
     try collectMembershipIndexes(a, &membership, request.filter_query_json);
     try collectMembershipIndexes(a, &membership, request.exclusion_query_json);
     for (request.doc_filter_bindings) |binding| try collectMembershipIndexes(a, &membership, binding.filter_query_json);
     for (request.list_filters) |entry| try collectMembershipIndexes(a, &membership, entry.filter_query_json);
-    if (scans_all_children or generated.requested) {
+    if (all_artifacts or (generated.requested and !generated.pinnedEmbedding(active, request, catalog))) {
         const declarations = try indexes.collectArtifactEnrichmentsFromTableIndexesJson(a, indexes_json);
         for (declarations) |config| try roots.put(a, config.name, {});
     }
@@ -407,7 +470,7 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
     while (configs.next()) |entry| {
         const name = entry.key_ptr.*;
         const config = entry.value_ptr.*;
-        if (!membership.contains(name) and !usesIndex(request, name, config)) continue;
+        if (!membership.contains(name) and !usesIndex(request, name, config, ranked_text)) continue;
         try selected_inputs.collect(a, name, config);
     }
     if (!all_artifacts and roots.count() == 0) return .{};
@@ -421,7 +484,7 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
     while (configs.next()) |entry| {
         const name = entry.key_ptr.*;
         const config = entry.value_ptr.*;
-        if (!membership.contains(name) and !usesIndex(request, name, config)) continue;
+        if (!membership.contains(name) and !usesIndex(request, name, config, ranked_text)) continue;
         const incarnation = local.api_coverage_policy.incarnation(config) orelse continue;
         for (request.index_alias_fences) |existing| {
             if (!same(existing.name, name)) continue;
@@ -972,6 +1035,26 @@ test "auth row filter search scopes pin implicit text producers for vector lists
     explicit.primary_text_index_name = "";
     explicit.index_name = "chosen";
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"fallback"}), (try selectAlloc(a, multiple, explicit)).roots);
+    // The filter selected the default. A vector sentinel must not acquire
+    // the unrelated named producer. An actual root text read needs both.
+    const bound =
+        \\{"full_text_index_v0":{"type":"full_text","artifact_name":"fallback","_index_incarnation":3},"chosen":{"type":"full_text","artifact_name":"preferred","_index_incarnation":5}}
+    ;
+    var normalized = explicit;
+    normalized.dense = explicit.query.dense_knn;
+    normalized.query = .{ .match_all = {} };
+    for ([_]db.SearchRequest{ explicit, normalized }) |shape| {
+        const scoped = try selectAlloc(a, bound, shape);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"fallback"}), scoped.roots);
+        try std.testing.expectEqualDeep(@as([]const db.IndexAliasFence, &.{.{ .name = "full_text_index_v0", .incarnation = 3 }}), scoped.index_fences);
+    }
+    normalized.full_text = .{ .match = .{ .field = "body", .text = "rank" } };
+    const both = try selectAlloc(a, bound, normalized);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "fallback", "preferred" }), both.roots);
+    try std.testing.expectEqualDeep(@as([]const db.IndexAliasFence, &.{
+        .{ .name = "full_text_index_v0", .incarnation = 3 },
+        .{ .name = "chosen", .incarnation = 5 },
+    }), both.index_fences);
     const no_default =
         \\{"alternative":{"type":"full_text","artifact_name":"other"},"chosen":{"type":"full_text","artifact_name":"preferred"}}
     ;
@@ -1055,6 +1138,71 @@ test "auth row filter search scopes follow generated fields on grouped matches, 
     try std.testing.expectEqual(0, ordinary.roots.len);
 }
 
+test "auth row filter search scopes isolate only a pinned named document embedding" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var declaration = try ctx.parsePublicJson(a,
+        \\{"peer":{"document":{"table":"inputs","key_from":"/source"},"fields":["body"]}}
+    , "");
+    defer declaration.deinit();
+    @constCast(&declaration.sources[0]).table_id = "srv:20";
+    const stored = try declaration.canonicalJsonAlloc(a);
+    const catalog = try std.fmt.allocPrint(a,
+        \\{{"public_vectors":{{"type":"embeddings","_index_incarnation":7,"sources":[{{"artifact":"public_dense"}}]}},
+        \\"semantic":{{"type":"embeddings","_index_incarnation":8,"sources":[{{"artifact":"dense"}}]}},
+        \\"enrichments":[{{"name":"public_dense","kind":"asset","field":"body"}},
+        \\{{"name":"dense","kind":"asset","field":"body","source_artifact_name":"brief"}},
+        \\{{"name":"brief","kind":"asset","field":"body","context_sources_json":{f}}}]}}
+    , .{std.json.fmt(stored, .{})});
+    const table: context_host.TableInfo = .{ .table_id = 10, .name = "docs", .indexes_json = catalog };
+    const peer: context_host.TableInfo = .{ .table_id = 20, .name = "inputs", .indexes_json = "{}" };
+    var parsed = try local.api_query_contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"embeddings":{"public_vectors":[1.0,0.0,0.0]},"indexes":["public_vectors"],"fields":["body","_embeddings.public_dense"],"limit":5}
+    );
+    defer parsed.deinit(a);
+    const selected = try selectForStatementAlloc(a, catalog, parsed.req, true);
+    try t.expect(!selected.all_artifacts);
+    try t.expectEqualDeep(@as([]const db.IndexAliasFence, &.{.{ .name = "public_vectors", .incarnation = 7 }}), selected.index_fences);
+    const scope = try producerScopeAlloc(a, &.{ table, peer }, table, selected.roots);
+    try t.expectEqualDeep(@as([]const []const u8, &.{"public_dense"}), scope.owner_artifacts);
+    try t.expectEqual(0, scope.source_tables.len);
+    const audience: db.RecordedContextAudience = .{ .artifacts = scope.owner_artifacts, .allowed_source_ids = &.{} };
+    try requireProjectionAudience(parsed.req.fields, audience);
+    try t.expectError(error.Forbidden, requireProjectionAudience(parsed.req.fields, .{ .artifacts = &.{"dense"}, .allowed_source_ids = &.{} }));
+    var stale = parsed.req;
+    stale.index_alias_fences = &.{.{ .name = "public_vectors", .incarnation = 6 }};
+    try t.expectError(error.CatalogGenerationChanged, selectForStatementAlloc(a, catalog, stale, true));
+
+    // Recompute lineage from the catalog even for a cold reader. Selecting
+    // the protected posting still requires the original upstream grant.
+    var private = try local.api_query_contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"embeddings":{"semantic":[1.0,0.0,0.0]},"indexes":["semantic"],"fields":["body","_embeddings.dense"],"limit":5}
+    );
+    defer private.deinit(a);
+    const protected = try selectForStatementAlloc(a, catalog, private.req, true);
+    try t.expectEqualDeep(@as([]const []const u8, &.{"dense"}), protected.roots);
+    try t.expectError(error.ContextSourceTableUnavailable, producerScopeAlloc(a, &.{table}, table, protected.roots));
+    const required = try producerScopeAlloc(a, &.{ table, peer }, table, protected.roots);
+    try t.expectEqualDeep(@as([]const []const u8, &.{ "brief", "dense" }), required.owner_artifacts);
+    try t.expectEqualDeep(@as([]const []const u8, &.{"inputs"}), required.source_tables);
+    for ([_][]const []const u8{
+        &.{"_embeddings.dense"},
+        &.{ "_embeddings.public_dense", "_embeddings.dense" },
+        &.{ "_embeddings.public_dense", "*" },
+        &.{"_embeddings.*"},
+    }) |fields| {
+        var widened = parsed.req;
+        widened.fields = fields;
+        try t.expectError(error.Forbidden, requireProjectionAudience(fields, audience));
+        const expanded = try selectForStatementAlloc(a, catalog, widened, true);
+        try t.expectError(error.ContextSourceTableUnavailable, producerScopeAlloc(a, &.{table}, table, expanded.roots));
+    }
+    const legacy = try selectAlloc(a, catalog, parsed.req);
+    try t.expectError(error.ContextSourceTableUnavailable, producerScopeAlloc(a, &.{table}, table, legacy.roots));
+}
+
 test "auth row filter search scopes cover snippets and retained named projections" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1122,6 +1270,61 @@ test "auth row filter search scopes include hidden reranker inputs and grouped p
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"excerpt"}), explicit.roots);
 }
 
+test "auth row filter search scopes bind the combined grouped reranker projection" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ranked = try local.api_query_contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_search":{"match":"example","field":"body"},"fields":["body"],"reranker":{"provider":"antfly","field":"_artifacts.brief.statement"}}
+    );
+    defer ranked.deinit(a);
+    const named: db.RecordedContextAudience = .{ .artifacts = &.{"brief"}, .allowed_source_ids = &.{} };
+    const id: [64]u8 = @splat('a');
+    for ([_][]const u8{ "_artifacts.brief.statement", "_embeddings.brief", "_chunks.brief.text" }) |field| {
+        var request = ranked.req;
+        request.reranker.?.field = field;
+        request.fields = &.{"*"};
+        const ordinary = try selectAlloc(a, "{}", request);
+        try t.expect(!ordinary.all_artifacts);
+        try t.expectEqualDeep(named.artifacts, ordinary.roots);
+
+        request.hierarchy_grouped_matches = true;
+        const parent = (try groupedParentProjection(a, &request)).?;
+        try t.expectEqualDeep(@as([]const []const u8, &.{ "*", field }), parent.fields);
+        try t.expectError(error.Forbidden, requireProjectionAudience(parent.fields, named));
+        try t.expect((try selectAlloc(a, "{}", request)).all_artifacts);
+
+        // With no current declarations the wildcard's named sibling still
+        // requires historical evidence. Keep unrelated siblings out of scope.
+        request.fields = &.{"*.historical.text"};
+        const siblings = try selectAlloc(a, "{}", request);
+        try t.expect(!siblings.all_artifacts);
+        try t.expectEqualDeep(@as([]const []const u8, &.{ "brief", "historical" }), siblings.roots);
+        try requireProjectionAudience((try groupedParentProjection(a, &request)).?.fields, .{ .artifacts = siblings.roots, .allowed_source_ids = &.{} });
+
+        request.hierarchy_omit_implicit_source_ancestor_document = true;
+        request.fields = &.{"*.historical.1"};
+        try t.expect((try selectAlloc(a, "{}", request)).all_artifacts);
+        request.fields = &.{"chapters.1.title"};
+        const positional = try selectAlloc(a, "{}", request);
+        try t.expect(!positional.all_artifacts);
+        try t.expectEqualDeep(named.artifacts, positional.roots);
+
+        request.fields = &.{"*"};
+        request.native_query_cut = .{
+            .id = &id,
+            .table_id = 7,
+            .expires_ms = 1000,
+            .cover = &.{.{ .group_id = 10, .namespace = .{ .table_id = 7, .shard_id = 10, .range_id = 11 }, .start_key = "" }},
+        };
+        try t.expect(try groupedParentProjection(a, &request) == null);
+        const retained = try selectAlloc(a, "{}", request);
+        try t.expect(!retained.all_artifacts);
+        try t.expectEqualDeep(named.artifacts, retained.roots);
+    }
+}
+
 test "auth row filter search scopes pin member hint indexes and keep historical producers" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1164,6 +1367,25 @@ test "auth row filter search scopes isolate ordered units by their bound produce
     const all = try selectAlloc(a, catalog, request);
     try std.testing.expect(all.all_artifacts);
     try std.testing.expectEqual(@as(usize, 2), all.roots.len);
+}
+
+test "auth row filter search scopes retain separate visual companion producers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var request: db.SearchRequest = .{
+        .hierarchy_children = .{ .parent_id = "parent", .unit_artifact_name = "pages" },
+        .fields = &.{ "text", "visuals:pictures" },
+    };
+    for ([_][]const u8{ "{}", "" }) |catalog| {
+        const selected = try selectAlloc(a, catalog, request);
+        try std.testing.expect(!selected.all_artifacts);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "pages", "pictures" }), selected.roots);
+    }
+    request.fields = &.{"visuals:pages"};
+    try std.testing.expectError(error.InvalidQueryRequest, selectAlloc(a, "{}", request));
+    request.fields = &.{ "visuals:pictures", "visuals:other" };
+    try std.testing.expectError(error.InvalidQueryRequest, selectAlloc(a, "{}", request));
 }
 
 test "auth row filter wildcard reads cover historical producers without declarations" {

@@ -38,7 +38,12 @@ from conftest import (
     internal_service_headers,
     resolve_binary_path,
 )
-from encrypted_volumes import encrypted_disk, encrypted_image, volume_skip_reason
+from encrypted_volumes import (
+    encrypted_disk,
+    encrypted_image,
+    record_volume_evidence,
+    volume_skip_reason,
+)
 
 _volume_skip = volume_skip_reason()
 
@@ -172,7 +177,8 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
     # Reconcile the two retained formats after the writer and archive
     # credentials are gone. Only the recovery keyring is still available.
     copies = []
-    for name, fmt in (("rewrapped.aflite", "aflite"), ("rekey.afe", "afe")):
+    retained = (("rewrapped.aflite", "aflite"), ("rekey.afe", "afe"))
+    for name, fmt in retained:
         with (tmp_path / name).open("rb") as ciphertext:
             digest = hashlib.file_digest(ciphertext, "sha256").hexdigest()
         copies.append(
@@ -202,6 +208,13 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
                         {
                             "id": "cold",
                             "audit": "retained-backup-keys",
+                            "retained_roots": {
+                                str(tmp_path / name): {
+                                    "kind": fmt,
+                                    "refs": [f"fixture:{name}:1"],
+                                }
+                                for name, fmt in retained
+                            },
                             "inventory": manifest.name,
                             "inventory_sha256": hashlib.sha256(
                                 manifest.read_bytes()
@@ -500,14 +513,44 @@ def _check_restored_terms(binary, target, ring, document_id, previous, changed):
     query.unlink()
 
 
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_BASELINE_BIN"), reason="requires a released Lite writer"
+@pytest.mark.parametrize(
+    "fixture,prefix",
+    [
+        ("pinned_plaintext_writer", "ANTFLY_RELEASED_RAFT"),
+        ("pinned_lake_plaintext_writer", "ANTFLY_RELEASED_LAKE"),
+        ("pinned_lite_plaintext_writer", "ANTFLY_PRE_ENCRYPTION_LITE"),
+    ],
 )
+@pytest.mark.parametrize("fault", ["digest", "version"])
+def test_direct_upgrade_rejects_unqualified_writer(
+    request, tmp_path, monkeypatch, fixture, prefix, fault
+):
+    candidate = tmp_path / "candidate"
+    candidate.write_bytes(b"candidate")
+    released = tmp_path / "released"
+    released.write_bytes(b"released")
+    pin = hashlib.sha256(released.read_bytes()).hexdigest()
+    monkeypatch.setenv("ANTFLY_BIN", str(candidate))
+    monkeypatch.setenv(f"{prefix}_BIN", str(released))
+    monkeypatch.setenv(f"{prefix}_SHA256", pin if fault == "version" else "0" * 64)
+
+    def probe(command, **kwargs):
+        assert fault == "version", "unpinned writer was executed"
+        assert command == [str(released), "--version"]
+        return subprocess.CompletedProcess(command, 0, b"antfly 0.3.11 (zig runtime)\n")
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    error = "pinned SHA-256" if fault == "digest" else r"Antfly v0\.3\.12"
+    with pytest.raises(ValueError, match=error):
+        request.getfixturevalue(fixture)
+
+
 @pytest.mark.e2e_resource("antfly_process")
-def test_released_lite_export_to_pinned_encrypted_file(monkeypatch):
-    writer = resolve_binary_path(os.environ["ANTFLY_BASELINE_BIN"])
+def test_released_lite_export_to_pinned_encrypted_file(
+    request, monkeypatch, pinned_lite_plaintext_writer
+):
+    writer = pinned_lite_plaintext_writer
     reader = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    assert not os.path.samefile(writer, reader)
     with encrypted_disk("released-lite") as (volume, offline):
         monkeypatch.setenv("TMPDIR", str(volume))
         source = volume / "legacy.aflite"
@@ -539,6 +582,8 @@ def test_released_lite_export_to_pinned_encrypted_file(monkeypatch):
         before = hashlib.sha256(target.read_bytes()).digest()
         with offline():
             assert not volume.is_mount()
+        source_pin = hashlib.sha256(retained.read_bytes()).hexdigest()
+        assert source_pin == pin
         # An independently valid export from the same writer is still the
         # wrong generation. Keep the initialized encrypted destination intact.
         rejected = new(
@@ -567,14 +612,26 @@ def test_released_lite_export_to_pinned_encrypted_file(monkeypatch):
 
         read_back(marker)
         _update_restored_lite_document(reader, target, ring, "record", changed)
+        updated_pin = hashlib.sha256(target.read_bytes()).hexdigest()
         with offline():
             assert not volume.is_mount()
+        destination_pin = hashlib.sha256(target.read_bytes()).hexdigest()
+        assert destination_pin == updated_pin
         read_back(changed)
         _check_restored_terms(reader, target, ring, "record", marker, changed)
         for path in destination.rglob("*"):
             if path.is_file():
                 raw = path.read_bytes()
                 assert marker.encode() not in raw and changed.encode() not in raw
+    record_volume_evidence(request, archive_remount=True)
+    request.node.user_properties.append(
+        (
+            "released_lite_remounts",
+            json.dumps(
+                {"source_sha256": source_pin, "destination_sha256": destination_pin}
+            ),
+        )
+    )
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -1409,14 +1466,15 @@ def test_encrypted_lite_deferred_index_build_survives_reopen(tmp_path):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_PRE_ENCRYPTION_LITE_BIN"),
-    reason="requires a Lite build that predates file encryption",
-)
-def test_pre_encryption_lite_writer_preserves_protected_generation(tmp_path):
+def test_pre_encryption_lite_writer_preserves_protected_generation(
+    request, pinned_lite_plaintext_writer
+):
+    mounted = os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1"
+    tmp_path = request.getfixturevalue(
+        "encrypted_owner_workspace" if mounted else "tmp_path"
+    )
     current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    legacy = resolve_binary_path(os.environ["ANTFLY_PRE_ENCRYPTION_LITE_BIN"])
-    assert not os.path.samefile(legacy, current)
+    legacy = pinned_lite_plaintext_writer
     plain = tmp_path / "ordinary.aflite"
     db = tmp_path / "protected.aflite"
     key = keyring(tmp_path / "keyring.json", "writer")
@@ -1445,6 +1503,8 @@ def test_pre_encryption_lite_writer_preserves_protected_generation(tmp_path):
     lite_cli(current, tmp_path, "check", db, key=key)
     recovered = lite_cli(current, tmp_path, "lookup", db, "--key", "row", key=key)
     assert json.loads(recovered.stdout)["_source"]["value"] == "before handoff"
+    if mounted:
+        record_volume_evidence(request)
 
 
 def recovery_server_binary(cli_binary):

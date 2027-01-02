@@ -19,6 +19,16 @@ test {
     _ = @import("runtime_status_refresh_benchmark.zig");
     _ = @import("api/lake_index_reader_lease.zig");
     _ = @import("antfly_local_sources").common_backup_files;
+    _ = @import("antfly_local_sources").common_secret_record;
+    _ = @import("antfly_local_sources").common_directory_key;
+    _ = @import("antfly_local_sources").storage_db_native_backup;
+    _ = @import("antfly_local_sources").common_lake_cache_key;
+    _ = @import("antfly_local_sources").serverless_query_lake_parquet_rowgroup;
+    _ = @import("antfly_local_sources").storage_db_derived_index_generation_manifest;
+    _ = @import("antfly_local_sources").storage_db_derived_index_repair_state;
+    _ = @import("antfly_local_sources").storage_db_db;
+    _ = @import("antfly_local_sources").storage_lsm_backend;
+    _ = @import("antfly_local_sources").storage_encrypted_backup;
     _ = @import("antfly_local_sources").storage_lite_backup_preflight;
     _ = @import("standalone/backup_inspection.zig");
     _ = @import("standalone/data_sync.zig");

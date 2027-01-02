@@ -284,12 +284,223 @@ func TestDiscordPassExpiresWithinLongOperations(t *testing.T) {
 	})
 }
 
+func TestGmailDiscoveryMissingParentNeedsFreshConfirmation(t *testing.T) {
+	for _, scenario := range []string{"removed", "removed label", "still selected", "later page", "grant revoked", "other mailbox", "incomplete", "overlapping pages", "wrong label", "rate limited", "preview", "read denied"} {
+		t.Run(scenario, func(t *testing.T) {
+			const owner = "owner@example.test"
+			const id = "private-parent"
+			failed := false
+			checks, pages := 0, 0
+			c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, Services: []string{"gmail"}, APIBase: "https://fixture.test", Cache: &FileAcquisitionCache{Directory: t.TempDir()}}
+			c.HTTPClient = fixtureClient(t, func(r *http.Request) (int, any) {
+				switch r.URL.Path {
+				case "/profile":
+					account := owner
+					if failed && scenario == "other mailbox" {
+						account = "other@example.test"
+					}
+					return 200, map[string]any{"emailAddress": account, "historyId": "42"}
+				case "/labels/INBOX":
+					if failed && scenario == "wrong label" {
+						return 200, map[string]any{"id": "other"}
+					}
+					return 200, map[string]any{"id": "INBOX"}
+				case "/messages":
+					q := r.URL.Query()
+					if q.Get("q") != "" {
+						if failed {
+							checks++
+						}
+						if failed && scenario == "grant revoked" {
+							return 403, nil
+						}
+						return 200, map[string]any{}
+					}
+					require.Equal(t, []string{"INBOX"}, q["labelIds"])
+					if failed {
+						pages++
+						require.Equal(t, "500", q.Get("maxResults"))
+						if q.Get("pageToken") == "" {
+							return 200, map[string]any{"messages": []map[string]string{{"id": "other"}}, "nextPageToken": "last"}
+						}
+						require.Equal(t, "last", q.Get("pageToken"))
+						switch scenario {
+						case "incomplete":
+							return 200, map[string]any{"nextPageToken": "last"}
+						case "overlapping pages":
+							return 200, map[string]any{"messages": []map[string]string{{"id": "other"}}}
+						case "rate limited":
+							return 429, nil
+						case "later page":
+							return 503, nil
+						case "still selected":
+						default:
+							return 200, map[string]any{}
+						}
+					}
+					return 200, map[string]any{"messages": []map[string]string{{"id": id}}}
+				case "/messages/" + id:
+					failed = true
+					switch scenario {
+					case "removed label":
+						return 200, map[string]any{"id": id, "labelIds": []string{"STARRED"}}
+					case "read denied":
+						return 403, nil
+					}
+					return 404, nil
+				default:
+					t.Fatalf("unexpected route %s", r.URL.Path)
+					return 500, nil
+				}
+			})
+			request := Request{Mode: ImportModeSource, SourceNamespace: "job/id", Preview: scenario == "preview", Config: SourceConfig(`{"resource":"gmail","label_ids":["INBOX"]}`)}
+			inv, err := c.Enumerate(t.Context(), request)
+			require.Error(t, err)
+			require.False(t, inv.Authoritative)
+			require.Empty(t, inv.Objects)
+			if scenario == "removed" || scenario == "removed label" {
+				require.Equal(t, 1, checks)
+				require.Equal(t, 2, pages)
+				var change *SelectionChangeError
+				require.ErrorAs(t, err, &change)
+				require.ErrorIs(t, err, ErrSourceSelectionChanged)
+				required := &ParentChangeError{account: owner, parent: id}
+				require.True(t, change.Confirms(required))
+				key := required.SelectionKey()
+				require.True(t, change.ConfirmsKey(key))
+				require.NotContains(t, key, owner)
+				require.NotContains(t, key, id)
+				require.NotContains(t, err.Error(), id)
+				require.NotContains(t, err.Error(), owner)
+				require.False(t, change.Confirms(nil))
+				require.False(t, change.ConfirmsKey(""))
+				require.False(t, change.ConfirmsKey((&ParentChangeError{account: "other@example.test", parent: id}).SelectionKey()))
+				require.False(t, change.ConfirmsKey((&ParentChangeError{account: owner, parent: "other"}).SelectionKey()))
+				return
+			}
+			require.NotErrorIs(t, err, ErrSourceSelectionChanged)
+			switch scenario {
+			case "preview", "read denied":
+				require.Zero(t, checks)
+				require.Zero(t, pages)
+			case "still selected":
+				require.ErrorAs(t, err, new(*ParentChangeError))
+			case "other mailbox":
+				require.ErrorIs(t, err, ErrInvalidInput)
+			case "rate limited":
+				require.True(t, IsRateLimited(err))
+			case "incomplete", "overlapping pages", "wrong label":
+				require.ErrorIs(t, err, ErrInventoryIncomplete)
+			case "later page", "grant revoked":
+				var failure *ProviderHTTPError
+				require.ErrorAs(t, err, &failure)
+				require.Equal(t, scenario == "later page", failure.Retryable())
+			}
+		})
+	}
+}
+
+func TestGmailDiscoveryRedeliveryConfirmsOriginalParent(t *testing.T) {
+	for _, scenario := range []string{"different removal", "original removed", "different account", "revoked", "incomplete checkpoint"} {
+		t.Run(scenario, func(t *testing.T) {
+			const owner = "owner@example.test"
+			dir := t.TempDir()
+			second, auditing := false, false
+			var extraReads int
+			client := fixtureClient(t, func(r *http.Request) (int, any) {
+				switch r.URL.Path {
+				case "/profile":
+					if second && scenario == "different account" {
+						return 200, map[string]any{"emailAddress": "other@example.test", "historyId": "22"}
+					}
+					return 200, map[string]any{"emailAddress": owner, "historyId": "22"}
+				case "/messages":
+					if r.URL.Query().Get("q") != "" {
+						if second && scenario == "revoked" {
+							return 403, nil
+						}
+						return 200, map[string]any{}
+					}
+					if !auditing {
+						return 200, map[string]any{"messages": []map[string]string{{"id": "earlier"}, {"id": "original"}}}
+					}
+					if !second {
+						return 503, nil
+					}
+					if scenario == "original removed" {
+						return 200, map[string]any{}
+					}
+					return 200, map[string]any{"messages": []map[string]string{{"id": "original"}}}
+				case "/history":
+					return 200, map[string]any{"historyId": "22", "history": []any{map[string]any{"messagesAdded": []any{map[string]any{"message": map[string]string{"id": "original"}}}}}}
+				case "/messages/earlier":
+					extraReads++
+					auditing = true
+					return 404, nil
+				case "/messages/original":
+					if r.URL.Query().Get("format") == "minimal" {
+						if second {
+							// A stale cursor would normally restart a full scan
+							// where another message now disappears first.
+							auditing = false
+							return 404, nil
+						}
+						return 200, map[string]any{"id": "original"}
+					}
+					auditing = true
+					return 404, nil
+				default:
+					t.Fatalf("unexpected route %s", r.URL.Path)
+					return 500, nil
+				}
+			})
+			req := Request{Mode: ImportModeSource, SourceNamespace: "job/mail", Config: SourceConfig(`{"resource":"gmail"}`)}
+			sync := func() error {
+				c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, Services: []string{"gmail"}, APIBase: "https://fixture.test", Cache: &FileAcquisitionCache{Directory: dir}, HTTPClient: client}
+				c.Baseline = &Inventory{Authoritative: true, ProviderState: map[string]string{"config": workspaceSelectionKey(req), "gmail": "10", "account": owner}}
+				inv, err := c.Enumerate(t.Context(), req)
+				require.False(t, inv.Authoritative)
+				require.Empty(t, inv.Objects)
+				return err
+			}
+			var provider *ProviderHTTPError
+			require.ErrorAs(t, sync(), &provider)
+			require.Equal(t, 503, provider.Status)
+			cache := &FileAcquisitionCache{Directory: dir}
+			key := "gmail-pending-parent/v1/" + workspaceSelectionKey(req)
+			raw, ok, loadErr := cache.Load(t.Context(), key)
+			require.NoError(t, loadErr)
+			require.True(t, ok)
+			require.NotContains(t, string(raw), owner)
+			require.NotContains(t, string(raw), "original")
+			if scenario == "incomplete checkpoint" {
+				require.NoError(t, cache.Save(t.Context(), key, []byte(`{}`)))
+			}
+			second = true
+			err := sync()
+			require.Error(t, err)
+			if scenario == "incomplete checkpoint" {
+				require.ErrorIs(t, err, ErrInventoryIncomplete)
+			}
+			if scenario == "original removed" {
+				var change *SelectionChangeError
+				require.ErrorAs(t, err, &change)
+				require.True(t, change.Confirms(&ParentChangeError{account: owner, parent: "original"}))
+				require.False(t, change.Confirms(&ParentChangeError{account: owner, parent: "earlier"}))
+			} else {
+				require.NotErrorIs(t, err, ErrSourceSelectionChanged)
+			}
+			require.Zero(t, extraReads)
+		})
+	}
+}
+
 func TestGmailRetainedSelectionRequiresLiveParent(t *testing.T) {
 	c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, Services: []string{"gmail"}, APIBase: "https://fixture.test", Cache: &FileAcquisitionCache{Directory: t.TempDir()}}
 	request := Request{Mode: ImportModeSource, Config: SourceConfig(`{"resource":"gmail","label_ids":["INBOX"]}`)}
 	inv := Inventory{Objects: []Item{{Metadata: map[string]any{"acquisition": `{"resource":"gmail","container":"alice@example.com","id":"retained","attachment":"part"}`}}}}
 	account := "alice@example.com"
-	repeated, removed := false, false
+	repeated, removed, empty := false, false, false
 	status := 200
 	pages := 0
 	c.HTTPClient = fixtureClient(t, func(r *http.Request) (int, any) {
@@ -297,7 +508,7 @@ func TestGmailRetainedSelectionRequiresLiveParent(t *testing.T) {
 		case "/profile":
 			return 200, map[string]any{"emailAddress": account}
 		case "/labels/INBOX":
-			return 200, map[string]any{}
+			return 200, map[string]any{"id": "INBOX"}
 		case "/messages":
 			q := r.URL.Query()
 			if q.Get("q") != "" {
@@ -305,6 +516,9 @@ func TestGmailRetainedSelectionRequiresLiveParent(t *testing.T) {
 			}
 			require.Equal(t, []string{"INBOX"}, q["labelIds"])
 			pages++
+			if empty {
+				return 200, map[string]any{}
+			}
 			if q.Get("pageToken") == "" {
 				return 200, map[string]any{"messages": []map[string]string{{"id": "new"}}, "nextPageToken": "second"}
 			}
@@ -323,11 +537,15 @@ func TestGmailRetainedSelectionRequiresLiveParent(t *testing.T) {
 	})
 	require.NoError(t, c.AuthorizeInventory(t.Context(), request, inv))
 	removed = true
-	require.ErrorIs(t, c.AuthorizeInventory(t.Context(), request, inv), ErrInvalidInput)
+	err := c.AuthorizeInventory(t.Context(), request, inv)
+	require.ErrorIs(t, err, ErrInvalidInput)
+	require.ErrorIs(t, err, ErrSourceSelectionChanged)
 	removed = false
 	status = 503
 	var provider *ProviderHTTPError
-	require.ErrorAs(t, c.AuthorizeInventory(t.Context(), request, inv), &provider)
+	err = c.AuthorizeInventory(t.Context(), request, inv)
+	require.ErrorAs(t, err, &provider)
+	require.NotErrorIs(t, err, ErrSourceSelectionChanged)
 	require.True(t, provider.Retryable())
 	require.Equal(t, 6, pages)
 
@@ -346,15 +564,32 @@ func TestGmailRetainedSelectionRequiresLiveParent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
-	require.ErrorAs(t, c.AuthorizeInventory(ctx, request, inv), &provider)
+	err = c.AuthorizeInventory(ctx, request, inv)
+	require.ErrorAs(t, err, &provider)
+	require.NotErrorIs(t, err, ErrSourceSelectionChanged)
 	require.True(t, provider.RateLimited())
 	require.False(t, provider.AntflyRetryAfter().Before(start.Add(time.Minute)))
 	status = 200
 	repeated = true
 	require.ErrorIs(t, c.AuthorizeInventory(t.Context(), request, inv), ErrInventoryIncomplete)
 	repeated = false
+	empty = true
+	require.ErrorIs(t, c.AuthorizeInventory(t.Context(), request, inv), ErrSourceSelectionChanged)
+	for _, bad := range []string{
+		`{"resource":"gmail","container":"bob@example.com","id":"retained"}`,
+		`{"resource":"gmail","container":"alice@example.com","id":"bad/id"}`,
+		`malformed`,
+	} {
+		mixed := Inventory{Objects: []Item{inv.Objects[0], {Metadata: map[string]any{"acquisition": bad}}}}
+		err = c.AuthorizeInventory(t.Context(), request, mixed)
+		require.ErrorIs(t, err, ErrInvalidInput)
+		require.NotErrorIs(t, err, ErrSourceSelectionChanged)
+	}
 	account = "bob@example.com"
-	require.ErrorIs(t, c.AuthorizeInventory(t.Context(), request, inv), ErrInvalidInput)
+	err = c.AuthorizeInventory(t.Context(), request, inv)
+	require.ErrorIs(t, err, ErrInvalidInput)
+	require.NotErrorIs(t, err, ErrSourceSelectionChanged)
+	empty = false
 	account = "alice@example.com"
 	require.NoError(t, c.AuthorizeInventory(t.Context(), request, inv))
 }

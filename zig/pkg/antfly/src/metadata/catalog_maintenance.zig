@@ -24,6 +24,8 @@ const platform_time = @import("antfly_platform").time;
 const api_operation = @import("antfly_local_sources").api_operation;
 const Context = api_operation.RequestContext;
 const Token = api_operation.GroupWorkToken;
+const PlacementProgress = @import("quepaxa_initial_placement.zig").Progress;
+const PlacementStep = *const fn (*anyopaque, ?u64, Context) anyerror!PlacementProgress;
 const session = @import("catalog_session.zig");
 const lifecycle = @import("catalog_lifecycle.zig");
 const topology = @import("topology_protocol.zig");
@@ -224,7 +226,7 @@ pub const SqlState = struct {
 /// replication-source and reconciliation rounds. Only one driver may do so.
 pub const PrefixRecovery = struct {
     relations: *const fn (*anyopaque, *bool, Context) anyerror!@import("relation_reconciliation_worker.zig").Progress,
-    placement: *const fn (*anyopaque, ?u64, Context) anyerror!?u64,
+    placement: PlacementStep,
     prepare_source: *const fn (*anyopaque, Token, *u96, Context) anyerror!void,
     activate_decoders: *const fn (*anyopaque, Token, Context) anyerror!void,
     resolver_page: *const fn (*anyopaque, Token, Context) anyerror!bool,
@@ -232,9 +234,25 @@ pub const PrefixRecovery = struct {
 };
 
 pub const ReconciliationState = struct {
+    const placement_limit = 8;
+
     prefer_gc: bool = false,
     next_relation_ns: u64 = 0,
     placement_cursor: ?u64 = null,
+
+    // Keep the assignment and deadline for the entire turn. Each committed
+    // voter set invalidates the old cut, so read a new one before publishing
+    // another group. Ambiguous errors and blocked prerequisites always yield.
+    fn place(self: *ReconciliationState, ptr: *anyopaque, step: PlacementStep, request: Context) !void {
+        for (0..placement_limit) |_| {
+            try request.ensureActive();
+            const previous = self.placement_cursor;
+            self.placement_cursor = null;
+            const progress = try step(ptr, previous, request);
+            self.placement_cursor = progress.cursor();
+            if (progress != .published) return;
+        }
+    }
 
     fn run(self: *ReconciliationState, comptime job: Workflow, ptr: *anyopaque, prefix: PrefixRecovery, request: Context) !void {
         switch (job) {
@@ -254,11 +272,7 @@ pub const ReconciliationState = struct {
                     }
                 }
             },
-            .initial_placement => {
-                const previous = self.placement_cursor;
-                self.placement_cursor = null;
-                self.placement_cursor = try prefix.placement(ptr, previous, request);
-            },
+            .initial_placement => try self.place(ptr, prefix.placement, request),
             else => unreachable,
         }
     }
@@ -672,12 +686,12 @@ test "catalog maintenance bounds reconciliation, yields to placement and clears 
             return .advanced;
         }
 
-        fn placement(raw: *anyopaque, cursor: ?u64, request: Context) !?u64 {
+        fn placement(raw: *anyopaque, cursor: ?u64, request: Context) !PlacementProgress {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.placements_seen += 1;
             self.cut = cursor;
             if (request.metadata_work.?.generation != self.generation) return error.NotLeader;
-            return self.generation;
+            return .{ .idle = self.generation };
         }
 
         fn noSource(_: *anyopaque, _: Token, _: *u96, _: Context) !void {
@@ -721,6 +735,67 @@ test "catalog maintenance bounds reconciliation, yields to placement and clears 
     cycle.run(&fixture, assignment);
     try std.testing.expectEqual(fixture.cancel_at.?, fixture.relations_seen);
     try std.testing.expectEqual(3, fixture.placements_seen);
+}
+
+test "catalog maintenance bounds reconciliation to committed initial placements under one assignment and deadline" {
+    const Fixture = struct {
+        stopping: Stop = .init(false),
+        seen: usize = 0,
+        first_cut: ?u64 = null,
+        deadline: ?u64 = null,
+        next: PlacementProgress = .published,
+        cancel: bool = false,
+        reject: bool = false,
+
+        fn step(raw: *anyopaque, cursor: ?u64, request: Context) !PlacementProgress {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(self.deadline, request.deadline_ns);
+            try std.testing.expectEqual(7, request.metadata_work.?.generation);
+            try std.testing.expectEqual(if (self.seen == 0) self.first_cut else null, cursor);
+            self.seen += 1;
+            if (self.cancel) self.stopping.store(true, .release);
+            if (self.reject) return error.PrefixChanged;
+            return self.next;
+        }
+    };
+    const owner = Token{ .engine = .quepaxa, .group = 2, .node = 5, .generation = 7, .incarnation = @splat(7) };
+    var fixture = Fixture{ .first_cut = 11 };
+    const request = Workflow.initial_placement.context(owner, .fromAtomic(&fixture.stopping));
+    fixture.deadline = request.deadline_ns;
+    var state = ReconciliationState{ .placement_cursor = fixture.first_cut };
+    try state.place(&fixture, Fixture.step, request);
+    try std.testing.expectEqual(ReconciliationState.placement_limit, fixture.seen);
+    try std.testing.expectEqual(null, state.placement_cursor);
+
+    fixture.seen = 0;
+    fixture.first_cut = null;
+    fixture.next = .{ .idle = 28 };
+    try state.place(&fixture, Fixture.step, request);
+    try std.testing.expectEqual(1, fixture.seen);
+    try std.testing.expectEqual(@as(?u64, 28), state.placement_cursor);
+
+    fixture.seen = 0;
+    fixture.first_cut = 28;
+    fixture.next = .deferred;
+    try state.place(&fixture, Fixture.step, request);
+    try std.testing.expectEqual(1, fixture.seen);
+    try std.testing.expectEqual(null, state.placement_cursor);
+
+    fixture.seen = 0;
+    fixture.first_cut = null;
+    fixture.next = .published;
+    fixture.reject = true;
+    try std.testing.expectError(error.PrefixChanged, state.place(&fixture, Fixture.step, request));
+    try std.testing.expectEqual(1, fixture.seen);
+    fixture.seen = 0;
+    fixture.reject = false;
+    var expired = request;
+    expired.deadline_ns = 0;
+    try std.testing.expectError(error.DeadlineExceeded, state.place(&fixture, Fixture.step, expired));
+    try std.testing.expectEqual(0, fixture.seen);
+    fixture.cancel = true;
+    try std.testing.expectError(error.Canceled, state.place(&fixture, Fixture.step, request));
+    try std.testing.expectEqual(1, fixture.seen);
 }
 
 test "catalog maintenance schedules every applicable workflow under its initial assignment" {

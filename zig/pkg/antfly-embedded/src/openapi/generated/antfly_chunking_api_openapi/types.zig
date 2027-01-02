@@ -527,6 +527,8 @@ pub const ChunkOutputResult = struct {
     speaker_spans: ?[]const ChunkSpeakerSpan = null,
     /// Every speaker slot of the diarizer has been used in this source so far; the recording may hold more voices than it can separate.
     speakers_saturated: ?bool = null,
+    /// By the end of this window the diarizer has heard speech of a voice it had no slot left for (more voices than its 8 slots, or than max_speakers); that speech is reported under other labels.
+    speakers_dropped: ?bool = null,
     name: []const u8,
     kind: []const u8,
     required: bool,
@@ -553,6 +555,7 @@ pub const ChunkOutputResult = struct {
         .{ "speaker_model_revision", "speaker_model_revision", true },
         .{ "speaker_spans", "speaker_spans", true },
         .{ "speakers_saturated", "speakers_saturated", true },
+        .{ "speakers_dropped", "speakers_dropped", true },
         .{ "name", "name", false },
         .{ "kind", "kind", false },
         .{ "required", "required", false },
@@ -711,7 +714,7 @@ pub const ChunkTranscriptSpan = struct {
     }
 };
 
-/// Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels and speakers_saturated=true.
+/// Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels, speakers_saturated=true and, once a voice without a slot is heard, speakers_dropped=true.
 pub const DiarizationConfig = struct {
     /// Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization. For kind=diarize outputs the target model selects the diarizer.
     model: ?[]const u8 = null,
@@ -719,12 +722,15 @@ pub const DiarizationConfig = struct {
     model_identity: ?[]const u8 = null,
     /// Upper bound on distinct speakers. Defaults to the model's limit (8). Speech of further voices is attributed to the existing speakers.
     max_speakers: ?i64 = null,
+    /// Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only.
+    min_silence_ms: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "model", "model", true },
         .{ "model_identity", "model_identity", true },
         .{ "max_speakers", "max_speakers", true },
+        .{ "min_silence_ms", "min_silence_ms", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -872,6 +878,8 @@ pub const MediaChunkPolicy = struct {
     tile_overlap: ?i64 = null,
     /// Close chunks at detected speaker transitions, within the boundary model's minimum and maximum window lengths. Applies to audio and to video windows (diarizing the soundtrack); silence between turns is not a transition. Requires a diarization-enabled boundary target, zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
     audio_speaker_turns: ?bool = null,
+    /// Close video windows at detected shot boundaries (hard cuts and the end of gradual transitions), never before one picture step (step_ns) into a window and never later than window_ns. Combines with audio_speaker_turns; a window closes at whichever boundary comes first. Requires a video source and zero overlap_ns. The server's shot-boundary model (TransNet V2) participates in plan identity. Analysis runs even with execute=false because these boundaries depend on video inference.
+    video_shot_cuts: ?bool = null,
     /// Optional minimum silence duration for choosing an earlier boundary; no samples are discarded.
     audio_pause_ns: ?i64 = null,
     audio_pause_search_ns: ?i64 = null,
@@ -892,6 +900,7 @@ pub const MediaChunkPolicy = struct {
         .{ "tile_height", "tile_height", true },
         .{ "tile_overlap", "tile_overlap", true },
         .{ "audio_speaker_turns", "audio_speaker_turns", true },
+        .{ "video_shot_cuts", "video_shot_cuts", true },
         .{ "audio_pause_ns", "audio_pause_ns", true },
         .{ "audio_pause_search_ns", "audio_pause_search_ns", true },
         .{ "audio_silence_milli", "audio_silence_milli", true },
@@ -1070,7 +1079,7 @@ fn OpenApiScanner(comptime Source: type) type {
             }.read;
         }
 
-        noinline fn parse(fields: []const Field, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: *Source, options: std.json.ParseOptions) ScanError!void {
+        noinline fn parse(fields: []const Field, slots: anytype, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: *Source, options: std.json.ParseOptions) ScanError!void {
             if (.object_begin != try source.next()) return error.UnexpectedToken;
             while (true) {
                 const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
@@ -1082,8 +1091,8 @@ fn OpenApiScanner(comptime Source: type) type {
                         return error.UnexpectedToken;
                     },
                 };
-                const index: ?usize = for (fields, 0..) |field, i| {
-                    if (std.mem.eql(u8, name, field.name)) break i;
+                const index: ?usize = if (@TypeOf(slots) != void) openApiFieldIndex(fields, slots, name) else for (fields, 0..) |field, i| {
+                    if ((@import("builtin").mode != .debug or name.len == field.name.len) and std.mem.eql(u8, name, field.name)) break i;
                 } else null;
                 openApiFreeAllocatedToken(allocator, token);
                 const i = index orelse {
@@ -1120,10 +1129,65 @@ fn openApiParseObject(comptime T: type, comptime openapi_fields: anytype, alloca
         }
         break :blk descriptors;
     };
-    var result: T = undefined;
+    var result: T = comptime openApiInitialValue(T);
     var seen: [fields.len]bool = @splat(false);
-    try Scanner.parse(&fields, @ptrCast(&result), &seen, allocator, source, options);
+    const slots = comptime openApiSlots(openapi_fields);
+    try Scanner.parse(&fields, slots, @ptrCast(&result), &seen, allocator, source, options);
     try openApiFillDefaultStructValues(T, openapi_fields, &result, &seen);
+    return result;
+}
+
+// One index for both scanner and value readers. Small schemas use a
+// direct scan. Wide records keep at least half the slots empty.
+fn openApiBucket(name: []const u8, mask: usize) usize {
+    if (name.len == 0) return 0;
+    return (name.len *% 31 +% @as(usize, name[0]) *% 7 +% name[name.len - 1]) & mask;
+}
+
+fn OpenApiSlots(comptime count: usize) type {
+    return if (count < 64 or count > 255) void else []const u8;
+}
+
+fn openApiSlots(comptime metadata: anytype) OpenApiSlots(metadata.len) {
+    if (OpenApiSlots(metadata.len) == void) return;
+    @setEvalBranchQuota(100_000);
+    const count = std.math.ceilPowerOfTwoAssert(usize, metadata.len * 2);
+    var slots: [count]u8 = @splat(0);
+    for (metadata, 0..) |field, i| {
+        var slot = openApiBucket(field[0], count - 1);
+        while (slots[slot] != 0) slot = (slot + 1) & (count - 1);
+        slots[slot] = i + 1;
+    }
+    const result = slots;
+    return &result;
+}
+
+inline fn openApiFieldIndex(fields: anytype, slots: []const u8, name: []const u8) ?usize {
+    const mask = slots.len - 1;
+    var slot = openApiBucket(name, mask);
+    while (slots[slot] != 0) : (slot = (slot + 1) & mask) {
+        const i = slots[slot] - 1;
+        if (std.mem.eql(u8, name, fields[i].name)) return i;
+    }
+    return null;
+}
+
+// Debug emits a branch for each missing field. Start small records from
+// their declared defaults and check only required fields after decoding.
+// Avoid large constant initializers and leave optimized stores to LLVM.
+fn openApiPreloadDefaults(comptime T: type) bool {
+    return @import("builtin").mode == .debug and @sizeOf(T) <= 1024;
+}
+
+fn openApiInitialValue(comptime T: type) T {
+    @setEvalBranchQuota(100_000);
+    var result: T = undefined;
+    if (openApiPreloadDefaults(T)) {
+        const info = @typeInfo(T).@"struct";
+        for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
+            if (attrs.defaultValue(F)) |value| @field(result, name) = value;
+        }
+    }
     return result;
 }
 
@@ -1191,17 +1255,28 @@ const OpenApiValueField = struct {
     }
 };
 
-noinline fn openApiReadValueFields(fields: []const OpenApiValueField, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!void {
+noinline fn openApiReadValueFields(fields: []const OpenApiValueField, slots: anytype, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!void {
     if (source != .object) return error.UnexpectedToken;
     var it = source.object.iterator();
     while (it.next()) |entry| {
-        for (fields, 0..) |field, i| {
-            if (!std.mem.eql(u8, field.name, entry.key_ptr.*)) continue;
-            if (field.reject_null and entry.value_ptr.* == .null) return error.UnexpectedToken;
-            try field.read(dest + field.offset, allocator, entry.value_ptr.*, options);
-            seen[i] = true;
-            break;
-        } else if (!options.ignore_unknown_fields) return error.UnknownField;
+        if (@TypeOf(slots) == void) {
+            for (fields, 0..) |field, i| {
+                if ((@import("builtin").mode == .debug and field.name.len != entry.key_ptr.len) or !std.mem.eql(u8, field.name, entry.key_ptr.*)) continue;
+                if (field.reject_null and entry.value_ptr.* == .null) return error.UnexpectedToken;
+                try field.read(dest + field.offset, allocator, entry.value_ptr.*, options);
+                seen[i] = true;
+                break;
+            } else if (!options.ignore_unknown_fields) return error.UnknownField;
+            continue;
+        }
+        const i = openApiFieldIndex(fields, slots, entry.key_ptr.*) orelse {
+            if (!options.ignore_unknown_fields) return error.UnknownField;
+            continue;
+        };
+        const field = fields[i];
+        if (field.reject_null and entry.value_ptr.* == .null) return error.UnexpectedToken;
+        try field.read(dest + field.offset, allocator, entry.value_ptr.*, options);
+        seen[i] = true;
     }
 }
 
@@ -1217,9 +1292,10 @@ fn openApiParseObjectFromValue(comptime T: type, comptime openapi_fields: anytyp
         }
         break :blk descriptors;
     };
-    var result: T = undefined;
+    var result: T = comptime openApiInitialValue(T);
     var seen: [fields.len]bool = @splat(false);
-    try openApiReadValueFields(&fields, @ptrCast(&result), &seen, allocator, source, options);
+    const slots = comptime openApiSlots(openapi_fields);
+    try openApiReadValueFields(&fields, slots, @ptrCast(&result), &seen, allocator, source, options);
     try openApiFillDefaultStructValues(T, openapi_fields, &result, &seen);
     return result;
 }
@@ -1229,6 +1305,7 @@ fn openApiFillDefaultStructValues(comptime T: type, comptime openapi_fields: any
     const struct_info = @typeInfo(T).@"struct";
     inline for (struct_info.field_names, struct_info.field_types, struct_info.field_attrs, openapi_fields, 0..) |field_name_zig, Field, field_attrs, openapi_field, i| {
         if (comptime !std.mem.eql(u8, field_name_zig, openapi_field[1])) @compileError("OpenAPI object field descriptor order does not match the generated struct");
+        if (comptime openApiPreloadDefaults(T) and field_attrs.defaultValue(Field) != null) continue;
         if (!fields_seen[i]) {
             if (field_attrs.defaultValue(Field)) |default| @field(result, field_name_zig) = default else return error.MissingField;
         }

@@ -17,6 +17,7 @@
 //! Published sessions and owned expert statistics retain their physical owners.
 //! Custom unprotected sessions and stack-initialized caches remain explicit borrows.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const Session = @import("../backends/session.zig").Session;
 const gpt = @import("../models/gpt.zig");
 const runtime = @import("../runtime/root.zig");
@@ -27,7 +28,6 @@ pub const CreateRuntime = *const fn (*Definition, std.mem.Allocator) anyerror!mo
 pub const Definition = struct {
     allocator: std.mem.Allocator,
     references: std.atomic.Value(usize) = .init(1),
-    native_template: @import("native_decoder_program.zig").TemplateSlot = .{},
     session: Session,
     configuration: gpt.OwnedConfig,
     kv_dtype: ?runtime.kv.pool.KvDType,
@@ -56,19 +56,6 @@ pub const Definition = struct {
         return init(allocator, self.session, &self.configuration.value, self.kv_dtype, self.shared_moe_cache, self.create_runtime_fn);
     }
 
-    /// Equality with a request allocator is not lifetime provenance. Only
-    /// globally stable metadata allocators and an independently retained Model
-    /// may share; clones and unknown wrappers keep original private preparation.
-    pub fn nativeTemplateSlot(self: *Definition, source: *Definition) ?*@import("native_decoder_program.zig").TemplateSlot {
-        if (self != source or self.model_retention == null) return null;
-        if (@import("program.zig").processMetadataAllocator(self.allocator)) return &self.native_template;
-        if (comptime @import("builtin").is_test) {
-            const allocator = std.testing.allocator;
-            if (@import("program.zig").knownSameMetadataAllocator(allocator, self.allocator)) return &self.native_template;
-        }
-        return null;
-    }
-
     pub fn beginCleanup(self: *const Definition) Session.CloseScope {
         return if (self.model_retention) |held| held.beginClose() else .{};
     }
@@ -82,7 +69,6 @@ pub const Definition = struct {
         if (previous != 1) return;
         const model_retention = self.model_retention;
         const cache_retention = self.shared_cache_retention;
-        self.native_template.deinit();
         self.configuration.deinit(self.allocator);
         self.allocator.destroy(self);
         if (cache_retention) |held| held.release();
@@ -190,7 +176,7 @@ test "session decoder definition migration is failure atomic at every allocation
     const config = gpt.Config{ .weight_prefix = "model." };
     var executor = try createExecutor(a, session, &config, null, null, TestRuntime.create);
     defer executor.deinit();
-    try std.testing.checkAllAllocationFailures(a, checkRuntimeMigration, .{&executor});
+    try platform.allocator.checkAllAllocationFailures(a, checkRuntimeMigration, .{&executor});
     try checkRuntimeMigration(a, &executor);
 }
 
@@ -222,7 +208,7 @@ test "session decoder definition retains independent model and expert-cache owne
     var executor_open = true;
     defer if (executor_open) executor.deinit();
     // Failure during allocator migration must not consume either original pin.
-    try std.testing.checkAllAllocationFailures(a, checkRuntimeMigration, .{&executor});
+    try platform.allocator.checkAllAllocationFailures(a, checkRuntimeMigration, .{&executor});
     try std.testing.expectEqual(@as(usize, 2), lifetime.references.load(.acquire));
     var physical = try executor.createRuntime(a);
     var physical_open = true;
@@ -241,37 +227,4 @@ test "session decoder definition retains independent model and expert-cache owne
     physical.deinit();
     physical_open = false;
     try std.testing.expect(probe.destroyed);
-}
-
-test "session decoder template sharing requires actual stable owner and rejects allocator wrappers and clones" {
-    const a = std.testing.allocator;
-    var marker: u8 = 0;
-    const Final = struct {
-        fn destroy(_: *anyopaque) void {
-            @panic("unexpected external lifetime destruction");
-        }
-    };
-    var lifetime = Session.ModelLifetime{ .owner = &marker, .destroy_fn = Final.destroy };
-    const table: Session.VTable = undefined;
-    const session = Session{ .ptr = &marker, .vtable = &table, .model_lifetime = &lifetime };
-    const configuration = gpt.Config{};
-    var stable = try createExecutor(a, session, &configuration, null, null, TestRuntime.create);
-    defer stable.deinit();
-    const definition: *Definition = @ptrCast(@alignCast(stable.ptr));
-    try std.testing.expect(definition.nativeTemplateSlot(definition) != null);
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    var wrapped = try createExecutor(arena.allocator(), session, &configuration, null, null, TestRuntime.create);
-    defer wrapped.deinit();
-    const unknown: *Definition = @ptrCast(@alignCast(wrapped.ptr));
-    try std.testing.expect(unknown.nativeTemplateSlot(unknown) == null);
-    var migrated = try wrapped.createRuntime(a);
-    defer migrated.deinit();
-    const clone: *Definition = @ptrCast(@alignCast(migrated.ptr));
-    try std.testing.expect(clone != unknown);
-    try std.testing.expect(clone.nativeTemplateSlot(unknown) == null);
-    var unprotected = try createExecutor(a, .{ .ptr = &marker, .vtable = &table }, &configuration, null, null, TestRuntime.create);
-    defer unprotected.deinit();
-    const borrowed: *Definition = @ptrCast(@alignCast(unprotected.ptr));
-    try std.testing.expect(borrowed.nativeTemplateSlot(borrowed) == null);
 }

@@ -31,21 +31,21 @@ mkdir -p "$output_dir"
 "${PYTHON:-python3}" "$pkg_root/scripts/regen_cuda_standalone.py" \
   --root "$repo_root" --nvcc "$nvcc" --family paged_attention_bf16 \
   --report "$output_dir/native-image-identity.json"
-cp "$pkg_root/src/ops/cuda/lighton_attention.ptx" "$output_dir/lighton_attention.ptx"
+cp "$pkg_root/src/ops/cuda/paged_attention_bf16.ptx" "$output_dir/paged_attention_bf16.ptx"
 "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_attention.py" \
-  --artifact "$output_dir/lighton_attention.ptx" \
+  --artifact "$output_dir/paged_attention_bf16.ptx" \
   --output "$output_dir/qualification.json"
 
 "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_attention.py" \
-  --artifact "$output_dir/lighton_attention.ptx" --chunk128 \
+  --artifact "$output_dir/paged_attention_bf16.ptx" --chunk128 \
   --output "$output_dir/chunk128-qualification.json"
 "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_attention.py" \
-  --artifact "$output_dir/lighton_attention.ptx" --grouped \
+  --artifact "$output_dir/paged_attention_bf16.ptx" --grouped \
   --output "$output_dir/grouped-qualification.json"
 "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_attention.py" \
-  --artifact "$output_dir/lighton_attention.ptx" --grouped --chunk128 \
+  --artifact "$output_dir/paged_attention_bf16.ptx" --grouped --chunk128 \
   --output "$output_dir/grouped-chunk128-qualification.json"
 
 "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/check_cuda_decode_graph.py" \
-  --artifact "$output_dir/lighton_attention.ptx" \
+  --artifact "$output_dir/paged_attention_bf16.ptx" \
   --output "$output_dir/decoder-graph-qualification.json"

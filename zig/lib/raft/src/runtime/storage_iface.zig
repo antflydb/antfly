@@ -286,6 +286,9 @@ pub const StateMachine = struct {
         /// head has collected its completion on the driver.
         apply_progress: ?*const fn (*anyopaque, core.types.GroupId) ApplyProgress = null,
         is_apply_retryable: ?*const fn (ptr: *anyopaque, group_id: core.types.GroupId, err: anyerror) bool = null,
+        /// Best-effort maintenance after durable publication and log compaction.
+        /// Only compact_index is disposable. The snapshot can be much newer.
+        snapshot_compacted: ?*const fn (*anyopaque, core.types.GroupId, core.types.Index, core.types.Index) anyerror!void = null,
         retire_group: ?*const fn (
             ptr: *anyopaque,
             group_id: core.types.GroupId,
@@ -324,6 +327,11 @@ pub const StateMachine = struct {
     pub fn isApplyRetryable(self: StateMachine, group_id: core.types.GroupId, err: anyerror) bool {
         const classify = self.vtable.is_apply_retryable orelse return false;
         return classify(self.ptr, group_id, err);
+    }
+
+    pub fn snapshotCompacted(self: StateMachine, group_id: core.types.GroupId, compact_index: core.types.Index, snapshot_index: core.types.Index) !void {
+        const notify = self.vtable.snapshot_compacted orelse return;
+        try notify(self.ptr, group_id, compact_index, snapshot_index);
     }
 
     pub fn retireGroup(self: StateMachine, group_id: core.types.GroupId) void {

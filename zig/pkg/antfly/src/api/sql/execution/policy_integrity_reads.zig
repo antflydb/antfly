@@ -131,7 +131,7 @@ pub const Cache = struct {
         if (binding.table_id == 0 or binding.database.len == 0) return error.RowPolicyCatalogChanged;
         const proof: ?operation.RowPolicyIntegrityRead.Proof = if (self.context.row_policy_proof_provider) |provider| scoped: {
             switch (try provider.sign(provider.ptr, a, binding.table_id, physical, binding.database, binding.schema_version, .integrity)) {
-                .handled => |token| break :scoped if (token) |bytes| .{ .token = bytes, .database = binding.database } else null,
+                .handled => |admission| break :scoped if (admission) |signed| .{ .token = signed.proof, .database = binding.database } else null,
                 .unhandled => if (known != null) return error.RowPolicyCatalogChanged,
             }
             // Discovered participants retain the prior admission's authority.
@@ -255,7 +255,7 @@ test "SQL privileges integrity proof caches remain bound to their admission auth
             try std.testing.expectEqual(if (self.bound) @as(?u32, 3) else null, version);
             try std.testing.expectEqual(.integrity, purpose);
             self.calls += 1;
-            return .{ .handled = try alloc.dupe(u8, self.label) };
+            return .{ .handled = .{ .proof = try alloc.dupe(u8, self.label), .admitted_at_seconds = 123 } };
         }
     };
     const Parent = struct {

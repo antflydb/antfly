@@ -470,24 +470,20 @@ fn layerParam(bld: *Builder, layer: u32, suffix: []const u8, dims: anytype) !Nod
         "model.layers.{d}.{s}",
         .{ layer, suffix },
     );
-    // The parameter store duplicates names internally, but we still need to
-    // dupe here because bufPrint writes into stack memory that will be
-    // reused on the next call. Dupe into the graph's arena so the lifetime
-    // matches the parameter node.
-    const owned_name = try bld.graph.allocator.dupe(u8, name);
-
+    // Builder.parameter interns the name before the stack buffer expires.
     const d = dims;
     const shape = switch (@typeInfo(@TypeOf(d)).@"struct".field_names.len) {
         1 => Shape.init(.f32, &.{@intCast(d[0])}),
         2 => Shape.init(.f32, &.{ @intCast(d[0]), @intCast(d[1]) }),
         else => @compileError("layerParam: only 1-D or 2-D dims supported"),
     };
-    return bld.parameter(owned_name, shape);
+    return bld.parameter(name, shape);
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 test "buildForwardGraph constructs ModernBERT graph with correct output shape" {
+    try built_architectures.skipUnless(.modern_bert);
     const allocator = std.testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -557,3 +553,5 @@ test "buildForwardGraph constructs ModernBERT graph with correct output shape" {
     // Total = 3 + 2 + 2*15 + 4 = 39.
     try std.testing.expect(g.parameters.items.len >= 35);
 }
+
+const built_architectures = @import("built.zig");

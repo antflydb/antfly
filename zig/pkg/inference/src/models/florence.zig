@@ -348,6 +348,7 @@ fn parseImageFeatureSourceArray(config: *Config, entry: ?*const gguf_format.Meta
 // -- Tests --
 
 test "parse florence2 base config" {
+    try built_architectures.skipUnless(.florence);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type":"florence2","text_config":{"d_model":768,"encoder_layers":6,"decoder_layers":6,"encoder_attention_heads":12,"decoder_attention_heads":12,"encoder_ffn_dim":3072,"decoder_ffn_dim":3072,"vocab_size":51289},"vision_config":{"image_size":768,"hidden_size":768,"patch_size":[7,3,3,3],"patch_stride":[4,2,2,2],"patch_padding":[3,1,1,1],"patch_prenorm":[false,true,true,true],"dim_embed":[256,512,1024,2048],"num_heads":[8,16,32,64],"num_groups":[8,16,32,64],"depths":[1,1,9,1],"window_size":12,"image_feature_source":["spatial_avg_pool","temporal_avg_pool"]},"projection_dim":768}
@@ -364,6 +365,7 @@ test "parse florence2 base config" {
 }
 
 test "parse florence2 large config" {
+    try built_architectures.skipUnless(.florence);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type":"florence2","text_config":{"d_model":1024,"encoder_layers":12,"decoder_layers":12,"encoder_attention_heads":16,"decoder_attention_heads":16,"encoder_ffn_dim":4096,"decoder_ffn_dim":4096,"vocab_size":51289},"vision_config":{"image_size":768,"hidden_size":1024,"dim_embed":[256,512,1024,2048],"num_heads":[8,16,32,64],"num_groups":[8,16,32,64],"depths":[1,1,9,1],"window_size":12,"image_pos_embed":{"type":"learned_abs_2d","max_pos_embeddings":50},"visual_temporal_embedding":{"type":"COSINE","max_temporal_embeddings":100},"image_feature_source":["spatial_avg_pool","temporal_avg_pool"]},"projection_dim":1024}
@@ -380,6 +382,7 @@ test "parse florence2 large config" {
 }
 
 test "isFlorenceModel" {
+    try built_architectures.skipUnless(.florence);
     try std.testing.expect(isFlorenceModel("florence2"));
     try std.testing.expect(isFlorenceModel("florence-2"));
     try std.testing.expect(isFlorenceModel("florence2_base"));
@@ -388,6 +391,7 @@ test "isFlorenceModel" {
 }
 
 test "parse florence gguf metadata" {
+    try built_architectures.skipUnless(.florence);
     const allocator = std.testing.allocator;
     const writer = @import("../gguf/writer.zig");
 
@@ -443,3 +447,5 @@ test "parse florence gguf metadata" {
     try std.testing.expectEqual(@as(u32, 2), config.image_feature_source_count);
     try std.testing.expectEqual(ImageFeatureSource.temporal_avg_pool, config.image_feature_sources[1]);
 }
+
+const built_architectures = @import("../architectures/built.zig");

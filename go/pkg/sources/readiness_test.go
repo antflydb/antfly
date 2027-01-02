@@ -59,10 +59,12 @@ func TestCanonicalReadinessRejectsStaleNormalizedMetadata(t *testing.T) {
 			query := func(_ context.Context, _ string, request []byte) ([]byte, error) {
 				calls++
 				var body struct {
-					Fields []string `json:"fields"`
+					Fields   []string `json:"fields"`
+					Snapshot string   `json:"remote_snapshot"`
 				}
 				require.NoError(t, json.Unmarshal(request, &body))
 				require.Equal(t, QueryDocumentFields(), body.Fields)
+				require.Empty(t, body.Snapshot, "the next visibility poll must start fresh")
 				if calls == 1 {
 					return readinessResponse(old), nil
 				}

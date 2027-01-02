@@ -834,9 +834,9 @@ pub const ArtifactModelReplacement = struct {
     role: ?[]const u8 = null,
     /// Existing provider for this role.
     provider: []const u8,
-    /// Provider model ID. An Antfly registry model requires a revision or an inline @ pin.
+    /// Provider model ID. An Antfly registry model accepts an optional inline @ pin.
     model: []const u8,
-    /// Registry revision, omitted for a model ID that already includes its version. Hosted visual descriptions require an explicit revision.
+    /// Optional registry or hosted caption deployment revision. Omit when the ID includes a version.
     revision: ?[]const u8 = null,
     reprocess: ?ModelReprocessOptions = null,
 
@@ -4955,7 +4955,7 @@ pub const GraphLabelMapping = struct {
     table: std.json.Value,
     /// Equality predicates defining this label over stored document properties.
     where: ?std.json.ArrayHashMap(std.json.Value) = null,
-    /// Names another label of this graph and makes this label an overlay of it. A document in this label's table replaces the document with the same key wherever a statement reads the named label, and relationships are read from the replacing document. Overlays of one label apply in definition order, the first on top. An overlay label cannot be named in a statement, and each relationship of the overlaid label needs a relationship with the same `index` and `stored_type` whose `source_label` is the overlay. Graphs with overlays are read-only.
+    /// Names another label of this graph and makes this label an overlay of it. A document in this label's table replaces the document with the same key wherever a statement reads the named label, and relationships are read from the replacing document. Overlays of one label apply in definition order, the first on top. An overlay label cannot be named in a statement, and each relationship of the overlaid label needs a relationship with the same `index` and `stored_type` whose `source_label` is the overlay. Statements write to the top overlay only; deleting a document that a lower layer holds requires `tombstone`.
     overlay_of: ?[]const u8 = null,
     /// Property of an overlay document. When it is boolean true the document hides its key instead of replacing it. Only valid with `overlay_of`.
     tombstone: ?[]const u8 = null,
@@ -6876,6 +6876,15 @@ pub const LsmStorageStatus = struct {
     }
 };
 
+pub const MemoryModuleCitation = struct {
+    /// Zero-based index into hits.
+    hit_index: i64,
+    field: []const u8,
+    start_byte: i64,
+    end_byte: i64,
+    text: []const u8,
+};
+
 /// Result merge statistics for hybrid search.
 pub const MergeProfile = struct {
     /// Merge strategy that was used.
@@ -7433,7 +7442,7 @@ pub const QueryConflictError = union(enum) {
     }
 };
 
-/// A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies.
+/// A stable error for query policy, embeddings, reranking, generation, or decisions.
 pub const QueryDependencyError = struct {
     code: []const u8,
     message: []const u8,
@@ -8759,7 +8768,7 @@ pub const QuerySourceFusion = struct {
 
 /// A transient query dependency or read-availability failure that is safe to retry.
 pub const QueryTemporarilyUnavailableError = struct {
-    /// Stable machine-readable retry classification.
+    /// Stable machine-readable retry classification. `generator_outbound_overloaded` means that local outbound workers were busy before the agent submitted any model request. Retry after the delay in `Retry-After`.
     code: []const u8,
     /// Human-readable error summary.
     message: []const u8,
@@ -10660,6 +10669,8 @@ pub const ResearchReportSection = struct {
 
 /// Configuration for researchers. Every researcher is a bounded retrieval agent run over the request's authorized queries. `tools` narrows the top-level tools policy and cannot widen it.
 pub const ResearchRetrievalStepConfig = struct {
+    /// Generate each finding from ranked passages. Unsupported findings remain evidence gaps.
+    memory_module: ?antfly_generating_api_openapi.MemoryModuleConfig = null,
     /// Generator for researchers. Defaults to the top-level generator.
     generator: ?antfly_generating_openapi.GeneratorConfig = null,
     /// Chain of generators for researchers.
@@ -10673,6 +10684,7 @@ pub const ResearchRetrievalStepConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "memory_module", "memory_module", false },
         .{ "generator", "generator", false },
         .{ "chain", "chain", true },
         .{ "instructions", "instructions", true },
@@ -10690,6 +10702,13 @@ pub const ResearchRetrievalStepConfig = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.memory_module) |value| {
+            try jw.objectField("memory_module");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("memory_module");
+            try jw.write(@as(?u8, null));
+        }
         if (self.generator) |value| {
             try jw.objectField("generator");
             try jw.write(value);
@@ -11046,6 +11065,8 @@ pub const RestoreJob = struct {
     manifest_mldsa_key_sha256: ?[]const u8 = null,
     /// SHA-256 of the pinned SLH-DSA-SHA2-256s public key.
     manifest_slhdsa_key_sha256: ?[]const u8 = null,
+    /// SHA-256 of the independent table manifest pinned at restore admission.
+    table_manifest_sha256: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -11072,6 +11093,7 @@ pub const RestoreJob = struct {
         .{ "manifest_repository_id", "manifest_repository_id", true },
         .{ "manifest_mldsa_key_sha256", "manifest_mldsa_key_sha256", true },
         .{ "manifest_slhdsa_key_sha256", "manifest_slhdsa_key_sha256", true },
+        .{ "table_manifest_sha256", "table_manifest_sha256", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -11129,6 +11151,8 @@ pub const RestoreRequest = struct {
     location: []const u8,
     /// ID of a configured `external_io` connection with `restore.read`. Object locations enforce bucket and prefix scopes; filesystem URI paths resolve beneath the connection root.
     connection: []const u8,
+    /// SHA-256 of the exact independent table manifest. Excludes cohorts and native restores.
+    table_manifest_sha256: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -11137,6 +11161,7 @@ pub const RestoreRequest = struct {
         .{ "backup_id", "backup_id", false },
         .{ "location", "location", false },
         .{ "connection", "connection", false },
+        .{ "table_manifest_sha256", "table_manifest_sha256", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -11344,6 +11369,8 @@ pub const RetrievalAgentResult = struct {
     incomplete_details: ?IncompleteDetails = null,
     /// Token usage and resource statistics from this execution
     usage: ?RetrievalAgentUsage = null,
+    /// Supporting UTF-8 spans in the returned source fields, with exclusive end offsets.
+    memory_citations: ?[]const MemoryModuleCitation = null,
     /// Retrieved query hits
     hits: []const QueryHit,
     /// Shared bounded-agent execution trace for this retrieval run.
@@ -11390,6 +11417,7 @@ pub const RetrievalAgentResult = struct {
         .{ "status", "status", false },
         .{ "incomplete_details", "incomplete_details", true },
         .{ "usage", "usage", true },
+        .{ "memory_citations", "memory_citations", true },
         .{ "hits", "hits", false },
         .{ "steps", "steps", true },
         .{ "strategy_used", "strategy_used", true },
@@ -11444,6 +11472,10 @@ pub const RetrievalAgentResult = struct {
         }
         if (self.usage) |value| {
             try jw.objectField("usage");
+            try jw.write(value);
+        }
+        if (self.memory_citations) |value| {
+            try jw.objectField("memory_citations");
             try jw.write(value);
         }
         try jw.objectField("hits");
@@ -16611,6 +16643,7 @@ pub const OpenApiUpdateSchemaResponse202 = union(enum) {
             "manifest_repository_id",
             "manifest_mldsa_key_sha256",
             "manifest_slhdsa_key_sha256",
+            "table_manifest_sha256",
         })) {
             if (try parseStructuralVariant(RestoreJob, allocator, source, options)) |parsed| return .{ .restore_job = parsed };
         }
@@ -16683,6 +16716,7 @@ pub const OpenApiPatchSchemaResponse202 = union(enum) {
             "manifest_repository_id",
             "manifest_mldsa_key_sha256",
             "manifest_slhdsa_key_sha256",
+            "table_manifest_sha256",
         })) {
             if (try parseStructuralVariant(RestoreJob, allocator, source, options)) |parsed| return .{ .restore_job = parsed };
         }
@@ -16830,7 +16864,7 @@ fn OpenApiScanner(comptime Source: type) type {
             }.read;
         }
 
-        noinline fn parse(fields: []const Field, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: *Source, options: std.json.ParseOptions) ScanError!void {
+        noinline fn parse(fields: []const Field, slots: anytype, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: *Source, options: std.json.ParseOptions) ScanError!void {
             if (.object_begin != try source.next()) return error.UnexpectedToken;
             while (true) {
                 const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
@@ -16842,8 +16876,8 @@ fn OpenApiScanner(comptime Source: type) type {
                         return error.UnexpectedToken;
                     },
                 };
-                const index: ?usize = for (fields, 0..) |field, i| {
-                    if (std.mem.eql(u8, name, field.name)) break i;
+                const index: ?usize = if (@TypeOf(slots) != void) openApiFieldIndex(fields, slots, name) else for (fields, 0..) |field, i| {
+                    if ((@import("builtin").mode != .debug or name.len == field.name.len) and std.mem.eql(u8, name, field.name)) break i;
                 } else null;
                 openApiFreeAllocatedToken(allocator, token);
                 const i = index orelse {
@@ -16880,10 +16914,65 @@ fn openApiParseObject(comptime T: type, comptime openapi_fields: anytype, alloca
         }
         break :blk descriptors;
     };
-    var result: T = undefined;
+    var result: T = comptime openApiInitialValue(T);
     var seen: [fields.len]bool = @splat(false);
-    try Scanner.parse(&fields, @ptrCast(&result), &seen, allocator, source, options);
+    const slots = comptime openApiSlots(openapi_fields);
+    try Scanner.parse(&fields, slots, @ptrCast(&result), &seen, allocator, source, options);
     try openApiFillDefaultStructValues(T, openapi_fields, &result, &seen);
+    return result;
+}
+
+// One index for both scanner and value readers. Small schemas use a
+// direct scan. Wide records keep at least half the slots empty.
+fn openApiBucket(name: []const u8, mask: usize) usize {
+    if (name.len == 0) return 0;
+    return (name.len *% 31 +% @as(usize, name[0]) *% 7 +% name[name.len - 1]) & mask;
+}
+
+fn OpenApiSlots(comptime count: usize) type {
+    return if (count < 64 or count > 255) void else []const u8;
+}
+
+fn openApiSlots(comptime metadata: anytype) OpenApiSlots(metadata.len) {
+    if (OpenApiSlots(metadata.len) == void) return;
+    @setEvalBranchQuota(100_000);
+    const count = std.math.ceilPowerOfTwoAssert(usize, metadata.len * 2);
+    var slots: [count]u8 = @splat(0);
+    for (metadata, 0..) |field, i| {
+        var slot = openApiBucket(field[0], count - 1);
+        while (slots[slot] != 0) slot = (slot + 1) & (count - 1);
+        slots[slot] = i + 1;
+    }
+    const result = slots;
+    return &result;
+}
+
+inline fn openApiFieldIndex(fields: anytype, slots: []const u8, name: []const u8) ?usize {
+    const mask = slots.len - 1;
+    var slot = openApiBucket(name, mask);
+    while (slots[slot] != 0) : (slot = (slot + 1) & mask) {
+        const i = slots[slot] - 1;
+        if (std.mem.eql(u8, name, fields[i].name)) return i;
+    }
+    return null;
+}
+
+// Debug emits a branch for each missing field. Start small records from
+// their declared defaults and check only required fields after decoding.
+// Avoid large constant initializers and leave optimized stores to LLVM.
+fn openApiPreloadDefaults(comptime T: type) bool {
+    return @import("builtin").mode == .debug and @sizeOf(T) <= 1024;
+}
+
+fn openApiInitialValue(comptime T: type) T {
+    @setEvalBranchQuota(100_000);
+    var result: T = undefined;
+    if (openApiPreloadDefaults(T)) {
+        const info = @typeInfo(T).@"struct";
+        for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
+            if (attrs.defaultValue(F)) |value| @field(result, name) = value;
+        }
+    }
     return result;
 }
 
@@ -16951,17 +17040,28 @@ const OpenApiValueField = struct {
     }
 };
 
-noinline fn openApiReadValueFields(fields: []const OpenApiValueField, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!void {
+noinline fn openApiReadValueFields(fields: []const OpenApiValueField, slots: anytype, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!void {
     if (source != .object) return error.UnexpectedToken;
     var it = source.object.iterator();
     while (it.next()) |entry| {
-        for (fields, 0..) |field, i| {
-            if (!std.mem.eql(u8, field.name, entry.key_ptr.*)) continue;
-            if (field.reject_null and entry.value_ptr.* == .null) return error.UnexpectedToken;
-            try field.read(dest + field.offset, allocator, entry.value_ptr.*, options);
-            seen[i] = true;
-            break;
-        } else if (!options.ignore_unknown_fields) return error.UnknownField;
+        if (@TypeOf(slots) == void) {
+            for (fields, 0..) |field, i| {
+                if ((@import("builtin").mode == .debug and field.name.len != entry.key_ptr.len) or !std.mem.eql(u8, field.name, entry.key_ptr.*)) continue;
+                if (field.reject_null and entry.value_ptr.* == .null) return error.UnexpectedToken;
+                try field.read(dest + field.offset, allocator, entry.value_ptr.*, options);
+                seen[i] = true;
+                break;
+            } else if (!options.ignore_unknown_fields) return error.UnknownField;
+            continue;
+        }
+        const i = openApiFieldIndex(fields, slots, entry.key_ptr.*) orelse {
+            if (!options.ignore_unknown_fields) return error.UnknownField;
+            continue;
+        };
+        const field = fields[i];
+        if (field.reject_null and entry.value_ptr.* == .null) return error.UnexpectedToken;
+        try field.read(dest + field.offset, allocator, entry.value_ptr.*, options);
+        seen[i] = true;
     }
 }
 
@@ -16977,9 +17077,10 @@ fn openApiParseObjectFromValue(comptime T: type, comptime openapi_fields: anytyp
         }
         break :blk descriptors;
     };
-    var result: T = undefined;
+    var result: T = comptime openApiInitialValue(T);
     var seen: [fields.len]bool = @splat(false);
-    try openApiReadValueFields(&fields, @ptrCast(&result), &seen, allocator, source, options);
+    const slots = comptime openApiSlots(openapi_fields);
+    try openApiReadValueFields(&fields, slots, @ptrCast(&result), &seen, allocator, source, options);
     try openApiFillDefaultStructValues(T, openapi_fields, &result, &seen);
     return result;
 }
@@ -16989,6 +17090,7 @@ fn openApiFillDefaultStructValues(comptime T: type, comptime openapi_fields: any
     const struct_info = @typeInfo(T).@"struct";
     inline for (struct_info.field_names, struct_info.field_types, struct_info.field_attrs, openapi_fields, 0..) |field_name_zig, Field, field_attrs, openapi_field, i| {
         if (comptime !std.mem.eql(u8, field_name_zig, openapi_field[1])) @compileError("OpenAPI object field descriptor order does not match the generated struct");
+        if (comptime openApiPreloadDefaults(T) and field_attrs.defaultValue(Field) != null) continue;
         if (!fields_seen[i]) {
             if (field_attrs.defaultValue(Field)) |default| @field(result, field_name_zig) = default else return error.MissingField;
         }

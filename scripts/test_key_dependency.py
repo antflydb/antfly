@@ -192,6 +192,38 @@ def envelope(**change):
     }
 
 
+@pytest.mark.parametrize("pins", [None, False, 0, {}, "", [None], [{"pins": 0}]])
+def test_checkpoint_inventory_fails_closed_on_key_only_audits(pins):
+    from recovery.retained_inventory import inventory
+
+    row = dict(
+        ref="checkpoint",
+        path="directory.key",
+        owner="node",
+        format="directory_key",
+        sha256="aa" * 32,
+        wrapping_key_id="current",
+        pinned_checkpoints=pins,
+    )
+    with pytest.raises(ValueError, match="pinned checkpoint"):
+        inventory(json.dumps(dict(version=1, copies=[row])))
+    with pytest.raises(ValueError, match="pinned checkpoint"):
+        EnvelopeDependency.retained_directory_policy(row)
+    with pytest.raises(ValueError, match="pinned checkpoint"):
+        retained_model.retained_dependencies(row, False)
+    with pytest.raises(ValueError, match="pinned checkpoint"):
+        require_descriptors(row)
+
+
+def test_no_checkpoint_pins_is_a_directory_only_receipt_claim():
+    row = dict(index_format="primary", required_wal_cipher="aes256-gcm")
+    EnvelopeDependency.check_replica_policy(row, "detached")
+    row["pinned_checkpoints"] = []
+    EnvelopeDependency.check_replica_policy(row, "detached")
+    with pytest.raises(ValueError, match="pinned checkpoint"):
+        require_descriptors(dict(archive(), pinned_checkpoints=[]))
+
+
 def archive():
     return dict(
         format="afe",
@@ -438,7 +470,7 @@ def test_cannot_strip_or_replace_descriptor_with_null_under_version_pin(
     def cli(command, **kwargs):
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(row))
 
-    monkeypatch.setattr(local.subprocess, "run", cli)
+    monkeypatch.setattr("recovery.native._bounded_report", cli)
     # Executable identity is pinned before the mocked subprocess is reached.
     binary = tmp_path / "antfly"
     binary.touch()
@@ -838,6 +870,10 @@ def check_packaged_manifest(tmp_path, cli, ring, db, output, capsys, projections
         inventory=inventory.name,
         report=report.name,
         key_dependency_version=1,
+        retained_roots={
+            str(db): dict(kind="aflite", refs=["aflite"]),
+            str(output): dict(kind="afe", refs=["afe"]),
+        },
         inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
         retiring_keys=["test"],
         retiring_archive_ciphers=[],

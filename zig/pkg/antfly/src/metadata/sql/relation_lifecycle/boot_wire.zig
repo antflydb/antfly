@@ -271,23 +271,22 @@ pub const Request = struct {
         result.signature = try root.sign(&try self.digest());
         return result;
     }
-    /// Live submissions must include both layers before proposal, even on
-    /// older metadata groups. Preflight verifies them against enrollment.
-    /// Replay uses parse and the policy recorded at the original log position.
     pub fn parseSubmission(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Request) {
-        var parsed = try parse(a, bytes);
-        errdefer parsed.deinit();
-        if (parsed.value.boot_mldsa87 == null) return error.Forbidden;
-        if (parsed.value.bindingProof()) |proof| {
-            if (proof.version != 2 or parsed.value.sql_binding_mldsa87 == null) return error.Forbidden;
-        }
-        return parsed;
+        return parse(a, bytes);
     }
 
+    /// A partially signed request exists only while the owner assembles it.
+    /// Submission and replay both require a complete envelope. The metadata
+    /// transaction verifies its countersignatures against the enrolled key.
     pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Request) {
         if (bytes.len == 0 or bytes.len > max_command_bytes) return error.InvalidSqlRelationPersistence;
         var parsed = try record_reader.parseFromSlice(Request, a, bytes, .{});
         errdefer parsed.deinit();
+        try detached.requireCanonicalSignature(&parsed.value.boot_mldsa87);
+        if (parsed.value.bindingProof()) |proof| {
+            if (proof.version != 2) return error.Forbidden;
+            try detached.requireCanonicalSignature(&parsed.value.sql_binding_mldsa87);
+        }
         try parsed.value.verify();
         return parsed;
     }
@@ -306,15 +305,30 @@ test "SQL relation boot proof binds actual process action reporter root and clea
     }).sign(root);
     try request.verify();
     const a = std.testing.allocator;
-    const historical = try std.json.Stringify.valueAlloc(a, request, .{});
-    defer a.free(historical);
-    var replay = try Request.parse(a, historical);
+    const incomplete = try std.json.Stringify.valueAlloc(a, request, .{});
+    defer a.free(incomplete);
+    try std.testing.expectError(error.Forbidden, Request.parse(a, incomplete));
+    try std.testing.expectError(error.Forbidden, Request.parseSubmission(a, incomplete));
+    const pq_seed: [32]u8 = @splat(29);
+    var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+    const enrolled = pq_pair.public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&enrolled) };
+    var signed = request;
+    try signed.countersignBoot(&pq);
+    const encoded = try std.json.Stringify.valueAlloc(a, signed, .{});
+    defer a.free(encoded);
+    var replay = try Request.parse(a, encoded);
     defer replay.deinit();
-    // Decoding a released request cannot authorize it as a new boot.
-    try replay.value.verify();
-    const enrolled = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(29))).public_key.toBytes();
-    try std.testing.expectError(error.InvalidSqlRelationPersistence, replay.value.verifyBootPq(&enrolled));
-    try std.testing.expectError(error.Forbidden, Request.parseSubmission(a, historical));
+    try replay.value.verifyBootPq(&enrolled);
+    var submitted = try Request.parseSubmission(a, encoded);
+    defer submitted.deinit();
+    try submitted.value.verifyBootPq(&enrolled);
+    signed.boot_mldsa87.?[0] = '!';
+    const malformed = try std.json.Stringify.valueAlloc(a, signed, .{});
+    defer a.free(malformed);
+    try std.testing.expectError(error.Forbidden, Request.parse(a, malformed));
+    try std.testing.expectError(error.Forbidden, Request.parseSubmission(a, malformed));
     var changed = request;
     changed.native_instance = @splat(2);
     try std.testing.expectError(error.InvalidSqlRelationPersistence, changed.verify());

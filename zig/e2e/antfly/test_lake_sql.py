@@ -7454,6 +7454,7 @@ def _check_lake_cache_keys(binary, caches, source, cache_kms):
 
 
 def _protected_lake_cluster(binary, backend, config, cache_configs):
+    from encryption_qualification import VoterAdapter
     from test_backup_restore import ThreeByThreeBackupCluster, wait_until
 
     class LakeCluster(ThreeByThreeBackupCluster):
@@ -7502,12 +7503,8 @@ def _protected_lake_cluster(binary, backend, config, cache_configs):
 
     return LakeCluster(
         binary,
-        backend=backend,
         data_health=bool(cache_configs),
-        protect_primary=True,
-        protect_raft_transfer=backend == "raft",
-        protect_raft_wal=backend == "raft",
-        protect_quepaxa_replica=backend == "quepaxa",
+        **VoterAdapter(backend).protected_options(),
     )
 
 
@@ -7537,13 +7534,18 @@ def _protected_lake_cluster(binary, backend, config, cache_configs):
             "released-upgrade",
             marks=pytest.mark.skipif(
                 not os.environ.get("ANTFLY_RELEASED_LAKE_BIN"),
-                reason="set ANTFLY_RELEASED_LAKE_BIN to a released plaintext lake CLI",
+                reason="set ANTFLY_RELEASED_LAKE_BIN and ANTFLY_RELEASED_LAKE_SHA256",
             ),
         ),
     ],
 )
-def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode):
-    _exercise_lake_recovery(tmp_path, mode)
+def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode, request):
+    writer = (
+        request.getfixturevalue("pinned_lake_plaintext_writer")
+        if mode == "released-upgrade"
+        else None
+    )
+    _exercise_lake_recovery(tmp_path, mode, released_writer=writer)
 
 
 @pytest.mark.parametrize("tls_mode", [None, "strict_pq"], ids=["https", "strict-pq"])
@@ -7614,7 +7616,9 @@ def test_lake_cache_kms_rotation(tmp_path, monkeypatch, tls_mode, mode):
             assert log.count("POST SecP384r1MLKEM1024") == len(calls)
 
 
-def _exercise_lake_recovery(tmp_path, mode, kms=None, *, cache_kms=None):
+def _exercise_lake_recovery(
+    tmp_path, mode, kms=None, *, cache_kms=None, released_writer=None
+):
     from retained_root import check_retained_root
 
     plaintext_upgrade = mode in ("released-upgrade", "plaintext-upgrade")
@@ -7711,8 +7715,8 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None, *, cache_kms=None):
         config.write_text(json.dumps({"storage": {"engine": "local", "local": {}}}))
     writer = binary
     if mode == "released-upgrade":
-        writer = resolve_binary_path(os.environ["ANTFLY_RELEASED_LAKE_BIN"])
-        assert not os.path.samefile(writer, binary)
+        assert released_writer is not None
+        writer = released_writer
     server = (
         _protected_lake_cluster(binary, backend, config, cache_configs)
         if clustered
@@ -7765,7 +7769,7 @@ def _exercise_lake_recovery(tmp_path, mode, kms=None, *, cache_kms=None):
                 status = call("GET", "/tables/events/indexes/labels")["status"]
                 state = status.get("readiness_state")
                 if server.binary != binary:
-                    # v0.3.10 exposed readiness as a nested object.
+                    # The v0.3.12 writer exposes readiness as a nested object.
                     state = status.get("readiness", {}).get("state", state)
                 if state == "ready" and (status.get("published_revision") or 0) > after:
                     break
@@ -8335,31 +8339,33 @@ def test_released_workflow_directory_enrollment(
         url = server.api_url + "/tables/" + name
         response = requests.post(url, json={"num_shards": 1}, timeout=30)
         response.raise_for_status()
+        jobs = url + "/repair/jobs"
         job = requests.post(
-            url + "/repair/jobs", json={"target": "index", "advance": False}, timeout=30
+            jobs, json={"target": "index", "advance": False}, timeout=30
         )
         assert job.ok, job.text
-        assert job.json()["job_id"]
+        legacy_id = job.json()["job_id"]
+        assert legacy_id > 0
+        legacy_url = f"{jobs}/{legacy_id}"
         server.pause()
         root = server.replica_root / "api-repair-jobs"
         marker = root / "directory.key"
         assert root.is_dir() and not marker.exists()
 
-        def contains_job():
-            return any(
-                name.encode() in path.read_bytes()
-                for path in root.rglob("*")
-                if path.is_file()
-            )
+        def contains_job(*markers):
+            for path in root.rglob("*"):
+                if path.is_file():
+                    data = path.read_bytes()
+                    if any(value.encode() in data for value in markers):
+                        return True
+            return False
 
         # A compressed LSM record need not contain the literal table name.
         # Confirm durability by asking the released service after a cold restart.
         server.resume()
-        restored = requests.get(
-            url + "/repair/jobs/" + str(job.json()["job_id"]), timeout=30
-        )
+        restored = requests.get(legacy_url, timeout=30)
         assert restored.ok, restored.text
-        assert restored.json()["job_id"] == job.json()["job_id"]
+        assert restored.json()["job_id"] == legacy_id
         assert name in restored.text
         server.pause()
         old, new = tmp_path / "old.json", tmp_path / "new.json"
@@ -8400,7 +8406,7 @@ def test_released_workflow_directory_enrollment(
         encrypt = ("encrypt-workflow-store", root, session, "repair")
         evidence = storage(*encrypt, old)
         assert inventory["stores"]["api-repair-jobs"] == evidence
-        assert not contains_job()
+        assert not contains_job(name)
         assert storage(*encrypt, old) == evidence
         verify = ("verify-directory-key", marker, session)
         assert storage(*verify, old, "--workflow", "repair") == evidence
@@ -8506,15 +8512,47 @@ def test_released_workflow_directory_enrollment(
         if restart:
             monkeypatch.setenv("ANTFLY_STANDALONE_WORKFLOW_KEYRING", str(new))
             server.binary = binary
+            cursor = "encrypted_" + os.urandom(24).hex()
+            bound = None
             for _ in range(2):
                 server.resume()
+                # v0.3.12 persisted only the table name. An upgraded catalog
+                # must never grant ownership of that job by name alone.
+                for method, suffix in (
+                    ("GET", ""),
+                    ("POST", "/advance"),
+                    ("POST", "/cancel"),
+                ):
+                    denied = requests.request(
+                        method, legacy_url + suffix, allow_redirects=False, timeout=30
+                    )
+                    assert denied.status_code == 404
+                    assert denied.content == b"not found"
+
+                # The encrypted store must retain the standalone allocator.
+                # Issue one bound job and read it back across a cold restart.
+                if bound is None:
+                    queued = requests.post(
+                        jobs,
+                        json={"target": "index", "advance": False, "cursor": cursor},
+                        allow_redirects=False,
+                        timeout=30,
+                    )
+                    assert queued.status_code == 202
+                    bound = queued.json()
+                    assert bound["job_id"] == legacy_id + 1
+                    assert bound["table_name"] == name
+                    assert bound["phase"] == "queued"
+                    assert bound["target"] == "index"
+                    assert bound["cursor"] == cursor
+                    assert "owner_table_id" not in bound
                 response = requests.get(
-                    url + "/repair/jobs/" + str(job.json()["job_id"]), timeout=30
+                    f"{jobs}/{bound['job_id']}", allow_redirects=False, timeout=30
                 )
-                assert response.ok, response.text
-                assert response.json()["job_id"] == job.json()["job_id"]
-                assert name in response.text
+                assert response.status_code == 200
+                assert response.json() == bound
                 server.pause()
+                assert not contains_job(name, cursor)
                 assert storage(*enroll, new)["stores"] == replacement["stores"]
     finally:
         server.stop()

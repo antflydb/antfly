@@ -683,8 +683,11 @@ pub const Reconciler = struct {
                 var transition_intent = desired;
                 transition_intent.peer_node_ids = latched_peers orelse transition_peers orelse desired.peer_node_ids;
 
-                const effective = effectivePlacementIntent(&restores, &evidence, transition_intent);
+                var effective = effectivePlacementIntent(&restores, &evidence, transition_intent);
                 const existing = membership_index.currentIntent(effective.record.group_id, effective.record.local_node_id);
+                if (existing) |prior| {
+                    reconcileCompletedRestorePlacement(&effective, prior, current_ranges.get(effective.record.group_id));
+                }
                 if (existing == null or !placementIntentsEqual(existing.?, effective)) {
                     try placement_upserts.ensureUnusedCapacity(self.alloc, 1);
                     try placement_upsert_preconditions.ensureUnusedCapacity(self.alloc, 1);
@@ -1467,8 +1470,7 @@ pub const Reconciler = struct {
         now_realtime_ms: u64,
     ) bool {
         if (self.config.min_shard_merge_age_millis == 0) return true;
-        if (status.created_at_millis == 0) return true;
-        if (now_realtime_ms < status.created_at_millis) return false;
+        if (status.created_at_millis == 0 or now_realtime_ms < status.created_at_millis) return false;
         return now_realtime_ms - status.created_at_millis >= self.config.min_shard_merge_age_millis;
     }
 
@@ -1826,6 +1828,106 @@ const NativeRestoreCapabilityIndex = struct {
         return targets.count != 0 and targets.all_capable;
     }
 };
+
+/// Placement planning inherits the mode, but the restore owner normally
+/// supplies its payload. Completion can retire the range intent before the
+/// final voter gets a persisted placement. Preserve real fetches and retire
+/// only an unchanged serving slot backed by a completed range restore.
+fn reconcileCompletedRestorePlacement(
+    desired: *raft_reconciler.PlacementIntent,
+    prior: raft_reconciler.PlacementIntent,
+    current: ?table_manager.RangeRecord,
+) void {
+    const previous = prior.record;
+    const record = &desired.record;
+    if (record.bootstrap_mode != .fetch_snapshot or previous.bootstrap_mode != .fetch_snapshot or
+        record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null or
+        record.native_return_plan != null or record.initial_fk_root_generation != 0 or
+        record.group_id != previous.group_id or record.local_node_id != previous.local_node_id or
+        record.replica_id != previous.replica_id or desired.store_id != prior.store_id) return;
+
+    // Keep the original source when a fetch cannot be retired. The planner
+    // borrows this data until clonePlacementIntent owns the proposed record.
+    record.snapshot_bootstrap = previous.snapshot_bootstrap;
+    record.backup_restore_bootstrap = previous.backup_restore_bootstrap;
+    if (previous.snapshot_bootstrap != null or previous.native_return_plan != null or previous.initial_fk_root_generation != 0 or
+        prior.serving_state != .serving or desired.serving_state != .serving or
+        prior.learner_node_ids.len != 0 or desired.learner_node_ids.len != 0 or
+        prior.relocation_generation != 0 or desired.relocation_generation != 0 or
+        desired.relocation_source_node_id != 0 or desired.relocation_source_store_id != 0 or desired.relocation_applied_sequence != 0 or
+        prior.relocation_source_node_id != 0 or prior.relocation_source_store_id != 0 or prior.relocation_applied_sequence != 0 or
+        !std.mem.eql(u64, prior.peer_node_ids, desired.peer_node_ids)) return;
+
+    const range = current orelse return;
+    if (range.group_id != record.group_id or range.restore_backup_id.len != 0 or range.restore_artifact_backup_id.len != 0 or
+        range.restore_location.len != 0 or range.restore_snapshot_path.len != 0 or range.restore_connection.len != 0 or
+        range.restore_artifact_size_bytes != 0 or range.restore_artifact_sha256.len != 0 or
+        range.restore_native_manifest_size_bytes != 0 or range.restore_native_manifest_sha256.len != 0 or
+        std.mem.eql(u8, &range.completed_restore_fingerprint, &table_manager.empty_restore_completion_fingerprint)) return;
+    if (previous.backup_restore_bootstrap) |backup| {
+        if (!table_manager.rangeRestoreCompletionMatches(range, backup.backup_id, backup.artifact_backup_id, backup.location)) return;
+        if (backup.destination_table_id != 0 and (backup.destination_table_id != range.table_id or
+            backup.destination_shard_id != table_manager.rangeDocIdentityShardId(range) or
+            backup.destination_range_id != table_manager.rangeDocIdentityRangeId(range))) return;
+    }
+    record.bootstrap_mode = .persisted;
+    record.backup_restore_bootstrap = null;
+}
+
+test "metadata reconciler retires only completed serving restore fetches" {
+    const t = std.testing;
+    const slot: raft_reconciler.PlacementIntent = .{
+        .record = .{ .group_id = 4901, .replica_id = 1, .local_node_id = 5, .bootstrap_mode = .fetch_snapshot },
+        .peer_node_ids = &.{ 4, 5, 6 },
+        .store_id = 5,
+        .serving_state = .serving,
+    };
+    var range = table_manager.RangeRecord{ .table_id = 490, .group_id = 4901, .start_key = "", .end_key = null };
+    var desired = slot;
+    reconcileCompletedRestorePlacement(&desired, slot, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+    range.completed_restore_fingerprint = table_manager.restoreCompletionFingerprint("backup", "artifact", "repo");
+
+    // A prior planning round may have dropped the payload alone.
+    reconcileCompletedRestorePlacement(&desired, slot, range);
+    try t.expectEqual(.persisted, desired.record.bootstrap_mode);
+    var prior = slot;
+    prior.record.backup_restore_bootstrap = .{
+        .backup_id = "backup",
+        .artifact_backup_id = "other",
+        .location = "repo",
+        .snapshot_path = "range",
+        .connection = "local",
+        .artifact_size_bytes = 1,
+        .artifact_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, prior, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+    try t.expectEqualStrings("other", desired.record.backup_restore_bootstrap.?.artifact_backup_id);
+    prior.record.backup_restore_bootstrap.?.artifact_backup_id = "artifact";
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, prior, range);
+    try t.expectEqual(.persisted, desired.record.bootstrap_mode);
+    try t.expect(desired.record.backup_restore_bootstrap == null);
+
+    prior = slot;
+    prior.record.snapshot_bootstrap = .{ .from_node_id = 4, .snapshot_id = "learner" };
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, prior, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+    try t.expect(desired.record.snapshot_bootstrap != null);
+    prior = slot;
+    prior.serving_state = .replaying;
+    prior.learner_node_ids = &.{5};
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, prior, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+    range.restore_backup_id = "new";
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, slot, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+}
 
 fn normalizeRestoreBootstrapIntent(
     restores: *const RestoreReadiness,
@@ -3673,6 +3775,7 @@ fn mergeHealthyGroupStatusFallback(
     group_id: u64,
 ) ?MergedGroupStatus {
     var latest: ?table_manager.GroupStatusReport = null;
+    var creation: table_manager.GroupCreationEvidence = .{};
     var leader_evidence: table_manager.GroupLeaderEvidence = .{};
     var voter_set_evidence: table_manager.VoterSetEvidence = .{};
     var healthy_voter_reports: u16 = 0;
@@ -3707,6 +3810,7 @@ fn mergeHealthyGroupStatusFallback(
                 healthy_voter_reports +|= 1;
                 counted_voter_for_store = true;
             }
+            creation.observe(status);
             leader_evidence.observe(store.store_id, status);
             voter_set_evidence.observe(status);
             transition_pending = transition_pending or status.transition_pending;
@@ -3729,7 +3833,7 @@ fn mergeHealthyGroupStatusFallback(
         .disk_bytes = base.disk_bytes,
         .disk_bytes_known = base.disk_bytes_known,
         .empty = base.empty,
-        .created_at_millis = base.created_at_millis,
+        .created_at_millis = creation.first_seen_millis,
         .updated_at_millis = base.updated_at_millis,
         .leader_known = false,
         .leader_store_id = 0,
@@ -7904,6 +8008,7 @@ test "metadata reconciler requires fresh matching QuePaxa voters and explicit te
                 .doc_count = 2,
                 .disk_bytes = 30,
                 .disk_bytes_known = true,
+                .created_at_millis = 1,
                 .updated_at_millis = now,
                 .local_voter = true,
                 .voter_count = nodes.len,
@@ -8024,6 +8129,7 @@ test "metadata reconciler reserves shard limits across concurrent tenant splits 
             .doc_count = 2,
             .disk_bytes = 30,
             .disk_bytes_known = true,
+            .created_at_millis = 1,
             .updated_at_millis = now,
             .local_leader = true,
             .local_voter = true,
@@ -8821,6 +8927,7 @@ test "metadata reconciler plans an automatic merge from adjacent small fresh gro
                     .disk_bytes = 20,
                     .disk_bytes_known = true,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -8834,6 +8941,7 @@ test "metadata reconciler plans an automatic merge from adjacent small fresh gro
                     .disk_bytes = 15,
                     .disk_bytes_known = true,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -8965,6 +9073,7 @@ test "metadata reconciler does not automatically merge incompatible doc identity
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -8973,6 +9082,7 @@ test "metadata reconciler does not automatically merge incompatible doc identity
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9067,6 +9177,7 @@ test "metadata reconciler does not automatically merge stale doc identity range 
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9075,6 +9186,7 @@ test "metadata reconciler does not automatically merge stale doc identity range 
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9511,6 +9623,7 @@ test "metadata reconciler does not merge when a replica is missing healthy group
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9519,6 +9632,7 @@ test "metadata reconciler does not merge when a replica is missing healthy group
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -9587,6 +9701,7 @@ test "metadata reconciler does not merge when authoritative voter reports are in
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -9597,6 +9712,7 @@ test "metadata reconciler does not merge when authoritative voter reports are in
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -9660,6 +9776,7 @@ test "metadata reconciler does not merge under-replicated groups when placement 
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -9677,6 +9794,7 @@ test "metadata reconciler does not merge under-replicated groups when placement 
             .group_statuses = @constCast((&[_]table_manager.GroupStatusReport{
                 .{
                     .group_id = 41331,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_voter = true,
                     .voter_count = 2,
@@ -9686,6 +9804,7 @@ test "metadata reconciler does not merge under-replicated groups when placement 
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                     .local_voter = true,
@@ -9703,6 +9822,7 @@ test "metadata reconciler does not merge under-replicated groups when placement 
             .group_statuses = @constCast((&[_]table_manager.GroupStatusReport{
                 .{
                     .group_id = 41332,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_voter = true,
                     .voter_count = 2,
@@ -9734,6 +9854,18 @@ test "metadata reconciler does not merge under-replicated groups when placement 
     defer plan.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 0), plan.merge_upserts.len);
+}
+
+test "metadata reconciler requires evidence of the minimum automatic merge age" {
+    var planner = Reconciler.initWithConfig(std.testing.allocator, .{ .min_shard_merge_age_millis = 20 });
+    defer planner.deinit();
+    const unknown = MergedGroupStatus{ .group_id = 4 };
+    try std.testing.expect(!planner.groupOldEnoughForMerge(unknown, 100));
+    try std.testing.expect(!planner.groupOldEnoughForMerge(.{ .group_id = 4, .created_at_millis = 110 }, 100));
+    try std.testing.expect(!planner.groupOldEnoughForMerge(.{ .group_id = 4, .created_at_millis = 81 }, 100));
+    try std.testing.expect(planner.groupOldEnoughForMerge(.{ .group_id = 4, .created_at_millis = 80 }, 100));
+    planner.config.min_shard_merge_age_millis = 0;
+    try std.testing.expect(planner.groupOldEnoughForMerge(unknown, 100));
 }
 
 test "metadata reconciler does not merge shards that are younger than the merge age threshold" {
@@ -10021,6 +10153,7 @@ test "metadata reconciler does not merge below min shards per table" {
                     .doc_count = 10,
                     .disk_bytes = 20,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },
@@ -10029,6 +10162,7 @@ test "metadata reconciler does not merge below min shards per table" {
                     .doc_count = 8,
                     .disk_bytes = 15,
                     .empty = false,
+                    .created_at_millis = 1,
                     .updated_at_millis = now_ms,
                     .local_leader = true,
                 },

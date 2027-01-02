@@ -186,6 +186,7 @@ pub const DecoderSelfCache = struct {
 };
 
 test "Florence cache preparation cancels between layers and releases partial tensors" {
+    try built_architectures.skipUnless(.florence);
     const Probe = struct {
         allocations: usize = 0,
         frees: usize = 0,
@@ -543,6 +544,7 @@ fn compactPreallocatedDecoderIncrementalCacheInPlace(
 }
 
 test "Florence compaction publishes active shapes and preserves borrowed backing through repeated EOS" {
+    try built_architectures.skipUnless(.florence);
     try testCompactedCrossViews(std.testing.allocator);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, testCompactedCrossViews, .{});
 }
@@ -786,6 +788,7 @@ fn encoderForwardTensorMicrobatched(
 }
 
 test "LightOnOCR3 CUDA Florence encoder microbatch keeps backend and cohort limits isolated" {
+    try built_architectures.skipUnless(.florence);
     try std.testing.expectEqual(@as(usize, 64), cudaEncoderMicrobatchSize(.metal, 64, 4));
     try std.testing.expectEqual(@as(usize, 64), cudaEncoderMicrobatchSize(.native, 64, 4));
     try std.testing.expectEqual(@as(usize, 64), cudaEncoderMicrobatchSize(.cuda, 64, null));
@@ -816,36 +819,28 @@ fn encoderForwardTensorWhole(
     // Large encoder matrices benefit from the backend's bounded F16 mirrors
     // of quantized weights. Keep incremental decoding on its original path.
     const eager_mirrors = if (comptime build_options.enable_metal)
-        cb.kind() == .metal and @import("../backends/metal_runtime.zig").appleSimdgroupFeatureEnabled("ANTFLY_METAL_FLORENCE2_ENCODER_MIRRORS", true)
+        cb.kind() == .metal and @import("../backends/metal_runtime.zig").appleSimdgroupDeviceDefault()
     else
         false;
     if (eager_mirrors) cb.preferEagerQuantMirrors(true);
     defer if (eager_mirrors) cb.preferEagerQuantMirrors(false);
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
     const profile = readProfileEnabled();
-    if (debug_cuda_session) std.log.info("florence: encoder forward start batch={d} prompt_seq={d}", .{ batch, prompt_seq_len });
     const vision_start = nowNs();
     if (try visionEncoderForwardTensorTailMicrobatched(control_cb, allocator, config, pixel_values, batch)) |image_tensor| {
         if (profile) logFlorenceProfile("vision_total", vision_start);
-        if (debug_cuda_session) std.log.info("florence: device vision encoder done seq={d}", .{image_tensor.seq_len});
         defer cb.free(image_tensor.features);
-        if (debugStatsEnabled()) logDebugStatsTensor(cb, allocator, "vision_features(device)", image_tensor.features);
 
         const total_seq = image_tensor.seq_len + prompt_seq_len;
         const embeddings_start = nowNs();
         const hidden = try applyEncoderImagePromptEmbeddingsTensor(cb, allocator, image_tensor, config, batch, prompt_input_ids, prompt_seq_len);
         if (profile) logFlorenceProfile("encoder_embeddings", embeddings_start);
-        if (debug_cuda_session) std.log.info("florence: encoder embeddings done total_seq={d}", .{total_seq});
-        if (debugStatsEnabled()) logDebugStatsTensor(cb, allocator, "post_embeddings(device)", hidden);
 
         return runTextEncoderLayersTensor(control_cb, allocator, config, hidden, batch, total_seq);
     }
 
     const image = try visionEncoderForward(control_cb, allocator, config, pixel_values, batch);
     if (profile) logFlorenceProfile("vision_total", vision_start);
-    if (debug_cuda_session) std.log.info("florence: vision encoder done seq={d}", .{image.seq_len});
     defer allocator.free(image.features);
-    if (debugStatsEnabled()) logDebugStatsF32("vision_features(host)", image.features);
 
     const d_model: usize = config.d_model;
     const total_seq = image.seq_len + prompt_seq_len;
@@ -876,8 +871,6 @@ fn encoderForwardTensorWhole(
     const embeddings_start = nowNs();
     const hidden = try applyEncoderEmbeddings(cb, allocator, merged, config, batch, total_seq);
     if (profile) logFlorenceProfile("encoder_embeddings", embeddings_start);
-    if (debug_cuda_session) std.log.info("florence: encoder embeddings done total_seq={d}", .{total_seq});
-    if (debugStatsEnabled()) logDebugStatsTensor(cb, allocator, "post_embeddings(host)", hidden);
     return runTextEncoderLayersTensor(control_cb, allocator, config, hidden, batch, total_seq);
 }
 
@@ -891,7 +884,7 @@ fn runTextEncoderLayersTensor(
 ) !EncoderForwardTensorResult {
     const layer_cb = layerComputeBackend(control_cb);
     const cb = &layer_cb;
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
+    const debug_cuda_session = false;
     const profile = readProfileEnabled();
     const total_tokens = batch * total_seq;
     var hidden = input_hidden;
@@ -914,11 +907,6 @@ fn runTextEncoderLayersTensor(
         if (profile) logFlorenceProfileStep("text_encoder_layer", layer, layer_start);
         cb.free(hidden);
         hidden = next;
-        if (debugStatsEnabled()) {
-            var label_buf: [64]u8 = undefined;
-            const label = std.fmt.bufPrint(&label_buf, "text_encoder_layer_{d}", .{layer}) catch "text_encoder_layer";
-            logDebugStatsTensor(cb, allocator, label, hidden);
-        }
         if (debug_cuda_session) std.log.info("florence: text encoder layer done {d}", .{layer});
     }
 
@@ -933,6 +921,7 @@ fn runTextEncoderLayersTensor(
 }
 
 test "Florence text layer cancellation releases its owned input" {
+    try built_architectures.skipUnless(.florence);
     const Probe = struct {
         frees: usize = 0,
         fn kind(_: *anyopaque) ops.BackendKind {
@@ -1558,6 +1547,7 @@ fn checkFlorenceCrossCacheMetalFrameReuse(cb: ComputeBackend, reference: Compute
 }
 
 test "Florence Metal cross cache preserves per-layer dense projections across frame reuse" {
+    try built_architectures.skipUnless(.florence);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onMetal(populateFlorenceCrossCacheTestWeights, checkFlorenceCrossCacheMetalFrameReuse);
 }
@@ -1646,7 +1636,7 @@ fn visionEncoderForward(
     try control_cb.checkExecutionControl();
     const layer_cb = layerComputeBackend(control_cb);
     const cb = &layer_cb;
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
+    const debug_cuda_session = false;
     const profile = readProfileEnabled();
     if (debug_cuda_session) std.log.info("florence: vision start backend={s}", .{@tagName(cb.kind())});
     var stage_tokens: ?[]f32 = null;
@@ -1853,7 +1843,7 @@ fn visionEncoderForwardTensorTail(
     const cb = &layer_cb;
     if (!useDeviceVisionTail(cb, config, batch)) return null;
 
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
+    const debug_cuda_session = false;
     const profile = readProfileEnabled();
     if (debug_cuda_session) std.log.info("florence: device vision tail start backend={s}", .{@tagName(cb.kind())});
     var stage_hidden: ?CT = null;
@@ -1950,7 +1940,7 @@ fn finishVisionTailTensor(
     height: usize,
     width: usize,
 ) !?VisionForwardTensorResult {
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
+    const debug_cuda_session = false;
     const profile = readProfileEnabled();
     const vision_dim: usize = config.dim_embed[Config.stage_count - 1];
     const token_count = height * width;
@@ -3193,20 +3183,7 @@ fn encoderBlock(
 
     const fc1_start = nowNs();
     const fc1_weights = try encoderLinearWeights(cb, layer, "fc1", buf);
-    if (comptime build_options.enable_cuda) {
-        if (cb.kind() == .cuda and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_BART_FFN")) {
-            errdefer cb.free(attn_normed);
-            const second = try encoderLinearWeights(cb, layer, "fc2", buf);
-            const nw = try encoderLayerWeight(cb, layer, "final_layer_norm.weight", buf);
-            const nb = try encoderLayerWeight(cb, layer, "final_layer_norm.bias", buf);
-            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.florenceBartFfn(cb, attn_normed, .{ fc1_weights.weight, fc1_weights.bias, second.weight, second.bias, nw, nb }, total, d_model, ffn_dim)) |fused| {
-                errdefer cb.free(fused);
-                if (profile) logFlorenceProfileStep("enc_fused_ffn", layer, fc1_start);
-                cb.free(attn_normed);
-                return fused;
-            }
-        }
-    }
+    if (comptime build_options.enable_cuda) {}
     const fc1 = try cb.linear(attn_normed, fc1_weights.weight, fc1_weights.bias, total, d_model, ffn_dim);
     defer cb.free(fc1);
     const activated = try florenceExactGelu(cb, fc1);
@@ -3266,19 +3243,7 @@ fn decoderBlockSelfOnly(
     cb.free(attn_res);
 
     const fc1_weights = try decoderLinearWeights(cb, layer, "fc1", buf);
-    if (comptime build_options.enable_cuda) {
-        if (cb.kind() == .cuda and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_BART_FFN")) {
-            errdefer cb.free(attn_normed);
-            const second = try decoderLinearWeights(cb, layer, "fc2", buf);
-            const nw = try decoderLayerWeight(cb, layer, "final_layer_norm.weight", buf);
-            const nb = try decoderLayerWeight(cb, layer, "final_layer_norm.bias", buf);
-            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.florenceBartFfn(cb, attn_normed, .{ fc1_weights.weight, fc1_weights.bias, second.weight, second.bias, nw, nb }, total, d_model, ffn_dim)) |fused| {
-                errdefer cb.free(fused);
-                cb.free(attn_normed);
-                return fused;
-            }
-        }
-    }
+    if (comptime build_options.enable_cuda) {}
     const fc1 = try cb.linear(attn_normed, fc1_weights.weight, fc1_weights.bias, total, d_model, ffn_dim);
     defer cb.free(fc1);
     const activated = try florenceExactGelu(cb, fc1);
@@ -3399,19 +3364,7 @@ fn decoderBlockWithOptionalCrossCache(
     cb.free(cross_res);
 
     const fc1_weights = try decoderLinearWeights(cb, layer, "fc1", buf);
-    if (comptime build_options.enable_cuda) {
-        if (cb.kind() == .cuda and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_BART_FFN")) {
-            errdefer cb.free(cross_normed);
-            const second = try decoderLinearWeights(cb, layer, "fc2", buf);
-            const nw = try decoderLayerWeight(cb, layer, "final_layer_norm.weight", buf);
-            const nb = try decoderLayerWeight(cb, layer, "final_layer_norm.bias", buf);
-            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.florenceBartFfn(cb, cross_normed, .{ fc1_weights.weight, fc1_weights.bias, second.weight, second.bias, nw, nb }, dec_total, d_model, ffn_dim)) |fused| {
-                errdefer cb.free(fused);
-                cb.free(cross_normed);
-                return fused;
-            }
-        }
-    }
+    if (comptime build_options.enable_cuda) {}
     const fc1 = try cb.linear(cross_normed, fc1_weights.weight, fc1_weights.bias, dec_total, d_model, ffn_dim);
     defer cb.free(fc1);
     const activated = try florenceExactGelu(cb, fc1);
@@ -3541,20 +3494,7 @@ fn decoderBlockIncrementalCached(
     profile_stage_start = try profileFlorenceDecoderStageFrameBoundary(cb, "decoder_cross", layer, profile_stage_start);
 
     const fc1_weights = try decoderStepLinearWeights(cb, layer, "fc1", buf, held, "fc1");
-    if (comptime build_options.enable_cuda) {
-        if (cb.kind() == .cuda and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_BART_FFN")) {
-            const second = try decoderStepLinearWeights(cb, layer, "fc2", buf, held, "fc2");
-            const nw = try decoderLayerWeight(cb, layer, "final_layer_norm.weight", buf);
-            const nb = try decoderLayerWeight(cb, layer, "final_layer_norm.bias", buf);
-            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.florenceBartFfn(cb, cross_normed, .{ fc1_weights.weight, fc1_weights.bias, second.weight, second.bias, nw, nb }, batch, d_model, ffn_dim)) |fused| {
-                errdefer stepRelease(cb, assigned, fused);
-                _ = try profileFlorenceDecoderStageFrameBoundary(cb, "decoder_ffn", layer, profile_stage_start);
-                stepRelease(cb, assigned, cross_normed);
-                cross_normed_live = false;
-                return fused;
-            }
-        }
-    }
+    if (comptime build_options.enable_cuda) {}
     const fc1 = try stepLinear(cb, assigned, cross_normed, fc1_weights.weight, fc1_weights.bias, batch, d_model, ffn_dim);
     defer stepRelease(cb, assigned, fc1);
     const activated = if (assigned) |schedule| try schedule.execute(&.{fc1}, null) else try florenceExactGelu(cb, fc1);
@@ -3742,8 +3682,6 @@ fn compactSelfCacheRows(
     d_model: usize,
 ) !CT {
     if (batch == 1) return cb.sliceRows2D(allocator, slab, 0, active_len, d_model);
-    if (build_options.enable_cuda and cb.kind() == .cuda and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_PACKED_SELF_KV"))
-        return compactSelfCacheRowsDevice(cb, slab, batch, capacity, active_len, d_model);
 
     var acc: ?CT = null;
     var acc_rows: usize = 0;
@@ -3782,6 +3720,7 @@ fn compactSelfCacheRowsDevice(cb: *const ComputeBackend, slab: CT, batch: usize,
 }
 
 test "LightOnOCR3 CUDA Florence packed self KV preserves page prefixes and returned ownership" {
+    try built_architectures.skipUnless(.florence);
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const CudaCompute = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
     const allocator = std.testing.allocator;
@@ -4028,6 +3967,7 @@ fn florenceExactGelu(cb: *const ComputeBackend, input: CT) !CT {
 }
 
 test "Florence GELU preserves exact-erf values without approximate fallback" {
+    try built_architectures.skipUnless(.florence);
     const Probe = struct {
         exact_calls: usize = 0,
         approximate_calls: usize = 0,
@@ -4318,7 +4258,7 @@ fn florenceMetalStageFramesEnabled() bool {
 const Submission = @import("../execution/submission.zig").Scope;
 
 fn beginFlorenceMetalFrame(cb: *const ComputeBackend, regime: ops.DecoderRuntimeFrameRegime) !Submission {
-    if (cb.kind() != .metal or !florenceMetalFramesEnabled() or debugStatsEnabled()) return .{ .backend = cb };
+    if (cb.kind() != .metal or !florenceMetalFramesEnabled()) return .{ .backend = cb };
     var frame = try Submission.begin(cb);
     errdefer frame.deinit();
     if (frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(regime);
@@ -4388,10 +4328,6 @@ fn profileFlorenceDecoderStageFrameBoundary(
     // The surrounding stage still owns the replacement encoding.
     if (!(try beginFlorenceMetalFrame(cb, .decode)).owns) return error.UnsupportedOperation;
     return nowNs();
-}
-
-fn debugStatsEnabled() bool {
-    return platform.env.getenvBool("ANTFLY_INFERENCE_FLORENCE_DEBUG_STATS");
 }
 
 fn logDebugStatsF32(label: []const u8, values: []const f32) void {
@@ -4628,7 +4564,7 @@ pub const PreparedSingleToken = struct {
         pub fn header(self: @This()) Dense.ProgramSpec {
             const p = self.program;
             const c = p.config;
-            return .{ .family = .florence, .phase = .decode, .geometry = .{ .layers = c.decoder_layers, .width = c.d_model, .heads = c.decoder_attention_heads, .ffn_dim = c.decoder_ffn_dim, .vocab_size = c.vocab_size, .encoder_rows = p.encoder_rows, .capacity = p.capacity, .query_rows = 1 }, .semantics = .{ .epsilon = 1e-5, .activation = .gelu_exact, .norm_order = .post, .position_offset = @intCast(bart_position_offset), .global_final_norm = p.weights.final_norm != null }, .parameters = &.{} };
+            return .{ .phase = .decode, .geometry = .{ .layers = c.decoder_layers, .width = c.d_model, .heads = c.decoder_attention_heads, .ffn_dim = c.decoder_ffn_dim, .vocab_size = c.vocab_size, .encoder_rows = p.encoder_rows, .capacity = p.capacity, .query_rows = 1 }, .semantics = .{ .epsilon = 1e-5, .position_offset = @intCast(bart_position_offset), .global_final_norm = p.weights.final_norm != null }, .parameters = &.{} };
         }
         pub fn len(self: @This()) usize {
             return 6 + self.program.weights.layers.len * 26 + (if (self.program.weights.final_norm != null) @as(usize, 2) else 0);
@@ -4769,7 +4705,7 @@ pub const PreparedSingleToken = struct {
         }
         fn bind(self: @This(), a: std.mem.Allocator, spec: *const Dense.ProgramSpec) ![]Dense.BoundParameter {
             const expected_header = self.header();
-            if (spec.family != expected_header.family or spec.phase != expected_header.phase or !std.meta.eql(spec.geometry, expected_header.geometry) or !std.meta.eql(spec.semantics, expected_header.semantics) or spec.parameters.len != self.len()) return error.DenseDefinitionChanged;
+            if (spec.phase != expected_header.phase or !std.meta.eql(spec.geometry, expected_header.geometry) or !std.meta.eql(spec.semantics, expected_header.semantics) or spec.parameters.len != self.len()) return error.DenseDefinitionChanged;
             const result = try a.alloc(Dense.BoundParameter, spec.parameters.len);
             errdefer a.free(result);
             for (spec.parameters, result, 0..) |declared, *bound, index| {
@@ -4906,7 +4842,7 @@ pub const PreparedSingleToken = struct {
             self.cache.?.assigned = schedule;
             return;
         };
-        if (spec.family != .florence or spec.phase != .decode or spec.geometry.query_rows != 1 or spec.semantics.activation != .gelu_exact or spec.semantics.norm_order != .post or spec.semantics.epsilon != 1e-5 or spec.semantics.position_offset != bart_position_offset) return error.DenseDefinitionChanged;
+        if (spec.phase != .decode or spec.geometry.query_rows != 1 or spec.semantics.epsilon != 1e-5 or spec.semantics.position_offset != bart_position_offset) return error.DenseDefinitionChanged;
         var builder = if (storage) |owned| Dense.Builder.initSpecStorage(self.allocator, &self.backend, preparation, owned, bound) else Dense.Builder.initSpec(self.allocator, &self.backend, preparation, spec, bound);
         defer builder.deinit();
         const nodes = try Dense.authorSemanticGraph(&builder);
@@ -4993,6 +4929,7 @@ pub const PreparedSingleToken = struct {
 };
 
 test "Florence private held tuple supplies exact original roles without a repeated provider lookup" {
+    try built_architectures.skipUnless(.florence);
     var layer: PreparedSingleToken.Layer = undefined;
     inline for (@typeInfo(PreparedSingleToken.Layer).@"struct".field_names, 0..) |field, i| {
         @field(layer, field) = .{ .w = @ptrFromInt(0x1000 + i * 32), .b = @ptrFromInt(0x1010 + i * 32) };
@@ -5011,3 +4948,5 @@ test "Florence private held tuple supplies exact original roles without a repeat
         try std.testing.expectEqual(@field(layer, entry[1]), pair);
     }
 }
+
+const built_architectures = @import("built.zig");

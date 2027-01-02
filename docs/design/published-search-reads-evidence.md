@@ -7,6 +7,79 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Follow-up on the encryption qualification branch
+
+### SQL session ownership
+
+A guarded completion must carry the original transaction session tenure
+through the terminal write, coordinator acknowledgment and acknowledgment
+receipt. Reading the latest session to rebuild that guard could let an
+expired owner overwrite a newer commit. On 2eba75b539 the 35 session
+maintenance tests passed, including delayed completion by an expired owner.
+The Lite native crash and redo filters passed 35, 1 and 8 tests. The C API
+relational sweep passed both steps (2 and 3 tests). With
+`ANTFLY_TEST_FAIL_ON_ERROR_LOGS=1` all three targets passed without leaks
+or unexpected errors. The native tests matched twelve injected diagnostics
+and the maintenance tests matched one. The vacuum oracle checks the actual
+durable prefix after an injected publication failure.
+
+An isolated integration at 828fa7f2cd included the separate mixed-table
+transaction work from #2303 at 3ae140e68a. Before the retained BEGIN fix
+the same six cases failed on 3b4f35570c. The signed roster contained both
+the document and private control table lineages. Ordered validation rejected
+that combination even though the transaction coordinator had admitted it.
+After the change the ranked cohort steps passed 22 and 160 tests and all
+six public cases passed with the same fixture. Run these cases in
+`zig/e2e/antfly/test_tenant_failover.py` on pgwire-rw, Raft and QuePaxa.
+
+- `test_tenant_managed_sql_after_writer_barrier`
+- `test_tenant_pgwire_transactions_after_writer_barrier`
+
+A terminal reply carries the coordinator lineage recorded at admission.
+For a retained cross-table decision, even a single acknowledgment uses the
+explicit member ID and the grouped route. A missing route leaves the receipt
+pending. The retry must use the same ID. Do not fall back to a table-derived
+participant ID or adopt the new session owner's guard.
+
+On d38700a194 all three managed SQL cases passed. All three pgwire
+cases stopped at the initial relational INSERT with `IncompatibleTimeline`.
+That INSERT also checks a document control record. It needs the mixed
+catalog decision implemented in [#2303](https://github.com/antflydb/antfly/pull/2303).
+Keep the ordinary coordinator's timeline check. The merge at 7815da3409
+uses the mixed decision for these operations and preserves the session
+guard through the terminal record and acknowledgment.
+
+The combined build exposed four stale validation calls in the retained
+registry test. At 170c7317f6 they supply the routed table, as the production
+validator requires. On this revision the hosted acknowledgment steps
+passed one and two tests, and the filtered public API steps passed eight
+and three. Neither target leaked. The comparison and latency suites passed
+42 and 13 tests. The hourly comparison module passed 176 local checks. Six
+live decision cases and the measured run require a distributed fixture.
+These checks supply no timing results.
+
+The server built in 87 steps on 170c7317f6. All 36 session maintenance
+checks passed. One ranked admission test still expected a partitioned
+voter to wait for a local owner. Before dispatch this refusal must allow
+the caller to try a reachable owner immediately. A cold local owner can
+wait within the original admission budget. After dispatch, loss of an
+acknowledgment never authorizes blind resubmission.
+
+The test-only change at 5538132f15 checks the two refusal paths and keeps
+the uncertain-delivery assertion. The three ranked cohort steps passed
+1, 22 and 167 tests with no skips or leaks. These counts are per step and
+can overlap. Use the following commands from `zig/` to run these checks.
+
+```sh
+zig build antfly-api-session-maintenance-test -Dlocal-inference=false -Dstrip=true -j1
+zig build antfly-api-ranked-cohort-test -Dlocal-inference=false -Dstrip=true -j1
+```
+
+Use stripped, single-job builds with local inference disabled for these
+server tests. Verify coordinator receipt custody across the full retention
+period, response loss before the session receipt becomes durable and
+ownership handoff independently of the SQL cases.
+
 ## Post-merge checks for 2316
 
 The [follow-up](https://github.com/antflydb/antfly/pull/2316) compares
@@ -598,6 +671,289 @@ both methods reached all 1,200 slots in a four-thread timer-only
 control. This establishes a source of missed dispatches on the benchmark
 host. It does not attribute server wait time to the timer. Retain the
 client clocks, late dispatches and compiler exclusions in the verdict.
+
+## Verification after #2316
+
+[PR #2316](https://github.com/antflydb/antfly/pull/2316) merged at
+9acfc08b1a with the same tree as 24095f12c9. The new test clock shadowed
+the Zig function `repin` and blocked compilation. fb1d71d17a renamed the
+local variable to `repin_elapsed` in the merge included in 7c57786b03. Keep 977aae4178 as the
+pre-change control for the comparison that started before the merge.
+These results describe the mainline controls and the original #2324
+fixture. The stacked branch must qualify its own combined tree after
+[#2300](https://github.com/antflydb/antfly/pull/2300) incorporates #2316.
+The optimized instrumentation build 07529a784b predates the pacing and
+Lite fixes. Run a separate series on their final tree. A build on which
+an injected failure never reaches the intended event cannot prove recovery.
+
+### Optimized native main comparison
+
+The skewed 120,000-row fixture ran on a 14-core host with Zig 0.17.0.
+The control was 7c57786b03. The private integration tree 94f42dbef5
+(commit 0aecf3228d) included the admission changes, corrected hourly
+sentinel, forced Lite maintenance publication and deadline accounting on
+the same baseline. It predates the SQL admission changes. Neither binary
+contains local inference or terminal tracing. From a clean checkout of
+the candidate with its own caches, use a separate clean checkout of main.
+
+```sh
+ulimit -Sn 2048
+python3 -Bu scripts/ci/zig-statement-compare.py "$main" "$output" \
+  --native-main --layout skewed --size release --reader-period-ms 100 --release-series
+```
+
+Each run confirmed all 1,200 alternating 24- and 120-row replacements
+across 16 shards. Four shards held data. Three paced readers requested
+materialized hourly histograms. One requested exact scans. Both final
+sentinels passed for every run. Every issued request passed the version
+and bucket checks. No host activity excluded a trial. Times below are
+p99 milliseconds. Missed dispatch slots did not issue a request and
+are counted separately.
+
+| Trial | Successful reads | Missed slots | Acquire | Materialized | Exact | Full index |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Main 1 | 7,786 | 2 | 56.64 | 78.86 | 106.32 | 326.79 |
+| Candidate 1 | 7,620 | 4 | 58.14 | 78.58 | 99.79 | 324.90 |
+| Candidate 2 | 7,667 | 1 | 50.32 | 76.12 | 95.83 | 305.20 |
+| Main 2 | 7,586 | 2 | 58.53 | 73.27 | 94.89 | 306.12 |
+| Candidate 3 | 7,600 | 4 | 48.21 | 71.10 | 97.03 | 297.88 |
+| Main 3 | 7,692 | 0 | 53.73 | 74.42 | 98.75 | 304.87 |
+
+The candidate passed all four release thresholds three times in a row.
+The median trial improved acquisition by 6.32 ms, exact execution by
+1.72 ms and confirmed writes by 0.92 ms. Materialized p99 increased by
+1.70 ms. The measured rate of about 40 correct reads per second on both
+arms reflects the offered rate. Peak sampled aggregate RSS was 2,265,552
+KiB for the candidate and 2,311,600 KiB for main. Peak disk was 872,860
+and 865,796 KiB respectively. These samples do not prove reclamation.
+
+**Sustained latency remains open.** Pooling the first and last 200 writes
+of each trial per arm, median confirmed latency rose from 136.77 to
+158.18 ms on the candidate and 138.87 to 163.32 ms on main. Candidate
+writes above 250 ms rose from 13 to 36 per 600. Main rose from 8 to 44.
+The longest observed commit was 504 ms on the candidate and 472 ms on
+main. For candidate admissions over 20 ms, alignment backoff accounted
+for 54.5% of cumulative materialized admission time and 52.6% for exact
+reads. Separate index and maintenance work from alignment in a traced
+control before assigning a cause. Repeat the balanced layout, unpaced
+throughput, read-only, drain and slow-reader controls on the final tree.
+The manifest SHA-256 is
+`db036eeaed810478eb9f43337ff2963ad698a6aadfbf7ecbe307659515e8a9ed`.
+
+### Hourly sentinel and the six rejected trials
+
+`series180a` used `--native-main --release-series --size release
+--reader-period-ms 100` on Stinkbug. The pre-merge baseline was
+977aae4178 and the instrumentation build was 07529a784b. The first pair
+had no host exclusions. The last four trials overlapped another compiler.
+Each trial confirmed 1,200 replacements. All 44,488 measured reads and
+both quiet histograms in each trial passed. All six then returned HTTP 400
+on submission of batch 1,201. None qualifies.
+
+The reader report loop used `name` as its timing variable. Its last
+value, `release`, replaced the table name captured by the write closure.
+The 960-row, four-shard control on the same 07529a784b executable recorded
+20 successful replacements on `hourly_activation` followed by a one-row
+POST to `/tables/release/batch`. The fix binds a single submitter when
+the table opens. With that change alone, the same control sent the final
+row to `/tables/hourly_activation/batch` and both new histograms passed.
+Compilation overlapped the latter run. This verifies routing only.
+
+Use the small comparison fixture with the production clock reduction and
+run `test_comparison_sentinel_uses_original_table_and_index_barrier` for
+both acknowledgment levels. The seed and final row must always use
+`full_index`. Keep the terminal event probe on the separate trace-enabled
+build. It observes no events on a timing binary built with
+`-Dstatement-terminal-trace=false`.
+
+### Reader admission while the limiting shard is idle
+
+Between the early and late trials in `pair165a`, normal readers that
+started in one 3 ms interval sometimes finished admission far apart.
+For each group of four readers dispatched during the same 24-row
+replacement, compare the slowest and fastest admission. The p99
+differences for main, candidate, candidate and main were 38.35, 51.53,
+52.03 and 38.01 ms. The original samples did not separate waiting for an
+applied position from waiting out the retry interval. Measure the requested
+delay, actual elapsed time, overrun, registration, park, release and
+unconditional delay on the same request. A request interrupted by a
+notification can spend less than the delay it initially requested.
+
+The ranked test on cd7c2f9da3 failed exactly this assertion. The case wakes the waiter at 750 µs of a 1 ms interval
+without advancing row visibility. The original logic scheduled a fresh
+2 ms wait. b5bb785188 charges the first wake and reader acquisition
+against the original interval. 2811a699b4 also exercises a 100 µs repin,
+a 350 µs repin, a subsequent watch on the new cursor and cancellation.
+The remaining waits should be 150 µs and zero respectively. 24095f12c9
+uses nanoseconds on the native clock as well. Verify time under the
+controlled clock separately from program latency under concurrent load.
+
+### Lite export after deferred reclamation
+
+The deferred reclamation tests on 0c9d1a44b3 failed in three ways. A
+regionless reader saw `FileBusy`, a mapped reader observed revision 10
+after 11 had synced, and an uncertain hint update produced the wrong
+outcome. With 20bc0cdaf2 included, cd7c2f9da3 passed all three test
+groups (35, 1 and 10 cases) with zero skips or leaks.
+
+On b876050596 two full Lite runs passed all 597 source checks and both
+restart probes. One of those logged a background catalog timeout. Two
+more runs lost one check each. The first failure exhausted a short
+test-only sync deadline. 146e1e382b tracks one submitted native job
+to completion and joins the worker before cleaning up its tables. The
+second failed on media search after all six native jobs completed. The
+retained reader reported `FileBusy` opening the image. The persisted
+checkpoint was ahead of the synced regionless visibility hint. Retrying
+a query or reopening the writer first would hide that condition.
+
+The storage regression in 0c9d1a44b3 keeps the writer lease while it
+opens the reader. 20bc0cdaf2 advances the folded checkpoint only when
+no pending overlay remains, then publishes the synced watermark.
+24095f12c9 reconciles an uncertain slot before a subsequent sync can
+release the writer. Verify cold and warm reads, a missed slot write,
+a failed visibility update followed by a second failure during handoff,
+and a bounded snapshot export followed by a newer committed row.
+The old image must still return the original row. Run the full Sources
+suite and restart probes after these storage checks pass.
+
+A separate allocator warning during vacuum involved counting references
+to pages whose successors had not yet been reserved. All 41 focused
+vacuum tests passed after 48b7cfd431. Keep these checks independent of
+the publication failure. The restore checks on 6edc9a482b passed all
+six targeted cases, 170 ranked cohort checks and one applied-prefix
+notification check.
+
+#### Full redo log during maintenance
+
+Two clean-directory runs on 7c57786b03 each passed 596 of 597 Sources
+tests and both restart probes. Both failed `TestSourceMediaArtifactIntegration`
+with four `FileBusy` events at the retained reader's pin step. One also
+reported a catalog routing timeout. Two reduced runs reproduced the
+same failure in 40 tests with no routing timeout.
+
+One reduced run sampled the two physical slots and the synced hint every
+32 ms. The nearest samples before each failure showed the following
+sequence numbers. The samples bracket reader admission rather than
+observing the reader's exact instant.
+
+| Attempt | Newest physical slot | Folded through | Synced hint |
+| --- | ---: | ---: | ---: |
+| 1 | 21104 | 20961 | 20961 |
+| 2 | 21516 | 21177 | 21177 |
+| 3 | 22319 | 21771 | 21771 |
+| 4 | 23542 | 23227 | 23227 |
+
+Force the WAL to one remaining byte immediately before a deferred
+ledger reclaim and a deferred fold. A real slot write must publish its
+fold boundary and visibility proof even if the caller requested a
+deferred commit. A deferred record that actually fits must keep the
+previous durable boundary until sync. Exercise mapped and regionless
+readers while the writer still holds its lease. A cold export must see
+the same committed row without a second write, a close or a query retry.
+
+The one-byte control on 0b89540e29 expected checkpoint 11 but observed
+10. After the fix, a local integration of a56ca7d581 onto 7c57786b03
+(1701589107) passed all 40 reduced checks and three runs of 597 Sources
+checks. Each run used a fresh Lite root with the same grepaf client, then
+reopened the root and passed both restart probes. All three complete runs
+included media export. None required a client retry to overcome a busy pin.
+
+In the #2300 stack, c4b6e50ac0 still lost the durable frontier of a
+single extent (expected 2, found 1) and synced a reset in no-sync mode.
+On f7d0664b78 the Lite redo selection passed 99 checks and skipped the
+opt-in crash oracle. The separate reclamation selection passed 24.
+Reproduce the targeted storage tests with
+
+```sh
+cd zig
+zig build lite-native-test -Dstrip=true -j1 -Dlocal-inference=false \
+  -Dstatement-terminal-trace=true -Dstatement-test-faults=true \
+  '-Dtest-filter=lite redo log checkpoint' '-Dtest-filter=lite reclamation' \
+  '-Dtest-filter=redo overlay' -Dtest-filter=redo-only \
+  '-Dtest-filter=ride-along passes force no sync' \
+  '-Dtest-filter=redo differential oracle' \
+  '-Dtest-filter=an idle physical fold publishes its slot' \
+  '-Dtest-filter=a second writer-mode handle catches up'
+zig build lite-native-test -Dstrip=true -j1 -Dlocal-inference=false \
+  -Dstatement-terminal-trace=true -Dstatement-test-faults=true \
+  '-Dtest-filter=lite redo deferred reclamation' \
+  '-Dtest-filter=lite redo log a non-durable reclaim' \
+  '-Dtest-filter=lite redo regionless slot-only commit' \
+  '-Dtest-filter=lite redo mapped slot-only publication' \
+  '-Dtest-filter=lite redo log vacuum captures' \
+  '-Dtest-filter=lite redo idle recovery prefers' \
+  '-Dtest-filter=lite query snapshot' '-Dtest-filter=lite redo checkpoint reconciliation' \
+  '-Dtest-filter=lite redo handoff' '-Dtest-filter=lite redo writer handoff' \
+  '-Dtest-filter=lite allocator v4 certificate uncertain' \
+  '-Dtest-filter=lite redo stable snapshot' '-Dtest-filter=lite redo no-sync handoff' \
+  '-Dtest-filter=lite pipelined lease handoff'
+```
+
+Include the differential crash oracle explicitly
+with `ANTFLY_LITE_REDO_ORACLE_CRASH=1` before closing the recovery gate.
+
+One full run and the reduced run each logged a background context
+catalog timeout. A failing idle probe can consume its entire routing
+budget. Starting another discovery with the expired deadline backs off
+every worker sharing that round. The controlled clock on 3fa61936f0
+shows that a spent hint yields, only the context sweep is paced and
+the next attempt acquires routing with a fresh budget. The three focused
+checks passed. The log alone cannot identify which read used the budget.
+
+### Delivery and failover controls
+
+The isolated b876050596 server passed the four hourly failover and
+restore cases and the four cold merge variants. One of four held-page
+merge trials returned HTTP 503 (`distributed_query_unavailable`) on
+QuePaxa after replacing the metadata owner. This was the one-page case.
+The first data owner had returned a new published floor after an ordinary
+write. The second failed the first ranked `at_least` request for that
+floor after the merge finalized. Keep the original acknowledgement level
+and require one successful operation. A later passing response would not
+explain this failure.
+
+The same single-request check failed in one of six further runs of
+`test_statement_merge_resumes_after_metadata_owner_loss[one-page-quepaxa]`
+with `ANTFLY_TEST_HOLD_MERGE_PAGE=1` and `ANTFLY_STATEMENT_PHASES=1`.
+The first attempt failed during pinning. The second recorded
+`ConnectionRefused` on a retained RPC during admission, after 9.5 ms of
+acquisition and 16.6 ms of client time. The text of the transport error
+alone cannot establish the delivery state. Require explicit proof that
+no request was sent before changing the admission route.
+
+On both quorum protocols the remote revocation fixture failed to observe
+a completed ranked response. It watched the old query path. The new
+check uses the physical table identified by the pinned placement and
+requires a published page with the expected authorized IDs before
+changing the grant. The join check waits for the pinned right-hand page.
+After a revoked credential is rejected, no retained read may reach the
+owner. Both cases passed on the same server after changing the fixture.
+Run `test_remote_document_revocation.py` with a packaged `antfly` binary
+and `ANTFLY_E2E_QUEPAXA=1`. A skipped backend cannot qualify delivery.
+
+On 78ba28d9bd ten separate one-page QuePaxa reproductions passed.
+The larger public run also passed all 20 checks, including the four
+one-page and multi-page merge cases, rollback, recovery, cold quorum
+changes, hourly reads, suspended portals and both owner revocations.
+Four separate query-builder revocations passed without skips.
+The route change applies only when transport proves the request was
+refused before dispatch. It preserves the original read floor and
+deadline. A lost response cannot authorize replay.
+
+On the #2300 stack a rejected renewal consumes that retained snapshot.
+Trying to cancel a join on the revoked handle therefore failed first
+with `RetainedReadNotFound`. d4e150a4ea uses separate retained handles
+to require both revocation and cancellation. On c4b6e50ac0 the table
+and scope groups passed 318 checks, and the retained join and related
+groups passed 182. These are separate Debug suites, with no skips or leaks.
+
+On 78ba28d9bd the public schema-change, graph activation, lost reply,
+concurrent statement and racing retry scenarios each passed across
+standalone, hot standby, Raft and QuePaxa. Standby promotion after a lost
+reply, independent acknowledgement tracking and promotion with an
+unacknowledged tail also passed. These results span three invocations
+of the same binary. Earlier attempts included four startup refusals for
+insufficient free disk. Repeat together with enough space before release.
 
 ## Earlier public recovery and placement checks
 

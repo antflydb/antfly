@@ -22,7 +22,7 @@ from pathlib import Path
 import random
 import struct
 
-from benchmark_cuda_gqa_decode_splitk_online_prototype import Cuda, ptr, u32
+from cuda_driver import Cuda, ptr, u32
 
 
 def compare(
@@ -250,7 +250,7 @@ if __name__ == "__main__":
         (1, 0, 257, 201, 64, 3, 96),
     ]
 
-    cuda = Cuda(require_sm89=False)
+    cuda = Cuda()
     try:
         module = cuda.load_module(opts.artifact)
         for case in cases:

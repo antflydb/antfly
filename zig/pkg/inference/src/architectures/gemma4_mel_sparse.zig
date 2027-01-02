@@ -96,6 +96,7 @@ pub fn melSums(
 }
 
 test "finite sparse mel sums are bitwise identical to dense accumulation" {
+    try built_architectures.skipUnless(.gpt);
     const filters = [_]f32{
         0, 0,   0.25, 0.75, 0,   0,
         0, 0.5, 1.0,  0.5,  0,   0,
@@ -115,6 +116,7 @@ test "finite sparse mel sums are bitwise identical to dense accumulation" {
 }
 
 test "all-zero mel bands and non-finite rows preserve dense behavior" {
+    try built_architectures.skipUnless(.gpt);
     const filters = [_]f32{
         0, 0, 0, 0,
         0, 1, 0, 0,
@@ -143,6 +145,7 @@ test "all-zero mel bands and non-finite rows preserve dense behavior" {
 }
 
 test "sparse mel plan rejects malformed shapes and bounds" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectError(error.InvalidTensorShape, Plan.init(std.testing.allocator, &.{ 1, 2 }, 1, 3));
     try std.testing.expectError(error.InvalidTensorShape, Plan.init(std.testing.allocator, &.{}, 0, 1));
 
@@ -154,3 +157,5 @@ test "sparse mel plan rejects malformed shapes and bounds" {
     plan.spans[0].end = 5;
     try std.testing.expectError(error.InvalidTensorShape, melSums(&filters, &.{ 1, 2, 3, 4 }, plan, &out));
 }
+
+const built_architectures = @import("built.zig");

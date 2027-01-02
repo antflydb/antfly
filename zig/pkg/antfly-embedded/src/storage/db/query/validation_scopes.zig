@@ -60,8 +60,8 @@ pub const Scopes = struct {
         while (it.next()) |entry| : (i += 1) {
             if (work.steps >= max_steps) return null;
             work.steps += 1;
-            if (std.mem.eql(u8, entry.key_ptr.*, "*")) return null;
-            fields[i] = .{ .name = entry.key_ptr.*, .child = (try self.internValue(alloc, entry.value_ptr.*, work, depth + 1)) orelse return null };
+            if (std.mem.eql(u8, entry.key, "*")) return null;
+            fields[i] = .{ .name = entry.key, .child = (try self.internValue(alloc, entry.value, work, depth + 1)) orelse return null };
         }
         stable_sort.sort(Pending, fields, {}, struct {
             fn less(_: void, a: Pending, b: Pending) bool {
@@ -123,16 +123,16 @@ pub const Scopes = struct {
         while (it.next()) |entry| {
             if (steps.* >= max_steps) return false;
             steps.* += 1;
-            if (std.mem.eql(u8, entry.key_ptr.*, "*")) return false;
+            if (std.mem.eql(u8, entry.key, "*")) return false;
             var lo: usize = 0;
             var hi: usize = fields.len;
             while (lo < hi) {
                 const mid = lo + (hi - lo) / 2;
-                switch (std.mem.order(u8, self.name(fields[mid]), entry.key_ptr.*)) {
+                switch (std.mem.order(u8, self.name(fields[mid]), entry.key)) {
                     .lt => lo = mid + 1,
                     .gt => hi = mid,
                     .eq => {
-                        if (!self.coversValue(fields[mid].child, entry.value_ptr.*, steps, depth + 1)) return false;
+                        if (!self.coversValue(fields[mid].child, entry.value, steps, depth + 1)) return false;
                         break;
                     },
                 }

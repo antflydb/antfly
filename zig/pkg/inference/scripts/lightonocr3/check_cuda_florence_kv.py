@@ -83,7 +83,7 @@ def main():
                 torch.cuda.synchronize()
                 count = batch * (old + 1) * dim
                 gpu.launch(
-                    "florence_append_self_kv_f32",
+                    "antfly_append_gather_kv_rows_f32",
                     ((count + 255) // 256, 1),
                     256,
                     *map(pointer, (*outputs, *slabs, *rows)),

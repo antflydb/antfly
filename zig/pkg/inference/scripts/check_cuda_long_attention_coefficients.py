@@ -23,7 +23,7 @@ import sys
 from array import array
 from pathlib import Path
 
-from benchmark_cuda_gqa_decode_fused_prototype import Cuda, ptr, u32
+from cuda_driver import Cuda, ptr, u32
 
 
 REFERENCE_KEYS = (1, 1024, 1025, 1747, 2048, 2259, 2560, 2561)

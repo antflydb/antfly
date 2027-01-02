@@ -2019,6 +2019,30 @@ pub const HashJoin = struct {
         self.entries.appendAssumeCapacity(.{ .width = values.len, .next = if (key_hash) |hashed| self.heads.get(hashed) else null });
         if (key_hash) |hashed| self.heads.putAssumeCapacity(hashed, index);
     }
+    /// A read-only view of existing in-memory hash buckets. A negative
+    /// answer proves absence. Collisions still need the ordinary join.
+    /// Never expose payloads or consult spill storage to eliminate a row.
+    pub const CandidateKeys = struct {
+        heads: *const std.AutoHashMapUnmanaged(u64, usize),
+        width: usize,
+
+        pub fn empty(self: CandidateKeys) bool {
+            return self.heads.count() == 0;
+        }
+
+        pub fn mayMatch(self: CandidateKeys, values: []const Datum) !bool {
+            if (values.len != self.width) return error.InvalidSqlBackendResponse;
+            return self.heads.contains(try keyHash(values) orelse return false);
+        }
+    };
+
+    pub fn candidateKeys(self: *HashJoin, width: usize) ?CandidateKeys {
+        if (self.shared or self.disk != null or width == 0 or
+            (self.key_count != null and self.key_count.? != width)) return null;
+        self.sealed = true;
+        return .{ .heads = &self.heads, .width = width };
+    }
+
     pub fn probe(self: *HashJoin, keys: []const Datum) !Probe {
         if (!self.shared) self.sealed = true;
         if (self.key_count != null and self.key_count.? != keys.len) return error.InvalidSqlBackendResponse;

@@ -204,6 +204,19 @@ pub const Read = struct {
         self.detach_after_ns = null;
     }
     pub fn pin(self: *Read, a: A, owners: []const *DB, fences: []const DB.StatementReadFence) !void {
+        // SQL may hold additional fences, while a partial Cypher query may
+        // need only a subset of the authorized tables. Match actual owners
+        // before capturing any roots, including on unprotected databases.
+        if (self.pin_arena != null or owners.len != fences.len) return error.CatalogGenerationChanged;
+        for (owners, fences, 0..) |owner, *fence, i| {
+            if (fence.owner != @as(*const anyopaque, owner) or std.mem.indexOfScalar(*DB, self.owners, owner) == null or
+                std.mem.indexOfScalar(*DB, owners[0..i], owner) != null) return error.CatalogGenerationChanged;
+        }
+        for (self.graph.labels, self.tables) |label, *table| {
+            const db = try @import("tables.zig").get(self.handle, label.table);
+            if (std.mem.indexOfScalar(*DB, self.owners, db) == null) return error.CatalogGenerationChanged;
+            table.* = .{ .name = label.table, .db = db };
+        }
         self.pin_arena = std.heap.ArenaAllocator.init(a);
         errdefer {
             self.pin_arena.?.deinit();
@@ -215,28 +228,26 @@ pub const Read = struct {
         var initialized: usize = 0;
         errdefer for (pinned[0..initialized]) |*entry| entry.cut.deinit();
         for (owners, fences) |owner, *fence| {
-            const table = for (self.graph.labels) |label| {
-                if ((try @import("tables.zig").get(self.handle, label.table)) == owner) break label.table;
+            const table = for (self.tables) |binding| {
+                if (binding.db == owner) break binding.name;
             } else continue;
             const entry = &pinned[initialized];
             entry.* = .{ .source = owner, .core = owner.core, .cut = try owner.captureCypherPinnedSnapshot(owned, fence, self.graph, table) };
             entry.cut.now = now;
             initialized += 1;
         }
-        for (self.graph.labels, self.tables) |label, *table| table.* = .{ .name = label.table, .db = try @import("tables.zig").get(self.handle, label.table) };
         const tables = try owned.alloc(PinnedAdapter.Table, self.graph.labels.len);
         var table_count: usize = 0;
-        for (self.graph.labels) |label| {
-            const source = try @import("tables.zig").get(self.handle, label.table);
+        for (self.tables) |binding| {
             const owner = for (pinned[0..initialized]) |*entry| {
-                if (entry.source == source) break entry;
+                if (entry.source == binding.db) break entry;
             } else {
                 if (!self.partial_graph) return error.CatalogGenerationChanged;
                 continue;
             };
             const table = &tables[table_count];
             table_count += 1;
-            table.* = .{ .name = label.table, .storage_name = try @import("tables.zig").storageName(self.handle, label.table), .db = owner };
+            table.* = .{ .name = binding.name, .storage_name = try @import("tables.zig").storageName(self.handle, binding.name), .db = owner };
         }
         self.pinned_adapter = .{ .partitioned = self.partial_graph, .tables = tables[0..table_count], .ttl_now_ns = now, .authority = .{ .ptr = self, .bind = bind, .checkpoint = checkpoint, .project = project, .project_relationship = projectRelationship, .ordered_projection = true } };
         self.pinned = pinned[0..initialized];
@@ -696,6 +707,143 @@ test "capi embedded graph producer cardinality proves emptiness at the pinned cu
     defer current.abort();
     try std.testing.expectEqual(@as(?u64, 1), try counts.loadOrProveEmptyFromTxn(&current));
     try std.testing.expectEqual(@as(?u64, null), try counts.loadOrProveEmptyFromTxn(&legacy));
+}
+
+test "capi embedded graph and SQL retain protected physical snapshots across aliases and expiry" {
+    const t = std.testing;
+    const sql_catalog = h.antfly.capi_dependencies.sql_catalog;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parent = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/db", .{parent}, 0);
+    const keyring = try std.fmt.allocPrintSentinel(a, "{s}/ring.json", .{parent}, 0);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ring.json", .data =
+        \\{"active":"test","keys":[{"id":"test","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    var raw: ?*anyopaque = null;
+    try t.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_open_with_keyring(path, "statement-owner", keyring, null, &raw));
+    defer api.antfly_db_close(raw);
+    {
+        var output: h.capi.Buffer = .{};
+        defer api.antfly_buffer_free(&output);
+        try t.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_sql_json(raw, .fromSlice("{\"statement\":\"CREATE TABLE docs (id TEXT)\"}"), &output));
+        api.antfly_buffer_free(&output);
+        try t.expectEqual(h.capi.ErrorCode.ok, antfly_db_graph_catalog_json(raw, .fromSlice("{\"action\":\"put\",\"name\":\"g\",\"definition\":{\"labels\":[{\"name\":\"D\",\"table\":\"docs\"}],\"relationships\":[]}}"), &output));
+    }
+    const guard = api.enterHandle(raw, .exclusive).?;
+    defer guard.leave();
+    try t.expect(guard.entry_error == null);
+    const db = try @import("tables.zig").get(guard.handle, "docs");
+    try @import("tables.zig").create(guard.handle, "articles", "{}", false);
+    const articles = try @import("tables.zig").get(guard.handle, "articles");
+    const relational = db.core.primary_store_owner.lsmBackend().?.statementReadStats().?;
+    const document = articles.core.primary_store_owner.lsmBackend().?.statementReadStats().?;
+    try t.expect(!std.mem.eql(u8, &relational.store_id, &document.store_id));
+    const readers = relational.readers;
+    var adapter = @import("sql.zig").Adapter(h.antfly){ .handle = guard.handle, .db = db, .table_name = "docs" };
+    const backend = adapter.backend();
+    const scan = sql_catalog.StatementScan{
+        .table = try backend.vtable.resolve(backend.ptr, a, .{ .table = "docs" }, .read),
+        .request = .{ .fields = &.{"id"}, .limit = 1 },
+    };
+    const article = sql_catalog.StatementScan{
+        .table = try backend.vtable.resolve(backend.ptr, a, .{ .table = "articles" }, .read),
+        .request = .{ .fields = &.{"_id"}, .limit = 1 },
+    };
+    try t.expect(scan.table.storage_mode == .relational and article.table.storage_mode == .document);
+    try t.expectEqual(@as(usize, 0), readers.load(.acquire));
+    try t.expectEqual(@as(usize, 0), document.readers.load(.acquire));
+    {
+        const statement = try backend.vtable.open_statement.?(backend.ptr, a, &.{ article, scan, article, scan });
+        defer statement.close(statement.ptr);
+        try t.expectEqual(@as(usize, 1), readers.load(.acquire));
+        try t.expectEqual(@as(usize, 1), document.readers.load(.acquire));
+
+        // The fences are gone. Both aliases must still see the original
+        // empty table, even if the first page is pulled after a new write.
+        try articles.batch(.{ .writes = &.{.{ .key = "later", .value = "{}" }}, .sync_level = .full_index });
+        for (statement.cursors) |cursor| {
+            const page = try cursor.next(cursor.ptr, a, 1);
+            defer page.deinit();
+            try t.expectEqual(@as(usize, 0), page.rows.len);
+        }
+        const independent = (try backend.vtable.open_scan.?(backend.ptr, a, scan.table, scan.request)).?;
+        defer independent.close(independent.ptr);
+        const current = (try backend.vtable.open_scan.?(backend.ptr, a, article.table, article.request)).?;
+        defer current.close(current.ptr);
+        try t.expectEqual(@as(usize, 2), readers.load(.acquire));
+        try t.expectEqual(@as(usize, 2), document.readers.load(.acquire));
+        const page = try current.next(current.ptr, a, 1);
+        defer page.deinit();
+        try t.expectEqual(@as(usize, 1), page.rows.len);
+        try t.expectEqualStrings("later", page.rows[0].id);
+    }
+    try t.expectEqual(@as(usize, 0), readers.load(.acquire));
+    try t.expectEqual(@as(usize, 0), document.readers.load(.acquire));
+    // Both owners have live cursors before the final stale alias fails.
+    // Release all sessions before releasing their shared snapshots.
+    var invalid = scan;
+    invalid.table.schema_version +%= 1;
+    if (backend.vtable.open_statement.?(backend.ptr, a, &.{ scan, article, invalid })) |unexpected| {
+        unexpected.close(unexpected.ptr);
+        return error.TestUnexpectedResult;
+    } else |err| try t.expect(err == error.PreparedGenerationChanged);
+    var stale = scan.table;
+    stale.id = article.table.id;
+    if (backend.vtable.open_scan.?(backend.ptr, a, stale, scan.request)) |unexpected| {
+        if (unexpected) |cursor| cursor.close(cursor.ptr);
+        return error.TestUnexpectedResult;
+    } else |err| try t.expect(err == error.PreparedGenerationChanged);
+    try t.expectEqual(@as(usize, 0), readers.load(.acquire));
+    try t.expectEqual(@as(usize, 0), document.readers.load(.acquire));
+
+    const graph = try catalog.graph(a, try catalog.get(a, guard.handle, "g"));
+    const owners = [_]*DB{db};
+    var root = try guard.handle.db.acquireCypherReadAuthority(a, "", "default");
+    defer root.release();
+    var leases = [_]DB.CypherReadLease{try db.acquireCypherReadAuthority(a, "", "default")};
+    defer leases[0].release();
+    var tables: [1]DB.CypherBackend.Table = undefined;
+    var read: Read = .{ .handle = guard.handle, .graph = graph, .owners = &owners, .leases = &leases, .tables = &tables, .schemas = &.{scan.table.schema_version}, .root_lease = &root };
+    try read.watch(a);
+    defer read.unwatch();
+    {
+        var other = (try articles.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+        defer other.release();
+        defer read.unpin();
+        try t.expectError(error.CatalogGenerationChanged, read.pin(a, &owners, &.{other}));
+        try t.expectError(error.CatalogGenerationChanged, read.pin(a, &.{articles}, &.{other}));
+        var released = (try db.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+        released.release();
+        try t.expectError(error.CatalogGenerationChanged, read.pin(a, &owners, &.{released}));
+        try t.expectEqual(@as(usize, 0), readers.load(.acquire));
+    }
+    for ([_]bool{ false, true }) |nested| {
+        const outer = if (nested) try backend.vtable.open_statement.?(backend.ptr, a, &.{ scan, scan }) else null;
+        defer if (outer) |statement| statement.close(statement.ptr);
+        const sql_readers: usize = @intFromBool(nested);
+        try t.expectEqual(sql_readers, readers.load(.acquire));
+        {
+            var fence = (try db.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+            defer fence.release();
+            try read.pin(a, &owners, &.{fence});
+        }
+        {
+            defer read.unpin();
+            try t.expectEqual(sql_readers + 1, readers.load(.acquire));
+            try Read.checkpoint(&read);
+            const deadline = read.deadline_ns;
+            defer read.deadline_ns = deadline;
+            read.deadline_ns = 0;
+            try t.expectError(error.RowPolicyAuthenticationRequired, Read.checkpoint(&read));
+            try t.expectEqual(sql_readers + 1, readers.load(.acquire));
+        }
+        try t.expectEqual(sql_readers, readers.load(.acquire));
+    }
+    try t.expectEqual(@as(usize, 0), readers.load(.acquire));
 }
 
 test "capi embedded graph detached reads retain roots and revalidate replacement tables" {

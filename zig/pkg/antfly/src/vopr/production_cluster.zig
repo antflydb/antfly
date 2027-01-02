@@ -5662,6 +5662,7 @@ pub const Fixture = struct {
         var cache = try lake_parquet_rowgroup.PersistentObjectRangeCache.initWithPolicyAndResources(
             self.sim.io(),
             cache_root,
+            .plaintext,
             .{
                 .max_total_bytes = 1024 * 1024,
                 .max_entries = 8,

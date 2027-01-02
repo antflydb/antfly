@@ -180,6 +180,7 @@ const FeatureCache = struct {
 };
 
 test "Metal softcapped vocabulary LoRA restores spilled BF16 batches and their exact FP32 expansion" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try Provider.create();
     defer provider.deinitOwned();
@@ -207,7 +208,22 @@ test "Metal softcapped vocabulary LoRA restores spilled BF16 batches and their e
     }
 }
 
+const ir = @import("ml").graph.training.regions;
+const HeadPrograms = struct {
+    score: ir.FusedReadout,
+    weights: ir.FusedReadout,
+
+    fn init(width: usize, vocab: usize, rank: usize) !HeadPrograms {
+        const rule = @import("ml").graph.training.LowRank{ .linear = .{ .rows = 1, .inputs = width, .outputs = vocab }, .rank = rank };
+        return .{
+            .score = try ir.FusedReadout.lower(&try ir.readout(alloc, .score, false, rule)),
+            .weights = try ir.FusedReadout.lower(&try ir.readout(alloc, .weights, false, rule)),
+        };
+    }
+};
+
 const Trainer = struct {
+    programs: HeadPrograms,
     provider: *Provider,
     a: Parameter,
     b: Parameter,
@@ -223,64 +239,76 @@ const Trainer = struct {
         var base = try tensor(self.provider, .f32, rows * self.vocab);
         defer base.deinit();
         const runtime = self.provider.raw_decode_runtime.?;
-        const projection: metal.DenseBf16Projection = .{ .rows = @intCast(rows), .input_width = @intCast(self.width), .output_width = @intCast(self.vocab) };
-        {
-            try metal.beginFrame(runtime);
-            errdefer metal.cancelFrame(runtime) catch {};
-            try projection.encode(runtime, &batch.bf16, &self.head, &base);
-            try metal.submitFrame(runtime);
-        }
-        try metal.waitFrame(runtime);
-        var forward = try metal.decoderRuntimeLoraLinearF32Device(self.provider, batch.features, base, self.a.weight, self.b.weight, rows, self.width, self.rank, self.vocab, 1) orelse return error.MetalLoRAUnavailable;
-        defer forward.after_a.deinit();
-        defer forward.after_b.deinit();
-        defer forward.output.deinit();
-        var gradient = try tensor(self.provider, .f32, rows * self.vocab);
-        defer gradient.deinit();
-        var losses = try tensor(self.provider, .f32, rows);
-        defer losses.deinit();
-        var labels = try tensor(self.provider, .i32, rows);
-        defer labels.deinit();
-        try labels.uploadBytes(std.mem.sliceAsBytes(batch.targets));
-        {
-            try metal.beginFrame(runtime);
-            errdefer metal.cancelFrame(runtime) catch {};
-            try metal.softcappedSparseNllVjp(runtime, @intCast(rows), @intCast(self.vocab), self.cap, &forward.output, &labels, &gradient, &losses);
-            try metal.submitFrame(runtime);
-        }
-        const host_loss = try alloc.alloc(f32, rows);
-        defer alloc.free(host_loss);
-        try losses.downloadF32Into(host_loss);
+        const plan = if (step != null) &self.programs.weights else &self.programs.score;
+        var forward: ?metal.LoraLinearF32DeviceResult = null;
+        defer if (forward) |*saved| {
+            saved.after_a.deinit();
+            saved.after_b.deinit();
+            saved.output.deinit();
+        };
+        var gradient: ?Tensor = null;
+        defer if (gradient) |*g| g.deinit();
         var total: f64 = 0;
-        for (host_loss) |value| total += value;
-        if (!std.math.isFinite(total)) return error.NonFiniteTrainingLoss;
-        if (step) |number| {
-            var back = try metal.decoderRuntimeLoraLinearBackwardF32Device(self.provider, batch.features, forward.after_a, self.b.weight, gradient, rows, self.width, self.rank, self.vocab, 1) orelse return error.MetalLoRAUnavailable;
-            defer back.grad_a.deinit();
-            defer back.grad_b.deinit();
-            defer back.grad_after_a.deinit();
-            const grads = [2]Tensor{ back.grad_a, back.grad_b };
-            var norms = try tensor(self.provider, .f32, 2);
-            defer norms.deinit();
-            if (!try metal.decoderRuntimeTrainingSumSquaresManyF32(self.provider, &grads, &.{ grads[0].elemCount(), grads[1].elemCount() }, norms))
-                return error.MetalGradientNormUnavailable;
-            var sums: [2]f32 = undefined;
-            try norms.downloadF32Into(&sums);
-            if (!std.math.isFinite(sums[0]) or !std.math.isFinite(sums[1])) return error.NonFiniteTrainingGradient;
-            const t: f32 = @floatFromInt(number);
-            for ([_]*Parameter{ &self.a, &self.b }, grads) |param, grad| {
-                if (!try metal.decoderRuntimeTrainingAdamWF32(self.provider, param.weight, grad, param.m, param.v, grad.elemCount(), .{
-                    .lr = self.lr,
-                    .beta1 = 0.9,
-                    .beta2 = 0.999,
-                    .eps = 1e-8,
-                    .weight_decay = 0,
-                    .bias_correction1 = 1 - std.math.pow(f32, 0.9, t),
-                    .bias_correction2 = 1 - std.math.pow(f32, 0.999, t),
-                    .grad_scale = 1,
-                })) return error.MetalAdamWUnavailable;
-            }
-        }
+        for (plan.steps()) |stage| switch (stage) {
+            .frozen => {
+                const projection: metal.DenseBf16Projection = .{ .rows = @intCast(rows), .input_width = @intCast(self.width), .output_width = @intCast(self.vocab) };
+                {
+                    try metal.beginFrame(runtime);
+                    errdefer metal.cancelFrame(runtime) catch {};
+                    try projection.encode(runtime, &batch.bf16, &self.head, &base);
+                    try metal.submitFrame(runtime);
+                }
+                try metal.waitFrame(runtime);
+            },
+            .adapter => forward = try metal.decoderRuntimeLoraLinearF32Device(self.provider, batch.features, base, self.a.weight, self.b.weight, rows, self.width, self.rank, self.vocab, 1) orelse return error.MetalLoRAUnavailable,
+            .loss => {
+                gradient = try tensor(self.provider, .f32, rows * self.vocab);
+                var losses = try tensor(self.provider, .f32, rows);
+                defer losses.deinit();
+                var labels = try tensor(self.provider, .i32, rows);
+                defer labels.deinit();
+                try labels.uploadBytes(std.mem.sliceAsBytes(batch.targets));
+                {
+                    try metal.beginFrame(runtime);
+                    errdefer metal.cancelFrame(runtime) catch {};
+                    try metal.softcappedSparseNllVjp(runtime, @intCast(rows), @intCast(self.vocab), self.cap, &forward.?.output, &labels, &gradient.?, &losses);
+                    try metal.submitFrame(runtime);
+                }
+                const host_loss = try alloc.alloc(f32, rows);
+                defer alloc.free(host_loss);
+                try losses.downloadF32Into(host_loss);
+                for (host_loss) |value| total += value;
+                if (!std.math.isFinite(total)) return error.NonFiniteTrainingLoss;
+            },
+            .backward => {
+                const number = step.?;
+                var back = try metal.decoderRuntimeLoraLinearBackwardF32Device(self.provider, batch.features, forward.?.after_a, self.b.weight, gradient.?, rows, self.width, self.rank, self.vocab, 1) orelse return error.MetalLoRAUnavailable;
+                defer back.grad_a.deinit();
+                defer back.grad_b.deinit();
+                defer back.grad_after_a.deinit();
+                const grads = [2]Tensor{ back.grad_a, back.grad_b };
+                var norms = try tensor(self.provider, .f32, 2);
+                defer norms.deinit();
+                if (!try metal.decoderRuntimeTrainingSumSquaresManyF32(self.provider, &grads, &.{ grads[0].elemCount(), grads[1].elemCount() }, norms))
+                    return error.MetalGradientNormUnavailable;
+                var sums: [2]f32 = undefined;
+                try norms.downloadF32Into(&sums);
+                if (!std.math.isFinite(sums[0]) or !std.math.isFinite(sums[1])) return error.NonFiniteTrainingGradient;
+                const t: f32 = @floatFromInt(number);
+                for ([_]*Parameter{ &self.a, &self.b }, grads) |param, grad| {
+                    if (!try metal.decoderRuntimeTrainingAdamWF32(self.provider, param.weight, grad, param.m, param.v, grad.elemCount(), .{
+                        .lr = self.lr,
+                        .beta1 = 0.9,
+                        .beta2 = 0.999,
+                        .eps = 1e-8,
+                        .weight_decay = 0,
+                        .bias_correction1 = 1 - std.math.pow(f32, 0.9, t),
+                        .bias_correction2 = 1 - std.math.pow(f32, 0.999, t),
+                        .grad_scale = 1,
+                    })) return error.MetalAdamWUnavailable;
+                }
+            },
+        };
         return total / @as(f64, @floatFromInt(rows));
     }
 };
@@ -371,7 +399,8 @@ fn score(io: std.Io, args: *std.process.Args.Iterator) !void {
         break :blk .{ &runtime.model, &runtime.provider };
     };
     const graph = @import("architectures/inkling2_training_metal.zig");
-    var params: graph.Parameters = .{};
+    const forward = try @import("ml").graph.training.regions.routedVisit(alloc, .forward);
+    var params: graph.Parameters = .{ .program = &forward };
     for (&model.layers, &params.attention) |*layer, *projections| {
         for (&layer.attention.adapters, projections) |*slot, *dest| {
             if (slot.*) |*f| dest.* = .{ .a = .{ .v = &f.a }, .b = .{ .v = &f.b }, .scale = f.scale };
@@ -498,6 +527,7 @@ fn writeScoreReceipt(io: std.Io, dir: std.Io.Dir, path: []const u8, rows: anytyp
 }
 
 test "Inkling score receipt can be retried after failure and preserves a completed result" {
+    try built_architectures.skipUnless(.inkling2);
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -526,7 +556,7 @@ pub fn main(init: std.process.Init) !void {
         const output = args.next() orelse return error.InvalidArguments;
         if (args.next() != null) return error.InvalidArguments;
         try requireFreshOutput(init.io, output);
-        return @import("finetune/inkling2_merge_metal.zig").run(init.io, base, adapter, output, package);
+        return @import("finetune/lora_merge.zig").run(init.io, base, adapter, output, package);
     }
     if (std.mem.eql(u8, dir, "--help")) {
         std.debug.print("usage: antfly-inference-inkling2-train-metal MODEL DATASET.jsonl OUTPUT_DIR [--eval-dataset DATASET.jsonl] [--rank N] [--steps N] [--learning-rate RATE] [--max-tokens N] [--seed N] [--targets head|attention|all] [--save-state] [--checkpoint-every N] [--resume-state FILE] [--capture-trajectory DIR]\n", .{});
@@ -624,7 +654,7 @@ pub fn main(init: std.process.Init) !void {
     defer pa.deinit();
     var pb = try Parameter.init(&provider, hb);
     defer pb.deinit();
-    var trainer: Trainer = .{ .provider = &provider, .head = head, .a = pa, .b = pb, .width = width, .vocab = vocab, .rank = rank, .cap = text.final_logit_softcapping, .lr = device_rate };
+    var trainer: Trainer = .{ .programs = try HeadPrograms.init(width, vocab, rank), .provider = &provider, .head = head, .a = pa, .b = pb, .width = width, .vocab = vocab, .rank = rank, .cap = text.final_logit_softcapping, .lr = device_rate };
     const training = batches[0..examples.len];
     const heldout = batches[examples.len..];
     const before = try evaluate(&cache, &trainer, training);
@@ -695,10 +725,12 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test {
+    try built_architectures.skipUnless(.inkling2);
     _ = decoder;
 }
 
 test "Metal softcapped vocabulary LoRA follows the stable loss and optimizer direction" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try Provider.create();
     defer provider.deinitOwned();
@@ -717,7 +749,7 @@ test "Metal softcapped vocabulary LoRA follows the stable loss and optimizer dir
     defer pa.deinit();
     var pb = try Parameter.init(&provider, &b_initial);
     defer pb.deinit();
-    var trainer: Trainer = .{ .provider = &provider, .head = head, .a = pa, .b = pb, .width = 2, .vocab = 3, .rank = 1, .cap = 1, .lr = 0.01 };
+    var trainer: Trainer = .{ .programs = try HeadPrograms.init(2, 3, 1), .provider = &provider, .head = head, .a = pa, .b = pb, .width = 2, .vocab = 3, .rank = 1, .cap = 1, .lr = 0.01 };
     const batch: Batch = .{ .bf16 = bf, .features = features, .targets = &.{ 0, 2 } };
     const initial = try trainer.loss(batch, 1);
     const t = std.math.tanh(@as(f64, 1));
@@ -729,6 +761,7 @@ test "Metal softcapped vocabulary LoRA follows the stable loss and optimizer dir
 }
 
 test "Metal training weight mapping retains unaligned file ranges after close" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -754,6 +787,7 @@ test "Metal training weight mapping retains unaligned file ranges after close" {
 }
 
 test "Metal softcapped vocabulary LoRA loss and VJP span multiple SIMD reductions" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try Provider.create();
     defer provider.deinitOwned();
@@ -798,6 +832,7 @@ test "Metal softcapped vocabulary LoRA loss and VJP span multiple SIMD reduction
 }
 
 test "Metal softcapped vocabulary LoRA preserves the eager unpadded loss and target VJP" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try Provider.create();
     defer provider.deinitOwned();
@@ -863,6 +898,7 @@ test "Metal softcapped vocabulary LoRA preserves the eager unpadded loss and tar
 }
 
 test "Metal sequence tape differentiates causal grouped attention and the sink" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     const sequence = @import("finetune/sequence_metal_tape.zig");
     var provider = try Provider.create();
@@ -926,6 +962,7 @@ fn smallExpertSum(x: [32]f64) f64 {
 }
 
 test "Metal sequence tape routed expert and router adjoints match independent dense derivatives" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     const sequence = @import("finetune/sequence_metal_tape.zig");
     var provider = try Provider.create();
@@ -1012,6 +1049,7 @@ test "Metal sequence tape routed expert and router adjoints match independent de
 }
 
 test "Metal sequence tape preserves scaled BF16 scores before adding relative bias" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     const seq = @import("finetune/sequence_metal_tape.zig");
     var provider = try Provider.create();
@@ -1041,3 +1079,5 @@ test "Metal sequence tape preserves scaled BF16 scores before adding relative bi
     // bias addition gives 0.5078125 and changes the gated context.
     try std.testing.expectEqual(@as(f32, 0.251953125), value[0]);
 }
+
+const built_architectures = @import("architectures/built.zig");

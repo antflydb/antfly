@@ -58,6 +58,13 @@ const statement_failures = [_]anyerror{
     error.TimelineDagBusy,
     error.TimelineDagAttemptConflict,
     error.TimelineDagInvalidMutation,
+    error.StatementStoreRootEnrollmentRequired,
+    error.TimelineRowPolicyDenied,
+    error.TimelineRowPolicyAuthenticationRequired,
+    error.TimelineRowPolicyCatalogChanged,
+    error.TimelineRowPolicyForbidden,
+    error.TimelineRowPolicyMutationUnsupported,
+    error.TimelineRowPolicyUnsupported,
 };
 
 fn fail(index: u8) anyerror!u64 {

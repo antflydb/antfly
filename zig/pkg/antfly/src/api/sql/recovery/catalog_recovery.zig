@@ -27,6 +27,17 @@ const A = std.mem.Allocator;
 const Context = sources.api_operation.RequestContext;
 pub const Receipt = catalog.CatalogOperationReceipt;
 pub const max_token_bytes = 8192;
+
+/// Return a proven rejection to the SQL executor. After possible submission
+/// the caller must consult its exact journal entry and retain an unknown
+/// receipt when the entry cannot be observed. Never resubmit here.
+pub fn journaledReply(result: anyerror![]u8) error{MetadataMutationNotApplied}!?[]u8 {
+    return result catch |err| switch (err) {
+        error.MetadataMutationNotApplied => return error.MetadataMutationNotApplied,
+        else => return null,
+    };
+}
+
 const base64 = std.base64.url_safe_no_pad;
 pub const Token = struct { version: u8, kind: Receipt.Kind, observed_revision: u64, request: seq.Mutation };
 

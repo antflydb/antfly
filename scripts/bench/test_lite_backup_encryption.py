@@ -713,6 +713,43 @@ def test_pair_rejects_replacement_before_next_restore(paired_kit, monkeypatch, f
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("copy", [False, True], ids=["same-path", "same-bytes"])
+def test_restore_baseline_requires_distinct_builds(paired_kit, tmp_path, capsys, copy):
+    argv, calls = paired_kit
+    binary = Path(argv[argv.index("--binary") + 1])
+    baseline = binary
+    if copy:
+        baseline = tmp_path / "baseline"
+        baseline.write_bytes(binary.read_bytes())
+    argv.remove("--compare-file-encryption")
+    argv.extend(["--restore-baseline", str(baseline)])
+    with pytest.raises(SystemExit) as error:
+        bench.main()
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert "distinct CLI builds" in output.err
+    assert not output.out and not calls
+
+
+def test_restore_baseline_alternates_distinct_builds(paired_kit, tmp_path, capsys):
+    argv, calls = paired_kit
+    binary = Path(argv[argv.index("--binary") + 1])
+    baseline = tmp_path / "baseline"
+    baseline.write_bytes(b"earlier build")
+    argv.remove("--compare-file-encryption")
+    argv.extend(["--restore-baseline", str(baseline)])
+    bench.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["binary_sha256"] == bench.archive_sha256(binary)
+    assert report["baseline_binary_sha256"] == bench.archive_sha256(baseline)
+    assert [Path(command[0]) for command in calls] == [
+        baseline.resolve(),
+        binary.resolve(),
+        binary.resolve(),
+        baseline.resolve(),
+    ]
+
+
 @pytest.mark.parametrize("minimum,limit", [(8, 20), (9, 20), (8, 19)])
 def test_paired_checks_report_results_even_on_failure(
     paired_kit, capsys, minimum, limit
@@ -817,6 +854,16 @@ def test_cold_reader_runs_fingerprinted_sdk(
     original_measure, original_scan = bench.measure, bench.subprocess.check_output
     readers = []
 
+    def sample(seconds, ms):
+        return {
+            "latency_samples": 1,
+            "queries_per_second": 1 / seconds,
+            "first_query_ms": ms,
+            "p50_ms": ms,
+            "p95_ms": ms,
+            "p99_ms": ms,
+        }
+
     def measure(command, *, env=None, stdout=None):
         if "--index-worker" not in command:
             return original_measure(command)
@@ -826,8 +873,8 @@ def test_cold_reader_runs_fingerprinted_sdk(
             "verified_index_segments": 1,
             "first_batch_seconds": 0.01,
             "repeat_batch_seconds": 0.005,
-            "first_pass": {"latency_samples": 1, "p95_ms": 9},
-            "repeat_pass": {"latency_samples": 1, "p95_ms": 4},
+            "first_pass": sample(0.01, 9),
+            "repeat_pass": sample(0.005, 4),
         }
         if incomplete and len(readers) == 3:
             del receipt[incomplete]

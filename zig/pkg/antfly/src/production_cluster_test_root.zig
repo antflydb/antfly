@@ -38,4 +38,5 @@ test {
     _ = @import("vopr/full_cluster.zig");
     _ = @import("metadata/vopr_harness.zig");
     _ = @import("data/statement_merge.zig");
+    _ = @import("api/integration_test.zig");
 }

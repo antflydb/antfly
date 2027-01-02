@@ -80,7 +80,7 @@ pub fn verifyArtifactBytes(artifact: *const ValidatedArtifact, bytes: []const u8
         var decoded: [32]u8 = undefined;
         _ = std.fmt.hexToBytes(&decoded, expected) catch return error.ChecksumMismatch;
         var actual: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
+        @import("../util/sha256.zig").Sha256.hash(bytes, &actual, .{});
         if (!std.mem.eql(u8, &decoded, &actual)) return error.ChecksumMismatch;
     }
 }
@@ -142,7 +142,7 @@ pub fn verifyOpenedArtifactSha256AndStampWithControl(io: std.Io, file: std.Io.Fi
     const stat = try file.stat(io);
     if (stat.kind != .file or stat.size != artifact.size) return error.InvalidManagedDownload;
 
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var hasher = @import("../util/sha256.zig").Sha256.init(.{});
     var buf: [64 * 1024]u8 = undefined;
     var offset: u64 = 0;
     while (true) {

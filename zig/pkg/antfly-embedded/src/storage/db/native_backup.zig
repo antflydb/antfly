@@ -196,8 +196,10 @@ pub const LoadedManifest = struct {
             if (@backingInt(reason) < @backingInt(invalid.reason)) invalid.reason = reason;
             return;
         }
+        const owned = try self.alloc.dupe(u8, name);
+        errdefer self.alloc.free(owned);
         try self.invalid_projections.append(self.alloc, .{
-            .name = try self.alloc.dupe(u8, name),
+            .name = owned,
             .reason = reason,
         });
     }
@@ -932,9 +934,8 @@ pub fn validateAndMaterializeWithCancellation(
         error.FileNotFound => return null,
         else => return err,
     };
-    defer alloc.free(raw);
-
-    var loaded = try parseManifestBytes(alloc, raw);
+    const manifest_size = raw.len;
+    var loaded = try parseOwnedManifestBytes(alloc, raw);
     errdefer loaded.deinit();
     const manifest = loaded.value();
 
@@ -968,7 +969,7 @@ pub fn validateAndMaterializeWithCancellation(
         }
     }
 
-    try validateCompleteInventory(alloc, io, snapshot_root, manifest, raw.len, cancellation);
+    try validateCompleteInventory(alloc, io, snapshot_root, manifest, manifest_size, cancellation);
     for (manifest.artifacts) |artifact| {
         try ensureActive(cancellation);
         if (!isGeneratedArtifact(artifact.path)) continue;
@@ -978,7 +979,7 @@ pub fn validateAndMaterializeWithCancellation(
         defer alloc.free(source);
         const destination = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ destination_root, artifact.install_path });
         defer alloc.free(destination);
-        _ = try copyArtifact(io, source, destination, cancellation, null, artifact);
+        _ = try copyArtifact(io, source, destination, cancellation, null, ExpectedFile.fromArtifact(artifact));
     }
     return loaded;
 }
@@ -987,10 +988,27 @@ pub fn validateAndMaterializeWithCancellation(
 /// logical inventory before any artifact bytes are admitted. The caller may
 /// then materialize exactly the declared files from a local or remote source.
 pub fn parseManifestBytes(alloc: Allocator, raw: []const u8) !LoadedManifest {
+    return validateDecodedManifest(alloc, try decodeManifestBytes(alloc, raw));
+}
+
+/// Consumes an input allocated with `alloc` on success or failure. Release
+/// the encoded copy before indexing artifact paths or reading the corpus.
+pub fn parseOwnedManifestBytes(alloc: Allocator, raw: []u8) !LoadedManifest {
+    const parsed = blk: {
+        defer alloc.free(raw);
+        break :blk try decodeManifestBytes(alloc, raw);
+    };
+    return validateDecodedManifest(alloc, parsed);
+}
+
+fn decodeManifestBytes(alloc: Allocator, raw: []const u8) !std.json.Parsed(Manifest) {
     if (raw.len == 0 or raw.len > max_manifest_bytes)
         return error.InvalidNativeBackupManifest;
-    const parsed = record_reader.parseFromSlice(Manifest, alloc, raw, .{ .allocate = .alloc_always }) catch
+    return record_reader.parseFromSlice(Manifest, alloc, raw, .{ .allocate = .alloc_always }) catch
         return error.InvalidNativeBackupManifest;
+}
+
+fn validateDecodedManifest(alloc: Allocator, parsed: std.json.Parsed(Manifest)) !LoadedManifest {
     var loaded = LoadedManifest{ .alloc = alloc, .parsed = parsed };
     errdefer loaded.deinit();
     const manifest = loaded.value();
@@ -1166,16 +1184,14 @@ fn validateProjectionInventory(capture_target_sequence: u64, projections: []cons
 
 fn validatePrimary(primary: Primary) !void {
     if (primary.origin) |origin| try origin.validate();
-    const supported = (std.mem.eql(u8, primary.artifact_format, "antfly-kv-stream") and
-        primary.artifact_version == 2) or
-        (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
-            (primary.artifact_version == 1 or wal_checkpoint.isAesVersion(primary.artifact_version)));
-    if (!supported or primary.source_backend.len == 0 or
-        (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
-            !std.mem.eql(u8, primary.source_backend, "lsm")))
-    {
-        return error.InvalidNativeBackupManifest;
+    if (primary.source_backend.len == 0) return error.InvalidNativeBackupManifest;
+    if (std.mem.eql(u8, primary.artifact_format, "antfly-kv-stream")) {
+        if (primary.artifact_version != 2) return error.InvalidNativeBackupManifest;
+        return;
     }
+    if (!std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") or
+        !std.mem.eql(u8, primary.source_backend, "lsm")) return error.InvalidNativeBackupManifest;
+    _ = try wal_checkpoint.credentialForVersion(primary.artifact_version);
 }
 
 pub fn isLogical(manifest: *const Manifest) bool {
@@ -1215,6 +1231,80 @@ fn validatePrimaryInventory(manifest: *const Manifest) !void {
         if (!physical or !validLsmCheckpointArtifactPath(artifact.path))
             return error.InvalidNativeBackupManifest;
     }
+}
+
+test "directory native checkpoint credentials reject unknown physical versions before mounting" {
+    const mount: @import("protection.zig").Mount = .{ .primary = null };
+    const io = std.testing.io;
+    const plain = try mount.checkpoint(io, 1);
+    try std.testing.expect(plain.directory_key == null and plain.wal_protection == null);
+    try std.testing.expect(plain.backend.read_only and !plain.backend.create_if_missing);
+    for ([_]u32{ 2, wal_checkpoint.directory_aes_version }) |v|
+        try std.testing.expectError(error.LsmWalKeyRequired, mount.checkpoint(io, v));
+    try std.testing.expectError(error.LsmDirectoryKeyRequired, mount.checkpoint(io, wal_checkpoint.managed_aes_version));
+    for ([_]u32{ 0, 3, 4, 5, 8, std.math.maxInt(u32) }) |v| {
+        try std.testing.expectError(error.InvalidNativeBackupManifest, mount.checkpoint(io, v));
+        try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimary(.{
+            .source_backend = "lsm",
+            .artifact_format = "antfly-lsm-checkpoint",
+            .artifact_version = v,
+        }));
+    }
+}
+
+test "native backup origin releases the encoded protected manifest before restore" {
+    const hash: [64]u8 = @splat('a');
+    const files = [_]Artifact{
+        .{ .path = "primary-lsm/" ++ directory_key.basename, .install_path = directory_key.basename, .role = .primary, .size_bytes = 256, .sha256 = &hash, .projection_name = "" },
+        .{ .path = "primary-lsm/manifest.bin", .install_path = "manifest.bin", .role = .primary, .size_bytes = 128, .sha256 = &hash, .projection_name = "" },
+    };
+    var snapshot: Manifest = .{
+        .format_version = protected_format_version,
+        .capture_target_sequence = 1,
+        .artifacts = &files,
+        .projections = &.{},
+        .primary = .{
+            .source_backend = "lsm",
+            .artifact_format = "antfly-lsm-checkpoint",
+            .artifact_version = wal_checkpoint.managed_aes_version,
+            .row_policy_digest = @as([32]u8, @splat(17)),
+        },
+    };
+    const json = try std.json.Stringify.valueAlloc(std.testing.allocator, snapshot, .{});
+    defer std.testing.allocator.free(json);
+
+    var measured = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = measured.allocator();
+    {
+        // Trailing whitespace increases the encoded size without adding a
+        // second large logical inventory to the live restore handle.
+        const encoded_len = 256 * 1024;
+        const raw = try a.alloc(u8, encoded_len);
+        @memcpy(raw[0..json.len], json);
+        @memset(raw[json.len..], ' ');
+        var loaded = try parseOwnedManifestBytes(a, raw);
+        defer loaded.deinit();
+        try std.testing.expect(measured.allocated_bytes - measured.freed_bytes < encoded_len);
+        try std.testing.expectEqualDeep(snapshot.artifacts, loaded.value().artifacts);
+        try std.testing.expectEqualDeep(snapshot.primary.row_policy_digest, loaded.value().primary.row_policy_digest);
+        try std.testing.expectEqual(@as(u64, encoded_len + 384), try declaredGenerationBytes(loaded.value(), encoded_len));
+    }
+    // Both syntax errors and an otherwise valid checkpoint missing its
+    // wrapped key must release ownership on the failure path too.
+    try std.testing.expectError(error.InvalidNativeBackupManifest, parseOwnedManifestBytes(a, try a.dupe(u8, "{")));
+    snapshot.artifacts = files[1..];
+    const incomplete = try std.json.Stringify.valueAlloc(a, snapshot, .{});
+    try std.testing.expectError(error.InvalidNativeBackupManifest, parseOwnedManifestBytes(a, incomplete));
+    try std.testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
+}
+
+test "native backup origin releases a repair name if growing the repair list fails" {
+    var measured = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var generation: LoadedManifest = .{ .alloc = measured.allocator(), .parsed = undefined };
+    defer generation.invalid_projections.deinit(generation.alloc);
+    try std.testing.expectError(error.OutOfMemory, generation.invalidateProjection("search", .missing_artifact));
+    try std.testing.expectEqual(0, generation.invalid_projections.items.len);
+    try std.testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
 }
 
 test "directory native checkpoint inventory requires the bounded wrapped key for managed versions" {
@@ -1874,7 +1964,7 @@ fn validateRelativePath(path: []const u8) !void {
 }
 
 fn ensureActive(cancellation: CancellationToken) !void {
-    if (cancellation.isCancelled()) return error.Canceled;
+    try cancellation.check();
 }
 
 pub fn copyFileDurableCancellableWithSink(
@@ -1887,13 +1977,37 @@ pub fn copyFileDurableCancellableWithSink(
     return copyArtifact(io, source_path, destination_path, cancellation, sink, null);
 }
 
+// A staged manifest is re-opened only when publishing the decoder. Check
+// the bytes copied, even if the caller already parsed this path on admission.
+pub fn copyVerifiedManifest(
+    io: Io,
+    source_path: []const u8,
+    destination_path: []const u8,
+    size: u64,
+    sha256: []const u8,
+    cancellation: CancellationToken,
+) !void {
+    if (size == 0 or size > max_manifest_bytes or sha256.len != Sha256.digest_length * 2)
+        return error.NativeBackupArtifactIntegrityMismatch;
+    _ = try copyArtifact(io, source_path, destination_path, cancellation, null, .{ .size_bytes = size, .sha256 = sha256 });
+}
+
+const ExpectedFile = struct {
+    size_bytes: u64,
+    sha256: []const u8,
+
+    fn fromArtifact(artifact: Artifact) ExpectedFile {
+        return .{ .size_bytes = artifact.size_bytes, .sha256 = artifact.sha256 };
+    }
+};
+
 fn copyArtifact(
     io: Io,
     source_path: []const u8,
     destination_path: []const u8,
     cancellation: CancellationToken,
     sink: ?native_artifact_sink.Sink,
-    expected: ?Artifact,
+    expected: ?ExpectedFile,
 ) !u64 {
     if (std.fs.path.dirname(destination_path)) |parent| try fs_paths.createDirPathPortable(io, parent);
     var source = if (std.fs.path.isAbsolute(source_path))
@@ -2219,7 +2333,7 @@ test "db republish managed primary enrolls a one-pass plaintext checkpoint in na
     var enrolled = try StreamingEnrollment.init(a, key, try inventory.encodeMainlineFixture(a, cut, 10), 2);
     defer enrolled.deinit();
     try std.testing.expect(std.mem.indexOf(u8, enrolled.manifest, "private-run-key") == null);
-    var material = try directory_key.open(a, key, enrolled.envelope);
+    var material = try directory_key.open(a, key, enrolled.recipient.encoded);
     defer material.deinit();
     var scope = DirectoryProtection.initForManaged(io, &material);
     defer scope.deinit();
@@ -2236,7 +2350,7 @@ test "db republish managed primary enrolls a one-pass plaintext checkpoint in na
     // the donor controls during initialization.
     const target = directory_key.Managed{ .io = io, .provider = ring.provider(), .owner = "replacement" };
     var replacement = blk: {
-        const envelope = try a.dupe(u8, enrolled.envelope);
+        const envelope = try a.dupe(u8, enrolled.recipient.encoded);
         defer a.free(envelope);
         const ciphertext = try a.dupe(u8, enrolled.manifest);
         var control: StreamingEnrollment.EncryptedControl = .{ .bytes = ciphertext, .owned = ciphertext };
@@ -2245,8 +2359,26 @@ test "db republish managed primary enrolls a one-pass plaintext checkpoint in na
         break :blk prepared;
     };
     defer replacement.deinit();
-    var renewed = try directory_key.open(a, target, replacement.envelope);
+    var renewed = try directory_key.open(a, target, replacement.recipient.encoded);
     defer renewed.deinit();
+    try std.testing.expect(enrolled.source == null);
+    try std.testing.expect(enrolled.recipient.dependency.eql(material.registration.?.value));
+    try std.testing.expect(replacement.source.?.registration.value.eql(enrolled.recipient.dependency));
+    try std.testing.expect(replacement.recipient.dependency.eql(renewed.registration.?.value));
+    try std.testing.expect(!replacement.recipient.dependency.eql(replacement.source.?.registration.value));
+
+    // An exported primary can consume borrowed controls. Its receipt
+    // must survive release of those bytes before the first run is read.
+    {
+        var portable = blk: {
+            const envelope = try a.dupe(u8, enrolled.recipient.encoded);
+            defer a.free(envelope);
+            break :blk try PortablePrimary.init(a, key, envelope, enrolled.manifest, target);
+        };
+        defer portable.deinit();
+        try std.testing.expect(portable.source_registration.value.eql(enrolled.recipient.dependency));
+        try std.testing.expect(portable.recipient.dependency.eql(renewed.registration.?.value));
+    }
     try std.testing.expect(!std.mem.eql(u8, &renewed.store_id, &material.store_id));
     try std.testing.expect(!std.crypto.timing_safe.eql([32]u8, renewed.key, material.key));
     var renewed_scope = DirectoryProtection.initForManaged(io, &renewed);
@@ -2300,20 +2432,20 @@ test "db republish managed primary enrolls a one-pass plaintext checkpoint in na
     try replacement.finish();
     ring.path = path;
 
-    try std.testing.expectError(error.LsmSplitRequiresDistinctStore, StreamingEnrollment.initManaged(a, key, enrolled.envelope, enrolled.manifest, key, 2));
-    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.initManaged(a, key, enrolled.envelope, plain, target, 2));
-    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.initManaged(a, key, enrolled.envelope, enrolled.manifest, target, 1));
+    try std.testing.expectError(error.LsmSplitRequiresDistinctStore, StreamingEnrollment.initManaged(a, key, enrolled.recipient.encoded, enrolled.manifest, key, 2));
+    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.initManaged(a, key, enrolled.recipient.encoded, plain, target, 2));
+    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.initManaged(a, key, enrolled.recipient.encoded, enrolled.manifest, target, 1));
     const damaged = try a.dupe(u8, enrolled.manifest);
     damaged[damaged.len - 1] ^= 1;
     var invalid: StreamingEnrollment.EncryptedControl = .{ .bytes = damaged, .owned = damaged };
-    try std.testing.expectError(error.AuthenticationFailed, StreamingEnrollment.initManagedControl(a, key, enrolled.envelope, &invalid, target, 2));
+    try std.testing.expectError(error.AuthenticationFailed, StreamingEnrollment.initManagedControl(a, key, enrolled.recipient.encoded, &invalid, target, 2));
     try std.testing.expect(invalid.owned == null and invalid.bytes.len == 0);
 
     // A damaged page after a full output batch and a different footer on
     // the forward read both invalidate the entire unpublished generation.
     const WireFault = enum { late_page, footer_tag, changed_footer, short };
     for (std.enums.values(WireFault)) |fault| {
-        var failed = try StreamingEnrollment.initManaged(a, key, enrolled.envelope, enrolled.manifest, target, 2);
+        var failed = try StreamingEnrollment.initManaged(a, key, enrolled.recipient.encoded, enrolled.manifest, target, 2);
         defer failed.deinit();
         const copy = try a.dupe(u8, donor_run.?);
         defer a.free(copy);
@@ -2862,9 +2994,9 @@ test "native restore verifies the artifact digest of the bytes copied into stagi
     const sha256 = std.fmt.bytesToHex(digest, .lower);
     const artifact = Artifact{ .path = "source", .size_bytes = payload.len, .sha256 = &sha256, .role = .primary, .projection_name = "" };
     try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = payload });
-    try std.testing.expectEqual(@as(u64, payload.len), try copyArtifact(io, source, destination, .none, null, artifact));
+    try std.testing.expectEqual(@as(u64, payload.len), try copyArtifact(io, source, destination, .none, null, ExpectedFile.fromArtifact(artifact)));
     try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "replaced bytes" });
-    try std.testing.expectError(error.NativeBackupArtifactIntegrityMismatch, copyArtifact(io, source, destination, .none, null, artifact));
+    try std.testing.expectError(error.NativeBackupArtifactIntegrityMismatch, copyArtifact(io, source, destination, .none, null, ExpectedFile.fromArtifact(artifact)));
     try std.testing.expect(!try pathExists(io, destination));
 }
 
@@ -3039,8 +3171,7 @@ test "backup preflight authenticates the native repair checkpoint" {
     defer parent.deinit();
     const path = try repair_checkpoint.checkpointPathAlloc(a, root);
     defer a.free(path);
-    var location = repair_checkpoint.Location.nativeWithIo(path, io);
-    location.parent = &parent;
+    const location = repair_checkpoint.Location.nativeWithIo(path, io, &parent);
     var initial = try repair_checkpoint.loadOrCreateAt(a, location, 1);
     defer initial.deinit(a);
     const bytes = try tmp.dir.readFileAlloc(io, repair_checkpoint_file_name, a, .limited(repair_checkpoint.max_sealed_bytes));

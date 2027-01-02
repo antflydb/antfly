@@ -246,6 +246,7 @@ pub const HostMetrics = struct {
     inbound_message_drains: usize = 0,
     quarantined_inbound_message_drops: usize = 0,
     returned_inbound_proposal_drops: usize = 0,
+    returned_inbound_membership_drops: usize = 0,
     managed_membership_drops: usize = 0,
     pending_inbound_messages: usize = 0,
     pending_inbound_snapshot_bytes: usize = 0,
@@ -1210,8 +1211,28 @@ pub const Host = struct {
         return round;
     }
 
+    /// Discard a fenced message before Raft can change term or publish a
+    /// snapshot. An invalid peer message must not abort the rest of the batch.
+    fn dropReturnedMessage(self: *Host, group_id: u64, msg: raft_engine.core.Message) bool {
+        switch (msg.msg_type) {
+            .propose, .append_entries, .snapshot => {},
+            else => return false,
+        }
+        const group = self.runtime_host.group(group_id) orelse return false;
+        const guard = returned.Guard.fromAdmission(group.cfg.raft_config.proposal_admission) orelse return false;
+        if (msg.msg_type == .propose) {
+            // Forwarded proposals have no replay identity on this wire.
+            self.metrics.returned_inbound_proposal_drops +|= 1;
+            return true;
+        }
+        if (guard.roster.admitsInbound(&group.raw_node.raft, msg)) return false;
+        self.metrics.returned_inbound_membership_drops +|= 1;
+        return true;
+    }
+
     pub fn step(self: *Host, group_id: u64, msg: raft_engine.core.Message) !void {
         if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
+        if (self.dropReturnedMessage(group_id, msg)) return;
         try self.runtime_host.step(group_id, msg);
     }
 
@@ -1296,15 +1317,7 @@ pub const Host = struct {
         var drained: usize = 0;
         for (pending.items) |item| {
             drained += 1;
-            if (item.message.msg_type == .propose) {
-                const group = self.runtime_host.group(item.group_id) orelse continue;
-                // Forwarded proposals have no replay identity on this wire.
-                // Drop them before they can interrupt progress for the batch.
-                if (returned.Guard.fromAdmission(group.cfg.raft_config.proposal_admission) != null) {
-                    self.metrics.returned_inbound_proposal_drops +|= 1;
-                    continue;
-                }
-            }
+            if (self.dropReturnedMessage(item.group_id, item.message)) continue;
             if (self.controlled_cohort) |replica| {
                 if (replica.membership_slot != null) {
                     // The log may have changed while this authenticated
@@ -1705,7 +1718,8 @@ pub const HttpHost = struct {
     pub fn init(alloc: std.mem.Allocator, configured: HttpHostConfig, deps: HttpHostDeps) !HttpHost {
         var cfg = configured;
         cfg.executor = try peerHttpExecutorConfig(cfg.executor);
-        if (deps.request_executor != null and (cfg.executor.tls_key_exchange.requiresTls() or cfg.executor.tls_ca_file != null))
+        if (deps.request_executor != null and (cfg.executor.tls_key_exchange.requiresTls() or
+            cfg.executor.https_profile != .inherit or cfg.executor.tls_ca_file != null))
             return error.RaftTlsPolicyRequiresNativeExecutor;
         var worker_leases: [5]?backend_runtime_mod.BackendRuntime.WorkerLease = @splat(null);
         errdefer for (&worker_leases) |*slot| {
@@ -3455,7 +3469,17 @@ test "raft peer TLS policy protects the owned transport and isolated workers" {
     const alloc = std.testing.allocator;
     const ca_file = if (@import("builtin").os.tag == .windows) "C:\\antfly\\raft-ca.pem" else "/antfly/raft-ca.pem";
     try std.testing.expectEqual(.hybrid_on_tls, (try configurePeerTls(.{}, null, null)).tls_key_exchange);
+    const mixed = try configurePeerTls(.{}, "mlkem1024_mldsa87_on_tls", null);
+    try std.testing.expect(!mixed.tls_key_exchange.requiresTls());
+    try std.testing.expectEqual(.mlkem1024_mldsa87, mixed.https_profile);
+    const lane = @import("../replication/transport/mod.zig").forwardingConfig(mixed);
+    try std.testing.expectEqual(mixed.https_profile, lane.https_profile);
     const configured = try configurePeerTls(.{}, "require_mlkem1024", ca_file);
+    const strict_mixed = try configurePeerTls(configured, "mlkem1024_mldsa87_on_tls", null);
+    try std.testing.expect(strict_mixed.tls_key_exchange.requiresTls());
+    try std.testing.expectEqual(.mlkem1024_mldsa87, strict_mixed.https_profile);
+    try std.testing.expectEqualStrings(ca_file, strict_mixed.tls_ca_file.?);
+    try std.testing.expectEqual(strict_mixed.https_profile, (try configurePeerTls(strict_mixed, "compatible", null)).https_profile);
     try std.testing.expectError(error.InvalidRaftTlsKeyExchange, configurePeerTls(.{}, "invalid", null));
     try std.testing.expectError(error.InvalidCaFilePath, configurePeerTls(.{}, null, "relative.pem"));
     const floor = try configurePeerTls(configured, "compatible", null);
@@ -3474,6 +3498,11 @@ test "raft peer TLS policy protects the owned transport and isolated workers" {
             return error.UnexpectedRequest;
         }
     };
+    var mixed_cfg = cfg;
+    mixed_cfg.executor = mixed;
+    try std.testing.expectError(error.RaftTlsPolicyRequiresNativeExecutor, HttpHost.init(alloc, mixed_cfg, .{
+        .request_executor = .{ .ptr = undefined, .vtable = &.{ .execute = Injected.execute } },
+    }));
     try std.testing.expectError(error.RaftTlsPolicyRequiresNativeExecutor, HttpHost.init(alloc, cfg, .{
         .request_executor = .{ .ptr = undefined, .vtable = &.{ .execute = Injected.execute } },
     }));

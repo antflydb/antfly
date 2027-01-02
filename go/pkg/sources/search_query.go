@@ -248,30 +248,41 @@ func publishedStream(p IndexedSearchClient, request SearchRequest) bool {
 
 // SearchIndexed shares the native generation and publication checks with hosted clients.
 func SearchIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, request SearchRequest) ([]byte, error) {
+	read, err := readIndexed(ctx, p, binding, request)
+	return read.raw, err
+}
+
+// Keep the selected stream and actual read mode with the response. Ranked
+// projection and failure diagnostics must use the same choice as execution.
+type indexedRead struct {
+	stream    *SearchStream
+	published bool
+	raw       []byte
+}
+
+func readIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, request SearchRequest) (indexedRead, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return indexedRead{}, err
 	}
 	selected, err := validatedRankedStream(binding, request)
 	if err != nil {
-		return nil, err
+		return indexedRead{}, err
 	}
-	if publishedStream(p, request) {
-		// Do not downgrade a failed native read or retry normal index advancement.
-		return searchIndexedOnce(ctx, p, binding, request, selected, true)
+	read := indexedRead{stream: selected, published: publishedStream(p, request)}
+	read.raw, err = searchIndexedOnce(ctx, p, binding, request, selected, read.published)
+	if err == nil || read.published || !transientSearchObservation(err) {
+		return read, err
 	}
 	// A concurrent write can invalidate the observation or race the query.
 	// Retry a single full read under the same deadline, never a partial result.
-	response, err := searchIndexedOnce(ctx, p, binding, request, selected, false)
-	if err == nil || !transientSearchObservation(err) {
-		return response, err
-	}
 	timer := time.NewTimer(75 * time.Millisecond)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return read, ctx.Err()
 	case <-timer.C:
-		return searchIndexedOnce(ctx, p, binding, request, selected, false)
+		read.raw, err = searchIndexedOnce(ctx, p, binding, request, selected, false)
+		return read, err
 	}
 }
 
@@ -279,7 +290,7 @@ func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Bindi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ctx = scopedSearchContext(ctx, binding)
+	ctx = scopedSearchContext(ctx, binding, published)
 	if binding.Status != "searchable" || binding.ValidUntil == nil || time.Now().Unix() >= *binding.ValidUntil {
 		return nil, fmt.Errorf("source acquisition/access is not searchable")
 	}
@@ -398,16 +409,18 @@ func queryObservedIndex(ctx context.Context, p IndexedSearchClient, binding Bind
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
+	// A failed operation has no results to fence. Preserve its status even
+	// if another index inspection would itself fail or time out.
+	consistency, err := SearchConsistency(response)
+	if err != nil {
+		return nil, "", err
+	}
 	after, err := observe()
 	if err != nil {
 		return nil, "", err
 	}
 	if time.Now().Unix() >= *binding.ValidUntil {
 		return nil, "", fmt.Errorf("source access expired during retrieval")
-	}
-	consistency, err := SearchConsistency(response)
-	if err != nil {
-		return nil, "", err
 	}
 	// A retained full-text result pins the query read even if ingestion
 	// advanced while we were reading. Both observations must still be ready
@@ -454,9 +467,14 @@ type publishedObservation struct {
 	} `json:"freshness"`
 }
 
-func (o publishedObservation) validate(stream SearchStream, index string, semantic bool) error {
+func (o publishedObservation) validRevisions() bool {
 	p, f := o.Proof, o.Freshness
-	if p.Mode != "published" || p.Index != index || p.Read == nil || f.Target == nil || f.CaughtUp == nil || *p.Read > *f.Target || *f.CaughtUp != (*p.Read == *f.Target) {
+	return p.Read != nil && f.Target != nil && f.CaughtUp != nil && *p.Read <= *f.Target && *f.CaughtUp == (*p.Read == *f.Target)
+}
+
+func (o publishedObservation) validate(stream SearchStream, index string, semantic bool) error {
+	p := o.Proof
+	if p.Mode != "published" || p.Index != index || !o.validRevisions() {
 		return fmt.Errorf("missing or incompatible published read evidence")
 	}
 	if semantic {
@@ -516,6 +534,18 @@ func publishedMetadata(result map[string]json.RawMessage, stream SearchStream, i
 	return nil
 }
 
+// A successful HTTP request can carry a failed operation. Keep only its
+// numeric status so diagnostics never include the upstream error payload.
+type nativeQueryFailure int
+
+func (nativeQueryFailure) Error() string { return "native query failed" }
+func (e nativeQueryFailure) HTTPStatus() int {
+	if e >= 400 && e <= 599 {
+		return int(e)
+	}
+	return 0
+}
+
 // SearchConsistency reports what the response actually observed, not a blanket
 // capability inferred from an endpoint or successful write acknowledgement.
 func SearchConsistency(raw []byte) (string, error) {
@@ -535,7 +565,7 @@ func SearchConsistency(raw []byte) (string, error) {
 		return "unknown", err
 	}
 	if (response.Status != 0 && response.Status != 200) || len(response.Error) > 0 && string(response.Error) != "null" {
-		return "unknown", fmt.Errorf("native query failed")
+		return "unknown", nativeQueryFailure(response.Status)
 	}
 	if len(response.Responses) > 0 {
 		if len(response.Responses) != 1 {
@@ -543,7 +573,7 @@ func SearchConsistency(raw []byte) (string, error) {
 		}
 		r := response.Responses[0]
 		if (r.Status != 0 && r.Status != 200) || len(r.Error) > 0 && string(r.Error) != "null" {
-			return "unknown", fmt.Errorf("native query failed")
+			return "unknown", nativeQueryFailure(r.Status)
 		}
 		response.RemoteSnapshot = r.RemoteSnapshot
 		response.LiveRead = r.LiveRead

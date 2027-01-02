@@ -274,7 +274,7 @@ pub const Routing = struct {
         out.clearRetainingCapacity();
         var visited: usize = 0;
         try visit(self.nodes, a, range, out, &visited);
-        stable_sort.sort(u32, out.items, {}, std.sort.asc(u32));
+        stable_sort.ids(u32, out.items);
         return visited;
     }
 };

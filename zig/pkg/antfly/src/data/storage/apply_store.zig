@@ -267,6 +267,17 @@ pub const ApplyStore = struct {
         store: docstore.DocStore,
         owner_reservation: ?resource_manager_mod.Reservation = null,
         last_access: u64,
+        // A lost cleanup target only retains more history. A reopened owner
+        // must wait for the next accepted compaction before reclaiming it.
+        pending_replay_prune: u64 = 0,
+
+        fn drainReplayPage(self: *GroupStore, group_id: u64) !void {
+            const through = self.pending_replay_prune;
+            if (through == 0) return;
+            self.pending_replay_prune = 0;
+            if (try pruneReplayPage(&self.store, self.alloc, group_id, through))
+                self.pending_replay_prune = through;
+        }
 
         fn open(parent: *ApplyStore, group_id: u64, path: []const u8, read_only: bool) !*GroupStore {
             try parent.requireGroup(group_id);
@@ -1022,6 +1033,10 @@ pub const ApplyStore = struct {
         skip,
         fresh,
         replace: struct { store: *docstore.DocStore, last_entry_index: u64, has_manifest: bool },
+        /// A returned Raft group can have committed identified writes past
+        /// the persisted snapshot, but not yet flushed its applied watermark.
+        /// Pin the projection while checking the surviving native generation.
+        newer_return: struct { store: *docstore.DocStore, through: u64 },
     };
 
     fn beginSnapshotGenerationPreparation(
@@ -1030,6 +1045,7 @@ pub const ApplyStore = struct {
         snapshot_index: u64,
         handoff_hash: ?[32]u8,
         incoming_return: ?[]const u8,
+        native: bool,
     ) !SnapshotPreparation {
         var preparation: SnapshotPreparation = .fresh;
         const io = self.runtimeIo();
@@ -1063,11 +1079,16 @@ pub const ApplyStore = struct {
                 if (!std.mem.eql(u8, manifest, incoming_return orelse return error.ConflictingHandoff))
                     return error.ConflictingHandoff;
             }
-            if (current.commit_index > snapshot_index or current.last_entry_index > snapshot_index)
-                return .skip;
-            // The replacement pins the store. Copy the index because another
-            // group can grow the batch map while the mutex is released.
-            preparation = .{ .replace = .{ .store = &previous.store, .last_entry_index = current.last_entry_index, .has_manifest = retained != null } };
+            if (current.commit_index > snapshot_index or current.last_entry_index > snapshot_index) {
+                if (!native or incoming_return == null) return .skip;
+                if (retained == null or !self.native_source_delegate or self.no_sync or
+                    current.last_entry_index != current.commit_index) return error.ConflictingHandoff;
+                preparation = .{ .newer_return = .{ .store = &previous.store, .through = current.commit_index } };
+            } else {
+                // The replacement pins the store. Copy the index because another
+                // group can grow the batch map while the mutex is released.
+                preparation = .{ .replace = .{ .store = &previous.store, .last_entry_index = current.last_entry_index, .has_manifest = retained != null } };
+            }
         }
         try shard.reservePreparation(self.alloc);
         if (shard.batches.getPtr(group_id) == null) try shard.reserveSummary(self.alloc);
@@ -1100,7 +1121,8 @@ pub const ApplyStore = struct {
             .ptr = self,
             .vtable = &.{
                 .build_snapshot = buildSnapshot,
-                .prepare_snapshot = if (history == .retain) prepareSnapshotRetainingHistory else prepareSnapshot,
+                .prepare_snapshot = prepareSnapshot,
+                .snapshot_compacted = if (history == .prune) snapshotCompacted else null,
                 .install_snapshot = installSnapshotFromRaft,
                 .apply_batch = applyBatch,
                 .requires_apply_delegate = requiresApplyDelegate,
@@ -1478,6 +1500,7 @@ pub const ApplyStore = struct {
     pub const PrimarySeal = struct {
         context: *anyopaque,
         finish: *const fn (*anyopaque) anyerror!void,
+        verify_newer_return: ?*const fn (*anyopaque, return_receipts.NativeRequirement) anyerror!void = null,
 
         fn run(self: PrimarySeal) !void {
             try self.finish(self.context);
@@ -1555,6 +1578,17 @@ pub const ApplyStore = struct {
             });
         }
     };
+
+    /// Both ordinary and returned voters install a witnessed frame. The only
+    /// body-only directory install is the locally verified handoff cut.
+    pub fn openDirectoryTransfer(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64, encoded: []const u8) !NativeTransfer {
+        const wire = @import("../../replication/return_image.zig").Transfer;
+        if (!wire.framed(encoded))
+            return self.openNativeTransfer(alloc, group_id, index, encoded, .staged_return);
+        const image = try wire.decode(encoded);
+        try @import("../../replication/native_snapshot_delegate.zig").Image.requireNative(true, image.manifest, image.bytes);
+        return self.openNativeTransfer(alloc, group_id, index, image.bytes, .{ .directory = image.manifest });
+    }
 
     pub fn openNativeTransfer(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64, encoded: []const u8, admission: apply_snapshot.NativeAdmission) !NativeTransfer {
         try self.requireGroup(group_id);
@@ -1673,10 +1707,10 @@ pub const ApplyStore = struct {
 
     pub fn verifyRaftReturn(self: *ApplyStore, group_id: u64, cut: u64, plan: [32]u8, applied: u64) !void {
         if (self.native_source_delegate) return error.WrongHandoffApplication;
-        _ = try self.verifyRaftReturnReceipts(group_id, cut, plan, applied);
+        _ = try self.verifyRaftReturnReceipts(group_id, cut, plan, applied, null);
     }
 
-    pub fn verifyRaftReturnReceipts(self: *ApplyStore, group_id: u64, cut: u64, plan: [32]u8, applied: u64) !return_receipts.Manifest {
+    pub fn verifyRaftReturnReceipts(self: *ApplyStore, group_id: u64, cut: u64, plan: [32]u8, applied: u64, expected_receipts: ?[32]u8) !?return_receipts.NativeRequirement {
         if (self.no_sync) return error.WrongHandoffApplication;
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
@@ -1687,8 +1721,18 @@ pub const ApplyStore = struct {
         if (current.commit_index < applied or applied < cut) return error.IncompleteHandoff;
         const owner = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
         const manifest = try shard_state_store.verifyReturnedReceiptSet(&owner.store, cut, plan);
-        try shard_state_store.verifyRaftReceiptJournal(&owner.store, manifest, current.commit_index);
-        return manifest;
+        // Compare the approved import against this verified generation while
+        // its owner is pinned. Later Raft receipts are a separate journal.
+        if (expected_receipts) |digest| {
+            if (!std.mem.eql(u8, &manifest.digest, &digest)) return error.ConflictingHandoff;
+        }
+        if (manifest.native_floor == null) {
+            try shard_state_store.verifyRaftReceiptJournal(&owner.store, manifest, current.commit_index);
+            return null;
+        }
+        // The projection can be ahead of the completed WAL watermark. An
+        // identified success is never executed again, even on suffix replay.
+        return try self.verifiedReturnRequirement(&owner.store, group_id, manifest, null, current.commit_index);
     }
 
     /// Return an owned replay result for the original command. The returned
@@ -1815,12 +1859,25 @@ pub const ApplyStore = struct {
         {
             const incoming_route = try shard_state_store.snapshotStatementCut(alloc, group_id, snapshot, commit_index);
             defer if (incoming_route) |cut| cut.deinit();
-            const base = try self.beginSnapshotGenerationPreparation(group_id, commit_index, handoff_hash, manifest_bytes);
+            const base = try self.beginSnapshotGenerationPreparation(group_id, commit_index, handoff_hash, manifest_bytes, snapshot.hasNative());
             if (base == .skip) {
                 if (install.seal) |seal| try seal.run();
                 return;
             }
             preparation_active = true;
+            if (base == .newer_return) {
+                const newer = base.newer_return;
+                const seal = install.seal orelse return error.ConflictingHandoff;
+                const verify = seal.verify_newer_return orelse return error.ConflictingHandoff;
+                const installed = try shard_state_store.verifyReturnedReceiptSet(newer.store, manifest.?.cut, manifest.?.plan);
+                if (!std.meta.eql(installed, manifest.?)) return error.ConflictingHandoff;
+                const requirement = try self.verifiedReturnRequirement(newer.store, group_id, installed, commit_index, newer.through);
+                try verify(seal.context, requirement);
+                // The caller must discard this candidate without publishing or
+                // advancing its root generation. Only the Raft apply lane can
+                // acknowledge this disposition and replay the committed suffix.
+                return error.NativeSnapshotSuperseded;
+            }
             // Replay authenticated controls under the group reservation only.
             if (base == .replace) {
                 const previous = base.replace;
@@ -2666,7 +2723,7 @@ pub const ApplyStore = struct {
     fn buildSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64) ![]u8 {
         const self: *ApplyStore = @ptrCast(@alignCast(ptr));
         if (self.snapshot_authority) |authority| {
-            const prepared = (try self.prepareSnapshotAt(group_id, null, .prune)) orelse return error.AppliedDataRangeNotFound;
+            const prepared = (try self.prepareSnapshotAt(group_id, null)) orelse return error.AppliedDataRangeNotFound;
             defer prepared.destroy();
             if (prepared.requires_native) return error.NativeSnapshotRequired;
             var output: std.Io.Writer.Allocating = .init(alloc);
@@ -2754,8 +2811,14 @@ pub const ApplyStore = struct {
 
         fn writeProtectedTo(self: *@This(), alloc: std.mem.Allocator, authority: apply_snapshot.Authority, destination: *std.Io.Writer) ![]u8 {
             const io = self.owner.runtimeIo();
-            if (self.native != null and self.group_protocol_version < @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version) return error.UnsupportedSnapshotFormat;
-            if (self.requires_native and self.native == null) return error.NativeSnapshotRequired;
+            if (self.native) |native| {
+                const protocol = @import("../../common/data_raft_protocol.zig");
+                const marker = self.group_protocol_version;
+                if (!protocol.isManagedNativeMarker(marker))
+                    return error.UnsupportedSnapshotFormat;
+                if (protocol.isRaftDirectoryMarker(marker) and native.application_manifest == null)
+                    return error.InvalidSnapshot;
+            } else if (self.requires_native) return error.NativeSnapshotRequired;
             var bounded = apply_snapshot.BoundedWriter.init(destination);
             var sealed = try authority.start(alloc, io, self.group_id, self.applied_index, &bounded.writer);
             defer sealed.stream.deinit(alloc);
@@ -2863,47 +2926,60 @@ pub const ApplyStore = struct {
         return prepared.source();
     }
 
-    fn prepareSnapshotRetainingHistory(ptr: *anyopaque, group_id: u64, applied_index: u64) !?checkpoint_storage.Pin {
+    fn snapshotCompacted(ptr: *anyopaque, group_id: u64, compact_index: u64, snapshot_index: u64) !void {
         const self: *ApplyStore = @ptrCast(@alignCast(ptr));
-        const prepared = (try self.prepareSnapshotHandleWithHistory(group_id, applied_index, .retain)) orelse return null;
-        return prepared.source();
+        try self.compactSnapshotHistory(group_id, compact_index, snapshot_index);
+    }
+
+    /// Reclaim at most one page on the publication path. Remaining pages
+    /// drain on later writes, never by replaying a completed publication.
+    pub fn compactSnapshotHistory(self: *ApplyStore, group_id: u64, compact_index: u64, snapshot_index: u64) !void {
+        if (self.read_only) return error.ReadOnly;
+        if (group_id == 0 or compact_index == 0 or compact_index > snapshot_index) return error.InvalidDataApplyBatch;
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.requireTransitionReadyLocked(shard, group_id);
+        // Never mount a replacement or create a store for a cleanup notice.
+        const owner = shard.stores.get(group_id) orelse return;
+        const applied = if (shard.batches.get(group_id)) |latest| latest.commit_index else (try snapshotAppliedIndex(&owner.store, group_id)) orelse return;
+        if (snapshot_index > applied) return error.AppliedSnapshotIndexMismatch;
+        owner.pending_replay_prune = @max(owner.pending_replay_prune, compact_index);
+        try owner.drainReplayPage(group_id);
+    }
+
+    fn snapshotAppliedIndex(store: *docstore.DocStore, group_id: u64) !?u64 {
+        var probe = try store.beginProbeTxn();
+        defer probe.abort();
+        var key_buf: [128]u8 = undefined;
+        const value = probe.getLeased(try keyForGroup(&key_buf, group_id)) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        if (value.len < @sizeOf(u64)) return error.InvalidDataApplyBatch;
+        return std.mem.readInt(u64, value[0..8], .little);
     }
 
     pub fn prepareSnapshotHandle(self: *ApplyStore, group_id: u64, applied_index: u64) !?*PreparedSnapshot {
-        return self.prepareSnapshotHandleWithHistory(group_id, applied_index, .prune);
-    }
-
-    /// Pin a projection for pairing with a separate primary image. The
-    /// primary or publication can fail after this point, so leave entry
-    /// identities available to recovery and in-flight committed-row reads.
-    pub fn pinSnapshotHandle(self: *ApplyStore, group_id: u64, applied_index: u64) !?*PreparedSnapshot {
-        return self.prepareSnapshotHandleWithHistory(group_id, applied_index, .retain);
-    }
-
-    pub fn prepareSnapshotHandleWithHistory(self: *ApplyStore, group_id: u64, applied_index: u64, history: SnapshotSourceHistory) !?*PreparedSnapshot {
         if (self.managed_keys != null and self.snapshot_authority == null) return error.ManagedApplySnapshotProtectionRequired;
-        return self.prepareSnapshotAt(group_id, applied_index, history);
+        return self.prepareSnapshotAt(group_id, applied_index);
     }
 
-    fn prepareSnapshotAt(self: *ApplyStore, group_id: u64, expected: ?u64, history: SnapshotSourceHistory) !?*PreparedSnapshot {
+    /// Capturing a paired primary never grants permission to prune replay.
+    pub fn pinSnapshotHandle(self: *ApplyStore, group_id: u64, applied_index: u64) !?*PreparedSnapshot {
+        return self.prepareSnapshotHandle(group_id, applied_index);
+    }
+
+    fn prepareSnapshotAt(self: *ApplyStore, group_id: u64, expected: ?u64) !?*PreparedSnapshot {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
         try self.waitForGenerationPreparationLocked(shard, group_id);
         const group_store = (try self.groupStoreLocked(shard, group_id, false)) orelse return null;
-        var key_buf: [128]u8 = undefined;
-        const key = try keyForGroup(&key_buf, group_id);
-        const value = group_store.store.get(self.alloc, key) catch |err| switch (err) {
-            error.NotFound => return null,
-            else => return err,
-        };
-        defer self.alloc.free(value);
-        if (value.len < @sizeOf(u64)) return error.InvalidDataApplyBatch;
-        const applied_index = std.mem.readInt(u64, value[0..8], .little);
+        const applied_index = (try snapshotAppliedIndex(&group_store.store, group_id)) orelse return null;
         if (expected) |index| if (index != applied_index) return error.AppliedSnapshotIndexMismatch;
-        if (history == .prune)
-            try pruneEntryIdentitiesThroughApplied(&group_store.store, self.alloc, group_id, applied_index);
 
         var txn = try group_store.store.beginReadTxn();
         errdefer txn.abort();
@@ -2946,6 +3022,98 @@ pub const ApplyStore = struct {
     pub fn projectResolvedRows(self: *ApplyStore, group_id: u64, entry: raft_engine.core.Entry, outcome: RowProjectionOutcome) !void {
         if (RaftRequest.isEnvelope(entry.data)) return error.InvalidRequestIdentity;
         try self.projectRows(group_id, entry, outcome, null);
+    }
+
+    /// A durable identified success will not execute again on suffix replay.
+    /// The original receipt and its exact entry determine the native position
+    /// that must survive, including delete-only and transform-only commands.
+    /// Duplicate requests consume a slot without advancing that position.
+    /// A stale snapshot must have a complete replay suffix. A cold open
+    /// instead starts at the first retained identity after any compaction.
+    fn verifiedReturnRequirement(self: *ApplyStore, store: *docstore.DocStore, group: u64, manifest: return_receipts.Manifest, replay_after: ?u64, through: u64) !return_receipts.NativeRequirement {
+        var floor = manifest.native_floor orelse return error.ConflictingHandoff;
+        if (through < manifest.cut) return error.ConflictingHandoff;
+        const after = if (replay_after) |start| blk: {
+            if (start >= through or start < manifest.cut) return error.ConflictingHandoff;
+            const coverage = try loadEntryIdentityCoverageStart(store, self.alloc, group) orelse return error.ConflictingHandoff;
+            if (coverage == 0 or coverage > start + 1) return error.ConflictingHandoff;
+            break :blk start;
+        } else if (through == manifest.cut) through else blk: {
+            const coverage = try loadEntryIdentityCoverageStart(store, self.alloc, group) orelse return error.ConflictingHandoff;
+            if (coverage == 0 or coverage - 1 > through) return error.ConflictingHandoff;
+            break :blk @max(manifest.cut, coverage - 1);
+        };
+        const journal = try shard_state_store.verifyRaftReceiptJournalAfter(store, manifest, after, through);
+        if (after == through) return .{ .floor = floor, .last_success_index = journal.last_success_index };
+        var unmatched = journal.original_count;
+
+        // Returned groups admit only normal entries. Walk their ordered
+        // command prefix rather than the sparse outcomes, so a missing slot
+        // or outcome cannot be mistaken for an unapplied mutation.
+        var key_buf: [160]u8 = undefined;
+        const lower = try normalEntryKeyForGroup(&key_buf, group, after + 1);
+        const prefix = lower[0 .. lower.len - 8];
+        var upper_buf: [160]u8 = undefined;
+        const upper = upper_buf[0..prefix.len];
+        @memcpy(upper, prefix);
+        upper[upper.len - 1] += 1;
+        var scan = try store.beginReadTxn();
+        defer scan.abort();
+        var cursor = try scan.openCursor();
+        defer cursor.close();
+        cursor.setUpperBound(upper);
+        var previous = after;
+        var previous_term = floor.term;
+        var entry = try cursor.seekAtOrAfter(lower);
+        while (entry) |kv| : (entry = try cursor.next()) {
+            if (!std.mem.startsWith(u8, kv.key, prefix)) break;
+            const index = try parseEntryIdentityIndex(kv.key, prefix.len);
+            if (previous >= through or index != previous + 1) return error.ConflictingHandoff;
+            previous = index;
+            // End the lease on each command before reading the next one.
+            var read = try store.beginProbeTxn();
+            defer read.abort();
+            var identity_buf: [176]u8 = undefined;
+            const identity = try requiredReturnValue(&read, try entryIdentityKeyForGroup(&identity_buf, group, index));
+            if (identity.len != 9 or identity[8] != @backingInt(raft_engine.core.types.EntryType.normal)) return error.ConflictingHandoff;
+            const term = std.mem.readInt(u64, identity[0..8], .little);
+            if (term == 0 or term < previous_term) return error.ConflictingHandoff;
+            previous_term = term;
+            const request = (try RaftRequest.decode(kv.value)) orelse continue;
+            var outcome_buf: [176]u8 = undefined;
+            const result = try RowProjectionOutcome.decode(try requiredReturnValue(&read, try resolvedRowOutcomeKey(&outcome_buf, group, index)));
+            const key = return_receipts.raftKeyFor(request.id);
+            const record = if (read.getLeased(&key)) |bytes|
+                try return_receipts.decodeRaftRecord(&key, bytes, manifest.cut, index)
+            else |err| switch (err) {
+                error.NotFound => try return_receipts.Record.decode(try requiredReturnValue(&read, &return_receipts.keyFor(request.id))),
+                else => return err,
+            };
+            const known = try checkIdentifiedReplay(request, record);
+            if (record.index == index) {
+                if (unmatched == 0 or record.value != RaftRequest.commandDigest(kv.value) or
+                    !record.matches(.{ .logical = request.fingerprint })) return error.ConflictingHandoff;
+                unmatched -= 1;
+            }
+            if (record.index != index or try known.rejection() != null) {
+                const tag = result.rejection() orelse return error.ConflictingHandoff;
+                if (!std.mem.eql(u8, tag, &known.bytes)) return error.ConflictingHandoff;
+                continue;
+            }
+            if (result.rejection() != null)
+                return error.ConflictingHandoff;
+            floor.index = index;
+            floor.term = term;
+        }
+        if (previous != through or unmatched != 0) return error.ConflictingHandoff;
+        return .{ .floor = floor, .last_success_index = journal.last_success_index };
+    }
+
+    fn requiredReturnValue(read: *docstore.DocStore.Txn, key: []const u8) ![]const u8 {
+        return read.getLeased(key) catch |err| switch (err) {
+            error.NotFound => error.ConflictingHandoff,
+            else => err,
+        };
     }
 
     /// Examine the journal before the native delegate opens a row mutation.
@@ -3420,6 +3588,10 @@ pub const ApplyStore = struct {
             }
             try shard_state_store.putOrderedBatch(&group_store.store, self.alloc, writes.items, deletes.items);
             if (trace) persist_end = platform.time.monotonicNs();
+            // This page is independent of the already committed apply batch.
+            // Any failure abandons the hint until a later accepted checkpoint.
+            group_store.drainReplayPage(group_id) catch |err|
+                std.log.warn("raft replay history cleanup deferred group_id={d} error={s}", .{ group_id, @errorName(err) });
         }
 
         const summary = AppliedDataBatch{
@@ -3851,7 +4023,9 @@ pub const ApplyStore = struct {
                                 cmd.predecessor.term > entry.term or cmd.predecessor.index >= entry.index) return error.InvalidTimelinePosition;
                             switch (cmd.action) {
                                 .freeze => {
-                                    if (statement_seal != null) return error.TimelineSealed;
+                                    if (statement_seal) |held| {
+                                        if (!cmd.seal.finishesDrain(held)) return error.TimelineSealed;
+                                    }
                                     if (cmd.split) |split| {
                                         if (invalidate_projection or operations.items.len != 0) return error.SplitSourceProjectionNotReady;
                                         var txn = try owner.store.beginReadTxn();
@@ -3876,7 +4050,9 @@ pub const ApplyStore = struct {
                                     statement_seal = null;
                                 },
                             }
-                        } else if (statement_seal != null) return error.TimelineSealed;
+                        } else if (statement_seal) |held| {
+                            if (held.drain == null or !stamped.permits_history_drain) return error.TimelineSealed;
+                        }
                         if (stamped.merge_copy) |copy| {
                             // Never project a hidden donor page as a user write.
                             // A stale command only advances the ordered cursor.
@@ -4074,64 +4250,65 @@ pub const ApplyStore = struct {
         return coverage_start;
     }
 
-    fn pruneEntryIdentitiesThroughApplied(
-        store: *docstore.DocStore,
-        alloc: std.mem.Allocator,
-        group_id: u64,
-        applied_index: u64,
-    ) !void {
-        const next_coverage_start = std.math.add(u64, applied_index, 1) catch return error.InvalidDataApplyBatch;
-        const current_coverage_start = try loadEntryIdentityCoverageStart(store, alloc, group_id);
-        const coverage_start = @max(current_coverage_start orelse 1, next_coverage_start);
-        var prefix_buf: [176]u8 = undefined;
-        const prefix = try entryIdentityPrefixForGroup(&prefix_buf, group_id);
-        const entries = try store.scanPrefix(alloc, prefix);
-        defer {
-            for (entries) |entry| {
-                alloc.free(entry.key);
-                alloc.free(entry.value);
-            }
-            alloc.free(entries);
-        }
-        var deletes = std.ArrayListUnmanaged([]const u8).empty;
-        defer deletes.deinit(alloc);
-        var rejection_prefix_buf: [176]u8 = undefined;
-        const rejection_prefix = try @import("online_topology_arbitration.zig").rejectionPrefix(&rejection_prefix_buf, group_id);
-        const rejection_entries = try store.scanPrefix(alloc, rejection_prefix);
-        defer {
-            for (rejection_entries) |entry| {
-                alloc.free(entry.key);
-                alloc.free(entry.value);
-            }
-            alloc.free(rejection_entries);
-        }
-        var row_prefix_buf: [176]u8 = undefined;
-        const row_prefix = try resolvedRowOutcomePrefix(&row_prefix_buf, group_id);
-        const row_outcomes = try store.scanPrefix(alloc, row_prefix);
-        defer {
-            for (row_outcomes) |entry| {
-                alloc.free(entry.key);
-                alloc.free(entry.value);
-            }
-            alloc.free(row_outcomes);
-        }
-        for (entries) |entry| {
-            if (try parseEntryIdentityIndex(entry.key, prefix.len) <= applied_index) {
-                try deletes.append(alloc, entry.key);
+    // All three key families end in a unique big-endian Raft index. Use
+    // one shared interval so a crash never drops an outcome while retaining
+    // the corresponding identity or advances coverage ahead of deletion.
+    const ReplayHistoryPage = struct {
+        const indices = 128;
+        const max_keys = 3 * indices;
+        keys: [max_keys][176]u8,
+        deletes: [max_keys][]const u8,
+        count: usize,
+
+        fn collect(self: *ReplayHistoryPage, txn: *docstore.DocStore.Txn, group_id: u64, first: u64, end: u64) !void {
+            self.count = 0;
+            const arbitration = @import("online_topology_arbitration.zig");
+            inline for (.{ entryIdentityKeyForGroup, arbitration.rejectionKey, resolvedRowOutcomeKey }) |makeKey| {
+                var lower_buf: [176]u8 = undefined;
+                var upper_buf: [176]u8 = undefined;
+                const lower = try makeKey(&lower_buf, group_id, first);
+                const upper = try makeKey(&upper_buf, group_id, end);
+                const prefix = lower[0 .. lower.len - 8];
+                var cursor = try txn.openPhysicalKeyCursorAdapter();
+                defer cursor.close();
+                cursor.setUpperBound(upper);
+                var next = first;
+                var entry = try cursor.seekAtOrAfter(lower);
+                while (entry) |kv| : (entry = try cursor.next()) {
+                    if (!std.mem.startsWith(u8, kv.key, prefix)) break;
+                    const index = try parseEntryIdentityIndex(kv.key, prefix.len);
+                    if (index >= end) break;
+                    if (index < next or self.count >= max_keys) return error.InvalidAppliedEntryIdentityKey;
+                    next = index + 1;
+                    const key = self.keys[self.count][0..kv.key.len];
+                    @memcpy(key, kv.key);
+                    self.deletes[self.count] = key;
+                    self.count += 1;
+                }
             }
         }
-        for (rejection_entries) |entry| {
-            if (try parseEntryIdentityIndex(entry.key, rejection_prefix.len) <= applied_index) try deletes.append(alloc, entry.key);
+    };
+
+    /// Return true if more of this already compacted prefix can be reclaimed.
+    /// The persisted coverage marker doubles as the restart cursor.
+    fn pruneReplayPage(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64, compact_index: u64) !bool {
+        const first = (try loadEntryIdentityCoverageStart(store, alloc, group_id)) orelse return false;
+        if (first == 0 or compact_index == std.math.maxInt(u64)) return error.InvalidDataApplyBatch;
+        if (first > compact_index) return false;
+        const end = @min(compact_index + 1, first +| ReplayHistoryPage.indices);
+        const page = try alloc.create(ReplayHistoryPage);
+        defer alloc.destroy(page);
+        {
+            var txn = try store.beginReadTxn();
+            defer txn.abort();
+            try page.collect(&txn, group_id, first, end);
         }
-        for (row_outcomes) |entry| {
-            if (try parseEntryIdentityIndex(entry.key, row_prefix.len) <= applied_index) try deletes.append(alloc, entry.key);
-        }
-        if (deletes.items.len == 0 and current_coverage_start != null and current_coverage_start.? == coverage_start) return;
         var coverage_key_buf: [176]u8 = undefined;
         const coverage_key = try entryIdentityCoverageKeyForGroup(&coverage_key_buf, group_id);
         var coverage_value: [8]u8 = undefined;
-        std.mem.writeInt(u64, &coverage_value, coverage_start, .little);
-        try store.putBatch(&.{.{ .key = coverage_key, .value = &coverage_value }}, deletes.items);
+        std.mem.writeInt(u64, &coverage_value, end, .little);
+        try store.putBatch(&.{.{ .key = coverage_key, .value = &coverage_value }}, page.deletes[0..page.count]);
+        return end <= compact_index;
     }
 
     fn parseNormalEntryIndex(key: []const u8, prefix_len: usize) !u64 {
@@ -4820,7 +4997,7 @@ test "data raft online topology arbitration persists exact rejection and scopes 
     try std.testing.expect(found);
     txn.abort();
     txn = try group_store.store.beginReadTxn();
-    try ApplyStore.pruneEntryIdentitiesThroughApplied(&group_store.store, alloc, group, 12);
+    try std.testing.expect(!try ApplyStore.pruneReplayPage(&group_store.store, alloc, group, 12));
     try std.testing.expect((try store.topologyRejection(alloc, group, 3)) == null);
     try std.testing.expect((try store.topologyRejection(alloc, group, 12)) == null);
     // One Ready may contain a rejected topology command followed by ordinary
@@ -4856,6 +5033,131 @@ test "data raft online topology arbitration persists exact rejection and scopes 
     const receiver_membership = try store.observeMergeMembership(alloc, group);
     try std.testing.expectEqual(@as(u64, 18), receiver_membership.applied_index);
     try std.testing.expectEqual(@as(u64, 120), receiver_membership.receiver.?.transition_id);
+}
+
+test "data raft apply store retains protected replay until Raft accepts its compact index" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "keys.json", a);
+    defer a.free(key_path);
+    const transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring = .{ .scope = @splat(0x71), .keyring_path = key_path };
+    const group = 31;
+    const config: ApplyStoreConfig = .{ .root_dir = root, .io = io };
+    {
+        var store = try ApplyStore.initNodeWithSnapshot(a, config, key_path, transfer);
+        defer store.deinit();
+        try std.testing.expect(try store.seedGroupSnapshotIfAbsent(a, group, 1, .{ .start = "a", .end = "z" }, &.{}));
+        const entries = try replication_apply.encodeCommittedEntries(a, &.{
+            .{ .term = 4, .index = 1, .data = "put:one=1" },
+            .{ .term = 4, .index = 2, .data = "put:two=2" },
+            .{ .term = 4, .index = 3, .data = "put:three=3" },
+        });
+        defer a.free(entries);
+        const builder = store.snapshotBuilder();
+        try builder.applyBatch(.{ .group_id = group, .commit_index = 3, .entries_bytes = entries });
+        {
+            const pin = (try builder.prepareSnapshot(group, 3)).?;
+            defer pin.deinit();
+            pin.cancel();
+            try std.testing.expectError(error.SnapshotBuildCancelled, pin.materialize(a));
+        }
+        {
+            const pin = (try builder.prepareSnapshot(group, 3)).?;
+            defer pin.deinit();
+            var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+            try std.testing.expectError(error.OutOfMemory, pin.materialize(failing.allocator()));
+        }
+        // Neither an exported image nor a paired projection proves a log cut.
+        const image = try builder.buildSnapshot(a, group);
+        defer a.free(image);
+        try store.snapshotBuilderWithHistory(.retain).snapshotCompacted(group, 3, 3);
+        try std.testing.expectError(error.InvalidDataApplyBatch, builder.snapshotCompacted(group, 3, 2));
+        try std.testing.expectError(error.AppliedSnapshotIndexMismatch, builder.snapshotCompacted(group, 2, 4));
+    }
+    var reopened = try ApplyStore.initNodeWithSnapshot(a, config, key_path, transfer);
+    defer reopened.deinit();
+    for (1..4) |index| {
+        const retained = try reopened.committedNormalEntry(a, group, 4, index, 64);
+        defer a.free(retained);
+    }
+    // A retained log suffix is still replayable after the newer image lands.
+    try reopened.snapshotBuilder().snapshotCompacted(group, 2, 3);
+    try std.testing.expectError(error.NotFound, reopened.committedNormalEntry(a, group, 4, 1, 64));
+    try std.testing.expectError(error.NotFound, reopened.committedNormalEntry(a, group, 4, 2, 64));
+    const suffix = try reopened.committedNormalEntry(a, group, 4, 3, 64);
+    defer a.free(suffix);
+    try std.testing.expectEqualStrings("put:three=3", suffix);
+}
+
+test "data raft apply store reclaims replay history in bounded atomic pages" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const group = 205;
+    const page = ApplyStore.ReplayHistoryPage.indices;
+    const cut = 2 * page + 1;
+    const total = cut + 1;
+    var store = try ApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    const builder = store.snapshotBuilder();
+    const entries = try a.alloc(replication_apply.DecodedCommittedEntry, total);
+    defer a.free(entries);
+    for (entries, 1..) |*entry, index| entry.* = .{ .term = 2, .index = index, .entry_type = .conf_change, .data = "admin" };
+    // A single historical identity exceeds the entire scratch budget.
+    const large = try a.alloc(u8, 256 << 10);
+    defer a.free(large);
+    @memset(large, 0x61);
+    entries[0].data = large;
+    const batch = try replication_apply.encodeCommittedEntries(a, entries);
+    defer a.free(batch);
+    try builder.applyBatch(.{ .group_id = group, .commit_index = total, .entries_bytes = batch });
+    const owner = store.batchShard(group).stores.get(group).?;
+    const arbitration = @import("online_topology_arbitration.zig");
+    var buf: [176]u8 = undefined;
+    for ([_]u64{ 1, page, page + 1, cut, total }) |index| {
+        try owner.store.put(try arbitration.rejectionKey(&buf, group, index), "r");
+        try owner.store.put(try ApplyStore.resolvedRowOutcomeKey(&buf, group, index), "o");
+    }
+    const room = try a.alloc(u8, @sizeOf(ApplyStore.ReplayHistoryPage) + 1024);
+    defer a.free(room);
+    var small = std.heap.FixedBufferAllocator.init(room);
+    try std.testing.expect(try ApplyStore.pruneReplayPage(&owner.store, small.allocator(), group, cut));
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, ApplyStore.pruneReplayPage(&owner.store, failing.allocator(), group, cut));
+    try std.testing.expectEqual(@as(?u64, page + 1), try ApplyStore.loadEntryIdentityCoverageStart(&owner.store, a, group));
+    inline for (.{ ApplyStore.entryIdentityKeyForGroup, arbitration.rejectionKey, ApplyStore.resolvedRowOutcomeKey }) |makeKey| {
+        try std.testing.expectError(error.NotFound, owner.store.get(a, try makeKey(&buf, group, page)));
+        const retained = try owner.store.get(a, try makeKey(&buf, group, page + 1));
+        defer a.free(retained);
+    }
+
+    // Retry at the durable cursor. Later writes can finish a pending page,
+    // but never reclaim the retained suffix or the new command.
+    try builder.snapshotCompacted(group, cut, total);
+    try std.testing.expectEqual(cut, owner.pending_replay_prune);
+    const next = try replication_apply.encodeSingleCommand(a, 2, total + 1, "put:new=1");
+    defer a.free(next);
+    try builder.applyBatch(.{ .group_id = group, .commit_index = total + 1, .entries_bytes = next });
+    try std.testing.expectEqual(0, owner.pending_replay_prune);
+    try builder.snapshotCompacted(group, cut, total);
+    try std.testing.expectEqual(@as(?u64, total), try ApplyStore.loadEntryIdentityCoverageStart(&owner.store, a, group));
+    inline for (.{ ApplyStore.entryIdentityKeyForGroup, arbitration.rejectionKey, ApplyStore.resolvedRowOutcomeKey }) |makeKey| {
+        try std.testing.expectError(error.NotFound, owner.store.get(a, try makeKey(&buf, group, cut)));
+        const retained = try owner.store.get(a, try makeKey(&buf, group, total));
+        defer a.free(retained);
+    }
+    const fresh = try store.committedNormalEntry(a, group, 2, total + 1, 64);
+    defer a.free(fresh);
+    try std.testing.expectEqualStrings("put:new=1", fresh);
 }
 
 test "data raft apply store migrates a plaintext projection with encrypted snapshots" {
@@ -5111,6 +5413,17 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
     with_native.requires_native = true;
     try with_native.attachNative(.{ .ptr = &capture, .group_id = 31, .applied_index = cut, .size = try capture.capture.encodedSize(), .byte_range = .{ .start = "a", .end = "z" }, .write = Native.write, .application_manifest = Native.witness, .deinit = Native.close });
     try std.testing.expectError(error.UnsupportedSnapshotFormat, with_native.materializeFile(a));
+    {
+        const protocol = @import("../../common/data_raft_protocol.zig");
+        with_native.group_protocol_version = protocol.quepaxa_generation_successor_decoder_version;
+        try std.testing.expectError(error.UnsupportedSnapshotFormat, with_native.materializeFile(a));
+        with_native.native.?.application_manifest = null;
+        defer with_native.native.?.application_manifest = Native.witness;
+        for ([_]u16{ protocol.raft_portable_native_snapshot_protocol_version, protocol.statement_version }) |directory_marker| {
+            with_native.group_protocol_version = directory_marker;
+            try std.testing.expectError(error.InvalidSnapshot, with_native.materializeFile(a));
+        }
+    }
     with_native.group_protocol_version = required;
     capture.fail_after_write = true;
     try std.testing.expectError(error.SnapshotBuildCancelled, with_native.materializeFile(a));
@@ -5163,7 +5476,7 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
     defer unactivated.deinit();
     try std.testing.expectError(error.UnsupportedSnapshotFormat, authority.verifyRetainedWitness(a, 31, logical.byte_range, evidence, &unactivated, .{}));
     try std.testing.expectError(error.InvalidGroupStateSnapshot, receiver.openNativeTransfer(a, 31, cut, recovered, .{ .retained = evidence }));
-    try testActivatedSourceReceipt(a, io, base, &receiver, authority, consensus_keys, opened.bytes, logical, receipt.value);
+    try testActivatedSourceReceipt(a, io, base, &receiver, authority, consensus_keys, opened.bytes, logical, receipt.value, null);
     const donor = try sender.managed_keys.?.directory(a, 31);
     defer a.free(donor.owner);
     try testLargeNativeProjection(a, io, base, &receiver, authority, logical, &capture.capture, donor);
@@ -5214,6 +5527,25 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
     defer portable.deinit();
     const proof = try with_native.writeProtectedTo(a, authority, &portable.writer);
     defer a.free(proof);
+    if (backend == .raft) {
+        const transfer_keys = audit_options.transfer.?;
+        // The portable stores are sealed, but this synthetic projection
+        // still lacks the activated Raft directory protocol marker.
+        var missing = try apply_snapshot.RetainedCheckpoint.beginRaftTransfer(a, io, transfer_keys);
+        defer missing.deinit();
+        var stream: std.Io.Reader = .fixed(portable.written());
+        try std.testing.expectError(error.UnsupportedSnapshotFormat, missing.verifyTransfer(31, cut, 2, &stream, proof, portable.written().len));
+        try std.testing.expectError(error.InvalidSnapshot, missing.report(false));
+
+        var image = try authority.open(a, 31, cut, portable.written());
+        defer image.deinit(a);
+        var clear = try image.openWitness(a, proof);
+        defer clear.deinit(a);
+        const witness = try std.json.parseFromSlice(wire_format.MaterializationWitness, a, clear.bytes, .{});
+        defer witness.deinit();
+        const projection = try shard_state_store.GroupStateSnapshotStream.init(image.bytes);
+        try testActivatedSourceReceipt(a, io, base, &receiver, authority, consensus_keys, image.bytes, projection, witness.value, transfer_keys);
+    }
     try std.testing.expectError(error.CorruptInput, inspectTestTransfer(if (backend == .raft) .quepaxa else .raft, audit_options, cut, portable.written(), proof));
     var verified = try inspectTestTransfer(backend, audit_options, cut, portable.written(), proof);
     defer verified.deinit();
@@ -5379,9 +5711,80 @@ fn expectNativeBytes(reader: *apply_snapshot.NativeInput, expected: []const u8) 
     }
 }
 
-/// Model the activated peer format, which the current consensus command gate
-/// cannot create. Use the actual captured native bytes from the producer.
-fn testActivatedSourceReceipt(a: std.mem.Allocator, io: std.Io, base: []const u8, receiver: *ApplyStore, authority: apply_snapshot.Authority, keys: raft_storage_mod.snapshot_payload_store.Keyring, projection: []const u8, logical: shard_state_store.GroupStateSnapshotStream, original: @import("../../raft/storage/native_snapshot.zig").MaterializationWitness) !void {
+fn testInnerTransferAudit(base: []const u8, source: anytype, keys: raft_storage_mod.snapshot_payload_store.Keyring, transfer: apply_snapshot.RetainedCheckpoint.Transfer, group: u64, cut: u64, term: u64) !void {
+    const rotation = @import("../../raft/storage/snapshot_rotation.zig");
+    const store = raft_storage_mod.snapshot_payload_store;
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const dir = try std.fs.path.join(a, &.{ base, "inner-only" });
+    defer a.free(dir);
+    const receipt = try store.writeArtifact(a, io, dir, cut, term, source, null);
+    const path = try store.pathAlloc(a, dir, cut, term);
+    defer a.free(path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20));
+    defer a.free(bytes);
+    const input: rotation.InnerInput = .{ .path = path, .group = group, .index = cut, .term = term, .max_bytes = bytes.len, .transfer = transfer };
+    const json = try rotation.verifyInner(a, io, input);
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    const report = parsed.value.object;
+    try t.expectEqualStrings("raft_snapshot_transfer", report.get("format").?.string);
+    try t.expect(!report.get("outer_protected").?.bool);
+    try t.expectEqual(@as(i64, @intCast(group)), report.get("group").?.integer);
+    try t.expectEqual(@as(i64, @intCast(cut)), report.get("index").?.integer);
+    try t.expectEqual(@as(i64, @intCast(term)), report.get("term").?.integer);
+    try t.expectEqual(@as(i64, @intCast(bytes.len)), report.get("size_bytes").?.integer);
+    var sha256: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &sha256, .{});
+    try t.expectEqualStrings(&std.fmt.bytesToHex(sha256, .lower), report.get("sha256").?.string);
+    try t.expectEqualStrings(&std.fmt.bytesToHex(receipt.digest, .lower), report.get("digest").?.string);
+    try t.expectEqualStrings("k", report.get("payload_key_id").?.string);
+    try t.expectEqualStrings("k", report.get("witness_key_id").?.string);
+    try t.expectEqualStrings("primary", report.get("primary_key_id").?.string);
+    try t.expectEqualStrings("frozen", report.get("frozen_key_id").?.string);
+    for ([_][]const u8{ "owner", "key_id", "key_dependency", "cipher", "ciphertext_digest", "changed", "native_return" }) |field| {
+        try t.expect(!report.contains(field));
+    }
+
+    var bad = input;
+    bad.max_bytes -= 1;
+    try t.expectError(error.SnapshotPayloadTooLarge, rotation.verifyInner(a, io, bad));
+    bad = input;
+    bad.group += 1;
+    try t.expectError(error.CorruptInput, rotation.verifyInner(a, io, bad));
+    bad = input;
+    bad.transfer.scope[0] ^= 1;
+    try t.expectError(error.CorruptInput, rotation.verifyInner(a, io, bad));
+    bad = input;
+    bad.term += 1;
+    try t.expectError(error.SnapshotPayloadIdentityMismatch, rotation.verifyInner(a, io, bad));
+
+    // Even the same authenticated payload and witness cannot change which
+    // outer owner the caller is verifying.
+    try t.expectError(error.UnsupportedSnapshotPayloadVersion, rotation.run(a, io, .{
+        .path = path,
+        .owner = keys.owner,
+        .keyring = keys.keyring_path,
+        .replacement = null,
+        .index = cut,
+        .term = term,
+        .max_bytes = bytes.len,
+    }));
+    const wrapped = try std.fs.path.join(a, &.{ base, "wrapped" });
+    defer a.free(wrapped);
+    _ = try store.writeArtifact(a, io, wrapped, cut, term, source, keys);
+    bad = input;
+    bad.path = try store.pathAlloc(a, wrapped, cut, term);
+    defer a.free(bad.path);
+    bad.max_bytes = 4 << 20;
+    try t.expectError(error.UnsupportedSnapshotPayloadVersion, rotation.verifyInner(a, io, bad));
+}
+
+/// Model activation over the producer's real captured bytes. Include the
+/// portable Raft marker only after rewrapping both native stores.
+fn testActivatedSourceReceipt(a: std.mem.Allocator, io: std.Io, base: []const u8, receiver: *ApplyStore, authority: apply_snapshot.Authority, keys: raft_storage_mod.snapshot_payload_store.Keyring, projection: []const u8, logical: shard_state_store.GroupStateSnapshotStream, original: @import("../../raft/storage/native_snapshot.zig").MaterializationWitness, transfer: ?apply_snapshot.RetainedCheckpoint.Transfer) !void {
     const consensus = raft_storage_mod.snapshot_payload_store;
     const group = original.stream.identity.group_id;
     const cut = original.stream.identity.through_index;
@@ -5398,7 +5801,8 @@ fn testActivatedSourceReceipt(a: std.mem.Allocator, io: std.Io, base: []const u8
     try w.writeInt(u32, @intCast(key.len), .little);
     try w.writeAll(key);
     try w.writeInt(u32, 2, .little);
-    try w.writeInt(u16, @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version, .little);
+    const protocol = @import("../../common/data_raft_protocol.zig");
+    try w.writeInt(u16, if (transfer != null) protocol.raft_portable_native_snapshot_protocol_version else protocol.native_managed_snapshot_protocol_version, .little);
     var witness = original;
     witness.native_offset += sealed.stream.plaintextSize() - logical.controls_pos;
     try w.writeAll(projection[logical.controls_pos..]);
@@ -5422,6 +5826,7 @@ fn testActivatedSourceReceipt(a: std.mem.Allocator, io: std.Io, base: []const u8
             return self.manifest;
         }
     }{ .bytes = output.written(), .manifest = manifest };
+    if (transfer) |settings| return testInnerTransferAudit(base, source, keys, settings, group, cut, term);
     const durable = try consensus.writeArtifact(a, io, dir, cut, term, source, keys);
     const ref: [32]u8 = @splat(9);
     var target = try consensus.RetentionTarget.init(a, io, dir, ref);
@@ -5785,8 +6190,87 @@ test "data raft fresh return receipt survives reopen and cannot disappear from s
     try shard_state_store.validateGroupStateSnapshotStream(a, group, stream);
     try shard_state_store.verifyRetainedRaftReceipts(&owner.store, stream);
     try std.testing.expectError(error.ConflictingHandoff, shard_state_store.verifyRetainedRaftReceipts(&owner.store, try shard_state_store.GroupStateSnapshotStream.init(old_snapshot)));
-    const manifest = try store.verifyRaftReturnReceipts(group, 1, plan, entry.index);
+    const manifest = try shard_state_store.verifyReturnedReceiptSet(&owner.store, 1, plan);
+    var wrong_receipts = manifest.digest;
+    wrong_receipts[0] ^= 1;
+    try std.testing.expectError(error.ConflictingHandoff, store.verifyRaftReturnReceipts(group, 1, plan, entry.index, wrong_receipts));
+    const rejected = (try store.verifyRaftReturnReceipts(group, 1, plan, entry.index, manifest.digest)).?;
+    try std.testing.expectEqual(@as(u64, 0), rejected.last_success_index);
     try std.testing.expectError(error.InvalidGroupStateSnapshot, shard_state_store.verifyRaftReceiptJournal(&owner.store, manifest, 1));
+
+    // A rejection and its replay cannot advance the native floor. Conversely
+    // a successful delete has no surviving document to use as evidence.
+    try std.testing.expectEqualDeep(return_receipts.NativeRequirement{ .floor = manifest.native_floor.?, .last_success_index = 0 }, try store.verifiedReturnRequirement(&owner.store, group, manifest, 1, later.index));
+    const removed = try data_raft_batch.encode(a, "docs", .{ .deletes = &.{"deleted"} });
+    defer a.free(removed);
+    const deletion = try identity.RaftRequest.encode(a, id + 1, identity.digest("delete"), removed);
+    defer a.free(deletion);
+    var success: raft_engine.core.Entry = .{ .term = 3, .index = later.index + 1, .data = deletion };
+    try store.completeIdentifiedRows(group, success, .success);
+    const required: return_receipts.NativeFloor = .{ .namespace = manifest.native_floor.?.namespace, .index = success.index, .term = success.term };
+    const needed = return_receipts.NativeRequirement{ .floor = required, .last_success_index = required.index };
+    success.index += 1;
+    try store.completeIdentifiedRows(group, success, .success);
+    try std.testing.expectEqualDeep(needed, (try store.verifyRaftReturnReceipts(group, 1, plan, entry.index, manifest.digest)).?);
+    try std.testing.expectEqualDeep(needed, try store.verifiedReturnRequirement(&owner.store, group, manifest, 1, success.index));
+
+    // A missing outcome for the original success must never lower the
+    // required position, even if its duplicate's success tag is intact.
+    var slot_buf: [176]u8 = undefined;
+    const slot = try ApplyStore.resolvedRowOutcomeKey(&slot_buf, group, required.index);
+    try owner.store.delete(slot);
+    try std.testing.expectError(error.ConflictingHandoff, store.verifiedReturnRequirement(&owner.store, group, manifest, 1, success.index));
+    try owner.store.put(slot, &.{7});
+    try std.testing.expectError(error.ConflictingDataApplyBatch, store.verifiedReturnRequirement(&owner.store, group, manifest, 1, success.index));
+    try owner.store.put(slot, RowProjectionOutcome.applied.encoded());
+
+    // Rejections and duplicate requests (even successful duplicates)
+    // must preserve the exact tagged result from the keyed receipt.
+    for ([_]u64{ entry.index, later.index, success.index }) |tagged_index| {
+        const key = try ApplyStore.resolvedRowOutcomeKey(&slot_buf, group, tagged_index);
+        const tagged = try owner.store.get(a, key);
+        defer a.free(tagged);
+        try owner.store.put(key, RowProjectionOutcome.applied.encoded());
+        try std.testing.expectError(error.ConflictingHandoff, store.verifiedReturnRequirement(&owner.store, group, manifest, 1, success.index));
+        try owner.store.put(key, tagged);
+    }
+    const missing = try ApplyStore.normalEntryKeyForGroup(&slot_buf, group, later.index);
+    try owner.store.delete(missing);
+    try std.testing.expectError(error.ConflictingHandoff, store.verifiedReturnRequirement(&owner.store, group, manifest, 1, success.index));
+    try owner.store.put(missing, later.data);
+    try std.testing.expectEqualDeep(needed, try store.verifiedReturnRequirement(&owner.store, group, manifest, 1, success.index));
+
+    // A validly encoded keyed receipt must still identify the exact
+    // originating command at its retained position.
+    const keyed = return_receipts.raftKeyFor(id + 1);
+    const saved = try owner.store.get(a, &keyed);
+    defer a.free(saved);
+    // An otherwise well-formed receipt for a second ID at this index
+    // has no original command. A command-only scan would never see it.
+    const orphan = return_receipts.raftKeyFor(id + 2);
+    try owner.store.put(&orphan, saved);
+    try std.testing.expectError(error.ConflictingHandoff, store.verifiedReturnRequirement(&owner.store, group, manifest, 1, success.index));
+    try owner.store.delete(&orphan);
+    try std.testing.expectEqualDeep(needed, try store.verifiedReturnRequirement(&owner.store, group, manifest, later.index, success.index));
+
+    var mismatched = try return_receipts.Record.decode(saved);
+    mismatched.value ^= 1;
+    var receipt_buffer: [return_receipts.max_record_len]u8 = undefined;
+    try owner.store.put(&keyed, mismatched.encode(&receipt_buffer));
+    try std.testing.expectError(error.ConflictingHandoff, store.verifiedReturnRequirement(&owner.store, group, manifest, 1, success.index));
+    try std.testing.expectError(error.ConflictingHandoff, store.verifyRaftReturnReceipts(group, 1, plan, success.index, null));
+    try owner.store.put(&keyed, saved);
+
+    // A compacted command has no remaining per-entry term, but its success
+    // must still be present in the primary. Its duplicate did not mutate it.
+    try std.testing.expect(!try ApplyStore.pruneReplayPage(&owner.store, a, group, required.index));
+    const partial = (try store.verifyRaftReturnReceipts(group, 1, plan, success.index, null)).?;
+    try std.testing.expectError(error.IncompleteHandoff, partial.require(required.namespace, required.index - 1, required.term));
+    try partial.require(required.namespace, required.index, required.term);
+    try std.testing.expect(!try ApplyStore.pruneReplayPage(&owner.store, a, group, success.index));
+    const compacted = (try store.verifyRaftReturnReceipts(group, 1, plan, success.index, null)).?;
+    try std.testing.expectEqualDeep(partial, compacted);
+    try std.testing.expectError(error.ConflictingHandoff, store.verifiedReturnRequirement(&owner.store, group, manifest, 1, success.index));
 }
 
 test "data raft resolved row projection records rejects with the original position across reopen" {
@@ -5850,7 +6334,7 @@ test "data raft resolved row projection records rejects with the original positi
         shard.mutex.lockUncancelable(std.testing.io);
         defer shard.mutex.unlock(std.testing.io);
         const group_store = (try store.writableGroupStoreLocked(shard, group));
-        try ApplyStore.pruneEntryIdentitiesThroughApplied(&group_store.store, a, group, first.index);
+        try std.testing.expect(!try ApplyStore.pruneReplayPage(&group_store.store, a, group, first.index));
         var key_buf: [176]u8 = undefined;
         const first_outcome = try ApplyStore.resolvedRowOutcomeKey(&key_buf, group, first.index);
         try std.testing.expectError(error.NotFound, group_store.store.get(a, first_outcome));
@@ -7145,6 +7629,10 @@ test "data raft apply store accepts restart replay split below the durable water
 
     const snapshot = (try store.snapshotBuilder().prepareSnapshot(35, 3)) orelse return error.MissingDataSnapshotSource;
     snapshot.deinit();
+    const uncommitted = try store.committedNormalEntry(std.testing.allocator, 35, 4, 3, 1024);
+    defer std.testing.allocator.free(uncommitted);
+    try std.testing.expectEqualStrings("put:pruned=1", uncommitted);
+    try store.snapshotBuilder().snapshotCompacted(35, 3, 3);
     {
         const shard = store.batchShard(35);
         shard.mutex.lockUncancelable(store.runtimeIo());

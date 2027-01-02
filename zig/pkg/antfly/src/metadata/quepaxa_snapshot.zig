@@ -19,6 +19,9 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const protected = @import("../raft/storage/snapshot_payload_encryption.zig");
+const snapshot_files = @import("../storage/snapshot_files.zig");
+pub const SnapshotFile = @import("../storage/retained_receipt.zig").SnapshotFile;
+pub const FileReceipt = protected.FileReceipt;
 
 pub fn requiredPrefix(cfg: anytype) !?[]const u8 {
     var owner: [128]u8 = undefined;
@@ -32,6 +35,11 @@ pub fn protection(owner: []u8, cfg: anytype) !?protected.Config {
     const wal = @import("../storage/wal_runtime.zig");
     const path = try wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING") orelse
         try wal.keyringPath("ANTFLY_QUEPAXA_WAL_KEYRING") orelse return null;
+    return try protectionWithKeyring(owner, cfg, path);
+}
+
+pub fn protectionWithKeyring(owner: []u8, cfg: anytype, path: []const u8) !protected.Config {
+    if (path.len == 0) return error.InvalidReplicaEnrollment;
     const incarnation = cfg.incarnation orelse return error.InvalidReplicaEnrollment;
     return .{
         .owner = try std.fmt.bufPrint(owner, "quepaxa/catalog/{x}/{x}", .{ cfg.group, &incarnation }),
@@ -72,6 +80,39 @@ pub const Snapshot = struct {
         footer[24..56].* = prefix;
     }
 
+    /// The selected cut supplies the header up front. Authenticate the native
+    /// image as it streams through the envelope verifier, then require both
+    /// the footer's cut and its tag to match. No second snapshot allocation.
+    pub const Inspector = struct {
+        group: u64,
+        index: u64,
+        prefix: [32]u8,
+        key: *const [32]u8,
+        encoded_len: u64,
+
+        pub fn inspect(self: *const Inspector, reader: *std.Io.Reader, witness: []const u8) !void {
+            if (witness.len != 0 or self.index == 0 or self.encoded_len <= footer_size)
+                return error.InvalidMetadataSnapshot;
+            var expected: [footer_size]u8 = undefined;
+            footerHeader(&expected, self.group, self.index, self.prefix);
+            var mac = startTag(self.key.*, expected[0..56]);
+            var scratch: [64 * 1024]u8 = undefined;
+            defer std.crypto.secureZero(u8, &scratch);
+            var left = self.encoded_len - footer_size;
+            while (left != 0) {
+                const n: usize = @intCast(@min(left, scratch.len));
+                try reader.readSliceAll(scratch[0..n]);
+                mac.update(scratch[0..n]);
+                left -= n;
+            }
+            var footer: [footer_size]u8 = undefined;
+            try reader.readSliceAll(&footer);
+            if (!std.mem.eql(u8, expected[0..56], footer[0..56]) or
+                !std.crypto.timing_safe.eql([32]u8, mac.finalResult(), footer[56..88].*))
+                return error.InvalidMetadataSnapshot;
+        }
+    };
+
     pub fn sealOwned(a: A, payload: []u8, group: u64, index: u64, prefix: [32]u8, key: [32]u8) ![]u8 {
         errdefer a.free(payload);
         const out = try a.realloc(payload, try std.math.add(usize, payload.len, footer_size));
@@ -93,33 +134,40 @@ pub const Snapshot = struct {
     }
 
     pub const FileImage = struct {
-        io: std.Io,
-        mapping: ?std.Io.File.MemoryMap = null,
-        owned: ?struct { a: A, bytes: []u8 } = null,
+        source: *SnapshotFile,
+        verified_stat: std.Io.File.Stat,
+        storage: union(enum) {
+            mapped: std.Io.File.MemoryMap,
+            decrypted: []u8,
+        },
         snapshot: Snapshot,
 
-        pub fn encoded(self: FileImage) []const u8 {
-            return if (self.owned) |buffer| buffer.bytes else self.mapping.?.memory;
+        pub fn encoded(self: *const FileImage) []const u8 {
+            return switch (self.storage) {
+                .mapped => |*mapping| mapping.memory,
+                .decrypted => |bytes| bytes,
+            };
         }
 
         pub fn deinit(self: *FileImage) void {
-            if (self.owned) |buffer| {
-                std.crypto.secureZero(u8, buffer.bytes);
-                buffer.a.free(buffer.bytes);
-            } else {
-                const file = self.mapping.?.file;
-                self.mapping.?.destroy(self.io);
-                file.close(self.io);
+            switch (self.storage) {
+                .decrypted => |bytes| {
+                    std.crypto.secureZero(u8, bytes);
+                    self.source.a.free(bytes);
+                },
+                .mapped => |*mapping| mapping.destroy(self.source.io),
             }
+            self.source.release();
             self.* = undefined;
         }
     };
 
     pub fn openGeneration(a: A, io: std.Io, dir: std.Io.Dir, name: []const u8, group: u64, index: u64, epoch: u64, key: [32]u8, limit: u64, policy: ?protected.Config) !FileImage {
-        const config = policy orelse return openFile(io, dir, name, group, key, limit);
-        const file = try dir.openFile(io, name, .{ .follow_symlinks = false });
-        defer file.close(io);
-        if (try file.length(io) > limit) return error.SnapshotTooLarge;
+        const config = policy orelse return openFile(a, io, dir, name, group, key, limit);
+        const published = try snapshot_files.Published.openFile(io, dir, name, null, error.InvalidMetadataSnapshot);
+        const file = published.file;
+        errdefer file.close(io);
+        if (published.before.size > limit) return error.SnapshotTooLarge;
         var opened = try protected.Open.init(a, file, io, index, epoch, config);
         defer opened.deinit();
         const receipt = opened.h.receipt;
@@ -134,15 +182,22 @@ pub const Snapshot = struct {
         defer a.free(app);
         const snapshot = try open(bytes, group, key);
         if (snapshot.index != index) return error.InvalidMetadataSnapshot;
-        return .{ .io = io, .owned = .{ .a = a, .bytes = bytes }, .snapshot = snapshot };
+        try published.requireCurrent(io, dir);
+        return .{
+            .source = try SnapshotFile.verified(a, io, file, opened.envelope),
+            .verified_stat = published.before,
+            .storage = .{ .decrypted = bytes },
+            .snapshot = snapshot,
+        };
     }
 
     /// The generation owns the immutable checkpoint file. Borrow the bytes
     /// for authentication and application without a second heap image.
-    pub fn openFile(io: std.Io, dir: std.Io.Dir, name: []const u8, group: u64, key: [32]u8, limit: u64) !FileImage {
-        const file = try dir.openFile(io, name, .{ .follow_symlinks = false });
+    pub fn openFile(a: A, io: std.Io, dir: std.Io.Dir, name: []const u8, group: u64, key: [32]u8, limit: u64) !FileImage {
+        const published = try snapshot_files.Published.openFile(io, dir, name, null, error.InvalidMetadataSnapshot);
+        const file = published.file;
         errdefer file.close(io);
-        const len = try file.length(io);
+        const len = published.before.size;
         if (len > limit) return error.SnapshotTooLarge;
         if (len <= footer_size) return error.InvalidMetadataSnapshot;
         var mapping = try file.createMemoryMap(io, .{
@@ -151,7 +206,14 @@ pub const Snapshot = struct {
             .populate = false,
         });
         errdefer mapping.destroy(io);
-        return .{ .io = io, .mapping = mapping, .snapshot = try open(mapping.memory, group, key) };
+        const snapshot = try open(mapping.memory, group, key);
+        try published.requireCurrent(io, dir);
+        return .{
+            .source = try SnapshotFile.verified(a, io, file, null),
+            .verified_stat = published.before,
+            .storage = .{ .mapped = mapping },
+            .snapshot = snapshot,
+        };
     }
 };
 
@@ -267,6 +329,32 @@ pub fn installVerifiedSnapshot(group: anytype, snapshot: Snapshot) !void {
     try group.store.installQuePaxaSnapshot(group.peer.alloc, cfg.group, snapshot.index, snapshot.payload, prior, snapshot.prefix);
 }
 
+test {
+    _ = @import("quepaxa_catalog_checkpoint.zig");
+    _ = @import("quepaxa_rebuild.zig");
+}
+
+test "file checkpoint preserves metadata snapshot cut and witness checks in streaming inspection" {
+    const a = std.testing.allocator;
+    const key: [32]u8 = @splat(26);
+    const prefix: [32]u8 = @splat(17);
+    const bytes = try Snapshot.sealOwned(a, try a.dupe(u8, "metadata"), 5, 42, prefix, key);
+    defer a.free(bytes);
+    const inspector = Snapshot.Inspector{ .group = 5, .index = 42, .prefix = prefix, .key = &key, .encoded_len = bytes.len };
+    var reader = std.Io.Reader.fixed(bytes);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, inspector.inspect(&reader, "unexpected witness"));
+    try inspector.inspect(&reader, "");
+    var changed = inspector;
+    changed.prefix[0] ^= 1;
+    reader = .fixed(bytes);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, changed.inspect(&reader, ""));
+    reader = .fixed(bytes[0 .. bytes.len - 1]);
+    try std.testing.expectError(error.EndOfStream, inspector.inspect(&reader, ""));
+    bytes[bytes.len - 1] ^= 1;
+    reader = .fixed(bytes);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, inspector.inspect(&reader, ""));
+}
+
 test "file checkpoint preserves metadata snapshot encoding and authenticates the mapped payload" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -310,8 +398,9 @@ test "file checkpoint preserves metadata snapshot encoding and authenticates the
         try pin.writeFile(a, io, file, key, expected.len);
     }
     {
-        var image = try Snapshot.openFile(io, tmp.dir, "checkpoint", pin.group, key, expected.len);
+        var image = try Snapshot.openFile(a, io, tmp.dir, "checkpoint", pin.group, key, expected.len);
         defer image.deinit();
+        try std.testing.expect(image.source.envelope == null);
         try std.testing.expectEqualSlices(u8, expected, image.encoded());
         try std.testing.expectEqual(pin.index, image.snapshot.index);
         try std.testing.expectEqual(pin.prefix, image.snapshot.prefix);
@@ -334,21 +423,35 @@ test "file checkpoint preserves metadata snapshot encoding and authenticates the
         try std.testing.expect(std.mem.indexOf(u8, raw, bytes[0..128]) == null);
         try std.testing.expect(std.mem.indexOf(u8, raw, Snapshot.magic) == null);
     }
-    {
+    const retained = verified: {
         var image = try Snapshot.openGeneration(a, io, tmp.dir, "sealed", pin.group, pin.index, 3, key, limit, policy);
         defer image.deinit();
         try std.testing.expectEqualSlices(u8, expected, image.encoded());
         try std.testing.expectEqualSlices(u8, &bytes, image.snapshot.payload);
-    }
+        break :verified image.source.retain();
+    };
+    defer retained.release();
+    const dependency = retained.envelope.?.descriptor();
+    try std.testing.expectEqualStrings("a", dependency.key_reference);
+    try std.testing.expectEqualStrings("antfly/raft/snapshot/file-key/v1", dependency.scope);
+    try std.testing.expectEqual(.raft_snapshot, dependency.role);
+    try std.testing.expectEqual(.cold_reopen_and_read, dependency.recovery);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, Snapshot.openGeneration(a, io, tmp.dir, "sealed", pin.group + 1, pin.index, 3, key, limit, policy));
     try std.testing.expectError(error.InvalidSnapshotPayloadHeader, Snapshot.openGeneration(a, io, tmp.dir, "checkpoint", pin.group, pin.index, 3, key, limit, policy));
     try std.testing.expectError(error.SnapshotPayloadIdentityMismatch, Snapshot.openGeneration(a, io, tmp.dir, "sealed", pin.group, pin.index, 4, key, limit, policy));
     try std.testing.expectError(error.CorruptInput, Snapshot.openGeneration(a, io, tmp.dir, "sealed", pin.group, pin.index, 3, key, limit, .{ .owner = "quepaxa/catalog/5/other", .keyring_path = path }));
-    try std.testing.expectError(error.SnapshotTooLarge, Snapshot.openFile(io, tmp.dir, "checkpoint", pin.group, key, expected.len - 1));
-    try std.testing.expectError(error.InvalidMetadataSnapshot, Snapshot.openFile(io, tmp.dir, "checkpoint", pin.group + 1, key, expected.len));
+    // Unlink after selection must not invalidate an outstanding donor read.
+    try tmp.dir.deleteFile(io, "sealed");
+    var prefix: [protected.protected_prefix.len]u8 = undefined;
+    try std.testing.expectEqual(prefix.len, try retained.file.readPositionalAll(io, &prefix, 0));
+    try std.testing.expectEqual(protected.protected_prefix, prefix);
+    try std.testing.expectEqualStrings("a", retained.envelope.?.descriptor().key_reference);
+    try std.testing.expectError(error.SnapshotTooLarge, Snapshot.openFile(a, io, tmp.dir, "checkpoint", pin.group, key, expected.len - 1));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, Snapshot.openFile(a, io, tmp.dir, "checkpoint", pin.group + 1, key, expected.len));
     {
         const file = try tmp.dir.openFile(io, "checkpoint", .{ .mode = .write_only });
         defer file.close(io);
         try file.writePositionalAll(io, &.{0xff}, 0);
     }
-    try std.testing.expectError(error.InvalidMetadataSnapshot, Snapshot.openFile(io, tmp.dir, "checkpoint", pin.group, key, expected.len));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, Snapshot.openFile(a, io, tmp.dir, "checkpoint", pin.group, key, expected.len));
 }

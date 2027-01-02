@@ -43,6 +43,13 @@ DECODE = {
 PHASES = ("prefill_s", "decode_s", "fresh_s")
 
 
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+import a4b_env  # noqa: E402
+
+
 def median_times(runs):
     return {k: statistics.median(r[k] for r in runs) for k in PHASES}
 
@@ -304,8 +311,9 @@ def main():
             (folder / "stderr").open("wb") as err,
         ):
             start = time.monotonic()
+            cmd, stage_env = a4b_env.split(cmd, env)
             subprocess.run(
-                cmd, env=env, stdout=out, stderr=err, timeout=600, check=True
+                cmd, env=stage_env, stdout=out, stderr=err, timeout=600, check=True
             )
             elapsed = time.monotonic() - start
         log = (folder / "stderr").read_text()

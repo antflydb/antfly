@@ -98,7 +98,7 @@ Corpora and licenses:
 |---|---|---|---|
 | VoxConverse | test (232 files), dev (216 files) | CC BY 4.0 | Audio: KAIST mirror (the official `robots.ox.ac.uk` host now requires a form-gated password). RTTM: `github.com/joonson/voxconverse` |
 | AMI (SDM, `Array1-01`) | test (16 meetings), dev | CC BY 4.0 (see `AMI_LICENSE_NOTE` in `corpora.py`: the corpus's own `license.shtml` page still has stale pre-2017 non-commercial text alongside the current CC BY 4.0 statement — the 2017 relicense notice is authoritative) | Audio: `groups.inf.ed.ac.uk/ami/AMICorpusMirror`. "only_words" RTTM/UEM and split lists: `github.com/pyannote/AMI-diarization-setup` |
-| AISHELL-4 (multilingual, Mandarin) | test | CC BY-SA 4.0 | OpenSLR SLR111. Ships Praat TextGrid, not RTTM; `corpora.py:textgrid_to_segments` converts it. Two archive sessions are known-bad and skipped (`AISHELL4_BAD_SESSIONS`, matching lhotse's recipe) |
+| AISHELL-4 (multilingual, Mandarin) | test | CC BY-SA 4.0 | OpenSLR SLR111. Ships Praat TextGrid, not RTTM; `corpora.py:textgrid_to_segments` converts it. The 8-channel array FLAC is written once as mono WAV of the first channel (`corpora.py:first_channel_wav`). Two archive sessions are known-bad and skipped (`AISHELL4_BAD_SESSIONS`, matching lhotse's recipe) |
 | CALLHOME | — | LDC User Agreement; **never downloaded** | `--callhome-dir` indexes an existing local copy; you must already have `<uri>.rttm` next to `<uri>.wav`/`.sph` — this harness does not convert CALLHOME's own transcript format |
 
 The `groups.inf.ed.ac.uk` AMI host blocks requests with an empty/curl-style

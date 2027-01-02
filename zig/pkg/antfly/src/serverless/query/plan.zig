@@ -26,6 +26,43 @@ pub const SearchPlan = struct {
     request: request.QueryRequest,
     sources: search_sources.ResolvedSearchSources,
     profile_requested: bool = false,
+    /// Borrowed exclusively from trusted ingress, never parsed from the DSL.
+    /// The same scope travels with the selected immutable search generation.
+    admission: ?*Admission = null,
+
+    pub const Admission = struct {
+        const local = @import("antfly_local_sources");
+        pub const Predicate = local.storage_db_query_graph_exec.PreparedPatternFilter;
+        const Release = local.storage_db_types.SearchRequest.DerivedRelease;
+
+        table: []const u8,
+        authority: ?local.api_operation.TableReadAuthorization,
+        rows: ?*const Predicate,
+
+        pub fn check(self: *const Admission) !void {
+            if (self.authority) |grant| if (!grant.allows(grant.ptr, self.table)) return error.RowPolicyAuthenticationRequired;
+        }
+
+        fn checkSource(raw: *anyopaque) !void {
+            const self: *const Admission = @ptrCast(@alignCast(raw));
+            try self.check();
+        }
+
+        pub fn release(self: *Admission) ?Release {
+            if (self.authority == null) return null;
+            return Release.init(self, checkSource);
+        }
+    };
+
+    pub fn admit(self: *SearchPlan, admission: ?*Admission) !void {
+        const scope = admission orelse return;
+        try scope.check();
+        // Combining ranks from unfiltered lists cannot establish the rank
+        // of an authorized document. Profiles also include global counters.
+        if (scope.rows != null and (self.request.mode == .hybrid or self.profile_requested))
+            return error.RowPolicyUnsupported;
+        self.admission = scope;
+    }
 
     pub fn deinit(self: *SearchPlan, alloc: Allocator) void {
         self.request.deinit(alloc);

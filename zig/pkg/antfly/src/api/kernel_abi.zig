@@ -70,7 +70,8 @@ pub const StatusDetail = error_abi.Detail;
 // Version 64 carries the caller budget through leader, health and endpoint resolution.
 // Version 65 carries the caller’s delivery authorization and checked result consumers.
 // Version 66 transports stable owner and participant errors and coordinated cursor counts.
-pub const abi_version: u32 = 66;
+// Version 67 adds conditional managed replica rotation and read-only observations.
+pub const abi_version: u32 = 67;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 

@@ -51,7 +51,7 @@ TurboQuant builds on the existing paged KV cache substrate:
 | WASM/WebGPU cached attention | `web/shaders/generated/tile_flash_attention*.wgsl` | Dense K/V storage and f32 scoring for the non-compressed dtypes (generated flash attention). |
 | Paged attention benchmark | `src/bench/paged_attention.zig` | Dtype sweep including `polar4`/`turbo3`. |
 | Post-prefill compaction | `src/runtime/kv/compaction.zig` | Token-count compression stacks with KV quantization. |
-| User configuration | `src/pipelines/generation.zig`, `src/native_smoke.zig` | `--cache-dtype` / `cache_dtype` expose the experimental formats. |
+| User configuration | `src/pipelines/generation.zig`, `src/native_generate.zig` | `--cache-dtype` / `cache_dtype` expose the experimental formats. |
 
 ## Format Family
 
@@ -440,8 +440,8 @@ The SIMD implementation should live next to the codec math or in
 
 Dedicated shaders exist instead of overloading `gqa_cached_attention.wgsl`:
 
-- `web/shaders/gqa_cached_attention_polar4.wgsl`
-- `web/shaders/gqa_cached_attention_turbo3.wgsl`
+- `web/shaders/generated/tile_cached_attention_polar4.wgsl` (generated from the `cached_polar4` attention description, `src/tile/attention_web.zig`)
+- `web/shaders/generated/tile_cached_attention_turbo3.wgsl` (generated from the `cached_turbo3` attention description)
 
 Along with:
 

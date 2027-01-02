@@ -38,7 +38,9 @@ pub fn For(comptime DB: type, comptime SearchResult: type) type {
             self.generation_exposed = true;
             var view = self.db.core.acquireSchemaView() orelse return error.RelationalTableRequired;
             defer view.release();
-            var reader = try DB.RelationalRows.Reader.open(alloc, self.db.core.store, view, null, .{
+            const store = self.db.core.store;
+            const read = try store.beginStatementRead(self.db, .retain);
+            var reader = try DB.RelationalRows.Reader.openSnapshot(alloc, read, store.valuesAreAuthenticated(), view, null, .{
                 .fields = fields,
                 .expected_schema_version = schema_version,
             }, DB.queryLeaseClockNowNs());
@@ -66,7 +68,7 @@ pub fn For(comptime DB: type, comptime SearchResult: type) type {
                 privacy_backing.destroy(privacy_arena.?);
                 privacy_arena = null;
             }
-            var read = try self.db.core.store.beginReadTxn();
+            var read = try self.db.core.store.beginStatementRead(self.db, .retain);
             errdefer read.abort();
             return .{ .db = self.db, .read = read, .schema = view, .policy = self.row_policy_lease.clone(), .privacy_arena = privacy_arena, .privacy_policy = privacy_policy, .window = .init(alloc), .directory_arena = .init(Source.platform.allocator.reclaimingScratch(alloc)), .metadata = .init(Source.platform.allocator.reclaimingScratch(alloc)) };
         }

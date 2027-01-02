@@ -15,8 +15,8 @@ model name in `/ai/v1/dictate`, document audio reads, or
 use the same native CPU, CUDA, and Metal model loader.
 
 Sessions use voice activity detection and re-decode the open segment for
-partial results. Final results carry audio-window timing and estimated word
-spans. Parakeet uses the checkpoint's language coverage and omits the response
+partial results. Final results carry phrases that end at a sentence mark or a
+pause of 0.8 s, with each word timed by the frames of its own tokens. Parakeet uses the checkpoint's language coverage and omits the response
 language. Forced language and transcript conditioning are unsupported. HTTP/2
 supports incremental upload and events on `/stream`. With HTTP/1.1, use
 `/audio` appends for live partials.
@@ -68,10 +68,11 @@ active, so a command buffer cannot retain the entire sequence's scores.
 
 Pass `--backend cuda` or `--backend metal` to `transcribe` with the
 corresponding backend compiled in. The default remains `native`.
-`--profile-sections` includes detailed encoder timings on GPU and introduces
-synchronization after the profiled operations. Leave it disabled when
-measuring transcription throughput. The CLI reports wall time from in-memory
-audio bytes through transcription as `timing_ms.transcription`.
+The CLI runs the server's route: a recording is cut into windows of at most
+30 s at the quietest point near each boundary and the windows go through the
+Parakeet session and pipeline (`long_transcription.transcribeLong`). It
+reports wall time from decoded audio through transcription as
+`timing_ms.transcription` and the window count as `windows`.
 
 `zig/pkg/inference/scripts/parakeet_benchmark.py` runs Antfly or PyTorch on
 the same LibriSpeech Parquet file. Use the same checkpoint revision,

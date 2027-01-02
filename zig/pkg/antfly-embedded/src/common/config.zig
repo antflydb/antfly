@@ -1024,43 +1024,52 @@ pub const Config = struct {
         return try parseFromSliceWithSecretsForDeployment(alloc, raw, secret_store, null);
     }
 
+    const ConfigInput = struct {
+        parsed: std.json.Parsed(std.json.Value),
+        unresolved: ?std.json.Parsed(std.json.Value) = null,
+        replacements: std.ArrayList([]u8) = .empty,
+
+        fn init(alloc: std.mem.Allocator, raw: []const u8, store: ?*secrets.FileStore) !ConfigInput {
+            var input: ConfigInput = .{ .parsed = try parseConfigTree(alloc, raw) };
+            errdefer input.deinit(alloc);
+            const root = input.parsed.value.object;
+            if (root.contains("ha")) return error.InvalidConfig;
+            if (root.get("secrets")) |value| {
+                var secret_config = try secrets.parseConfig(alloc, value);
+                secret_config.deinit();
+            }
+            try resolveSecretReferencesInValue(alloc, &input.parsed.value, store, &input.replacements, .config_root);
+            // Only startup substitutions change the registry-adjusted tree.
+            // Preserve references for consumers resolving credentials at use time.
+            if (input.replacements.items.len != 0) input.unresolved = try parseConfigTree(alloc, raw);
+            return input;
+        }
+
+        fn deinit(self: *ConfigInput, alloc: std.mem.Allocator) void {
+            if (self.unresolved) |*tree| tree.deinit();
+            for (self.replacements.items) |value| alloc.free(value);
+            self.replacements.deinit(alloc);
+            self.parsed.deinit();
+        }
+
+        fn parseConfigTree(alloc: std.mem.Allocator, raw: []const u8) !std.json.Parsed(std.json.Value) {
+            var tree = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .allocate = .alloc_always });
+            errdefer tree.deinit();
+            try @import("model_replacement.zig").applyRegistry(tree.arena.allocator(), &tree.value);
+            return tree;
+        }
+    };
+
     pub fn parseFromSliceWithSecretsForDeployment(
         alloc: std.mem.Allocator,
         raw: []const u8,
         secret_store: ?*secrets.FileStore,
         expected_deployment: ?DeploymentMode,
     ) !Config {
-        var raw_tree = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{
-            .allocate = .alloc_always,
-        });
-        defer raw_tree.deinit();
-        try @import("model_replacement.zig").applyRegistry(raw_tree.arena.allocator(), &raw_tree.value);
-        const raw_root = switch (raw_tree.value) {
-            .object => |object| object,
-            else => return error.InvalidConfig,
-        };
-
-        if (raw_root.contains("ha")) return error.InvalidConfig;
-        if (raw_root.get("secrets")) |value| {
-            var secret_config = try secrets.parseConfig(alloc, value);
-            secret_config.deinit();
-        }
-
-        var parsed_tree = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{
-            .allocate = .alloc_always,
-        });
-        defer parsed_tree.deinit();
-        var replacement_strings = std.ArrayList([]u8).empty;
-        defer {
-            for (replacement_strings.items) |value| alloc.free(value);
-            replacement_strings.deinit(alloc);
-        }
-        try @import("model_replacement.zig").applyRegistry(parsed_tree.arena.allocator(), &parsed_tree.value);
-        try resolveSecretReferencesInValue(alloc, &parsed_tree.value, secret_store, &replacement_strings, .config_root);
-        const root = switch (parsed_tree.value) {
-            .object => |object| object,
-            else => return error.InvalidConfig,
-        };
+        var config_input = try ConfigInput.init(alloc, raw, secret_store);
+        defer config_input.deinit(alloc);
+        const root = config_input.parsed.value.object;
+        const raw_root = if (config_input.unresolved) |*tree| tree.value.object else root;
         if (root.contains("public_inference")) try validateObjectMemberFields(root, "public_inference", &.{ "enabled", "default_timeout_ms", "max_timeout_ms" });
         const public_inference_enabled = if (root.get("public_inference")) |policy|
             try optionalBoolField(policy.object, "enabled") orelse false
@@ -1105,7 +1114,7 @@ pub const Config = struct {
             backup_operation_timeout_ms = timeout_seconds * 1_000;
         }
 
-        var validated = record_reader.parseFromValue(common_openapi.Config, alloc, parsed_tree.value, .{
+        var validated = record_reader.parseFromValue(common_openapi.Config, alloc, config_input.parsed.value, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         }) catch |err| switch (err) {
@@ -1134,7 +1143,7 @@ pub const Config = struct {
             }
         }
 
-        var registry = try provider_registry.Registry.parseFromValue(alloc, raw_tree.value);
+        var registry = try provider_registry.Registry.parseFromValue(alloc, .{ .object = raw_root });
         errdefer registry.deinit();
         inline for (.{ .{ "extractor_configs", "models.extract" }, .{ "rewriter_configs", "models.rewrite" }, .{ "predictor_configs", "models.predict" } }) |binding_kind| {
             for (@field(registry, binding_kind[0]).values()) |binding| {
@@ -3618,6 +3627,7 @@ fn resolveSecretReferencesInValue(
         .string => |raw| {
             if (secrets.parseSecretReference(raw) == null) return;
             const resolved = try secrets.resolveReferenceOwned(alloc, secret_store, raw);
+            errdefer alloc.free(resolved);
             try replacement_strings.append(alloc, resolved);
             value.* = .{ .string = resolved };
         },
@@ -4470,6 +4480,16 @@ test "common config preserves named audio provider maps and defaults" {
     try std.testing.expectEqualStrings("voice-123", (try cfg.text_to_speech.getConfig("premium")).voice_id.?);
 }
 
+test "common config only preserves a separate tree for startup substitutions" {
+    const a = std.testing.allocator;
+    var input = try Config.ConfigInput.init(a,
+        \\{"generators":{"example":{"api_key":"${secret:deferred}"}}}
+    , null);
+    defer input.deinit(a);
+    try std.testing.expect(input.unresolved == null);
+    try std.testing.expectError(error.InvalidConfig, Config.ConfigInput.init(a, "[]", null));
+}
+
 test "common config resolves secret references through the provided store" {
     const alloc = std.testing.allocator;
     const store_path = ".zig-cache/test-config-secrets.json";
@@ -4503,6 +4523,11 @@ test "common config resolves secret references through the provided store" {
         \\  }
         \\}
     ;
+    var input = try Config.ConfigInput.init(alloc, raw, &secret_store);
+    defer input.deinit(alloc);
+    try std.testing.expectEqualStrings("${secret:inference.api_url}", input.unresolved.?.value.object.get("inference").?.object.get("api_url").?.string);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8089", input.parsed.value.object.get("inference").?.object.get("api_url").?.string);
+
     var cfg = try Config.parseFromSliceWithSecrets(alloc, raw, &secret_store);
     defer cfg.deinit();
     try std.testing.expectEqualStrings("http://127.0.0.1:8089", cfg.inference.api_url.?);

@@ -114,6 +114,23 @@ export async function loadDiarizer({ abi, config, processor, weights, onProgress
   return { handle, format: isGguf ? 'gguf' : 'safetensors', weightBytes: total, tensorCount: tensors.length };
 }
 
+/**
+ * Plan statistics of a loaded diarizer, or null when its forwards run
+ * eagerly: { forwards, guidedForwards, segments, nodes, divergences }.
+ */
+export function diarizerPlanStats(abi, model) {
+  if (!abi.exports.diarization_plan_stats) return null;
+  const out = abi.alloc(5 * 8);
+  if (!out) throw abi.error('WASM alloc failed');
+  try {
+    if (!abi.exports.diarization_plan_stats(model.handle, out)) return null;
+    const [forwards, guidedForwards, segments, nodes, divergences] = Array.from(abi.view(Float64Array, out, 5));
+    return { forwards, guidedForwards, segments, nodes, divergences };
+  } finally {
+    abi.free(out, 5 * 8);
+  }
+}
+
 function callJson(abi, name, args, inputs = []) {
   const Ptr = abi.memoryModel === 'wasm64' ? BigUint64Array : Uint32Array;
   const ptrBytes = Ptr.BYTES_PER_ELEMENT;

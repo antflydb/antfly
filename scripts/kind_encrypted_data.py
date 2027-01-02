@@ -18,7 +18,9 @@
 
 import base64
 import errno
+import hashlib
 import json
+import re
 import secrets
 import sys
 import time
@@ -30,6 +32,7 @@ from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run, vote
 from recovery.batch_admission import precommit_retry_delay
 from recovery.evidence import data_root_id, unique_fields
 from recovery.kind import main, rotation_scripts
+from recovery.kind_wal import sample_initial_wals
 from recovery.kind_receipts import (
     DataProgress,
     checked_groups,
@@ -52,6 +55,72 @@ DATA = (4, 5, 6)
 ROLES = ("wal", "primary", "data")
 
 
+def _proof_hex(value, size):
+    return (
+        isinstance(value, str)
+        and len(value) == 2 * size
+        and re.fullmatch("[0-9a-f]+", value) is not None
+    )
+
+
+def _matches_root(observed, expected):
+    # JSON floats compare equal to integer IDs in Python.
+    return (
+        observed == expected
+        and type(observed["node_id"]) is int
+        and type(observed["store_id"]) is int
+    )
+
+
+def _owned_root_proof(proof, node, store, incarnation):
+    """Check the CLI's public binding before POST. The server verifies both signatures."""
+    if not isinstance(proof, dict) or proof.keys() != {
+        "identity",
+        "signature",
+        "mldsa87",
+    }:
+        return False
+    binding = proof["mldsa87"]
+    if (
+        not isinstance(binding, dict)
+        or binding.keys() != {"public_key", "signature"}
+        or not _proof_hex(binding["public_key"], 2592)
+        or not _proof_hex(binding["signature"], 4627)
+        or not _proof_hex(proof["signature"], 64)
+    ):
+        return False
+    # Match root_signing_identity.pqKeyId over the decoded verifier bytes.
+    pin = hashlib.sha256(
+        b"antfly/root-key/v2/ml-dsa-87" + bytes.fromhex(binding["public_key"])
+    ).hexdigest()
+    root = store["replica_root_incarnation"]
+    key = store["replica_root_public_key"]
+    # Fixed byte arrays in the native catalog can be UTF-8 strings or octets.
+    if isinstance(key, str):
+        key = key.encode()
+    elif isinstance(key, list) and all(type(n) is int and 0 <= n <= 255 for n in key):
+        key = bytes(key)
+    else:
+        return False
+    return (
+        type(root) is int
+        and 0 < root < 2**128
+        and len(key) == 32
+        and any(key)
+        and _matches_root(
+            proof["identity"],
+            dict(
+                metadata_incarnation=incarnation,
+                node_id=node,
+                store_id=node,
+                root_incarnation=str(root),
+                public_key=key.hex(),
+                pq_key_id=pin,
+            ),
+        )
+    )
+
+
 class DataDrill(Drill):
     diagnostic_nodes = (*NODES, *DATA)
     shards = 1
@@ -59,6 +128,7 @@ class DataDrill(Drill):
     def __init__(self, kubeconfig, cluster, image):
         super().__init__(kubeconfig, cluster, image)
         self.data_roots = {}
+        self.wal_pins = {}
         self.applied_indexes = {}
         self.rotation_progress = None
         self.checkpoint_prefixes = CheckpointPrefixes()
@@ -287,24 +357,14 @@ class DataDrill(Drill):
                 str(node),
             ]
         )
-        proof = json.loads(raw, object_pairs_hook=unique_fields)
-        identity = proof["identity"]
-        key = store["replica_root_public_key"]
-        key = key.encode() if isinstance(key, str) else bytes(key)
-        if (
-            identity["metadata_incarnation"] != self.incarnation
-            or identity["node_id"] != node
-            or identity["store_id"] != node
-            or identity["root_incarnation"] != str(store["replica_root_incarnation"])
-            or len(key) != 32
-            or not any(key)
-            or identity["public_key"] != key.hex()
-            or not identity.get("pq_key_id")
-            or not proof.get("mldsa87")
-            or not proof.get("signature")
-            or proof.get("replaces_root") is not None
-        ):
-            raise RuntimeError(f"unexpected store-root proof for voter {node}")
+        try:
+            proof = json.loads(raw, object_pairs_hook=unique_fields)
+            if not _owned_root_proof(proof, node, store, self.incarnation):
+                raise ValueError
+        except (KeyError, ValueError, RecursionError):
+            raise RuntimeError(
+                f"unexpected store-root proof for voter {node}"
+            ) from None
         return proof
 
     def enroll_store_roots(self, stores):
@@ -315,8 +375,9 @@ class DataDrill(Drill):
             identity = proof["identity"]
             root = int(identity["root_incarnation"])
             roots[identity["node_id"]] = root.to_bytes(16, "little").hex()
-        if len(set(roots.values())) != len(DATA):
-            raise RuntimeError("duplicate voter root")
+        for field in ("root_incarnation", "public_key", "pq_key_id"):
+            if len({p["identity"][field] for p in proofs}) != len(DATA):
+                raise RuntimeError(f"duplicate voter root {field}")
         routes = cycle(DATA)
 
         def post(action, payload, deadline):
@@ -337,7 +398,9 @@ class DataDrill(Drill):
             # uncertain reply permits only observation from another gateway.
             status, raw = post("enroll", proof, deadline)
             if status == 200:
-                if json.loads(raw, object_pairs_hook=unique_fields) != identity:
+                if not _matches_root(
+                    json.loads(raw, object_pairs_hook=unique_fields), identity
+                ):
                     raise RuntimeError("store-root enrollment identity mismatch")
             elif status is not None:
                 try:
@@ -356,7 +419,9 @@ class DataDrill(Drill):
             while time.monotonic() < deadline:
                 status, raw = post("enrollment-status", identity, deadline)
                 if status == 200:
-                    if json.loads(raw, object_pairs_hook=unique_fields) != identity:
+                    if not _matches_root(
+                        json.loads(raw, object_pairs_hook=unique_fields), identity
+                    ):
                         raise RuntimeError("store-root status identity mismatch")
                     if time.monotonic() > deadline:
                         raise TimeoutError("store-root confirmation exceeded deadline")
@@ -640,15 +705,10 @@ class DataDrill(Drill):
                     self.check_rows(current, local=True)
 
     def stores(self, node, *, capture=None):
-        root = "/disk/replicas"
-
-        def read(path):
-            out = run(
-                self.kube + ["exec", f"voter-{node}", "--", "base64", root + "/" + path]
-            )
-            return base64.b64decode(out)
-
-        identity = data_root_id(read("root_identity.checkpoint")).hex()
+        pins = sample_initial_wals(
+            run, self.kube, node, self.groups, self.incarnation.encode().hex()
+        )
+        identity = data_root_id(pins.root).hex()
         if self.data_roots.get(node, identity) != identity or any(
             other != node and root_id == identity
             for other, root_id in self.data_roots.items()
@@ -656,26 +716,22 @@ class DataDrill(Drill):
             raise RuntimeError("changed or duplicate voter root")
         applications = {}
         indexes = {}
-        cursors = {}
-        for group in self.groups:
-            cursor = read(f"group-{group}/node-{node}/quepaxa-applied.v1")
-            app, index = applied_checkpoint(cursor, group)
+        for group, cursor in pins.cursors:
+            app, index = applied_checkpoint(cursor, group, allow_restored=False)
             if index < self.applied_indexes.get((node, group), 0):
                 raise RuntimeError("voter checkpoint regressed")
             self.checkpoint_prefixes.observe(Shard(group, app), index, cursor[28:60])
-            cursors[str(group)] = cursor.hex()
             applications[group] = app
             indexes[node, group] = index
         if applications != getattr(self, "applications", applications):
             raise RuntimeError("inconsistent WAL application")
-        targets = data_targets(
-            node, self.incarnation.encode().hex(), applications, identity
-        )
+        targets = data_targets(node, pins.incarnation, applications, identity)
         self.applications = applications
         self.data_roots[node] = identity
+        self.wal_pins[node] = pins
         self.applied_indexes.update(indexes)
         if capture is not None:
-            capture[str(node)] = cursors
+            capture[str(node)] = pins.encoded()
         return targets
 
     def capture_data_checkpoints(self, *, offline=None):
@@ -703,7 +759,7 @@ class DataDrill(Drill):
     def rotation(self, node):
         if node in NODES:
             return super().rotation(node)
-        return rotation_scripts(CLI, self.targets)
+        return rotation_scripts(CLI, self.targets, wal_pins=self.wal_pins[node])
 
     def verify_fleet(self):
         verified = super().verify_fleet()
@@ -713,6 +769,7 @@ class DataDrill(Drill):
             if voter not in self.forwards:
                 raise RuntimeError(f"data voter {voter} unavailable")
             self.check_rows(voter, local=True)
+            self.stores(voter)
         return dict(
             verified,
             **self.group_fields(),
@@ -740,12 +797,14 @@ class DataDrill(Drill):
                 self.check_rows(voter, local=True)
         captures["during"] = self.wait_for_checkpoints(capture.during, offline=node)
         placements["during"] = self.observe_placement(offline=node)
-        receipts = self.restart_rotation(node, self.targets)
+        resumed = self.restart_rotation(
+            node, self.targets, wal_pins=self.wal_pins[node]
+        )
         self.check_rows(node, local=True)
         placements["after"] = self.observe_placement()
         captures["after"] = self.wait_for_checkpoints(capture.after)
         self.write(node)
-        self.complete_rotation(node, receipts)
+        self.complete_rotation(node, resumed)
         self.checkpoints[-1].update(
             data_checkpoints=captures, placement_reports=placements
         )

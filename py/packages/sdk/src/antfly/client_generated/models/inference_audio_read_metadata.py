@@ -30,6 +30,8 @@ class InferenceAudioReadMetadata:
             speakers (list[str] | None | Unset):
             speakers_saturated (bool | None | Unset): Diarization used every speaker slot; the recording may hold more
                 voices than the diarizer separates (8), so some labels may be merged.
+            speakers_dropped (bool | None | Unset): Diarization heard speech of a voice it had no slot for (more voices than
+                its 8 slots, or than max_speakers); that speech is attributed to other labels.
     """
 
     duration_ms: int | None
@@ -38,6 +40,7 @@ class InferenceAudioReadMetadata:
     segments: list[InferenceAudioReadSegment] | None | Unset = UNSET
     speakers: list[str] | None | Unset = UNSET
     speakers_saturated: bool | None | Unset = UNSET
+    speakers_dropped: bool | None | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -81,6 +84,12 @@ class InferenceAudioReadMetadata:
         else:
             speakers_saturated = self.speakers_saturated
 
+        speakers_dropped: bool | None | Unset
+        if isinstance(self.speakers_dropped, Unset):
+            speakers_dropped = UNSET
+        else:
+            speakers_dropped = self.speakers_dropped
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -98,6 +107,8 @@ class InferenceAudioReadMetadata:
             field_dict["speakers"] = speakers
         if speakers_saturated is not UNSET:
             field_dict["speakers_saturated"] = speakers_saturated
+        if speakers_dropped is not UNSET:
+            field_dict["speakers_dropped"] = speakers_dropped
 
         return field_dict
 
@@ -178,6 +189,15 @@ class InferenceAudioReadMetadata:
 
         speakers_saturated = _parse_speakers_saturated(d.pop("speakers_saturated", UNSET))
 
+        def _parse_speakers_dropped(data: object) -> bool | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(bool | None | Unset, data)
+
+        speakers_dropped = _parse_speakers_dropped(d.pop("speakers_dropped", UNSET))
+
         inference_audio_read_metadata = cls(
             duration_ms=duration_ms,
             language=language,
@@ -185,6 +205,7 @@ class InferenceAudioReadMetadata:
             segments=segments,
             speakers=speakers,
             speakers_saturated=speakers_saturated,
+            speakers_dropped=speakers_dropped,
         )
 
         inference_audio_read_metadata.additional_properties = d

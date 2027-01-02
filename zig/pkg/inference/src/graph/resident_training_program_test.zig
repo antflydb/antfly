@@ -110,7 +110,7 @@ fn compare(cb: *const ops.ComputeBackend, actual: ops.CT, expected: []const f32,
     const a = std.testing.allocator;
     const values = try a.alloc(f32, expected.len);
     defer a.free(values);
-    try cb.glinerBoundaryDownload(actual, values);
+    try cb.boundaryDownload(actual, values);
     for (values, expected, 0..) |got, want, ordinal| {
         if (!std.math.isFinite(got) or @abs(got - want) > 2e-5 + 5e-5 * @abs(want)) {
             std.debug.print("resident program {s}[{d}] element{d}: expected={d} actual={d}\n", .{ label, index, ordinal, want, got });
@@ -249,7 +249,7 @@ test "resident program Metal batches dispatches in segments without changing res
             const shape = forward.lowered.graph.node(forward.lowered.id_map[session.captures[i]]).output_shape;
             const values = try a.alloc(f32, @intCast(shape.numElements().?));
             defer a.free(values);
-            try gpu.glinerBoundaryDownload(output, values);
+            try gpu.boundaryDownload(output, values);
             if (dispatches == 0) {
                 try unbatched.append(a, try a.dupe(f32, values));
             } else try std.testing.expectEqualSlices(f32, unbatched.items[i], values);

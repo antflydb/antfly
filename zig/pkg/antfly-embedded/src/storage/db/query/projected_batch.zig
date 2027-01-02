@@ -29,8 +29,8 @@ const ScalarObject = struct {
 
     fn eligible(selector: *const Selector) bool {
         if (selector.fields.count() > width) return false;
-        var fields = selector.fields.valueIterator();
-        while (fields.next()) |field| if (field.*.fields.count() != 0) return false;
+        var fields = selector.fields.iterator();
+        while (fields.next()) |field| if (field.value.fields.count() != 0) return false;
         return true;
     }
 

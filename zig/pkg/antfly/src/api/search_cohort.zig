@@ -195,6 +195,10 @@ pub const CaptureQueue = struct {
         phase_ns: [@typeInfo(Phase).@"enum".field_names.len]u64 = @splat(0),
         route_lookup_ns: u64 = 0,
         route_descriptors_ns: u64 = 0,
+        // The joined side is prepared before the ranked admission wave.
+        route_join_catalog_ns: u64 = 0,
+        route_join_local_ns: u64 = 0,
+        route_join_remote_ns: u64 = 0,
         // The policy interval is nested in route_descriptors_ns.
         descriptor_policy_ns: u64 = 0,
         descriptor_policy_checks: usize = 0,
@@ -328,13 +332,16 @@ pub const CaptureQueue = struct {
         total: *u64,
         start: u64,
 
-        pub fn begin(turn: ?*Turn, comptime part: enum { lookup, descriptors }) ?RouteTimer {
+        pub fn begin(turn: ?*Turn, comptime part: enum { lookup, descriptors, join_catalog, join_local, join_remote }) ?RouteTimer {
             const t = turn orelse return null;
             if (t.phase_start == null or t.phase != .route) return null;
             return .{
                 .total = switch (part) {
                     .lookup => &t.route_lookup_ns,
                     .descriptors => &t.route_descriptors_ns,
+                    .join_catalog => &t.route_join_catalog_ns,
+                    .join_local => &t.route_join_local_ns,
+                    .join_remote => &t.route_join_remote_ns,
                 },
                 .start = time.monotonicNs(),
             };
@@ -372,6 +379,10 @@ test "retained read client search cohort measures route lookups and descriptors 
     turn.startPhase(.route, 0, 10);
     const first = Timer.begin(&turn, .lookup).?;
     first.endAt(first.start + 4);
+    const catalog = Timer.begin(&turn, .join_catalog).?;
+    catalog.endAt(catalog.start + 1);
+    const local = Timer.begin(&turn, .join_local).?;
+    local.endAt(local.start + 2);
     turn.stopPhaseAt(17);
     turn.failAttempt();
     turn.startPhase(.route, 0, 30);
@@ -379,13 +390,19 @@ test "retained read client search cohort measures route lookups and descriptors 
     second.endAt(second.start + 5);
     const descriptors = Timer.begin(&turn, .descriptors).?;
     descriptors.endAt(descriptors.start + 8);
+    const remote = Timer.begin(&turn, .join_remote).?;
+    remote.endAt(remote.start + 2);
     turn.stopPhaseAt(45);
+    try std.testing.expectEqual(1, turn.route_join_catalog_ns);
+    try std.testing.expectEqual(2, turn.route_join_local_ns);
+    try std.testing.expectEqual(2, turn.route_join_remote_ns);
     try std.testing.expectEqual(9, turn.route_lookup_ns);
     try std.testing.expectEqual(8, turn.route_descriptors_ns);
     try std.testing.expectEqual(22, turn.phase_ns[@backingInt(CaptureQueue.Turn.Phase.route)]);
     try std.testing.expectEqual(1, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.route)]);
     turn.startPhase(.admit, 1, 45);
     try std.testing.expect(Timer.begin(&turn, .descriptors) == null);
+    try std.testing.expect(Timer.begin(&turn, .join_local) == null);
     turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.admit)] = 2;
     turn.failAttempt();
     try std.testing.expectEqual(1, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.route)]);
@@ -1838,6 +1855,7 @@ const WindowRetry = struct {
     changed_bounds: bool = false,
     retries: u4 = 0,
     readmit: bool = false,
+    prefix: enum { fresh, missed, reprobed } = .fresh,
     resume_ns: u64 = 0,
     pin_position: u64 = 0,
     conflict: ?CaptureConflict = null,
@@ -1907,6 +1925,21 @@ const WindowRetry = struct {
             // Only a local owner that rechecks its route on capture may
             // reuse admission, and only before a pin or remount.
             self.readmit = remount or !part.recapturable or turn.phase != .fence;
+            // A transient local conflict need not repeat a quorum read.
+            // A prefix that stays unavailable can require apply or gap
+            // repair. A frozen capture cannot do that work. After releasing
+            // its fences, let the owner repeat admission once within this
+            // window. Keep the original route, floor and retry budget.
+            if (!self.readmit and failure == error.ReadUnavailable and opts.required_lineage != null) {
+                switch (self.prefix) {
+                    .fresh => self.prefix = .missed,
+                    .missed => {
+                        self.prefix = .reprobed;
+                        self.readmit = true;
+                    },
+                    .reprobed => {},
+                }
+            }
             self.resume_ns = now +| wait;
             // The native reader can outrun its owner's completed prefix.
             // Prefer the prefix observed by the failed pin. Apply can finish
@@ -2466,6 +2499,27 @@ const Fixture = struct {
             try std.testing.expectEqual(0, state.held);
             state.admitted += 1;
         }
+        fn denyOnReadmission(ptr: *anyopaque) !void {
+            const owner = Fixture.Owner.get(ptr);
+            try Fixture.Owner.admit(ptr);
+            if (owner.delayed != 0) return error.PermissionDenied;
+        }
+        fn stalledPrefix(ptr: *anyopaque, alloc: std.mem.Allocator) !?Fence {
+            const owner = Fixture.Owner.get(ptr);
+            const state = owner.state;
+            try std.testing.expectEqual(0, state.held);
+            try std.testing.expectEqual(state.width - 1, state.pinned);
+            // Two misses require a new admission, then apply remains
+            // behind for two more attempts. Only this owner may re-admit.
+            try std.testing.expectEqual(state.width + @as(usize, @intFromBool(owner.delayed >= 2)), state.admitted);
+            if (owner.delayed < 4) {
+                owner.delayed += 1;
+                CaptureConflict.record(.owner_registry);
+                return error.ReadUnavailable;
+            }
+            state.displaced += 1;
+            return capture(ptr, alloc);
+        }
         fn capture(ptr: *anyopaque, _: std.mem.Allocator) !?Fence {
             const state = get(ptr).state;
             if (!state.interval_check and state.validated >= state.width) {
@@ -2650,11 +2704,13 @@ test "retained read client search cohort retries only a fully local fence pass b
 }
 
 test "retained read client search cohort reuses local admission only before pinning" {
-    for (0..3) |scenario| {
-        const busy_pin = scenario == 0;
-        const remount = scenario == 2;
+    const Scenario = enum { busy_pin, transient, remount, stalled, denied };
+    for (std.enums.values(Scenario)) |scenario| {
+        const busy_pin = scenario == .busy_pin;
+        const remount = scenario == .remount;
+        const stalled = scenario == .stalled or scenario == .denied;
         const T = visibility_clock.Time;
-        var state = Fixture{ .independent = true, .busy_pin = busy_pin, .remount = remount, .unavailable_fence = !busy_pin, .windows = .{
+        var state = Fixture{ .independent = true, .busy_pin = busy_pin, .remount = remount, .unavailable_fence = !busy_pin and !stalled, .windows = .{
             visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(8), .upper = T.tick(10) }, 5, 6),
             visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(9) }, 42, 42),
         } };
@@ -2662,13 +2718,28 @@ test "retained read client search cohort reuses local admission only before pinn
         var second = Fixture.Owner{ .state = &state, .id = 4 };
         var parts = [_]Participant(Fixture.Pin){ first.participant("", "m"), second.participant("m", null) };
         parts[1].recapturable = true;
+        if (stalled) parts[1].capture = Fixture.Owner.stalledPrefix;
+        if (scenario == .denied) parts[1].admit = Fixture.Owner.denyOnReadmission;
         var opts = Fixture.options;
         opts.required_lineage = @splat(1);
+        if (stalled) opts.floor_time = @backingInt(T.tick(8));
         opts.replay_budget = .init(null);
         var turn: CaptureQueue.Turn = .{ .phase_start = time.monotonicNs() };
         opts.capture_turn = &turn;
+        const result = acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
+        if (scenario == .denied) {
+            try std.testing.expectError(error.PermissionDenied, result);
+            turn.stopPhase();
+            try std.testing.expectEqual(2, turn.window_retries);
+            try std.testing.expectEqual(2, turn.prefix_misses);
+            try std.testing.expectEqual(3, state.admitted);
+            try std.testing.expectEqual(1, state.total_pins);
+            try std.testing.expectEqual(0, state.held);
+            try std.testing.expectEqual(0, state.pinned);
+            continue;
+        }
         {
-            var cohort = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
+            var cohort = try result;
             defer cohort.deinit();
             try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(cohort.read_time.?));
             try std.testing.expectEqual(2, state.pinned);
@@ -2677,14 +2748,87 @@ test "retained read client search cohort reuses local admission only before pinn
         turn.stopPhase();
         const expected: CaptureBackoff = if (busy_pin) .{ .pin = turn.capture_wait_ns } else .{ .registry = turn.capture_wait_ns };
         try std.testing.expectEqualDeep(expected, turn.capture_backoff);
-        try std.testing.expectEqual(1, turn.window_retries);
+        const failures: usize = if (stalled) 4 else 1;
+        try std.testing.expectEqual(failures, turn.window_retries);
         try std.testing.expectEqual(0, turn.alignment_repins);
-        try std.testing.expectEqual(1, turn.capture_failures[@backingInt(if (busy_pin) CaptureQueue.Turn.Phase.pin else CaptureQueue.Turn.Phase.fence)]);
-        const failed_prefix: usize = @intFromBool(!busy_pin and !remount);
+        try std.testing.expectEqual(failures, turn.capture_failures[@backingInt(if (busy_pin) CaptureQueue.Turn.Phase.pin else CaptureQueue.Turn.Phase.fence)]);
+        const failed_prefix: usize = if (busy_pin or remount) 0 else failures;
         try std.testing.expectEqual(failed_prefix, turn.fence_misses);
         try std.testing.expectEqual(failed_prefix, turn.prefix_misses);
-        try std.testing.expectEqual(@as(usize, if (busy_pin or remount) 3 else 2), state.admitted);
+        try std.testing.expectEqual(@as(usize, if (busy_pin or remount or stalled) 3 else 2), state.admitted);
         try std.testing.expectEqual(2, state.validated);
+        try std.testing.expectEqual(0, state.pinned);
+    }
+}
+
+test "retained read client search cohort refreshes a stalled local prefix once without losing other pins" {
+    const Scenario = enum { recover, unavailable, busy };
+    const Test = struct {
+        fn admit(raw: *anyopaque) !void {
+            const owner = Fixture.Owner.get(raw);
+            if (owner.state.admitted == 2) {
+                // A vote arrived between the first quorum read and capture.
+                // Only another admission can drive the prefix forward.
+                try std.testing.expectEqual(@as(usize, if (owner.state.fault == .none) 3 else 2), owner.probed);
+                owner.state.displaced += 1;
+            }
+            try Fixture.Owner.admit(raw);
+        }
+
+        fn capture(raw: *anyopaque, a: std.mem.Allocator) !?Fence {
+            const owner = Fixture.Owner.get(raw);
+            const state = owner.state;
+            try std.testing.expectEqual(1, state.pinned);
+            try std.testing.expectEqual(0, state.held);
+            owner.probed += 1;
+            // Interleave a busy capture between two prefix misses.
+            // It consumes a retry without advancing or resetting the prefix.
+            if (state.fault == .busy or (state.fault == .none and owner.probed == 2)) return null;
+            if (state.admitted == 2 or state.fault == .lost) return error.ReadUnavailable;
+            return Fixture.Owner.capture(raw, a);
+        }
+    };
+
+    for ([_]Scenario{ .recover, .unavailable, .busy }) |scenario| {
+        const T = visibility_clock.Time;
+        var state = Fixture{ .independent = true, .windows = .{
+            visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(8), .upper = T.tick(10) }, 5, 6),
+            visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(9) }, 42, 42),
+        } };
+        state.fault = switch (scenario) {
+            .recover => .none,
+            .unavailable => .lost,
+            .busy => .busy,
+        };
+        var first = Fixture.Owner{ .state = &state, .id = 10 };
+        var second = Fixture.Owner{ .state = &state, .id = 4 };
+        var parts = [_]Participant(Fixture.Pin){ first.participant("", "m"), second.participant("m", null) };
+        parts[1].recapturable = true;
+        parts[1].admit = Test.admit;
+        parts[1].capture = Test.capture;
+        var opts = Fixture.options;
+        opts.required_lineage = @splat(1);
+        opts.replay_budget = .init(null);
+        var turn: CaptureQueue.Turn = .{};
+        opts.capture_turn = &turn;
+        if (scenario == .recover) {
+            var cohort = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
+            defer cohort.deinit();
+            try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(cohort.read_time.?));
+            try std.testing.expectEqual(2, state.validated);
+            try std.testing.expectEqual(2, state.total_pins);
+            try std.testing.expectEqual(3, turn.window_retries);
+            try std.testing.expectEqual(3, turn.fence_misses);
+            try std.testing.expectEqual(2, turn.prefix_misses);
+        } else {
+            const expected = if (scenario == .busy) error.Backpressured else error.ReadUnavailable;
+            try std.testing.expectError(expected, acquire(Fixture.Pin, std.testing.allocator, &parts, opts));
+            try std.testing.expectEqual(1, state.total_pins);
+            try std.testing.expectEqual(11, turn.window_retries);
+            try std.testing.expectEqual(@as(usize, if (scenario == .busy) 0 else 12), turn.prefix_misses);
+        }
+        try std.testing.expectEqual(@as(usize, if (scenario == .busy) 2 else 3), state.admitted);
+        try std.testing.expectEqual(0, state.held);
         try std.testing.expectEqual(0, state.pinned);
     }
 }
@@ -3138,7 +3282,7 @@ test "retained read client search cohort isolates transient owner admission from
     clock.now = Test.now;
     clock.sleep = Test.sleep;
     for ([_]?*ParallelCapture{ null, pool }) |parallel| {
-        for (1..9) |trial| {
+        for (1..10) |trial| {
             var states: [4]Fixture = undefined;
             var owners: [4]Fixture.Owner = undefined;
             var parts: [4]Participant(Fixture.Pin) = undefined;
@@ -3148,27 +3292,32 @@ test "retained read client search cohort isolates transient owner admission from
                 owners[i] = .{ .state = &states[i], .id = id };
                 parts[i] = owners[i].participant("", null);
             }
-            if (trial == 8) {
-                parts[3].capture = Test.displaced;
+            if (trial == 8 or trial == 9) {
+                parts[3].capture = if (trial == 8) Test.displaced else Fixture.Owner.stalledPrefix;
                 parts[3].recapturable = true;
             } else parts[3].admit = Test.delayed;
             owners[3].initial = if (trial == 7) 1 else trial;
-            owners[3].delayed = if (trial == 7) 20 else if (trial == 8) 0 else 1;
+            owners[3].delayed = if (trial == 7) 20 else if (trial >= 8) 0 else 1;
             var turn: CaptureQueue.Turn = .{};
             var timer = Test{};
             var opts = Fixture.options;
             opts.required_lineage = @splat(1);
+            if (trial == 9) opts.floor_time = @backingInt(visibility_clock.Time.tick(8));
             opts.replay_budget = .initIo(null, .{ .userdata = &timer, .vtable = &clock });
             opts.parallel = parallel;
             opts.capture_turn = &turn;
             const result = acquireRouted(Fixture.Pin, a, &parts, &ids, opts);
-            if (trial <= 3) {
+            if (trial <= 3 or trial == 9) {
                 var cohort = try result;
                 defer cohort.deinit();
                 try std.testing.expect(cohort.read_time != null);
-                try std.testing.expectEqual(1, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.admit)]);
-                for (&states) |*state| {
-                    try std.testing.expectEqual(1, state.admitted);
+                if (trial == 9) {
+                    try std.testing.expectEqual(4, turn.prefix_misses);
+                    try std.testing.expectEqual(4, turn.window_retries);
+                    try std.testing.expect(@backingInt(cohort.read_time.?) >= opts.floor_time.?);
+                } else try std.testing.expectEqual(1, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.admit)]);
+                for (&states, 0..) |*state, i| {
+                    try std.testing.expectEqual(@as(usize, if (trial == 9 and i == 3) 2 else 1), state.admitted);
                     try std.testing.expectEqual(1, state.total_pins);
                 }
             } else {

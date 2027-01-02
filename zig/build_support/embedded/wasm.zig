@@ -267,6 +267,7 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
         .target = wasm_target,
         .optimize = optimize,
     });
+    wasm_resolver_mod.addImport("antfly_grapheme", grapheme_mod);
     wasm_resolver_mod.addImport("antfly_matcher", wasm_matcher_mod);
     wasm_resolver_mod.addImport("antfly_hash", wasm_hash_mod);
     wasm_resolver_mod.addImport("antfly_platform", wasm_platform_mod);
@@ -443,6 +444,7 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
     inference_wasm_build_options.addOption(bool, "link_libc", false);
     inference_wasm_build_options.addOption(bool, "skip_openapi", false);
     inference_wasm_build_options.addOption([]const u8, "wasm_memory_model", "wasm32");
+    inference_wasm_build_options.addOption(bool, "enable_native_quant_dispatch_stats", false);
     const inference_wasm_build_options_mod = inference_wasm_build_options.createModule();
 
     const wasm_inference_jinja_mod = b.createModule(.{

@@ -129,6 +129,7 @@ pub const caf = caf_impl;
 pub const aac = aac_impl;
 pub const aacplus = @import("aacplus/mod.zig");
 pub const streaming = @import("streaming.zig");
+pub const compact = @import("compact.zig");
 pub const alac = alac_impl;
 pub const aiff = aiff_impl;
 pub const au = au_impl;
@@ -1508,6 +1509,12 @@ pub const FftPlan = struct {
     m: usize,
     use_bluestein: bool,
     mixed400_twiddles: []Complex = &.{},
+    /// Power-of-two sizes: every stage's twiddle factors, built by the
+    /// recurrence `fftComplex` runs, and the bit-reversed index of each
+    /// element. The transform then has no value carried from one butterfly
+    /// to the next and returns the same bits.
+    stage_twiddles: []Complex = &.{},
+    reversal: []u32 = &.{},
     chirp: []Complex,
     kernel_fft: []Complex,
     work: []Complex,
@@ -1527,11 +1534,18 @@ pub const FftPlan = struct {
         if (std.math.isPowerOfTwo(n)) {
             const work = try allocator.alloc(Complex, n);
             errdefer allocator.free(work);
+            const stage_twiddles = try allocator.alloc(Complex, n - 1);
+            errdefer allocator.free(stage_twiddles);
+            const reversal = try allocator.alloc(u32, n);
+            errdefer allocator.free(reversal);
+            fillForwardTables(stage_twiddles, reversal);
             return .{
                 .n = n,
                 .n_freq = n / 2 + 1,
                 .m = n,
                 .use_bluestein = false,
+                .stage_twiddles = stage_twiddles,
+                .reversal = reversal,
                 .chirp = &.{},
                 .kernel_fft = &.{},
                 .work = work,
@@ -1573,6 +1587,8 @@ pub const FftPlan = struct {
 
     pub fn deinit(self: *FftPlan, allocator: std.mem.Allocator) void {
         allocator.free(self.mixed400_twiddles);
+        allocator.free(self.stage_twiddles);
+        allocator.free(self.reversal);
         allocator.free(self.chirp);
         allocator.free(self.kernel_fft);
         allocator.free(self.work);
@@ -1597,7 +1613,7 @@ pub const FftPlan = struct {
             for (0..self.n) |i| {
                 self.work[i] = .{ .re = @as(f64, @floatCast(frame[i] * window[i])), .im = 0 };
             }
-            try fftComplex(self.work, false);
+            fftForwardTabled(self.work, self.stage_twiddles, self.reversal);
             for (0..self.n_freq) |k| {
                 const spectrum = self.work[k];
                 out[k] = @floatCast(spectrum.re * spectrum.re + spectrum.im * spectrum.im);
@@ -1674,6 +1690,82 @@ fn fftFive(values: *[5]Complex) void {
     values[4] = complexSub(t0, .{ .re = odd_first.im, .im = -odd_first.re });
     values[2] = complexAdd(t1, .{ .re = odd_second.im, .im = -odd_second.re });
     values[3] = complexSub(t1, .{ .re = odd_second.im, .im = -odd_second.re });
+}
+
+/// The forward transform's tables for `reversal.len` points (a power of
+/// two): stage `len` keeps its `len / 2` factors after those of the shorter
+/// stages, each the product `fftComplex` reaches at that butterfly.
+fn fillForwardTables(stage_twiddles: []Complex, reversal: []u32) void {
+    const n = reversal.len;
+    var j: usize = 0;
+    reversal[0] = 0;
+    for (1..n) |i| {
+        var bit = n >> 1;
+        while (j & bit != 0) : (bit >>= 1) {
+            j ^= bit;
+        }
+        j ^= bit;
+        reversal[i] = @intCast(j);
+    }
+    var len: usize = 2;
+    while (len <= n) : (len <<= 1) {
+        const half = len >> 1;
+        const angle_step = -1.0 * (2.0 * std.math.pi / @as(f64, @floatFromInt(len)));
+        const wlen = Complex{ .re = @cos(angle_step), .im = @sin(angle_step) };
+        var w = Complex{ .re = 1.0, .im = 0.0 };
+        for (stage_twiddles[half - 1 ..][0..half]) |*factor| {
+            factor.* = w;
+            w = complexMul(w, wlen);
+        }
+    }
+}
+
+/// `fftComplex(values, false)` reading its factors and swaps from
+/// `fillForwardTables`: the same operations on the same values.
+fn fftForwardTabled(values: []Complex, stage_twiddles: []const Complex, reversal: []const u32) void {
+    for (reversal, 0..) |j, i| {
+        if (i < j) std.mem.swap(Complex, &values[i], &values[j]);
+    }
+    var len: usize = 2;
+    while (len <= values.len) : (len <<= 1) {
+        const half = len >> 1;
+        const factors = stage_twiddles[half - 1 ..][0..half];
+        var start: usize = 0;
+        while (start < values.len) : (start += len) {
+            for (factors, values[start..][0..half], values[start + half ..][0..half]) |w, *low, *high| {
+                const u = low.*;
+                const v = complexMul(high.*, w);
+                low.* = complexAdd(u, v);
+                high.* = complexSub(u, v);
+            }
+        }
+    }
+}
+
+test "tabled forward transform returns the recurrence's bits" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 1, 2, 8, 512, 1024 }) |n| {
+        const expected = try a.alloc(Complex, n);
+        defer a.free(expected);
+        const actual = try a.alloc(Complex, n);
+        defer a.free(actual);
+        for (expected, actual, 0..) |*left, *right, i| {
+            const x: f64 = @floatFromInt(i);
+            left.* = .{ .re = @sin(x * 0.737) * 1.3 + @cos(x * 0.011), .im = @cos(x * 0.291) * 0.7 };
+            right.* = left.*;
+        }
+        try fftComplex(expected, false);
+        const stage_twiddles = try a.alloc(Complex, n - 1);
+        defer a.free(stage_twiddles);
+        const reversal = try a.alloc(u32, n);
+        defer a.free(reversal);
+        fillForwardTables(stage_twiddles, reversal);
+        fftForwardTabled(actual, stage_twiddles, reversal);
+        for (expected, actual) |left, right| {
+            try std.testing.expectEqual(@as(u64, @bitCast(left.re)), @as(u64, @bitCast(right.re)));
+            try std.testing.expectEqual(@as(u64, @bitCast(left.im)), @as(u64, @bitCast(right.im)));
+        }
+    }
 }
 
 fn fftComplex(values: []Complex, inverse: bool) !void {
@@ -3719,4 +3811,18 @@ test "detect format from mime ignores type case without allocating" {
     }
     try std.testing.expectEqual(EncodedFormat.opus, detectFormatFromMime("Audio/Ogg; codecs=opus").?);
     try std.testing.expect(detectFormatFromMime("Image/Wav") == null);
+}
+
+test "compact decode writes the bounded decode's mono samples for compressed containers" {
+    const a = std.testing.allocator;
+    inline for (.{ tone_flac_bytes, tone_ogg_bytes, tone_opus_bytes }) |bytes| {
+        var reference = try decodeBounded(a, bytes, .{}, default_decode_working_bytes);
+        defer reference.deinit();
+        const planned = try compact.plan(a, bytes, .{}, reference.sample_rate);
+        try std.testing.expectEqual(reference.samples.len, planned.frames);
+        try std.testing.expectEqual(compact.codec_working_bytes, planned.working_bytes);
+        var decoded = try compact.decode(a, bytes, .{}, planned);
+        defer decoded.deinit();
+        try std.testing.expectEqualSlices(f32, reference.samples, decoded.samples);
+    }
 }

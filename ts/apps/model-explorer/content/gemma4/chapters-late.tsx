@@ -56,9 +56,9 @@ export function Gemma4LateChapters({ spec, routes, kernelCensus }: ChaptersProps
         >
           <p>
             One schedule table describes every route as <code>format × row_bucket × epilogue</code>{" "}
-            plus tuning knobs; one renderer expands each row through a shared MSL skeleton into
-            checked-in <code>.metal</code> files. The command{" "}
-            <code>zig build quant-kernel-codegen -- --check</code> checks regeneration consistency.
+            plus tuning knobs; one renderer expands each row through a shared MSL skeleton into the
+            generated region of <code>metal_kernels.m</code>. The command{" "}
+            <code>zig build tile-kernel-codegen -- --check</code> checks regeneration consistency.
             This describes the static code-generation path; the repository also has an optional
             runtime kernel-JIT subsystem with separate mode and qualification controls.
           </p>
@@ -126,14 +126,14 @@ export function Gemma4LateChapters({ spec, routes, kernelCensus }: ChaptersProps
         </Scene>
         <Scene id="paths" graphic={<LmHeadPathsFigure />}>
           <p>
-            <strong>An opt-in greedy optimization:</strong> keep the original Q6_K head and create a{" "}
-            <QuantChip format="q4_k" /> copy in a streaming load-time pass. The tuned{" "}
+            <strong>A greedy optimization that stays off:</strong> keep the original Q6_K head and
+            create a <QuantChip format="q4_k" /> copy in a streaming load-time pass. The tuned{" "}
             <KernelChip name="antfly_q4_k_linear_1x_reduce_v2" /> MMV nominates candidates;{" "}
             <KernelChip name="antfly_lm_head_q6_k_rescore_top8" /> rescores them with original
             weights. Full-logit and sampling callers retain Q6_K. The extra copy uses more resident
-            memory, so <code>ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_k</code> remains opt-in.
-            Historical Air probes improved about 4–5% with matching greedy tokens; candidate
-            truncation is not a proof of equivalence for every prompt.
+            memory, so the runtime does not enable it. Historical Air probes improved about 4–5%
+            with matching greedy tokens; candidate truncation is not a proof of equivalence for
+            every prompt.
           </p>
           <p>
             <CodeLink link={L("gemma-lm-head-repack")} />

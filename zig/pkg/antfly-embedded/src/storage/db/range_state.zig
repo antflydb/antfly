@@ -94,6 +94,9 @@ pub fn initializeOwnerRange(alloc: Allocator, store: *docstore_mod.DocStore, ini
     try store.sync(true);
 }
 pub const split_delta_final_seq_key = "\x00\x00__metadata__:split_delta_final_seq";
+/// A child publishes its copied producers only when installing the
+/// ordered successor. Keep this private sidecar with its bootstrap marker.
+pub const split_dag_key = "\x00\x00__metadata__:split_dag_bindings";
 pub const split_bootstrap_marker_key = "\x00\x00__metadata__:split_bootstrap_marker";
 
 pub const SplitBootstrapMarker = struct {
@@ -312,7 +315,16 @@ pub fn readSplitImportProgress(txn: anytype, expected: docstore_mod.ByteRange) !
     return .{ .marker = marker, .sequence = sequence };
 }
 
+// Keep the pending bit in the fixed-width marker. Reading replay progress
+// on every delta must not require fetching the complete producer roster.
+const pending_dag = 2;
+const BootstrapRecord = struct { marker: SplitBootstrapMarker, dag_pending: bool };
+
 pub fn readSplitBootstrapMarker(txn: anytype) !?SplitBootstrapMarker {
+    return (try readBootstrapRecord(txn) orelse return null).marker;
+}
+
+fn readBootstrapRecord(txn: anytype) !?BootstrapRecord {
     const borrowed = txn.get(split_bootstrap_marker_key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
@@ -320,16 +332,34 @@ pub fn readSplitBootstrapMarker(txn: anytype) !?SplitBootstrapMarker {
     if (borrowed.len != 4 * @sizeOf(u64) + 1) return error.InvalidSplitBootstrapMarker;
     const bootstrap_complete = switch (borrowed[32]) {
         0 => false,
-        1 => true,
+        1, pending_dag => true,
         else => return error.InvalidSplitBootstrapMarker,
     };
-    return .{
+    return .{ .dag_pending = borrowed[32] == pending_dag, .marker = .{
         .transition_id = std.mem.readInt(u64, borrowed[0..8], .little),
         .attempt_epoch = std.mem.readInt(u64, borrowed[8..16], .little),
         .source_group_id = std.mem.readInt(u64, borrowed[16..24], .little),
         .destination_group_id = std.mem.readInt(u64, borrowed[24..32], .little),
         .bootstrap_complete = bootstrap_complete,
+    } };
+}
+
+pub fn pendingSplitDag(txn: anytype) !?[]const u8 {
+    const record = try readBootstrapRecord(txn) orelse return error.SplitBootstrapIncomplete;
+    const roster = txn.get(split_dag_key) catch |err| switch (err) {
+        error.NotFound => if (record.dag_pending) return error.SplitBootstrapIncomplete else return null,
+        else => return err,
     };
+    if (!record.dag_pending) return error.ConflictingSplitTransition;
+    return roster;
+}
+
+/// Retire the roster and its pending bit with the successor, never during
+/// a probe. The ordinary completed marker is still needed by replay.
+pub fn finishSplitDag(txn: anytype, marker: SplitBootstrapMarker) !void {
+    var buf: [4 * @sizeOf(u64) + 1]u8 = undefined;
+    try txn.put(split_bootstrap_marker_key, encodeSplitBootstrapMarker(marker, &buf));
+    try txn.delete(split_dag_key);
 }
 
 pub fn saveSplitBootstrapMarker(store: anytype, marker: SplitBootstrapMarker) !void {
@@ -349,11 +379,16 @@ pub fn encodeSplitDeltaFinalSeq(seq: u64, buf: *[8]u8) []const u8 {
 }
 
 pub fn encodeSplitBootstrapMarker(marker: SplitBootstrapMarker, buf: *[4 * @sizeOf(u64) + 1]u8) []const u8 {
+    return encodeSplitBootstrapRecord(marker, false, buf);
+}
+
+pub fn encodeSplitBootstrapRecord(marker: SplitBootstrapMarker, dag_pending: bool, buf: *[4 * @sizeOf(u64) + 1]u8) []const u8 {
+    std.debug.assert(!dag_pending or marker.bootstrap_complete);
     std.mem.writeInt(u64, buf[0..8], marker.transition_id, .little);
     std.mem.writeInt(u64, buf[8..16], marker.attempt_epoch, .little);
     std.mem.writeInt(u64, buf[16..24], marker.source_group_id, .little);
     std.mem.writeInt(u64, buf[24..32], marker.destination_group_id, .little);
-    buf[32] = @intFromBool(marker.bootstrap_complete);
+    buf[32] = if (dag_pending) pending_dag else @intFromBool(marker.bootstrap_complete);
     return buf;
 }
 
@@ -362,6 +397,10 @@ pub fn clearSplitBootstrapMarker(store: anytype) !void {
     defer runtime.deinit();
     var txn = try runtime.store.beginWrite();
     errdefer txn.abort();
+    txn.delete(split_dag_key) catch |err| switch (err) {
+        error.NotFound => {},
+        else => return err,
+    };
     txn.delete(split_bootstrap_marker_key) catch |err| switch (err) {
         error.NotFound => {},
         else => return err,

@@ -597,6 +597,7 @@ const GroupStatusMergeCandidate = struct {
 const GroupStatusMergeState = struct {
     group_id: u64,
     latest: ?GroupStatusMergeCandidate = null,
+    creation: metadata_table_manager.GroupCreationEvidence = .{},
     leader_evidence: metadata_table_manager.GroupLeaderEvidence = .{},
     voter_set_evidence: metadata_table_manager.VoterSetEvidence = .{},
     healthy_voter_reports: u16 = 0,
@@ -703,6 +704,7 @@ pub fn mergeHealthyGroupStatuses(
                     state.healthy_voter_reports +|= 1;
                 }
             }
+            state.creation.observe(group_status);
             state.leader_evidence.observe(store.store_id, group_status);
             state.voter_set_evidence.observe(group_status);
             state.joint_consensus = state.joint_consensus or group_status.joint_consensus;
@@ -766,7 +768,12 @@ pub fn mergeHealthyGroupStatuses(
             .disk_bytes = base.disk_bytes,
             .disk_bytes_known = base.disk_bytes_known,
             .empty = base.empty,
-            .created_at_millis = base.created_at_millis,
+            // Runtime telemetry may win the size/freshness comparison with
+            // no creation time. Prefer the placement-fenced group evidence.
+            .created_at_millis = if (state.creation.first_seen_millis != 0)
+                state.creation.first_seen_millis
+            else
+                base.created_at_millis,
             .updated_at_millis = base.updated_at_millis,
             .leader_known = false,
             .leader_store_id = 0,
@@ -1751,6 +1758,48 @@ test "metadata state merges runtime document identity facts into group status" {
     try std.testing.expectEqualStrings(metadata_reconciler.doc_identity_lifecycle_ready, merged[0].doc_identity_lifecycle);
     try std.testing.expect(!merged[0].voter_count_known);
     try std.testing.expectEqual(@as(u16, 0), merged[0].healthy_voter_reports);
+}
+
+test "metadata state retains group age when fresher runtime measurements have no creation time" {
+    const placements = [_]raft_reconciler.PlacementIntent{
+        .{ .record = .{ .group_id = 7010, .replica_id = 1, .local_node_id = 1, .bootstrap_mode = .persisted }, .store_id = 11, .relocation_generation = 3 },
+        .{ .record = .{ .group_id = 7010, .replica_id = 2, .local_node_id = 2, .bootstrap_mode = .persisted }, .store_id = 12 },
+    };
+    var first = [_]metadata_table_manager.GroupStatusReport{.{
+        .group_id = 7010,
+        .relocation_generation = 3,
+        .created_at_millis = 100,
+        .updated_at_millis = 300,
+    }};
+    var second = [_]metadata_table_manager.GroupStatusReport{.{
+        .group_id = 7010,
+        .created_at_millis = 150,
+        .updated_at_millis = 300,
+    }};
+    var runtime = [_]metadata_table_manager.RuntimeGroupStatusReport{.{
+        .table_id = 70,
+        .table_name = "docs",
+        .group_id = 7010,
+        .doc_count = 4,
+        .disk_bytes_known = true,
+        .disk_bytes = 128,
+        .updated_at_ns = 400 * std.time.ns_per_ms,
+    }};
+    const stores = [_]metadata_table_manager.StoreRecord{
+        .{ .store_id = 11, .node_id = 1, .role = "data", .health_class = "healthy", .live = true, .group_statuses = &first },
+        .{ .store_id = 12, .node_id = 2, .role = "data", .health_class = "healthy", .live = true, .group_statuses = &second, .runtime_statuses = &runtime },
+    };
+    const alloc = std.testing.allocator;
+    for ([_]u64{ 3, 2 }, [_]u64{ 100, 150 }) |generation, expected| {
+        first[0].relocation_generation = generation;
+        const merged = try mergeHealthyGroupStatuses(alloc, &.{}, &.{}, &placements, &.{}, &stores, &.{}, &.{}, &.{}, &.{});
+        defer freeMergedGroupStatuses(alloc, merged);
+        try std.testing.expectEqual(1, merged.len);
+        try std.testing.expectEqual(expected, merged[0].created_at_millis);
+        try std.testing.expectEqual(400, merged[0].updated_at_millis);
+        try std.testing.expectEqual(4, merged[0].doc_count);
+        try std.testing.expectEqual(128, merged[0].disk_bytes);
+    }
 }
 
 test "metadata state never promotes learner runtime telemetry to voter evidence" {

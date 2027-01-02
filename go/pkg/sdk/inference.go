@@ -734,7 +734,9 @@ func (c *InferenceClient) ReadAudio(ctx context.Context, model string, audio []b
 
 // GenerateConfig contains configuration for text generation.
 type GenerateConfig struct {
-	MaxTokens int
+	// MemoryModule supplies a trained checkpoint, its embedder and ranked passages.
+	MemoryModule *oapi.InferenceMemoryModuleOptions
+	MaxTokens    int
 	// Temperature preserves the legacy non-zero convenience setting.
 	Temperature float32
 	// TemperatureOverride sends the exact value, including zero, and takes precedence over Temperature.
@@ -802,6 +804,7 @@ func (c *InferenceClient) Generate(ctx context.Context, model string, messages [
 	}
 
 	if config != nil {
+		req.MemoryModule = config.MemoryModule
 		if config.MaxTokens > 0 {
 			req.MaxTokens = config.MaxTokens
 		}

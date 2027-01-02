@@ -33,6 +33,7 @@
 
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
+const platform = @import("antfly_platform");
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
 const model = @import("../models/nemotron3_diarization.zig");
@@ -136,7 +137,7 @@ const Weights = struct {
     }
 
     fn resident(self: *Weights, input: CT) !?CT {
-        return if (self.cb.kind() == .metal) try self.cb.ensureDeviceResident(input) else null;
+        return if (self.cb.traits().prefers_resident_inputs) try self.cb.ensureDeviceResident(input) else null;
     }
 
     fn linear(self: *Weights, input: CT, rows: usize, in_dim: usize, out_dim: usize, bias: bool, pattern: []const u8, layer: usize) !CT {
@@ -224,6 +225,35 @@ pub fn embed(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Co
     return cb.toFloat32(projected, allocator);
 }
 
+/// `embed` over features already on the backend, `[frames, n_mels]`
+/// (`pipelines/log_mel_graph.zig`). The tensor stays the caller's.
+pub fn embedTensor(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: CT, frames: usize) ![]f32 {
+    if (config.encoder == .sortformer) return sortformer.embedTensor(cb, allocator, config, features, frames);
+    const mels: usize = config.num_mel_bins;
+    if (frames == 0) return error.InvalidInputShape;
+    const factor: usize = config.subsampling_factor;
+    const rows = embedFrames(config, frames);
+    // Zero frames complete the last stack.
+    const missing = rows * factor - frames;
+    const full = if (missing == 0) features else blk: {
+        const tail = if (try cb.zeroTensor(missing, mels)) |zeroed| zeroed else upload: {
+            const zeros = try allocator.alloc(f32, missing * mels);
+            defer allocator.free(zeros);
+            @memset(zeros, 0);
+            break :upload try cb.fromFloat32Shape(zeros, &.{ @intCast(missing), @intCast(mels) });
+        };
+        defer cb.free(tail);
+        break :blk try cb.concatRows2D(allocator, features, tail, frames, missing, mels);
+    };
+    defer if (missing != 0) cb.free(full);
+    var w = Weights{ .cb = cb, .names = namesFor(config.layout) };
+    const input = try cb.primReshape(full, &.{ @intCast(rows), @intCast(factor * mels) });
+    defer cb.free(input);
+    const projected = try w.linear(input, rows, factor * mels, config.hidden_size, false, w.names.embed, 0);
+    defer cb.free(projected);
+    return cb.toFloat32(projected, allocator);
+}
+
 /// The learned embedding that fills the reserved silence slots of a
 /// compressed speaker cache. Caller frees.
 pub fn silenceEmbedding(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) ![]f32 {
@@ -243,8 +273,17 @@ pub fn silenceEmbedding(cb: *const ComputeBackend, allocator: std.mem.Allocator,
 /// look-back, chunk and look-ahead, positions restarting at 0). Returns the
 /// speaker logits of every input frame at the spectrogram rate,
 /// `[rows * subsampling_factor, num_speakers]`, on the host. Caller frees.
-pub fn stepLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, embeds: []const f32, rows: usize) ![]f32 {
-    if (config.encoder == .sortformer) return sortformer.stepLogits(cb, allocator, config, embeds, rows);
+/// The encoder's checkpoint-only state between steps (Sortformer's
+/// FastConformer; the rotary encoder keeps none).
+pub const EncoderCaches = sortformer.Caches;
+
+/// Fill `caches` for steps of up to `rows` embedded frames.
+pub fn warmEncoderCaches(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, rows: usize, caches: *EncoderCaches) !void {
+    if (config.encoder == .sortformer) try sortformer.warmCaches(cb, allocator, config, rows, caches);
+}
+
+pub fn stepLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, embeds: []const f32, rows: usize, caches: ?*EncoderCaches) ![]f32 {
+    if (config.encoder == .sortformer) return sortformer.stepLogits(cb, allocator, config, embeds, rows, caches);
     const d: usize = config.hidden_size;
     if (rows == 0 or embeds.len != rows * d) return error.InvalidInputShape;
     var w = Weights{ .cb = cb, .names = namesFor(config.layout) };
@@ -273,7 +312,9 @@ fn encoderLayer(cb: *const ComputeBackend, config: Config, w: *Weights, layer: u
     defer cb.free(normed);
     const attn = try selfAttention(cb, config, w, layer, normed, rows);
     defer cb.free(attn);
-    const x = try cb.add(input, attn);
+    // The projection is the first operand of each residual add, where a
+    // plan can fold the add into the projection's store.
+    const x = try cb.add(attn, input);
     defer cb.free(x);
 
     const normed2 = try w.layerNorm(x, d, w.names.ln2, layer);
@@ -284,7 +325,7 @@ fn encoderLayer(cb: *const ComputeBackend, config: Config, w: *Weights, layer: u
     defer cb.free(act);
     const down = try w.linear(act, rows, config.intermediate_size, d, true, w.names.fc2, layer);
     defer cb.free(down);
-    return cb.add(x, down);
+    return cb.add(down, x);
 }
 
 fn selfAttention(cb: *const ComputeBackend, config: Config, w: *Weights, layer: usize, input: CT, rows: usize) !CT {
@@ -317,9 +358,30 @@ fn selfAttention(cb: *const ComputeBackend, config: Config, w: *Weights, layer: 
     defer cb.free(q_rot);
     const k_rot = try cb.rope(k, rows, head_dim, head_dim, config.rope_theta, 1.0, 0, false);
     defer cb.free(k_rot);
-    const context = try cb.scaledDotProductAttention(q_rot, k_rot, v, &.{}, null, 1, rows, heads, head_dim);
+    const context = try unmaskedAttention(cb, q_rot, k_rot, v, rows, heads, head_dim);
     defer cb.free(context);
     return w.linear(context, rows, d, d, true, w.names.o_proj, layer);
+}
+
+/// Step length above which a step takes the query-tile schedule.
+const tile_attention_min_rows: usize = 256;
+
+/// Unmasked attention of one step. Past 256 rows a Metal step takes the
+/// backend's F32 query-tile schedule, which shares each key tile across 32
+/// queries; the one-row kernel recomputes every score per output channel
+/// and was two thirds of a long step's GPU time. Operands, probabilities
+/// and accumulation stay F32, so activity probabilities move by rounding
+/// only (1.5e-6 at most on three minutes of speech). A CUDA step takes the
+/// backend's query-tile schedule (`unmaskedAttentionQueryTiles`): its dense
+/// kernel holds at most 512 scores, and longer steps (every step once the
+/// speaker cache fills, 684 rows) fell to one thread per output element.
+fn unmaskedAttention(cb: *const ComputeBackend, q: CT, k: CT, v: CT, rows: usize, heads: usize, head_dim: usize) !CT {
+    if (rows > tile_attention_min_rows) {
+        if (cb.traits().tiled_unmasked_attention)
+            return cb.scaledDotProductAttentionEmbeddingGemma2Vision(q, k, v, 1, rows, heads, head_dim);
+        if (try cb.scaledDotProductAttentionUnmaskedQueryTiles(q, k, v, 1, rows, heads, head_dim)) |output| return output;
+    }
+    return cb.scaledDotProductAttention(q, k, v, &.{}, null, 1, rows, heads, head_dim);
 }
 
 /// Projection, sub-pixel upsampling and the speaker classifier:

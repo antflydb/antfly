@@ -298,8 +298,6 @@ pub const PersistentObjectRangeCacheEnqueueResult = enum {
 const CacheDropReason = enum { policy, queue, memory, capacity, allocation, closing };
 
 pub const PersistentObjectRangeCacheResources = struct {
-    /// Borrowed during initialization only. Unwrap once under the root lock.
-    keyring_path: ?[]const u8 = null,
     /// Called without the disk-cache mutex when eviction is blocked by pins.
     /// Release one idle consumer lease and return true only on progress.
     /// The callback owner must outlive the write worker.
@@ -314,11 +312,17 @@ pub const PersistentObjectRangeCacheResources = struct {
 pub const PersistentObjectRangeCache = struct {
     state: *PersistentObjectRangeCacheState,
 
-    /// The returned cache is the sole process owner for `root_dir`. Quiesce
-    /// callers, then call `deinit` to drain accepted writes and release the
-    /// worker.
+    /// The owner selects persistence independently of optional I/O resources.
+    /// An encrypted owner lends its keyring path until initialization completes.
+    pub const Persistence = union(enum) {
+        memory_only,
+        plaintext,
+        encrypted: []const u8,
+    };
+
     pub fn init(io: std.Io, root_dir: []const u8) !PersistentObjectRangeCache {
-        return try initWithPolicy(io, root_dir, .{});
+        if (!@import("builtin").is_test) @compileError("pass the cache owner's persistence to initWithPolicy");
+        return try initWithPolicy(io, root_dir, .plaintext, .{});
     }
 
     pub fn initWithDurability(
@@ -326,25 +330,34 @@ pub const PersistentObjectRangeCache = struct {
         root_dir: []const u8,
         durability: PersistentObjectRangeCacheDurability,
     ) !PersistentObjectRangeCache {
-        var policy = PersistentObjectRangeCachePolicy{};
-        policy.durability = durability;
-        return try initWithPolicy(io, root_dir, policy);
+        if (!@import("builtin").is_test) @compileError("pass the cache owner's persistence to initWithPolicy");
+        return try initWithPolicy(io, root_dir, .plaintext, .{ .durability = durability });
     }
 
+    /// The returned cache is the sole process owner for `root_dir`. Quiesce
+    /// callers, then call `deinit` to drain accepted writes and release the
+    /// worker.
     pub fn initWithPolicy(
         io: std.Io,
         root_dir: []const u8,
+        persistence: Persistence,
         policy: PersistentObjectRangeCachePolicy,
     ) !PersistentObjectRangeCache {
-        return try initWithPolicyAndResources(io, root_dir, policy, .{});
+        return try initWithPolicyAndResources(io, root_dir, persistence, policy, .{});
     }
 
     pub fn initWithPolicyAndResources(
         io: std.Io,
         root_dir: []const u8,
+        persistence: Persistence,
         policy: PersistentObjectRangeCachePolicy,
         resources: PersistentObjectRangeCacheResources,
     ) !PersistentObjectRangeCache {
+        const keyring_path: ?[]const u8 = switch (persistence) {
+            .memory_only => return error.LakeCacheEncryptionRequired,
+            .plaintext => null,
+            .encrypted => |path| if (path.len == 0) return error.LakeCacheEncryptionRequired else path,
+        };
         try policy.validate();
         if (root_dir.len == 0) return error.InvalidPersistentObjectRangeCachePolicy;
 
@@ -352,7 +365,7 @@ pub const PersistentObjectRangeCache = struct {
         const state = try internal_alloc.create(PersistentObjectRangeCacheState);
         errdefer internal_alloc.destroy(state);
         // Never admit or overwrite a legacy plaintext inventory on enrollment.
-        const owned_root = if (resources.keyring_path != null)
+        const owned_root = if (keyring_path != null)
             try std.fs.path.join(internal_alloc, &.{ root_dir, cache_key_mount.directory_name })
         else
             try internal_alloc.dupe(u8, root_dir);
@@ -367,12 +380,19 @@ pub const PersistentObjectRangeCache = struct {
         };
         errdefer if (state.owner_lock) |file| file.close(io);
         errdefer state.wipeKeys();
-        try state.initializeInventory(resources.keyring_path);
+        try state.initializeInventory(keyring_path);
         errdefer state.deinitInventory();
         // Reads and startup inventory do not need a writer. Admit the
         // optional worker lazily on the first queued write so executor
         // pressure cannot discard an otherwise usable persisted cache.
         return .{ .state = state };
+    }
+
+    /// Borrowed for the lifetime of the cache. Eviction never requires
+    /// a recovery key, even while the mount retains its wrapping receipt.
+    pub fn keyDependency(self: *const PersistentObjectRangeCache) ?CacheDependency.Descriptor {
+        const keys = if (self.state.keys) |*keys| keys else return null;
+        return keys.dependency.?.value.describe(.cache_envelope);
     }
 
     pub fn deinit(self: *PersistentObjectRangeCache) void {
@@ -619,6 +639,7 @@ fn persistentObjectRangeEntryAgeOrder(
 }
 
 const cache_key_mount = @import("../../common/lake_cache_key.zig");
+const CacheDependency = @import("../../common/secret_record.zig").KeyDependency;
 const RangeFrame = @import("antfly_platform").authenticated_stream.DetachedFrame;
 const encrypted_range_magic = "AFORCA1\n";
 const encrypted_range_overhead = encrypted_range_magic.len + @sizeOf(RangeFrame.Header);
@@ -627,11 +648,12 @@ const RangeKeys = struct {
     payload: RangeFrame.Key,
     names: [32]u8,
     inventory: RangeFrame.Key,
+    dependency: ?CacheDependency.Registration = null,
 
     fn mount(a: Allocator, io: std.Io, root: []const u8, path: []const u8, out: *RangeKeys) !void {
         var master: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &master);
-        try cache_key_mount.mount(a, io, root, path, &master);
+        out.dependency = try cache_key_mount.mount(a, io, root, path, &master);
         const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
         Hmac.create(&out.payload, "antfly/lake-cache/range/v1", &master);
         Hmac.create(&out.inventory, "antfly/lake-cache/inventory/v1", &master);
@@ -663,7 +685,10 @@ const PersistentObjectRangeCacheState = struct {
     stats: PersistentObjectRangeCacheStats = .{},
 
     fn wipeKeys(self: *@This()) void {
-        if (self.keys) |*keys| std.crypto.secureZero(u8, std.mem.asBytes(keys));
+        if (self.keys) |*keys| {
+            if (keys.dependency) |*registered| registered.deinit();
+            std.crypto.secureZero(u8, std.mem.asBytes(keys));
+        }
         self.keys = null;
     }
 
@@ -713,6 +738,12 @@ const PersistentObjectRangeCacheState = struct {
         if (keyring_path) |path| {
             self.keys = RangeKeys{ .payload = undefined, .names = undefined, .inventory = undefined };
             try RangeKeys.mount(self.alloc, io, self.root_dir, path, &self.keys.?);
+        } else if (dir.statFile(io, cache_key_mount.basename, .{ .follow_symlinks = false })) |_| {
+            // Reject an enrolled leaf supplied as a plaintext root before
+            // restoring, pruning, or publishing any inventory under its lock.
+            return error.LakeCacheEncryptionRequired;
+        } else |err| {
+            if (err != error.FileNotFound) return err;
         }
         if (try self.restoreInventoryCheckpoint(dir)) return;
 
@@ -7065,7 +7096,7 @@ test "lake persistent object range cache bounds write-behind admission" {
     defer tmp.cleanup();
     const cache_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/bounded-cache", .{tmp.sub_path});
     defer alloc.free(cache_root);
-    var persistent = try PersistentObjectRangeCache.initWithPolicy(io_impl.io(), cache_root, .{
+    var persistent = try PersistentObjectRangeCache.initWithPolicy(io_impl.io(), cache_root, .plaintext, .{
         .max_total_bytes = 1024,
         .max_entries = 4,
         .max_write_queue_bytes = 4,
@@ -7114,7 +7145,7 @@ test "lake persistent cache admits native-clock capacity with an offset Io awake
     const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/clock-cache", .{tmp.sub_path});
     defer a.free(root);
     {
-        var cache = try PersistentObjectRangeCache.initWithPolicyAndResources(io, root, .{}, .{ .resource_manager = &manager });
+        var cache = try PersistentObjectRangeCache.initWithPolicyAndResources(io, root, .plaintext, .{}, .{ .resource_manager = &manager });
         defer cache.deinit();
         try std.testing.expectEqual(.enqueued, cache.enqueueWrite("key", "data"));
         cache.flush();
@@ -7163,7 +7194,7 @@ test "lake persistent object range cache evicts least recently used entries with
     const cache_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/lru-cache", .{tmp.sub_path});
     defer alloc.free(cache_root);
     const one_entry_bytes = persistentObjectRangeEncodedLen("key-a".len, "data".len).?;
-    var persistent = try PersistentObjectRangeCache.initWithPolicy(io_impl.io(), cache_root, .{
+    var persistent = try PersistentObjectRangeCache.initWithPolicy(io_impl.io(), cache_root, .plaintext, .{
         .max_total_bytes = one_entry_bytes * 2,
         .max_entries = 2,
         .max_write_queue_bytes = 1024,
@@ -7251,7 +7282,7 @@ test "lake persistent object range cache bounds startup inventory and drains acc
     }
 
     {
-        var persistent = try PersistentObjectRangeCache.initWithPolicy(io, cache_root, .{
+        var persistent = try PersistentObjectRangeCache.initWithPolicy(io, cache_root, .plaintext, .{
             .max_total_bytes = 1024,
             .max_entries = 1,
             .max_write_queue_bytes = 1024,
@@ -7264,7 +7295,7 @@ test "lake persistent object range cache bounds startup inventory and drains acc
         try std.testing.expectEqual(.enqueued, persistent.enqueueWrite("shutdown-write", "next"));
     }
 
-    var reopened = try PersistentObjectRangeCache.initWithPolicy(io, cache_root, .{
+    var reopened = try PersistentObjectRangeCache.initWithPolicy(io, cache_root, .plaintext, .{
         .max_total_bytes = 1024,
         .max_entries = 2,
         .max_write_queue_bytes = 1024,
@@ -10334,7 +10365,7 @@ test "lake persistent cache protects metadata through scan pressure and restart"
     const policy: PersistentObjectRangeCachePolicy = .{ .max_entries = 2, .max_total_bytes = 8192 };
     const footer = "lake-range:v2:purpose=parquet_footer:identity=metadata";
     {
-        var disk = try PersistentObjectRangeCache.initWithPolicy(io, root, policy);
+        var disk = try PersistentObjectRangeCache.initWithPolicy(io, root, .plaintext, policy);
         defer disk.deinit();
         try std.testing.expectEqual(PersistentObjectRangeCacheEnqueueResult.enqueued, disk.enqueueWrite(footer, "meta"));
         disk.flush();
@@ -10349,7 +10380,7 @@ test "lake persistent cache protects metadata through scan pressure and restart"
         try std.testing.expect(disk.statsSnapshot().protected_stored_bytes > 0);
     }
     {
-        var disk = try PersistentObjectRangeCache.initWithPolicy(io, root, policy);
+        var disk = try PersistentObjectRangeCache.initWithPolicy(io, root, .plaintext, policy);
         defer disk.deinit();
         try std.testing.expect(disk.statsSnapshot().protected_stored_bytes > 0);
         _ = disk.enqueueWrite("scan-3", "next");
@@ -10514,7 +10545,7 @@ test "lake persistent cache recovery preserves priority when capacity shrinks" {
         defer a.free(root);
         var policy: PersistentObjectRangeCachePolicy = .{ .max_entries = 4, .max_total_bytes = 8192 };
         {
-            var disk = try PersistentObjectRangeCache.initWithPolicy(io, root, policy);
+            var disk = try PersistentObjectRangeCache.initWithPolicy(io, root, .plaintext, policy);
             defer disk.deinit();
             _ = disk.enqueueWrite(footer, "meta");
             disk.flush();
@@ -10524,7 +10555,7 @@ test "lake persistent cache recovery preserves priority when capacity shrinks" {
             disk.flush();
         }
         if (entries) policy.max_entries = 1 else policy.max_total_bytes = 180;
-        var disk = try PersistentObjectRangeCache.initWithPolicy(io, root, policy);
+        var disk = try PersistentObjectRangeCache.initWithPolicy(io, root, .plaintext, policy);
         defer disk.deinit();
         const bytes = (try disk.readAlloc(a, footer, 4)).?;
         defer a.free(bytes);
@@ -11619,13 +11650,13 @@ test "external lake opening disk inventory checkpoints accelerate clean restart 
     defer a.free(root);
     const policy: PersistentObjectRangeCachePolicy = .{ .max_total_bytes = 8192, .max_entries = 4 };
     {
-        var cache = try PersistentObjectRangeCache.initWithPolicy(io, root, policy);
+        var cache = try PersistentObjectRangeCache.initWithPolicy(io, root, .plaintext, policy);
         defer cache.deinit();
         try std.testing.expectEqual(.enqueued, cache.enqueueWrite("key", "data"));
         cache.flush();
     }
     {
-        var cache = try PersistentObjectRangeCache.initWithPolicy(io, root, policy);
+        var cache = try PersistentObjectRangeCache.initWithPolicy(io, root, .plaintext, policy);
         defer cache.deinit();
         try std.testing.expectEqual(@as(usize, 1), cache.statsSnapshot().inventory_checkpoint_hits);
         try std.testing.expectEqual(@as(usize, 0), cache.statsSnapshot().inventory_scan_entries);
@@ -11649,7 +11680,7 @@ test "external lake opening disk inventory checkpoints accelerate clean restart 
         try dir.writeFile(io, .{ .sub_path = "INVENTORY.clean", .data = previous });
     }
     {
-        var cache = try PersistentObjectRangeCache.initWithPolicy(io, root, policy);
+        var cache = try PersistentObjectRangeCache.initWithPolicy(io, root, .plaintext, policy);
         defer cache.deinit();
         try std.testing.expectEqual(@as(usize, 0), cache.statsSnapshot().inventory_checkpoint_hits);
         try std.testing.expectEqual(@as(usize, 1), cache.statsSnapshot().inventory_scan_entries);
@@ -11660,7 +11691,7 @@ test "external lake opening disk inventory checkpoints accelerate clean restart 
         try dir.writeFile(io, .{ .sub_path = "unexpected", .data = "changed" });
     }
     {
-        var cache = try PersistentObjectRangeCache.initWithPolicy(io, root, policy);
+        var cache = try PersistentObjectRangeCache.initWithPolicy(io, root, .plaintext, policy);
         defer cache.deinit();
         try std.testing.expectEqual(@as(usize, 0), cache.statsSnapshot().inventory_checkpoint_hits);
         try std.testing.expectEqual(@as(usize, 1), cache.statsSnapshot().inventory_scan_entries);
@@ -11670,7 +11701,7 @@ test "external lake opening disk inventory checkpoints accelerate clean restart 
         defer dir.close(io);
         try dir.writeFile(io, .{ .sub_path = "INVENTORY.clean", .data = "corrupt" });
     }
-    var cache = try PersistentObjectRangeCache.initWithPolicy(io, root, policy);
+    var cache = try PersistentObjectRangeCache.initWithPolicy(io, root, .plaintext, policy);
     defer cache.deinit();
     try std.testing.expectEqual(@as(usize, 0), cache.statsSnapshot().inventory_checkpoint_hits);
     try std.testing.expectEqual(@as(usize, 1), cache.statsSnapshot().inventory_scan_entries);
@@ -11720,6 +11751,20 @@ test "external lake selected hydration reuses complete small chunks without diag
     try std.testing.expectEqual(@as(u64, 2), cache.snapshot().provider_reads);
 }
 
+test "external lake range cache requires its owner's storage policy before opening the directory" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const root = try std.fs.path.join(a, &.{ base, "cache" });
+    defer a.free(root);
+    try std.testing.expectError(error.LakeCacheEncryptionRequired, PersistentObjectRangeCache.initWithPolicy(io, root, .memory_only, .{}));
+    try std.testing.expectError(error.LakeCacheEncryptionRequired, PersistentObjectRangeCache.initWithPolicy(io, root, .{ .encrypted = "" }, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "cache", .{}));
+}
+
 test "lake persistent encrypted ranges bind identity and length and never stage plaintext" {
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(a, .{});
@@ -11737,9 +11782,23 @@ test "lake persistent encrypted ranges bind identity and length and never stage 
     const key = "private-source/never-public-12345678";
     const other = "private-source/never-public-87654321";
     const bytes = "not for storage in the clear at any point";
-    const resources: PersistentObjectRangeCacheResources = .{ .keyring_path = path };
-    var disk = try PersistentObjectRangeCache.initWithPolicyAndResources(io, root, .{}, resources);
+    {
+        // The serving owner supplies protection even with empty I/O resources.
+        const Serving = @import("lake_serving_cache.zig").Cache;
+        var cache = Serving.initWithPersistence(a, null, .{ .encrypted = path });
+        defer cache.deinit();
+        try cache.ensurePersistent(io, root, .{}, .{});
+        try std.testing.expect(cache.persistentReady());
+        try std.testing.expectEqualStrings("one", cache.persistent.?.keyDependency().?.key_reference);
+    }
+    const enrolled = try std.fs.path.join(a, &.{ root, cache_key_mount.directory_name });
+    defer a.free(enrolled);
+    try std.testing.expectError(error.LakeCacheEncryptionRequired, PersistentObjectRangeCache.initWithPolicy(io, enrolled, .plaintext, .{}));
+    var disk = try PersistentObjectRangeCache.initWithPolicyAndResources(io, root, .{ .encrypted = path }, .{}, .{});
     defer disk.deinit();
+    const mounted = disk.keyDependency().?;
+    try std.testing.expectEqualStrings("one", mounted.key_reference);
+    try std.testing.expectEqual(.disposable, mounted.recovery);
     const name = try disk.cachePathAlloc(a, key);
     defer a.free(name);
     const second = try disk.cachePathAlloc(a, other);

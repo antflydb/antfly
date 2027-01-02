@@ -23,12 +23,14 @@ const repository = @import("../storage/backup_repository.zig");
 const birth = @import("../metadata/native_primary_birth.zig");
 const local = @import("antfly_local_sources");
 const afe = local.storage_encrypted_backup;
+const KeyDependency = local.common_secret_record.KeyDependency;
+const Registration = KeyDependency.Registration;
 const portable = local.storage_portable_backup;
 const codec = local.storage_backup_codec;
 const Allocator = std.mem.Allocator;
 const Context = local.api_operation.RequestContext;
-const max_catalog_bytes = 16 * 1024 * 1024;
-const max_catalog_wire = max_catalog_bytes + 128 * 1024;
+const max_catalog_bytes = native.max_catalog_bytes;
+const max_catalog_wire = native.max_catalog_wire;
 const max_portable_bytes = local.storage_lite_restore_staging.max_afb_file_bytes;
 
 pub const Keyrings = struct {
@@ -72,7 +74,20 @@ pub const Prepared = struct {
     manifest_sha256: [64]u8,
     catalog: native.Catalog,
     shards: []const Shard,
+    // Only registrations from authenticated streams live here. Their owned
+    // bytes use the caller's allocator, never a pointer to the moved arena.
+    catalog_registration: Registration,
+    shard_registrations: []Registration,
     restore_job_id: ?u64 = null,
+
+    pub fn catalogDependency(self: *const Prepared) KeyDependency {
+        return self.catalog_registration.value;
+    }
+
+    pub fn shardDependency(self: *const Prepared, ordinal: usize) !KeyDependency {
+        if (ordinal >= self.shards.len) return error.InvalidBackupRequest;
+        return self.shard_registrations[ordinal].value;
+    }
 
     pub fn restoreSource(self: *const Prepared) !birth.RestoreSource {
         var source: birth.RestoreSource = .{ .manifest_sha256 = undefined, .table_id = self.catalog.plan.table.table_id, .job_id = self.restore_job_id };
@@ -134,8 +149,9 @@ pub const Prepared = struct {
         var view = try afe.IndexedFile.initVerifiedCiphertextUnderSharedLock(alloc, self.io, file, keyring.provider(), .{
             .size_bytes = shard.receipt.artifact_size_bytes,
             .sha256 = shard.receipt.artifact_sha256,
-        }, max_portable_bytes, context.cancellation);
+        }, max_portable_bytes, context.deadlineCancellation());
         defer view.deinit();
+        if (!view.dependency().eql(try self.shardDependency(ordinal))) return error.BackupIntegrityFailure;
         try context.ensureActive();
         const Visitor = struct {
             context: Context,
@@ -145,7 +161,10 @@ pub const Prepared = struct {
                 try state.context.ensureActive();
                 var rows = try codec.DocumentBatchReader.init(payload);
                 if (position.row > rows.remaining) return error.InvalidBackupReplayPosition;
-                for (0..position.row) |_| _ = try rows.next();
+                for (0..position.row) |skipped| {
+                    if (skipped % verification_row_interval == 0) try state.context.ensureActive();
+                    _ = try rows.next();
+                }
                 var index = position.row;
                 var batch: [replay.max_rows]replay.Put = undefined;
                 var count: usize = 0;
@@ -154,6 +173,7 @@ pub const Prepared = struct {
                     try requireReplayableDocument(row);
                     const size = row.key.len + row.value.len;
                     if (count == batch.len or (count != 0 and bytes + size > 512 * 1024)) {
+                        try state.context.ensureActive();
                         try state.writer.write(batch[0..count], .{ .object = position.object, .row = @intCast(index) });
                         count = 0;
                         bytes = 0;
@@ -162,15 +182,20 @@ pub const Prepared = struct {
                     count += 1;
                     bytes += size;
                 }
-                if (count != 0) try state.writer.write(batch[0..count], .{ .object = position.object + 1 });
+                if (count != 0) {
+                    try state.context.ensureActive();
+                    try state.writer.write(batch[0..count], .{ .object = position.object + 1 });
+                }
             }
         };
-        try portable.visitVerifiedEncryptedPortableDocuments(alloc, &view, start, context.cancellation, Visitor{ .context = context, .writer = sink }, Visitor.visit);
+        try portable.visitVerifiedEncryptedPortableDocuments(alloc, &view, start, context.deadlineCancellation(), Visitor{ .context = context, .writer = sink }, Visitor.visit);
         try context.ensureActive();
     }
 
     pub fn deinit(self: *Prepared) void {
         transfer.removeScratch(self.io, self.directory);
+        for (self.shard_registrations) |*held| held.deinit();
+        self.catalog_registration.deinit();
         self.arena.deinit();
         self.* = undefined;
     }
@@ -226,6 +251,10 @@ fn requireSupportedManifest(manifest: repository.Manifest) !void {
     if (manifest.representation != .portable or manifest.mode != .full or manifest.compression != .none or manifest.encryption != null or
         !std.mem.eql(u8, manifest.compatibility.storage_engine, native.representation))
         return error.UnsupportedBackupFormat;
+    // The generic repository supports deduplicated blobs. Native recovery
+    // needs one independently authenticated stream per object.
+    if (manifest.objects.len != manifest.shards.len + 1 or manifest.blobs.len != manifest.objects.len)
+        return error.IncompleteBackupInventory;
 }
 
 fn prepareManifest(alloc: Allocator, io: std.Io, backend: repository.Backend, staging_root: []const u8, backup_id: []const u8, manifest_sha256: [64]u8, manifest: repository.Manifest, keyrings: Keyrings, context: Context) !Prepared {
@@ -234,6 +263,11 @@ fn prepareManifest(alloc: Allocator, io: std.Io, backend: repository.Backend, st
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
     const a = arena.allocator();
+    var catalog_registration: ?Registration = null;
+    errdefer if (catalog_registration) |*held| held.deinit();
+    const shard_registrations = try a.alloc(Registration, manifest.shards.len);
+    var registered: usize = 0;
+    errdefer for (shard_registrations[0..registered]) |*held| held.deinit();
     const directory = try transfer.createScratch(a, io, staging_root);
     errdefer transfer.removeScratch(io, directory);
     const catalog_object = findObject(manifest, native.catalog_path) orelse return error.IncompleteBackupInventory;
@@ -242,17 +276,22 @@ fn prepareManifest(alloc: Allocator, io: std.Io, backend: repository.Backend, st
         return error.BackupIntegrityFailure;
     const catalog_path = try std.fs.path.join(a, &.{ directory, native.catalog_path });
     try materialize(alloc, io, backend, catalog_object, catalog_path, context);
-    const catalog = try openCatalog(a, alloc, io, catalog_path, keyrings.catalog);
+    const opened_catalog = try openCatalog(a, alloc, io, catalog_path, keyrings.catalog, catalog_object, context);
+    catalog_registration = opened_catalog.registration;
+    var streams: native.StreamSet = .{};
+    defer streams.deinit(alloc);
+    try streams.add(alloc, opened_catalog.registration.value.identity.key);
+    const catalog = opened_catalog.value;
     if (catalog.version != 1 or !std.mem.eql(u8, catalog.backup_id, backup_id) or catalog.plan.table.table_id != manifest.table_id or
         !std.mem.eql(u8, catalog.plan.table.name, manifest.table_name))
         return error.BackupIntegrityFailure;
     try repository.validateBackupId(catalog.attempt_id);
     try catalog.plan.requireCoverage(a, catalog.attempt_id, catalog.receipts);
-    if (manifest.shards.len != catalog.plan.ranges.len or manifest.objects.len != manifest.shards.len + 1)
-        return error.IncompleteBackupInventory;
+    if (manifest.shards.len != catalog.plan.ranges.len) return error.IncompleteBackupInventory;
 
     const shards = try a.alloc(Shard, catalog.plan.ranges.len);
-    for (catalog.plan.ranges, catalog.receipts, shards) |range, receipt, *shard| {
+    for (catalog.plan.ranges, catalog.receipts, shards, 0..) |range, receipt, *shard, ordinal| {
+        if (ordinal % 64 == 0) try context.ensureActive();
         const record = findShard(manifest, range.group_id) orelse return error.IncompleteBackupInventory;
         const name = try std.fmt.allocPrint(a, "shard-{d}.afe", .{range.group_id});
         try requireShardBinding(range, receipt, record, name);
@@ -269,8 +308,13 @@ fn prepareManifest(alloc: Allocator, io: std.Io, backend: repository.Backend, st
         const name = std.fs.path.basename(shard.ciphertext_path);
         const object = findObject(manifest, name).?;
         try materialize(alloc, io, backend, object, shard.ciphertext_path, context);
-        shard.verified = try verifyShard(alloc, io, catalog, shard.*, keyrings.shards, context);
+        const verified = try verifyShard(alloc, io, catalog, shard.*, keyrings.shards, context);
+        shard.verified = verified.rows;
+        shard_registrations[registered] = verified.registration;
+        registered += 1;
+        try streams.add(alloc, verified.registration.value.identity.key);
     }
+    try context.ensureActive();
     return .{
         .io = io,
         .arena = arena,
@@ -278,6 +322,8 @@ fn prepareManifest(alloc: Allocator, io: std.Io, backend: repository.Backend, st
         .manifest_sha256 = manifest_sha256,
         .catalog = catalog,
         .shards = shards,
+        .catalog_registration = catalog_registration.?,
+        .shard_registrations = shard_registrations,
     };
 }
 
@@ -317,21 +363,45 @@ fn encodedKeyEqual(encoded: []const u8, expected: []const u8) bool {
     return std.mem.eql(u8, encoded, encoder.encode(&buf, expected));
 }
 
-fn openCatalog(a: Allocator, alloc: Allocator, io: std.Io, path: []const u8, keyring_path: []const u8) !native.Catalog {
+const VerifiedCatalog = struct {
+    value: native.Catalog,
+    registration: Registration,
+};
+
+fn openCatalog(a: Allocator, alloc: Allocator, io: std.Io, path: []const u8, keyring_path: []const u8, object: repository.ObjectRef, context: Context) !VerifiedCatalog {
     const file = try std.Io.Dir.openFileAbsolute(io, path, .{ .follow_symlinks = false });
     defer file.close(io);
+    if (!try file.tryLock(io, .shared)) return error.WriterLocked;
+    defer file.unlock(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.size != object.logical_size_bytes) return error.BackupIntegrityFailure;
     var read_buffer: [64 * 1024]u8 = undefined;
     var file_reader = file.reader(io, &read_buffer);
+    var hash_buffer: [64]u8 = undefined;
+    var hashed = std.Io.Reader.Hashed(std.crypto.hash.sha2.Sha256).init(&file_reader.interface, .init(.{}), &hash_buffer);
     var keyring: local.common_secret_keyring.Keyring = .{ .alloc = alloc, .io = io, .path = keyring_path };
-    var plaintext = std.Io.Writer.Allocating.init(alloc);
-    defer {
-        std.crypto.secureZero(u8, plaintext.written());
-        plaintext.deinit();
+    try context.ensureActive();
+    var opener = try afe.Opener.init(alloc, keyring.provider(), &hashed.reader, max_catalog_bytes);
+    defer opener.deinit(alloc);
+    if (opener.manifest.bytes.len != 0) return error.BackupIntegrityFailure;
+    // The signed ciphertext size bounds the plaintext. A single allocation
+    // avoids leaving old plaintext buffers behind when the catalog grows.
+    const plaintext = try alloc.alloc(u8, @intCast(@min(stat.size, max_catalog_bytes)));
+    defer alloc.free(plaintext);
+    var used: usize = 0;
+    defer std.crypto.secureZero(u8, plaintext[0..used]);
+    while (true) {
+        try context.ensureActive();
+        const frame = try opener.nextFrame() orelse break;
+        if (frame.len > plaintext.len - used) return error.BackupIntegrityFailure;
+        @memcpy(plaintext[used..][0..frame.len], frame);
+        used += frame.len;
     }
-    var metadata = try afe.open(alloc, keyring.provider(), &file_reader.interface, &plaintext.writer, max_catalog_bytes);
-    defer metadata.deinit(alloc);
-    if (metadata.bytes.len != 0) return error.BackupIntegrityFailure;
-    return record_reader.parseFromSliceLeaky(native.Catalog, a, plaintext.written(), .{ .allocate = .alloc_always });
+    const digest = std.fmt.bytesToHex(hashed.hasher.finalResult(), .lower);
+    if (!std.mem.eql(u8, &digest, object.content_sha256)) return error.BackupIntegrityFailure;
+    const catalog = try record_reader.parseFromSliceLeaky(native.Catalog, a, plaintext[0..used], .{ .allocate = .alloc_always });
+    try context.ensureActive();
+    return .{ .value = catalog, .registration = try (try opener.completedDependency()).register(alloc) };
 }
 
 fn materialize(alloc: Allocator, io: std.Io, backend: repository.Backend, object: repository.ObjectRef, path: []const u8, context: Context) !void {
@@ -342,17 +412,25 @@ fn materialize(alloc: Allocator, io: std.Io, backend: repository.Backend, object
     try context.ensureActive();
 }
 
-fn verifyShard(a: Allocator, io: std.Io, catalog: native.Catalog, shard: Shard, keyring_path: []const u8, context: Context) !VerifiedRows {
+const VerifiedShard = struct {
+    rows: VerifiedRows,
+    registration: Registration,
+};
+
+fn verifyShard(a: Allocator, io: std.Io, catalog: native.Catalog, shard: Shard, keyring_path: []const u8, context: Context) !VerifiedShard {
     const file = try std.Io.Dir.openFileAbsolute(io, shard.ciphertext_path, .{ .follow_symlinks = false });
     defer file.close(io);
     if (!try file.tryLock(io, .shared)) return error.WriterLocked;
     defer file.unlock(io);
+    var claim = try transfer.readShardClaim(a, io, file);
+    defer claim.deinit(a);
     var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = keyring_path };
     var view = try afe.IndexedFile.initVerifiedCiphertextUnderSharedLock(a, io, file, keyring.provider(), .{
         .size_bytes = shard.receipt.artifact_size_bytes,
         .sha256 = shard.receipt.artifact_sha256,
-    }, max_portable_bytes, context.cancellation);
+    }, max_portable_bytes, context.deadlineCancellation());
     defer view.deinit();
+    try claim.requireAuthenticated(view.dependency(), view.payloadCipher());
     if (view.manifest.bytes.len != 0) return error.BackupIntegrityFailure;
     {
         var reader = codec.FileReader.initEncrypted(&view);
@@ -360,7 +438,10 @@ fn verifyShard(a: Allocator, io: std.Io, catalog: native.Catalog, shard: Shard, 
         if (header.format_version != codec.format_version or header.table_count != 1 or header.shard_count != 1)
             return error.UnsupportedBackupFormat;
         const block = try reader.readBlock(a);
-        defer a.free(block.payload);
+        defer {
+            std.crypto.secureZero(u8, @constCast(block.payload));
+            a.free(block.payload);
+        }
         if (block.block_type != .bundle_manifest) return error.BackupIntegrityFailure;
         const bundle = try local.storage_backup_bundle.parseManifest(a, block.payload);
         defer bundle.deinit();
@@ -369,16 +450,21 @@ fn verifyShard(a: Allocator, io: std.Io, catalog: native.Catalog, shard: Shard, 
             !std.mem.eql(u8, bundle.value.backup_id, catalog.attempt_id))
             return error.BackupIntegrityFailure;
     }
-    var verifier: ShardVerifier = .{ .alloc = a, .range = shard.range, .table_id = catalog.plan.table.table_id };
-    defer if (verifier.last_key) |key| a.free(key);
-    _ = try portable.inspectEncryptedPortableBlocks(a, &view, .{ .cancellation = context.cancellation }, &verifier, ShardVerifier.visit);
+    var verifier: ShardVerifier = .{ .alloc = a, .range = shard.range, .table_id = catalog.plan.table.table_id, .context = &context };
+    defer verifier.clearPreviousKey();
+    _ = try portable.inspectEncryptedPortableBlocks(a, &view, .{ .cancellation = context.deadlineCancellation() }, &verifier, ShardVerifier.visit);
     if (!verifier.saw_namespace) return error.BackupIntegrityFailure;
     try context.ensureActive();
     verifier.verified.version_floor = @max(verifier.verified.version_floor, verifier.watermark orelse 0);
-    return verifier.verified;
+    return .{ .rows = verifier.verified, .registration = try view.dependency().register(a) };
 }
 
+// A single admitted block can contain many small rows. Bound the work
+// between owner checkpoints without a job-store lookup for every row.
+const verification_row_interval = 4096;
+
 const ShardVerifier = struct {
+    context: *const Context,
     alloc: Allocator,
     range: birth.BackupPlan.Range,
     table_id: u64,
@@ -387,11 +473,20 @@ const ShardVerifier = struct {
     watermark: ?u64 = null,
     verified: VerifiedRows = .{},
 
+    fn clearPreviousKey(self: *ShardVerifier) void {
+        if (self.last_key) |key| {
+            std.crypto.secureZero(u8, key);
+            self.alloc.free(key);
+            self.last_key = null;
+        }
+    }
+
     fn visit(self: *ShardVerifier, kind: codec.BlockType, bytes: []const u8) !void {
         switch (kind) {
             .doc_identity_batch => {
                 var entries = try codec.KeyValueBatchReader.init(bytes);
                 while (try entries.next()) |entry| {
+                    if (entries.remaining % verification_row_interval == 0) try self.context.ensureActive();
                     if (!std.mem.eql(u8, entry.key, &local.storage_internal_keys.identity_namespace_key)) continue;
                     var expected: [24]u8 = undefined;
                     local.storage_db_doc_identity.encodeNamespace(&expected, .{
@@ -406,6 +501,7 @@ const ShardVerifier = struct {
             .metadata_batch => {
                 var entries = try codec.KeyValueBatchReader.init(bytes);
                 while (try entries.next()) |entry| {
+                    if (entries.remaining % verification_row_interval == 0) try self.context.ensureActive();
                     if (!std.mem.eql(u8, entry.key, local.storage_ttl.document_version_watermark_key)) continue;
                     if (self.watermark != null or entry.value.len != 8) return error.BackupIntegrityFailure;
                     self.watermark = std.mem.readInt(u64, entry.value[0..8], .little);
@@ -416,6 +512,7 @@ const ShardVerifier = struct {
                 const row_count = rows.remaining;
                 var previous: ?[]const u8 = self.last_key;
                 while (try rows.next()) |row| {
+                    if (rows.remaining % verification_row_interval == 0) try self.context.ensureActive();
                     try requireReplayableDocument(row);
                     if (std.mem.lessThan(u8, row.key, self.range.start_key) or
                         (self.range.end_key != null and !std.mem.lessThan(u8, row.key, self.range.end_key.?)))
@@ -431,7 +528,7 @@ const ShardVerifier = struct {
                 self.verified.count = std.math.add(u64, self.verified.count, row_count) catch return error.BackupIntegrityFailure;
                 if (row_count != 0) {
                     const key = try self.alloc.dupe(u8, previous.?);
-                    if (self.last_key) |old| self.alloc.free(old);
+                    self.clearPreviousKey();
                     self.last_key = key;
                 }
             },

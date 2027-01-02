@@ -19,9 +19,9 @@ from recovery.kind_receipts import data_targets, verify_receipts
 from recovery.quepaxa import catalog_targets
 
 
-def add_receipts(report):
-    incarnation = "ab".encode().hex() * 16
-    sequence = 0
+def add_receipts(report, *, incarnation="ab" * 16, offset=0):
+    incarnation = incarnation.encode().hex()
+    sequence = offset
 
     def receipts(voters, targets):
         nonlocal sequence
@@ -71,17 +71,37 @@ def add_receipts(report):
                 n,
                 incarnation,
                 {group: 17 + i for i, group in enumerate(groups)},
-                f"{n:032x}",
+                f"{offset + n:032x}",
             ),
         )
-    from recovery.kind import control_digest, rotation_receipt_digest
+    from recovery.kind import (
+        control_digest,
+        rotation_receipt_digest,
+        volume_binding,
+        volume_capture_digest,
+        volume_reopen,
+        volume_restore_digest,
+    )
+    from recovery.kind_wal import initial_wal_digest
 
-    for restart in report.get("rotation_restarts", []):
-        rows = report["rotations"] + report.get("catalog_rotations", [])
+    rows = report["rotations"] + report.get("catalog_rotations", [])
+    for restart, rolling in zip(
+        report.get("rotation_restarts", []),
+        report.get("rolling_checks", []),
+        strict=True,
+    ):
+        if "data_checkpoints" in rolling:
+            before = rolling["data_checkpoints"]["before"][str(restart["voter"])]
+            restart["initial_wals_sha256"] = initial_wal_digest(before)
         restart["wal_controls_sha256"] = control_digest(rows, restart["voter"])
         restart["rotation_receipts_sha256"] = rotation_receipt_digest(
             rows, restart, report["binary_sha256"]
         )
+    for row in report.get("volumes", []):
+        binding = volume_binding(bytes.fromhex(incarnation).decode(), report, row)
+        row["capture_sha256"] = volume_capture_digest(binding, row)
+        row["reopened"] = volume_reopen(row["voter"], rows, row["restored_auth_sha256"])
+        row["restore_sha256"] = volume_restore_digest(report, row)
     return report
 
 

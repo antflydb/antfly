@@ -510,6 +510,7 @@ pub fn freeWeightMapping(allocator: std.mem.Allocator, mapping: []WeightMapping)
 // -- Tests --
 
 test "parse config" {
+    try built_architectures.skipUnless(.bert);
     const allocator = std.testing.allocator;
     const json_str =
         \\{"model_type": "bert", "vocab_size": 30522, "hidden_size": 768, "num_hidden_layers": 12, "num_attention_heads": 12, "intermediate_size": 3072, "layer_norm_eps": 0.00001}
@@ -522,6 +523,7 @@ test "parse config" {
 }
 
 test "parse roberta config" {
+    try built_architectures.skipUnless(.bert);
     const allocator = std.testing.allocator;
     const json_str =
         \\{"model_type": "xlm-roberta", "hidden_size": 384, "num_hidden_layers": 6}
@@ -534,6 +536,7 @@ test "parse roberta config" {
 }
 
 test "parse BERT activation semantics without borrowing JSON storage" {
+    try built_architectures.skipUnless(.bert);
     const allocator = std.testing.allocator;
 
     const exact = try parseConfig(allocator,
@@ -554,6 +557,7 @@ test "parse BERT activation semantics without borrowing JSON storage" {
 }
 
 test "weight mapping for bert" {
+    try built_architectures.skipUnless(.bert);
     const allocator = std.testing.allocator;
     const config = Config{ .model_type = .bert, .num_hidden_layers = 2 };
     const mapping = try weightMapping(allocator, config);
@@ -566,6 +570,7 @@ test "weight mapping for bert" {
 }
 
 test "weight mapping for distilbert" {
+    try built_architectures.skipUnless(.bert);
     const allocator = std.testing.allocator;
     const config = Config{ .model_type = .distilbert, .num_hidden_layers = 2 };
     const mapping = try weightMapping(allocator, config);
@@ -577,6 +582,7 @@ test "weight mapping for distilbert" {
 }
 
 test "weight mapping for roberta includes classifier head" {
+    try built_architectures.skipUnless(.bert);
     const allocator = std.testing.allocator;
     const config = Config{ .model_type = .roberta, .num_hidden_layers = 1 };
     const mapping = try weightMapping(allocator, config);
@@ -593,6 +599,7 @@ test "weight mapping for roberta includes classifier head" {
 }
 
 test "weight mapping with no prefix" {
+    try built_architectures.skipUnless(.bert);
     const allocator = std.testing.allocator;
     const config = Config{ .model_type = .bert, .weight_prefix = "", .num_hidden_layers = 1 };
     const mapping = try weightMapping(allocator, config);
@@ -610,6 +617,7 @@ test "weight mapping with no prefix" {
 }
 
 test "parse bert gguf metadata" {
+    try built_architectures.skipUnless(.bert);
     const allocator = std.testing.allocator;
     const format = @import("../gguf/format.zig");
     const writer = @import("../gguf/writer.zig");
@@ -642,6 +650,7 @@ test "parse bert gguf metadata" {
 }
 
 test "BGE-M3 GGUF metadata selects XLM-R padding positions" {
+    try built_architectures.skipUnless(.bert);
     const allocator = std.testing.allocator;
     const format = @import("../gguf/format.zig");
     const writer = @import("../gguf/writer.zig");
@@ -666,6 +675,7 @@ test "BGE-M3 GGUF metadata selects XLM-R padding positions" {
 }
 
 test "normalize canonical BERT GGUF weight keys" {
+    try built_architectures.skipUnless(.bert);
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings(
         "embeddings.word_embeddings.weight",
@@ -683,6 +693,7 @@ test "normalize canonical BERT GGUF weight keys" {
 }
 
 test "GGUF RoBERTa position tables distinguish cropped and full exports" {
+    try built_architectures.skipUnless(.bert);
     const allocator = std.testing.allocator;
     const format = @import("../gguf/format.zig");
     const writer = @import("../gguf/writer.zig");
@@ -702,3 +713,5 @@ test "GGUF RoBERTa position tables distinguish cropped and full exports" {
         try std.testing.expectEqual(@as(u32, if (i == 0) 4 else 2), config.maxSequenceLength());
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

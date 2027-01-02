@@ -427,6 +427,7 @@ fn isZeroBox(bbox: []const i32, token_index: usize) bool {
 }
 
 test "sequence classification decodes first output logits" {
+    try built_architectures.skipUnless(.layoutlmv3);
     const alloc = std.testing.allocator;
     var fake = FakeSession.initSequence();
     defer fake.deinit(alloc);
@@ -440,6 +441,7 @@ test "sequence classification decodes first output logits" {
 }
 
 test "token classification decodes active token predictions" {
+    try built_architectures.skipUnless(.layoutlmv3);
     const alloc = std.testing.allocator;
     var fake = FakeSession.initToken();
     defer fake.deinit(alloc);
@@ -570,3 +572,5 @@ fn fakePrepared(allocator: std.mem.Allocator) !document_prep.PreparedInputs {
         .max_length = 8,
     };
 }
+
+const built_architectures = @import("../architectures/built.zig");

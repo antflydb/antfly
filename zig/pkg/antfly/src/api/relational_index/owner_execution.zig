@@ -3852,7 +3852,10 @@ test "relational index publication installed receiver binds fresh decision and r
     var bare = ack;
     bare.installation = null;
     try std.testing.expectError(error.InvalidIndexOwnerReceipt, bare.validate());
-    const encoded = try publication.StoredProof.encode(ack.signed, ack.validation, ack.installation, ack.cancellation, ack.terminal);
+    var sealed = ack;
+    try sealed.countersign(alloc, &try @import("../../metadata/consensus_proof_fixture.zig").signer(root));
+    defer sealed.freeCountersignature(alloc);
+    const encoded = try sealed.storedProof();
     const decoded = try publication.StoredProof.decode(alloc, encoded.slice());
     try std.testing.expectEqualDeep(ack.installation.?, decoded.installation.?);
     const fixed = try ack.signed.encode();

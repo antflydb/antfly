@@ -56,10 +56,8 @@ func nativeSourceShards(requested int) int {
 	return requested
 }
 
-// Opt in with a dedicated loopback Antfly, never a shared or Cloud instance.
-// The destination, CLI, query snapshots and merges are real; only upstream S3
-// and acknowledgement loss are local fixtures. Run with -timeout 20m.
-func TestLocalAntflySourcePipeline(t *testing.T) {
+func localSourceEndpoint(t *testing.T) *url.URL {
+	t.Helper()
 	endpoint := os.Getenv("ANTFLY_SOURCES_E2E_URL")
 	if endpoint == "" {
 		t.Skip("set ANTFLY_SOURCES_E2E_URL to a dedicated local Antfly /db/v1")
@@ -69,6 +67,140 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	ip := net.ParseIP(target.Hostname())
 	require.True(t, target.Scheme == "http" && ip != nil && ip.IsLoopback(), "native E2E refuses non-loopback endpoints")
 	require.Equal(t, "/db/v1", strings.TrimRight(target.Path, "/"))
+	return target
+}
+
+// Exercise retained reads even when the server normally serves the first
+// sorted page live. Production callers never need to request retention.
+type retainedCheckpointTransport struct{}
+
+func (retainedCheckpointTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.Header.Set("Prefer", "retained-snapshot")
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+// Run with lake_indexes.query_cursors.max_durable_native_cuts=1 on v0.3.10.
+// A retained range proof occupies the only slot. Even the first page of a
+// fresh positive verification pass must work without another capture.
+func TestLocalAntflyCheckpointRead(t *testing.T) {
+	endpoint := localSourceEndpoint(t)
+	client := &Publisher{Endpoint: endpoint.String(), Token: "local-e2e-token"}
+	table := fmt.Sprintf("checkpoint_%d", time.Now().UnixNano())
+	ctx := t.Context()
+	_, err := client.call(ctx, "POST", tablePath(table), map[string]any{
+		"num_shards": 1,
+		"indexes":    map[string]any{"personal_text": map[string]any{"type": "full_text", "field": "content.text"}},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := client.call(context.Background(), "DELETE", tablePath(table), nil)
+		require.NoError(t, err)
+	})
+
+	count := 130
+	if raw := os.Getenv("ANTFLY_SOURCES_CHECKPOINT_RECORDS"); raw != "" {
+		count, err = strconv.Atoi(raw)
+		require.NoError(t, err)
+		require.True(t, count >= 65 && count <= 100_000)
+	}
+	docs := make(map[string]Document, count)
+	var items []Item
+	proofs := make(map[string]string, count)
+	rows := make(map[string]any, 256)
+	for i := range count {
+		name := fmt.Sprintf("doc-%04d.txt", i)
+		item := Item{ID: fmt.Sprintf("s3://job/%s/docs/%s", testSourceID, name), Path: name, Filename: name, URL: "s3://docs/" + name, Revision: "1", SourceKind: ProviderS3}
+		items = append(items, item)
+		doc, err := Normalize(testSourceID, item, []byte("proof "+name), Permissions{Readers: []string{"user:owner"}}, time.Now())
+		require.NoError(t, err)
+		key, err := item.RecordKey(testSourceID, "")
+		require.NoError(t, err)
+		rows[key], err = SourceRow(key, testSourceID, "", doc)
+		require.NoError(t, err)
+		digest, err := projectionDigest(doc)
+		require.NoError(t, err)
+		proofs[key] = fmt.Sprintf("%x", digest)
+		docs[key] = doc
+		if len(rows) == 256 || i == count-1 {
+			require.NoError(t, client.Batch(ctx, table, rows, nil))
+			clear(rows)
+		}
+	}
+	reader := *client
+	if !nativeSourceLite() {
+		reader.Client = &http.Client{Transport: retainedCheckpointTransport{}, Timeout: time.Minute}
+	}
+	// Leave an unrelated sorted query holding the only retained slot.
+	// Sync itself must never need that slot, even for inventory cleanup.
+	ids := make([]string, 0, count)
+	for id := range proofs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	probe, err := reader.Query(ctx, table, []byte(`{"limit":1,"order_by":[{"field":"_id","desc":false}]}`))
+	require.NoError(t, err)
+	_, view, err := decodeSyncPage(probe)
+	require.NoError(t, err)
+	if nativeSourceLite() {
+		require.True(t, view.LiveRead && view.Snapshot == "")
+	} else {
+		require.True(t, !view.LiveRead && view.Snapshot != "")
+	}
+	stale := RecordPrefix(testSourceID) + "legacy"
+	require.NoError(t, client.Batch(ctx, table, map[string]any{stale: map[string]any{"stale": true}}, nil))
+	for pass := range 2 {
+		// Force new table revisions, as when a different source publishes.
+		require.NoError(t, client.Batch(ctx, table, map[string]any{"other": map[string]any{"version": pass}}, nil))
+		// A refresh can make many independent prior-text and preflight
+		// requests before it verifies an entire checkpoint in one pass.
+		independent := &proofReadClient{SyncClient: client}
+		w, err := NewSyncWriterWithIdentity(independent, table, testSourceID, "", items, true)
+		require.NoError(t, err)
+		for pos := 0; pos < count; pos += 64 {
+			batch := ids[pos:min(count, pos+64)]
+			proof := map[string]string{}
+			page := map[string]Document{}
+			for _, id := range batch {
+				proof[id] = proofs[id]
+				page[id] = docs[id]
+			}
+			text, err := w.ReadPublicationText(ctx, proof)
+			require.NoError(t, err)
+			require.Len(t, text, len(batch))
+			result, err := w.Upsert(ctx, page)
+			require.NoError(t, err)
+			require.Equal(t, len(batch), result.Skipped)
+		}
+		require.Zero(t, independent.ordered)
+		require.Len(t, independent.snapshots, 2*((count+63)/64))
+		reads := &proofReadClient{SyncClient: client}
+		resumed, err := NewSyncWriterWithIdentity(reads, table, testSourceID, "", items, true)
+		require.NoError(t, err)
+		ok, err := resumed.RestorePublicationProofs(ctx, proofs)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Len(t, resumed.verified, count)
+		require.Len(t, reads.snapshots, (count+63)/64)
+		require.Zero(t, reads.ordered)
+		for _, snapshot := range reads.snapshots {
+			require.True(t, snapshot == "", "independent ID queries must not require a cursor")
+		}
+		// The second pass is a no-op, including on Lite.
+		done, err := resumed.Finish(ctx)
+		require.NoError(t, err)
+		require.Equal(t, count, done.Skipped)
+		require.Equal(t, 1-pass, done.Deleted)
+		require.Zero(t, reads.ordered)
+	}
+}
+
+// Opt in with a dedicated loopback Antfly, never a shared or Cloud instance.
+// The destination, CLI, query snapshots and merges are real; only upstream S3
+// and acknowledgement loss are local fixtures. Run with -timeout 20m.
+func TestLocalAntflySourcePipeline(t *testing.T) {
+	target := localSourceEndpoint(t)
+	var err error
 	count := 475
 	if value := os.Getenv("ANTFLY_SOURCES_E2E_RECORDS"); value != "" {
 		count, err = strconv.Atoi(value)
@@ -130,18 +262,8 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	t.Logf("real native source pipeline: %d records, table %s", count, table)
 	run(t, true)
 	initial := proxy.counts()
-	require.Equal(t, count+1, initial.content)
-	proof, err := publisher.Query(ctx, table, []byte(`{"limit":1,"order_by":[{"field":"_id","desc":false}]}`))
-	require.NoError(t, err)
-	_, freshness, err := decodeSyncPage(proof)
-	require.NoError(t, err)
-	// Live indexes cannot prove absence, even on an unchanged inventory.
-	// A full sync with live reads reconciles each source against primary storage.
-	cleanupPerRun := 0
-	if freshness.LiveRead {
-		cleanupPerRun = len(profile.Sources)
-	}
-	require.Equal(t, cleanupPerRun, initial.cleanup)
+	require.Equal(t, (count+projectedPageBatchCount-1)/projectedPageBatchCount+1, initial.content)
+	require.Zero(t, initial.cleanup)
 	require.Equal(t, 1, initial.queryDrops)
 	raw, err := os.ReadFile(catalog)
 	require.NoError(t, err)
@@ -157,8 +279,8 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	run(t, true)
 	unchanged := proxy.counts()
 	require.Equal(t, initial.content, unchanged.content)
-	require.Equal(t, initial.cleanup+cleanupPerRun, unchanged.cleanup)
-	t.Logf("unchanged synchronization issued no content merges and %d required primary reconciliations", cleanupPerRun)
+	require.Equal(t, initial.cleanup, unchanged.cleanup)
+	t.Log("unchanged synchronization performed no mutations")
 	if grep := os.Getenv("GREPAF_TEST_BINARY"); grep != "" {
 		for _, selector := range [][]string{{"--catalog", catalog}, {"--url", profile.Endpoint}} {
 			args := append(append([]string{}, selector...), "--source", alias, "native_e2e_budget")
@@ -184,7 +306,7 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	run(t, true)
 	recovered := proxy.counts()
 	require.Equal(t, failedContent.content, recovered.content)
-	require.Equal(t, failedContent.cleanup+cleanupPerRun, recovered.cleanup)
+	require.Equal(t, failedContent.cleanup, recovered.cleanup)
 	t.Log("committed content with lost acknowledgement recovered without a replay")
 	removedKey, err := RecordKey(sourceID, localPublishedItem(t, root, sourceID, fmt.Sprintf("docs/event-%04d.txt", count-1)).ID)
 	require.NoError(t, err)
@@ -198,7 +320,7 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	run(t, true)
 	cleaned := proxy.counts()
 	require.Equal(t, failedCleanup.content, cleaned.content)
-	require.Equal(t, failedCleanup.cleanup+cleanupPerRun, cleaned.cleanup)
+	require.Equal(t, failedCleanup.cleanup, cleaned.cleanup)
 	_, err = publisher.call(ctx, "GET", tablePath(table)+"/documents/"+url.PathEscape(removedKey), nil)
 	var absent *PublishHTTPError
 	require.ErrorAs(t, err, &absent)
@@ -246,12 +368,18 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	beforeMixed := proxy.counts()
 	writer, err := NewSyncWriter(publisher, table, sourceID, providers, false)
 	require.NoError(t, err)
-	result, err := writer.Upsert(ctx, docs)
+	writer.TrackPublicationProofs()
+	result, err := writer.Write(ctx, docs, WriteOptions{PendingFor: otherID})
 	require.NoError(t, err)
 	require.Equal(t, 1, result.Upserted)
 	require.Equal(t, 2, result.Skipped)
 	_, err = writer.Finish(ctx)
 	require.NoError(t, err)
+	restored, err := NewSyncWriter(publisher, table, sourceID, providers, false)
+	require.NoError(t, err)
+	matched, err := restored.RestoreAdditivePublicationProofs(ctx, writer.PublicationProofs())
+	require.NoError(t, err)
+	require.True(t, matched, "actual stored visibility labels must survive recovery")
 	afterMixed := proxy.counts()
 	require.Equal(t, beforeMixed.content+1, afterMixed.content)
 	require.Equal(t, beforeMixed.cleanup, afterMixed.cleanup)
@@ -462,10 +590,10 @@ func (p *localAntflyFaultProxy) ServeHTTP(w http.ResponseWriter, r *http.Request
 			cleanup = request.ScopedMerge.DeleteMissing
 			if cleanup {
 				p.stats.cleanup++
-			} else {
+			} else if len(request.ScopedMerge.Records) > 0 {
 				p.stats.content++
 			}
-			drop = p.dropSource != "" && request.ScopedMerge.KeyRange == recordRange(p.dropSource) && cleanup == p.dropCleanup
+			drop = (len(request.ScopedMerge.Records) > 0 || cleanup) && p.dropSource != "" && request.ScopedMerge.KeyRange == recordRange(p.dropSource) && cleanup == p.dropCleanup
 		}
 	}
 	p.mu.Unlock()

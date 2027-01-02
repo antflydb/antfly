@@ -24,7 +24,7 @@ import sys
 import subprocess
 
 from collect_vector_inventory import ReplicaIndexes
-from recovery import metadata_auth
+from recovery import metadata_auth, retained_return, return_lineage
 from recovery import replica_envelopes
 from recovery.evidence import validate_data_root, unique_fields
 from recovery.quepaxa import DataLineage, Shard, data_directories
@@ -48,6 +48,8 @@ def collect(
     retained_checkpoints=(),
     replica_envelopes_pin=None,
     auth_roots=(),
+    retained_only=False,
+    approved_returns=(),
 ):
     """Use either a shared placement or an exhaustive per-disk placement list."""
     shards = tuple(shards)
@@ -57,9 +59,25 @@ def collect(
     if bool(shards) == bool(placements):
         raise ValueError("choose either shared or per-disk QuePaxa placements")
     voters, retained = tuple(voters), tuple(retained)
+    if retained_only != bool(approved_returns):
+        raise ValueError("--retained-only and --approved-return must be used together")
+    if retained_only and (voters or members or not replica_envelopes_pin):
+        raise ValueError(
+            "retained-only donors require --replica-envelopes and no live voters"
+        )
     disks = {Path(entry[1]).absolute() for entry in (*voters, *retained)}
     if placements and placements.keys() != disks:
         raise ValueError("expected placements for exactly the declared disks")
+    plans = retained_return.approvals(
+        approved_returns,
+        incarnation,
+        retired_members,
+        disk_shards=(
+            (int(node), shard)
+            for node, root, *_ in retained
+            for shard in placements.get(Path(root).absolute(), ())
+        ),
+    )
     # Historical copies can precede a membership change. Live replicas of
     # one group must agree on both the application and the active epoch.
     lineage = DataLineage()
@@ -76,7 +94,9 @@ def collect(
             raise ValueError("history references an undeclared disk")
         archives.setdefault(root, []).append((application, profile, pin))
 
-    def targets(node, scope, root, root_id, wal, data, primary):
+    repairs = {p["source_group"]: p for p in plans.values() if p["source_epoch"] == 2}
+
+    def targets(node, scope, root, root_id, wal, data, primary, *, generations=None):
         profiles = {"wal": wal, "data": data, "primary": primary}
         pins = archives.get(root, ())
         history = list(history_targets(node, scope, pins))
@@ -89,16 +109,36 @@ def collect(
                 ready["predecessor_epoch"],
                 sealed=True,
             )
-        # A drained voter replaces its original WAL with a sealed archive.
-        # An outage leaves that WAL intact. Require exact owner agreement
-        # and account for every envelope in either case.
+        assigned = shards or placements[root]
+        originals = ()
+        retained_originals = set()
+        if repairs:
+            return_lineage.require_settled_wals(generations)
+            if placements:
+                assigned, originals = return_lineage.paired_placements(
+                    node, scope, assigned, repairs
+                )
+                retained_originals = {
+                    shard.wal_owner(node, scope)
+                    for shard in assigned
+                    if shard.epoch == 1 and shard.group in repairs
+                }
+        # A drained voter's archive normally replaces its old WAL. Before
+        # the rename both can be intact. Each needs its own registered key.
         sealed = {target.predecessor_owner for _, target, _ in history}
-        for target in data_directories(
-            node, scope, root_id, shards or placements[root]
-        ):
-            if target.role == "wal" and target.owner in sealed:
+        for target in data_directories(node, scope, root_id, assigned):
+            if (
+                target.role == "wal"
+                and target.owner in sealed
+                and (
+                    target.owner not in retained_originals
+                    or root / target.path not in generations
+                )
+            ):
                 continue
             yield target.path, target, profiles[target.role]
+        for original in originals:
+            yield original.path, original, wal
         yield from history
 
     return collect_replicas(
@@ -115,13 +155,28 @@ def collect(
         retired_members=retired_members,
         replica_envelopes_pin=replica_envelopes_pin,
         auth_roots=auth_roots,
+        retained_returns=plans or None,
     )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--incarnation", required=True)
-    parser.add_argument("--members", type=int, nargs="+", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--members", type=int, nargs="+", default=[])
+    mode.add_argument(
+        "--retained-only",
+        action="store_true",
+        help="collect registered donors after a protected native return to Raft",
+    )
+    parser.add_argument(
+        "--approved-return",
+        action="append",
+        nargs=3,
+        default=[],
+        metavar=("APPROVALS", "GROUP", "DIGEST"),
+        help="repeat for each protected group in the retained donor roster",
+    )
     parser.add_argument("--retired-members", type=int, nargs="+", default=[])
     parser.add_argument(
         "--history",
@@ -137,6 +192,10 @@ def main():
         action="append",
         default=[],
         metavar=("ROOT", "GROUP", "APPLICATION", "EPOCH"),
+        help=(
+            "declare both epochs for a stopped repaired voter retaining its "
+            "original and successor WALs on the same registered disk"
+        ),
     )
     assignment.add_argument(
         "--shard",
@@ -151,7 +210,6 @@ def main():
             flag,
             action="append",
             nargs=6,
-            required=flag == "--voter",
             default=[],
             metavar=("NODE", "ROOT", "ROOT_ID", "WAL", "DATA", "PRIMARY"),
         )
@@ -159,6 +217,8 @@ def main():
     replica_envelopes.add_arguments(parser)
     metadata_auth.add_arguments(parser)
     args = parser.parse_args()
+    if not args.retained_only and not args.voter:
+        parser.error("expected at least one live --voter")
     try:
         result = collect(
             args.incarnation,
@@ -174,6 +234,8 @@ def main():
                 (path, Shard(*map(int, fields))) for path, *fields in args.disk_shard
             ],
             retired_members=args.retired_members,
+            retained_only=args.retained_only,
+            approved_returns=args.approved_return,
             replica_envelopes_pin=args.replica_envelopes,
             auth_roots=args.auth_root,
             histories=[

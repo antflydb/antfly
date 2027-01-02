@@ -182,6 +182,84 @@ test "decision functions graph evaluation preserves vector hit offset restrictio
     ));
 }
 
+test "api query contract decision options preserve JSON keys, ordering and optional fields" {
+    const std = @import("std");
+    const Options = @import("antfly_local_sources").functions_decisions.EmbeddingOptions;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Options{
+        .{},
+        .{ .task_type = .CLASSIFICATION, .dimensions = 128, .calibration_id = "v1" },
+        .{ .min_similarity = -0.125, .min_margin = 0.0 },
+        .{ .min_similarity = 1.0, .min_margin = 2.0, .calibration_id = "all fields" },
+    }) |opts| {
+        const raw = try std.json.Stringify.valueAlloc(a, opts, .{ .emit_null_optional_fields = false });
+        const reference = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        const expected = try std.json.Stringify.valueAlloc(a, reference, .{});
+        try std.testing.expectEqualStrings(expected, try std.json.Stringify.valueAlloc(a, try opts.wireValue(a), .{}));
+    }
+}
+
+test "api query contract SQL volatile slots validate bounds and retain the frame result" {
+    const std = @import("std");
+    const sql = @import("antfly_local_sources").sql_scalar;
+    const a = std.testing.allocator;
+    for (std.meta.tags(sql.Function)) |id| {
+        if (id.advisoryEffect() != null) try std.testing.expect(id.volatility() == .@"volatile");
+    }
+    const ty: sql.Type = .{ .kind = .boolean, .element_type = .boolean };
+    var program = try sql.Program.fromTypedInstructions(a, &.{
+        .{ .type = ty, .operation = .{ .call = .{ .function = .fips_mode, .args = &.{} } } },
+    }, 0, ty, .{});
+    defer program.deinit();
+    try std.testing.expectError(error.InvalidSqlProgram, program.evaluate(a, &.{}, &.{}, .{ .volatile_values = &.{} }));
+    var slots = [_]?sql.Datum{null};
+    const limits: sql.EvalLimits = .{ .volatile_values = &slots };
+    try std.testing.expect(!(try program.evaluate(a, &.{}, &.{}, limits)).value.bool);
+    try std.testing.expect(!slots[0].?.value.bool);
+    slots[0] = sql.Datum.json(.{ .bool = true });
+    try std.testing.expect((try program.evaluate(a, &.{}, &.{}, limits)).value.bool);
+    try std.testing.expect(!(try program.evaluate(a, &.{}, &.{}, .{})).value.bool);
+}
+
+test "api query contract SQL builtin lookup preserves exact names and catalog rules" {
+    const std = @import("std");
+    const sql = @import("antfly_local_sources").sql_scalar;
+    for (std.meta.tags(sql.Function)) |tag| {
+        try std.testing.expectEqual(tag, sql.exactFunction(@tagName(tag)).?);
+        const sources = @import("antfly_local_sources");
+        try std.testing.expectEqual(sources.sql_advisory_effects.function(@tagName(tag)), tag.advisoryEffect());
+        try std.testing.expectEqual(sources.sql_sequence_effects.function(@tagName(tag)), tag.sequenceEffect());
+        try std.testing.expectEqualDeep(sources.functions_decisions.descriptor(@tagName(tag)), tag.decisionDescriptor());
+    }
+    try std.testing.expect(sql.exactFunction("ABS") == null);
+    try std.testing.expect(sql.exactFunction("char_length") == null);
+    try std.testing.expect(sql.builtinFunction("char_length"));
+    try std.testing.expect(sql.builtinFunction("pg_catalog\x00length"));
+    try std.testing.expect(!sql.builtinFunction("ends_with"));
+}
+
+test "api query contract prefilters preserve escaped controls and ignore values" {
+    const std = @import("std");
+    const query = @import("antfly_local_sources").api_query_contract;
+    const a = std.testing.allocator;
+    try query.testing.expectFieldCoverage();
+    const forbidden = query.testing.bodyHasForbiddenPublicDocIdentityControls;
+    try std.testing.expect(try forbidden(a,
+        \\{"\u005fidentity_read_generation":7}
+    ));
+    try std.testing.expect(try forbidden(a,
+        \\{"source_projection":null}
+    ));
+    try std.testing.expect(!try forbidden(a,
+        \\{"fields":["source_projection","_identity_read_generation"]}
+    ));
+    try std.testing.expectError(error.InvalidQueryRequest, query.parseQueryRequest(a, null, "docs",
+        \\{"lake\u005fread":false}
+    ));
+}
+
 test "api query contract conditional source projection preserves authorization-stage ownership" {
     try @import("antfly_local_sources").api_query_contract.testing.expectConditionalSourceProjection();
 }

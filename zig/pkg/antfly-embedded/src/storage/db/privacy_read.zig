@@ -349,9 +349,7 @@ fn requestedConsumers(db: anytype, a: A, input: @import("types.zig").SearchReque
             const entry = manager.textIndexEntry(query.index_name) orelse return error.IndexNotFound;
             try selected.put(a, entry.config.name, {});
         }
-    } else if (req.full_text != null or
-        (control.isTextQuery(req.query) and (if (composed) !control.isDefaultMatchAll(req.query) else req.dense == null and req.sparse == null)))
-    {
+    } else if (control.readsRankedRootText(req)) {
         if (manager.textIndexEntry(req.index_name)) |entry| try selected.put(a, entry.config.name, {});
     }
     if (control.requestBindsFilterTextIndex(req) or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0) {

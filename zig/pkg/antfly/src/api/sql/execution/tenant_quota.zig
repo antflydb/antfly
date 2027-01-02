@@ -123,6 +123,7 @@ pub const Lease = struct {
             const bytes = try std.json.Stringify.valueAlloc(a, next, .{});
             try active.ensureActive();
             const result = (writer.commitTransactionWithCancellation(a, &.{.{
+                .source_producer = .ordinary,
                 .table_name = name,
                 .writes = &.{.{ .key = self.key, .value = bytes }},
                 .predicates = &.{.{ .key = self.key, .expected_version = version, .expected_content_digest = digest }},

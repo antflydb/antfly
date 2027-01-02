@@ -29,7 +29,8 @@ class GraphLabelMapping:
             label, and relationships are read from the replacing document. Overlays of one label apply
             in definition order, the first on top. An overlay label cannot be named in a statement, and
             each relationship of the overlaid label needs a relationship with the same `index` and
-            `stored_type` whose `source_label` is the overlay. Graphs with overlays are read-only.
+            `stored_type` whose `source_label` is the overlay. Statements write to the top overlay
+            only; deleting a document that a lower layer holds requires `tombstone`.
         tombstone (str | Unset): Property of an overlay document. When it is boolean true the document hides its key
             instead of replacing it. Only valid with `overlay_of`.
     """

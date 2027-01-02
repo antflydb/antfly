@@ -959,10 +959,10 @@ pub fn deserializeCatalog(alloc: Allocator, data: []const u8) ![]ResolverConfig 
         for (out[0..initialized]) |*cfg| cfg.deinit(alloc);
         alloc.free(out);
     }
-    var shared: std.StringHashMapUnmanaged(*SharedProjection) = .empty;
+    var shared: @import("../../../common/string_pointer_map.zig").StringPointerMap(SharedProjection) = .empty;
     defer {
-        var owners = shared.valueIterator();
-        while (owners.next()) |owner| owner.*.release();
+        var owners = shared.iterator();
+        while (owners.next()) |owner| owner.value.release();
         shared.deinit(alloc);
     }
     for (parsed.value, 0..) |input, i| {
@@ -980,11 +980,11 @@ pub fn deserializeCatalog(alloc: Allocator, data: []const u8) ![]ResolverConfig 
                 const owned = try SharedProjection.create(alloc, decoded.value.merges, decoded.value.curation_json);
                 errdefer owned.release();
                 if (!std.mem.eql(u8, reference.string, &owned.digest)) return error.InvalidResolverConfig;
-                slot.value_ptr.* = owned;
+                slot.set(owned);
             }
             if (cfg.merge_state_version > 2) return error.UnsupportedResolverCatalogVersion;
             if (cfg.retired and cfg.inline_managed != true) return error.InvalidResolverConfig;
-            out[i] = try ResolverConfig.cloneWithProjection(alloc, cfg, slot.value_ptr.*);
+            out[i] = try ResolverConfig.cloneWithProjection(alloc, cfg, slot.value());
             initialized += 1;
             continue;
         }

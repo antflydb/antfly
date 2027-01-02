@@ -110,8 +110,10 @@ pub const Provider = struct {
         if (self.failure) |failure| failure.* = .{};
         var decoder: Decoder = .{ .alloc = a, .limit = self.max_response_bytes, .diagnostic = self.failure };
         defer decoder.deinit();
+        const submission = if (self.request_context) |context| context.submission else null;
         var response = self.http.requestToWriter(.POST, protocol.resource ++ "/responses", .{
             .json = body,
+            .delivery_observer = if (submission) |hook| .{ .context = hook.ptr, .before_send = hook.notify } else null,
             .headers = &.{.{ "Authorization", bearer }},
             .follow_redirects = false,
             .cookies_enabled = false,

@@ -1056,10 +1056,19 @@ pub const Parser = struct {
         if (self.atEnd()) return error.UnexpectedEndOfInput;
         if (self.input[self.pos] != ']') {
             while (true) {
-                try list.append(self.allocator, if (nested and (Child == f32 or Child == f64)) try self.shortNumber(Child) else if (nested) try self.readNested(Child) else try self.parseType(Child));
+                const vector = nested and (Child == f32 or Child == f64);
+                const item = if (vector) try self.shortNumber(Child) else if (nested) try self.readNested(Child) else try self.parseType(Child);
+                // Debug doesn't inline the growable list and whitespace helpers.
+                // Keep the common compact vector path in this loop.
+                const compact = vector and builtin.mode == .debug;
+                if (compact and list.items.len < list.capacity) {
+                    const i = list.items.len;
+                    list.items.len += 1;
+                    list.items[i] = item;
+                } else try list.append(self.allocator, item);
                 if (self.pos < self.input.len and self.input[self.pos] == ',') {
                     self.pos += 1;
-                    self.skipWhitespace();
+                    if (!compact or (self.pos < self.input.len and self.input[self.pos] <= ' ')) self.skipWhitespace();
                     continue;
                 }
                 self.skipWhitespace();

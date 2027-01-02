@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const node_mod = @import("node.zig");
 const shape_mod = @import("shape.zig");
 
@@ -511,5 +512,5 @@ test "constant blob interning releases partial allocations on failure" {
             _ = try g.internConstantBytes(g.constantBytes(original.offset, original.len), .u8);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
 }

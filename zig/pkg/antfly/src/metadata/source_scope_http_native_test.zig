@@ -31,7 +31,15 @@ fn mutate(a: A, svc: anytype, scope: control.Scope, sources: []const u8, mutatio
 pub fn verify(a: A, svc: anytype, client: *client_mod.MetadataHttpClient, uri: []const u8) !void {
     const sources = "[{\"type\":\"postgres\",\"postgres_table\":\"users\"}]";
     const context: Context = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 30 * std.time.ns_per_s };
-    try svc.upsertTable(.{ .table_id = 77, .requires_statement_timeline = true, .name = "docs", .replication_sources_json = sources });
+    // This updates an existing table. Wait for the exact proposal before
+    // using the projected definition to authorize the new source.
+    const receipt = try @import("service.zig").proposeCatalogWithContext(svc, context, .{ .upsert_table = .{
+        .table_id = 77,
+        .requires_statement_timeline = true,
+        .name = "docs",
+        .replication_sources_json = sources,
+    } });
+    try svc.waitForTransitionAppliedWithContext(receipt, context);
     const identity = try svc.catalogIdentity();
     const scope: control.Scope = .{ .table_id = 77, .source_id = @splat(71), .source_ordinal = 0, .generation = 1, .definition = try control.definitionDigest(a, sources, 0), .provider = @splat(72), .destination = .native, .destination_binding = @splat(73) };
     const metadata = @import("table_manager.zig");
@@ -39,6 +47,7 @@ pub fn verify(a: A, svc: anytype, client: *client_mod.MetadataHttpClient, uri: [
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const table = (try store.getTable(a, identity.metadata_group_id, scope.table_id)) orelse return error.TableNotFound;
     defer metadata.freeTable(a, table);
+    try std.testing.expectEqualStrings(sources, table.replication_sources_json);
     const MissingBootstrap = struct {
         table: metadata.TableRecord,
 

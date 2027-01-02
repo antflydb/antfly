@@ -1102,8 +1102,9 @@ fn bindRankedPrimary(a: Allocator, table: TableInfo, request: std.json.Value, re
     return evidence.primary;
 }
 
-/// Bind every physical index before attesting. Unsupported shapes leave
-/// the original request unchanged and cannot establish inherited access.
+/// Bind every physical index before attesting. A filtered primary search
+/// can require both indexes even when the predicate proves no audience.
+/// Returning null still requires the general producer admission checks.
 fn bindRankedText(a: Allocator, table: TableInfo, request: std.json.Value, req: *db_types.SearchRequest, collect: ?CollectEnrichments) !?RankedEvidence {
     if (req.recorded_context_audience != null) return null;
     if (req.full_text_queries.len != 1 or req.index_alias_fences.len != 0 or table.table_id == 0) return null;
@@ -1125,13 +1126,15 @@ fn bindRankedText(a: Allocator, table: TableInfo, request: std.json.Value, req: 
     const producer = if (primary_fence == null) try rankedProducer(a, table, catalog, name, field.string, collect orelse return null) orelse return null else null;
     const ranked = primary_fence orelse producer.?.fence;
     if (request.object.get("filter_query")) |predicate| {
-        if (!primaryPredicate(predicate, 0)) return null;
+        const attested = primaryPredicate(predicate, 0);
+        if (!attested and producer != null) return null;
         const primary = table.primary_text_index orelse return null;
         if (req.primary_text_index_name) |bound| if (!std.mem.eql(u8, bound, primary)) return null;
         if (req.index_name) |bound| if (!std.mem.eql(u8, bound, primary)) return null;
         const filter = physicalTextFence(catalog, primary, null) orelse return null;
         req.index_alias_fences = try a.dupe(db_types.IndexAliasFence, &.{ ranked, filter });
         req.primary_text_index_name = primary;
+        if (!attested) return null;
     } else {
         if (req.filter_query_json.len != 0 or req.filter_text != null) return null;
         req.index_alias_fences = try a.dupe(db_types.IndexAliasFence, &.{ranked});
@@ -1840,6 +1843,15 @@ test "ranked primary filters bind the published index and reject indirect inputs
     try std.testing.expectEqual(@as(?u64, 7), try bindRankedPrimary(a, table, shape, &req));
     try std.testing.expectEqualStrings("active", req.primary_text_index_name.?);
     try std.testing.expectEqualDeep(@as([]const db_types.IndexAliasFence, &.{ .{ .name = "titles", .incarnation = 47 }, .{ .name = "active", .incarnation = 19 } }), req.index_alias_fences);
+    // An allowed search with an unproven field still uses the primary
+    // predicate index. It cannot grant access to a downstream consumer.
+    const unproven = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"filter_query":{"term":{"org-id":"one"}}}
+    , .{});
+    var guarded = base;
+    try std.testing.expect(try bindRankedPrimary(a, table, unproven, &guarded) == null);
+    try std.testing.expectEqualStrings("active", guarded.primary_text_index_name.?);
+    try std.testing.expectEqualDeep(req.index_alias_fences, guarded.index_alias_fences);
     for ([_]?[]const u8{ null, "missing", "generated", "titles" }) |index| {
         var altered = table;
         altered.primary_text_index = index;

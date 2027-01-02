@@ -177,6 +177,42 @@ pub fn fromDigests(digests: [sidecars.len + 1][32]u8) [64]u8 {
     return std.fmt.bytesToHex(aggregate.finalResult(), .lower);
 }
 
+/// Hashing the checkpoint costs seconds per process start. The digest is
+/// remembered beside the file under the file's identity and change times, the
+/// same rule the artifact digest cache in `loaded_runtime.zig` applies.
+const WeightsMemo = struct { stamp: [32]u8, digest: [32]u8 };
+const weights_memo_suffix = ".antfly-embedding-sha256-cache";
+
+fn weightsStamp(io: std.Io, path: []const u8) ![32]u8 {
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(std.mem.asBytes(&stat.inode));
+    hash.update(std.mem.asBytes(&stat.size));
+    const mtime: i128 = stat.mtime.toNanoseconds();
+    const ctime: i128 = stat.ctime.toNanoseconds();
+    hash.update(std.mem.asBytes(&mtime));
+    hash.update(std.mem.asBytes(&ctime));
+    return hash.finalResult();
+}
+
+fn readWeightsMemo(a: std.mem.Allocator, io: std.Io, path: []const u8, stamp: [32]u8) ?[32]u8 {
+    const memo_path = std.mem.concat(a, u8, &.{ path, weights_memo_suffix }) catch return null;
+    defer a.free(memo_path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, memo_path, a, .limited(1024)) catch return null;
+    defer a.free(bytes);
+    const memo = std.json.parseFromSlice(WeightsMemo, a, bytes, .{}) catch return null;
+    defer memo.deinit();
+    return if (std.mem.eql(u8, &memo.value.stamp, &stamp)) memo.value.digest else null;
+}
+
+fn writeWeightsMemo(a: std.mem.Allocator, io: std.Io, path: []const u8, stamp: [32]u8, digest: [32]u8) void {
+    const memo_path = std.mem.concat(a, u8, &.{ path, weights_memo_suffix }) catch return;
+    defer a.free(memo_path);
+    const bytes = std.json.Stringify.valueAlloc(a, WeightsMemo{ .stamp = stamp, .digest = digest }, .{}) catch return;
+    defer a.free(bytes);
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = memo_path, .data = bytes }) catch {};
+}
+
 pub fn snapshot(a: std.mem.Allocator, io: std.Io, directory: []const u8, weights: []const u8, control: Control) !Snapshot {
     const before = try signature(a, io, directory, weights);
     var digests: [sidecars.len + 1][32]u8 = undefined;
@@ -184,12 +220,17 @@ pub fn snapshot(a: std.mem.Allocator, io: std.Io, directory: []const u8, weights
         const name = if (i == sidecars.len) "weights" else sidecars[i];
         const path = try receipt.resolveContainedArtifactPath(a, io, directory, if (i == sidecars.len) std.fs.path.basename(weights) else name);
         defer a.free(path);
+        const weights_stamp: ?[32]u8 = if (i == sidecars.len) try weightsStamp(io, path) else null;
+        if (weights_stamp) |stamp| if (readWeightsMemo(a, io, path, stamp)) |digest| {
+            digests[i] = digest;
+            continue;
+        };
         var region = try file.MmapRegion.initLimited(a, path, if (i == sidecars.len) 4 * 1024 * 1024 * 1024 else 64 * 1024 * 1024);
         defer region.deinit();
         region.preserveFileCacheOnDeinit();
         if (std.mem.eql(u8, name, "processor_config.json")) try validateProcessor(a, region.data);
         if (std.mem.eql(u8, name, "tokenizer.json")) try validateTokenizer(a, region.data);
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var hash = @import("../util/sha256.zig").Sha256.init(.{});
         var offset: usize = 0;
         while (offset < region.data.len) {
             try control.check();
@@ -198,6 +239,7 @@ pub fn snapshot(a: std.mem.Allocator, io: std.Io, directory: []const u8, weights
             offset = end;
         }
         digests[i] = hash.finalResult();
+        if (weights_stamp) |stamp| if (std.mem.eql(u8, &stamp, &try weightsStamp(io, path))) writeWeightsMemo(a, io, path, stamp, digests[i]);
     }
     if (!std.mem.eql(u8, &before, &try signature(a, io, directory, weights))) return error.ModelArtifactsChanging;
     return .{ .digest = fromDigests(digests), .signature = before };
@@ -277,6 +319,7 @@ pub fn snapshotCached(a: std.mem.Allocator, io: std.Io, directory: []const u8, w
 }
 
 test "embeddinggemma2 processor changes fail closed" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     try validateProcessor(a, @embedFile("embedding_gemma2_processor.json"));
     const changed = try a.dupe(u8, @embedFile("embedding_gemma2_processor.json"));
@@ -287,6 +330,7 @@ test "embeddinggemma2 processor changes fail closed" {
 }
 
 test "embeddinggemma2 video processor sampling and token budgets fail closed" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var parsed = try std.json.parseFromSlice(std.json.Value, a, @embedFile("embedding_gemma2_processor.json"), .{});
     defer parsed.deinit();
@@ -303,6 +347,7 @@ test "embeddinggemma2 video processor sampling and token budgets fail closed" {
 }
 
 test "embeddinggemma2 precision identities preserve F32 pins and isolate CUDA recipes" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const artifacts = fromDigests(@splat(@splat(7)));
     try std.testing.expectEqual(artifacts, forBackend(artifacts, .native));
     try std.testing.expectEqual(artifacts, forBackend(artifacts, .metal));
@@ -313,6 +358,7 @@ test "embeddinggemma2 precision identities preserve F32 pins and isolate CUDA re
 }
 
 test "embeddinggemma2 CUDA optimized identities isolate automatic dispatch and overrides" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const policy = @import("../ops/cuda/families/embedding_gemma2/policy.zig");
     const artifacts = fromDigests(@splat(@splat(7)));
     const legacy = forCudaPolicy(artifacts, .{});
@@ -326,6 +372,7 @@ test "embeddinggemma2 CUDA optimized identities isolate automatic dispatch and o
 }
 
 test "embeddinggemma2 CUDA optimized identities isolate every arithmetic profile" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Policy = @import("../ops/cuda/families/embedding_gemma2/policy.zig").Policy;
     const profiles = [_]Policy{ .{}, .{ .global_gemm = true }, .{ .extended_flash = true }, .{ .fused_vision = true }, .{ .packed_projections = true }, .{ .graph_replay = true }, .{ .image_batch = true }, .{ .native_vision = true }, .{ .media_batch = true }, .{ .fused_backbone = true }, .{ .tuned_gemm = true }, .{ .spatial_pool = true }, .{ .audio_conv_gemm = true }, .{ .audio_conv_bf16 = true }, .{ .audio_fft = true }, .{ .audio_frontend_fused = true }, .{ .audio_graph = true }, .{ .tuned_gemm = true, .packed_projections = true }, .{ .tuned_gemm = true, .fused_backbone = true, .graph_replay = true } };
     const artifacts = fromDigests(@splat(@splat(7)));
@@ -371,6 +418,7 @@ const RevalidationProbe = struct {
 };
 
 test "embedding identity revalidation shares hashing and permits independent models and waiter cancellation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Probe = RevalidationProbe;
     var validation = SnapshotValidation{ .value = Probe.initial };
     var probe = Probe{};
@@ -400,6 +448,7 @@ test "embedding identity revalidation shares hashing and permits independent mod
 }
 
 test "embedding identity revalidation transfers ownership after cancelled hashing" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Probe = RevalidationProbe;
     var validation = SnapshotValidation{ .value = Probe.initial };
     var probe = Probe{};
@@ -420,6 +469,7 @@ test "embedding identity revalidation transfers ownership after cancelled hashin
 }
 
 test "embeddinggemma2 CUDA portable attention recipe invalidates earlier pinned vector identities" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const artifacts: [64]u8 = @splat('a');
     const previous = "cfba458ec5aabb915c019c759e32cc36ecddf1edc804e8fcdb40b41be39d0f69";
     const current = forCudaPolicy(artifacts, .{});
@@ -429,6 +479,7 @@ test "embeddinggemma2 CUDA portable attention recipe invalidates earlier pinned 
 }
 
 test "CUDA fallback arithmetic has a distinct actual embedding identity" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const artifact: [64]u8 = @splat('a');
     const reduced = forCudaPolicy(artifact, .{});
     const fallback = forCudaPolicy(artifact, .{ .matmul_arithmetic = .full_f32 });
@@ -443,6 +494,7 @@ test "CUDA fallback arithmetic has a distinct actual embedding identity" {
 }
 
 test "CUDA source operator recipe rejects the exact previous vendor reduction identity" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const artifact: [64]u8 = @splat('a');
     const previous = "21d6a986769026db0be60ede2c83005d23c379279f73ee4a73c313fcfb47dbe9";
     // SHA256(v4 recipe + NUL + exact artifact) is kept as historical evidence.
@@ -452,6 +504,7 @@ test "CUDA source operator recipe rejects the exact previous vendor reduction id
 }
 
 test "actual complete audio and optional audio fallback cannot share a persistent identity" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const artifact = @as([64]u8, @splat('a'));
     const complete = forCudaPolicy(artifact, .{});
     const fallback = forCudaPolicy(artifact, .{ .audio_arithmetic = .full_f32 });
@@ -461,6 +514,7 @@ test "actual complete audio and optional audio fallback cannot share a persisten
 }
 
 test "CUDA padded source row geometry invalidates actual prior v5 vector identities" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const artifact: [64]u8 = @splat('a');
     const Policy = @import("../ops/cuda/families/embedding_gemma2/policy.zig").Policy;
     const profiles = [_]Policy{ .{}, .{ .audio_arithmetic = .full_f32 }, .{ .matmul_arithmetic = .full_f32, .audio_arithmetic = .full_f32 } };
@@ -482,6 +536,7 @@ test "CUDA padded source row geometry invalidates actual prior v5 vector identit
 }
 
 test "CUDA persistent identity distinguishes actual padded and missing Lt legacy vision programs" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Policy = @import("../ops/cuda/families/embedding_gemma2/policy.zig").Policy;
     const artifact: [64]u8 = @splat('a');
     // Both real fallbacks lack classic/audio BF16, but only one retains Lt
@@ -501,6 +556,7 @@ test "CUDA persistent identity distinguishes actual padded and missing Lt legacy
 }
 
 test "CUDA automatic policy identity retains the full global attention bit" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Policy = @import("../ops/cuda/families/embedding_gemma2/policy.zig").Policy;
     const artifact: [64]u8 = @splat('a');
     const global_bit = (Policy{ .global_gemm = true }).arithmeticBits();
@@ -512,3 +568,5 @@ test "CUDA automatic policy identity retains the full global attention bit" {
     const explicit_global = forCudaPolicy(artifact, .{ .global_gemm = true });
     try std.testing.expect(!std.mem.eql(u8, &full_f32, &explicit_global));
 }
+
+const built_architectures = @import("../architectures/built.zig");

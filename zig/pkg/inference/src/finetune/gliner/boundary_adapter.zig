@@ -766,6 +766,7 @@ fn testBinding(backbone: model.Backbone) Binding {
 }
 
 test "GLiNER2.5 adapter files preserve digest bytes with bounded copy and hash cancellation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -813,6 +814,7 @@ fn testFill(values: []f32, frequency: f32, scale: f32) void {
 }
 
 test "GLiNER2.5 adapter files roundtrip LoRA DoRA all backbones and merged eval math" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const ml = @import("ml").graph;
     var temp = std.testing.tmpDir(.{});
@@ -931,6 +933,7 @@ fn importAllocationFailures(a: Allocator, config_bytes: []const u8, tensor_bytes
 }
 
 test "GLiNER2.5 adapter files reject unsupported malformed config and clean cancelled staging" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -992,6 +995,7 @@ test "GLiNER2.5 adapter files reject unsupported malformed config and clean canc
 }
 
 test "GLiNER2.5 adapter full merge rejects incomplete canonical model before publication" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fixture = @import("../../architectures/gliner/boundary_parity_test.zig");
     var arena = std.heap.ArenaAllocator.init(a);
@@ -1027,3 +1031,5 @@ test "GLiNER2.5 adapter full merge rejects incomplete canonical model before pub
     try std.testing.expectError(error.IncompleteGlinerBoundaryTensorInventory, materializeMerged(a, std.testing.io, source, &loaded, output, .{}, null));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, output, .{}));
 }
+
+const built_architectures = @import("../../architectures/built.zig");

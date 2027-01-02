@@ -22,7 +22,7 @@ pub const Operation = enum { query, ranked_execution, write, recovery, replay, f
 const names = @typeInfo(Operation).@"enum".field_names;
 const bounds_ms = [_]u64{ 1, 5, 10, 20, 50, 100, 200, 250, 500, 1000, 2500, 5000, 10000, 30000 };
 const seconds = [_][]const u8{ "0.001", "0.005", "0.01", "0.02", "0.05", "0.1", "0.2", "0.25", "0.5", "1", "2.5", "5", "10", "30", "+Inf" };
-const Counter = std.atomic.Value(u64);
+const Counter = @import("antfly_platform").atomic.Value(u64);
 
 const Histogram = struct {
     // Disjoint buckets keep the write path to one atomic bucket increment.

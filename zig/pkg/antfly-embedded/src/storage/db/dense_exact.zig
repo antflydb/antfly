@@ -103,7 +103,7 @@ pub const CandidateDifference = struct {
     ) !CandidateDifference {
         const candidate_storage = try alloc.dupe(u64, include_ids);
         errdefer alloc.free(candidate_storage);
-        stable_sort.sort(u64, candidate_storage, {}, std.sort.asc(u64));
+        stable_sort.ids(u64, candidate_storage);
         const sorted_unique_candidates = candidate_storage[0..uniqueSortedU64(candidate_storage)];
 
         var owned_exclude_storage: ?[]u64 = null;
@@ -113,7 +113,7 @@ pub const CandidateDifference = struct {
         else blk: {
             const storage = try alloc.dupe(u64, exclude_ids);
             owned_exclude_storage = storage;
-            stable_sort.sort(u64, storage, {}, std.sort.asc(u64));
+            stable_sort.ids(u64, storage);
             break :blk storage[0..uniqueSortedU64(storage)];
         };
 

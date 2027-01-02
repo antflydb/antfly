@@ -631,6 +631,7 @@ pub fn extractWordEmbeddings(
 }
 
 test "mlp2 helper builds the [Linear, ReLU, Linear] node sequence" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var g = ml.graph.Graph.init(allocator);
     defer g.deinit();
@@ -649,6 +650,7 @@ test "mlp2 helper builds the [Linear, ReLU, Linear] node sequence" {
 }
 
 test "scoreSpansAgainstLabels emits a single linearNoBias node" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var g = ml.graph.Graph.init(allocator);
     defer g.deinit();
@@ -662,6 +664,7 @@ test "scoreSpansAgainstLabels emits a single linearNoBias node" {
 }
 
 test "gatherLabelEmbeddings emits an embeddingLookup node" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var g = ml.graph.Graph.init(allocator);
     defer g.deinit();
@@ -675,6 +678,7 @@ test "gatherLabelEmbeddings emits an embeddingLookup node" {
 }
 
 test "spanMarkerForward wires gather + concat + relu + mlp2" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var g = ml.graph.Graph.init(allocator);
     defer g.deinit();
@@ -691,6 +695,7 @@ test "spanMarkerForward wires gather + concat + relu + mlp2" {
 }
 
 test "gruStep wires sigmoid + tanh + slice/add/mul into the GRU recurrence" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var g = ml.graph.Graph.init(allocator);
     defer g.deinit();
@@ -706,6 +711,7 @@ test "gruStep wires sigmoid + tanh + slice/add/mul into the GRU recurrence" {
 }
 
 test "extractWordEmbeddings wires scatter_add + scatter_count + divide" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var g = ml.graph.Graph.init(allocator);
     defer g.deinit();
@@ -722,6 +728,7 @@ test "extractWordEmbeddings wires scatter_add + scatter_count + divide" {
 }
 
 test "buildForwardGraphPrecomputed wires the full head end-to-end" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var g = ml.graph.Graph.init(allocator);
     defer g.deinit();
@@ -771,6 +778,7 @@ test "buildForwardGraphPrecomputed wires the full head end-to-end" {
 }
 
 test "miniTransformerLayer wires sdpa + residual + 2 layernorms + ffn" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var g = ml.graph.Graph.init(allocator);
     defer g.deinit();
@@ -786,6 +794,7 @@ test "miniTransformerLayer wires sdpa + residual + 2 layernorms + ffn" {
 }
 
 test "downscaledTransformer projects through D, runs layers, concats skip, projects to H" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var g = ml.graph.Graph.init(allocator);
     defer g.deinit();
@@ -801,6 +810,7 @@ test "downscaledTransformer projects through D, runs layers, concats skip, proje
 }
 
 test "buildForwardGraph skeleton compiles + plumbs placeholders" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var g = ml.graph.Graph.init(allocator);
     defer g.deinit();
@@ -1496,6 +1506,7 @@ fn lookupParameter(graph: *const ml.graph.Graph, name: []const u8) ?ml.graph.Nod
 }
 
 test "prepGlinerInputs derives the right index slices for a tiny case" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
 
     // 1 batch, 5 tokens.  Layout:
@@ -1535,6 +1546,7 @@ test "prepGlinerInputs derives the right index slices for a tiny case" {
 }
 
 test "prepGlinerInputs accepts GLiNER classification and relation markers" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const input_ids = [_]i64{ 52, 11, 51, 12, 53 };
     const words_mask = [_]i64{ 0, 1, 0, 2, 0 };
@@ -1617,6 +1629,7 @@ const BatchRouteProbe = struct {
 };
 
 test "GLiNER graph batch public routes preserve distinct ragged rows and cancellation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var store = BatchRouteProbe.native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
     defer store.deinitOwned();
@@ -1668,6 +1681,7 @@ test "GLiNER graph batch public routes preserve distinct ragged rows and cancell
 }
 
 test "GLiNER graph batch fallback keeps exact sparse spans and per sample session shapes" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var store = BatchRouteProbe.native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
     defer store.deinitOwned();
@@ -1718,6 +1732,7 @@ test "GLiNER graph batch fallback keeps exact sparse spans and per sample sessio
 }
 
 test "GLiNER graph batch rejects incompatible preparation geometry and required compilation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var store = BatchRouteProbe.native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
     defer store.deinitOwned();
@@ -1745,3 +1760,5 @@ test "GLiNER graph batch rejects incompatible preparation geometry and required 
     try std.testing.expectError(error.UnexpectedInputShape, runHeadGraph(&cb, a, config, hidden, ids[0..7], &words, &spans, 2, 4));
     try std.testing.expectError(error.UnexpectedInputShape, runFullGraph(&cb, a, encoder_config, config, &ids, mask[0..7], &words, &spans, 2, 4, .partitioned));
 }
+
+const built_architectures = @import("built.zig");

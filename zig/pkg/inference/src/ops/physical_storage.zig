@@ -16,6 +16,7 @@
 //! Shared ownership for physical allocations and tensor views. The execution
 //! plan owns one reference; outstanding values pin storage across plan eviction.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ops = @import("ops.zig");
 const admission = @import("../execution/storage_admission.zig");
 const accounting = @import("../execution/storage_accounting.zig");
@@ -511,7 +512,7 @@ test "physical storage and view metadata release on every allocation failure" {
             defer cb.free(view);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "assigned normalization and softmax match allocating kernels on stable storage" {
@@ -717,7 +718,7 @@ test "captured physical addresses deduplicate and survive executable plan evicti
             captured.deinit(a);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "row snapshots keep their own values after source storage changes" {
@@ -781,7 +782,7 @@ test "physical storage accounting survives program eviction and capture pins at 
             try std.testing.expectEqual(@as(u64, 0), retired.activation.requested_live_bytes);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "physical CUDA storage accounting measures its actual backing span" {

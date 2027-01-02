@@ -463,11 +463,7 @@ fn hashJsonCanonical(
             defer keys.deinit(alloc);
             var it = object.iterator();
             while (it.next()) |entry| try keys.append(alloc, entry.key_ptr.*);
-            stable_sort.sort([]const u8, keys.items, {}, struct {
-                fn lessThan(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.order(u8, left, right) == .lt;
-                }
-            }.lessThan);
+            stable_sort.strings(keys.items);
             for (keys.items) |key| {
                 hasher.update("k:");
                 try hashFmt(hasher, "{d}:", .{key.len});

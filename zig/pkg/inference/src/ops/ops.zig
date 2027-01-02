@@ -22,6 +22,7 @@
 // Inspired by llama.cpp's GGML: models build computation, backends execute.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const InferenceExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
 const runtime = @import("../runtime/root.zig");
 const backend_contracts = @import("../graph/backend_contracts.zig");
@@ -37,6 +38,11 @@ const ml = @import("ml");
 /// freed via the ComputeBackend that created them.
 pub const CT = backend_contracts.CT;
 pub const GatedDeltaParams = ml.graph.node.GatedDeltaAttrs;
+/// Zero-state Gated DeltaNet over `geometry.rows` packed tokens: the causal
+/// convolution, the recurrence and the gated RMS norm (`z * sigmoid(z)`).
+/// Returns the normalized core `[rows, value_heads * value_dim]`, or with
+/// `projection` the layer output `residual + core * projection^T`
+/// (`[rows, hidden]`).
 pub const DepthwiseGatedDeltaRequest = struct {
     mixed: CT,
     z: CT,
@@ -49,10 +55,129 @@ pub const DepthwiseGatedDeltaRequest = struct {
     geometry: GatedDeltaParams,
     kernel: u32,
     eps: f32,
+    /// Independent sequences packed back to back as (start, length) pairs
+    /// covering `geometry.rows`: each starts from a zero history and its
+    /// convolution taps stop at its first token. Empty: one sequence.
+    segments: []const u32 = &.{},
+    /// Output projection `[hidden, value_heads * value_dim]` and the
+    /// residual `[rows, hidden]` it is added to; both or neither.
+    projection: ?CT = null,
+    residual: ?CT = null,
+    hidden: usize = 0,
+    /// The caller grants `mixed`'s storage to the backend once the
+    /// convolution has read it (it has no other reader).
+    consume_mixed: bool = false,
+
+    /// Sequence `i`'s (start, length).
+    pub fn segment(self: *const DepthwiseGatedDeltaRequest, i: usize) [2]usize {
+        if (self.segments.len == 0) return .{ 0, self.geometry.rows };
+        return .{ self.segments[2 * i], self.segments[2 * i + 1] };
+    }
+
+    pub fn segmentCount(self: *const DepthwiseGatedDeltaRequest) usize {
+        return if (self.segments.len == 0) 1 else self.segments.len / 2;
+    }
+
+    /// The segments tile `[0, rows)` in order, none empty, and the
+    /// projection and residual come together.
+    pub fn validate(self: *const DepthwiseGatedDeltaRequest) !void {
+        if (self.segments.len % 2 != 0 or (self.projection == null) != (self.residual == null) or
+            (self.projection != null and self.hidden == 0)) return error.InvalidTensorShape;
+        var next: usize = 0;
+        for (0..self.segmentCount()) |i| {
+            const start, const len = self.segment(i);
+            if (start != next or len == 0) return error.InvalidTensorShape;
+            next = start + len;
+        }
+        if (next != self.geometry.rows) return error.InvalidTensorShape;
+    }
+};
+
+/// Per-head RMS norm (`(weight + offset)` scale over `head_dim`) and
+/// partial M-RoPE (`sections`, axis-major `positions` `[3, rows]`) of the
+/// first `head_dim` values of every `stride`-wide head of `input`
+/// (`[rows, heads * stride]`): `stride == 2 * head_dim` reads the query half
+/// of a projection that interleaves query and gate per head. Returns
+/// `[rows, heads * head_dim]`.
+pub const HeadNormMropeRequest = struct {
+    input: CT,
+    norm_weight: CT,
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+    stride: usize,
+    positions: []const u32,
+    sections: [3]u32,
+    theta: f32,
+    eps: f32,
+    offset: f32,
+};
+
+/// `residual + (input * sigmoid(gate)) * weight^T` for gated attention:
+/// `gate` is the second `head_dim` half of each head of `gates`
+/// (`[rows, heads * 2 * head_dim]`, the query projection that interleaves
+/// query and gate per head), `input` is `[rows, heads * head_dim]` and
+/// `weight` `[hidden, heads * head_dim]`.
+pub const InterleavedGateProjectionRequest = struct {
+    input: CT,
+    gates: CT,
+    weight: CT,
+    residual: CT,
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+    hidden: usize,
+};
+
+/// Results of `linearNoBiasQuad`, in weight order.
+pub const LinearNoBiasQuadResult = struct {
+    first: CT,
+    second: CT,
+    third: CT,
+    fourth: CT,
+};
+/// One Gated DeltaNet step over `rows` new tokens (Qwen 3.5's linear
+/// attention) with its causal-conv history (`conv_state`,
+/// `[conv_dim, kernel]`, the last `kernel` inputs per channel) and recurrent
+/// state (`recurrent_state`, `[value_heads, key_head_dim, value_head_dim]`)
+/// carried in tensors and updated in place. Zero-filled states are a fresh
+/// sequence. Returns the gated-normalized core output `[rows, value_dim]`.
+/// One Gated DeltaNet step over `rows` tokens. The state before the step
+/// is read from `conv_in`/`recurrent_in` and the state after it written to
+/// `conv_out`/`recurrent_out`: with distinct operands the inputs survive, so
+/// running the same step again gives the same result.
+pub const GatedDeltaStepRequest = struct {
+    mixed: CT,
+    z: CT,
+    beta: CT,
+    a: CT,
+    conv_weight: CT,
+    a_log: CT,
+    dt_bias: CT,
+    norm_weight: CT,
+    conv_in: CT,
+    conv_out: CT,
+    recurrent_in: CT,
+    recurrent_out: CT,
+    rows: usize,
+    key_heads: usize,
+    value_heads: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+    kernel: usize,
+    eps: f32,
+    /// Which key head value head `h` reads: `h / (value_heads / key_heads)`
+    /// (Qwen 3.5) or `h % key_heads` (Qwen4).
+    head_map: HeadMap = .grouped,
+    /// The output gate on the normalized core: `z * sigmoid(z)` (Qwen 3.5)
+    /// or `sigmoid(z)` (Qwen4).
+    gate: Gate = .silu,
+
+    pub const HeadMap = enum { grouped, tiled };
+    pub const Gate = enum { silu, sigmoid };
 };
 pub const kernel_descriptor = @import("kernel_descriptor.zig");
 pub const physical_storage = @import("physical_storage.zig");
-pub const DecoderWorkspace = @import("kernel_backend.zig").DecoderWorkspace;
 pub const KernelBackend = @import("kernel_backend.zig").VTable;
 
 /// Result of an optional backend lookup for immutable scalar model metadata.
@@ -96,6 +221,85 @@ pub const UnaryConsumeOp = enum {
 
 pub const BackendKind = backend_contracts.BackendKind;
 
+/// What a backend prefers, for model code that would otherwise branch on
+/// `BackendKind`. A backend answers `backendTraits`; one that does not gets
+/// its kind's defaults (`forKind`).
+pub const BackendTraits = struct {
+    /// Host tensors read by several device operators are worth uploading
+    /// once (`ensureDeviceResident`) instead of per operator.
+    prefers_resident_inputs: bool = false,
+    /// Command frames batch submission (`decoderRuntimeBeginFrame`), so
+    /// encoders may open one per group of layers.
+    command_frames: bool = false,
+    /// Commands keep their buffers until their frame is submitted, so long
+    /// loops should submit as they go to bound memory.
+    frames_hold_buffers: bool = false,
+    /// Relative attention runs as batched dot products with an online
+    /// softmax over key tiles rather than one dense bias plus attention.
+    batched_relative_attention: bool = false,
+    /// Per-input caches keep room for at least `warm_frames` rows...
+    cache_warm_rows: bool = false,
+    /// ...rounded up to this many rows, so nearby lengths share a cache.
+    cache_row_alignment: u32 = 1,
+    /// A plan frame is a device recording (a CUDA graph), which cannot hold
+    /// an operator's host copy: host values go up as uploads before it.
+    frames_are_recordings: bool = false,
+    /// One sequence decodes faster as planned steps over its paged KV than
+    /// through the backend's own decode loop.
+    /// Paged attention takes visible spans with each call
+    /// (`AttentionContext.visible_spans`).
+    attention_visible_spans: bool = false,
+    /// `cacheAppendAttentionSpans` applies visible spans over paged KV views.
+    cache_attention_visible_spans: bool = false,
+    planned_decode: bool = false,
+    /// Prompt chunks and media prompts run as planned forwards over the
+    /// sequence's paged KV views (`plannedPrefillChunk`): the backend's
+    /// `kvCacheWrite`, `cacheAppendAttention` (and its visible spans where
+    /// `cache_attention_visible_spans`) and `cacheAttention` take paged views
+    /// of several rows.
+    planned_prefill: bool = false,
+    /// Qwen 3.5 prompt chunks also run planned (`plannedPrefillChunk` with
+    /// the recurrent slot pair). Needs `planned_prefill`. On where measured
+    /// no slower than eager chunks: Metal (LightOnOCR-3 0.8B and 4B pages
+    /// and 3k-token text, same text, 0 to 3% faster) and CUDA (LightOnOCR-3
+    /// 0.8B and 4B pages up to 16,398 rows, same text; the 4B full-size page
+    /// 107.4 against 112.5 s to its first token, GB10) and native
+    /// (LightOnOCR-3 0.8B text, same ids, 460 against 458 ms short and 1,292
+    /// against 1,301 ms at 1k tokens, M4 Max CPU; plan-execution.md, "Native
+    /// CPU kernels, round 8"). Native takes them with no process switch.
+    planned_recurrent_prefill: bool = false,
+    /// A planned decode reserves paged KV ahead of the live length, to the
+    /// next multiple of this many tokens: device KV then grows once per
+    /// multiple instead of once per page, and a step's recording
+    /// (`frames_are_recordings`) stays valid in between. On Metal a step
+    /// hands its successor to the device only when the successor's row is
+    /// reserved; without it the pipeline drained once per page (Gemma 4 E2B
+    /// 135.3 -> 139.0 tok/s at 4k, same tokens). 0 reserves nothing.
+    planned_step_reserve_tokens: usize = 0,
+    /// Unmasked F32 attention over more than 256 rows has a query-tile
+    /// schedule (`scaledDotProductAttentionEmbeddingGemma2Vision`) faster
+    /// than the dense one's row per threadgroup.
+    tiled_unmasked_attention: bool = false,
+    /// A 1x1 convolution is faster as a linear over channel-last rows than
+    /// through `conv2d`.
+    pointwise_conv_as_linear: bool = false,
+    /// The most rows one dense projection serves; a longer input projects
+    /// in chunks of this many rows. 0 is unbounded. Metal's resident
+    /// projections are qualified to 16,384 rows.
+    projection_row_limit: usize = 0,
+
+    pub fn forKind(backend_kind: BackendKind) BackendTraits {
+        return switch (backend_kind) {
+            .native => .{ .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true },
+            .metal => .{ .prefers_resident_inputs = true, .cache_attention_visible_spans = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
+            .cuda => .{ .attention_visible_spans = true, .cache_attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256 },
+            .wasm => .{ .command_frames = true, .cache_warm_rows = true },
+            .webgpu => .{ .command_frames = true },
+            else => .{},
+        };
+    }
+};
+
 /// Attention in which query `i` may see key `k` only when `k` lies in one of
 /// its three half-open ranges `ranges[i*6 .. i*6+6]` (`start, end` pairs;
 /// empty when equal) and, unless `window == maxInt(u32)`, the logical
@@ -111,14 +315,6 @@ pub const SegmentAttention = struct {
     keys: usize,
     num_heads: usize,
     head_dim: usize,
-    /// Optional row-segment hint: `[start, len]` pairs that tile the
-    /// queries (== keys) in order, each query attending within its own row
-    /// at row-local positions. `ranges`/positions must describe the same
-    /// visibility; backends without a row path ignore it.
-    row_spans: ?[]const u32 = null,
-    /// Opt in to the F16-staged row flash kernel for `row_spans` (F32
-    /// accumulation). Off by default: only GLiDE requests it.
-    f16_row_flash: bool = false,
 };
 /// Grouped K/V rows retain their original head count. Optional compact-head
 /// contract: a declined request uses the caller's existing expanded-head path.
@@ -135,6 +331,10 @@ pub const SegmentAttentionGrouped = struct {
     /// serving uses automatic; Native ignores the Metal strategy preference.
     metal_strategy: enum { automatic, gemm, flash } = .automatic,
     metal_query_tile: ?usize = null,
+    /// The Metal GEMM route's workspace bound, in place of the 256 MiB that
+    /// `workspace_limit_bytes` is held to there. Past it Metal takes the
+    /// flash route, about twice as slow on long bidirectional rows.
+    metal_workspace_limit_bytes: ?usize = null,
     /// Qualification override for fused global attention (1, 8, 32 or 64 keys).
     metal_key_block: ?usize = null,
     control: ?@import("../execution_control.zig").InferenceExecutionControl = null,
@@ -174,6 +374,48 @@ pub const SourceProjectionEpilogue = struct {
     bounds: SourceClampBounds = .{},
     silu: bool = false,
 };
+/// One source-layout projection with BF16 operands and BF16 publication
+/// (`Bf16SourceOperation.linear`, `ComputeBackend.tryBf16SourceLinear`).
+pub const Bf16SourceLinear = struct {
+    input: CT,
+    /// Optional exact F32 destination, borrowed and returned unchanged.
+    /// No result allocation or ownership transfer occurs in this case;
+    /// success, failure and optional decline never retire the destination.
+    output: ?CT = null,
+    weight: CT,
+    bias: ?CT = null,
+    bias_addition: SourceBiasAddition = .lt_epilogue,
+    input_bounds: SourceClampBounds = .{},
+    epilogue: SourceProjectionEpilogue = .{},
+    rows: usize,
+    /// Full source-operator M. Null retains rows exactly. Every physical
+    /// input row must already exist; all physical output rows remain owned.
+    source_rows: ?usize = null,
+    /// Preserve each logical matrix's GEMM geometry in a shared bank.
+    segments: []const usize = &.{},
+    /// A contiguous BF16 weight matrix per entry. Zero rows skip that
+    /// matrix. Each nonempty entry retains its individual GEMM geometry.
+    weight_bank_rows: []const usize = &.{},
+    /// Permit the ordinary backend scratch pool to retain the temporary
+    /// packed operands and vendor workspace between eager submissions.
+    cache_workspace: bool = false,
+    width: usize,
+    columns: usize,
+    /// Largest packed projection geometry expected in a shared scratch
+    /// scope with the same row count. Individual workspace stays exact.
+    reuse_projection: ?struct { width: usize, columns: usize } = null,
+    reference_input_layout: SourceMatrixLayout = .row_major,
+    reference_weight_layout: SourceMatrixLayout = .row_major,
+};
+
+/// Softmax over each row of a `[rows, width]` F32 matrix whose rows are too
+/// wide for one ordinary row reduction (a vocabulary). The backend keeps its
+/// own wide-row schedule; null declines and the caller keeps `primSoftmax`.
+pub const WideRowSoftmaxRequest = struct {
+    input: CT,
+    width: usize,
+};
+
 pub const Bf16SourceOperation = union(enum) {
     /// Dense head-major batches with BF16 operands and BF16 publication.
     batched_matmul: struct { lhs: CT, rhs: CT, transpose_rhs: bool },
@@ -186,37 +428,7 @@ pub const Bf16SourceOperation = union(enum) {
     },
     sinusoidal: struct { frequencies: CT, positions: usize, components: usize, reverse: bool = false, frequency_storage: SourceScalarStorage = .full_f32 },
     softplus: struct { input: CT },
-    linear: struct {
-        input: CT,
-        /// Optional exact F32 destination, borrowed and returned unchanged.
-        /// No result allocation or ownership transfer occurs in this case;
-        /// success, failure and optional decline never retire the destination.
-        output: ?CT = null,
-        weight: CT,
-        bias: ?CT = null,
-        bias_addition: SourceBiasAddition = .lt_epilogue,
-        input_bounds: SourceClampBounds = .{},
-        epilogue: SourceProjectionEpilogue = .{},
-        rows: usize,
-        /// Full source-operator M. Null retains rows exactly. Every physical
-        /// input row must already exist; all physical output rows remain owned.
-        source_rows: ?usize = null,
-        /// Preserve each logical matrix's GEMM geometry in a shared bank.
-        segments: []const usize = &.{},
-        /// A contiguous BF16 weight matrix per entry. Zero rows skip that
-        /// matrix. Each nonempty entry retains its individual GEMM geometry.
-        weight_bank_rows: []const usize = &.{},
-        /// Permit the ordinary backend scratch pool to retain the temporary
-        /// packed operands and vendor workspace between eager submissions.
-        cache_workspace: bool = false,
-        width: usize,
-        columns: usize,
-        /// Largest packed projection geometry expected in a shared scratch
-        /// scope with the same row count. Individual workspace stays exact.
-        reuse_projection: ?struct { width: usize, columns: usize } = null,
-        reference_input_layout: SourceMatrixLayout = .row_major,
-        reference_weight_layout: SourceMatrixLayout = .row_major,
-    },
+    linear: Bf16SourceLinear,
     rms_norm: struct {
         input: CT,
         weight: ?CT,
@@ -259,29 +471,6 @@ pub const LinearNoBiasPairResult = struct {
     second: CT,
 };
 
-/// Offline BF16 DeBERTa projection strip. The backend may emit BF16 only
-/// when its paired attention operator supports the complete request geometry.
-/// Identifies a canonical normalized relative table derived solely from the
-/// immutable checkpoint and this layout/configuration. Never use for text QKV.
-pub const DebertaBf16RelativePolicy = struct {
-    layout: enum { unique_padded_v1, boundary_padded_v1 },
-    normalization_eps: f32,
-    position_buckets: u32,
-    max_position: u32,
-};
-pub const DebertaBf16ProjectionsRequest = struct {
-    input: CT,
-    relative_policy: ?DebertaBf16RelativePolicy = null,
-    weights: [3]CT,
-    biases: [3]CT,
-    count: usize,
-    rows: usize,
-    hidden: usize,
-    batch: usize,
-    sequence: usize,
-};
-pub const DebertaBf16ProjectionsResult = [3]?CT;
-
 pub const LinearPairResult = struct {
     first: CT,
     second: CT,
@@ -291,6 +480,26 @@ pub const LinearTripleResult = struct {
     first: CT,
     second: CT,
     third: CT,
+};
+
+/// One token's attention inputs after their head norms: Q and K each
+/// `rope(rms_norm_heads(x, weight, eps))` (Q then times `q_scale`), V a bare
+/// per-head RMS norm. The three results are new tensors.
+pub const QkvHeadsNormRopeRequest = struct {
+    q: CT,
+    k: CT,
+    v: CT,
+    q_weight: CT,
+    k_weight: CT,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    eps: f32,
+    theta: f32,
+    freq_scale: f32,
+    position_offset: usize,
+    q_scale: f32,
 };
 
 pub const LinearNoBiasTripleResult = struct {
@@ -325,6 +534,7 @@ pub const WhisperLogitsParams = extern struct {
     token_slot: u32 = 0,
     /// Which of the two statistics slots receives this step's output.
     stats_slot: u32 = 0,
+    /// Noise seed of a sampled choice (`whisper_logits_mode_sample`); zero otherwise.
     reserved: u32 = 0,
 };
 
@@ -338,6 +548,19 @@ pub const whisper_logits_mode_choose: u32 = 2;
 pub const whisper_logits_mode_timestamps: u32 = 4;
 /// End-of-text may be chosen.
 pub const whisper_logits_mode_eot_allowed: u32 = 8;
+/// With `whisper_logits_mode_choose`: the choice is a draw from
+/// softmax(logits / temperature) under the same rules instead of the best
+/// token. Bits 16 to 31 hold the temperature in thousandths and `reserved`
+/// the step's noise seed (`whisperLogitsSampleMode`).
+pub const whisper_logits_mode_sample: u32 = 16;
+
+/// The mode bits of a sampled choice at `temperature` (0 < t <= 65).
+pub fn whisperLogitsSampleMode(temperature: f32) ?u32 {
+    if (!(temperature > 0) or temperature > 65.0) return null;
+    const thousandths: u32 = @intFromFloat(@round(temperature * 1000.0));
+    if (thousandths == 0) return null;
+    return whisper_logits_mode_sample | (thousandths << 16);
+}
 
 /// Device grammar state: window for the next step (text_allowed, ts_min,
 /// ts_max), then last_is_ts, penult_is_ts, has_last_ts, last_ts, and the
@@ -426,6 +649,50 @@ pub const ParallelFfnPostResidualRequest = struct {
     eps: f32,
 };
 
+/// The multi-stream hyper-connection read: normalize each of `streams`
+/// `hidden`-wide sub-rows of `res` by itself times `stream_weight`, project
+/// down to `low_width` (`down_weight`, unchanged linear call), scale by
+/// `scale` and SiLU the first `gate_width` columns, project back up to
+/// `streams * hidden` (`up_weight`, unchanged linear call), sigmoid-gate the
+/// normalized streams, sum them and scale by `1 / streams`. `inject_width`
+/// 0 means the down projection has no trailing inject columns (the output
+/// head's hyper-connection has none). Backends may fuse the per-stream
+/// norm, the SiLU gate-input stage and the sigmoid/sum/scale stage around
+/// the two projections; see `qwen4_ops.zig`'s `mix`.
+pub const MultiStreamGatedReadRequest = struct {
+    res: CT,
+    stream_weight: CT,
+    down_weight: CT,
+    up_weight: CT,
+    rows: usize,
+    streams: usize,
+    hidden: usize,
+    low_width: usize,
+    gate_width: usize,
+    inject_width: usize,
+    scale: f32,
+    eps: f32,
+};
+
+pub const MultiStreamGatedReadResult = struct {
+    mixed: CT,
+    inject: ?CT,
+};
+
+/// The multi-stream hyper-connection write: for every residual column
+/// `i = stream * hidden + col`, `res[i] + update[col] * (2 *
+/// sigmoid(inject[stream]))`. Backends may fuse the sigmoid, the
+/// stream-to-residual-width expand, the update broadcast, the multiply and
+/// the residual add; see `qwen4_ops.zig`'s `addStreams`.
+pub const MultiStreamGatedWriteRequest = struct {
+    res: CT,
+    update: CT,
+    inject: CT,
+    rows: usize,
+    streams: usize,
+    hidden: usize,
+};
+
 pub const DotGeneral2DManyRequest = struct {
     allocator: std.mem.Allocator,
     lhs: []const CT,
@@ -495,7 +762,8 @@ pub const SpatialPoolParams = struct {
 
 /// Backend-neutral inputs for a device-resident AdamW update.  Bias
 /// correction belongs to each parameter because conditional optimizer
-/// families can advance at different rates.
+/// families can advance at different rates. Callers describe one parameter
+/// with this and pass the batch as a `TrainingAdamWManyRequest`.
 pub const TrainingAdamWBatchInput = struct {
     weight: CT,
     grad: CT,
@@ -507,17 +775,250 @@ pub const TrainingAdamWBatchInput = struct {
     adam_step: u32 = 0,
 };
 
-/// Out-of-place accumulation: output = (previous + grad / divisor) *
-/// renormalize. A null previous or grad omits that term.
-pub const TrainingAccumulateIntoInput = struct {
-    previous: ?CT,
-    grad: ?CT,
-    shape: []const i32,
-    elem_count: usize,
+/// One in-place AdamW batch: parameter i is `weights[i]`, `grads[i]`,
+/// `m[i]`, `v[i]` with `elem_counts[i]` elements. Every slice has the same
+/// length; an empty `adam_steps` means step 0 for all (only the PyTorch
+/// profile reads it). Weight and moments are updated in place, so the entry
+/// is an ordered write and a plan can defer it.
+pub const TrainingAdamWManyRequest = struct {
+    weights: []const CT,
+    grads: []const CT,
+    m: []const CT,
+    v: []const CT,
+    elem_counts: []const usize,
+    bias_correction1: []const f32,
+    bias_correction2: []const f32,
+    adam_steps: []const u32 = &.{},
+    options: TrainingAdamWBatchOptions,
+
+    pub fn len(self: *const TrainingAdamWManyRequest) usize {
+        return self.weights.len;
+    }
+
+    pub fn validate(self: *const TrainingAdamWManyRequest) !void {
+        const n = self.weights.len;
+        if (self.grads.len != n or self.m.len != n or self.v.len != n or self.elem_counts.len != n or
+            self.bias_correction1.len != n or self.bias_correction2.len != n or
+            (self.adam_steps.len != 0 and self.adam_steps.len != n)) return error.InvalidTrainingGradient;
+    }
+
+    pub fn item(self: *const TrainingAdamWManyRequest, i: usize) TrainingAdamWBatchInput {
+        return .{
+            .weight = self.weights[i],
+            .grad = self.grads[i],
+            .m = self.m[i],
+            .v = self.v[i],
+            .elem_count = self.elem_counts[i],
+            .bias_correction1 = self.bias_correction1[i],
+            .bias_correction2 = self.bias_correction2[i],
+            .adam_step = if (self.adam_steps.len == 0) 0 else self.adam_steps[i],
+        };
+    }
 };
 
-/// New weight and moment buffers produced by an out-of-place AdamW update.
-pub const TrainingAdamWOutputs = struct { weight: CT, m: CT, v: CT };
+/// Column storage for building a `TrainingAdamWManyRequest` from
+/// `TrainingAdamWBatchInput` rows. `request` borrows these columns.
+pub const TrainingAdamWColumns = struct {
+    allocator: std.mem.Allocator,
+    tensors: []CT,
+    elem_counts: []usize,
+    corrections: []f32,
+    adam_steps: []u32,
+
+    pub fn init(allocator: std.mem.Allocator, inputs: []const TrainingAdamWBatchInput) !TrainingAdamWColumns {
+        const n = inputs.len;
+        const tensors = try allocator.alloc(CT, 4 * n);
+        errdefer allocator.free(tensors);
+        const elem_counts = try allocator.alloc(usize, n);
+        errdefer allocator.free(elem_counts);
+        const corrections = try allocator.alloc(f32, 2 * n);
+        errdefer allocator.free(corrections);
+        const adam_steps = try allocator.alloc(u32, n);
+        for (inputs, 0..) |input, i| {
+            tensors[i] = input.weight;
+            tensors[n + i] = input.grad;
+            tensors[2 * n + i] = input.m;
+            tensors[3 * n + i] = input.v;
+            elem_counts[i] = input.elem_count;
+            corrections[i] = input.bias_correction1;
+            corrections[n + i] = input.bias_correction2;
+            adam_steps[i] = input.adam_step;
+        }
+        return .{ .allocator = allocator, .tensors = tensors, .elem_counts = elem_counts, .corrections = corrections, .adam_steps = adam_steps };
+    }
+
+    pub fn deinit(self: *TrainingAdamWColumns) void {
+        self.allocator.free(self.tensors);
+        self.allocator.free(self.elem_counts);
+        self.allocator.free(self.corrections);
+        self.allocator.free(self.adam_steps);
+        self.* = undefined;
+    }
+
+    pub fn request(self: *const TrainingAdamWColumns, options: TrainingAdamWBatchOptions) TrainingAdamWManyRequest {
+        const n = self.elem_counts.len;
+        return .{
+            .weights = self.tensors[0..n],
+            .grads = self.tensors[n .. 2 * n],
+            .m = self.tensors[2 * n .. 3 * n],
+            .v = self.tensors[3 * n .. 4 * n],
+            .elem_counts = self.elem_counts,
+            .bias_correction1 = self.corrections[0..n],
+            .bias_correction2 = self.corrections[n .. 2 * n],
+            .adam_steps = self.adam_steps,
+            .options = options,
+        };
+    }
+};
+
+/// Out-of-place accumulation into caller-allocated outputs:
+/// `outputs[i] = (previous[i] + grads[i] / divisor) * renormalize`, a null
+/// previous or grad omitting that term. The outputs are fresh, mutable f32
+/// tensors of `elem_counts[i]` elements (`trainingFreshF32`), written in
+/// order, so the entry is a write a plan can defer.
+pub const TrainingAccumulateIntoManyRequest = struct {
+    previous: []const ?CT,
+    grads: []const ?CT,
+    outputs: []const CT,
+    elem_counts: []const usize,
+    divisor: f32,
+    renormalize: f32,
+
+    pub fn validate(self: *const TrainingAccumulateIntoManyRequest) !void {
+        const n = self.outputs.len;
+        if (self.previous.len != n or self.grads.len != n or self.elem_counts.len != n) return error.InvalidTrainingGradient;
+    }
+};
+
+/// AdamW that reads `weights`/`m`/`v` and writes caller-allocated
+/// `weight_out`/`m_out`/`v_out` (fresh, mutable, `trainingFreshF32`). Each
+/// gradient is cleared, and `flag` (an f32 scalar the caller zeroed) is set
+/// to 1 if any output is not finite. `options.pytorch_fused` must be null.
+/// The fields mirror `TrainingAdamWManyRequest` (a request's fields must be
+/// tensors, plain values or plain slices for a plan to copy it).
+pub const TrainingAdamWIntoManyRequest = struct {
+    weights: []const CT,
+    grads: []const CT,
+    m: []const CT,
+    v: []const CT,
+    elem_counts: []const usize,
+    bias_correction1: []const f32,
+    bias_correction2: []const f32,
+    options: TrainingAdamWBatchOptions,
+    weight_out: []const CT,
+    m_out: []const CT,
+    v_out: []const CT,
+    flag: CT,
+
+    pub fn validate(self: *const TrainingAdamWIntoManyRequest) !void {
+        const n = self.weights.len;
+        if (self.grads.len != n or self.m.len != n or self.v.len != n or self.elem_counts.len != n or
+            self.bias_correction1.len != n or self.bias_correction2.len != n or
+            self.weight_out.len != n or self.m_out.len != n or self.v_out.len != n) return error.InvalidTrainingGradient;
+    }
+};
+
+/// Sum of squares over `tensors[i]`'s first `elem_counts[i]` elements,
+/// read back to the host.
+pub const TrainingSumSquaresManyRequest = struct {
+    tensors: []const CT,
+    elem_counts: []const usize,
+
+    pub fn validate(self: *const TrainingSumSquaresManyRequest) !void {
+        if (self.elem_counts.len != self.tensors.len) return error.InvalidTrainingGradient;
+    }
+};
+
+/// One vendor GEMM of a frozen-readout training step, writing `output`
+/// (row-major F32). `weight_f32`/`weight_bf16`: `output[m, n] = lhs[m, k] ·
+/// rhs[n, k]ᵀ` with an F32 or BF16 weight (`lhs` F32, or BF16 for
+/// `weight_bf16`). `contract`: the low-rank adjoint product
+/// `output[m, n] = op(lhs) · rhs` where `op` transposes a `[k, m]` lhs when
+/// `transpose_left`. `zero`: `output` (m·n values) is zeroed and the inputs
+/// are unused. `input_gradient_bf16`: `output[m, k] = bf16(lhs[m, n]) ·
+/// rhs[n, k]` with a BF16 weight, the upstream rounded to BF16 into `scratch`
+/// (m·n BF16 values) first. `accumulate`: `output += lhs` over m·n values.
+/// `workspace` is the caller's vendor workspace; its size selects
+/// the GEMM algorithm, so a planned step and a direct one choose the same.
+pub const TrainingGemmKind = enum { weight_f32, weight_bf16, contract, zero, input_gradient_bf16, accumulate };
+pub const TrainingGemmRequest = struct {
+    output: CT,
+    lhs: CT,
+    rhs: CT,
+    workspace: CT,
+    scratch: ?CT = null,
+    kind: TrainingGemmKind,
+    m: usize,
+    n: usize,
+    k: usize,
+    transpose_left: bool = false,
+};
+
+/// Per-row vocabulary cross-entropy of `base + seed` logits (softcapped by
+/// `cap` unless `uncapped`), written to `losses[rows]`; `seed` is replaced by
+/// the gradient of the mean loss. `targets` holds `rows` u32 class ids.
+pub const TrainingLossSchedule = enum { uncapped, fused, wide_log_softmax };
+pub const TrainingVocabularyLossRequest = struct {
+    seed: CT,
+    losses: CT,
+    base: CT,
+    targets: CT,
+    rows: usize,
+    width: usize,
+    cap: f32 = 1,
+    schedule: TrainingLossSchedule,
+};
+
+/// The L2 norm of each gradient, written to `results[i]` on the device.
+/// `workspace` holds the partial sums.
+pub const TrainingNormsRequest = struct {
+    gradients: []const CT,
+    results: CT,
+    workspace: CT,
+};
+
+/// Average each F32 tensor over the data-parallel ranks in place (the bound
+/// collective group). A rank running alone leaves the tensors unchanged.
+pub const TrainingAllReduceRequest = struct {
+    tensors: []const CT,
+};
+
+/// AdamW over parameters whose step lives on the device. `state` holds
+/// three u32 words: applied steps, whether the current step is skipped, and
+/// skipped steps. The step first checks `checks[0..check_count]` (gradient
+/// norms, per-row losses): when all are finite it advances the step and
+/// updates every parameter with bias corrections derived from it, otherwise
+/// it marks the step skipped and changes no slot. Nothing is read on the
+/// host, so a recorded step serves every later step.
+///
+/// Clipping: when `max_norm > 0`, the first `norm_count` checks are gradient
+/// norms. The gate combines them as `sqrt(Σ normᵢ²)` in FP64 and, when that
+/// exceeds `max_norm`, scales every gradient by `max_norm / norm` (rounded to
+/// F32) before the update, writing the scaled gradient back, as the host
+/// clip (`training_controls.Config.clipScale` then an in-place scale) does.
+pub const TrainingAdamWStepRequest = struct {
+    weights: []const CT,
+    grads: []const CT,
+    m: []const CT,
+    v: []const CT,
+    state: CT,
+    checks: CT,
+    check_count: usize,
+    rate: f32,
+    beta1: f32 = 0.9,
+    beta2: f32 = 0.999,
+    eps: f32 = 1e-8,
+    weight_decay: f32 = 0,
+    norm_count: usize = 0,
+    max_norm: f32 = 0,
+
+    pub fn validate(self: *const TrainingAdamWStepRequest) !void {
+        const n = self.weights.len;
+        if (n == 0 or self.grads.len != n or self.m.len != n or self.v.len != n or self.check_count == 0) return error.InvalidTrainingGradient;
+        if (!std.math.isFinite(self.max_norm) or self.max_norm < 0 or self.norm_count > self.check_count or
+            (self.max_norm > 0 and self.norm_count == 0)) return error.InvalidOptimizerState;
+    }
+};
 
 pub const TrainingAdamWBatchOptions = struct {
     lr: f32,
@@ -716,38 +1217,20 @@ pub const SampleLastRowRequest = struct {
     token_history: []const i64 = &.{},
 };
 
-pub const Gemma4MtpMaskedArgmaxRequest = struct {
-    logits: CT,
-    centroid_logits: CT,
-    token_ordering: CT,
-    vocab_size: usize,
-    num_centroids: usize,
-    top_k: usize,
-    use_inverse_ordering: bool = false,
-};
-
-pub const Gemma4MtpMaskedSelectRequest = struct {
-    assistant_hidden: CT,
-    logits: CT,
+/// Cluster-screened vocabulary argmax (`lib/tile` `cluster_screened_argmax`):
+/// the greedy token of `vocab_weight * hidden`, scored only over the `top_k`
+/// clusters whose `centroid_weight` rows score highest. `ordering` lists the
+/// vocabulary by cluster as F32 token ids (`vocab / clusters` per cluster).
+pub const ClusterScreenedArgmaxRequest = struct {
+    /// One F32 row of `hidden_size`.
+    hidden: CT,
+    vocab_weight: CT,
     centroid_weight: CT,
-    token_ordering: CT,
+    ordering: CT,
     hidden_size: usize,
     vocab_size: usize,
-    num_centroids: usize,
+    clusters: usize,
     top_k: usize,
-    use_inverse_ordering: bool = false,
-};
-
-pub const Gemma4MtpMaskedSelectFromHiddenRequest = struct {
-    assistant_hidden: CT,
-    lm_head_weight: CT,
-    centroid_weight: CT,
-    token_ordering: CT,
-    hidden_size: usize,
-    vocab_size: usize,
-    num_centroids: usize,
-    top_k: usize,
-    use_inverse_ordering: bool = false,
 };
 
 pub const Gemma4MtpConcatOrder = enum(u32) {
@@ -922,6 +1405,12 @@ pub const DenseMlp2Request = struct {
     hidden_dim: usize,
     out_dim: usize,
     activation: DecoderRuntimeActivationKind = .relu,
+    /// Float16 slots over many rows may run both projections as tiles with
+    /// the activation in the first one's store. `f16_hidden` also stores the
+    /// activation in half precision for the second to read, which rounds the
+    /// hidden values; `f32_hidden` keeps them F32. `off` leaves the choice to
+    /// the backend's other routes.
+    f16_tiles: enum { off, f32_hidden, f16_hidden } = .off,
 };
 
 pub const DenseFfnLayerNormRequest = struct {
@@ -967,6 +1456,15 @@ pub const DebertaEmbeddingsRequest = struct {
 
 /// Fused MoE forward: route selection + expert compute + scatter-add,
 /// entirely on GPU with no CPU round-trips for routing.
+/// How router logits choose and weight experts (`lib/tile` `route_select`).
+pub const RouteScoring = enum(u8) {
+    /// Top-k of `scale * logit`, weighted by the softmax over the selection.
+    softmax,
+    /// Top-k of `sigmoid(logit) + bias`, weighted by the selected sigmoids
+    /// normalized to `route_scale`.
+    biased_sigmoid,
+};
+
 pub const MoeForwardFusedRequest = struct {
     layer_index: usize,
     input: CT, // [total, hidden_size]
@@ -982,9 +1480,774 @@ pub const MoeForwardFusedRequest = struct {
     top_k: usize,
     router_logit_scale: f32 = 1.0,
     activation: DecoderRuntimeActivationKind,
+    scoring: RouteScoring = .softmax,
+    /// Per-expert selection bias (`biased_sigmoid`).
+    route_bias: ?CT = null,
+    route_scale: f32 = 1.0,
 };
 
-pub const RunMoeBlockRequest = MoeForwardFusedRequest;
+/// One token's routes as device tensors: `ids` holds `total * top_k` expert
+/// indices (32-bit), `weights` their router weights, in route order.
+pub const MoeRoutes = struct {
+    ids: CT,
+    weights: CT,
+};
+
+/// Route selection that keeps its result on the device, so a plan can record
+/// it and hand it to `moeRoutedExperts` without a readback.
+pub const MoeSelectRoutesTensorRequest = struct {
+    layer_index: usize,
+    router_logits: CT, // [total, num_experts]
+    total: usize,
+    num_experts: usize,
+    top_k: usize,
+    router_logit_scale: f32 = 1.0,
+    /// Per-expert output scale. Both halves receive it and a backend applies
+    /// it exactly once: CUDA folds it into the route weights, Metal applies
+    /// it in the routed sum.
+    expert_scale: ?CT = null,
+    scoring: RouteScoring = .softmax,
+    route_bias: ?CT = null,
+    route_scale: f32 = 1.0,
+    /// Score each logit at its BF16 value (round to nearest even) before
+    /// `router_logit_scale`, as a BF16 runtime's router publishes its
+    /// logits. Softmax only.
+    bf16_logits: bool = false,
+};
+
+/// The routed experts of `MoeForwardFusedRequest` reading routes chosen by
+/// `moeSelectRoutesTensor`.
+pub const MoeRoutedExpertsRequest = struct {
+    layer_index: usize,
+    input: CT, // [total, hidden_size]
+    route_ids: CT,
+    route_weights: CT,
+    w1: CT,
+    w3: CT,
+    w2: CT,
+    expert_scale: ?CT,
+    total: usize,
+    hidden_size: usize,
+    inter_size: usize,
+    num_experts: usize,
+    top_k: usize,
+    activation: DecoderRuntimeActivationKind,
+    /// Block-scaled experts with capped SwiGLU: `w1` holds the interleaved
+    /// gate/up values and `w2` the down values (`w3` and `activation` are
+    /// unused); `input` and the output are BF16 rows. NVFP4 is E2M1 with an
+    /// E4M3 scale per 16 plus a per-expert amax and a shared denominator;
+    /// MXFP8 is E4M3 with an E8M0 scale per 32. Flat fields keep the request
+    /// recordable as a plan node.
+    block_scaled_format: ?BlockScaledFormat = null,
+    gate_up_scales: ?CT = null,
+    gate_up_amax: ?CT = null,
+    gate_up_denominator: ?CT = null,
+    down_scales: ?CT = null,
+    down_amax: ?CT = null,
+    down_denominator: ?CT = null,
+    /// SwiGLU with `gate_cap * tanh(gate / gate_cap)`, and the same on up.
+    gate_cap: f32 = 0,
+    up_cap: f32 = 0,
+    /// Apply the route weight after the down projection instead of to the
+    /// activation.
+    weight_after_projection: bool = false,
+    /// `w1` is gate-only and `w3` is up-only, each with its own
+    /// `up_scales`/`up_amax`/`up_denominator` (mirroring the `gate_up_*`
+    /// fields, which are unused in this mode) instead of one fused,
+    /// interleaved operand. ModelOpt NVFP4 checkpoints (Qwen4) calibrate
+    /// and export gate_proj and up_proj as two independent matrices;
+    /// Inkling 2 leaves this false and its bits don't change.
+    separate_gate_up: bool = false,
+    up_scales: ?CT = null,
+    up_amax: ?CT = null,
+    up_denominator: ?CT = null,
+    /// Fixed per-expert activation quantization scales (the checkpoint's
+    /// `input_scale`) for the gate, up and down projections respectively,
+    /// in place of the row's own peak magnitude. Only meaningful with
+    /// `separate_gate_up`; null keeps the existing data-dependent scale.
+    calibrated_gate_scale: ?CT = null,
+    calibrated_up_scale: ?CT = null,
+    calibrated_down_scale: ?CT = null,
+    /// Plain SwiGLU (`gate * sigmoid(gate) * up`), no softcap. `gate_cap`/
+    /// `up_cap` are ignored and may be left at zero. Only meaningful with
+    /// `separate_gate_up`.
+    no_cap: bool = false,
+    /// `w1` stacks each expert's gate rows and then its up rows
+    /// (`[experts, 2 * inter_size, hidden_size]`, a GGUF `ffn_gate_up_exps`
+    /// bank); `w3` is ignored. Plain experts only.
+    packed_gate_up: bool = false,
+};
+
+/// Grouped-query attention over token-major rows whose keys come in
+/// segments that are never concatenated (a cached prefix, then the current
+/// rows). `query` is `[rows, heads * dim]`; `keys[i]` and `values[i]` are
+/// `[n_i, kv_heads * dim]` F32. Unmasked, every row sees every key. Causal,
+/// the query rows are the last `rows` of the keys, a row sees its own key and
+/// the `window - 1` before it (all of them for 0), and a row inside a visible
+/// span `[first, end)` (key positions, ordered and disjoint) also sees the
+/// span's later keys. Scores are scaled by `score_scale`. Returns token-major
+/// F32 `[rows, heads * dim]`, or null when the backend has no kernel for the
+/// geometry.
+/// The final-logit softcap `cap * tanh(x / cap)` over `[count]` F32 values
+/// into a new F32 tensor. With `bf16_input` each value is first rounded to
+/// BF16, as a BF16 runtime's vocabulary projection stores its logits. A
+/// backend without the form declines.
+pub const LogitSoftcapRequest = struct {
+    input: CT,
+    cap: f32,
+    bf16_input: bool = false,
+};
+
+pub const GroupedAttentionRequest = struct {
+    query: CT,
+    keys: []const CT,
+    values: []const CT,
+    rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    score_scale: f32 = 1.0,
+    causal: bool = false,
+    window: usize = 0,
+    spans: []const [2]u32 = &.{},
+    /// The query is `[heads, rows, dim]`, each segment `[kv_heads, n, dim]`,
+    /// and the result `[rows, heads, dim]`. A backend may take causal
+    /// head-major attention over a single segment only.
+    head_major_operands: bool = false,
+    // Token-major: the first key and value segments may be the backend's
+    // `groupedAttentionKeysF16` rows.
+};
+
+/// A retained key or value cache kept as the F16 rows `groupedAttention`
+/// reads (`groupedAttentionKeysF16`): the last `keep` rows of `prefix`
+/// (`[prefix_rows, width]` F16, or none) followed by the first `real` rows
+/// of `rows` (token-major F32 `[n, width]`, n >= real), each F32 value
+/// converted exactly as `groupedAttentionKeysF16` converts it. Returns a new
+/// F16 `[keep, width]` tensor, or null where the backend keeps no F16 rows.
+pub const GroupedAttentionRetainF16Request = struct {
+    prefix: ?CT = null,
+    prefix_rows: usize = 0,
+    rows: CT,
+    real: usize,
+    width: usize,
+    keep: usize,
+};
+
+pub const BlockScaledFormat = enum { nvfp4, mxfp8, q8_0 };
+
+/// Reorder a block-scaled expert bank (`values` and `scales` of `experts`
+/// experts, each `[out_width, in_width]`) in place into the tile layout the
+/// backend's `moeRoutedExperts` prefers, once at load. Values and their
+/// products are unchanged; only the byte order is. Returns false where the
+/// backend keeps the checkpoint order.
+/// Prepare a BF16 vocabulary head `[out_width, in_width]` for `greedyHead`
+/// (a backend copy in its matvec layout and a coarse shortlist). The weight
+/// itself is unchanged. A weight packed for F32 outputs
+/// (`DenseBf16PackRequest.f32_output`) is its own exact copy; its BF16 rows
+/// (`rows`) are read only while preparing, so the caller may free them.
+pub const PrepareGreedyHeadRequest = struct {
+    weight: CT,
+    in_width: u32,
+    out_width: u32,
+    rows: ?CT = null,
+};
+
+/// The argmax of `softcap(input @ weight^T)` for each of `rows` BF16 input
+/// rows, over a head prepared with `prepareGreedyHead`: a coarse shortlist
+/// bounds which outputs may win and the winner comes from exact BF16 dots,
+/// so no `[rows, out_width]` logits are written.
+pub const GreedyHeadRequest = struct {
+    input: CT,
+    weight: CT,
+    rows: u32,
+    in_width: u32,
+    out_width: u32,
+    softcap: f32,
+};
+
+pub const PrepareBlockScaledExpertsRequest = struct {
+    values: CT,
+    scales: CT,
+    format: BlockScaledFormat,
+    in_width: u32,
+    out_width: u32,
+    experts: u32,
+};
+
+/// Depth mix of a residual stack ("attention residuals"). For each row, every
+/// source (the `sources - 1` earlier blocks, then `last` plus `addend`) is
+/// scored `dot(x, query / sqrt(width)) / rms(x)` (rms with `epsilon`); the
+/// output is the softmax-over-sources weighted sum of `x / rms(x)`. F32 rows
+/// out, or with `gamma` the RMS-normalized product with `gamma` (BF16 rows,
+/// `norm_epsilon`). Sources are BF16. Block `i` of `blocks` is slot
+/// `(block_indices >> 4 * i) & 15` of a `[slots, rows, width]` stack.
+pub const ResidualDepthMixRequest = struct {
+    blocks: ?CT = null,
+    block_indices: u32 = 0x76543210,
+    last: CT,
+    addend: ?CT = null,
+    query: CT,
+    /// Above one, `query` is `[query_count, width]` and the F32 output holds
+    /// one `[rows, width]` mix per query, in query order, each equal to the
+    /// single-query mix. `gamma` must be null. A backend may decline it.
+    query_count: u32 = 1,
+    sources: u32,
+    rows: u32,
+    width: u32,
+    epsilon: f32,
+    gamma: ?CT = null,
+    norm_epsilon: f32 = 0,
+};
+
+/// Causal depthwise convolution over four taps per channel, carrying the last
+/// three rows across calls: row `t` of the output is
+/// `output_scale * sum_k weight[k] * x[t - 3 + k]`, where rows before the
+/// first input row come from `history` (`valid_history` of them are real; the
+/// rest read as zero). BF16 throughout; `next_history` holds the newest three
+/// rows for the next call.
+/// With `dynamic_taps` (`[rows, channels / head_size, 4]` BF16) each head's
+/// taps for each row are added to `weight`'s. With `head_norm`, each
+/// `head_size` group of the output is RMS-normalized (`epsilon`), and when
+/// `clip > 0` its L2 norm is capped at `clip`.
+pub const CausalTapConvRequest = struct {
+    input: CT,
+    weight: CT,
+    history: CT,
+    dynamic_taps: ?CT = null,
+    rows: u32,
+    channels: u32,
+    head_size: u32 = 0,
+    valid_history: u32,
+    output_scale: f32,
+    head_norm: bool = false,
+    clip: f32 = 0,
+    epsilon: f32 = 1,
+};
+
+pub const CausalTapConvResult = struct {
+    output: CT,
+    next_history: CT,
+};
+
+/// A gated low-rank residual controller. The message is the two-source depth
+/// mix of the bank blocks (`bank_first`, `bank_second`) against `query`; the
+/// pair `[rms_normalize(destination), rms_normalize(message)]` projects down
+/// to `rank` (`down`, `[rank, 2 * width]` BF16) and up to gain and forget
+/// gates (`gates`, `[2, width, rank]` BF16, F32 out); the output is
+/// `rms_norm((1 - tanh(forget)) * destination + tanh(gain) * message) * gamma`
+/// (BF16 rows). `destination` and the message are F32 rows.
+pub const GatedResidualRequest = struct {
+    destination: CT,
+    bank_first: CT,
+    bank_second: CT,
+    query: CT,
+    /// The message when the caller already holds it (a `ResidualDepthMix`
+    /// of the two bank blocks against `query` at `epsilon`), so several
+    /// controllers over one bank share a mix. A backend may decline it.
+    message: ?CT = null,
+    down: CT,
+    gates: CT,
+    gamma: CT,
+    rows: u32,
+    width: u32,
+    rank: u32,
+    epsilon: f32,
+};
+
+/// Three gated residual controllers of one row over the same bank and
+/// destination (`GatedResidualRequest` each, with `query<i>`, `down<i>`,
+/// `gates<i>` and `gamma<i>`): one BF16 output `[3, width]`, row `i`
+/// controller `i`'s, each equal to that controller's `gatedResidual`.
+/// Plain fields rather than arrays, so a plan can record the call.
+pub const GatedResidualThreeRequest = struct {
+    destination: CT,
+    bank_first: CT,
+    bank_second: CT,
+    query0: CT,
+    query1: CT,
+    query2: CT,
+    down0: CT,
+    down1: CT,
+    down2: CT,
+    gates0: CT,
+    gates1: CT,
+    gates2: CT,
+    gamma0: CT,
+    gamma1: CT,
+    gamma2: CT,
+    width: u32,
+    rank: u32,
+    epsilon: f32,
+};
+
+/// Per-head RMS norm over BF16 rows `[rows, heads * dim]`, optionally
+/// weighted by `gamma` (`[heads * dim]`). With `clip > 0` each head's L2 norm
+/// is capped at `clip` instead. Rows at absolute position `position + r`
+/// beyond `log_floor` are further scaled by `1 + log_alpha * log(p / log_floor)`
+/// (length-aware query scaling; `log_floor` 0 turns it off). BF16 out.
+pub const LogScaledHeadNormRequest = struct {
+    input: CT,
+    gamma: ?CT = null,
+    rows: u32,
+    heads: u32,
+    dim: u32,
+    position: u32,
+    log_floor: u32 = 0,
+    log_alpha: f32 = 0,
+    clip: f32 = 0,
+    epsilon: f32,
+    /// The lane of a batched decode step whose `position` this is
+    /// (`PlanCompute.beginStepLanes`); 0 outside one.
+    lane: u2 = 0,
+};
+
+/// `out[i] = rms_norm(table[ids[i]]) * gamma` over BF16 rows of `width`
+/// (`table_rows` rows), BF16 out: an embedding lookup with its norm.
+pub const IndexedRowRmsRequest = struct { table: CT, gamma: CT, ids: []const u32, table_rows: u32, width: u32, epsilon: f32 };
+
+/// A `[rows, cols]` view of `tensor`'s elements from element `first`, of the
+/// tensor's own element type, sharing (and retaining) its storage.
+pub const ElementViewRequest = struct { tensor: CT, first: usize, rows: u32, cols: u32 };
+
+/// Copy `count` elements of `src` from element `src_first` to `dst` from
+/// `dst_first`, in stream order. Both tensors have the same element type.
+pub const CopyElementsRequest = struct { dst: CT, dst_first: usize, src: CT, src_first: usize, count: usize };
+
+/// `copyElements` by rows of `width` elements: rows `src_row ..` of `src`
+/// to rows `dst_row ..` of `dst`. The row indices are a plan's step
+/// operands (a cache row, a token's table row), so a recorded forward
+/// replays at the next position.
+pub const CopyRowsRequest = struct { dst: CT, dst_row: u32, src: CT, src_row: u32, rows: u32, width: u32 };
+
+/// Greedy transducer decoding on the device (`lib/tile` `transducer_step`).
+/// `state` is the F32 decode state (`transducer_step.State`), `[1, 8]`.
+/// `relu(projected[min(frame + r, frames - 1)] + p)` for `window` rows `r`,
+/// with `p = projector_weight * hidden + projector_bias` (the prediction
+/// network's output): `[window, width]`.
+/// `batch` sequences: sequence `b`'s rows start at row `b * frame_stride` of
+/// `projected`, row `b` of `hidden` and `state`, row `b * window` of the
+/// result.
+pub const TransducerJointInputRequest = struct { projected: CT, hidden: CT, projector_weight: CT, projector_bias: CT, state: CT, window: usize, width: usize, batch: usize = 1, frame_stride: usize = 0 };
+
+/// The greedy walk over a window's joint logits `[window, outputs]` (labels
+/// then durations): advances `state`, appends emitted labels to `log`
+/// (`[log_capacity, 4]`) and writes the emitted label's `table` row to
+/// `input` (`[1, width]`). An ordered write.
+pub const TransducerAdvanceRequest = struct {
+    logits: CT,
+    table: CT,
+    state: CT,
+    log: CT,
+    input: CT,
+    window: usize,
+    vocab: usize,
+    outputs: usize,
+    blank: usize,
+    max_symbols: usize,
+    width: usize,
+    log_capacity: usize,
+    duration_count: usize,
+    durations: [8]u32,
+    /// Sequences: `b`'s logits at row `b * window`, state at row `b`, log at
+    /// entry `b * log_capacity`, input at row `b`.
+    batch: usize = 1,
+};
+
+/// The greedy walk with dictionary biasing (`transducer_step.biasedAdvance`):
+/// the fields of `TransducerAdvanceRequest`, plus each sequence's phrase
+/// table (`phrases`, `[batch, phrase_capacity * Dictionary.stride]`) and
+/// dictionary block (`block`, `[batch, Dictionary.blockLen(phrase_capacity)]`,
+/// written in place). Sets `State.checkpoint` for `transducerCheckpointRows`.
+/// An ordered write.
+pub const TransducerBiasedAdvanceRequest = struct {
+    logits: CT,
+    table: CT,
+    state: CT,
+    log: CT,
+    input: CT,
+    phrases: CT,
+    block: CT,
+    window: usize,
+    vocab: usize,
+    outputs: usize,
+    blank: usize,
+    max_symbols: usize,
+    width: usize,
+    log_capacity: usize,
+    duration_count: usize,
+    durations: [8]u32,
+    phrase_capacity: usize,
+    batch: usize = 1,
+};
+
+/// One LSTM layer's rows around a dictionary edit
+/// (`transducer_step.checkpointRows`): where `state` marks a save, `hidden`
+/// and `cell` (`[batch, width]`) go to `saved` (`[batch, 2 * width]`); where
+/// it marks a restore they come back. An ordered write.
+pub const TransducerCheckpointRowsRequest = struct { hidden: CT, cell: CT, saved: CT, state: CT, width: usize, batch: usize = 1 };
+
+/// One LSTM layer step (PyTorch gate order: input, forget, cell, output):
+/// the gate products of `input` (`[1, input_width]`, through
+/// `input_weight` `[4 * width, input_width]`) and `hidden_in` (through
+/// `state_weight` `[4 * width, width]`), `bias` (`[4 * width]`), then the cell
+/// update, writing `cell` in place and `hidden_out`, when `state` marks an
+/// emitted label; else `hidden_out` is `hidden_in`. With `projected_input`
+/// the input is already the input products (`[1, 4 * width]`) and
+/// `input_weight` is not read. An ordered write.
+pub const LstmStepMaskedRequest = struct {
+    input: CT,
+    input_weight: CT,
+    state_weight: CT,
+    bias: CT,
+    cell: CT,
+    hidden_in: CT,
+    hidden_out: CT,
+    state: CT,
+    width: usize,
+    input_width: usize,
+    projected_input: bool,
+    /// Sequences, each a row of `input`, `cell`, the hidden states and
+    /// `state`; the weights are shared.
+    batch: usize = 1,
+};
+
+/// The transducer joint head `logits[r] = weight . joint[r] + bias` over
+/// `rows` F32 joint rows `[rows, width]`, an F16 weight `[outputs, width]`
+/// and an F32 bias `[outputs]`; F32 logits `[rows, outputs]`. Null when
+/// declined (`transducer_step.halfShapes`).
+pub const TransducerJointHeadRequest = struct { joint: CT, weight: CT, bias: CT, rows: usize, width: usize, outputs: usize };
+
+/// `out = input @ weight^T` for BF16 rows `[rows, in_width]` and a BF16
+/// weight `[out_width, in_width]` (rows past `out_width` are ignored), as
+/// BF16 or, with `f32_output`, F32. A positive `softcap` applies
+/// `softcap * tanh(x / softcap)` to F32 outputs. With `bias` (BF16
+/// `[out_width]`) the bias joins the F32 accumulation before the BF16
+/// rounding; `activation` then applies to the BF16 output (BF16 outputs
+/// only). A backend may decline either.
+/// How a `Bf16LinearRequest` weight is stored.
+pub const DenseWeightFormat = enum {
+    /// BF16 `[out_width, in_width]`.
+    bf16,
+    /// GGUF Q8_0 arithmetic (32 INT8 codes per F16 scale) from
+    /// `denseQ8FromBlocks`: `out_width` rows of
+    /// `antfly_tile.bf16_rows_projection.q8RowBytes(in_width)` bytes each
+    /// (`in_width` a multiple of 128), so a byte range of whole rows views
+    /// a slice of the weight; the order inside a row is the backend's.
+    q8_0,
+    /// The BF16 values of `bf16`, losslessly packed by `denseBf16Pack` in
+    /// the backend's own layout (fewer bytes read a decode step). Rows are
+    /// sliced by `Bf16LinearRequest.weight_first_row`, not by views.
+    bf16_packed,
+};
+
+pub const Bf16LinearRequest = struct {
+    input: CT,
+    weight: CT,
+    rows: u32,
+    in_width: u32,
+    out_width: u32,
+    /// A backend without the format declines.
+    weight_format: DenseWeightFormat = .bf16,
+    f32_output: bool = false,
+    softcap: f32 = 0,
+    /// Optional BF16 `[out_width]` bias added to each F32 dot before the
+    /// store. A backend without it declines.
+    bias: ?CT = null,
+    /// Applied to the BF16 output (BF16 outputs only); a backend without
+    /// it declines.
+    activation: Bf16LinearActivation = .none,
+    /// Cumulative output-column ends of planes stored one after another,
+    /// each `[rows, plane width]` row major (a stacked projection's parts
+    /// for several rows). Empty: one `[rows, out_width]` output. A backend
+    /// without planes declines.
+    plane_ends: []const u32 = &.{},
+    /// The first weight row the call projects (`bf16_packed` weights, whose
+    /// row slices are not views).
+    weight_first_row: u32 = 0,
+    /// Output columns from `segment_ends[0]` read `segment_second`'s rows
+    /// and from `segment_ends[1]` `segment_third`'s, instead of `input`'s
+    /// (a stacked query, key and value projection over three inputs in one
+    /// call; each end a plane end when there are planes). A backend without
+    /// segments declines.
+    segment_second: ?CT = null,
+    segment_third: ?CT = null,
+    segment_ends: [2]u32 = .{ 0, 0 },
+    /// A wide `bf16_packed` call projects BF16 weight rows restored from
+    /// the packed ones. `.keep` keeps them for the next call over the same
+    /// rows, `.last` uses kept rows and then frees them (a layer the
+    /// caller projects several times in one forward restores it once).
+    /// Restored rows equal the weight's, so the outputs do not change. A
+    /// call of eight rows or fewer frees every kept restoration.
+    restored: RestoredRows = .none,
+    /// The rows need not round as a one-row call of the same row would (a
+    /// prompt's rows): a backend may take its throughput schedule for them,
+    /// such as Metal's matrix tiles. Decode and verification steps leave it
+    /// off, so their rows keep the one-row bits.
+    throughput_rows: bool = false,
+};
+
+pub const RestoredRows = enum { none, keep, last };
+
+/// A BF16 `[rows, cols]` weight losslessly packed for
+/// `DenseWeightFormat.bf16_packed` projections, at load. Null where the
+/// backend has no packed format or the shape does not pack (the caller
+/// keeps the BF16 weight).
+pub const DenseBf16PackRequest = struct {
+    weight: CT,
+    rows: u32,
+    cols: u32,
+    /// Pack for F32 outputs (a vocabulary head's logits) instead of BF16
+    /// ones: `bf16Linear` then serves any row count, each row the one-row
+    /// bits, with F32 or BF16 outputs and a softcap, and `prepareGreedyHead`
+    /// takes the packed weight as its exact copy.
+    f32_output: bool = false,
+};
+
+/// Row-major GGUF Q8_0 blocks (`rows` rows of `cols` values, an F16 scale
+/// then 32 INT8 codes a block) as the backend's `DenseWeightFormat.q8_0`
+/// weight, uploaded once at load. Null where the backend has no Q8_0
+/// projection.
+pub const DenseQ8FromBlocksRequest = struct {
+    blocks: []const u8,
+    rows: u32,
+    cols: u32,
+};
+
+// BF16 block decoder ops: a small dense decoder over a block of rows (a
+// block drafter) and a low-rank recurrent head. Kernels: `zig/lib/tile`
+// `block_decoder_bf16.zig` (Metal) and the CUDA standalone image
+// `block_decoder_bf16`. All rows are BF16.
+
+/// `rms_norm(sum_t weights[t] * planes[t][row]) * gamma` over `[rows, width]`
+/// rows (`width` at most 4096); BF16 out.
+pub const WeightedRowsRmsRequest = struct {
+    /// Four planes as fields rather than an array: a plan copies requests
+    /// whose fields are tensors, plain values or slices.
+    plane0: CT,
+    plane1: CT,
+    plane2: CT,
+    plane3: CT,
+    weights: [4]f32,
+    gamma: CT,
+    rows: u32,
+    width: u32,
+    epsilon: f32,
+};
+
+/// `sum = bf16(residual + update)` and `normed = rms_norm(residual + update)
+/// * gamma` over `[rows, width]` rows (`width` at most 4096).
+pub const ResidualAddRmsRequest = struct {
+    residual: CT,
+    update: CT,
+    gamma: CT,
+    rows: u32,
+    width: u32,
+    epsilon: f32,
+};
+
+pub const ResidualAddRmsResult = struct { sum: CT, normed: CT };
+
+/// Per-head RMS norm of `[rows, heads * 128]` with `gamma` (`[128]`), rounded
+/// to BF16, then NeoX rotary embedding (halves of 64) at position
+/// `start + row` with base `theta`.
+pub const HeadRmsRopeRequest = struct {
+    input: CT,
+    gamma: CT,
+    rows: u32,
+    heads: u32,
+    start: u32,
+    theta: f32,
+    epsilon: f32,
+};
+
+/// `silu(gate) * up` over `values` BF16 elements.
+pub const SwigluBf16Request = struct { gate: CT, up: CT, values: u32 };
+
+/// Unmasked grouped-query attention with head width 128: every query row of
+/// `query` (`[rows, q_heads * 128]`) attends all `key_count` rows of `keys`
+/// and `values` (`[key_count, kv_heads * 128]`) with scores scaled by
+/// `1 / sqrt(128)`; BF16 out.
+pub const BlockGqaAttentionRequest = struct {
+    query: CT,
+    keys: CT,
+    values: CT,
+    rows: u32,
+    q_heads: u32,
+    kv_heads: u32,
+    key_count: u32,
+    /// The keys and values start at this row of `keys`/`values` (a window's
+    /// first cached row); a plan step operand with `key_count`.
+    first_key: u32 = 0,
+};
+
+/// One step of a low-rank gated recurrence from F32 pre-activations `raw`
+/// (`[3 * rank]`: gate, candidate, latent): `state' = g * state + (1 - g) *
+/// tanh(c)` with `g = sigmoid`, and `latent = tanh(l)`, BF16 rounded as the
+/// published head rounds them.
+pub const LowRankRecurrentGateRequest = struct { state: CT, raw: CT, rank: u32 };
+
+pub const LowRankRecurrentGateResult = struct { state: CT, latent: CT };
+
+/// Index tensors of these ops are F32 tensors whose words hold U32 token ids
+/// bit for bit (`@bitCast` on the host), so they upload and read back
+/// through the ordinary F32 paths.
+///
+/// Row `index[index_element]` of a BF16 `[row_count, width]` table, read on
+/// the device (zeros past `row_count`); `[1, width]` out.
+pub const IndexedRowGatherRequest = struct { table: CT, index: CT, index_element: u32, row_count: u32, width: u32 };
+
+/// Write to `destination[destination_index]` (U32) the lowest index of the
+/// highest `cap * tanh(bf16(base + bias) / cap)` over `count` BF16 values.
+pub const SoftcappedSumArgmaxRequest = struct {
+    base: CT,
+    bias: CT,
+    count: u32,
+    cap: f32,
+    destination: CT,
+    destination_index: u32,
+};
+
+pub const Bf16LinearActivation = enum {
+    none,
+    /// The patch transformer's GELU over BF16 values
+    /// (`PatchTransformerStage.gelu`).
+    gelu,
+};
+
+/// The stages of a BF16 patch transformer over an image's patch grid (the
+/// `patch_transformer_bf16` tile family): a ViT with 20-pixel patches on a
+/// `grid_x` by `grid_y` grid, a class row before the patch rows and a 2x2
+/// patch merge. Its attention is `visionAttention` with `.patch_grid`
+/// rotary positions. Every stage returns a new BF16 tensor; its inputs are
+/// left unchanged.
+pub const PatchTransformerStage = enum {
+    /// `inputs[0]`: RGB bytes `[image_y, image_x, 3]` (`.u8`). Out: one
+    /// row of `20 * 20 * 3` normalized values per patch, row-major over the
+    /// grid; pixels past the image (the grid pads it to 40-pixel cells)
+    /// enter as -1.
+    patches,
+    /// `inputs`: patch rows `[rows - 1, width]`, the position table
+    /// `[32 * 32, width]` (interpolated over the grid), the class row and
+    /// its position (`[width]` each). Out: `[rows, width]`, class row first.
+    positions,
+    /// LayerNorm of `inputs[0]` (`[rows, width]`) with scale `inputs[1]`
+    /// and bias `inputs[2]` at `epsilon`.
+    norm,
+    /// `inputs[0] + inputs[1] * inputs[2]` (the residual, the update and a
+    /// per-column layer scale), `[rows, width]`.
+    residual,
+    /// GELU of `inputs[0]` (`rows * width` values).
+    gelu,
+    /// 2x2 merge of the patch rows of `inputs[0]` (`[rows, width]`, class
+    /// row first, dropped): out `[(rows - 1) / 4, 4 * width]`.
+    merge,
+};
+
+/// A stage's operands in the order its doc lists them (`inputs[0]` is
+/// `input`); a plan copies requests field by field, so they are named.
+pub const PatchTransformerStageRequest = struct {
+    stage: PatchTransformerStage,
+    input: CT,
+    second: ?CT = null,
+    third: ?CT = null,
+    fourth: ?CT = null,
+    rows: u32,
+    width: u32,
+    grid_x: u32 = 0,
+    grid_y: u32 = 0,
+    image_x: u32 = 0,
+    image_y: u32 = 0,
+    epsilon: f32 = 0,
+};
+
+/// Rotary positions `visionAttention` gives queries and keys before they
+/// attend.
+pub const VisionAttentionRotary = enum {
+    none,
+    /// The 2D positions of a `grid_x` by `grid_y` patch grid after
+    /// `lead_rows` unrotated rows (one class row), 64-wide heads over a
+    /// 1024-wide row: the patch transformer's grid rotary.
+    patch_grid,
+};
+
+/// Bidirectional attention of a vision encoder: every row of `query`
+/// attends every row of `keys` and `values` (`[rows, heads * head_dim]`
+/// each, BF16, token-major) with scores scaled by `scale`; BF16
+/// `[rows, heads * head_dim]` out. Inputs are left unchanged. A backend
+/// declines head widths or rotary kinds it has no kernels for.
+pub const VisionAttentionRequest = struct {
+    query: CT,
+    keys: CT,
+    values: CT,
+    rows: u32,
+    heads: u32,
+    head_dim: u32,
+    scale: f32,
+    rotary: VisionAttentionRotary = .none,
+    grid_x: u32 = 0,
+    grid_y: u32 = 0,
+    lead_rows: u32 = 0,
+};
+
+/// Pages one paged-attention step reads and writes: rows
+/// `visible_start .. visible_end` live in pages `first_page ..` of the
+/// sequence's page table, and the step's own rows end the range.
+pub const PagedKvRange = @import("../runtime/kv/hybrid_paged.zig").StagedRange;
+pub const PagedKvPlaneFormat = @import("../runtime/kv/hybrid_paged.zig").PlaneFormat;
+pub const PagedRelativeQuery = @import("paged_relative_attention.zig").Query;
+
+/// One causal attention step over paged K/V with relative-position logits,
+/// per-head sinks and an output gate (`head_dim` 128).
+///
+/// The step's projected key and value rows first pass a 4-tap causal
+/// convolution (static `*_taps` weights, optional per-row `*_dynamic_taps`,
+/// the previous three rows in `*_history`) and a per-head RMS norm (keys
+/// clipped at `key_clip`), and land in `key_pages`/`value_pages` at
+/// positions `attention.start ..` through `page_ids`. Attention then reads
+/// rows `range.visible_start ..` back, windowed when `attention.window` is
+/// nonzero. `relative` carries `[rows * q_heads, relative_extent]` logits
+/// added by distance. The result carries the attended heads and the next
+/// three-row histories.
+pub const PagedRelativeAttentionRequest = struct {
+    /// The lane of a batched decode step whose position, range and page
+    /// table these are (`PlanCompute.beginStepLanes`); 0 outside one.
+    lane: u2 = 0,
+    query: CT,
+    relative: ?CT = null,
+    sinks: CT,
+    gates: CT,
+    key: CT,
+    value: CT,
+    key_taps: CT,
+    value_taps: CT,
+    key_dynamic_taps: ?CT = null,
+    value_dynamic_taps: ?CT = null,
+    key_history: ?CT = null,
+    value_history: ?CT = null,
+    key_pages: CT,
+    value_pages: CT,
+    page_ids: CT,
+    range: PagedKvRange,
+    format: PagedKvPlaneFormat = .bf16,
+    attention: PagedRelativeQuery,
+    conv_output_scale: f32,
+    key_clip: f32,
+    epsilon: f32,
+};
+
+pub const PagedRelativeAttentionResult = struct {
+    output: CT,
+    next_key_history: CT,
+    next_value_history: CT,
+};
+
+/// `previous + a + b` over BF16 rows, `previous` optional; BF16 out.
+pub const ResidualSum3Request = struct {
+    previous: ?CT = null,
+    a: CT,
+    b: CT,
+    values: u32,
+};
 
 /// Prepare the page-backed packed projections consumed by the qualified A4B
 /// layer-0 device-mapped MoE path. The backend must keep this bounded to the
@@ -1026,6 +2289,25 @@ pub const DecoderRuntimeApplyRmsNormLinearSampleRequest = backend_contracts.Deco
 pub const DecoderRuntimeSampleResidentLogitsRequest = backend_contracts.DecoderRuntimeSampleResidentLogitsRequest;
 pub const DecoderRuntimePrepareLinearRequest = backend_contracts.DecoderRuntimePrepareLinearRequest;
 pub const DecoderRuntimeEnsureLinearSlotRequest = backend_contracts.DecoderRuntimeEnsureLinearSlotRequest;
+
+/// `ComputeBackend.qkvIntoCache`: `input` is `[1, in_dim]`; each weight is
+/// `[out_dim, in_dim]`, a null bias zero; `keys` and `values` are
+/// `[capacity, out_dim]` caches whose row at the call's position it writes.
+pub const QkvIntoCacheRequest = struct {
+    input: CT,
+    q_weight: CT,
+    q_bias: ?CT,
+    k_weight: CT,
+    k_bias: ?CT,
+    v_weight: CT,
+    v_bias: ?CT,
+    keys: CT,
+    values: CT,
+    /// Rows of `input`, written to the cache rows from the call's position.
+    rows: usize = 1,
+    in_dim: usize,
+    out_dim: usize,
+};
 pub const DecoderRuntimeApplyLinearRequest = backend_contracts.DecoderRuntimeApplyLinearRequest;
 pub const DecoderRuntimeApplyLinearLayerNormRequest = backend_contracts.DecoderRuntimeApplyLinearLayerNormRequest;
 pub const DecoderRuntimeApplyFfnLayerNormRequest = backend_contracts.DecoderRuntimeApplyFfnLayerNormRequest;
@@ -1062,6 +2344,38 @@ pub const EmbeddingHeadParams = extern struct {
     pub fn validate(self: EmbeddingHeadParams) !void {
         if (self.source_rows == 0 or self.rows == 0 or self.source_heads == 0 or self.heads == 0 or self.heads % self.source_heads != 0 or self.dim == 0 or self.dim > 512 or self.dim % 2 != 0 or self.sequence == 0 or self.rotate > 1 or self.gather > 2 or self.weighted > 1 or !std.math.isFinite(self.scale) or !std.math.isFinite(self.theta) or self.theta <= 0 or !std.math.isFinite(self.eps) or self.eps <= 0 or @as(usize, self.start) + @as(usize, self.source_heads) * self.dim > self.stride or (self.gather != 1 and self.rows > self.source_rows)) return error.InvalidTensorShape;
     }
+};
+
+/// `ComputeBackend.embeddingCompactAttention`.
+pub const EmbeddingAttentionParams = extern struct {
+    rows: u32,
+    hidden: u32,
+    heads: u32,
+    kv_heads: u32,
+    dim: u32,
+    /// Positions repeat every `sequence` rows when no positions are given.
+    sequence: u32,
+    eps: f32,
+    theta: f32,
+    score_scale: f32,
+};
+
+/// `ComputeBackend.embeddingFeedForwardBlock`.
+pub const EmbeddingFeedForwardParams = extern struct {
+    rows: u32,
+    hidden: u32,
+    intermediate: u32,
+    eps: f32,
+};
+
+/// `ComputeBackend.embeddingPerLayerInput`.
+pub const EmbeddingPerLayerParams = extern struct {
+    rows: u32,
+    hidden: u32,
+    width: u32,
+    eps: f32,
+    /// Applied to the projected embeddings before the norm.
+    scale: f32,
 };
 
 pub const VisionNormRopeParams = extern struct {
@@ -1170,6 +2484,7 @@ pub const DecoderRuntimeApplyMultiplyAdd2Request = backend_contracts.DecoderRunt
 pub const RunDenseFfnResidualRequest = backend_contracts.RunDenseFfnResidualRequest;
 pub const RunGatedFfnResidualRequest = backend_contracts.RunGatedFfnResidualRequest;
 pub const GatedFfnNoBiasRequest = backend_contracts.GatedFfnNoBiasRequest;
+pub const PreNormCausalAttentionRequest = backend_contracts.PreNormCausalAttentionRequest;
 pub const RunAttentionRequest = backend_contracts.RunAttentionRequest;
 pub const DeepSeekV4CompressedAttentionPath = backend_contracts.DeepSeekV4CompressedAttentionPath;
 pub const DeepSeekV4CompressedComponentRequest = backend_contracts.DeepSeekV4CompressedComponentRequest;
@@ -1372,6 +2687,7 @@ pub const NativeQuantTimingStats = struct {
     decoder_runtime_frame_gpu_nanos: u128 = 0,
     metal_stage_timing: MetalStageTimingSnapshot = .{},
     metal_dense_causal_hd128_dispatches: u64 = 0,
+    metal_dense_causal_prefill_sg8_dispatches: u64 = 0,
     metal_tensor_device_owned_buffers_created: u64 = 0,
     metal_tensor_device_owned_buffers_released: u64 = 0,
     metal_tensor_device_owned_live_bytes: u64 = 0,
@@ -1498,11 +2814,11 @@ pub const NativeQuantTimingStats = struct {
     metal_runtime_decode_gqa_split_below_min_kv_calls: u64 = 0,
     metal_runtime_decode_gqa_split_fallback_calls: u64 = 0,
     metal_runtime_generated_attention_decode_1x_calls: u64 = 0,
+    metal_runtime_shared_decode_attention_calls: u64 = 0,
     metal_runtime_generated_attention_flash_prefill_calls: u64 = 0,
     metal_runtime_generated_attention_flash_prefill_hd512_calls: u64 = 0,
     metal_runtime_attention_prefill_direct_kv_calls: u64 = 0,
     metal_runtime_attention_prefill_paged_kv_calls: u64 = 0,
-    metal_runtime_generated_rms_norm_calls: u64 = 0,
     metal_runtime_prepared_frame_fast_path_calls: u64 = 0,
     metal_runtime_prepared_frame_fallback_calls: u64 = 0,
     metal_runtime_full_vocab_nucleus_sample_calls: u64 = 0,
@@ -2196,6 +3512,29 @@ pub const ColdCleanupServices = struct {
     detach_dense_f32: ?*const fn (*const ComputeBackend, []const CT, *const anyopaque, @import("../execution/cleanup_context.zig").Context) anyerror!?DetachedDenseF32Payload = null,
 };
 
+/// One layer's keys or values of one sequence in paged KV storage
+/// (`VTable.pagedKvView`). No sliding window: positions are absolute.
+pub const PagedKvViewRequest = struct {
+    manager: *runtime.kv.manager.KvManager,
+    sequence_id: runtime.kv.manager.SequenceId,
+    pool_id: runtime.kv.block.KvPoolId,
+    layer_index: usize,
+    plane: enum { keys, values },
+    /// The device KV storage of a device backend (CUDA, Metal), whose paged
+    /// fast paths key on it rather than on `manager`.
+    kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime = null,
+    kv_heads: usize = 0,
+    head_dim: usize = 0,
+    /// The sequence's ring policy for sliding layers
+    /// (`KvCacheView.max_inflight_tokens`, `allow_swa_ring`): every write
+    /// must ask for the ring its prefill made.
+    max_inflight_tokens: usize = 0,
+    allow_swa_ring: bool = false,
+    /// The layer's sliding window, zero for a global layer. A backend that
+    /// keeps only the window's rows needs it on writes made through the view.
+    sliding_window: usize = 0,
+};
+
 pub const ComputeBackend = struct {
     /// Bind a caller-supplied exact outer cleanup boundary. No token/epoch
     /// is stored in this backend value; only explicit target owners support it.
@@ -2305,108 +3644,29 @@ pub const ComputeBackend = struct {
         if (self.execution_control) |control| try control.check();
     }
 
-    /// Executes only a resident implementation. This contract intentionally has
-    /// no generic/host fallback and is safe to use with request-local budgets.
-    pub fn glinerBoundaryDevice(self: *const ComputeBackend, request: *const gliner_boundary_device.Request) !CT {
-        errdefer self.cancelGlinerBoundaryOwnedScope();
+    /// A strict F32 boundary result read into `output`, with no host
+    /// fallback (`boundaryDownload`).
+    pub fn boundaryDownload(self: *const ComputeBackend, tensor: CT, output: []f32) !void {
         try self.checkExecutionControl();
-        const op = self.vtable.regions.relative_boundary.device orelse return error.UnsupportedGlinerBoundaryDevice;
-        const output = try op(self.ptr, request);
-        errdefer self.free(output);
-        try self.checkExecutionControl();
-        return output;
-    }
-
-    /// Fixed-shape, strictly resident FP32 Q/K/V projection. This remains a
-    /// separate boundary contract so generic multi-dot outputs cannot escape
-    /// the request scope's physical ownership and accounting.
-    pub fn glinerBoundaryPackedQkv(self: *const ComputeBackend, request: *const gliner_boundary_device.PackedQkvRequest) !gliner_boundary_device.PackedQkvResult {
-        errdefer self.cancelGlinerBoundaryOwnedScope();
-        try self.checkExecutionControl();
-        const op = self.vtable.regions.relative_boundary.packedQkv orelse return error.UnsupportedGlinerBoundaryPackedQkv;
-        const output = try op(self.ptr, request);
-        errdefer {
-            self.free(output.query);
-            self.free(output.key);
-            self.free(output.value);
-        }
-        try self.checkExecutionControl();
-        return output;
-    }
-
-    pub fn glinerBoundaryFusedFfn(self: *const ComputeBackend, request: *const gliner_boundary_device.FusedFfnRequest) !CT {
-        errdefer self.cancelGlinerBoundaryOwnedScope();
-        try self.checkExecutionControl();
-        const op = self.vtable.regions.relative_boundary.fusedFfn orelse return error.UnsupportedGlinerBoundaryFusedFfn;
-        const output = try op(self.ptr, request);
-        errdefer self.free(output);
-        try self.checkExecutionControl();
-        return output;
-    }
-
-    pub fn glinerBoundaryFusedFfnAvailable(self: *const ComputeBackend) bool {
-        const op = self.vtable.regions.relative_boundary.fusedFfnAvailable orelse return false;
-        return op(self.ptr);
-    }
-
-    pub fn glinerBoundaryDownload(self: *const ComputeBackend, tensor: CT, output: []f32) !void {
-        errdefer self.cancelGlinerBoundaryOwnedScope();
-        try self.checkExecutionControl();
-        const op = self.vtable.regions.relative_boundary.download orelse return error.UnsupportedGlinerBoundaryDevice;
+        const op = self.vtable.boundaryDownload orelse return error.UnsupportedGlinerBoundaryDevice;
         try op(self.ptr, tensor, output);
         try self.checkExecutionControl();
     }
 
-    fn cancelGlinerBoundaryOwnedScope(self: *const ComputeBackend) void {
-        const op = self.vtable.regions.relative_boundary.scope orelse return;
-        const state = op(self.ptr, &.{ .snapshot = {} }) catch return;
-        if (state.active) _ = op(self.ptr, &.{ .cancel = .{ .generation = state.generation } }) catch {};
-    }
-
-    /// Explicit ownership of the existing serial Metal frame. Cleanup and
-    /// snapshots must remain available after a request's control is cancelled.
-    pub fn glinerBoundaryScope(self: *const ComputeBackend, request: *const gliner_boundary_device.ScopeRequest) !gliner_boundary_device.ScopeStats {
-        const op = self.vtable.regions.relative_boundary.scope orelse return error.UnsupportedGlinerBoundaryScope;
-        switch (request.*) {
-            .snapshot, .cancel => return op(self.ptr, request),
-            .begin => {
-                try self.checkExecutionControl();
-                const result = try op(self.ptr, request);
-                errdefer _ = op(self.ptr, &.{ .cancel = .{ .generation = result.generation } }) catch {};
-                try self.checkExecutionControl();
-                return result;
-            },
-            .finish => |finish| {
-                self.checkExecutionControl() catch |err| {
-                    _ = op(self.ptr, &.{ .cancel = .{ .generation = finish.generation } }) catch {};
-                    return err;
-                };
-                const result = try op(self.ptr, request);
-                try self.checkExecutionControl();
-                return result;
-            },
-        }
-    }
-
-    /// Private session preparation grant on a freshly leased request wrapper.
-    /// It never persists request controls or CT handles in the physical owner.
-    pub fn glinerBoundaryResidentPreparation(self: *const ComputeBackend, enabled: bool) !void {
-        const op = self.vtable.regions.relative_boundary.residentPreparation orelse return error.UnsupportedGlinerBoundaryResidentWeights;
-        if (!enabled) return op(self.ptr, false);
-        try self.checkExecutionControl();
-        try op(self.ptr, true);
-        errdefer op(self.ptr, false) catch {};
-        try self.checkExecutionControl();
-    }
-
-    pub fn decoderWorkspace(self: *const ComputeBackend) ?*const DecoderWorkspace {
-        const kernels = self.vtable.kernels orelse return null;
-        const workspace = kernels.decoderWorkspace orelse return null;
-        return if (kernels.accepts(self.vtable)) workspace else null;
-    }
-
     pub fn kind(self: *const ComputeBackend) BackendKind {
         return self.vtable.backendKind(self.ptr);
+    }
+
+    /// The backend of `backend_kind` itself, not a wrapper over one: only
+    /// then is `ptr` that backend's context.
+    pub fn isDirect(self: *const ComputeBackend, backend_kind: BackendKind) bool {
+        return !self.vtable.wraps and self.kind() == backend_kind;
+    }
+
+    /// What this backend prefers; model code reads these instead of its kind.
+    pub fn traits(self: *const ComputeBackend) BackendTraits {
+        if (self.vtable.backendTraits) |op| return op(self.ptr);
+        return BackendTraits.forKind(self.kind());
     }
 
     pub fn immutableResidentScalarF32(self: *const ComputeBackend, name: []const u8) !ImmutableScalarF32Lookup {
@@ -2512,6 +3772,19 @@ pub const ComputeBackend = struct {
         return op(self.ptr, request);
     }
 
+    /// The source-layout BF16 projection as a recordable entry; null when the
+    /// backend has no BF16 source arithmetic for it.
+    pub fn tryBf16SourceLinear(self: *const ComputeBackend, request: *const Bf16SourceLinear) !?CT {
+        const op = self.vtable.bf16SourceLinear orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn wideRowSoftmax(self: *const ComputeBackend, request: *const WideRowSoftmaxRequest) !?CT {
+        const op = self.vtable.wideRowSoftmax orelse return null;
+        if (request.width == 0) return error.InvalidShape;
+        return op(self.ptr, request);
+    }
+
     pub fn tryRoundBf16F32(self: *const ComputeBackend, tensor: CT) !?CT {
         const op = self.vtable.roundBf16F32 orelse return null;
         if (self.vtable.operation_services) |services| {
@@ -2612,6 +3885,7 @@ pub const ComputeBackend = struct {
     /// ComputeBackend methods below are compatibility adapters into these tables.
     pub const Regions = struct {
         commands: CommandSubmissionRegion = .{},
+        plan_segment: PlanSegmentRegion = .{},
         window_attention: WindowAttentionRegion = .{},
         action_scoring: ActionScoringRegion = .{},
         sequence_encoder: SequenceEncoderRegion = .{},
@@ -2623,12 +3897,128 @@ pub const ComputeBackend = struct {
         sequence_projection: SequenceProjectionRegion = .{},
         relative_encoder: RelativeEncoderRegion = .{},
         decoder: DecoderRegion = .{},
-        relative_boundary: RelativeBoundaryRegion = .{},
         replay: ReplayRegion = .{},
     };
 
     /// Device command batching is shared by encoders, pooling, projections and
     /// decoders. Model-specific preparation/checkpoints remain in their region.
+    /// One segment of a planned forward as one device submission (a CUDA
+    /// graph). Only the plan executor (`plan/compute.zig`) calls these: unlike
+    /// `commands` frames, model code never opens one. `submit` failing means
+    /// nothing of the segment ran, so it can run again without a frame.
+    /// A decode step's place in its sequence: the cache position it writes
+    /// and the live length it attends over (`PlanCompute.beginStep`).
+    pub const PlanStep = struct {
+        position: usize,
+        length: usize,
+        /// The rotary position when it is not the cache row (M-RoPE text
+        /// after an image, `PlanCompute.beginStepShifted`).
+        rope_position: ?usize = null,
+        /// A batched step's lanes (`PlanCompute.beginStepLanes`), each its
+        /// own sequence; lane 0 is `position` and `length`. 0 outside one.
+        lane_count: u8 = 0,
+        lanes: [max_step_lanes]StepLane = @splat(.{}),
+    };
+
+    pub const max_step_lanes = 4;
+
+    /// One sequence of a batched decode step: the cache row it writes, the
+    /// live length it attends over and its local window's first key.
+    pub const StepLane = struct { position: usize = 0, length: usize = 0, window_start: usize = 0 };
+
+    /// A plan segment about to run as one frame.
+    pub const PlanSegmentFrame = struct {
+        /// The forward's key and the segment's ordinal in it. A relaunchable
+        /// frame's key also covers what its calls are, so a forward whose
+        /// calls change gets other frames.
+        key: u64,
+        /// Guided, and every run under `key` makes the same calls on the
+        /// same operands, but for the step's position and length where
+        /// `step` is set. Only such a segment may be relaunched.
+        relaunchable: bool = false,
+        /// The forward is a decode step. Calls of the segment that took its
+        /// position or length are all `PlanSegmentRegion.step_ops`; the
+        /// backend runs those so that one recording serves every step, and
+        /// leaves the frame unverified when it cannot.
+        step: ?PlanStep = null,
+        /// Tensors the segment reads that exist before it, in first-use
+        /// order, and whether the plan frees each one inside the segment.
+        inputs: []const CT = &.{},
+        dying: []const bool = &.{},
+        /// Inputs that are new tensors every run (a one-shot encoder's rows,
+        /// `Options.foreign_by_order`) and that the segment only reads: it
+        /// neither frees nor writes them. A backend may record the frame
+        /// over its own copy of each and, to relaunch, copy the new one in.
+        /// Empty, or one flag per input.
+        staged: []const bool = &.{},
+    };
+
+    pub const PlanSegmentRegion = struct {
+        begin: ?*const fn (ctx: *anyopaque, frame: *const PlanSegmentFrame) anyerror!bool = null,
+        /// End the frame and run it. `outputs` are the segment's results that
+        /// outlive it, in node order, when the frame is relaunchable.
+        submit: ?*const fn (ctx: *anyopaque, outputs: ?[]const CT) anyerror!void = null,
+        cancel: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+        /// Run a relaunchable segment again without its calls: the backend
+        /// replays what the recorded frame allocated and freed, fills
+        /// `outputs` with the results, and launches the recording. False
+        /// declines before anything happened; the segment then runs as
+        /// usual.
+        relaunch: ?*const fn (ctx: *anyopaque, frame: *const PlanSegmentFrame, outputs: []CT) anyerror!bool = null,
+        /// Entries, by name, whose position and length operands a recorded
+        /// frame reads from the device when its frame carries a `step`.
+        step_ops: []const []const u8 = &.{},
+        /// Run the next segment unframed as a frame carrying `step` would
+        /// run it, or stop with null. The plan calls it around each segment
+        /// of a forward whose device allocations are being recorded
+        /// (`begin_forward` returned false) that a replayed forward could
+        /// relaunch: the calls take the routes and sizes they take inside
+        /// the frame, so the layout recorded here is the one the frames
+        /// replay, allocation for allocation.
+        rehearse: ?*const fn (ctx: *anyopaque, step: ?PlanStep) anyerror!void = null,
+        /// Bracket a guided forward under `key`, as the host arena is: a
+        /// backend can plan the forward's device allocations. `begin_forward`
+        /// returns false while it records them; segments of that forward,
+        /// and of unguided forwards, run without frames. `keep` is false
+        /// when the forward failed.
+        begin_forward: ?*const fn (ctx: *anyopaque, key: u64) bool = null,
+        end_forward: ?*const fn (ctx: *anyopaque, keep: bool) void = null,
+        forget_forward: ?*const fn (ctx: *anyopaque, key: u64) void = null,
+        /// Bracket every keyed forward, guided or not, for its temporaries:
+        /// those a replayed forward does not take from its arena (every one
+        /// of a forward that is still recorded or unguided). True when this
+        /// call opened the scope; the plan then closes it with
+        /// `end_temporaries`.
+        begin_temporaries: ?*const fn (ctx: *anyopaque) bool = null,
+        end_temporaries: ?*const fn (ctx: *anyopaque) void = null,
+        /// Forward replay (`plan.compute.PlanCompute.replay`): a verified
+        /// forward relaunches its recorded frames in order without running
+        /// its calls. `begin_sequence` saves the planned arena's whole
+        /// position (inside `begin_forward`); `end_sequence(false)` puts it
+        /// back, undoing every place, release and escape the relaunched
+        /// frames made, so a replay that a later frame refuses can run the
+        /// forward guided without waiting for the device.
+        begin_sequence: ?*const fn (ctx: *anyopaque) bool = null,
+        end_sequence: ?*const fn (ctx: *anyopaque, keep: bool) void = null,
+        /// The arena's position (`layout.Planner.state` and escapes), or
+        /// null outside a replayed forward: a replay must end where its
+        /// recording ended.
+        arena_state: ?*const fn (ctx: *anyopaque) ?u64 = null,
+        /// Hold a model-resident tensor (a model constant whose storage no
+        /// cache can retire or move) for a replay program: a token, never
+        /// 0, that `pinned_input` answers with the held tensor until
+        /// `unpin_input`, or null when `tensor` is not model-resident.
+        /// Tokens are unique across backend instances: another instance
+        /// answers null. The backend owns the held tensor; it goes with the
+        /// backend.
+        pin_input: ?*const fn (ctx: *anyopaque, tensor: CT) ?u64 = null,
+        pinned_input: ?*const fn (ctx: *anyopaque, token: u64) ?CT = null,
+        unpin_input: ?*const fn (ctx: *anyopaque, token: u64) void = null,
+        /// Bumped whenever the backend drops its model constants: a
+        /// program pinned under another generation is stale.
+        constant_generation: ?*const fn (ctx: *anyopaque) u64 = null,
+    };
+
     pub const CommandSubmissionRegion = struct {
         setPipelinedFrames: ?*const fn (ctx: *anyopaque, enabled: bool) bool = null,
         detachActivationViews: ?*const fn (ctx: *anyopaque) anyerror!void = null,
@@ -2773,6 +4163,12 @@ pub const ComputeBackend = struct {
         /// resident. Backends that do not expose resident slots leave this
         /// null and callers perform ordinary preparation.
         linearSlotPrepared: ?*const fn (ctx: *anyopaque, slot: usize, in_dim: usize, out_dim: usize) bool = null,
+        /// The binding generation of a resident slot (`prepared_binding`
+        /// kind: 1 linear, 2 layer norm), 0 when the slot holds nothing
+        /// live. A slot keeps its generation until it is rebound or
+        /// retired, so a caller that remembered a slot from `ensure*Slot`
+        /// may reuse it while the generation is unchanged.
+        preparedSlotGeneration: ?*const fn (ctx: *anyopaque, kind: u32, slot: usize) u64 = null,
         /// Reuse or prepare a backend-owned graph/runtime dense linear slot
         /// without exposing backend slot allocation policy to graph executors.
         ensureLinearSlot: ?*const fn (ctx: *anyopaque, request: *const DecoderRuntimeEnsureLinearSlotRequest) anyerror!?usize = null,
@@ -2797,6 +4193,18 @@ pub const ComputeBackend = struct {
         applyLinearKvInto: ?*const fn (ctx: *anyopaque, request: *const DecoderRuntimeApplyLinearQkvRequest, key: CT, value: CT) anyerror!bool = null,
         beginPlannedComputeScope: ?*const fn (ctx: *anyopaque) anyerror!bool = null,
         endPlannedComputeScope: ?*const fn (ctx: *anyopaque) void = null,
+        setParallelRowKernels: ?*const fn (ctx: *anyopaque, enabled: bool) void = null,
+        setRowInvariantKernels: ?*const fn (ctx: *anyopaque, enabled: bool) void = null,
+        setPrefillVisibleSpans: ?*const fn (ctx: *anyopaque, spans: []const [2]u32) bool = null,
+        streamFrame: ?*const fn (ctx: *anyopaque) void = null,
+        streamFrameAhead: ?*const fn (ctx: *anyopaque) void = null,
+        wake: ?*const fn (ctx: *anyopaque) void = null,
+        stageReadback: ?*const fn (ctx: *anyopaque, tensor: CT) void = null,
+        /// Copy the first value of `tensor` into mapped token slot `slot`
+        /// inside the open frame. False when the frame cannot carry it.
+        stageToken: ?*const fn (ctx: *anyopaque, tensor: CT, slot: usize) bool = null,
+        /// The value a finished frame staged into `slot`.
+        stagedToken: ?*const fn (ctx: *anyopaque, slot: usize) ?f32 = null,
         /// Apply an activation inside the backend-owned decoder runtime.
         applyActivation: ?*const fn (ctx: *anyopaque, request: *const DecoderRuntimeApplyActivationRequest) anyerror!?CT = null,
         /// Apply tanh-approx GELU backward inside the backend runtime:
@@ -2825,16 +4233,6 @@ pub const ComputeBackend = struct {
         applyMultiplyAdd: ?*const fn (ctx: *anyopaque, request: *const DecoderRuntimeApplyMultiplyAddRequest) anyerror!?CT = null,
         /// Apply `lhs0 * rhs0 + lhs1 * rhs1` inside the backend runtime.
         applyMultiplyAdd2: ?*const fn (ctx: *anyopaque, request: *const DecoderRuntimeApplyMultiplyAdd2Request) anyerror!?CT = null,
-    };
-
-    pub const RelativeBoundaryRegion = struct {
-        device: ?*const fn (ctx: *anyopaque, request: *const gliner_boundary_device.Request) anyerror!CT = null,
-        packedQkv: ?*const fn (ctx: *anyopaque, request: *const gliner_boundary_device.PackedQkvRequest) anyerror!gliner_boundary_device.PackedQkvResult = null,
-        fusedFfnAvailable: ?*const fn (ctx: *anyopaque) bool = null,
-        fusedFfn: ?*const fn (ctx: *anyopaque, request: *const gliner_boundary_device.FusedFfnRequest) anyerror!CT = null,
-        scope: ?*const fn (ctx: *anyopaque, request: *const gliner_boundary_device.ScopeRequest) anyerror!gliner_boundary_device.ScopeStats = null,
-        residentPreparation: ?*const fn (ctx: *anyopaque, enabled: bool) anyerror!void = null,
-        download: ?*const fn (ctx: *anyopaque, tensor: CT, output: []f32) anyerror!void = null,
     };
 
     pub const ReplayRegion = struct {
@@ -2920,7 +4318,6 @@ pub const ComputeBackend = struct {
     };
 
     pub const AudioAttentionRegion = struct {
-        localRelative: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams) anyerror!?CT = null,
         localRelativeInto: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams, destination: LocalRelativeDestination, control: ?InferenceExecutionControl) anyerror!bool = null,
         packedLocalRelative: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams) anyerror!?CT = null,
     };
@@ -2960,27 +4357,13 @@ pub const ComputeBackend = struct {
     };
 
     pub const TokenSelectionRegion = struct {
-        encodeLogitsStats: ?*const fn (ctx: *anyopaque, logits: CT, params: *const WhisperLogitsParams, suppress_ids: []const i32) anyerror!bool = null,
         readLogitsStats: ?*const fn (ctx: *anyopaque, slot: usize, out: *WhisperLogitsStatsRaw) bool = null,
         writeGrammar: ?*const fn (ctx: *anyopaque, state: *const WhisperGrammarState) bool = null,
     };
 
     pub const VisionRegion = struct {
-        splitRotaryQkv: ?*const fn (ctx: *anyopaque, input: CT, rows: usize, hidden: usize, head_dim: usize, theta: f32, positions: []const u32) anyerror!?SplitLastDim3Result = null,
         setWorkspace: ?*const fn (ctx: *anyopaque, spec: ?VisionWorkspaceSpec) anyerror!bool = null,
         requireWorkspace: ?*const fn (ctx: *anyopaque, required: bool) bool = null,
-        /// Optional model-scoped vision-attention routes. They have the same unmasked,
-        /// unbiased semantics as scaledDotProductAttention with an empty mask,
-        /// but lets a backend select a model-scoped kernel without changing
-        /// unrelated vision encoders that happen to share a tensor shape.
-        unmaskedF32: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
-        unmaskedRetrieval: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
-        unmaskedTensorCore: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
-        /// Explicit permission for a qualified reduced-storage schedule;
-        /// providers may retain full precision when the plan is ineligible.
-        unmaskedReduced: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
-        /// Subsequent projected batches in a long video can amortize a wider score tile.
-        unmaskedVideoBatch: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
         tryUnmaskedRetrieval: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!?CT = null,
         /// Complete official EmbeddingGemma2 HF vision encoder. The input and
         /// output are token-major F32 `[sequence, 768]`. A backend may decline
@@ -2997,18 +4380,6 @@ pub const ComputeBackend = struct {
     };
 
     pub const SpeculativeRegion = struct {
-        /// Gemma4 MTP masked embedding selection. Backends may keep centroid
-        /// top-k and restricted-token argmax on device; callers fall back to
-        /// the portable host implementation when unsupported.
-        maskedArgmax: ?*const fn (ctx: *anyopaque, request: *const Gemma4MtpMaskedArgmaxRequest) anyerror!?u32 = null,
-        /// Gemma4 MTP masked embedding selection fused with the assistant
-        /// hidden-to-centroid projection. Backends return null when unsupported
-        /// so callers can use centroid linear + masked argmax.
-        maskedSelect: ?*const fn (ctx: *anyopaque, request: *const Gemma4MtpMaskedSelectRequest) anyerror!?u32 = null,
-        /// Gemma4 MTP masked embedding selection fused all the way from
-        /// assistant hidden state to the restricted LM-head argmax. Backends
-        /// return null when unsupported so callers can compute full logits.
-        maskedSelectFromHidden: ?*const fn (ctx: *anyopaque, request: *const Gemma4MtpMaskedSelectFromHiddenRequest) anyerror!?u32 = null,
         /// Gemma4 MTP preprojection helper. Backends may fuse the target
         /// embedding/activation concat with pre_projection.weight; callers
         /// fall back to concat + linear when unsupported.
@@ -3024,7 +4395,6 @@ pub const ComputeBackend = struct {
         /// backend-owned slot layout. Backends return null when the shape/path
         /// should use the ordinary eager attention + SwiGLU sequence.
         rotaryLayer: ?*const fn (ctx: *anyopaque, request: *const NomicBertEncoderLayerRequest) anyerror!?CT = null,
-        poolNormalize: ?*const fn (ctx: *anyopaque, request: *const MaskedMeanNormalizeRequest) anyerror!?CT = null,
     };
 
     pub const ActionScoringRegion = struct {
@@ -3048,11 +4418,18 @@ pub const ComputeBackend = struct {
     pub const VTable = struct {
         mergeRelativeAttentionF32: ?*const fn (ctx: *anyopaque, previous: RelativeAttentionState, next: RelativeAttentionState, heads: u32, queries: u32, dim: u32) anyerror!?RelativeAttentionState = null,
         relativeScoreSoftmaxF32: ?*const fn (ctx: *anyopaque, content: CT, relative: CT, rows: RelativeScoreRows, scale: f32, publish_mass: bool) anyerror!?RelativeScoreSoftmax = null,
+        /// `relativeScoreSoftmaxF32` without the mass: one tensor, so a plan
+        /// can defer it instead of ending its segment.
+        relativeScoreProbabilitiesF32: ?*const fn (ctx: *anyopaque, content: CT, relative: CT, rows: RelativeScoreRows, scale: f32) anyerror!?CT = null,
         /// Semantic residual publication; omitted by native providers to retain
         /// their existing tuned add/scale operations.
         residual: ?*const fn (ctx: *anyopaque, request: ResidualOperation) anyerror!CT = null,
         regions: Regions = .{},
+        /// The table of a wrapper (a plan) over another backend: it reports
+        /// that backend's kind, but `ptr` is the wrapper's.
+        wraps: bool = false,
         backendKind: *const fn (ctx: *anyopaque) BackendKind,
+        backendTraits: ?*const fn (ctx: *anyopaque) BackendTraits = null,
         kernels: ?*const KernelBackend = null,
         deinitBackend: *const fn (ctx: *anyopaque) void,
         freeTensor: *const fn (ctx: *anyopaque, tensor: CT) void,
@@ -3102,6 +4479,10 @@ pub const ComputeBackend = struct {
         roundOwnedBf16F32: ?*const fn (ctx: *anyopaque, tensor: CT) anyerror!bool = null,
         sourceScalarStorage: ?*const fn (ctx: *anyopaque, program: SourceScalarProgram) SourceScalarStorage = null,
         bf16SourceOperation: ?*const fn (ctx: *anyopaque, request: *const Bf16SourceOperation) anyerror!?CT = null,
+        /// `Bf16SourceOperation.linear` as its own entry, so a plan can record
+        /// it. It always allocates its result: `output` must be null.
+        bf16SourceLinear: ?*const fn (ctx: *anyopaque, request: *const Bf16SourceLinear) anyerror!?CT = null,
+        wideRowSoftmax: ?*const fn (ctx: *anyopaque, request: *const WideRowSoftmaxRequest) anyerror!?CT = null,
         recordLossGradient: ?*const fn (ctx: *anyopaque, request: *const record_loss_math.Request) anyerror!void = null,
         listwiseLossGradient: ?*const fn (ctx: *anyopaque, request: *const listwise_loss_math.Request) anyerror!void = null,
         consistencyLossGradient: ?*const fn (ctx: *anyopaque, request: *const consistency_loss_math.Request) anyerror!void = null,
@@ -3177,8 +4558,6 @@ pub const ComputeBackend = struct {
         /// DeBERTa FFN block: activation(X @ W1^T + b1) @ W2^T + b2,
         /// residual add, then LayerNorm. Backends may keep the entire strip
         /// resident; callers fall back to the generic ops sequence.
-        debertaBf16Projections: ?*const fn (ctx: *anyopaque, request: *const DebertaBf16ProjectionsRequest) anyerror!?DebertaBf16ProjectionsResult = null,
-
         denseFfnLayerNorm: ?*const fn (ctx: *anyopaque, request: *const DenseFfnLayerNormRequest) anyerror!?CT = null,
 
         /// Dense projection, residual add, then LayerNorm. Used by DeBERTa
@@ -3188,6 +4567,12 @@ pub const ComputeBackend = struct {
         /// Y = gelu(X @ W^T + bias). Backends may fuse projection,
         /// bias, and activation; callers fall back to linear + gelu.
         linearGelu: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
+        /// `geluExact(x · wᵀ + bias)` in one operation; a plan fusion of
+        /// `linear` and `geluExact` (`plan/traits.zig`), null to decline.
+        linearGeluExact: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
+        /// `(x · wᵀ + bias) + residual` in one operation; a plan fusion of
+        /// `linear` and an `add` whose first operand is the projection.
+        linearResidual: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize, residual: CT) anyerror!?CT = null,
         /// `silu(x · wᵀ + bias)` in one operation.
         linearSilu: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
         /// `(x · wᵀ + bias) * scale` in one operation.
@@ -3216,9 +4601,12 @@ pub const ComputeBackend = struct {
         /// halves of `[rows, 2 * dim]`, a centered depthwise convolution
         /// (`weight [dim, kernel_size]`, `bias [dim]`) and SiLU.
         gatedDepthwiseSilu: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, dim: usize, kernel_size: usize) anyerror!?CT = null,
-        /// Full-sequence zero-state recurrence: packed Q/K/V, sigmoid beta,
-        /// and exponential decay. Outputs F32 before gated normalization.
-        depthwiseGatedDelta: ?*const fn (ctx: *anyopaque, request: *const DepthwiseGatedDeltaRequest) anyerror!CT = null,
+        /// `DepthwiseGatedDeltaRequest`: zero-state recurrences over packed
+        /// sequences, optionally with the output projection and residual.
+        /// Null when the backend lacks the kernels for the geometry.
+        depthwiseGatedDelta: ?*const fn (ctx: *anyopaque, request: *const DepthwiseGatedDeltaRequest) anyerror!?CT = null,
+        /// `GatedDeltaStepRequest`: a step that carries its states in place.
+        gatedDeltaStep: ?*const fn (ctx: *anyopaque, request: *const GatedDeltaStepRequest) anyerror!?CT = null,
 
         /// `[channels, time_steps, freq_bins]` -> `[time_steps, freq_bins * channels]`
         /// (the Gemma 4 audio conv-stack flatten).
@@ -3243,6 +4631,10 @@ pub const ComputeBackend = struct {
         embeddingWorkspacePrepare: ?*const fn (ctx: *anyopaque, spec: EmbeddingWorkspaceSpec) anyerror!void = null,
         embeddingWorkspaceNorm: ?*const fn (ctx: *anyopaque, layer: usize, kind: EmbeddingModelWeight, input: CT, residual: ?CT, dim: usize, eps: f32, scale: f32) anyerror!?CT = null,
         maskedMeanSegments: ?*const fn (ctx: *anyopaque, input: CT, offsets: []const usize, width: usize) anyerror!?CT = null,
+        /// `maskedMeanSegments` with its `items + 1` row bounds already on the
+        /// device (I32), so a captured frame reads them as an input instead
+        /// of copying host bounds inside the capture.
+        maskedMeanSegmentsDevice: ?*const fn (ctx: *anyopaque, input: CT, offsets: CT, items: usize, width: usize) anyerror!?CT = null,
         maskedMeanBatch: ?*const fn (ctx: *anyopaque, input: CT, mask: ?[]const i64, batch: usize, sequence: usize, width: usize, dimensions: usize, normalize: bool) anyerror!?CT = null,
         embeddingComposeRows: ?*const fn (ctx: *anyopaque, wrappers: ?CT, media: CT, map: []const i32, width: usize) anyerror!?CT = null,
         embeddingMediaTemplate: ?*const fn (ctx: *anyopaque, key: u64, ids: ?[]const i64, mask: ?[]const i64) anyerror!?EmbeddingMediaTemplate = null,
@@ -3278,6 +4670,28 @@ pub const ComputeBackend = struct {
         /// Optional bounded projection/GELU pipeline; avoids full packed FFN output.
         embeddingStreamedFFN: ?*const fn (ctx: *anyopaque, layer: usize, input: CT, rows: usize, hidden: usize, intermediate: usize) anyerror!?CT = null,
         embeddingGatedFFN: ?*const fn (ctx: *anyopaque, layer: usize, input: CT, rows: usize, hidden: usize, intermediate: usize) anyerror!?CT = null,
+        /// One compact encoder layer's self-attention from its input rows:
+        /// the layer's input norm, the packed Q/K/V projection, per-head RMS norm and rotary
+        /// (query and key weighted, value unweighted), grouped attention over
+        /// each row's device key range (`metadata`, the ranges of
+        /// `SegmentAttentionGrouped`) and the output projection, with two-byte
+        /// rows between them. `positions` holds one i32 position per row, or
+        /// is null for row `r` at `r % sequence`. F32 rows in and out; null
+        /// where the backend has no such route.
+        embeddingCompactAttention: ?*const fn (ctx: *anyopaque, layer: usize, input: CT, positions: ?CT, metadata: CT, params: EmbeddingAttentionParams) anyerror!?CT = null,
+        /// A layer's per-layer input block: `project(gelu(gate(hidden)) *
+        /// norm(scale * slice(embeddings)))`, where `slice` is the layer's
+        /// rows of the per-layer model projection and `norm` the per-layer
+        /// projection norm. F32 rows in and out, the gated product in BF16;
+        /// null where the backend has no such route.
+        /// A compact encoder layer's feed-forward half from its input rows
+        /// and its attention output: `r = input + norm(attention)` (the
+        /// post-attention norm), then `r + norm(down(gelu(gate(n)) * up(n)))`
+        /// with `n` the pre-feed-forward norm of `r` (the post-feed-forward
+        /// norm outside). F32 rows in and out; null where the backend has no
+        /// such route.
+        embeddingFeedForwardBlock: ?*const fn (ctx: *anyopaque, layer: usize, input: CT, attention: CT, params: EmbeddingFeedForwardParams) anyerror!?CT = null,
+        embeddingPerLayerInput: ?*const fn (ctx: *anyopaque, layer: usize, hidden: CT, embeddings: CT, params: EmbeddingPerLayerParams) anyerror!?CT = null,
         packedGeluMultiply: ?*const fn (ctx: *anyopaque, input: CT, rows: usize, width: usize) anyerror!?CT = null,
         activationMultiply: ?*const fn (ctx: *anyopaque, gate: CT, up: CT, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
 
@@ -3289,6 +4703,19 @@ pub const ComputeBackend = struct {
         /// Y = activation(input @ weight^T) * sliceLastDim(source, start, start + out_dim).
         /// Backends may fuse Gemma4 QAT PLE gate projection with its activation/slice multiply.
         linearNoBiasActivationSliceLastDim: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, source: CT, rows: usize, in_dim: usize, out_dim: usize, start: usize, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
+
+        /// Y = activation(input @ gate_weight^T) * (input @ up_weight^T): a
+        /// gated FFN's gate and up projections and their product as one
+        /// stage (CUDA's one-row Q4_0 pair kernel the eager decode takes).
+        /// Null declines.
+        linearNoBiasPairActivation: ?*const fn (ctx: *anyopaque, input: CT, gate_weight: CT, up_weight: CT, rows: usize, in_dim: usize, out_dim: usize, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
+
+        /// Y = (activation(input @ gate_weight^T) * rhs) @ proj_weight^T:
+        /// a gated branch projected back (the plan's `gated-rhs-projection`
+        /// rewrite of linearNoBias -> activationMultiply -> linearNoBias).
+        /// `rhs` is [rows, mid_dim]. Backends may keep the product in a
+        /// narrower intermediate; null declines.
+        linearNoBiasActivationRhsProjection: ?*const fn (ctx: *anyopaque, input: CT, gate_weight: CT, rhs: CT, proj_weight: CT, rows: usize, in_dim: usize, mid_dim: usize, out_dim: usize, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
 
         /// Y = A * scalar[0] + B. The scalar scales the branch A before
         /// residual addition; it must not scale the residual B. Historical API
@@ -3325,10 +4752,16 @@ pub const ComputeBackend = struct {
         /// Y = (rms_norm(input, weight, dim, eps) + residual) * scalar[0].
         /// Backends may fuse Gemma4 PLE/post-FFN residual output-scale epilogues.
         rmsNormAddOutputScaleTensor: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, residual: CT, scalar: CT, dim: usize, eps: f32) anyerror!?CT = null,
+        /// One row's post-norm, residual add and the next pre-norm:
+        /// first = residual + rmsNorm(input, post_weight), second =
+        /// rmsNorm(first, pre_weight). Both are new tensors; null declines.
+        rmsNormAddRmsNormTensor: ?*const fn (ctx: *anyopaque, input: CT, post_weight: CT, residual: CT, pre_weight: CT, dim: usize, eps: f32) anyerror!?LinearNoBiasPairResult = null,
 
         /// Y = rope(rms_norm_heads(input, weight, eps), ...), optionally scaled.
         /// Backends may fuse Gemma/Qwen Q/K head norm immediately followed by RoPE.
         rmsNormHeadsRope: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, rows: usize, total_dim: usize, head_dim: usize, rope_dim: usize, eps: f32, theta: f32, freq_scale: f32, position_offset: usize, seq_len: usize, consecutive_pairs: bool, scale: f32) anyerror!?CT = null,
+        /// One token's Q, K and V head norms in one entry (`QkvHeadsNormRopeRequest`).
+        rmsNormQkvHeadsRope: ?*const fn (ctx: *anyopaque, request: *const QkvHeadsNormRopeRequest) anyerror!?LinearNoBiasTripleResult = null,
 
         /// Applies three RMSNorm weights to the same input. Backends may share
         /// the denominator reduction used by parallel FFN/router branches.
@@ -3338,6 +4771,12 @@ pub const ComputeBackend = struct {
         /// residual add used by Gemma 4 A4B decode.
         parallelFfnPostResidual: ?*const fn (ctx: *anyopaque, request: *const ParallelFfnPostResidualRequest) anyerror!?CT = null,
 
+        /// Multi-stream hyper-connection read/write around two unchanged
+        /// linear projections. See `MultiStreamGatedReadRequest`/
+        /// `MultiStreamGatedWriteRequest`.
+        multiStreamGatedRead: ?*const fn (ctx: *anyopaque, request: *const MultiStreamGatedReadRequest) anyerror!?MultiStreamGatedReadResult = null,
+        multiStreamGatedWrite: ?*const fn (ctx: *anyopaque, request: *const MultiStreamGatedWriteRequest) anyerror!?CT = null,
+
         /// Y = layer_norm(A + B). Backends may fuse residual add and layer norm;
         /// callers fall back to add + layerNorm.
         addLayerNorm: ?*const fn (ctx: *anyopaque, a: CT, b: CT, gamma: CT, beta: CT, dim: usize, eps: f32) anyerror!?CT = null,
@@ -3346,8 +4785,15 @@ pub const ComputeBackend = struct {
         addLayerNormSumCentered: ?*const fn (ctx: *anyopaque, a: CT, b: CT, gamma: CT, beta: CT, dim: usize, eps: f32) anyerror!?AddLayerNormSumResult = null,
         packedQkvRope: ?*const fn (ctx: *anyopaque, input: CT, positions: CT, hidden: usize, head_dim: usize, theta: f32) anyerror!?SplitLastDim3Result = null,
         ensureDeviceResident: ?*const fn (ctx: *anyopaque, tensor: CT) anyerror!?CT = null,
+        /// `ensureDeviceResident` that always answers a tensor: the resident
+        /// copy, or a second handle to `tensor`. Its answer does not depend
+        /// on where the tensor lives, so a plan records it like any other
+        /// operator instead of asking in the middle of a segment.
+        residentInput: ?*const fn (ctx: *anyopaque, tensor: CT) anyerror!CT = null,
         conv1dIm2col: ?*const fn (ctx: *anyopaque, input: CT, batch: usize, in_channels: usize, time_steps: usize, kernel_size: usize, stride: usize, padding: usize, time_major: bool) anyerror!?CT = null,
         embeddingLookupDeviceToken: ?*const fn (ctx: *anyopaque, weight: CT, token_slot: usize, dim: usize) anyerror!?CT = null,
+        /// Whether `embeddingLookupDeviceToken` can serve this table.
+        embeddingDeviceTokenTable: ?*const fn (ctx: *anyopaque, weight: CT, dim: usize) bool = null,
 
         /// Planned variant for graph executors that already selected a
         /// backend-specific operator. Backends that leave this null use
@@ -3382,6 +4828,16 @@ pub const ComputeBackend = struct {
         /// Backends return null when unsupported and the wrapper falls back to
         /// Q plus K/V pair projections.
         linearNoBiasQkv: ?*const fn (ctx: *anyopaque, input: CT, q_weight: CT, k_weight: CT, v_weight: CT, rows: usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) anyerror!?LinearNoBiasTripleResult = null,
+        /// See `ComputeBackend.linearQkv`.
+        linearQkv: ?*const fn (ctx: *anyopaque, input: CT, q_weight: CT, q_bias: ?CT, k_weight: CT, k_bias: ?CT, v_weight: CT, v_bias: ?CT, rows: usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) anyerror!?LinearNoBiasTripleResult = null,
+        /// See `ComputeBackend.linearNoBiasQuad`.
+        linearNoBiasQuad: ?*const fn (ctx: *anyopaque, input: CT, weights: []const CT, rows: usize, in_dim: usize, out_dims: []const usize) anyerror!?LinearNoBiasQuadResult = null,
+        /// `HeadNormMropeRequest`. Null when the backend has no fused kernel
+        /// for the geometry; the caller splits, normalizes and rotates.
+        headNormMrope: ?*const fn (ctx: *anyopaque, request: *const HeadNormMropeRequest) anyerror!?CT = null,
+        /// `InterleavedGateProjectionRequest`. Null when the backend has no
+        /// fused staging for the geometry.
+        interleavedGateProjection: ?*const fn (ctx: *anyopaque, request: *const InterleavedGateProjectionRequest) anyerror!?CT = null,
 
         /// Compute two biased linears that share the same input shape.
         /// Backends can apply bias inside their native quantized path;
@@ -3472,6 +4928,91 @@ pub const ComputeBackend = struct {
         /// Copy row_count contiguous rows from src into dst. Shapes are logical
         /// [*, cols] f32 row-major tensors. Returns false when unsupported.
         copyRows2D: ?*const fn (ctx: *anyopaque, dst: CT, dst_start_row: usize, src: CT, src_start_row: usize, row_count: usize, cols: usize) anyerror!bool = null,
+        /// Split packed vision QKV and rotate Q and K with two-axis positions
+        /// in resident storage (formerly in `regions.vision`, top-level so a
+        /// plan defers it). Null means the backend declined the layout before
+        /// encoding any work.
+        splitRotaryQkv: ?*const fn (ctx: *anyopaque, input: CT, rows: usize, hidden: usize, head_dim: usize, theta: f32, positions: []const u32) anyerror!?SplitLastDim3Result = null,
+        /// Optional model-scoped vision-attention routes (formerly in
+        /// `regions.vision`, top-level so a plan defers them). They have the same unmasked,
+        /// unbiased semantics as scaledDotProductAttention with an empty mask,
+        /// but lets a backend select a model-scoped kernel without changing
+        /// unrelated vision encoders that happen to share a tensor shape.
+        unmaskedAttentionF32: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
+        unmaskedAttentionRetrieval: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
+        unmaskedAttentionTensorCore: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
+        /// Unmasked attention that shares each key tile across a tile of
+        /// query rows, for any row count. Null when the backend has none or
+        /// declines the shape; the caller then keeps its dense attention.
+        unmaskedAttentionQueryTiles: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!?CT = null,
+        /// Explicit permission for a qualified reduced-storage schedule;
+        /// providers may retain full precision when the plan is ineligible.
+        unmaskedAttentionReduced: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
+        /// Subsequent projected batches in a long video can amortize a wider score tile.
+        unmaskedAttentionVideoBatch: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
+        /// Masked mean over each sequence's rows, optionally L2-normalized:
+        /// `[batch, seq_len, hidden]` to `[batch, hidden]`. A top-level
+        /// entry (formerly `regions.sequence_encoder.poolNormalize`), so a
+        /// plan defers it with the encoder. Null declines.
+        maskedMeanNormalize: ?*const fn (ctx: *anyopaque, request: *const MaskedMeanNormalizeRequest) anyerror!?CT = null,
+        /// Write `values` (`rows` x `cols`) into rows `[row, row + rows)` of
+        /// the long-lived `cache` in place (a KV cache, a state buffer). The
+        /// plan keeps writes in order and never drops one (`plan/traits.zig`
+        /// `writesOperand`); the cache itself enters a plan through `adopt`.
+        cacheWrite: ?*const fn (ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void = null,
+        /// Write key and value rows `[row, row + rows)` into a pair of
+        /// caches together: paged storage keeps a token's keys and values
+        /// in one write. An ordered effect under a plan, like `cacheWrite`.
+        kvCacheWrite: ?*const fn (ctx: *anyopaque, k_cache: CT, v_cache: CT, k: CT, v: CT, row: usize, rows: usize, cols: usize) anyerror!void = null,
+        /// Write a step's key and value rows `[row, row + rows)` into the
+        /// caches and attend over the first `row + rows`, as one call:
+        /// what a backend's paged attention does in one pass. A nonzero
+        /// `window` lets each query see only its last `window` positions.
+        /// Not pure, so a plan keeps it in order and never drops it. Null
+        /// declines; `ComputeBackend.cacheAppendAttention` then writes and
+        /// attends in two calls.
+        cacheAppendAttention: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT = null,
+        /// `cacheAppendAttention` on a sliding-window layer whose query
+        /// rows inside a visible span (`[first, end)` cache positions, in
+        /// order) also see every later row of that span. Null, or a null
+        /// result, declines; there is no fallback that applies the spans.
+        cacheAppendAttentionSpans: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize, spans: []const [2]u32) anyerror!?CT = null,
+        /// A tensor standing for one layer's keys or values of one sequence
+        /// in the backend's paged KV storage. `kvCacheWrite` and
+        /// `cacheAttention` read and write its pages through the sequence's
+        /// block table at run time, so paging stays a backend detail. Made
+        /// outside a plan (the request holds the manager) and adopted into
+        /// one; freeing it leaves the storage alone. Null declines.
+        pagedKvView: ?*const fn (ctx: *anyopaque, request: *const PagedKvViewRequest) anyerror!?CT = null,
+        /// Attention of `q` (`q_rows` rows of `heads * head_dim`) over the
+        /// first `length` rows of `k_cache` and `v_cache` (rows of
+        /// `kv_heads * head_dim`; each key head serves `heads / kv_heads`
+        /// query heads). With `causal`, query row i sees cache rows up to
+        /// `length - q_rows + i`, and a nonzero `window` keeps only its last
+        /// `window` of those. Null declines; `ComputeBackend.cacheAttention`
+        /// then reads a slice.
+        cacheAttention: ?*const fn (ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool, window: usize) anyerror!?CT = null,
+        /// One step row of each of several sequences at once: row b of `q`,
+        /// `k` and `v` is sequence b's, written into `k_caches[b]` and
+        /// `v_caches[b]` at row `rows[b]`, then attended over that cache's
+        /// first `rows[b] + 1` rows (or the last `window` of them). The
+        /// results come back as rows in the same order. The sequences'
+        /// positions are a slice, so a plan holds them as host data rather
+        /// than one scalar each. Null declines;
+        /// `ComputeBackend.cacheAppendAttentionRows` takes one sequence at a
+        /// time.
+        cacheAppendAttentionRows: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT = null,
+        /// The same without the write: row b of `q` attends over the first
+        /// `lengths[b]` rows of its caches.
+        cacheAttentionRows: ?*const fn (ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT = null,
+        /// Stage `stage` of the step a resident model registered with this
+        /// backend under `model` (a model with its own kernels and device
+        /// state, such as Qwen4). Its kernels take their positions and
+        /// tokens from the model's device state, so a step is the same
+        /// calls every time and a plan can relaunch it. `state` is the
+        /// device state the stage writes, which orders the stages under a
+        /// plan. Null where the backend keeps no resident models.
+        residentStage: ?*const fn (ctx: *anyopaque, model: u64, stage: u32, state: CT) anyerror!void = null,
 
         /// Concatenate two rank-2 tensors along rows:
         /// a:[rows_a, cols], b:[rows_b, cols] -> [rows_a + rows_b, cols]
@@ -3510,16 +5051,81 @@ pub const ComputeBackend = struct {
         /// logits. Returns flat row-major arrays of length rows * top_k.
         moeSelectRoutes: ?*const fn (ctx: *anyopaque, layer_index: usize, logits: CT, rows: usize, num_experts: usize, top_k: usize, logit_scale: f32, allocator: std.mem.Allocator) anyerror!?MoeRouteSelection = null,
 
-        /// Fused MoE forward: route selection + expert compute + scatter-add,
-        /// entirely on GPU with no CPU round-trips for routing. Backends that
-        /// don't support this return null, and the caller falls back to the
-        /// existing CPU-orchestrated path.
-        moeForwardFused: ?*const fn (ctx: *anyopaque, request: *const MoeForwardFusedRequest) anyerror!?CT = null,
-
         /// Execute a routed-expert decoder block. This is the MoE analogue of
         /// the dense/gated decoder-block contracts and should only exist where
         /// routed-expert execution is structurally distinct.
-        runMoeBlock: ?*const fn (ctx: *anyopaque, request: *const RunMoeBlockRequest) anyerror!?CT = null,
+        /// Device-only routing for plans: `moeSelectRoutesTensor` then
+        /// `moeRoutedExperts`, with the routes as explicit tensors.
+        moeSelectRoutesTensor: ?*const fn (ctx: *anyopaque, request: *const MoeSelectRoutesTensorRequest) anyerror!?MoeRoutes = null,
+        moeRoutedExperts: ?*const fn (ctx: *anyopaque, request: *const MoeRoutedExpertsRequest) anyerror!?CT = null,
+        /// Segmented grouped-query attention (`GroupedAttentionRequest`).
+        groupedAttention: ?*const fn (ctx: *anyopaque, request: *const GroupedAttentionRequest) anyerror!?CT = null,
+        /// The F16 key/value rows `groupedAttention` reads (`GroupedAttentionKeysF16`).
+        groupedAttentionKeysF16: ?*const fn (ctx: *anyopaque, rows: CT) anyerror!?CT = null,
+        /// A retained F16 cache extended by new rows (`GroupedAttentionRetainF16Request`).
+        groupedAttentionRetainF16: ?*const fn (ctx: *anyopaque, request: *const GroupedAttentionRetainF16Request) anyerror!?CT = null,
+        logitSoftcap: ?*const fn (ctx: *anyopaque, request: *const LogitSoftcapRequest) anyerror!?CT = null,
+        /// Residual stack depth mix (`ResidualDepthMixRequest`).
+        residualDepthMix: ?*const fn (ctx: *anyopaque, request: *const ResidualDepthMixRequest) anyerror!?CT = null,
+        /// Causal four-tap convolution with carried history (`CausalTapConvRequest`).
+        causalTapConv: ?*const fn (ctx: *anyopaque, request: *const CausalTapConvRequest) anyerror!?CausalTapConvResult = null,
+        /// Gated low-rank residual controller (`GatedResidualRequest`).
+        gatedResidual: ?*const fn (ctx: *anyopaque, request: *const GatedResidualRequest) anyerror!?CT = null,
+        /// Three one-row controllers over one bank (`GatedResidualThreeRequest`).
+        gatedResidualThree: ?*const fn (ctx: *anyopaque, request: *const GatedResidualThreeRequest) anyerror!?CT = null,
+        /// Per-head RMS norm with length-aware scaling (`LogScaledHeadNormRequest`).
+        logScaledHeadNorm: ?*const fn (ctx: *anyopaque, request: *const LogScaledHeadNormRequest) anyerror!?CT = null,
+        /// Normalized embedding rows (`IndexedRowRmsRequest`).
+        indexedRowRms: ?*const fn (ctx: *anyopaque, request: *const IndexedRowRmsRequest) anyerror!?CT = null,
+        /// Element view of a device tensor (`ElementViewRequest`).
+        elementView: ?*const fn (ctx: *anyopaque, request: *const ElementViewRequest) anyerror!?CT = null,
+        /// Device element copy (`CopyElementsRequest`); false when declined.
+        copyElements: ?*const fn (ctx: *anyopaque, request: *const CopyElementsRequest) anyerror!bool = null,
+        /// Device row copy (`CopyRowsRequest`); false when declined.
+        copyRows: ?*const fn (ctx: *anyopaque, request: *const CopyRowsRequest) anyerror!bool = null,
+        /// Greedy transducer joint input (`TransducerJointInputRequest`).
+        transducerJointInput: ?*const fn (ctx: *anyopaque, request: *const TransducerJointInputRequest) anyerror!?CT = null,
+        /// Greedy transducer walk (`TransducerAdvanceRequest`); false when declined.
+        transducerGreedyAdvance: ?*const fn (ctx: *anyopaque, request: *const TransducerAdvanceRequest) anyerror!bool = null,
+        /// Biased transducer walk (`TransducerBiasedAdvanceRequest`); false when declined.
+        transducerBiasedAdvance: ?*const fn (ctx: *anyopaque, request: *const TransducerBiasedAdvanceRequest) anyerror!bool = null,
+        /// Checkpoint copy of LSTM rows (`TransducerCheckpointRowsRequest`); false when declined.
+        transducerCheckpointRows: ?*const fn (ctx: *anyopaque, request: *const TransducerCheckpointRowsRequest) anyerror!bool = null,
+        /// Masked LSTM layer step (`LstmStepMaskedRequest`); false when declined.
+        lstmStepMasked: ?*const fn (ctx: *anyopaque, request: *const LstmStepMaskedRequest) anyerror!bool = null,
+        /// Transducer joint head over F16 weights (`TransducerJointHeadRequest`).
+        transducerJointHead: ?*const fn (ctx: *anyopaque, request: *const TransducerJointHeadRequest) anyerror!?CT = null,
+        /// BF16-weight projection (`Bf16LinearRequest`).
+        bf16Linear: ?*const fn (ctx: *anyopaque, request: *const Bf16LinearRequest) anyerror!?CT = null,
+        patchTransformerStage: ?*const fn (ctx: *anyopaque, request: *const PatchTransformerStageRequest) anyerror!?CT = null,
+        /// A vision encoder's bidirectional attention (`VisionAttentionRequest`).
+        visionAttention: ?*const fn (ctx: *anyopaque, request: *const VisionAttentionRequest) anyerror!?CT = null,
+        prepareBlockScaledExperts: ?*const fn (ctx: *anyopaque, request: *const PrepareBlockScaledExpertsRequest) anyerror!bool = null,
+        /// A Q8_0 projection weight from GGUF blocks (`DenseQ8FromBlocksRequest`).
+        denseQ8FromBlocks: ?*const fn (ctx: *anyopaque, request: *const DenseQ8FromBlocksRequest) anyerror!?CT = null,
+        /// A packed BF16 projection weight (`DenseBf16PackRequest`).
+        denseBf16Pack: ?*const fn (ctx: *anyopaque, request: *const DenseBf16PackRequest) anyerror!?CT = null,
+        /// A zeroed BF16 `[rows, cols]` tensor filled on the device, with no
+        /// host copy or synchronization (`zerosBf16`).
+        zerosBf16: ?*const fn (ctx: *anyopaque, rows: u32, cols: u32) anyerror!?CT = null,
+        /// Free the backend's idle cached temporaries (`trimTemporaries`).
+        trimTemporaries: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+        /// Head preparation and greedy choice (`GreedyHeadRequest`).
+        prepareGreedyHead: ?*const fn (ctx: *anyopaque, request: *const PrepareGreedyHeadRequest) anyerror!bool = null,
+        greedyHead: ?*const fn (ctx: *anyopaque, request: *const GreedyHeadRequest, allocator: std.mem.Allocator) anyerror!?[]u32 = null,
+        /// Causal paged relative attention step (`PagedRelativeAttentionRequest`).
+        pagedRelativeAttention: ?*const fn (ctx: *anyopaque, request: *const PagedRelativeAttentionRequest) anyerror!?PagedRelativeAttentionResult = null,
+        /// Three-way BF16 residual sum (`ResidualSum3Request`).
+        residualSum3: ?*const fn (ctx: *anyopaque, request: *const ResidualSum3Request) anyerror!?CT = null,
+        /// BF16 block decoder ops (`WeightedRowsRmsRequest` and following).
+        weightedRowsRms: ?*const fn (ctx: *anyopaque, request: *const WeightedRowsRmsRequest) anyerror!?CT = null,
+        residualAddRms: ?*const fn (ctx: *anyopaque, request: *const ResidualAddRmsRequest) anyerror!?ResidualAddRmsResult = null,
+        headRmsRope: ?*const fn (ctx: *anyopaque, request: *const HeadRmsRopeRequest) anyerror!?CT = null,
+        swigluBf16: ?*const fn (ctx: *anyopaque, request: *const SwigluBf16Request) anyerror!?CT = null,
+        blockGqaAttention: ?*const fn (ctx: *anyopaque, request: *const BlockGqaAttentionRequest) anyerror!?CT = null,
+        lowRankRecurrentGate: ?*const fn (ctx: *anyopaque, request: *const LowRankRecurrentGateRequest) anyerror!?LowRankRecurrentGateResult = null,
+        indexedRowGather: ?*const fn (ctx: *anyopaque, request: *const IndexedRowGatherRequest) anyerror!?CT = null,
+        softcappedSumArgmax: ?*const fn (ctx: *anyopaque, request: *const SoftcappedSumArgmaxRequest) anyerror!bool = null,
 
         /// Synchronously make the qualified layer-0 mapped expert projections
         /// GPU-visible during model preparation. Backends return null when the
@@ -3687,6 +5293,7 @@ pub const ComputeBackend = struct {
         /// Transformer-XL relative-position attention over one sequence; see
         /// `ComputeBackend.relativeShiftAttention`. Null declines.
         relativeShiftAttention: ?*const fn (ctx: *anyopaque, q_content: CT, q_position: CT, K: CT, V: CT, positions: CT, seq_len: usize, num_heads: usize, head_dim: usize, scale: f32) anyerror!?CT = null,
+        localRelativeAttention: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams) anyerror!?CT = null,
         /// Segment-masked attention for tree-packed sequences; see
         /// `SegmentAttention`. Null declines to the host implementation.
         segmentAttention: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, request: *const SegmentAttention) anyerror!?CT = null,
@@ -3722,6 +5329,43 @@ pub const ComputeBackend = struct {
         disentangledRelativeAttention: *const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, Q_r: CT, K_r: CT, mask: []const i64, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT,
         disentangledRelativeAttentionCompact: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, Q_r: CT, K_r: CT, relative_ids: []const i64, mask: []const i64, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!?CT = null,
         compactDebertaRelativeProjectionEnabled: ?*const fn (ctx: *anyopaque, seq_len: usize) bool = null,
+
+        /// Boundary operations as plan-recordable entries
+        /// (`gliner_boundary_device.UploadCall` and the calls after it):
+        /// the strict F32 device contracts of the GLiNER boundary forward,
+        /// on the backend's boundary kernels.
+        boundaryUpload: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.UploadCall) anyerror!CT = null,
+        boundaryWeight: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.WeightCall) anyerror!CT = null,
+        boundaryActivation: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.ActivationCall) anyerror!CT = null,
+        /// Read a strict F32 boundary tensor to host memory (fine-tuning and
+        /// test readbacks outside plans).
+        boundaryDownload: ?*const fn (ctx: *anyopaque, tensor: CT, output: []f32) anyerror!void = null,
+        /// Resident preparation of the model's immutable boundary owner:
+        /// grant it on a fresh backend, publish derived tables, revoke it.
+        boundaryResidentPreparation: ?*const fn (ctx: *anyopaque, enabled: bool) anyerror!void = null,
+        boundaryPublishDerived: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.PublishCall) anyerror!void = null,
+        boundaryLinear: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.LinearCall) anyerror!CT = null,
+        boundaryEmbedding: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.EmbeddingCall) anyerror!CT = null,
+        boundaryKernel: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.KernelCall) anyerror!CT = null,
+        /// DeBERTa disentangled attention with compact relative rows and a
+        /// device mask (`gliner_boundary_device.RelativeAttentionCall`).
+        relativeBoundaryAttention: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.RelativeAttentionCall) anyerror!CT = null,
+        /// One packed resident Q/K/V projection and the strict FP32 FFN
+        /// with its residual norm, with request-local scratch instead of a
+        /// request scope's workspace. `boundaryFusedFfnAvailable` reports whether the
+        /// device has the fused program.
+        boundaryPackedQkv: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.PackedQkvCall) anyerror!gliner_boundary_device.PackedQkvResult = null,
+        boundaryFusedFfn: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.FusedFfnRequest) anyerror!CT = null,
+        /// The three projections as one entry (one plan node instead of
+        /// three), each the same strict linear as `boundaryLinear`.
+        boundaryQkv: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.QkvCall) anyerror!gliner_boundary_device.PackedQkvResult = null,
+        boundaryFusedFfnAvailable: ?*const fn (ctx: *anyopaque) bool = null,
+        /// A copy of `input` (F32) in host-visible storage, written by the
+        /// device in the segment that produced it: reading it back then needs
+        /// no command of its own, so several readbacks after one segment
+        /// share that segment's one wait. Backends whose readbacks cost no
+        /// command leave it null.
+        stageReadback: ?*const fn (ctx: *anyopaque, input: CT) anyerror!CT = null,
 
         /// Optional cooperative form. The control is borrowed synchronously;
         /// tiled native kernels check it between bounded GEMM calls. Backends
@@ -3856,6 +5500,18 @@ pub const ComputeBackend = struct {
         /// The same device op accepts physical heads wider than their rotary prefix.
         mrope_strided_prefix: bool = false,
 
+        /// The most rows a model should give one prompt append (a prefill
+        /// chunk) on this backend, where that is narrower than the model's
+        /// own widest; 0 leaves the model's. A backend sets it where wider
+        /// appends stop buying throughput and their temporaries take the
+        /// memory the weights share (`metal_compute.zig`).
+        prompt_append_rows: u32 = 0,
+
+        /// `mrope` with the positions on the device (`[3 * token_count]`
+        /// I32, axis-major), so a recorded device frame (a CUDA graph)
+        /// relaunches over new positions. Null when the backend has none.
+        mropeTensor: ?*const fn (ctx: *anyopaque, input: CT, token_count: usize, head_dim: usize, theta: f32, freq_scale: f32, positions: CT, sections: [3]u32) anyerror!?CT = null,
+
         /// Qwen3-VL vision RoPE. `positions` is axis-major [height][width].
         /// Each axis owns half of the rotary frequencies in every head.
         embeddingHeadPrepare: ?*const fn (ctx: *anyopaque, input: CT, weight: ?CT, gather: ?CT, params: EmbeddingHeadParams) anyerror!CT = null,
@@ -3918,6 +5574,8 @@ pub const ComputeBackend = struct {
         /// tensor in its native logical dtype without widening through f32.
         exportTensorData: ?*const fn (ctx: *anyopaque, tensor: CT, allocator: std.mem.Allocator) anyerror!?ExportTensorData = null,
 
+        /// Read an ordered set of i32 scalar tensors in a single host transfer.
+        readTokenIds: ?*const fn (ctx: *anyopaque, tensors: []const CT, ids: []u32) anyerror!void = null,
         /// Enqueue a backend-side i32 scalar download without blocking the
         /// caller. The returned handle must be finished or drained before the
         /// backend is destroyed. Backends return null when unsupported.
@@ -3955,6 +5613,12 @@ pub const ComputeBackend = struct {
         /// declined. The caller has resolved the runtime shape and checked its extent.
         receiveFloat32: ?*const fn (*const ComputeBackend, *const ComputeBackend, CT, []const i32, usize) anyerror!?CT = null,
         copyTensorFromBackend: ?*const fn (ctx: *anyopaque, source: *const ComputeBackend, src_tensor: CT) anyerror!?CT = null,
+        /// Serve weight names that start with `prefix` from `companion`, a
+        /// backend of the same kind on the same device, with the prefix
+        /// removed. The tensors stay the companion's (one copy, freed through
+        /// it); this backend's kernels read them. Used to run a drafter in the
+        /// target's plan. A null companion detaches. False declines.
+        attachCompanionWeights: ?*const fn (ctx: *anyopaque, prefix: []const u8, companion: ?*const ComputeBackend) anyerror!bool = null,
 
         /// Return the logical tensor dtype when the backend can report it.
         tensorDType: ?*const fn (ctx: *anyopaque, tensor: CT) anyerror!tensor_mod.DType = null,
@@ -3976,15 +5640,26 @@ pub const ComputeBackend = struct {
         // state without knowing which accelerator owns them.
         trainingOverwriteF32: ?*const fn (ctx: *anyopaque, tensor: CT, data: []const f32, shape: []const i32) anyerror!void = null,
         trainingZeroF32: ?*const fn (ctx: *anyopaque, elem_count: usize, shape: []const i32) anyerror!CT = null,
+        /// A fresh, mutable f32 tensor with unspecified contents, the
+        /// destination of the out-of-place training entries below.
+        trainingFreshF32: ?*const fn (ctx: *anyopaque, shape: []const i32) anyerror!CT = null,
+        /// `accum = first ? grad * scale : accum + grad * scale`, in place.
         trainingAccumulateF32: ?*const fn (ctx: *anyopaque, accum: CT, grad: CT, elem_count: usize, scale: f32, first: bool) anyerror!void = null,
-        trainingAdamWManyF32: ?*const fn (ctx: *anyopaque, inputs: []const TrainingAdamWBatchInput, opts: TrainingAdamWBatchOptions) anyerror!void = null,
-        /// Allocates one fresh output per input. On error no output is returned.
-        trainingAccumulateIntoManyF32: ?*const fn (ctx: *anyopaque, inputs: []const TrainingAccumulateIntoInput, divisor: f32, renormalize: f32, outputs: []CT) anyerror!void = null,
-        /// AdamW that only reads weight/m/v, writing fresh outputs (grad is
-        /// still cleared) and setting `flag` (an f32 scalar the caller zeroed)
-        /// to 1 if any output is not finite. On error no output is returned.
-        trainingAdamWIntoManyF32: ?*const fn (ctx: *anyopaque, inputs: []const TrainingAdamWBatchInput, shapes: []const []const i32, opts: TrainingAdamWBatchOptions, outputs: []TrainingAdamWOutputs, flag: CT) anyerror!void = null,
-        trainingSumSquaresManyF32: ?*const fn (ctx: *anyopaque, inputs: []const TrainingSumSquaresInput) anyerror!f32 = null,
+        /// In-place AdamW over a batch of parameters.
+        trainingAdamWManyF32: ?*const fn (ctx: *anyopaque, request: *const TrainingAdamWManyRequest) anyerror!void = null,
+        /// Writes the caller's fresh outputs; see the request.
+        trainingAccumulateIntoManyF32: ?*const fn (ctx: *anyopaque, request: *const TrainingAccumulateIntoManyRequest) anyerror!void = null,
+        /// AdamW that only reads weight/m/v, writing the caller's fresh
+        /// outputs; see the request.
+        trainingAdamWIntoManyF32: ?*const fn (ctx: *anyopaque, request: *const TrainingAdamWIntoManyRequest) anyerror!void = null,
+        trainingSumSquaresManyF32: ?*const fn (ctx: *anyopaque, request: *const TrainingSumSquaresManyRequest) anyerror!f32 = null,
+        /// Frozen-readout training kernels with device-resident status; see
+        /// the requests. All write their tensor operands.
+        trainingGemmF32: ?*const fn (ctx: *anyopaque, request: *const TrainingGemmRequest) anyerror!void = null,
+        trainingVocabularyLossF32: ?*const fn (ctx: *anyopaque, request: *const TrainingVocabularyLossRequest) anyerror!void = null,
+        trainingNormsF32: ?*const fn (ctx: *anyopaque, request: *const TrainingNormsRequest) anyerror!void = null,
+        trainingAdamWStepF32: ?*const fn (ctx: *anyopaque, request: *const TrainingAdamWStepRequest) anyerror!void = null,
+        trainingAllReduceF32: ?*const fn (ctx: *anyopaque, request: *const TrainingAllReduceRequest) anyerror!void = null,
         synchronize: ?*const fn (ctx: *anyopaque) anyerror!void = null,
 
         /// Return the argmax token id from the last row of a [rows, dim] tensor.
@@ -4007,6 +5682,42 @@ pub const ComputeBackend = struct {
         /// list of suppressed token ids. Used by pure-greedy decode paths that
         /// must avoid full-logit host transfers.
         argmaxLastRowSuppressTensor: ?*const fn (ctx: *anyopaque, tensor: CT, rows: usize, dim: usize, suppress_token_ids: []const i32) anyerror!?CT = null,
+        /// The greedy token of a one-row logits tensor as a device integer
+        /// tensor of one element, for `embeddingLookupTensor`, computed
+        /// without a host read.
+        argmaxTokenTensor: ?*const fn (ctx: *anyopaque, logits: CT, dim: usize, suppress_token_ids: []const i32) anyerror!?CT = null,
+        /// The greedy token of a cluster-screened vocabulary head as a device
+        /// integer tensor of one element (`ClusterScreenedArgmaxRequest`),
+        /// computed without a host read.
+        clusterScreenedArgmaxTensor: ?*const fn (ctx: *anyopaque, request: *const ClusterScreenedArgmaxRequest) anyerror!?CT = null,
+        /// Whisper's constrained choice statistics (`whisperLogitsStatsEncode`)
+        /// of a `[1, out_dim]` F32 logits row as a 16-float device tensor.
+        /// `words` is an int32 device tensor: the timestamp window
+        /// (text_allowed, ts_min, ts_max), then `params.suppress_count`
+        /// suppressed ids; `params.mode` must be
+        /// `whisper_logits_mode_device_window` and its window fields are
+        /// ignored. A plan defers it like any op, so a decode step chooses on
+        /// the device and reads back sixteen floats. Null declines.
+        rowSelectionStats: ?*const fn (ctx: *anyopaque, logits: CT, words: CT, params: *const WhisperLogitsParams) anyerror!?CT = null,
+        /// Whisper's constrained choice over a `[1, out_dim]` device logits
+        /// row (`whisperLogitsStatsEncode`): the statistics land in
+        /// `params.stats_slot` and, with `whisper_logits_mode_choose`, the
+        /// token in `params.token_slot`, where the next step's
+        /// `embeddingLookupDeviceToken` reads it. A write a plan defers into
+        /// its frame like a cache write, so a pipelined decode step chooses
+        /// on the device. False declines.
+        encodeLogitsChoice: ?*const fn (ctx: *anyopaque, logits: CT, params: *const WhisperLogitsParams, suppress_ids: []const i32) anyerror!bool = null,
+        /// Self-attention Q, K and V of decoder rows (one dispatch for a single
+        /// row where the backend fuses them), K and V written into the rows
+        /// from `position` of the preallocated `keys` and
+        /// `values` caches (`QkvIntoCacheRequest`; the position apart, so a
+        /// plan sees it as the step's scalar); returns Q. Null declines
+        /// before writing, and the caller projects and writes them apart.
+        qkvIntoCache: ?*const fn (ctx: *anyopaque, request: *const QkvIntoCacheRequest, position: usize) anyerror!?CT = null,
+        /// Row `row` of a `[rows, dim]` device table (a decode step's
+        /// position embedding), without uploading the index: a view where
+        /// the backend can. The caller frees it. Null declines.
+        embeddingRow: ?*const fn (ctx: *anyopaque, weight: CT, row: usize, dim: usize) anyerror!?CT = null,
 
         /// Sample a token id from the last row of a [rows, dim] tensor.
         /// Backends may return null to fall back to host materialization.
@@ -4076,6 +5787,17 @@ pub const ComputeBackend = struct {
         /// Apply a gated FFN strip without a residual epilogue. Backends may
         /// fuse gate/up projection, activation/multiply, and down projection.
         gatedFfnNoBias: ?*const fn (ctx: *anyopaque, request: *const GatedFfnNoBiasRequest) anyerror!?CT = null,
+
+        /// Run a whole pre-norm causal self-attention sublayer, residual
+        /// included (`PreNormCausalAttentionRequest`). Null when the backend
+        /// declines; the caller then runs the separate steps.
+        preNormCausalAttention: ?*const fn (ctx: *anyopaque, request: *const PreNormCausalAttentionRequest) anyerror!?CT = null,
+
+        /// Rank-r adapter epilogue: `base + scale * down @ up^T` with F32
+        /// `base [rows, out_dim]`, `down [rows, rank]` and `up [out_dim, rank]`
+        /// into a new tensor (`base` is not modified). Null falls back to
+        /// the unfused linear, scale and add.
+        loraUpAdd: ?*const fn (ctx: *anyopaque, base: CT, down: CT, up: CT, rows: usize, rank: usize, out_dim: usize, scale: f32) anyerror!?CT = null,
 
         /// Execute a qLen=1 decoder attention step for the backend-owned
         /// path. Backends may return null to fall back to the ordinary
@@ -4346,6 +6068,24 @@ pub const ComputeBackend = struct {
     }
 
     pub fn embeddingLookup(self: *const ComputeBackend, weight: CT, ids: []const i64, total: usize, dim: usize) !CT {
+        // Under a plan whose frames are device recordings the ids go up as an
+        // upload, which runs before the segment's frame, and the lookup reads
+        // them on the device: the recording cannot hold the lookup's own host
+        // copy. Other backends keep the host ids, which reach a prepared table.
+        // Any length: a batch of more than 256 ids (32 short texts) kept the
+        // host copy, so every such segment declined its CUDA graph.
+        if (self.vtable.wraps and self.vtable.embeddingLookupTensor != null and ids.len == total and total != 0 and
+            self.traits().frames_are_recordings)
+        device: {
+            var stack: [256]i32 = undefined;
+            const heap = platform.allocator.cOrFallback(platform.allocator.concurrentFallback());
+            const narrow = if (total <= stack.len) stack[0..total] else heap.alloc(i32, total) catch break :device;
+            defer if (total > stack.len) heap.free(narrow);
+            for (narrow, ids) |*out, id| out.* = std.math.cast(i32, id) orelse break :device;
+            const device_ids = (try self.fromInt32Shape(narrow, &.{std.math.cast(i32, total) orelse break :device})) orelse break :device;
+            defer self.free(device_ids);
+            if (try self.embeddingLookupTensor(weight, device_ids, total, dim)) |rows| return rows;
+        }
         return self.vtable.embeddingLookup(self.ptr, weight, ids, total, dim);
     }
 
@@ -4697,6 +6437,35 @@ pub const ComputeBackend = struct {
         errdefer self.free(kv.first);
         errdefer self.free(kv.second);
         return .{ .first = q, .second = kv.first, .third = kv.second };
+    }
+
+    /// Q/K/V projections of one shared input, each with an optional bias
+    /// (Whisper's encoder: biased Q and V, unbiased K). A backend that stages
+    /// the input once for the three products answers; null falls back to
+    /// three ordinary projections with the same arithmetic.
+    pub fn linearQkv(
+        self: *const ComputeBackend,
+        input: CT,
+        q_weight: CT,
+        q_bias: ?CT,
+        k_weight: CT,
+        k_bias: ?CT,
+        v_weight: CT,
+        v_bias: ?CT,
+        rows: usize,
+        in_dim: usize,
+        q_out_dim: usize,
+        kv_out_dim: usize,
+    ) !LinearNoBiasTripleResult {
+        if (self.vtable.linearQkv) |linear_qkv| {
+            if (try linear_qkv(self.ptr, input, q_weight, q_bias, k_weight, k_bias, v_weight, v_bias, rows, in_dim, q_out_dim, kv_out_dim)) |result| return result;
+        }
+        const q = if (q_bias) |bias| try self.linear(input, q_weight, bias, rows, in_dim, q_out_dim) else try self.linearNoBias(input, q_weight, rows, in_dim, q_out_dim);
+        errdefer self.free(q);
+        const k = if (k_bias) |bias| try self.linear(input, k_weight, bias, rows, in_dim, kv_out_dim) else try self.linearNoBias(input, k_weight, rows, in_dim, kv_out_dim);
+        errdefer self.free(k);
+        const v = if (v_bias) |bias| try self.linear(input, v_weight, bias, rows, in_dim, kv_out_dim) else try self.linearNoBias(input, v_weight, rows, in_dim, kv_out_dim);
+        return .{ .first = q, .second = k, .third = v };
     }
 
     pub fn linearPair(
@@ -5054,6 +6823,124 @@ pub const ComputeBackend = struct {
         return self.fromFloat32Shape(out, &shape);
     }
 
+    /// Write key and value rows into a pair of caches
+    /// (`VTable.kvCacheWrite`, else one `cacheWrite` each).
+    pub fn kvCacheWrite(self: *const ComputeBackend, k_cache: CT, v_cache: CT, k: CT, v: CT, row: usize, rows: usize, cols: usize) !void {
+        if (self.vtable.kvCacheWrite) |write| return write(self.ptr, k_cache, v_cache, k, v, row, rows, cols);
+        try self.cacheWrite(k_cache, k, row, rows, cols);
+        try self.cacheWrite(v_cache, v, row, rows, cols);
+    }
+
+    /// One step row of each of several sequences, written and attended as
+    /// `VTable.cacheAppendAttentionRows` describes; else one sequence at a
+    /// time (`cacheRowsEach`).
+    pub fn cacheAppendAttentionRows(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) !CT {
+        if (self.vtable.cacheAppendAttentionRows) |attend| {
+            if (try attend(self.ptr, q, k, v, k_caches, v_caches, rows, heads, kv_heads, head_dim, window)) |out| return out;
+        }
+        return self.cacheRowsEach(allocator, q, .{ .k = k, .v = v }, k_caches, v_caches, rows, heads, kv_heads, head_dim, window);
+    }
+
+    /// Rows of several sequences attending over caches another layer
+    /// wrote (`VTable.cacheAttentionRows`; else `cacheRowsEach`).
+    pub fn residentStage(self: *const ComputeBackend, model: u64, stage: u32, state: CT) !void {
+        const run = self.vtable.residentStage orelse return error.UnsupportedOperation;
+        return run(self.ptr, model, stage, state);
+    }
+
+    pub fn cacheAttentionRows(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) !CT {
+        if (self.vtable.cacheAttentionRows) |attend| {
+            if (try attend(self.ptr, q, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window)) |out| return out;
+        }
+        return self.cacheRowsEach(allocator, q, null, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window);
+    }
+
+    /// Each sequence's row on its own: with `written`, a
+    /// `cacheAppendAttention` at `positions[b]`; without, a `cacheAttention`
+    /// over the first `positions[b]` rows. The rows are joined in order.
+    /// A backend's `cacheAppendAttentionRows` can be this over itself.
+    pub fn cacheRowsEach(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, written: ?struct { k: CT, v: CT }, k_caches: []const CT, v_caches: []const CT, positions: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) !CT {
+        if (positions.len == 0 or k_caches.len != positions.len or v_caches.len != positions.len) return error.InvalidTensorShape;
+        const q_width = heads * head_dim;
+        const kv_width = kv_heads * head_dim;
+        var joined: ?CT = null;
+        errdefer if (joined) |tensor| self.free(tensor);
+        for (positions, 0..) |position, item| {
+            const q_row = try self.sliceRows2D(allocator, q, item, 1, q_width);
+            defer self.free(q_row);
+            const out = if (written) |rows| row: {
+                const k_row = try self.sliceRows2D(allocator, rows.k, item, 1, kv_width);
+                defer self.free(k_row);
+                const v_row = try self.sliceRows2D(allocator, rows.v, item, 1, kv_width);
+                defer self.free(v_row);
+                break :row try self.cacheAppendAttention(allocator, q_row, k_row, v_row, k_caches[item], v_caches[item], position, 1, heads, kv_heads, head_dim, window);
+            } else try self.cacheAttention(allocator, q_row, k_caches[item], v_caches[item], position, 1, heads, kv_heads, head_dim, true, window);
+            if (joined) |previous| {
+                defer self.free(out);
+                const both = try self.concatRows2D(allocator, previous, out, item, 1, q_width);
+                self.free(previous);
+                joined = both;
+            } else joined = out;
+        }
+        return joined.?;
+    }
+
+    /// Write a step's keys and values, then attend causally over everything
+    /// cached (`VTable.cacheAppendAttention`, else `kvCacheWrite` and
+    /// `cacheAttention`).
+    pub fn cacheAppendAttention(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) !CT {
+        if (self.vtable.cacheAppendAttention) |attend| {
+            if (try attend(self.ptr, q, k, v, k_cache, v_cache, row, rows, heads, kv_heads, head_dim, window)) |out| return out;
+        }
+        try self.kvCacheWrite(k_cache, v_cache, k, v, row, rows, kv_heads * head_dim);
+        return self.cacheAttention(allocator, q, k_cache, v_cache, row + rows, rows, heads, kv_heads, head_dim, true, window);
+    }
+
+    /// `cacheAppendAttention` with visible spans (`VTable.cacheAppendAttentionSpans`).
+    /// Without spans, or on a layer without a window or for one row, the
+    /// spans change nothing and the plain entry runs.
+    pub fn cacheAppendAttentionVisible(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize, spans: ?[]const [2]u32) !CT {
+        const runs = spans orelse return self.cacheAppendAttention(allocator, q, k, v, k_cache, v_cache, row, rows, heads, kv_heads, head_dim, window);
+        if (runs.len == 0 or window == 0 or rows <= 1) return self.cacheAppendAttention(allocator, q, k, v, k_cache, v_cache, row, rows, heads, kv_heads, head_dim, window);
+        const attend = self.vtable.cacheAppendAttentionSpans orelse return error.UnsupportedOperation;
+        return (try attend(self.ptr, q, k, v, k_cache, v_cache, row, rows, heads, kv_heads, head_dim, window, runs)) orelse error.UnsupportedOperation;
+    }
+
+    pub fn pagedKvView(self: *const ComputeBackend, request: *const PagedKvViewRequest) !?CT {
+        const make = self.vtable.pagedKvView orelse return null;
+        return make(self.ptr, request);
+    }
+
+    /// Write `values` into rows `[row, row + rows)` of `cache` in place
+    /// (`VTable.cacheWrite`, else `copyRows2D`).
+    pub fn cacheWrite(self: *const ComputeBackend, cache: CT, values: CT, row: usize, rows: usize, cols: usize) !void {
+        if (self.vtable.cacheWrite) |write| return write(self.ptr, cache, values, row, rows, cols);
+        const copy = self.vtable.copyRows2D orelse return error.UnsupportedOperation;
+        if (!try copy(self.ptr, cache, row, values, 0, rows, cols)) return error.UnsupportedOperation;
+    }
+
+    /// Attention over the first `length` rows of a KV cache
+    /// (`VTable.cacheAttention`). Otherwise, with one key head per query
+    /// head, the live rows are sliced out and attended to: every query row
+    /// sees them all, or, with `causal`, a prefill over the whole cache
+    /// (`q_rows == length`) is causal.
+    pub fn cacheAttention(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k_cache: CT, v_cache: CT, length: usize, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, causal: bool, window: usize) !CT {
+        if (self.vtable.cacheAttention) |attend| {
+            if (try attend(self.ptr, q, k_cache, v_cache, length, q_rows, heads, kv_heads, head_dim, causal, window)) |out| return out;
+        }
+        if (kv_heads != heads or (window != 0 and window < length)) return error.UnsupportedOperation;
+        const width = heads * head_dim;
+        const k = try self.sliceRows2D(allocator, k_cache, 0, length, width);
+        defer self.free(k);
+        const v = try self.sliceRows2D(allocator, v_cache, 0, length, width);
+        defer self.free(v);
+        if (causal and q_rows > 1) {
+            if (q_rows != length) return error.UnsupportedOperation;
+            return self.causalSelfAttention(q, k, v, null, 1, q_rows, heads, head_dim);
+        }
+        return self.crossAttention(q, k, v, null, 1, q_rows, length, heads, head_dim);
+    }
+
     pub fn sliceRows2D(
         self: *const ComputeBackend,
         allocator: std.mem.Allocator,
@@ -5182,13 +7069,6 @@ pub const ComputeBackend = struct {
         return null;
     }
 
-    pub fn moeForwardFused(self: *const ComputeBackend, request: *const MoeForwardFusedRequest) !?CT {
-        if (self.vtable.moeForwardFused) |fused| {
-            return fused(self.ptr, request);
-        }
-        return null;
-    }
-
     pub fn moeSelectRoutes(
         self: *const ComputeBackend,
         layer_index: usize,
@@ -5276,6 +7156,14 @@ pub const ComputeBackend = struct {
         return null;
     }
 
+    /// `ensureDeviceResident` for a caller that goes on with whichever
+    /// tensor is resident. With the backend's `residentInput` the answer is
+    /// always a tensor the caller frees; without it, `ensureDeviceResident`'s.
+    pub fn residentInput(self: *const ComputeBackend, tensor: CT) !?CT {
+        if (self.vtable.residentInput) |f| return try f(self.ptr, tensor);
+        return self.ensureDeviceResident(tensor);
+    }
+
     /// `ensureDeviceResident` for a tensor this call owns. A successful
     /// upload releases the host copy and returns the device tensor; a
     /// backend that keeps host tensors returns the input unchanged; an
@@ -5324,7 +7212,7 @@ pub const ComputeBackend = struct {
     /// immediately when no frame is active). False means the caller must
     /// fall back to reading the logits row.
     pub fn whisperLogitsStatsEncode(self: *const ComputeBackend, logits: CT, params: *const WhisperLogitsParams, suppress_ids: []const i32) !bool {
-        if (self.vtable.regions.token_selection.encodeLogitsStats) |f| {
+        if (self.vtable.encodeLogitsChoice) |f| {
             try self.checkExecutionControl();
             const accepted = try f(self.ptr, logits, params, suppress_ids);
             try self.checkExecutionControl();
@@ -5348,6 +7236,15 @@ pub const ComputeBackend = struct {
     /// Embed the token a previous frame's choice kernel left in the
     /// backend's token buffer slot, inside the active frame. Null when the
     /// backend cannot.
+    /// Whether the backend can embed a device-chosen token from `weight`
+    /// (`embeddingLookupDeviceToken`), asked before a decode commits to
+    /// steps whose token never reaches the host.
+    pub fn embeddingDeviceTokenTable(self: *const ComputeBackend, weight: CT, dim: usize) bool {
+        if (self.vtable.embeddingLookupDeviceToken == null) return false;
+        if (self.vtable.embeddingDeviceTokenTable) |f| return f(self.ptr, weight, dim);
+        return false;
+    }
+
     pub fn embeddingLookupDeviceToken(self: *const ComputeBackend, weight: CT, token_slot: usize, dim: usize) !?CT {
         if (self.vtable.embeddingLookupDeviceToken) |f| return f(self.ptr, weight, token_slot, dim);
         return null;
@@ -5415,6 +7312,16 @@ pub const ComputeBackend = struct {
         return null;
     }
 
+    pub fn multiStreamGatedRead(self: *const ComputeBackend, request: *const MultiStreamGatedReadRequest) !?MultiStreamGatedReadResult {
+        if (self.vtable.multiStreamGatedRead) |f| return f(self.ptr, request);
+        return null;
+    }
+
+    pub fn multiStreamGatedWrite(self: *const ComputeBackend, request: *const MultiStreamGatedWriteRequest) !?CT {
+        if (self.vtable.multiStreamGatedWrite) |f| return f(self.ptr, request);
+        return null;
+    }
+
     pub fn gelu(self: *const ComputeBackend, input: CT) !CT {
         return self.observeBackendEntry(.gelu, self.vtable.gelu, .{ self.ptr, input });
     }
@@ -5475,11 +7382,6 @@ pub const ComputeBackend = struct {
     pub fn glinerGatherConcatRelu(self: *const ComputeBackend, request: *const GlinerGatherConcatReluRequest) !?CT {
         if (self.vtable.regions.sequence_projection.gatherConcatRelu) |f| return f(self.ptr, request);
         return null;
-    }
-
-    pub fn debertaBf16Projections(self: *const ComputeBackend, request: *const DebertaBf16ProjectionsRequest) !?DebertaBf16ProjectionsResult {
-        const op = self.vtable.debertaBf16Projections orelse return null;
-        return op(self.ptr, request);
     }
 
     pub fn denseFfnLayerNorm(self: *const ComputeBackend, request: *const DenseFfnLayerNormRequest) !?CT {
@@ -5655,7 +7557,7 @@ pub const ComputeBackend = struct {
     /// Unmasked token-major attention with F32 inputs and probabilities.
     /// Providers select a qualified native schedule or portable attention.
     pub fn scaledDotProductAttentionUnmaskedF32(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !CT {
-        if (self.vtable.regions.vision.unmaskedF32) |f| {
+        if (self.vtable.unmaskedAttentionF32) |f| {
             return f(self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim);
         }
         return self.scaledDotProductAttention(Q, K, V, &.{}, null, batch, seq_len, num_heads, head_dim);
@@ -5664,13 +7566,13 @@ pub const ComputeBackend = struct {
     /// Allows a qualified reduced-storage schedule with F32 output. The
     /// fallback retains the full-precision attention contract.
     pub fn scaledDotProductAttentionUnmaskedReduced(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !CT {
-        if (self.vtable.regions.vision.unmaskedReduced) |f|
+        if (self.vtable.unmaskedAttentionReduced) |f|
             return self.observeBackendEntry(.encoder_attention, f, .{ self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim });
         return self.scaledDotProductAttentionUnmaskedF32(Q, K, V, batch, seq_len, num_heads, head_dim);
     }
 
     pub fn scaledDotProductAttentionUnmaskedVideoBatch(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !CT {
-        if (self.vtable.regions.vision.unmaskedVideoBatch) |f|
+        if (self.vtable.unmaskedAttentionVideoBatch) |f|
             return self.observeBackendEntry(.encoder_attention, f, .{ self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim });
         return self.scaledDotProductAttentionUnmaskedReduced(Q, K, V, batch, seq_len, num_heads, head_dim);
     }
@@ -5678,17 +7580,31 @@ pub const ComputeBackend = struct {
     /// EmbeddingGemma 2's Gemma4-shaped vision tower requires F32 inputs and
     /// probabilities throughout attention to preserve pretrained retrieval.
     pub fn scaledDotProductAttentionEmbeddingGemma2Vision(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !CT {
-        if (self.vtable.regions.vision.unmaskedRetrieval) |f| {
+        if (self.vtable.unmaskedAttentionRetrieval) |f| {
             return f(self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim);
         }
         return self.scaledDotProductAttention(Q, K, V, &.{}, null, batch, seq_len, num_heads, head_dim);
     }
 
+    /// Unmasked token-major attention through a query-tile schedule (each
+    /// key tile is read once for a tile of query rows), or null when the
+    /// backend has none for this shape. Outputs are F32; the backend states
+    /// its operand precision with the schedule.
+    pub fn scaledDotProductAttentionUnmaskedQueryTiles(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !?CT {
+        const f = self.vtable.unmaskedAttentionQueryTiles orelse return null;
+        return f(self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim);
+    }
+
     /// Softmax of two scaled F32 dot products. Relative column j of query i
     /// is read at queries-1-i+j from the unshifted head-major position plane.
     pub fn relativeScoreSoftmax(self: *const ComputeBackend, content: CT, relative: CT, queries: usize, keys: usize, heads: usize, scale: f32, publish_mass: bool) !?RelativeScoreSoftmax {
-        const launch = self.vtable.relativeScoreSoftmaxF32 orelse return null;
         const rows = RelativeScoreRows.init(queries, keys, heads) orelse return null;
+        // `ANTFLY_RELATIVE_SCORE_PROBABILITIES=0` keeps to the entry that
+        // returns the mass too, which ends a plan's segment at each call.
+        if (!publish_mass and @import("antfly_platform").env.getenvBoolDefault("ANTFLY_RELATIVE_SCORE_PROBABILITIES", true)) if (self.vtable.relativeScoreProbabilitiesF32) |probabilities| {
+            return .{ .probabilities = try probabilities(self.ptr, content, relative, rows, scale) orelse return null };
+        };
+        const launch = self.vtable.relativeScoreSoftmaxF32 orelse return null;
         return launch(self.ptr, content, relative, rows, scale, publish_mass);
     }
 
@@ -5704,7 +7620,7 @@ pub const ComputeBackend = struct {
     /// Unmasked token-major attention allowing the provider's qualified
     /// reduced-storage tensor-core schedule; output storage remains F32.
     pub fn scaledDotProductAttentionUnmaskedTensorCore(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !CT {
-        if (self.vtable.regions.vision.unmaskedTensorCore) |f| {
+        if (self.vtable.unmaskedAttentionTensorCore) |f| {
             return self.observeBackendEntry(.encoder_attention, f, .{ self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim });
         }
         return self.scaledDotProductAttention(Q, K, V, &.{}, null, batch, seq_len, num_heads, head_dim);
@@ -5826,6 +7742,120 @@ pub const ComputeBackend = struct {
     pub fn disentangledRelativeAttentionPacked(self: *const ComputeBackend, qkv: CT, qr_kr: CT, attn_bias: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !?CT {
         const op = self.vtable.disentangledRelativeAttentionPacked orelse return null;
         return try op(self.ptr, qkv, qr_kr, attn_bias, batch, seq_len, num_heads, head_dim);
+    }
+
+    /// Test support: boundary entries that all fail, for checking that a
+    /// backend without the device primitives never reaches host math.
+    pub fn installUnavailableBoundaryEntries(vt: *VTable) void {
+        const B = gliner_boundary_device;
+        const Fail = struct {
+            fn upload(_: *anyopaque, _: *const B.UploadCall) anyerror!CT {
+                return error.UnsupportedGlinerBoundaryDevice;
+            }
+            fn weight(_: *anyopaque, _: *const B.WeightCall) anyerror!CT {
+                return error.UnsupportedGlinerBoundaryDevice;
+            }
+            fn activation(_: *anyopaque, _: *const B.ActivationCall) anyerror!CT {
+                return error.UnsupportedGlinerBoundaryDevice;
+            }
+            fn linear(_: *anyopaque, _: *const B.LinearCall) anyerror!CT {
+                return error.UnsupportedGlinerBoundaryDevice;
+            }
+            fn kernel(_: *anyopaque, _: *const B.KernelCall) anyerror!CT {
+                return error.UnsupportedGlinerBoundaryDevice;
+            }
+            fn attention(_: *anyopaque, _: *const B.RelativeAttentionCall) anyerror!CT {
+                return error.UnsupportedGlinerBoundaryDevice;
+            }
+        };
+        vt.boundaryUpload = Fail.upload;
+        vt.boundaryWeight = Fail.weight;
+        vt.boundaryActivation = Fail.activation;
+        vt.boundaryLinear = Fail.linear;
+        vt.boundaryKernel = Fail.kernel;
+        vt.relativeBoundaryAttention = Fail.attention;
+    }
+
+    /// Whether this backend has every planned boundary entry.
+    pub fn hasBoundaryOps(self: *const ComputeBackend) bool {
+        const v = self.vtable;
+        return v.boundaryUpload != null and v.boundaryWeight != null and v.boundaryActivation != null and v.boundaryLinear != null and
+            v.boundaryKernel != null and v.relativeBoundaryAttention != null;
+    }
+
+    pub fn boundaryUpload(self: *const ComputeBackend, call: *const gliner_boundary_device.UploadCall) !CT {
+        const op = self.vtable.boundaryUpload orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryWeight(self: *const ComputeBackend, call: *const gliner_boundary_device.WeightCall) !CT {
+        const op = self.vtable.boundaryWeight orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryActivation(self: *const ComputeBackend, call: *const gliner_boundary_device.ActivationCall) !CT {
+        const op = self.vtable.boundaryActivation orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryResidentPreparation(self: *const ComputeBackend, enabled: bool) !void {
+        const op = self.vtable.boundaryResidentPreparation orelse return error.UnsupportedGlinerBoundaryResidentWeights;
+        if (!enabled) return op(self.ptr, false);
+        try self.checkExecutionControl();
+        try op(self.ptr, true);
+        errdefer op(self.ptr, false) catch {};
+        try self.checkExecutionControl();
+    }
+
+    pub fn boundaryPublishDerived(self: *const ComputeBackend, call: *const gliner_boundary_device.PublishCall) !void {
+        const op = self.vtable.boundaryPublishDerived orelse return error.UnsupportedGlinerBoundaryResidentWeights;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryLinear(self: *const ComputeBackend, call: *const gliner_boundary_device.LinearCall) !CT {
+        const op = self.vtable.boundaryLinear orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryEmbedding(self: *const ComputeBackend, call: *const gliner_boundary_device.EmbeddingCall) !CT {
+        const op = self.vtable.boundaryEmbedding orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryKernel(self: *const ComputeBackend, call: *const gliner_boundary_device.KernelCall) !CT {
+        const op = self.vtable.boundaryKernel orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn relativeBoundaryAttention(self: *const ComputeBackend, call: *const gliner_boundary_device.RelativeAttentionCall) !CT {
+        const op = self.vtable.relativeBoundaryAttention orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryPackedQkv(self: *const ComputeBackend, call: *const gliner_boundary_device.PackedQkvCall) !gliner_boundary_device.PackedQkvResult {
+        const op = self.vtable.boundaryPackedQkv orelse return error.UnsupportedGlinerBoundaryPackedQkv;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryFusedFfn(self: *const ComputeBackend, call: *const gliner_boundary_device.FusedFfnRequest) !CT {
+        const op = self.vtable.boundaryFusedFfn orelse return error.UnsupportedGlinerBoundaryFusedFfn;
+        return op(self.ptr, call);
+    }
+
+    pub fn stageReadback(self: *const ComputeBackend, input: CT) !?CT {
+        const op = self.vtable.stageReadback orelse return null;
+        return try op(self.ptr, input);
+    }
+
+    pub fn boundaryQkv(self: *const ComputeBackend, call: *const gliner_boundary_device.QkvCall) !gliner_boundary_device.PackedQkvResult {
+        const op = self.vtable.boundaryQkv orelse return error.UnsupportedGlinerBoundaryPackedQkv;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryFusedFfnAvailable(self: *const ComputeBackend) bool {
+        if (self.vtable.boundaryFusedFfn == null) return false;
+        const op = self.vtable.boundaryFusedFfnAvailable orelse return false;
+        return op(self.ptr);
     }
 
     pub fn compactDebertaRelativeProjectionEnabled(self: *const ComputeBackend, seq_len: usize) bool {
@@ -6057,6 +8087,35 @@ pub const ComputeBackend = struct {
 
     pub fn depthwiseGatedDelta(self: *const ComputeBackend, request: *const DepthwiseGatedDeltaRequest) !?CT {
         const op = self.vtable.depthwiseGatedDelta orelse return null;
+        try request.validate();
+        try self.checkExecutionControl();
+        return try op(self.ptr, request);
+    }
+
+    pub fn headNormMrope(self: *const ComputeBackend, request: *const HeadNormMropeRequest) !?CT {
+        const op = self.vtable.headNormMrope orelse return null;
+        if (request.stride != request.head_dim and request.stride != 2 * request.head_dim) return error.InvalidTensorShape;
+        if (request.positions.len != 3 * request.rows) return error.InvalidRoPEInput;
+        return op(self.ptr, request);
+    }
+
+    pub fn interleavedGateProjection(self: *const ComputeBackend, request: *const InterleavedGateProjectionRequest) !?CT {
+        const op = self.vtable.interleavedGateProjection orelse return null;
+        return op(self.ptr, request);
+    }
+
+    /// Four bias-free projections of one input `[rows, in_dim]`
+    /// (`weights[i]` is `[out_dims[i], in_dim]`). Backends may stage the
+    /// input once for all four. Null when the backend has no shared path;
+    /// the caller then runs four `linearNoBias`.
+    pub fn linearNoBiasQuad(self: *const ComputeBackend, input: CT, weights: []const CT, rows: usize, in_dim: usize, out_dims: []const usize) !?LinearNoBiasQuadResult {
+        if (weights.len != 4 or out_dims.len != 4) return error.InvalidTensorShape;
+        const op = self.vtable.linearNoBiasQuad orelse return null;
+        return op(self.ptr, input, weights, rows, in_dim, out_dims);
+    }
+
+    pub fn gatedDeltaStep(self: *const ComputeBackend, request: *const GatedDeltaStepRequest) !?CT {
+        const op = self.vtable.gatedDeltaStep orelse return null;
         try self.checkExecutionControl();
         return try op(self.ptr, request);
     }
@@ -6117,8 +8176,12 @@ pub const ComputeBackend = struct {
     pub fn embeddingFFN(self: *const ComputeBackend, layer: usize, input: CT, rows: usize, hidden: usize, intermediate: usize, streamed: bool) !?CT {
         const run = (if (streamed) self.vtable.embeddingStreamedFFN else self.vtable.embeddingGatedFFN) orelse return null;
         try self.checkExecutionControl();
-        const previous = if (self.vtable.regions.audio_execution.setControl) |set| set(self.ptr, self.execution_control) else null;
-        defer if (self.vtable.regions.audio_execution.setControl) |set| {
+        // A wrapping backend (a plan) records the FFN as one entry and runs
+        // it under the wrapped backend's own control; installing a control
+        // is a host call it cannot defer.
+        const set_control = if (self.vtable.wraps) null else self.vtable.regions.audio_execution.setControl;
+        const previous = if (set_control) |set| set(self.ptr, self.execution_control) else null;
+        defer if (set_control) |set| {
             _ = set(self.ptr, previous);
         };
         const output = try run(self.ptr, layer, input, rows, hidden, intermediate);
@@ -6217,7 +8280,7 @@ pub const ComputeBackend = struct {
     }
 
     pub fn gemma4AudioLocalAttention(self: *const ComputeBackend, q: CT, k: CT, v: CT, rel: CT, q_dim_scales: CT, valid: CT, params: Gemma4AudioLocalAttentionParams) !?CT {
-        const op = self.vtable.regions.audio_attention.localRelative orelse return null;
+        const op = self.vtable.localRelativeAttention orelse return null;
         return op(self.ptr, q, k, v, rel, q_dim_scales, valid, params);
     }
 
@@ -6249,6 +8312,16 @@ pub const ComputeBackend = struct {
     pub fn linearNoBiasActivationSliceLastDim(self: *const ComputeBackend, input: CT, weight: CT, source: CT, rows: usize, in_dim: usize, out_dim: usize, start: usize, activation: DecoderRuntimeActivationKind) !?CT {
         const op = self.vtable.linearNoBiasActivationSliceLastDim orelse return null;
         return op(self.ptr, input, weight, source, rows, in_dim, out_dim, start, activation);
+    }
+
+    pub fn linearNoBiasPairActivation(self: *const ComputeBackend, input: CT, gate_weight: CT, up_weight: CT, rows: usize, in_dim: usize, out_dim: usize, activation: DecoderRuntimeActivationKind) !?CT {
+        const op = self.vtable.linearNoBiasPairActivation orelse return null;
+        return op(self.ptr, input, gate_weight, up_weight, rows, in_dim, out_dim, activation);
+    }
+
+    pub fn linearNoBiasActivationRhsProjection(self: *const ComputeBackend, input: CT, gate_weight: CT, rhs: CT, proj_weight: CT, rows: usize, in_dim: usize, mid_dim: usize, out_dim: usize, activation: DecoderRuntimeActivationKind) !?CT {
+        const op = self.vtable.linearNoBiasActivationRhsProjection orelse return null;
+        return op(self.ptr, input, gate_weight, rhs, proj_weight, rows, in_dim, mid_dim, out_dim, activation);
     }
 
     pub fn addMultiplyScalarTensor(self: *const ComputeBackend, a: CT, b: CT, scalar: CT) !?CT {
@@ -6302,6 +8375,16 @@ pub const ComputeBackend = struct {
         return op(self.ptr, input, weight, residual, scalar, dim, eps);
     }
 
+    pub fn rmsNormAddRmsNormTensor(self: *const ComputeBackend, input: CT, post_weight: CT, residual: CT, pre_weight: CT, dim: usize, eps: f32) !?LinearNoBiasPairResult {
+        const op = self.vtable.rmsNormAddRmsNormTensor orelse return null;
+        return op(self.ptr, input, post_weight, residual, pre_weight, dim, eps);
+    }
+
+    pub fn rmsNormQkvHeadsRope(self: *const ComputeBackend, request: *const QkvHeadsNormRopeRequest) !?LinearNoBiasTripleResult {
+        const op = self.vtable.rmsNormQkvHeadsRope orelse return null;
+        return op(self.ptr, request);
+    }
+
     pub fn rmsNormHeadsRope(self: *const ComputeBackend, input: CT, weight: CT, rows: usize, total_dim: usize, head_dim: usize, rope_dim: usize, eps: f32, theta: f32, freq_scale: f32, position_offset: usize, seq_len: usize, consecutive_pairs: bool, scale: f32) !?CT {
         const op = self.vtable.rmsNormHeadsRope orelse return null;
         return op(self.ptr, input, weight, rows, total_dim, head_dim, rope_dim, eps, theta, freq_scale, position_offset, seq_len, consecutive_pairs, scale);
@@ -6315,6 +8398,23 @@ pub const ComputeBackend = struct {
         const op = self.vtable.mrope orelse return null;
         if (self.vtable.mrope_strided_prefix and rotaryPrefixWidth(sections) != head_dim) return error.InvalidRoPEInput;
         return op(self.ptr, input, token_count, head_dim, theta, freq_scale, positions, sections);
+    }
+
+    /// `partialMrope` with device positions (`VTable.mropeTensor`): null when
+    /// the backend has no such op, or when the rotary prefix is narrower
+    /// than the head and the op does not take strided heads; the caller then
+    /// passes host positions.
+    pub fn partialMropeTensor(self: *const ComputeBackend, input: CT, token_count: usize, heads: usize, head_dim: usize, theta: f32, freq_scale: f32, positions: CT, sections: [3]u32) !?CT {
+        const op = self.vtable.mropeTensor orelse return null;
+        const rotary_dim = std.math.cast(usize, rotaryPrefixWidth(sections)) orelse return error.InvalidRoPEInput;
+        if (rotary_dim == 0 or rotary_dim > head_dim) return error.InvalidRoPEInput;
+        if (rotary_dim == head_dim) return op(self.ptr, input, token_count, head_dim, theta, freq_scale, positions, sections);
+        if (!self.vtable.mrope_strided_prefix) return null;
+        const width = try std.math.mul(usize, heads, head_dim);
+        if (token_count == 0 or heads == 0 or token_count > std.math.maxInt(i32) or width > std.math.maxInt(i32)) return error.InvalidRoPEInput;
+        const shaped = (try self.reshape2d(input, token_count, width)) orelse return null;
+        defer self.free(shaped);
+        return op(self.ptr, shaped, token_count, head_dim, theta, freq_scale, positions, sections);
     }
 
     /// Qwen3.5 query/gate projection is interleaved per head, rather than
@@ -6389,7 +8489,7 @@ pub const ComputeBackend = struct {
     /// Split packed QKV and apply two-axis rotation to Q and K in resident storage.
     /// Null means the backend declined the layout before encoding any work.
     pub fn splitRotaryQkv(self: *const ComputeBackend, input: CT, rows: usize, hidden: usize, head_dim: usize, theta: f32, positions: []const u32) !?SplitLastDim3Result {
-        const op = self.vtable.regions.vision.splitRotaryQkv orelse return null;
+        const op = self.vtable.splitRotaryQkv orelse return null;
         return op(self.ptr, input, rows, hidden, head_dim, theta, positions);
     }
 
@@ -6525,29 +8625,89 @@ pub const ComputeBackend = struct {
         return op(self.ptr, accum, grad, elem_count, scale, first);
     }
 
-    pub fn trainingAccumulateIntoManyF32(self: *const ComputeBackend, inputs: []const TrainingAccumulateIntoInput, divisor: f32, renormalize: f32, outputs: []CT) !void {
+    pub fn trainingFreshF32(self: *const ComputeBackend, shape: []const i32) !CT {
+        const op = self.vtable.trainingFreshF32 orelse return error.DeviceTrainingUnavailable;
+        return op(self.ptr, shape);
+    }
+
+    pub fn trainingAccumulateIntoManyF32(self: *const ComputeBackend, request: *const TrainingAccumulateIntoManyRequest) !void {
         const op = self.vtable.trainingAccumulateIntoManyF32 orelse return error.DeviceTrainingUnavailable;
-        if (outputs.len != inputs.len) return error.InvalidTrainingGradient;
+        try request.validate();
         try self.checkExecutionControl();
-        return op(self.ptr, inputs, divisor, renormalize, outputs);
+        return op(self.ptr, request);
     }
 
-    pub fn trainingAdamWIntoManyF32(self: *const ComputeBackend, inputs: []const TrainingAdamWBatchInput, shapes: []const []const i32, opts: TrainingAdamWBatchOptions, outputs: []TrainingAdamWOutputs, flag: CT) !void {
+    pub fn trainingAdamWIntoManyF32(self: *const ComputeBackend, request: *const TrainingAdamWIntoManyRequest) !void {
         const op = self.vtable.trainingAdamWIntoManyF32 orelse return error.DeviceTrainingUnavailable;
-        if (outputs.len != inputs.len or shapes.len != inputs.len) return error.InvalidTrainingGradient;
+        try request.validate();
+        if (request.options.pytorch_fused != null) return error.DeviceTrainingUnavailable;
         try self.checkExecutionControl();
-        return op(self.ptr, inputs, shapes, opts, outputs, flag);
+        return op(self.ptr, request);
     }
 
-    pub fn trainingAdamWManyF32(self: *const ComputeBackend, inputs: []const TrainingAdamWBatchInput, opts: TrainingAdamWBatchOptions) !void {
-        if (opts.pytorch_fused != null and self.kind() != .cuda) return error.DeviceTrainingUnavailable;
+    pub fn trainingAdamWManyF32(self: *const ComputeBackend, request: *const TrainingAdamWManyRequest) !void {
+        if (request.options.pytorch_fused != null and self.kind() != .cuda) return error.DeviceTrainingUnavailable;
         const op = self.vtable.trainingAdamWManyF32 orelse return error.DeviceTrainingUnavailable;
-        return op(self.ptr, inputs, opts);
+        try request.validate();
+        return op(self.ptr, request);
     }
 
-    pub fn trainingSumSquaresManyF32(self: *const ComputeBackend, inputs: []const TrainingSumSquaresInput) !f32 {
+    /// `trainingAdamWManyF32` over parameter rows.
+    pub fn trainingAdamWManyInputsF32(self: *const ComputeBackend, allocator: std.mem.Allocator, inputs: []const TrainingAdamWBatchInput, options: TrainingAdamWBatchOptions) !void {
+        var columns = try TrainingAdamWColumns.init(allocator, inputs);
+        defer columns.deinit();
+        const request = columns.request(options);
+        return self.trainingAdamWManyF32(&request);
+    }
+
+    pub fn trainingSumSquaresManyF32(self: *const ComputeBackend, request: *const TrainingSumSquaresManyRequest) !f32 {
         const op = self.vtable.trainingSumSquaresManyF32 orelse return error.DeviceTrainingUnavailable;
-        return op(self.ptr, inputs);
+        try request.validate();
+        return op(self.ptr, request);
+    }
+
+    pub fn trainingGemmF32(self: *const ComputeBackend, request: *const TrainingGemmRequest) !void {
+        const op = self.vtable.trainingGemmF32 orelse return error.DeviceTrainingUnavailable;
+        if (request.m == 0 or request.n == 0 or (request.kind != .zero and request.kind != .accumulate and request.k == 0)) return error.InvalidShape;
+        if (request.kind == .input_gradient_bf16 and request.scratch == null) return error.InvalidShape;
+        return op(self.ptr, request);
+    }
+
+    pub fn trainingVocabularyLossF32(self: *const ComputeBackend, request: *const TrainingVocabularyLossRequest) !void {
+        const op = self.vtable.trainingVocabularyLossF32 orelse return error.DeviceTrainingUnavailable;
+        if (request.rows == 0 or request.width == 0) return error.InvalidShape;
+        return op(self.ptr, request);
+    }
+
+    pub fn trainingNormsF32(self: *const ComputeBackend, request: *const TrainingNormsRequest) !void {
+        const op = self.vtable.trainingNormsF32 orelse return error.DeviceTrainingUnavailable;
+        if (request.gradients.len == 0) return error.InvalidTrainingGradient;
+        return op(self.ptr, request);
+    }
+
+    pub fn trainingAdamWStepF32(self: *const ComputeBackend, request: *const TrainingAdamWStepRequest) !void {
+        const op = self.vtable.trainingAdamWStepF32 orelse return error.DeviceTrainingUnavailable;
+        try request.validate();
+        return op(self.ptr, request);
+    }
+
+    pub fn trainingAllReduceF32(self: *const ComputeBackend, request: *const TrainingAllReduceRequest) !void {
+        const op = self.vtable.trainingAllReduceF32 orelse return error.DeviceTrainingUnavailable;
+        if (request.tensors.len == 0) return error.InvalidTrainingGradient;
+        return op(self.ptr, request);
+    }
+
+    /// `trainingSumSquaresManyF32` over `NormInput` rows.
+    pub fn trainingSumSquaresInputsF32(self: *const ComputeBackend, allocator: std.mem.Allocator, inputs: []const TrainingSumSquaresInput) !f32 {
+        const tensors = try allocator.alloc(CT, inputs.len);
+        defer allocator.free(tensors);
+        const counts = try allocator.alloc(usize, inputs.len);
+        defer allocator.free(counts);
+        for (inputs, tensors, counts) |input, *tensor, *count| {
+            tensor.* = input.tensor;
+            count.* = input.elem_count;
+        }
+        return self.trainingSumSquaresManyF32(&.{ .tensors = tensors, .elem_counts = counts });
     }
 
     pub fn synchronize(self: *const ComputeBackend) !void {
@@ -6560,6 +8720,13 @@ pub const ComputeBackend = struct {
             return export_tensor_data(self.ptr, tensor, allocator);
         }
         return null;
+    }
+
+    /// Collect independently produced device choices in one ordered transfer.
+    pub fn readTokenIds(self: *const ComputeBackend, tensors: []const CT, ids: []u32) !void {
+        const read = self.vtable.readTokenIds orelse return error.UnsupportedBackendOp;
+        if (tensors.len == 0 or tensors.len != ids.len) return error.InvalidTensorShape;
+        try read(self.ptr, tensors, ids);
     }
 
     pub fn beginI32ScalarDownload(self: *const ComputeBackend, tensor: CT) !?PendingI32ScalarDownload {
@@ -6695,6 +8862,12 @@ pub const ComputeBackend = struct {
         return op(self.ptr, commit);
     }
 
+    pub fn attachCompanionWeights(self: *const ComputeBackend, prefix: []const u8, companion: ?*const ComputeBackend) !bool {
+        const attach = self.vtable.attachCompanionWeights orelse return false;
+        if (companion) |other| if (other.kind() != self.kind()) return false;
+        return attach(self.ptr, prefix, companion);
+    }
+
     pub fn copyTensorFromBackend(self: *const ComputeBackend, src_backend: *const ComputeBackend, src_tensor: CT) !?CT {
         if (self.vtable.copyTensorFromBackend) |copy_tensor_from_backend| {
             return copy_tensor_from_backend(self.ptr, src_backend, src_tensor);
@@ -6796,6 +8969,31 @@ pub const ComputeBackend = struct {
         return null;
     }
 
+    pub fn clusterScreenedArgmaxTensor(self: *const ComputeBackend, request: *const ClusterScreenedArgmaxRequest) !?CT {
+        const op = self.vtable.clusterScreenedArgmaxTensor orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn embeddingRow(self: *const ComputeBackend, weight: CT, row: usize, dim: usize) !?CT {
+        const op = self.vtable.embeddingRow orelse return null;
+        return op(self.ptr, weight, row, dim);
+    }
+
+    pub fn qkvIntoCache(self: *const ComputeBackend, request: *const QkvIntoCacheRequest, position: usize) !?CT {
+        const op = self.vtable.qkvIntoCache orelse return null;
+        return op(self.ptr, request, position);
+    }
+
+    pub fn rowSelectionStats(self: *const ComputeBackend, logits: CT, words: CT, params: *const WhisperLogitsParams) !?CT {
+        const op = self.vtable.rowSelectionStats orelse return null;
+        return op(self.ptr, logits, words, params);
+    }
+
+    pub fn argmaxTokenTensor(self: *const ComputeBackend, logits: CT, dim: usize, suppress_token_ids: []const i32) !?CT {
+        const op = self.vtable.argmaxTokenTensor orelse return null;
+        return op(self.ptr, logits, dim, suppress_token_ids);
+    }
+
     pub fn argmaxLastRowSuppressTensor(self: *const ComputeBackend, tensor: CT, rows: usize, dim: usize, suppress_token_ids: []const i32) !?CT {
         if (self.vtable.argmaxLastRowSuppressTensor) |argmax_last_row_suppress_tensor| {
             return argmax_last_row_suppress_tensor(self.ptr, tensor, rows, dim, suppress_token_ids);
@@ -6834,27 +9032,6 @@ pub const ComputeBackend = struct {
     pub fn linearNoBiasArgmaxRowsSuppress(self: *const ComputeBackend, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize, suppress_token_ids: []const i32, allocator: std.mem.Allocator) !?[]u32 {
         if (self.vtable.linearNoBiasArgmaxRowsSuppress) |op| {
             return op(self.ptr, input, weight, rows, in_dim, out_dim, suppress_token_ids, allocator);
-        }
-        return null;
-    }
-
-    pub fn gemma4MtpMaskedArgmax(self: *const ComputeBackend, request: *const Gemma4MtpMaskedArgmaxRequest) !?u32 {
-        if (self.vtable.regions.speculative.maskedArgmax) |op| {
-            return op(self.ptr, request);
-        }
-        return null;
-    }
-
-    pub fn gemma4MtpMaskedSelect(self: *const ComputeBackend, request: *const Gemma4MtpMaskedSelectRequest) !?u32 {
-        if (self.vtable.regions.speculative.maskedSelect) |op| {
-            return op(self.ptr, request);
-        }
-        return null;
-    }
-
-    pub fn gemma4MtpMaskedSelectFromHidden(self: *const ComputeBackend, request: *const Gemma4MtpMaskedSelectFromHiddenRequest) !?u32 {
-        if (self.vtable.regions.speculative.maskedSelectFromHidden) |op| {
-            return op(self.ptr, request);
         }
         return null;
     }
@@ -6938,7 +9115,7 @@ pub const ComputeBackend = struct {
     }
 
     pub fn maskedMeanNormalize(self: *const ComputeBackend, request: *const MaskedMeanNormalizeRequest) !?CT {
-        if (self.vtable.regions.sequence_encoder.poolNormalize) |op| {
+        if (self.vtable.maskedMeanNormalize) |op| {
             return op(self.ptr, request);
         }
         return null;
@@ -7267,6 +9444,11 @@ pub const ComputeBackend = struct {
         return false;
     }
 
+    pub fn decoderRuntimePreparedSlotGeneration(self: *const ComputeBackend, binding_kind: u32, slot: usize) u64 {
+        const op = self.vtable.regions.decoder.preparedSlotGeneration orelse return 0;
+        return op(self.ptr, binding_kind, slot);
+    }
+
     pub fn decoderRuntimeLinearSlotPrepared(self: *const ComputeBackend, slot: usize, in_dim: usize, out_dim: usize) bool {
         if (self.vtable.regions.decoder.linearSlotPrepared) |op| {
             return op(self.ptr, slot, in_dim, out_dim);
@@ -7342,6 +9524,79 @@ pub const ComputeBackend = struct {
 
     pub fn decoderRuntimeEndPlannedComputeScope(self: *const ComputeBackend) void {
         if (self.vtable.regions.decoder.endPlannedComputeScope) |op| op(self.ptr);
+    }
+
+    /// Let single-row norms and projections reduce across a SIMD group, and
+    /// single-query attention over a paged F16 cache score one key per
+    /// thread. The sums land in a different order than the ordered kernels,
+    /// so only callers with no recorded output history to reproduce turn it
+    /// on.
+    pub fn decoderRuntimeSetParallelRowKernels(self: *const ComputeBackend, enabled: bool) void {
+        if (self.vtable.regions.decoder.setParallelRowKernels) |op| op(self.ptr, enabled);
+    }
+
+    /// Products over a few rows (2 to 8) compute each row as a one-row step
+    /// does, so a speculative verify's rows choose the planned greedy step's
+    /// tokens. Encoding-time state: set it before the forward whose calls
+    /// encode those products, and clear it after.
+    pub fn decoderRuntimeSetRowInvariantKernels(self: *const ComputeBackend, enabled: bool) void {
+        if (self.vtable.regions.decoder.setRowInvariantKernels) |op| op(self.ptr, enabled);
+    }
+
+    /// Let the queries inside each span `[first, end)` of absolute prompt
+    /// positions see the span's later keys in sliding-window prefill
+    /// attention (soft tokens of one image attending to each other), until
+    /// cleared with an empty slice. True when the backend applies the spans
+    /// to every sliding-window prefill attention it runs from now on; the
+    /// caller then leaves the visibility out of its attention contexts.
+    /// False leaves the caller's mask to carry it.
+    pub fn decoderRuntimeSetPrefillVisibleSpans(self: *const ComputeBackend, spans: []const [2]u32) bool {
+        const op = self.vtable.regions.decoder.setPrefillVisibleSpans orelse return false;
+        return op(self.ptr, spans);
+    }
+
+    /// Hand the device what the open frame has encoded so far, without
+    /// waiting, so it runs while the host encodes the rest. The frame still
+    /// submits or cancels as one; a backend that cannot do this ignores it.
+    pub fn decoderRuntimeStreamFrame(self: *const ComputeBackend) void {
+        if (self.vtable.regions.decoder.streamFrame) |op| op(self.ptr);
+    }
+
+    /// As `decoderRuntimeStreamFrame`, for a frame encoded behind one that
+    /// was submitted and has not been waited for: its commands queue behind
+    /// that frame's, so the device goes from one to the other without
+    /// waiting for the host. The caller still waits for the earlier frame
+    /// before it submits this one.
+    pub fn decoderRuntimeStreamFrameAhead(self: *const ComputeBackend) void {
+        if (self.vtable.regions.decoder.streamFrameAhead) |op| op(self.ptr);
+    }
+
+    /// The caller is about to do host work and then open a frame: start the
+    /// device waking now, so the frame does not wait for it. A hint; a
+    /// backend whose device does not sleep ignores it.
+    pub fn decoderRuntimeWake(self: *const ComputeBackend) void {
+        if (self.vtable.regions.decoder.wake) |op| op(self.ptr);
+    }
+
+    /// The open frame is about to submit and `tensor` is read to the host
+    /// right after: let the frame carry that copy, so the read costs no
+    /// second submission. A hint; `toFloat32` is correct without it.
+    pub fn decoderRuntimeStageReadback(self: *const ComputeBackend, tensor: CT) void {
+        if (self.vtable.regions.decoder.stageReadback) |op| op(self.ptr, tensor);
+    }
+
+    /// Let the open frame copy a one-value result (a chosen token) into
+    /// mapped slot `slot`, readable with `decoderRuntimeStagedToken` once
+    /// that frame finishes, even while a later frame runs. Callers alternate
+    /// slots between frames that can be in flight together.
+    pub fn decoderRuntimeStageToken(self: *const ComputeBackend, tensor: CT, slot: usize) bool {
+        const op = self.vtable.regions.decoder.stageToken orelse return false;
+        return op(self.ptr, tensor, slot);
+    }
+
+    pub fn decoderRuntimeStagedToken(self: *const ComputeBackend, slot: usize) ?f32 {
+        const op = self.vtable.regions.decoder.stagedToken orelse return null;
+        return op(self.ptr, slot);
     }
 
     pub fn decoderRuntimeApplyLinearQkv(self: *const ComputeBackend, request: *const DecoderRuntimeApplyLinearQkvRequest) !?LinearNoBiasTripleResult {
@@ -7439,6 +9694,16 @@ pub const ComputeBackend = struct {
         return null;
     }
 
+    pub fn preNormCausalAttention(self: *const ComputeBackend, request: *const PreNormCausalAttentionRequest) !?CT {
+        if (self.vtable.preNormCausalAttention) |op| return op(self.ptr, request);
+        return null;
+    }
+
+    pub fn loraUpAdd(self: *const ComputeBackend, base: CT, down: CT, up: CT, rows: usize, rank: usize, out_dim: usize, scale: f32) !?CT {
+        if (self.vtable.loraUpAdd) |op| return op(self.ptr, base, down, up, rows, rank, out_dim, scale);
+        return null;
+    }
+
     pub fn runAttention(self: *const ComputeBackend, request: *const RunAttentionRequest) !?CT {
         if (self.vtable.runAttention) |op| {
             if (request.attention.forward_kv_reuse) |reuse| {
@@ -7498,11 +9763,260 @@ pub const ComputeBackend = struct {
         return null;
     }
 
-    pub fn runMoeBlock(self: *const ComputeBackend, request: *const RunMoeBlockRequest) !?CT {
-        if (self.vtable.runMoeBlock) |op| {
-            return op(self.ptr, request);
-        }
-        return null;
+    pub fn moeSelectRoutesTensor(self: *const ComputeBackend, request: *const MoeSelectRoutesTensorRequest) !?MoeRoutes {
+        const op = self.vtable.moeSelectRoutesTensor orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn moeRoutedExperts(self: *const ComputeBackend, request: *const MoeRoutedExpertsRequest) !?CT {
+        const op = self.vtable.moeRoutedExperts orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn logitSoftcap(self: *const ComputeBackend, request: *const LogitSoftcapRequest) !?CT {
+        const op = self.vtable.logitSoftcap orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn groupedAttention(self: *const ComputeBackend, request: *const GroupedAttentionRequest) !?CT {
+        const op = self.vtable.groupedAttention orelse return null;
+        if (request.keys.len == 0 or request.keys.len != request.values.len) return error.InvalidShape;
+        return op(self.ptr, request);
+    }
+
+    /// Token-major F32 key or value rows (`[keys, kv_heads * dim]`) as the
+    /// F16 rows `groupedAttention` converts every segment to, once. The
+    /// result may be passed as the first token-major key or value segment of
+    /// later `groupedAttention` calls (a constant prefix), which then read it
+    /// in place of converting it again; output values are unchanged. Null
+    /// where the backend has no such form: keep passing the F32 rows.
+    pub fn groupedAttentionKeysF16(self: *const ComputeBackend, rows: CT) !?CT {
+        const op = self.vtable.groupedAttentionKeysF16 orelse return null;
+        return op(self.ptr, rows);
+    }
+
+    pub fn groupedAttentionRetainF16(self: *const ComputeBackend, request: *const GroupedAttentionRetainF16Request) !?CT {
+        const op = self.vtable.groupedAttentionRetainF16 orelse return null;
+        const r = request;
+        if (r.width == 0 or r.keep == 0 or r.keep > r.prefix_rows + r.real or (r.prefix == null) != (r.prefix_rows == 0)) return error.InvalidShape;
+        return op(self.ptr, request);
+    }
+
+    pub fn residualDepthMix(self: *const ComputeBackend, request: *const ResidualDepthMixRequest) !?CT {
+        const op = self.vtable.residualDepthMix orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn causalTapConv(self: *const ComputeBackend, request: *const CausalTapConvRequest) !?CausalTapConvResult {
+        const op = self.vtable.causalTapConv orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn gatedResidual(self: *const ComputeBackend, request: *const GatedResidualRequest) !?CT {
+        const op = self.vtable.gatedResidual orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn gatedResidualThree(self: *const ComputeBackend, request: *const GatedResidualThreeRequest) !?CT {
+        const op = self.vtable.gatedResidualThree orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn logScaledHeadNorm(self: *const ComputeBackend, request: *const LogScaledHeadNormRequest) !?CT {
+        const op = self.vtable.logScaledHeadNorm orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn indexedRowRms(self: *const ComputeBackend, request: *const IndexedRowRmsRequest) !?CT {
+        const op = self.vtable.indexedRowRms orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn elementView(self: *const ComputeBackend, request: *const ElementViewRequest) !?CT {
+        const op = self.vtable.elementView orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn copyElements(self: *const ComputeBackend, request: *const CopyElementsRequest) !bool {
+        const op = self.vtable.copyElements orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn transducerJointInput(self: *const ComputeBackend, request: *const TransducerJointInputRequest) !?CT {
+        const op = self.vtable.transducerJointInput orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn transducerGreedyAdvance(self: *const ComputeBackend, request: *const TransducerAdvanceRequest) !bool {
+        const op = self.vtable.transducerGreedyAdvance orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn transducerBiasedAdvance(self: *const ComputeBackend, request: *const TransducerBiasedAdvanceRequest) !bool {
+        const op = self.vtable.transducerBiasedAdvance orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn transducerCheckpointRows(self: *const ComputeBackend, request: *const TransducerCheckpointRowsRequest) !bool {
+        const op = self.vtable.transducerCheckpointRows orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn transducerJointHead(self: *const ComputeBackend, request: *const TransducerJointHeadRequest) !?CT {
+        const op = self.vtable.transducerJointHead orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn lstmStepMasked(self: *const ComputeBackend, request: *const LstmStepMaskedRequest) !bool {
+        const op = self.vtable.lstmStepMasked orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn copyRows(self: *const ComputeBackend, request: *const CopyRowsRequest) !bool {
+        const op = self.vtable.copyRows orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn bf16Linear(self: *const ComputeBackend, request: *const Bf16LinearRequest) !?CT {
+        const op = self.vtable.bf16Linear orelse return null;
+        return op(self.ptr, request);
+    }
+
+    /// Free the idle temporaries the backend caches for reuse, such as the
+    /// BF16 rows a load freed after packing them: they would otherwise stay
+    /// resident as cached buffers no later request fits. Outside a plan; may
+    /// wait for the device. A no-op where the backend caches nothing.
+    pub fn trimTemporaries(self: *const ComputeBackend) !void {
+        if (self.vtable.trimTemporaries) |op| try op(self.ptr);
+    }
+
+    pub fn prepareGreedyHead(self: *const ComputeBackend, request: *const PrepareGreedyHeadRequest) !bool {
+        const op = self.vtable.prepareGreedyHead orelse return false;
+        return op(self.ptr, request);
+    }
+
+    /// Null when the backend has no greedy head or `weight` was not prepared.
+    pub fn greedyHead(self: *const ComputeBackend, request: *const GreedyHeadRequest, allocator: std.mem.Allocator) !?[]u32 {
+        const op = self.vtable.greedyHead orelse return null;
+        return op(self.ptr, request, allocator);
+    }
+
+    pub fn denseQ8FromBlocks(self: *const ComputeBackend, request: *const DenseQ8FromBlocksRequest) !?CT {
+        const op = self.vtable.denseQ8FromBlocks orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn denseBf16Pack(self: *const ComputeBackend, request: *const DenseBf16PackRequest) !?CT {
+        const op = self.vtable.denseBf16Pack orelse return null;
+        return op(self.ptr, request);
+    }
+
+    /// A zeroed BF16 `[rows, cols]` tensor made on the device; null where
+    /// the backend has no device fill (the caller uploads zeros).
+    pub fn zerosBf16(self: *const ComputeBackend, rows: u32, cols: u32) !?CT {
+        const op = self.vtable.zerosBf16 orelse return null;
+        return op(self.ptr, rows, cols);
+    }
+
+    pub fn prepareBlockScaledExperts(self: *const ComputeBackend, request: *const PrepareBlockScaledExpertsRequest) !bool {
+        const op = self.vtable.prepareBlockScaledExperts orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn patchTransformerStage(self: *const ComputeBackend, request: *const PatchTransformerStageRequest) !?CT {
+        const op = self.vtable.patchTransformerStage orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn visionAttention(self: *const ComputeBackend, request: *const VisionAttentionRequest) !?CT {
+        const op = self.vtable.visionAttention orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn pagedRelativeAttention(self: *const ComputeBackend, request: *const PagedRelativeAttentionRequest) !?PagedRelativeAttentionResult {
+        const op = self.vtable.pagedRelativeAttention orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn residualSum3(self: *const ComputeBackend, request: *const ResidualSum3Request) !?CT {
+        const op = self.vtable.residualSum3 orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn weightedRowsRms(self: *const ComputeBackend, request: *const WeightedRowsRmsRequest) !?CT {
+        const op = self.vtable.weightedRowsRms orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn residualAddRms(self: *const ComputeBackend, request: *const ResidualAddRmsRequest) !?ResidualAddRmsResult {
+        const op = self.vtable.residualAddRms orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn headRmsRope(self: *const ComputeBackend, request: *const HeadRmsRopeRequest) !?CT {
+        const op = self.vtable.headRmsRope orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn swigluBf16(self: *const ComputeBackend, request: *const SwigluBf16Request) !?CT {
+        const op = self.vtable.swigluBf16 orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn blockGqaAttention(self: *const ComputeBackend, request: *const BlockGqaAttentionRequest) !?CT {
+        const op = self.vtable.blockGqaAttention orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn lowRankRecurrentGate(self: *const ComputeBackend, request: *const LowRankRecurrentGateRequest) !?LowRankRecurrentGateResult {
+        const op = self.vtable.lowRankRecurrentGate orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn indexedRowGather(self: *const ComputeBackend, request: *const IndexedRowGatherRequest) !?CT {
+        const op = self.vtable.indexedRowGather orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn softcappedSumArgmax(self: *const ComputeBackend, request: *const SoftcappedSumArgmaxRequest) !bool {
+        const op = self.vtable.softcappedSumArgmax orelse return false;
+        return op(self.ptr, request);
+    }
+
+    /// Routes on the device, then the routed experts, both recordable. Null
+    /// when the backend has either half missing or declines.
+    pub fn moeDeviceRouted(self: *const ComputeBackend, request: *const MoeForwardFusedRequest) !?CT {
+        if (self.vtable.moeSelectRoutesTensor == null or self.vtable.moeRoutedExperts == null) return null;
+        const routes = (try self.moeSelectRoutesTensor(&.{
+            .layer_index = request.layer_index,
+            .router_logits = request.router_logits,
+            .total = request.total,
+            .num_experts = request.num_experts,
+            .top_k = request.top_k,
+            .router_logit_scale = request.router_logit_scale,
+            .expert_scale = request.expert_scale,
+            .scoring = request.scoring,
+            .route_bias = request.route_bias,
+            .route_scale = request.route_scale,
+        })) orelse return null;
+        defer self.free(routes.ids);
+        defer self.free(routes.weights);
+        return self.moeRoutedExperts(&.{
+            .layer_index = request.layer_index,
+            .input = request.input,
+            .route_ids = routes.ids,
+            .route_weights = routes.weights,
+            .w1 = request.w1,
+            .w3 = request.w3,
+            .w2 = request.w2,
+            .expert_scale = request.expert_scale,
+            .total = request.total,
+            .hidden_size = request.hidden_size,
+            .inter_size = request.inter_size,
+            .num_experts = request.num_experts,
+            .top_k = request.top_k,
+            .activation = request.activation,
+        });
     }
 
     pub fn prewarmA4bMappedLayer0(
@@ -7842,88 +10356,6 @@ test "DeBERTa embeddings forward controls and release cancelled backend outputs"
     }
 }
 
-test "packed boundary QKV releases all outputs and cancels its owned scope on request cancellation" {
-    const Probe = struct {
-        checks: usize = 0,
-        cancelled: bool = false,
-
-        fn check(raw: ?*anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.checks += 1;
-            if (self.cancelled) return error.Cancelled;
-        }
-        fn control(self: *@This()) InferenceExecutionControl {
-            return .{ .ptr = self, .check_fn = check };
-        }
-    };
-    const Fake = struct {
-        probe: *Probe,
-        cancel_during: bool,
-        calls: usize = 0,
-        frees: usize = 0,
-        scope_active: bool = true,
-        outputs: [3]u8 = @splat(0),
-
-        fn packedOp(raw: *anyopaque, _: *const gliner_boundary_device.PackedQkvRequest) !gliner_boundary_device.PackedQkvResult {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            if (self.cancel_during) self.probe.cancelled = true;
-            return .{
-                .query = @ptrCast(&self.outputs[0]),
-                .key = @ptrCast(&self.outputs[1]),
-                .value = @ptrCast(&self.outputs[2]),
-            };
-        }
-        fn free(raw: *anyopaque, tensor: CT) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            for (&self.outputs) |*output| if (tensor == @as(CT, @ptrCast(output))) {
-                self.frees += 1;
-                return;
-            };
-            unreachable;
-        }
-        fn scope(raw: *anyopaque, request: *const gliner_boundary_device.ScopeRequest) !gliner_boundary_device.ScopeStats {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            switch (request.*) {
-                .snapshot => {},
-                .cancel => self.scope_active = false,
-                .begin, .finish => unreachable,
-            }
-            return .{ .active = self.scope_active, .generation = 1 };
-        }
-    };
-    const Case = enum { success, pre_cancel, post_cancel };
-    for ([_]Case{ .success, .pre_cancel, .post_cancel }) |case| {
-        var probe = Probe{ .cancelled = case == .pre_cancel };
-        var fake = Fake{ .probe = &probe, .cancel_during = case == .post_cancel };
-        var vtable: ComputeBackend.VTable = undefined;
-        vtable.regions.relative_boundary.packedQkv = Fake.packedOp;
-        vtable.regions.relative_boundary.scope = Fake.scope;
-        vtable.freeTensor = Fake.free;
-        const cb = ComputeBackend{ .ptr = &fake, .vtable = &vtable, .execution_control = probe.control() };
-        const marker: CT = @ptrCast(&fake.outputs[0]);
-        const request = gliner_boundary_device.PackedQkvRequest{
-            .input = marker,
-            .packed_weight = marker,
-            .biases = @splat(marker),
-            .rows = 1,
-            .hidden = 1,
-        };
-        if (case == .success) {
-            const result = try cb.glinerBoundaryPackedQkv(&request);
-            cb.free(result.query);
-            cb.free(result.key);
-            cb.free(result.value);
-            try std.testing.expect(fake.scope_active);
-        } else {
-            try std.testing.expectError(error.Cancelled, cb.glinerBoundaryPackedQkv(&request));
-            try std.testing.expect(!fake.scope_active);
-        }
-        try std.testing.expectEqual(@as(usize, if (case == .pre_cancel) 0 else 1), fake.calls);
-        try std.testing.expectEqual(@as(usize, if (case == .post_cancel or case == .success) 3 else 0), fake.frees);
-    }
-}
-
 test "embeddinggemma2 audio frontend bounds every kernel index and ABI" {
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(AudioFrontendParams));
     try std.testing.expectError(error.InvalidTensorShape, (AudioFrontendParams{ .mode = 0, .rows = 2, .width = 4, .hop = std.math.maxInt(u32) }).counts());
@@ -8201,6 +10633,30 @@ test "MTP shared verify decision covers correction bonus EOS and checked geometr
     request.draft_tokens = fake[0..std.math.maxInt(usize)];
     request.rows = std.math.maxInt(usize);
     try std.testing.expectError(error.InvalidTensorShape, request.verifyLength());
+}
+
+test "backend traits come from the backend, else from its kind" {
+    const Probe = struct {
+        fn metal(_: *anyopaque) BackendKind {
+            return .metal;
+        }
+        fn answer(_: *anyopaque) BackendTraits {
+            return .{ .command_frames = true };
+        }
+    };
+    var marker: u8 = 0;
+    var vtable: ComputeBackend.VTable = undefined;
+    vtable.backendKind = Probe.metal;
+    vtable.backendTraits = null;
+    const cb = ComputeBackend{ .ptr = &marker, .vtable = &vtable };
+    // No answer: Metal's defaults.
+    try std.testing.expectEqual(BackendTraits.forKind(.metal), cb.traits());
+    try std.testing.expect(cb.traits().prefers_resident_inputs and cb.traits().batched_relative_attention);
+    try std.testing.expectEqual(@as(u32, 64), cb.traits().cache_row_alignment);
+    // An answer replaces the defaults whole.
+    vtable.backendTraits = Probe.answer;
+    try std.testing.expectEqual(BackendTraits{ .command_frames = true }, cb.traits());
+    try std.testing.expectEqual(BackendTraits{ .planned_decode = true }, BackendTraits.forKind(.native));
 }
 
 test "native runtime telemetry does not report unmeasured host work as zero" {
@@ -8607,7 +11063,7 @@ fn admittedRowsSnapshotPreflightCase(a: std.mem.Allocator) !void {
 test "admitted row snapshot refuses missing foreign and sealed boundaries before backing or source mutation" {
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     try admittedRowsSnapshotPreflightCase(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, admittedRowsSnapshotPreflightCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, admittedRowsSnapshotPreflightCase, .{});
 }
 
 test "source scalar publication refuses copied canonical table before opaque callback" {

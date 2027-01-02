@@ -37,10 +37,13 @@ fn stageReplayFrontier(txn: anytype, key: []const u8, sequence: ?u64) !void {
     } else if (previous != null) try txn.delete(key);
 }
 
-pub const DagMergeCopy = struct {
-    source: @import("db/merge_page_contract.zig").Source,
-    receiver: @import("db/doc_identity_namespace.zig").Namespace,
-    transition_id: u64,
+pub const DagMergeCopy = union(enum) {
+    page: struct {
+        source: @import("db/merge_page_contract.zig").Source,
+        receiver: @import("db/doc_identity_namespace.zig").Namespace,
+        transition_id: u64,
+    },
+    timeline: @import("db/merge_contract.zig").TimelineCopy.RemoteDag,
 };
 
 pub const Capture = struct {
@@ -408,8 +411,18 @@ pub const Capture = struct {
             // Only the ordered merge page planner can supply a copy
             // witness. Its rows already contributed to the surviving
             // authority. Recheck the binding within this physical commit.
-            if (self.dag_expected_source != null or copy.source.dag_enrollment == null) return error.InvalidMergePage;
-            try copy.source.requireDagReceiver(self.allocator orelse std.heap.page_allocator, txn, copy.transition_id, copy.receiver, .ordered);
+            if (self.dag_expected_source != null) return error.InvalidMergePage;
+            const alloc = self.allocator orelse std.heap.page_allocator;
+            switch (copy) {
+                .page => |page| {
+                    if (page.source.dag_enrollment == null) return error.InvalidMergePage;
+                    try page.source.requireDagReceiver(alloc, txn, page.transition_id, page.receiver, .ordered);
+                },
+                .timeline => |proof| {
+                    const owner = (try authority.load(txn)) orelse return error.GraphConstraintNotReady;
+                    try proof.requireCurrent(alloc, txn, owner.namespace);
+                },
+            }
         } else if (self.dag_expected_source) |expected| {
             var arena = std.heap.ArenaAllocator.init(self.allocator orelse return error.InvalidDagAuthority);
             defer arena.deinit();

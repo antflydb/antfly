@@ -194,7 +194,7 @@ pub const Catalog = struct {
             const epoch = self.document.value.object.get("epoch") orelse std.json.Value{ .integer = 0 };
             try self.document.value.object.put(a, "epoch", .{ .integer = try std.math.add(i64, epoch.integer, 1) });
             const encoded = try std.json.Stringify.valueAlloc(a, self.document.value, .{});
-            try files.writeAtomic(a, self.io, self.path, encoded);
+            try files.writeAtomic(self.io, self.path, .{ .released_catalog = encoded });
         }
     }
 };

@@ -63,9 +63,16 @@ test "QuePaxa automatic compaction backs off and wakes on apply progress" {
 pub const Host = struct {
     const peer_frame_bytes = 16 * 1024 * 1024;
 
-    pub const Replica = replica.Replica(3);
-    pub const FiveVoterReplica = replica.Replica(5);
-    const HistoryArchive = union(enum) {
+    pub const Roster = @import("../metadata/initial_placement.zig").HostedRoster;
+    pub fn ReplicaFor(comptime roster: Roster) type {
+        return replica.Replica(@backingInt(roster));
+    }
+
+    pub const Replica = ReplicaFor(.three);
+    const SingleVoterReplica = ReplicaFor(.one);
+    pub const FiveVoterReplica = ReplicaFor(.five);
+    const HistoryArchive = union(Roster) {
+        one: *history.Archive(SingleVoterReplica),
         three: *history.Archive(Replica),
         five: *history.Archive(FiveVoterReplica),
 
@@ -76,7 +83,8 @@ pub const Host = struct {
         }
     };
 
-    pub const MountedReplica = union(enum) {
+    pub const MountedReplica = union(Roster) {
+        one: *SingleVoterReplica,
         three: *Replica,
         five: *FiveVoterReplica,
 
@@ -155,7 +163,8 @@ pub const Host = struct {
     compaction: ?CompactionJob = null,
     compaction_tasks: std.Io.Group = .init,
 
-    const CompactionStage = union(enum) {
+    const CompactionStage = union(Roster) {
+        one: *SingleVoterReplica.MountedCompaction,
         three: *Replica.MountedCompaction,
         five: *FiveVoterReplica.MountedCompaction,
 
@@ -202,7 +211,8 @@ pub const Host = struct {
         catalog: CatalogIdentity,
     };
 
-    const SnapshotRepairStage = union(enum) {
+    const SnapshotRepairStage = union(Roster) {
+        one: *SingleVoterReplica.MountedSnapshotCatchUp,
         three: *Replica.MountedSnapshotCatchUp,
         five: *FiveVoterReplica.MountedSnapshotCatchUp,
 
@@ -480,7 +490,7 @@ pub const Host = struct {
             // Each still repairs and captures its own application snapshot.
             .batch_read_probes = true,
             .decoder_version = table.decoder_version,
-            .statement_decoder = @import("../common/data_raft_protocol.zig").statement_version,
+            .statement_decoder = @import("../common/data_raft_protocol.zig").statement_decoder_version,
         };
     }
 
@@ -505,10 +515,13 @@ pub const Host = struct {
     }
 
     pub fn openInitialReplica(self: *Host, host: *table.TableHost, options: Replica.Options) !MountedReplica {
-        return switch (options.authority.assignment.genesis.members.len) {
-            3 => .{ .three = try Replica.open(host, &self.router, options) },
-            5 => .{ .five = try FiveVoterReplica.open(host, &self.router, self.replicaOptions(FiveVoterReplica, options)) },
-            else => error.WrongReplicaPlacement,
+        const roster = Roster.fromCount(options.authority.assignment.genesis.members.len) orelse return error.WrongReplicaPlacement;
+        return switch (roster) {
+            inline else => |width| blk: {
+                const R = ReplicaFor(width);
+                const opened = try R.open(host, &self.router, self.replicaOptions(R, options));
+                break :blk @unionInit(MountedReplica, @tagName(width), opened);
+            },
         };
     }
 
@@ -751,6 +764,8 @@ pub const Host = struct {
 
     pub fn scheduleFollowing(self: *Host, mounted: MountedReplica) !void {
         switch (mounted) {
+            // No other proposer can create a prefix on a one-voter shard.
+            .one => {},
             .three => |opened| try opened.scheduleFollowing(&self.followers),
             .five => |opened| {
                 if (self.five_voter_followers == null) {
@@ -943,10 +958,9 @@ pub const Host = struct {
     }
 
     fn mountHistory(self: *Host, root: []const u8, name: []const u8, node: u64, catalog: CatalogIdentity) !void {
-        switch (try history.voterCount(self.alloc, self.io, root, name, catalog)) {
-            3 => try self.mountHistoryFor(Replica, root, name, node, catalog),
-            5 => try self.mountHistoryFor(FiveVoterReplica, root, name, node, catalog),
-            else => return error.InvalidHistoryArchiveManifest,
+        const count = try history.voterCount(self.alloc, self.io, root, name, catalog);
+        switch (Roster.fromCount(count) orelse return error.InvalidHistoryArchiveManifest) {
+            inline else => |width| try self.mountHistoryFor(ReplicaFor(width), root, name, node, catalog),
         }
     }
 
@@ -961,7 +975,7 @@ pub const Host = struct {
             },
             else => return err,
         };
-        const tag = if (R == Replica) "three" else "five";
+        const tag = comptime @tagName(Roster.fromCount(R.voter_count).?);
         self.history_archives.appendAssumeCapacity(@unionInit(HistoryArchive, tag, archive));
         self.reclaimHistorySource(root, archive) catch |err| {
             std.log.warn("QuePaxa retired recovery file reclamation failed name={s} err={s}", .{ name, @errorName(err) });

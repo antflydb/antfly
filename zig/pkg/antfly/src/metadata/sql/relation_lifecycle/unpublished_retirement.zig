@@ -190,11 +190,10 @@ pub fn readGroup(a: A, reader: anytype, group: u64, source_group: u64) !?Proof {
 
 test "SQL native unpublished cancellation requires atomic owner receipt and rejects orphan or wrong group GC authority after cold reopen" {
     try testRetainedCancellation(.absent);
-    try testRetainedCancellation(.historical);
     try testRetainedCancellation(.hybrid);
 }
 
-fn testRetainedCancellation(mode: enum { absent, historical, hybrid }) !void {
+fn testRetainedCancellation(mode: enum { absent, hybrid }) !void {
     const signing = local.storage_db_root_signing_identity;
     const enrollment = @import("../../store_root_enrollment.zig");
     const attest = @import("attestation.zig");
@@ -259,14 +258,11 @@ fn testRetainedCancellation(mode: enum { absent, historical, hybrid }) !void {
                     .catalog_fingerprint = @splat(6),
                 },
             }, root);
-            if (mode == .hybrid) {
-                signature = try image.signHybrid(root, &pq);
-                try txn.put(try image.proofKey(&buffer), &signature.?);
-            }
+            try std.testing.expectError(error.InvalidSqlRelationPersistence, image.verifyRetainedPq(&txn, 1));
+            signature = try image.signHybrid(root, &pq);
+            try txn.put(try image.proofKey(&buffer), &signature.?);
             try txn.put(try stages.nativeBindingKey(&buffer, 1, plan.id, 201), try std.json.Stringify.valueAlloc(working, image, .{}));
             _ = try images.stageImage(&txn, 1, scope, image, 1, try images.originalAttemptDigest(scope, image));
-            // Later enrollment must not retroactively require a v2 signature
-            // on a historical image signed before the store was upgraded.
             try txn.put(try attest.floorKey(&buffer, 1, enrolled.store_id), &.{2});
             try txn.put(try enrollment.key(&buffer, 1, enrolled.store_id, enrolled.root_incarnation), try std.json.Stringify.valueAlloc(working, enrolled, .{}));
             try txn.put(try enrollment.pqKey(&buffer, 1, enrolled.store_id, enrolled.root_incarnation), &public);

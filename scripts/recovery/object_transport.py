@@ -35,6 +35,7 @@ from .evidence import (
     fresh_observation,
     timestamp,
 )
+from .key_dependency import valid_nonempty_pin
 
 
 def require_scope(deployment, run_id):
@@ -138,27 +139,40 @@ def observation(report, report_sha256, *fields):
     }
 
 
-def transfer_interval(verified, request, report, now, *, request_id_sha256=None):
-    """Both TLS observers must see the GET inside this restore's download."""
+def media_interval(report, now, *, require_request_id):
+    """Validate the reader's media observation independently of a TLS plan."""
     media = report["media_request"]
     fields = {"deployment", "run_id", "started_at", "completed_at"}
-    if request_id_sha256 is not None:
+    if require_request_id:
         fields.add("request_id_sha256")
     if (
         not isinstance(media, dict)
         or media.keys() != fields
-        or any(media[k] != verified[k] for k in ("deployment", "run_id"))
+        or (require_request_id and not valid_nonempty_pin(media["request_id_sha256"]))
+    ):
+        raise ValueError("media request differs from recovery transport")
+    require_scope(media["deployment"], media["run_id"])
+    error = "recovery request outside media download interval"
+    start, end = audit_interval(report, not_after=now, error=error)
+    return audit_interval(media, not_before=start, not_after=end, error=error)
+
+
+def transfer_interval(verified, request, report, now, *, request_id_sha256=None):
+    """Both TLS observers must see the GET inside this restore's download."""
+    first, last = media_interval(
+        report, now, require_request_id=request_id_sha256 is not None
+    )
+    media = report["media_request"]
+    if (
+        any(media[k] != verified[k] for k in ("deployment", "run_id"))
         or media.get("request_id_sha256") != request_id_sha256
     ):
         raise ValueError("media request differs from recovery transport")
-    error = "recovery request outside media download interval"
-    start, end = audit_interval(report, not_after=now, error=error)
-    first, last = audit_interval(media, not_before=start, not_after=end, error=error)
     if any(
         not first <= timestamp(request[side + "_observed_at"]) <= last
         for side in ("client", "server")
     ):
-        raise ValueError(error)
+        raise ValueError("recovery request outside media download interval")
     return first, last
 
 

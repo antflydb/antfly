@@ -66,15 +66,73 @@ fn laggingShards(a: A, scalar: ?Freshness, shards: []const Freshness) !usize {
     return lagging;
 }
 
+const max_retry_seconds = 86_400;
+
+// An optional advisory must not discard hits or change the raw JSON output.
+// The response is already buffered, so borrow the number from the scanner.
+const RetryHint = struct {
+    seconds: u32 = 0,
+
+    pub fn jsonParse(_: A, source: *std.json.Scanner, _: std.json.ParseOptions) !RetryHint {
+        if (try source.peekNextTokenType() != .number) {
+            try source.skipValue();
+            return .{};
+        }
+        const raw = (try source.next()).number;
+        const seconds = std.fmt.parseInt(u32, raw, 10) catch return .{};
+        return .{ .seconds = if (seconds <= max_retry_seconds) seconds else 0 };
+    }
+};
+
 const Outcome = struct {
     source_id: Str,
     status: Str,
+    observed_at: i64,
     consistency: Str = "",
     freshness: ?Freshness = null,
     shard_freshness: []const Freshness = &.{},
     truncated: bool = false,
-    retry_after: u32 = 0,
+    retry_after: RetryHint = .{},
     method: Str = "",
+
+    // Duplicate contract fields are ambiguous. A repeated retry hint is
+    // only advisory: ignore all its values without losing healthy hits.
+    pub fn jsonParse(a: A, source: *std.json.Scanner, options: std.json.ParseOptions) !Outcome {
+        if (try source.next() != .object_begin) return error.UnexpectedToken;
+        const fields = @typeInfo(Outcome).@"struct".field_names;
+        var seen: [fields.len]bool = @splat(false);
+        var out: Outcome = .{ .source_id = "", .status = "", .observed_at = 0 };
+        while (true) {
+            const key = try source.nextAllocMax(a, .alloc_if_needed, options.max_value_len.?);
+            const name = switch (key) {
+                .object_end => break,
+                inline .string, .allocated_string => |value| value,
+                else => return error.UnexpectedToken,
+            };
+            defer if (key == .allocated_string) a.free(key.allocated_string);
+            inline for (fields, 0..) |field, i| {
+                if (eq(field, name)) {
+                    if (seen[i]) {
+                        if (comptime !eq(field, "retry_after")) return error.DuplicateField;
+                        try source.skipValue();
+                        out.retry_after = .{};
+                    } else if (comptime eq(field, "observed_at")) {
+                        if (try source.peekNextTokenType() != .number) return error.UnexpectedToken;
+                        out.observed_at = std.fmt.parseInt(i64, (try source.next()).number, 10) catch return error.UnexpectedToken;
+                    } else {
+                        @field(out, field) = try std.json.innerParse(@FieldType(Outcome, field), a, source, options);
+                    }
+                    seen[i] = true;
+                    break;
+                }
+            } else {
+                if (!options.ignore_unknown_fields) return error.UnknownField;
+                try source.skipValue();
+            }
+        }
+        if (out.source_id.len == 0 or out.status.len == 0 or out.observed_at <= 0) return error.MissingField;
+        return out;
+    }
 
     fn checkFreshness(self: Outcome, a: A) !usize {
         // Live and legacy outcomes may have no database observation.
@@ -95,6 +153,19 @@ const Response = struct {
     truncated: bool,
 };
 
+// Only print a parsed delay. Never echo the header or the error body, or
+// replay a query that may have already reached a live provider.
+fn reportRetryAfter(io: std.Io, headers: *const httpx.Headers) void {
+    var value: ?Str = null;
+    for (headers.iterator()) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "retry-after")) continue;
+        if (value != null) return;
+        value = h.value;
+    }
+    const seconds = @import("http_date.zig").retrySeconds(value orelse return, std.Io.Clock.real.now(io).toSeconds()) orelse return;
+    if (seconds > 0 and seconds <= max_retry_seconds) std.debug.print("Retry in {d}s\n", .{seconds});
+}
+
 fn request(a: A, http: *httpx.Client, session: *connection.Session, url: Str, timeout: u64, body: ?Str) !Str {
     for (0..2) |attempt| {
         const token = session.token();
@@ -107,10 +178,15 @@ fn request(a: A, http: *httpx.Client, session: *connection.Session, url: Str, ti
             continue;
         }
         if (result.status.code == 409) return error.DiscoveryChanged;
-        if (result.status.code == 429) return error.SourceRateLimited;
         if (result.status.code == 422) return error.RankedStreamUnavailable;
-        if (!result.ok()) {
+        // Both endpoints return a complete page under HTTP 200. Only the
+        // envelope can mark individual sources as partial.
+        if (result.status.code != 200) {
             std.debug.print("source service returned HTTP {d}\n", .{result.status.code});
+            if (result.status.code == 429 or result.status.code == 503) {
+                reportRetryAfter(session.io, &result.headers);
+            }
+            if (result.status.code == 429) return error.SourceRateLimited;
             return error.SourceServiceUnavailable;
         }
         return a.dupe(u8, result.body orelse return error.InvalidSourceResponse);
@@ -142,7 +218,9 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
     const token = if (env.get("ANTFLY_SOURCES_URL")) |u| if (eq(raw, u)) env.get("ANTFLY_SOURCES_TOKEN") else null else null;
     var session = try connection.Session.initService(a, io, base, profile.sources_credential_command, token);
     defer session.deinit();
-    var http = httpx.Client.init(session.arena.child_allocator, io);
+    // A failed search needs only the status and headers. Do not wait for
+    // diagnostics or let a stalled error body hide Retry-After.
+    var http = httpx.Client.initWithConfig(session.arena.child_allocator, io, .{ .max_error_response_size = 0 });
     defer http.deinit();
     var sources: std.ArrayList(Source) = .empty;
     var rev: Str = "";
@@ -244,15 +322,25 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
     const url = try std.mem.concat(a, u8, &.{ base, "/search" });
     const raw_response = try request(a, &http, &session, url, o.timeout_ms, body);
     const response = try std.json.parseFromSliceLeaky(Response, a, raw_response, .{ .ignore_unknown_fields = true });
-    if (response.outcomes.len != ids.items.len or response.hits.len > 20) return error.InvalidSourceResponse;
-    var partial = false;
+    // The server defaults to ten hits when the request omits limit.
+    if (response.outcomes.len != ids.items.len or response.hits.len > 10) return error.InvalidSourceResponse;
+    var seen: [16]bool = @splat(false);
+    var successes: usize = 0;
     var lagging: [16]usize = undefined;
-    for (response.outcomes, ids.items, 0..) |item, id, i| {
+    for (response.outcomes, 0..) |item, i| {
+        // Providers may complete in any order. Account for each selected
+        // source exactly once before writing any part of the response.
+        for (ids.items, 0..) |id, j| {
+            if (!eq(item.source_id, id)) continue;
+            if (seen[j]) return error.InvalidSourceResponse;
+            seen[j] = true;
+            break;
+        } else return error.InvalidSourceResponse;
         lagging[i] = try item.checkFreshness(a);
-        if (!eq(item.source_id, id)) return error.InvalidSourceResponse;
-        if (!eq(item.status, "ok")) partial = true;
+        if (eq(item.status, "ok")) successes += 1;
     }
-    if (response.partial != partial) return error.InvalidSourceResponse;
+    const partial = successes != ids.items.len;
+    if (successes == 0 or response.partial != partial) return error.InvalidSourceResponse;
     const unavailable = eq(response.answer_status, "decision_unavailable") or eq(response.answer_status, "generation_unavailable");
     if (eq(o.source_task orelse "", "answer")) {
         const generated = eq(response.answer_status, "generated");
@@ -260,6 +348,7 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
         if (!unavailable and !generated and (!eq(response.answer_status, "insufficient_evidence") or response.hits.len != 0)) return error.InvalidSourceResponse;
     } else if (response.answer.len != 0 or response.answer_status.len != 0) return error.InvalidSourceResponse;
     for (response.hits) |hit| {
+        if (hit.item_id.len == 0) return error.InvalidSourceResponse;
         if (o.source_task != null and !eq(response.answer_status, "decision_unavailable")) {
             const p = hit.probability orelse return error.InvalidSourceResponse;
             if (!std.math.isFinite(p) or p < (if (o.explicit_threshold) o.threshold else @as(f64, 0)) or p > 1) return error.InvalidSourceResponse;
@@ -282,7 +371,9 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
             if (s.freshness) |f| {
                 if (!f.caught_up) std.debug.print("{s} is catching up (revision {d} of {d}).\n", .{ try clean(a, try label(rows, s.source_id)), f.read_revision, f.target_revision });
             }
-            if (s.retry_after > 0) std.debug.print("Retry {s} in {d}s\n", .{ try clean(a, try label(rows, s.source_id)), s.retry_after });
+            if (s.retry_after.seconds > 0 and (eq(s.status, "throttled") or eq(s.status, "unavailable"))) {
+                std.debug.print("Retry {s} in {d}s\n", .{ try clean(a, try label(rows, s.source_id)), s.retry_after.seconds });
+            }
             if (!eq(s.status, "ok") or s.truncated or eq(s.method, "keyword")) std.debug.print("{s}: {s} {s}{s}\n", .{ try clean(a, try label(rows, s.source_id)), try clean(a, s.status), try clean(a, s.method), if (s.truncated) " (truncated)" else "" });
         }
         if (response.truncated and !source_truncated) std.debug.print("Combined ranked results truncated.\n", .{});
@@ -294,7 +385,7 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
 
 test "ranked freshness requires evidence on a successful published outcome" {
     const a = std.testing.allocator;
-    var outcome: Outcome = .{ .source_id = "docs", .status = "ok" };
+    var outcome: Outcome = .{ .source_id = "docs", .status = "ok", .observed_at = 1 };
     try std.testing.expectEqual(0, try outcome.checkFreshness(a));
     outcome.consistency = "live_read";
     try std.testing.expectEqual(0, try outcome.checkFreshness(a));

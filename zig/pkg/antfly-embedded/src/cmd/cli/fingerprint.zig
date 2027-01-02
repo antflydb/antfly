@@ -63,11 +63,7 @@ fn canonical(a: std.mem.Allocator, h: *Hash, value: Value) anyerror!void {
             length(h, v.count());
             const keys = try a.dupe([]const u8, v.keys());
             defer a.free(keys);
-            stable_sort.sort([]const u8, keys, {}, struct {
-                fn less(_: void, l: []const u8, r: []const u8) bool {
-                    return std.mem.lessThan(u8, l, r);
-                }
-            }.less);
+            stable_sort.strings(keys);
             for (keys) |key| {
                 bytes(h, "K", key);
                 try canonical(a, h, v.get(key).?);

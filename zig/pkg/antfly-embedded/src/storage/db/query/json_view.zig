@@ -86,7 +86,7 @@ pub const View = struct {
         fn selected(a: Allocator, selector: *const Selector) !ObjectIndex {
             const entries = try a.alloc(Entry, selector.fields.count());
             var it = selector.fields.iterator();
-            for (entries) |*entry| entry.* = .{ .name = try a.dupe(u8, it.next().?.key_ptr.*) };
+            for (entries) |*entry| entry.* = .{ .name = try a.dupe(u8, it.next().?.key) };
             return .{ .storage = .{ .compact = entries } };
         }
         fn canonicalName(self: *const @This(), name: []const u8) ?[]const u8 {
@@ -423,8 +423,8 @@ pub const View = struct {
             var leaves: usize = 0;
             var it = selected.fields.iterator();
             while (it.next()) |entry| {
-                if (std.mem.eql(u8, entry.key_ptr.*, "*")) return null;
-                leaves += if (entry.value_ptr.*.fields.count() == 0) 1 else countLeaves(entry.value_ptr.*, nodes, depth + 1) orelse return null;
+                if (std.mem.eql(u8, entry.key, "*")) return null;
+                leaves += if (entry.value.fields.count() == 0) 1 else countLeaves(entry.value, nodes, depth + 1) orelse return null;
             }
             return leaves;
         }
@@ -439,16 +439,16 @@ pub const View = struct {
                 if (selected.fields.getEntry(name)) |entry| {
                     if (self.count == max_nodes) return error.IneligibleCanonicalPrefix;
                     const index = self.count;
-                    self.records[index] = .{ .name = entry.key_ptr.*, .parent = parent };
+                    self.records[index] = .{ .name = entry.key, .parent = parent };
                     self.count += 1;
-                    if (entry.value_ptr.*.fields.count() == 0) {
+                    if (entry.value.fields.count() == 0) {
                         const start = scanner.cursor;
                         try scanner.skipValue();
                         if (scanner.cursor >= scanner.input.len) return error.IneligibleCanonicalPrefix;
                         self.records[index].raw = scanner.input[start..scanner.cursor];
                         self.found += 1;
                         if (self.found == self.leaves) return true;
-                    } else if (try self.walk(scanner, alloc, entry.value_ptr.*, index, depth + 1)) return true;
+                    } else if (try self.walk(scanner, alloc, entry.value, index, depth + 1)) return true;
                 } else try scanner.skipValue();
             }
             _ = try scanner.next();
@@ -491,8 +491,8 @@ pub const View = struct {
         if (view.root.kind() != '{' or !view.canCopyCanonical(view.root.raw) or selector.fields.count() == 0) return false;
         var selected = selector.fields.iterator();
         while (selected.next()) |entry| {
-            if (std.mem.eql(u8, entry.key_ptr.*, "*")) return false;
-            if (entry.value_ptr.*.fields.count() != 0) return view.prepareCanonicalPaths(selector);
+            if (std.mem.eql(u8, entry.key, "*")) return false;
+            if (entry.value.fields.count() != 0) return view.prepareCanonicalPaths(selector);
         }
         if (!view.canonicalPrefixFits(selector)) return false;
         const raw = view.root.raw;
@@ -527,7 +527,7 @@ pub const View = struct {
             }
         }
         selected = selector.fields.iterator();
-        while (selected.next()) |entry| if (!view.root.object_index.contains(entry.key_ptr.*)) try view.root.object_index.put(view.alloc, try view.alloc.dupe(u8, entry.key_ptr.*), std.math.maxInt(usize));
+        while (selected.next()) |entry| if (!view.root.object_index.contains(entry.key)) try view.root.object_index.put(view.alloc, try view.alloc.dupe(u8, entry.key), std.math.maxInt(usize));
         view.root.children = try selected_children.toOwnedSlice(view.alloc);
         view.root.markObjectComplete(false);
         return true;
@@ -663,10 +663,10 @@ pub const View = struct {
                     if (!node.objectComplete()) {
                         var it = self.selected.?.fields.iterator();
                         while (it.next()) |entry| {
-                            if (node.object_index.contains(entry.key_ptr.*)) continue;
+                            if (node.object_index.contains(entry.key)) continue;
                             // Missing-name cache keys belong to the view,
                             // which can outlive its borrowed selector plan.
-                            const name = try a.dupe(u8, entry.key_ptr.*);
+                            const name = try a.dupe(u8, entry.key);
                             try node.object_index.put(a, name, std.math.maxInt(usize));
                         }
                     }

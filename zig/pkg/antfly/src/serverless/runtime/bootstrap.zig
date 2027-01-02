@@ -116,16 +116,11 @@ pub const BootstrapConfig = struct {
 
     fn openQueryCache(cfg: *const BootstrapConfig, alloc: Allocator) !?query_mod.QueryCache {
         const root = cfg.query_cache_dir orelse return null;
-        // The serverless cache verifies digests but stores the fetched
-        // bytes as-is. Decide before opening even an existing cache. A
-        // borrowed native mount needs an explicit node policy. Legacy URI
-        // deployments opt in with a cache directory and no node config.
-        const allowed = if (cfg.node_config) |node| node.allowsPlaintextQueryCache() else cfg.native_location == null;
-        if (!allowed) {
-            std.log.warn("skipping plaintext serverless query cache under storage protection policy", .{});
-            return null;
-        }
-        return try query_mod.QueryCache.initWithConfig(alloc, root, .{
+        const owner: query_mod.QueryCache.Owner = if (cfg.node_config == null and cfg.native_location == null)
+            .standalone
+        else
+            .{ .node = cfg.node_config };
+        return try query_mod.QueryCache.open(alloc, root, owner, .{
             .max_bytes = cfg.query_cache_max_bytes,
             .max_payload_bytes = cfg.query_cache_payload_max_bytes,
         });
@@ -687,7 +682,7 @@ pub const OwnedStack = struct {
         errdefer self.wal.deinit();
         if (cfg.wal_gc) {
             const collector = try alloc.create(wal_mod.collector.Collector);
-            collector.* = wal_mod.collector.Collector.init(alloc, self.wal_impl.indexed.?, io);
+            collector.init(alloc, self.wal_impl.indexed.?, io);
             self.wal_collector = collector;
         }
         errdefer if (self.wal_collector) |collector| alloc.destroy(collector);

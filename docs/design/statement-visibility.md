@@ -453,6 +453,27 @@ uncertain dispatch, resolve the original identity before attempting a new
 write. Resolution installs commit observers before writing visibility,
 receipt or outbox data so all evidence and the postimage commit together.
 
+### SQL locks on replicated document tables
+
+Once a range has a statement timeline, an SQL lock operation occupies
+a metadata position in that timeline. It carries no document timestamp.
+The accepting owner checks the authority for the current table, range,
+catalog incarnation, topology and timeline. Raft binds admission to its
+current leadership. QuePaxa binds it to the observed prefix and checks
+authority again if that prefix changes before dispatch.
+
+A successful apply persists the lock ledger, any document revision
+reservation, the ordered receipt and the statement head atomically.
+A deterministic lock refusal advances the position with its exact
+recorded outcome. Neither outcome changes the row clock or the closed
+read frontier. Replay uses the committed admission time and returns the
+recorded refusal even if the owner has since changed. Storage failures
+leave the command pending.
+
+A failed QuePaxa quorum read before proposal is an availability error.
+After dispatch, loss of a response can leave an unknown outcome. Clients
+must reconcile that command before trying to issue another one.
+
 ### Decisions owned by the prepared transaction registry
 
 A transaction can include a document owner, a graph authority and a
@@ -1733,8 +1754,10 @@ The metadata cluster must support the entire statement protocol before
 accepting a fresh reservation. Both backends require the exact same
 ordered entry decoder from `common/data_raft_protocol.zig`. Raft reports
 it through `statement_v1` and QuePaxa through `statement_decoder`.
-Both engines persist the same exact `statement_version` barrier before
-draining a document group. A peer must also advertise a compatible batch
+Both named probes require decoder 138 for the dual-key successor format.
+Both engines persist the exact `statement_version` barrier 137 before
+draining a document group. Versions 126 through 136 and the decoder
+number 138 are invalid directory markers. A peer must also advertise a compatible batch
 decoder. Raft requires every applying peer to match the group's ordinary
 or portable batch format. QuePaxa checks each enrolled peer with its
 dedicated statement probe. A split destination can stage a copy under
@@ -1781,13 +1804,21 @@ An unapplied or co-proposed configuration invalidates an installation.
 Joining replicas must have compatible decoders before receiving the
 activated log. The preflight result alone cannot authorize an append.
 
-Activation follows a durable prepare and one metadata Raft
-compare-and-swap on the table definition.
+Both catalogs order PREPARE, any witness pages and ACTIVATE through the
+same [activation worker](../../zig/pkg/antfly/src/metadata/service.zig).
+Raft fences each proposal by leader term. The
+[QuePaxa worker](../../zig/pkg/antfly/src/metadata/quepaxa_catalog_runtime.zig)
+checks its work generation and proposes against the observed catalog
+prefix. Both wait for apply and confirm that the table accepted the
+expected cut. A committed log position alone cannot prove that the
+compare-and-swap succeeded.
 
 1. Confirm statement support on every protected member. Raft accepts
-   exactly one `X-Antfly-Statement-Decoder` header with value `1` per
-   remote vote. The status body, numeric version and obsolete headers
-   confer no authority. QuePaxa checks the enrolled configuration.
+   exactly one `X-Antfly-Statement-Decoder` header with value `2` per
+   remote vote and requires metadata decoder 402. A numeric version alone
+   confers no authority. QuePaxa requires every catalog voter to support
+   the decoder at initial enrollment and checks a live quorum against
+   that enrollment when proposing an activation command.
 2. Reserve a nonreusable epoch under the expected metadata incarnation,
    table generation and definition fingerprint. Replicate a pending fence
    with the ordered contiguous range cover, owner placements and baseline
@@ -1796,15 +1827,17 @@ compare-and-swap on the table definition.
 3. Each owner rechecks outstanding transaction debt in the same primary write
    transaction that installs the baseline and ordered apply receipt.
    A pending BEGIN is debt even without any rows. A duplicate baseline
-   must match the applied term, index and instant. Later progress cannot
-   attest an earlier baseline. Bind the reply to the prepared route,
-   enrolled root and document namespace.
-4. Revalidate the exact frozen cut, decoder membership and every durable
-   acknowledgment in metadata apply. Replace the fence with the active
-   lineage and invalidate cached routes
-   atomically. No partial cut is readable. After the first owner adopts
-   the baseline, recovery must roll forward or explicitly restore to a
-   new lineage. Never clear the fence on timeout.
+   must match the instant and the original ordered position. Each Raft
+   data owner signs its applied term and index. Each QuePaxa data owner
+   signs its configuration, index and prefix hash at installation.
+   This per-range proof is independent of the catalog's own log position.
+   Bind the reply to the prepared route, enrolled root and document namespace.
+4. Metadata apply rechecks the frozen cut, each placement and every
+   acknowledgment against the enrolled keys. Replace the fence with
+   the active lineage and invalidate cached routes atomically. No partial
+   cut is readable. After the first owner adopts the baseline, recovery
+   must roll forward or explicitly restore to a new lineage. Never clear
+   the fence on timeout.
 
 ### Enrolling the owners
 
@@ -1814,24 +1847,129 @@ where to ask for a proof. The metadata owner verifies that proof against
 the current placement, root enrollment and, for QuePaxa, the voter roster
 in one read transaction. A missing enrollment stops an activation attempt
 before PREPARE. Replicated application still checks the signer and placement
-independently. A missing or displaced signer there leaves the durable state
-unchanged. Retry the marked table after enrollment, including after a restart.
+independently. A missing or displaced signer prevents activation even
+when replay advances the decoder floor. Retry the marked table after
+enrollment, including after a restart.
+
+### Bounded statement proofs
+
+Every owner, copy, freeze and acknowledgment uses the statement
+[seal](../../zig/pkg/antfly/src/metadata/storage/statement_seal.zig).
+The shared [ConsensusProof](../../zig/pkg/antfly/src/metadata/detached_proof.zig)
+binds the proof family, classical public key, ML-DSA-87 key fingerprint
+and payload digest. Both Ed25519 and ML-DSA-87 sign that commitment.
+Verify the classical key and the ML-DSA-87 key fingerprint against the
+same physical enrollment. A compact record has a 64-byte Ed25519
+signature and a 32-byte commitment to that signature and its witness.
+Each binary witness contains a 2,592-byte verifier and a 4,627-byte
+signature. Direct RPCs carry the complete witness as 9,626 characters of
+unpadded base64. An empty witness cannot authorize an installation.
+
+Up to 64 ranges carry inline witnesses. Larger covers use the counted
+[proof pages](../../zig/pkg/antfly/src/metadata/storage/statement_evidence.zig)
+and one compact command. The same rule applies to activation, split or
+merge decisions, publication and retirement. The number of ranges
+determines the representation. There is no classical-only command.
+
+1. Recheck catalog authority, deadline and decoder admission while
+   replicating each page. Tag 153 carries an `SWP1` page with up to
+   64 witnesses and a 57-byte header. Each page identifies its kind,
+   metadata group, table, count, starting ordinal and command commitment.
+2. On activation retry, reload PREPARE and collect a complete set of
+   acknowledgments again. Reuse only matching pages in the bounded slots.
+   Before resending a page, compare the SHA-256 digest of its complete
+   encoded header and witnesses to the page in that slot. An exact match
+   saves a write. The comparison grants no authority and holds no storage
+   transaction open during consensus.
+   Staging does not change the decoder floor or make a cut readable.
+   Missing, mixed, stale or damaged pages leave activation pending.
+3. At apply, reassemble the witnesses in cover order and check each
+   signature against the enrolled signer. Commit the new authority only
+   after the complete cover verifies. A committed decision freezes its
+   pages until publication. A checkpoint can preserve a partial upload,
+   but import must verify every witness of a committed decision.
+4. A successor receives the compact decision and the one or two parent
+   witnesses selected by its route. A merge can straddle a page boundary.
+   The receiver checks its identity, parent order, original enrollment
+   and signatures. A projected delivery cannot enter the committed slot.
+   Successful activation, publication or rollback removes the completed
+   operation's pages in the same metadata transaction.
+
+At 4,096 ranges a vector uses 64 pages of 462,073 bytes each. A
+publication can temporarily coexist with the entire decision vector.
+The per-message 4 MiB bound also reserves space for both parent witnesses
+when validating a proposed freeze. A retry may have written more slots
+than the committed vector needs. Commit removes the unused slots. Restore
+checks the exact number and identity of committed pages and honors
+cancellation between pages and between signature checks.
+
+The quick tests use 65 signed ranges per backend. Separate codec tests
+check all four compact wire layouts at 4,096 ranges. The
+[scale fixtures](../../zig/pkg/antfly/src/metadata/storage/apply_store.zig)
+use 4,096 distinct acknowledgments across three enrolled roots. They
+checkpoint after page 63, try missing, stale and damaged evidence, and
+require the correct final page before activation. They also check that a
+classical key paired with another root's ML-DSA fingerprint fails at the
+page boundary. The QuePaxa case seeds three voters for each data group
+and checks that changing the prefix hash at the same index invalidates
+the acknowledgment.
+
+The [earlier local measurements](../plans/encryption-follow-up.md#december-31-utc-checks-after-the-json-wire-merge)
+used standalone metadata apply and a common snapshot installer for both
+data placement profiles. They measure complete transition frames and the
+partial metadata snapshot before transport framing.
+
+| Data placement | PREPARE | Largest framed page | ACTIVATE | Partial checkpoint |
+| --- | ---: | ---: | ---: | ---: |
+| Raft | 1,041,867 | 462,083 | 1,278,074 | 32,014,455 |
+| QuePaxa | 1,792,801 | 462,083 | 1,278,074 | 37,908,503 |
+
+The compact activation payload is 1,278,064 bytes before framing.
+Each command must fit within 4 MiB. A checkpoint spans multiple records
+and travels through the snapshot path with its own storage budget.
+
+Ordered recovery requires separate evidence. Install the partial snapshot
+at the last applied catalog index in an independently keyed store. Reopen
+the recipient, confirm the applied index and retry the exact snapshot.
+QuePaxa also authenticates the snapshot and persists the catalog prefix
+with the projection. Reject a different prefix at the same snapshot index
+and a continuation with the wrong predecessor.
+
+The earlier measurements do not establish ordered recovery. The local
+fixture supplies the catalog log positions and the expected QuePaxa
+prefix. Production [snapshot installation](../../zig/pkg/antfly/src/metadata/quepaxa_snapshot.zig)
+checks the prefix against the retained log. Live quorum admission,
+4,096-range RPC fan-out and network throughput require cluster tests.
+Run both local cases from
+`zig/` with `zig build antfly-statement-proof-scale-test -Dstrip=true -Dlocal-inference=false -j1`.
 
 ### Recovering the activation plan
 
-The Raft prepare and activate operations reserve tags 117 and 118. A
-pending record exists only during activation. Its identity binds the
-metadata incarnation, table, definition, transition generation, ordered
-range cover and baseline. Each range binds its logical document identity,
-bounds, placement version and enrolled store root. The signature also
-covers the applied term and index. The signer belongs to the enrolled
-store. Each database has a separate physical root checkpoint. Bind both
-identities to the plan and derive the visibility domain from the database
-root and document namespace. Resolve placement under the owner lease and
+Both catalogs use tag 147 for the JSON PREPARE intent and tag 148 for
+the binary `SAP1` ACTIVATE command. The pending record binds the metadata
+incarnation, table, definition, transition generation, ordered range
+cover and baseline. Each range binds its logical document identity,
+bounds, placement version, enrolled store root and physical database
+root. The acknowledgment covers the data owner's ordered position.
+Derive the visibility domain from the database root and document
+namespace. Resolve placement under the owner lease and
 compare the mounted database inside ordered apply. Reissuing a receipt
 requires the same durable baseline. Validate the current enrolled key at
 apply. A retry with an obsolete owner or an incomplete set of signatures
 must leave the pending fence intact.
+
+A remote data owner may retain one immutable, validated multi-range
+preparation per metadata source. The first read has a 4 MiB response
+limit. Before using the same vector again, obtain a fresh linearizable
+confirmation of the table name and ID, metadata group and incarnation,
+and full preparation digest. Metadata checks the pending record, logical
+range cover, table definition and transition fence in one read transaction.
+The 1 KiB confirmation bounds the reply size. Validation still reads the
+full cover. A stale placement stays visible so a replacement coordinator
+can rebind it. The data owner checks its actual mount, and metadata
+rechecks each physical assignment and enrollment at PREPARE and ACTIVATE.
+A failed or canceled confirmation cannot authorize an install. Replacing
+the cached vector releases it once existing readers finish.
 
 Apply the ordered baseline to every replica using the member, store
 and physical database resolved under the local apply lease. Match the
@@ -1884,11 +2022,12 @@ applying it. A forwarded group number alone grants no authority.
 
 ### Resuming on another metadata leader
 
-A maintenance worker scans at most 32 metadata keys per pass, advancing
-an exclusive cursor even when a selected range is offline. The cursor
-is disposable. A fresh process starts at the beginning. Neither replay
-nor client reads need to request a scan. Each owner can have one such
-job in flight and the request has a five-second budget.
+The activation worker seeks one queued table at a time with an exclusive
+cursor. A fresh process starts at the beginning. A pass admits up to eight
+tables and stops admitting work after 250 ms or an incomplete activation.
+Each selected table starts with a five-second budget. After validating
+the range count the worker adds two seconds per range to the deadline.
+Cancellation and loss of authority still stop the attempt.
 
 The leader resolves the exact node, store and enrolled root before
 sending the table name, table ID, group and plan digest over authenticated
@@ -2470,10 +2609,12 @@ marker. Apply, recovery and snapshot installation reject partial extensions
 5 through 13. A stale command cannot lower the requirement or clear it when
 the last table drops.
 
-Both engines use the same preparation, activation, split step, decision
-and publication commands (tags 147 through 151). Preparation and activation
-verify each signed placement against its actual catalog binding. Split
-reservation requires every ordered parent and carries a single bit for
+Both catalogs use the same [transition tags](../../zig/pkg/antfly/src/metadata/storage/apply_store.zig).
+Preparation and activation use 147 and 148. Split and merge steps use 149
+and 152 respectively. They share decision tag 150, publication tag 151
+and witness page tag 153. Preparation and activation verify each
+placement against its actual catalog binding. Split reservation
+requires every ordered parent and carries a single bit for
 mounted authorization. Later phases cannot substitute a parent list.
 Tags 135 through 146 are retired. This boundary only affects pre-release
 distributed tables. Lite keeps its existing file format.

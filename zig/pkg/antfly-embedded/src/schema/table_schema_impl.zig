@@ -909,7 +909,7 @@ pub fn namedTypeReferencesAlloc(alloc: std.mem.Allocator, value: std.json.Value)
             try ids.append(alloc, id);
         };
     }
-    stable_sort.sort(u64, ids.items, {}, std.sort.asc(u64));
+    stable_sort.ids(u64, ids.items);
     var count: usize = 0;
     for (ids.items) |id| {
         if (count == 0 or ids.items[count - 1] != id) {

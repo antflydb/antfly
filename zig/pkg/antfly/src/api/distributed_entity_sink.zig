@@ -354,6 +354,9 @@ pub const DistributedEntitySink = struct {
             if (batch.transforms.items.len == 0 and batch.writes.items.len == 0 and batch.deletes.items.len == 0) continue;
             try reqs.append(a, .{
                 .table_name = physical,
+                // The hosted promotion joins a fenced source predicate to
+                // ordinary document writes in one statement transaction.
+                .source_producer = if (owned_source != null) .ordinary else .unlabelled,
                 .transforms = batch.transforms.items,
                 .writes = batch.writes.items,
                 .deletes = batch.deletes.items,
@@ -824,6 +827,7 @@ test "DistributedEntitySink keeps a rejected scoped promotion out of ordinary co
             try testing.expectEqual(@as(EntitySink.WorkToken, @splat(8)), source.work);
             try testing.expectEqual(@as(usize, 1), tables.len);
             try testing.expectEqualStrings("entities", tables[0].table_name);
+            try testing.expect(tables[0].source_producer == .ordinary);
             return error.ShardWorkChanged;
         }
     };

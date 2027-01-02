@@ -845,6 +845,7 @@ fn rotateEndpoints(values: []f32, batch: usize, positions: usize, dim: usize, th
 }
 
 test "native boundary head scalar admission checks exact and pool limits" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fixtures = @import("boundary_parity_test.zig");
     const config_bytes = try fixtures.fixtureBytes(a, "models/base/config.json");
@@ -863,6 +864,7 @@ test "native boundary head scalar admission checks exact and pool limits" {
 }
 
 test "native boundary head planned charges match learned optional paths" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_BASE_MODEL_DIR") orelse return error.SkipZigTest;
     const factory = @import("../session_factory.zig");
@@ -901,6 +903,7 @@ test "native boundary head planned charges match learned optional paths" {
 }
 
 test "native boundary head full context executes within its admitted budget" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_BASE_MODEL_DIR") orelse return error.SkipZigTest;
     const factory = @import("../session_factory.zig");
@@ -931,3 +934,5 @@ test "native boundary head full context executes within its admitted budget" {
     try std.testing.expectEqual(shape.text_length, result.text_length);
     std.debug.print("native-head learned full context: batch={} words={} charged_bytes={}\n", .{ shape.batch, shape.text_length, planned.intermediate_bytes });
 }
+
+const built_architectures = @import("../../architectures/built.zig");

@@ -62,8 +62,17 @@ fn verifyFloor(io: std.Io, file: std.Io.File, name: []const u8) !void {
 
 const floor_prefix = ".upload-fences-v1/floors/";
 
-pub fn spoolBinding(io: std.Io, file: std.Io.File, path: []const u8, encoded: *[175]u8) !?[]const u8 {
-    if (std.mem.startsWith(u8, path, ".upload-inventory/")) return null;
+const Retention = @import("retained_closure.zig").Record;
+
+pub const SpoolBinding = struct { id: []const u8, retention: ?Retention = null };
+
+pub fn spoolBinding(io: std.Io, file: std.Io.File, path: []const u8, encoded: *[175]u8) !?SpoolBinding {
+    const inventory = ".upload-inventory/";
+    if (std.mem.startsWith(u8, path, inventory)) {
+        const relative = path[inventory.len..];
+        const record = try Retention.fromInventory(relative) orelse return null;
+        return .{ .id = relative, .retention = record };
+    }
     if (std.mem.startsWith(u8, path, ".upload-fences-v1/locks/") and try file.length(io) == 0) return null;
     if (std.mem.startsWith(u8, path, floor_prefix)) {
         try verifyFloor(io, file, path[floor_prefix.len..]);
@@ -81,24 +90,29 @@ pub fn spoolBinding(io: std.Io, file: std.Io.File, path: []const u8, encoded: *[
         return error.InvalidArtifactId;
     if (parts.next() != null) return error.InvalidArtifactId;
     _ = try store.sha256ChecksumFromArtifactId(id);
-    return id;
+    return .{ .id = id };
 }
 
 fn spoolPayload(fs: *const Fs, io: std.Io, file: std.Io.File, path: []const u8, counts: *Counts, scratch: []u8) !void {
     var encoded: [175]u8 = undefined;
-    const id = try spoolBinding(io, file, path, &encoded) orelse return;
-    const checksum = try store.sha256ChecksumFromArtifactId(id);
-    var reader = try fs.mount.?.reader(file, io, id, .none);
+    const binding = try spoolBinding(io, file, path, &encoded) orelse return;
+    var reader = try fs.mount.?.reader(file, io, binding.id, .none);
     defer reader.deinit();
+    // A retained certificate is addressed by its source, not by its own
+    // digest. Authenticate every page and require a bounded record size.
+    if (binding.retention) |record| try record.checkSize(reader.length);
     var hash = Sha.init(.{});
     var offset: u64 = 0;
     while (offset < reader.length) {
         const buf = scratch[0..@min(scratch.len, reader.length - offset)];
         try reader.readInto(offset, buf);
-        hash.update(buf);
+        if (binding.retention == null) hash.update(buf);
         offset += buf.len;
     }
-    if (!std.mem.eql(u8, checksum, &std.fmt.bytesToHex(hash.finalResult(), .lower))) return error.ArtifactIntegrityMismatch;
+    if (binding.retention == null) {
+        const checksum = try store.sha256ChecksumFromArtifactId(binding.id);
+        if (!std.mem.eql(u8, checksum, &std.fmt.bytesToHex(hash.finalResult(), .lower))) return error.ArtifactIntegrityMismatch;
+    }
     try counts.record(reader.length, reader.suite == .aes_256_gcm);
 }
 

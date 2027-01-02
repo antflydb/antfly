@@ -632,7 +632,8 @@ pub const native_sql_binding_pq_version: u16 = 5;
 pub const native_fk_generation_pq_version: u16 = 6;
 /// Hidden unlogged FK children use boot-pinned initialization and recovery.
 pub const native_initial_child_protocol_version: u16 = 7;
-pub const native_generation_restore_protocol_version = native_initial_child_protocol_version;
+pub const native_fk_lifetime_protocol_version: u16 = 8;
+pub const native_generation_restore_protocol_version = native_fk_lifetime_protocol_version;
 /// Published HBC image restoration still requires only its original decoder.
 pub const native_generation_restore_base_protocol_version: u16 = 1;
 
@@ -750,6 +751,19 @@ pub const ResolvedVoterSetEvidence = struct {
     voter_set_known: bool = false,
     voter_set_fingerprint: VoterSetFingerprint = @as([voter_set_fingerprint_len]u8, @splat(0)),
     membership_index: u64 = 0,
+};
+
+/// A replica without a persisted creation time reports its first observation.
+/// Every current member can establish that the group already existed by
+/// then. The most complete size report need not carry any age evidence.
+pub const GroupCreationEvidence = struct {
+    first_seen_millis: u64 = 0,
+
+    pub fn observe(self: *GroupCreationEvidence, report: GroupStatusReport) void {
+        const created = report.created_at_millis;
+        if (created != 0 and (self.first_seen_millis == 0 or created < self.first_seen_millis))
+            self.first_seen_millis = created;
+    }
 };
 
 pub const GroupLeaderCandidate = struct {

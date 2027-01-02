@@ -168,6 +168,7 @@ fn exercise(a: std.mem.Allocator, execution: controller.Execution) !void {
 }
 
 test "boundary inactive adapter CPU classifier LoRA DoRA mixed accumulation zero objective and durable partial resume" {
+    try built_architectures.skipUnless(.gliner);
     // Keep leak checks and failure injection; allocation backtraces are opt-in.
     var allocator_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
     defer std.debug.assert(allocator_state.deinit() == 0);
@@ -176,12 +177,16 @@ test "boundary inactive adapter CPU classifier LoRA DoRA mixed accumulation zero
 }
 
 test "boundary inactive adapter Metal classifier LoRA DoRA mixed accumulation zero objective and durable partial resume" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     try exercise(std.testing.allocator, .resident_metal);
 }
 
 test "boundary inactive adapter CUDA classifier LoRA DoRA accumulation and durable partial resume" {
+    try built_architectures.skipUnless(.gliner);
     try @import("../../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
     try exercise(std.testing.allocator, .resident_cuda);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

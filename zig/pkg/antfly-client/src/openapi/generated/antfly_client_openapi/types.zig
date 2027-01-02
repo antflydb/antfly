@@ -1691,9 +1691,9 @@ pub const ArtifactModelReplacement = struct {
     role: ?[]const u8 = null,
     /// Existing provider for this role.
     provider: []const u8,
-    /// Provider model ID. An Antfly registry model requires a revision or an inline @ pin.
+    /// Provider model ID. An Antfly registry model accepts an optional inline @ pin.
     model: []const u8,
-    /// Registry revision, omitted for a model ID that already includes its version. Hosted visual descriptions require an explicit revision.
+    /// Optional registry or hosted caption deployment revision. Omit when the ID includes a version.
     revision: ?[]const u8 = null,
     reprocess: ?ModelReprocessOptions = null,
 
@@ -1965,12 +1965,15 @@ pub const AudioDiarizationOptions = struct {
     model_identity: ?[]const u8 = null,
     /// Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled.
     max_speakers: ?i64 = null,
+    /// Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only.
+    min_silence_ms: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "model", "model", true },
         .{ "model_identity", "model_identity", true },
         .{ "max_speakers", "max_speakers", true },
+        .{ "min_silence_ms", "min_silence_ms", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -4040,6 +4043,8 @@ pub const ChunkOutputResult = struct {
     speaker_spans: ?[]const ChunkSpeakerSpan = null,
     /// Every speaker slot of the diarizer has been used in this source so far; the recording may hold more voices than it can separate.
     speakers_saturated: ?bool = null,
+    /// By the end of this window the diarizer has heard speech of a voice it had no slot left for (more voices than its 8 slots, or than max_speakers); that speech is reported under other labels.
+    speakers_dropped: ?bool = null,
     name: []const u8,
     kind: []const u8,
     required: bool,
@@ -4066,6 +4071,7 @@ pub const ChunkOutputResult = struct {
         .{ "speaker_model_revision", "speaker_model_revision", true },
         .{ "speaker_spans", "speaker_spans", true },
         .{ "speakers_saturated", "speakers_saturated", true },
+        .{ "speakers_dropped", "speakers_dropped", true },
         .{ "name", "name", false },
         .{ "kind", "kind", false },
         .{ "required", "required", false },
@@ -8750,7 +8756,7 @@ pub const DecisionChoiceProbability = struct {
     probability: f64,
 };
 
-/// Text or ordered user messages containing text and images. Named OpenAI and Jev deciders and constrained generators accept messages. Generated image decisions require a model that supports both images and constrained output; native, Gemini, and Vertex generators require inline images and automatic detail. Native trained and embedding deciders require text. At most 128 images and 1 MiB of serialized evidence per call. Jev requires inline PNG/JPEG data URLs and detail auto; OpenAI also accepts public HTTP(S) image URLs and WebP/GIF. Audio, files, tools, and non-user roles are unsupported.
+/// Text or ordered user messages containing text and images. Named OpenAI and Jev deciders and constrained generators accept messages. Generated image decisions require a model that supports both images and constrained output; native, Gemini, and Vertex generators require inline images and automatic detail. Native trained and embedding deciders require text strings. Evidence is limited to 1 MiB per item and 16 MiB across a batch. Hosted deciders accept at most 128 images per item. Jev requires inline PNG/JPEG data URLs and detail auto; OpenAI also accepts public HTTP(S) image URLs and WebP/GIF. Audio, files, tools, and non-user roles are unsupported.
 pub const DecisionEvidence = std.json.Value;
 
 pub const DecisionEvidenceImage = struct {
@@ -8837,7 +8843,7 @@ pub const DecisionEvidenceText = struct {
 pub const DecisionInput = struct {
     id: ?[]const u8 = null,
     input: DecisionEvidence,
-    /// Index into request contexts. Requires context_version 1. Text expands to context, newline, then input. Message evidence gets a leading user message containing the context. The 1 MiB per-item and 16 MiB aggregate evidence limits apply after expansion. Native trained and embedding deciders require text. Generated deciders accept image evidence when the selected generator supports images and constrained output.
+    /// Index into request contexts. Requires context_version 1. Text expands to context, newline, then input. Message evidence gets a leading user message containing the context. The 1 MiB per-item and 16 MiB aggregate evidence limits apply after expansion. Native trained and embedding deciders require text strings. Generated deciders accept image evidence when the selected generator supports images and constrained output.
     context_index: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -9492,7 +9498,7 @@ pub const DerivedCoverageStatusPolicy = enum {
     }
 };
 
-/// Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels and speakers_saturated=true.
+/// Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels, speakers_saturated=true and, once a voice without a slot is heard, speakers_dropped=true.
 pub const DiarizationConfig = struct {
     /// Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization. For kind=diarize outputs the target model selects the diarizer.
     model: ?[]const u8 = null,
@@ -9500,12 +9506,15 @@ pub const DiarizationConfig = struct {
     model_identity: ?[]const u8 = null,
     /// Upper bound on distinct speakers. Defaults to the model's limit (8). Speech of further voices is attributed to the existing speakers.
     max_speakers: ?i64 = null,
+    /// Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only.
+    min_silence_ms: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "model", "model", true },
         .{ "model_identity", "model_identity", true },
         .{ "max_speakers", "max_speakers", true },
+        .{ "min_silence_ms", "min_silence_ms", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -10759,22 +10768,22 @@ pub const DocumentExtractionOcrConfig = struct {
     mode: ?[]const u8 = null,
     /// Visual descriptions only. Reader-native grounding (reader default), prompted image blocks (generator default), or a prompted whole-page caption without inferred object coordinates.
     caption_format: ?[]const u8 = null,
-    /// Operator-declared revision of an external vision deployment. Required for external captions. Antfly models use the immutable model reference instead.
+    /// Optional external deployment revision. Antfly selectors accept an optional inline revision.
     caption_revision: ?[]const u8 = null,
     /// Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers reject prompts.
     prompt: ?[]const u8 = null,
     render: ?DocumentExtractionRenderConfig = null,
     quality: ?DocumentExtractionTextQualityConfig = null,
-    /// Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
+    /// Antfly reader name or pin for bounded PDF OCR recovery after truncation. Requires an Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
     recovery_model: ?[]const u8 = null,
-    /// Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
+    /// Optional Antfly vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
     recovery_generator: ?AntflyGeneratorConfig = null,
     detector: ?DocumentExtractionReaderConfig = null,
     /// Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
     content_aware: ?bool = null,
-    /// Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review.
+    /// Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires an Antfly reader. Disagreements require review.
     preserve_from: ?[]const u8 = null,
-    /// Frozen PDF producers used only to flag literal disagreements during pinned grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate.
+    /// Frozen PDF producers used only to flag literal disagreements during grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate.
     compare_with: ?[]const []const u8 = null,
     recovery_render: ?DocumentExtractionRenderConfig = null,
 
@@ -14277,7 +14286,7 @@ pub const ExecutionPolicy = struct {
     max_document_pages: ?u32 = null,
     /// Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
     max_encoded_bytes_per_attachment: ?u64 = null,
-    /// Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations.
+    /// Opt in to bounded region reads after an Antfly PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations.
     max_ocr_recovery_regions: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -17674,6 +17683,8 @@ pub const GeneratedScoreDecisionQuestion = struct {
 
 /// Configuration for the generation step. This step generates the final response from retrieved documents using the reasoning as context.
 pub const GenerationStepConfig = struct {
+    /// Condition the Antfly generator on ranked passages. Incompatible with generator chains.
+    memory_module: ?MemoryModuleConfig = null,
     /// Canonical generator configuration for this step. When omitted, the top-level request generator is used.
     generator: ?GeneratorConfig = null,
     /// Chain of generators to try in order. Mutually exclusive with 'generator'.
@@ -17685,6 +17696,7 @@ pub const GenerationStepConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "memory_module", "memory_module", true },
         .{ "generator", "generator", true },
         .{ "chain", "chain", true },
         .{ "system_prompt", "system_prompt", true },
@@ -19564,7 +19576,7 @@ pub const GraphExecutionConfig = struct {
     max_explored_edge_bytes: ?i64 = null,
     /// Cumulative source anchors scanned by exact MATCH operations in one request.
     max_scanned_anchors: ?i64 = null,
-    /// Maximum simultaneously live traversal, pathfinding, or MATCH frontier states.
+    /// Maximum simultaneously live traversal, pathfinding, or MATCH frontier states. In Cypher this also bounds evaluation work that outgrows the rows a statement reads, such as generated rows and path multiplicity. Evaluating a bounded expression over each row or edge read is covered by `max_scanned_anchors` and `max_explored_edges` and does not count here.
     max_intermediate_states: ?i64 = null,
     /// Maximum simultaneously retained bytes of admitted graph execution state.
     max_retained_state_bytes: ?i64 = null,
@@ -19917,7 +19929,7 @@ pub const GraphLabelMapping = struct {
     table: std.json.Value,
     /// Equality predicates defining this label over stored document properties.
     where: ?std.json.ArrayHashMap(std.json.Value) = null,
-    /// Names another label of this graph and makes this label an overlay of it. A document in this label's table replaces the document with the same key wherever a statement reads the named label, and relationships are read from the replacing document. Overlays of one label apply in definition order, the first on top. An overlay label cannot be named in a statement, and each relationship of the overlaid label needs a relationship with the same `index` and `stored_type` whose `source_label` is the overlay. Graphs with overlays are read-only.
+    /// Names another label of this graph and makes this label an overlay of it. A document in this label's table replaces the document with the same key wherever a statement reads the named label, and relationships are read from the replacing document. Overlays of one label apply in definition order, the first on top. An overlay label cannot be named in a statement, and each relationship of the overlaid label needs a relationship with the same `index` and `stored_type` whose `source_label` is the overlay. Statements write to the top overlay only; deleting a document that a lower layer holds requires `tombstone`.
     overlay_of: ?[]const u8 = null,
     /// Property of an overlay document. When it is boolean true the document hides its key instead of replacing it. Only valid with `overlay_of`.
     tombstone: ?[]const u8 = null,
@@ -24054,6 +24066,8 @@ pub const InferenceAudioReadMetadata = struct {
     speakers: OpenApiOptionalNullable([]const []const u8) = .absent,
     /// Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged.
     speakers_saturated: OpenApiOptionalNullable(bool) = .absent,
+    /// Diarization heard speech of a voice it had no slot for (more voices than its 8 slots, or than max_speakers); that speech is attributed to other labels.
+    speakers_dropped: OpenApiOptionalNullable(bool) = .absent,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -24063,6 +24077,7 @@ pub const InferenceAudioReadMetadata = struct {
         .{ "segments", "segments", false },
         .{ "speakers", "speakers", false },
         .{ "speakers_saturated", "speakers_saturated", false },
+        .{ "speakers_dropped", "speakers_dropped", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -24122,6 +24137,17 @@ pub const InferenceAudioReadMetadata = struct {
             },
             .value => |value| {
                 try jw.objectField("speakers_saturated");
+                try jw.write(value);
+            },
+        }
+        switch (self.speakers_dropped) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("speakers_dropped");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("speakers_dropped");
                 try jw.write(value);
             },
         }
@@ -25715,14 +25741,14 @@ pub const InferenceDictationEvent = struct {
     }
 };
 
-/// One phrase bracketed by Whisper timestamp tokens (about 20 ms resolution).
+/// One phrase of the transcript. Whisper brackets phrases with its timestamp tokens (about 20 ms resolution); Parakeet ends a phrase at a sentence mark or a pause of 0.8 s.
 pub const InferenceDictationSegment = struct {
     text: []const u8,
     /// Phrase start offset in the clip, in milliseconds.
     start_ms: i64,
     /// Phrase end offset in the clip, in milliseconds.
     end_ms: i64,
-    /// Word spans estimated inside the phrase by distributing its duration over word lengths.
+    /// Word spans inside the phrase. Parakeet measures each word from the frames its first and last tokens were emitted at; Whisper estimates them by distributing the phrase's duration over word lengths.
     words: []const InferenceDictationWord,
     /// Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio.
     speaker: ?[]const u8 = null,
@@ -26949,6 +26975,7 @@ pub const InferenceGenerateMessage = struct {
 pub const InferenceGenerateRequest = struct {
     /// Name of the generator model from models_dir/generators/
     model: []const u8,
+    memory_module: ?InferenceMemoryModuleOptions = null,
     /// Conversation messages (OpenAI-compatible format). When `context_management.checkpoint` is supplied, this array is the active suffix; the archived prefix represented by the checkpoint is not resent.
     messages: []const InferenceChatMessage,
     /// Return actual token log-probabilities for non-streaming native grammar decoding. Incompatible routes reject the request.
@@ -27014,6 +27041,7 @@ pub const InferenceGenerateRequest = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "model", "model", false },
+        .{ "memory_module", "memory_module", true },
         .{ "messages", "messages", false },
         .{ "logprobs", "logprobs", true },
         .{ "top_logprobs", "top_logprobs", true },
@@ -27076,6 +27104,9 @@ pub const InferenceGenerateResponse = struct {
     choices: []const InferenceGenerateChoice,
     /// Provider-reported token usage, or null when the provider does not supply it.
     usage: OpenApiOptionalNullable(InferenceGenerateUsage) = .absent,
+    /// Supporting spans in the original passages for memory-assisted generation.
+    citations: ?[]const InferenceMemoryModuleSpan = null,
+    memory_diagnostics: ?InferenceMemoryModuleDiagnostics = null,
     speculation: OpenApiOptionalNullable(InferenceGenerateSpeculationStatus) = .absent,
     context: ?InferenceContextDiagnostics = null,
     /// Validated structured memory for an archived prefix. `covered_messages` is provenance for that archive and does not index the current request's active `messages` suffix.
@@ -27089,6 +27120,8 @@ pub const InferenceGenerateResponse = struct {
         .{ "model", "model", false },
         .{ "choices", "choices", false },
         .{ "usage", "usage", false },
+        .{ "citations", "citations", true },
+        .{ "memory_diagnostics", "memory_diagnostics", true },
         .{ "speculation", "speculation", false },
         .{ "context", "context", true },
         .{ "checkpoint", "checkpoint", true },
@@ -27124,6 +27157,14 @@ pub const InferenceGenerateResponse = struct {
                 try jw.objectField("usage");
                 try jw.write(value);
             },
+        }
+        if (self.citations) |value| {
+            try jw.objectField("citations");
+            try jw.write(value);
+        }
+        if (self.memory_diagnostics) |value| {
+            try jw.objectField("memory_diagnostics");
+            try jw.write(value);
         }
         switch (self.speculation) {
             .absent => {},
@@ -27363,6 +27404,81 @@ pub const InferenceMemoryConfig = struct {
     }
 };
 
+pub const InferenceMemoryModuleDiagnostics = struct {
+    model: []const u8,
+    embedder: []const u8,
+    abstained: bool,
+    /// Whether the module used supplied documents, embeddings, or both.
+    context_source: []const u8,
+};
+
+/// Select a trained checkpoint and the installed embedder it was trained with. The outer model selects the compatible generator. Supply exactly one user message containing the question, with no tools, streaming, or sampling. Supply text on every passage or none, and embeddings on every passage or none. Stored vectors require their exact encoder execution identity. Span reads require the original texts in the same order.
+pub const InferenceMemoryModuleOptions = struct {
+    model: []const u8,
+    embedder: []const u8,
+    passages: []const InferenceMemoryModulePassage,
+    /// Producer identity for all supplied embeddings. Omit for text alone.
+    encoder_execution_identity: ?[]const u8 = null,
+    /// Optional span cascade policy on modules that support it.
+    read_mode: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "model", "model", false },
+        .{ "embedder", "embedder", false },
+        .{ "passages", "passages", false },
+        .{ "encoder_execution_identity", "encoder_execution_identity", true },
+        .{ "read_mode", "read_mode", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try openApiWriteObject(&self, jw);
+    }
+};
+
+pub const InferenceMemoryModulePassage = struct {
+    /// Unique identifier for this passage and its revision within the request.
+    id: []const u8,
+    text: ?[]const u8 = null,
+    embedding: ?[]const f32 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "id", "id", false },
+        .{ "text", "text", true },
+        .{ "embedding", "embedding", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try openApiWriteObject(&self, jw);
+    }
+};
+
+pub const InferenceMemoryModuleSpan = struct {
+    passage_id: []const u8,
+    /// Inclusive UTF-8 byte offset.
+    start_byte: i64,
+    /// Exclusive UTF-8 byte offset.
+    end_byte: i64,
+    text: []const u8,
+};
+
 /// Optional backend preference for model loading or request execution. `auto` keeps the node default behavior. `xla` selects the PJRT/XLA backend and may require a PJRT plugin path via `ANTFLY_INFERENCE_XLA_PLUGIN`, `ANTFLY_INFERENCE_PJRT_PLUGIN`, `PJRT_PLUGIN_PATH`, or `PJRT_PLUGIN`. `webgpu` selects the Wasm/WebGPU backend in Wasm builds; pair it with `mode: "compiled"` on generation requests to request WebGPU graph partition execution.
 pub const InferenceModelBackend = enum {
     auto,
@@ -27534,6 +27650,7 @@ pub const InferenceModelKind = enum {
     classifier,
     rewriter,
     reader,
+    memory_module,
     transcriber,
     extractor,
 
@@ -27546,6 +27663,7 @@ pub const InferenceModelKind = enum {
             .classifier => "classifier",
             .rewriter => "rewriter",
             .reader => "reader",
+            .memory_module => "memory_module",
             .transcriber => "transcriber",
             .extractor => "extractor",
         };
@@ -27569,6 +27687,7 @@ pub const InferenceModelKind = enum {
             .{ "classifier", .classifier },
             .{ "rewriter", .rewriter },
             .{ "reader", .reader },
+            .{ "memory_module", .memory_module },
             .{ "transcriber", .transcriber },
             .{ "extractor", .extractor },
         });
@@ -27600,6 +27719,8 @@ pub const InferenceModelsResponse = struct {
     generators: std.json.ArrayHashMap(InferenceModelInfo),
     /// Available Seq2Seq rewriter models from models_dir/rewriters/
     rewriters: std.json.ArrayHashMap(InferenceModelInfo),
+    /// Independently installed memory module checkpoints
+    memory_modules: ?std.json.ArrayHashMap(InferenceModelInfo) = null,
     /// Available reader/OCR models from models_dir/readers/
     readers: std.json.ArrayHashMap(InferenceModelInfo),
     /// Available transcriber/speech-to-text models from models_dir/transcribers/
@@ -27619,6 +27740,7 @@ pub const InferenceModelsResponse = struct {
         .{ "deciders", "deciders", false },
         .{ "generators", "generators", false },
         .{ "rewriters", "rewriters", false },
+        .{ "memory_modules", "memory_modules", true },
         .{ "readers", "readers", false },
         .{ "transcribers", "transcribers", false },
     };
@@ -30777,6 +30899,8 @@ pub const MediaChunkPolicy = struct {
     tile_overlap: ?i64 = null,
     /// Close chunks at detected speaker transitions, within the boundary model's minimum and maximum window lengths. Applies to audio and to video windows (diarizing the soundtrack); silence between turns is not a transition. Requires a diarization-enabled boundary target, zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
     audio_speaker_turns: ?bool = null,
+    /// Close video windows at detected shot boundaries (hard cuts and the end of gradual transitions), never before one picture step (step_ns) into a window and never later than window_ns. Combines with audio_speaker_turns; a window closes at whichever boundary comes first. Requires a video source and zero overlap_ns. The server's shot-boundary model (TransNet V2) participates in plan identity. Analysis runs even with execute=false because these boundaries depend on video inference.
+    video_shot_cuts: ?bool = null,
     /// Optional minimum silence duration for choosing an earlier boundary; no samples are discarded.
     audio_pause_ns: ?i64 = null,
     audio_pause_search_ns: ?i64 = null,
@@ -30797,6 +30921,7 @@ pub const MediaChunkPolicy = struct {
         .{ "tile_height", "tile_height", true },
         .{ "tile_overlap", "tile_overlap", true },
         .{ "audio_speaker_turns", "audio_speaker_turns", true },
+        .{ "video_shot_cuts", "video_shot_cuts", true },
         .{ "audio_pause_ns", "audio_pause_ns", true },
         .{ "audio_pause_search_ns", "audio_pause_search_ns", true },
         .{ "audio_silence_milli", "audio_silence_milli", true },
@@ -34427,6 +34552,45 @@ pub const MemoryLineageHead = struct {
 pub const MemoryLineageRevert = struct {
     checkpoint: []const u8,
     expected_revision: u64,
+};
+
+pub const MemoryModuleCitation = struct {
+    /// Zero-based index into hits.
+    hit_index: i64,
+    field: []const u8,
+    start_byte: i64,
+    end_byte: i64,
+    text: []const u8,
+};
+
+/// Use a trained memory module for the final answer from ranked passages. The step generator selects the Antfly decoder. The module and embedder must be installed on the same inference worker. The field must contain the original passage text on the authorized hits.
+pub const MemoryModuleConfig = struct {
+    model: []const u8,
+    embedder: []const u8,
+    field: []const u8,
+    read_mode: ?[]const u8 = null,
+    max_tokens: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "model", "model", false },
+        .{ "embedder", "embedder", false },
+        .{ "field", "field", false },
+        .{ "read_mode", "read_mode", true },
+        .{ "max_tokens", "max_tokens", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try openApiWriteObject(&self, jw);
+    }
 };
 
 pub const MemoryObservationRequest = struct {
@@ -38566,10 +38730,16 @@ pub const Query = union(enum) {
 pub const QueryAdmissionConfig = struct {
     /// Maximum concurrent query, search, and retrieval requests in this process. The default is 32. The budget is shared by REST, MCP, retrieval-agent, A2A, and direct API-kernel execution. Full-text, vector, hybrid, graph, aggregation, federated searches, and document scans consume it. Point lookups and operational/control-plane reads remain outside it. Excess HTTP work is rejected immediately with HTTP 429 and Retry-After: 1; asynchronous protocols use their native failure response. Excess work is not queued. Set to 0 to disable query admission. This budget is independent of transport safeguards, write admission, and resources.inference.admission.max_concurrent_requests.
     max_concurrent_requests: ?i64 = null,
+    /// Maximum active agent model calls per API server. Omitting this or setting it to zero selects four calls per available CPU, bounded by the outbound worker budget. Set a lower value for a constrained upstream. Provider rate limits and the overall query admission budget still apply.
+    max_concurrent_generations: ?i64 = null,
+    /// Maximum additional agent model calls waiting for a generation slot. Omit to cover the remaining query budget, with at least one wave of active calls. Zero disables waiting. Queue time counts against the original deadline. Unsent overflow returns retryable HTTP 503 with Retry-After before response streaming starts.
+    max_queued_generations: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "max_concurrent_requests", "max_concurrent_requests", true },
+        .{ "max_concurrent_generations", "max_concurrent_generations", true },
+        .{ "max_queued_generations", "max_queued_generations", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -38581,12 +38751,7 @@ pub const QueryAdmissionConfig = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.max_concurrent_requests) |value| {
-            try jw.objectField("max_concurrent_requests");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -38803,7 +38968,7 @@ pub const QueryConflictError = union(enum) {
     }
 };
 
-/// A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies.
+/// A stable error for query policy, embeddings, reranking, generation, or decisions.
 pub const QueryDependencyError = struct {
     code: []const u8,
     message: []const u8,
@@ -39892,7 +40057,7 @@ pub const QueryStringQuery = struct {
 
 /// A transient query dependency or read-availability failure that is safe to retry.
 pub const QueryTemporarilyUnavailableError = struct {
-    /// Stable machine-readable retry classification.
+    /// Stable machine-readable retry classification. `generator_outbound_overloaded` means that local outbound workers were busy before the agent submitted any model request. Retry after the delay in `Retry-After`.
     code: []const u8,
     /// Human-readable error summary.
     message: []const u8,
@@ -43010,6 +43175,8 @@ pub const ResearchReportSection = struct {
 
 /// Configuration for researchers. Every researcher is a bounded retrieval agent run over the request's authorized queries. `tools` narrows the top-level tools policy and cannot widen it.
 pub const ResearchRetrievalStepConfig = struct {
+    /// Generate each finding from ranked passages. Unsupported findings remain evidence gaps.
+    memory_module: ?MemoryModuleConfig = null,
     /// Generator for researchers. Defaults to the top-level generator.
     generator: ?GeneratorConfig = null,
     /// Chain of generators for researchers.
@@ -43023,6 +43190,7 @@ pub const ResearchRetrievalStepConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "memory_module", "memory_module", true },
         .{ "generator", "generator", true },
         .{ "chain", "chain", true },
         .{ "instructions", "instructions", true },
@@ -44357,6 +44525,8 @@ pub const RestoreJob = struct {
     manifest_mldsa_key_sha256: ?[]const u8 = null,
     /// SHA-256 of the pinned SLH-DSA-SHA2-256s public key.
     manifest_slhdsa_key_sha256: ?[]const u8 = null,
+    /// SHA-256 of the independent table manifest pinned at restore admission.
+    table_manifest_sha256: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -44383,6 +44553,7 @@ pub const RestoreJob = struct {
         .{ "manifest_repository_id", "manifest_repository_id", true },
         .{ "manifest_mldsa_key_sha256", "manifest_mldsa_key_sha256", true },
         .{ "manifest_slhdsa_key_sha256", "manifest_slhdsa_key_sha256", true },
+        .{ "table_manifest_sha256", "table_manifest_sha256", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -44440,6 +44611,8 @@ pub const RestoreRequest = struct {
     location: []const u8,
     /// ID of a configured `external_io` connection with `restore.read`. Object locations enforce bucket and prefix scopes; filesystem URI paths resolve beneath the connection root.
     connection: []const u8,
+    /// SHA-256 of the exact independent table manifest. Excludes cohorts and native restores.
+    table_manifest_sha256: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -44448,6 +44621,7 @@ pub const RestoreRequest = struct {
         .{ "backup_id", "backup_id", false },
         .{ "location", "location", false },
         .{ "connection", "connection", false },
+        .{ "table_manifest_sha256", "table_manifest_sha256", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -44572,6 +44746,8 @@ pub const RetrievalAgentResult = struct {
     incomplete_details: ?IncompleteDetails = null,
     /// Token usage and resource statistics from this execution
     usage: ?RetrievalAgentUsage = null,
+    /// Supporting UTF-8 spans in the returned source fields, with exclusive end offsets.
+    memory_citations: ?[]const MemoryModuleCitation = null,
     /// Retrieved query hits
     hits: []const QueryHit,
     /// Shared bounded-agent execution trace for this retrieval run.
@@ -44618,6 +44794,7 @@ pub const RetrievalAgentResult = struct {
         .{ "status", "status", false },
         .{ "incomplete_details", "incomplete_details", true },
         .{ "usage", "usage", true },
+        .{ "memory_citations", "memory_citations", true },
         .{ "hits", "hits", false },
         .{ "steps", "steps", true },
         .{ "strategy_used", "strategy_used", true },
@@ -51038,12 +51215,15 @@ pub const TranscriberDiarizationConfig = struct {
     model_identity: ?[]const u8 = null,
     /// Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled.
     max_speakers: ?i64 = null,
+    /// Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only.
+    min_silence_ms: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "model", "model", true },
         .{ "model_identity", "model_identity", true },
         .{ "max_speakers", "max_speakers", true },
+        .{ "min_silence_ms", "min_silence_ms", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -52698,6 +52878,7 @@ pub const OpenApiUpdateSchemaResponse202 = union(enum) {
             "manifest_repository_id",
             "manifest_mldsa_key_sha256",
             "manifest_slhdsa_key_sha256",
+            "table_manifest_sha256",
         })) {
             if (try parseStructuralVariant(RestoreJob, allocator, source, options)) |parsed| return .{ .restore_job = parsed };
         }
@@ -52770,6 +52951,7 @@ pub const OpenApiPatchSchemaResponse202 = union(enum) {
             "manifest_repository_id",
             "manifest_mldsa_key_sha256",
             "manifest_slhdsa_key_sha256",
+            "table_manifest_sha256",
         })) {
             if (try parseStructuralVariant(RestoreJob, allocator, source, options)) |parsed| return .{ .restore_job = parsed };
         }
@@ -52917,7 +53099,7 @@ fn OpenApiScanner(comptime Source: type) type {
             }.read;
         }
 
-        noinline fn parse(fields: []const Field, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: *Source, options: std.json.ParseOptions) ScanError!void {
+        noinline fn parse(fields: []const Field, slots: anytype, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: *Source, options: std.json.ParseOptions) ScanError!void {
             if (.object_begin != try source.next()) return error.UnexpectedToken;
             while (true) {
                 const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
@@ -52929,8 +53111,8 @@ fn OpenApiScanner(comptime Source: type) type {
                         return error.UnexpectedToken;
                     },
                 };
-                const index: ?usize = for (fields, 0..) |field, i| {
-                    if (std.mem.eql(u8, name, field.name)) break i;
+                const index: ?usize = if (@TypeOf(slots) != void) openApiFieldIndex(fields, slots, name) else for (fields, 0..) |field, i| {
+                    if ((@import("builtin").mode != .debug or name.len == field.name.len) and std.mem.eql(u8, name, field.name)) break i;
                 } else null;
                 openApiFreeAllocatedToken(allocator, token);
                 const i = index orelse {
@@ -52967,10 +53149,65 @@ fn openApiParseObject(comptime T: type, comptime openapi_fields: anytype, alloca
         }
         break :blk descriptors;
     };
-    var result: T = undefined;
+    var result: T = comptime openApiInitialValue(T);
     var seen: [fields.len]bool = @splat(false);
-    try Scanner.parse(&fields, @ptrCast(&result), &seen, allocator, source, options);
+    const slots = comptime openApiSlots(openapi_fields);
+    try Scanner.parse(&fields, slots, @ptrCast(&result), &seen, allocator, source, options);
     try openApiFillDefaultStructValues(T, openapi_fields, &result, &seen);
+    return result;
+}
+
+// One index for both scanner and value readers. Small schemas use a
+// direct scan. Wide records keep at least half the slots empty.
+fn openApiBucket(name: []const u8, mask: usize) usize {
+    if (name.len == 0) return 0;
+    return (name.len *% 31 +% @as(usize, name[0]) *% 7 +% name[name.len - 1]) & mask;
+}
+
+fn OpenApiSlots(comptime count: usize) type {
+    return if (count < 64 or count > 255) void else []const u8;
+}
+
+fn openApiSlots(comptime metadata: anytype) OpenApiSlots(metadata.len) {
+    if (OpenApiSlots(metadata.len) == void) return;
+    @setEvalBranchQuota(100_000);
+    const count = std.math.ceilPowerOfTwoAssert(usize, metadata.len * 2);
+    var slots: [count]u8 = @splat(0);
+    for (metadata, 0..) |field, i| {
+        var slot = openApiBucket(field[0], count - 1);
+        while (slots[slot] != 0) slot = (slot + 1) & (count - 1);
+        slots[slot] = i + 1;
+    }
+    const result = slots;
+    return &result;
+}
+
+inline fn openApiFieldIndex(fields: anytype, slots: []const u8, name: []const u8) ?usize {
+    const mask = slots.len - 1;
+    var slot = openApiBucket(name, mask);
+    while (slots[slot] != 0) : (slot = (slot + 1) & mask) {
+        const i = slots[slot] - 1;
+        if (std.mem.eql(u8, name, fields[i].name)) return i;
+    }
+    return null;
+}
+
+// Debug emits a branch for each missing field. Start small records from
+// their declared defaults and check only required fields after decoding.
+// Avoid large constant initializers and leave optimized stores to LLVM.
+fn openApiPreloadDefaults(comptime T: type) bool {
+    return @import("builtin").mode == .debug and @sizeOf(T) <= 1024;
+}
+
+fn openApiInitialValue(comptime T: type) T {
+    @setEvalBranchQuota(100_000);
+    var result: T = undefined;
+    if (openApiPreloadDefaults(T)) {
+        const info = @typeInfo(T).@"struct";
+        for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
+            if (attrs.defaultValue(F)) |value| @field(result, name) = value;
+        }
+    }
     return result;
 }
 
@@ -53038,17 +53275,28 @@ const OpenApiValueField = struct {
     }
 };
 
-noinline fn openApiReadValueFields(fields: []const OpenApiValueField, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!void {
+noinline fn openApiReadValueFields(fields: []const OpenApiValueField, slots: anytype, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!void {
     if (source != .object) return error.UnexpectedToken;
     var it = source.object.iterator();
     while (it.next()) |entry| {
-        for (fields, 0..) |field, i| {
-            if (!std.mem.eql(u8, field.name, entry.key_ptr.*)) continue;
-            if (field.reject_null and entry.value_ptr.* == .null) return error.UnexpectedToken;
-            try field.read(dest + field.offset, allocator, entry.value_ptr.*, options);
-            seen[i] = true;
-            break;
-        } else if (!options.ignore_unknown_fields) return error.UnknownField;
+        if (@TypeOf(slots) == void) {
+            for (fields, 0..) |field, i| {
+                if ((@import("builtin").mode == .debug and field.name.len != entry.key_ptr.len) or !std.mem.eql(u8, field.name, entry.key_ptr.*)) continue;
+                if (field.reject_null and entry.value_ptr.* == .null) return error.UnexpectedToken;
+                try field.read(dest + field.offset, allocator, entry.value_ptr.*, options);
+                seen[i] = true;
+                break;
+            } else if (!options.ignore_unknown_fields) return error.UnknownField;
+            continue;
+        }
+        const i = openApiFieldIndex(fields, slots, entry.key_ptr.*) orelse {
+            if (!options.ignore_unknown_fields) return error.UnknownField;
+            continue;
+        };
+        const field = fields[i];
+        if (field.reject_null and entry.value_ptr.* == .null) return error.UnexpectedToken;
+        try field.read(dest + field.offset, allocator, entry.value_ptr.*, options);
+        seen[i] = true;
     }
 }
 
@@ -53064,9 +53312,10 @@ fn openApiParseObjectFromValue(comptime T: type, comptime openapi_fields: anytyp
         }
         break :blk descriptors;
     };
-    var result: T = undefined;
+    var result: T = comptime openApiInitialValue(T);
     var seen: [fields.len]bool = @splat(false);
-    try openApiReadValueFields(&fields, @ptrCast(&result), &seen, allocator, source, options);
+    const slots = comptime openApiSlots(openapi_fields);
+    try openApiReadValueFields(&fields, slots, @ptrCast(&result), &seen, allocator, source, options);
     try openApiFillDefaultStructValues(T, openapi_fields, &result, &seen);
     return result;
 }
@@ -53076,6 +53325,7 @@ fn openApiFillDefaultStructValues(comptime T: type, comptime openapi_fields: any
     const struct_info = @typeInfo(T).@"struct";
     inline for (struct_info.field_names, struct_info.field_types, struct_info.field_attrs, openapi_fields, 0..) |field_name_zig, Field, field_attrs, openapi_field, i| {
         if (comptime !std.mem.eql(u8, field_name_zig, openapi_field[1])) @compileError("OpenAPI object field descriptor order does not match the generated struct");
+        if (comptime openApiPreloadDefaults(T) and field_attrs.defaultValue(Field) != null) continue;
         if (!fields_seen[i]) {
             if (field_attrs.defaultValue(Field)) |default| @field(result, field_name_zig) = default else return error.MissingField;
         }

@@ -16,9 +16,7 @@
 
 """Compare F16 ordered and split A4B decode against float64 attention.
 
-For the exact denominator overlap experiment, run build_cuda_ordered_denominator_overlap.sh,
-then pass --capture <frozen-tensors> --denominator-overlap <build-directory>.
-The capture contains each geometry's JSON descriptor, FP32 query and ordered output,
+Pass --capture <frozen-tensors> to check captured calls. The capture contains each geometry's JSON descriptor, FP32 query and ordered output,
 F16 key and value rows, and the physical page table. The fixture manifest in
 scripts/gemma4/qualification records the hashes from the 24-frame clip.
 """
@@ -26,66 +24,15 @@ scripts/gemma4/qualification records the hashes from the 24-frame clip.
 import argparse
 import csv
 import hashlib
-import itertools
 import json
 import sys
 from pathlib import Path
 
 import numpy as np
-from benchmark_cuda_gqa_decode_fused_prototype import Cuda, ptr, u32
+from cuda_driver import Cuda, ptr, u32
 
 
-def time_denominator_schedules(
-    cuda,
-    baseline,
-    candidate,
-    args,
-    value_banks,
-    expected,
-    shared,
-    width,
-    keys,
-    window,
-    score_capacity,
-    writer,
-):
-    for bank_count in (1, len(value_banks)):
-        for trial in range(6):
-            for overlap in (0, 1) if trial % 2 == 0 else (1, 0):
-                fn = candidate if overlap else baseline
-                bank_addresses = itertools.cycle(value_banks[:bank_count])
-                threads = width + (32 if overlap else 0)
-
-                def launch(bank_addresses=bank_addresses, fn=fn, threads=threads):
-                    args[2] = next(bank_addresses)
-                    cuda.launch(fn, (16, 1, 1), (threads, 1, 1), args, shared)
-
-                # Poison every output separately, including the expected-zero case.
-                cuda.upload(
-                    args[0].value, bytes([0xAA if overlap else 0x55]) * len(expected)
-                )
-                launch()
-                assert cuda.download(args[0].value, len(expected)) == expected
-                duration = cuda.time(48, launch)
-                writer.writerow(
-                    [
-                        width,
-                        keys,
-                        window,
-                        score_capacity,
-                        bank_count,
-                        trial,
-                        overlap,
-                        len(expected) // 4,
-                        duration,
-                        hashlib.sha256(expected).hexdigest(),
-                    ]
-                )
-
-
-def run_case(
-    cuda, module, width, keys, pattern, missing, writer, capture=None, overlap_dir=None
-):
+def run_case(cuda, module, width, keys, pattern, missing, writer, capture=None):
     heads = 16
     groups = 8 if width == 256 else 2
     window = 1024 if width == 256 else 0
@@ -215,26 +162,6 @@ def run_case(
         ptr(0),
     ]
     shared = (visible + (visible + 31) // 32) * 4
-    if overlap_dir is not None:
-        candidate_module = cuda.load_module(overlap_dir / f"overlap-{width}.cubin")
-        banks = [v, *(device(value) for _ in range(23))]
-        expected = (capture / f"{width}-ordered.f32").read_bytes()
-        time_denominator_schedules(
-            cuda,
-            fn(symbol),
-            cuda.function(candidate_module, symbol),
-            consumer_args,
-            banks,
-            expected,
-            shared,
-            width,
-            keys,
-            window,
-            score_capacity,
-            writer,
-        )
-        release()
-        return
     cuda.launch(fn(symbol), (heads, 1, 1), (width, 1, 1), consumer_args, shared)
     cuda.launch(
         fn("antfly_gqa_attention_decode_f16_warp_stage1_f32"),
@@ -322,47 +249,11 @@ def main():
         type=Path,
         help="Check the first HD256/HD512 calls captured from a real video generation",
     )
-    parser.add_argument(
-        "--denominator-overlap",
-        type=Path,
-        metavar="MODULE_DIR",
-        help="Time the diagnostic extra-warp cubins built by build_cuda_ordered_denominator_overlap.sh against the captured ordered output",
-    )
     args = parser.parse_args()
-    if args.denominator_overlap and not args.capture:
-        parser.error("--denominator-overlap requires --capture")
     cuda = Cuda(required_capability="12.1")
     try:
         module = cuda.load_module(args.artifact)
         writer = csv.writer(sys.stdout, lineterminator="\n")
-        if args.denominator_overlap:
-            writer.writerow(
-                [
-                    "head_dim",
-                    "keys",
-                    "window",
-                    "score_capacity",
-                    "value_buffers",
-                    "trial",
-                    "overlap",
-                    "matched_fp32_values",
-                    "kernel_us",
-                    "output_fp32_sha256",
-                ]
-            )
-            for width in (256, 512):
-                run_case(
-                    cuda,
-                    module,
-                    width,
-                    0,
-                    "model_video",
-                    False,
-                    writer,
-                    args.capture,
-                    args.denominator_overlap,
-                )
-            return
         writer.writerow(
             [
                 "head_dim",

@@ -20,11 +20,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -222,6 +224,63 @@ func TestMicrosoftPublicTokenEndpointDoesNotFollowRedirects(t *testing.T) {
 	}
 	require.Equal(t, 1, requests)
 	require.NotContains(t, strings.ToLower(err.Error()), "secret")
+}
+
+func TestViewerMicrosoftRefreshCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		headers    []string
+		body       string
+		stalled    bool
+		wantStatus int
+		delay      int
+	}{
+		{"throttle", 429, []string{"60"}, "proxy diagnostics", false, 429, 60},
+		{"outage", 503, []string{"60"}, `{"error":"temporarily_unavailable"}`, false, 503, 60},
+		{"absent", 429, nil, "", false, 429, 0},
+		{"exponent", 429, []string{"1e2"}, "", false, 429, 0},
+		{"duplicate", 429, []string{"60", "90"}, "", false, 429, 0},
+		{"excessive", 503, []string{"86401"}, "", false, 503, 0},
+		{"revoked", 429, []string{"60"}, `{"error":"invalid_grant"}`, false, 401, 0},
+		{"denied", 503, []string{"60"}, `{"error":"access_denied"}`, false, 403, 0},
+		{"stalled-throttle", 429, []string{"60"}, "", true, 429, 60},
+		{"stalled-outage", 503, []string{"60"}, "", true, 503, 60},
+		{"partial", 503, []string{"60"}, `{"error":"access_denied"}`, true, 503, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				store := &memoryMicrosoftCredentials{value: standaloneMicrosoftCredential()}
+				calls := 0
+				client := MicrosoftPublicClient{HTTPClient: &http.Client{Transport: microsoftTestTransport(func(r *http.Request) (*http.Response, error) {
+					calls++
+					resp := microsoftTestResponse(tc.status, tc.body)
+					resp.Header["Retry-After"] = tc.headers
+					if tc.stalled {
+						resp.Body = io.NopCloser(io.MultiReader(strings.NewReader(tc.body), stalledPublisherBody{r.Context()}))
+					}
+					return resp, nil
+				})}}
+				c, err := NewMicrosoftCredentialConnector(ctx, microsoftTestCredentialRef, store, client)
+				require.NoError(t, err)
+				check := c.DriveViewer(CollaborationConfig{Resource: "drive", DriveID: "drive"})
+				allowed, err := check(ctx, []ViewerItem{{Provider: c.ProviderName, FileID: "file", DriveID: "drive", Revision: "1", ContentRevision: "v1", ETag: "etag"}})
+				require.Nil(t, allowed)
+				require.NoError(t, ctx.Err())
+				require.Equal(t, 1, calls)
+				var provider *ProviderHTTPError
+				require.ErrorAs(t, err, &provider)
+				require.Equal(t, tc.wantStatus, provider.Status)
+				code := "unavailable"
+				if tc.wantStatus == 429 {
+					code = "throttled"
+				}
+				require.Equal(t, &SearchFailure{Code: code, RetryAfter: tc.delay}, indexedFailure(ctx, "viewer_check", err))
+			})
+		})
+	}
 }
 
 func TestMicrosoftPublicTokenThrottleKeepsRetryDeadlineWithoutJSON(t *testing.T) {

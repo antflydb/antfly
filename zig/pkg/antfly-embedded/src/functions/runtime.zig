@@ -103,6 +103,7 @@ const inference_config = @import("../common/config.zig");
 const connection_runtime = @import("../generating/connection_runtime.zig");
 
 const DerivedRelease = @import("../storage/db/types.zig").SearchRequest.DerivedRelease;
+const ProviderAdmission = @import("../api/query_response.zig").ProviderAdmission;
 
 pub const Runtime = struct {
     registry: *const registry_mod.Registry,
@@ -654,7 +655,15 @@ pub const Runtime = struct {
     // cannot turn revocation into a retry or a fallback answer.
     fn checkRelease(self: *Runtime) !void {
         if (self.release_failure) |err| return err;
-        if (self.derived_release) |release| release.revalidate() catch |err| {
+        // The last admission runs after quota acquisition, immediately
+        // before provider dispatch. Recheck cancellation after the grant
+        // returns and use the current, possibly narrowed cascade deadline.
+        var gate = ProviderAdmission{
+            .release = self.derived_release orelse return,
+            .deadline_ns = if (self.context) |ctx| ctx.deadline_ns else null,
+            .cancellation = if (self.context) |ctx| ctx.cancellation else null,
+        };
+        gate.revalidate() catch |err| {
             self.release_failure = err;
             return err;
         };
@@ -1667,6 +1676,55 @@ test "decision functions partial batches preserve siblings order and failed usag
     , .{}));
     try std.testing.expectError(error.UnsupportedInferenceFeature, runtime.evaluatePartial(alloc, &requests));
     try std.testing.expectEqual(@as(u64, 2), runtime.rows);
+}
+
+test "decision provider cancellation during post-quota revalidation prevents dispatch and retry" {
+    const a = std.testing.allocator;
+    var client = httpx.Client.init(a, std.testing.io);
+    defer client.deinit();
+    var registry = registry_mod.Registry.init(a);
+    defer registry.deinit();
+    try registry.registerDeciderConfig("batch", .{ .model = "native" });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const questions = try decisions.questionsFor(alloc, .ai_probability, &.{ .{ .string = "x" }, .{ .string = "Safe?" }, .{ .string = "batch" } });
+    const Guard = struct {
+        checks: usize = 0,
+        calls: usize = 0,
+        signal: std.atomic.Value(bool) = .init(false),
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            // Window admission, pre-quota, then post-quota. The grant
+            // succeeds but cancellation arrives during the final check.
+            if (self.checks == 3) self.signal.store(true, .release);
+        }
+
+        fn decide(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: ?execution.RequestContext) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return error.UnexpectedProviderCall;
+        }
+    };
+    var pending = Guard{};
+    var stopped = Runtime{
+        .registry = &registry,
+        .http = &client,
+        .io = std.testing.io,
+        .antfly_provider = .{ .ptr = &pending, .embed_dense_texts = undefined, .embed_sparse_texts = undefined, .decide_json = Guard.decide },
+        .derived_release = DerivedRelease.init(&pending, Guard.check),
+        .context = .{ .io = std.testing.io, .deadline_ns = null, .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&pending.signal) },
+    };
+    defer stopped.deinit();
+    try std.testing.expectError(error.Cancelled, stopped.evaluatePartial(alloc, &.{.{ .input = .{ .text = "x" }, .decider = "batch", .questions = questions }}));
+    try std.testing.expect(pending.signal.load(.acquire));
+    pending.signal.store(false, .release);
+    try std.testing.expectError(error.Cancelled, stopped.admissionGuard().?.revalidate());
+    try std.testing.expectEqual(@as(usize, 3), pending.checks);
+    try std.testing.expectEqual(@as(usize, 0), pending.calls);
+    try std.testing.expectEqual(@as(u64, 0), stopped.input_tokens);
 }
 
 test "decision functions hosted partial batches retain failed provider usage and preflight quotas" {

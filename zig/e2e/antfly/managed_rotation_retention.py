@@ -209,18 +209,25 @@ def _replay_retirement(inventory, roots, items, report, *, recovered):
     """Distinguish obsolete originals from the selected, cold-opened generations."""
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(SCRIPTS))
-        from verify_key_retirement_evidence import match_local_inventory
+        from verify_key_retirement_evidence import match_inventory
         from recovery.snapshots import SnapshotPaths, verify_mounted_files
 
     base = inventory.parent
     pins = SnapshotPaths()
-    match_local_inventory(
-        inventory.read_bytes(),
-        report,
-        inventory_dir=base,
-        snapshot_paths=pins,
-        require_voter_controls=True,
+    entry = dict(
+        id="managed",
+        audit="retained-backup-keys",
+        scope=dict(repository_roots=[], directory_envelope_roots=roots),
+        # The stopped replica roots own all selector, capture and generation
+        # members through managed_generation_refs.
+        retained_roots={},
+        inventory=inventory,
+        inventory_sha256=file_sha256(inventory).hex(),
+        key_dependency_version=1,
+        retiring_keys=PROBED_KEYS,
+        retiring_archive_ciphers=[],
     )
+    match_inventory(entry, report, inventory.read_bytes(), snapshot_paths=pins)
     envelopes = {
         Path(item["path"]): item["sha256"]
         for item in items
@@ -253,19 +260,7 @@ def _replay_retirement(inventory, roots, items, report, *, recovered):
                     datetime.now(timezone.utc) + timedelta(minutes=5)
                 ).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 fleet_retiring_keys=PROBED_KEYS,
-                scopes=[
-                    dict(
-                        id="managed",
-                        audit="retained-backup-keys",
-                        scope=dict(repository_roots=[], directory_envelope_roots=roots),
-                        inventory=inventory.name,
-                        inventory_sha256=file_sha256(inventory).hex(),
-                        report=receipt.name,
-                        key_dependency_version=1,
-                        retiring_keys=PROBED_KEYS,
-                        retiring_archive_ciphers=[],
-                    )
-                ],
+                scopes=[dict(entry, inventory=inventory.name, report=receipt.name)],
             )
         )
     )

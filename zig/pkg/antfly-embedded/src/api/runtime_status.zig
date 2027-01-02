@@ -1791,7 +1791,10 @@ pub const TableRuntimeSnapshotCache = struct {
             .exact => |identity| identity,
             else => return null,
         };
-        if (exact.incarnation == item.coverage_generation) return null;
+        // A schema-derived index can change its physical configuration
+        // without a drop and recreate. Only a newer catalog observation
+        // matching the fresh writer may replace the settled expectation.
+        if (indexMatchesAuthorityIdentity(item, exact)) return null;
         return authority;
     }
 
@@ -4191,6 +4194,13 @@ fn preserveArtifactVisibilityUsingLookup(
         const cached_index = previous_lookup.by_name.get(dst.name) orelse continue;
         const cached = &previous.stats.indexes[cached_index];
         if (cached.kind != dst.kind) continue;
+        // A schema change can keep both the index generation and the last
+        // checkpoint while the writer starts projecting a new configuration.
+        // Never copy the old publication, coverage or serviceability over an
+        // explicitly different live identity, even during sibling catch-up.
+        if (cached.coverage_identity_ready and dst.coverage_identity_ready and
+            (cached.coverage_generation != dst.coverage_generation or
+                cached.coverage_config_hash != dst.coverage_config_hash)) continue;
         const accepted_authority_continuity = if (index_authorities) |authorities|
             if (authorities.get(dst.name)) |authority|
                 (!authority.transition_active or authority.target_authority_handed_off) and
@@ -9089,14 +9099,19 @@ fn consumerTests() type {
         }
 
         test "catalog replacement requires matching writer and fences retired observations" {
+            try expectCatalogReplacement(.graph, 2);
+            try expectCatalogReplacement(.algebraic, 10);
+        }
+
+        fn expectCatalogReplacement(kind: db_mod.types.IndexKind, generation: u64) !void {
             const alloc = std.testing.allocator;
             var cache = TableRuntimeSnapshotCache.init(alloc);
             defer cache.deinit();
-            const old = TableRuntimeSnapshotCache.IndexIdentity{ .index_name = "links", .kind = .graph, .incarnation = 10, .config_hash = 21 };
-            const desired = TableRuntimeSnapshotCache.IndexIdentity{ .index_name = "links", .kind = .graph, .incarnation = 2, .config_hash = 22 };
+            const old = TableRuntimeSnapshotCache.IndexIdentity{ .index_name = "links", .kind = kind, .incarnation = 10, .config_hash = 21 };
+            const desired = TableRuntimeSnapshotCache.IndexIdentity{ .index_name = "links", .kind = kind, .incarnation = generation, .config_hash = 22 };
             var indexes = [_]db_mod.types.DBIndexStats{.{
                 .name = @constCast("links"),
-                .kind = .graph,
+                .kind = kind,
                 .coverage_identity_ready = true,
                 .coverage_generation = 10,
                 .coverage_config_hash = 21,
@@ -9113,7 +9128,8 @@ fn consumerTests() type {
             var catalog = try cache.beginCatalogRead(alloc, null);
             defer catalog.deinit();
             const retired = indexes[0];
-            indexes[0].coverage_generation = 2;
+            try std.testing.expect(!cache.needsCatalogIdentity("docs", indexes[0]));
+            indexes[0].coverage_generation = generation;
             try std.testing.expect(!cache.reconcileCatalogIdentity(&catalog, "docs", 5, desired, indexes[0]));
             indexes[0].coverage_config_hash = 22;
             try std.testing.expect(cache.needsCatalogIdentity("docs", indexes[0]));
@@ -9126,12 +9142,15 @@ fn consumerTests() type {
             var current = try cache.beginCatalogRead(alloc, null);
             defer current.deinit();
             try std.testing.expect(!cache.reconcileCatalogIdentity(&current, "docs", 4, old, retired));
+            try std.testing.expect(!cache.reconcileCatalogIdentity(&current, "docs", 5, old, retired));
+            try std.testing.expect(!cache.needsCatalogIdentity("docs", indexes[0]));
             const token = try cache.capturePublicationToken("docs");
             try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try cache.publishGroup(token, "docs", status));
             var observed = (try cache.snapshotGroupStatus(alloc, "docs", 7)).?;
             defer observed.deinit(alloc);
             try std.testing.expect(!observed.stats.indexes[0].runtime_observation_stale);
-            try std.testing.expectEqual(@as(u64, 2), observed.stats.indexes[0].coverage_generation);
+            try std.testing.expectEqual(generation, observed.stats.indexes[0].coverage_generation);
+            try std.testing.expectEqual(desired.config_hash, observed.stats.indexes[0].coverage_config_hash);
             _ = cache.fenceTargetedIndexPublications("docs", "links").?;
             var concurrent = try cache.beginCatalogRead(alloc, null);
             defer concurrent.deinit();
@@ -10874,6 +10893,50 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 0), observed.stats.indexes[0].doc_count);
             try std.testing.expectEqual(@as(u64, 0), observed.stats.indexes[0].coverage_skipped_count);
             try std.testing.expectEqual(@as(u64, 8), observed.stats.indexes[0].serving_snapshot_revision);
+        }
+
+        test "a shared checkpoint cannot carry coverage into a changed live index configuration" {
+            const alloc = std.testing.allocator;
+            var cache = TableRuntimeSnapshotCache.init(alloc);
+            defer cache.deinit();
+            var indexes = [_]db_mod.types.DBIndexStats{.{
+                .name = "metadata_gin",
+                .kind = .algebraic,
+                .doc_count = 20,
+                .coverage_generation = 41,
+                .coverage_config_hash = 99,
+                .coverage_identity_ready = true,
+                .coverage_summary_ready = true,
+                .coverage_produced_count = 20,
+                .projection_checkpoint_config_hash = 17,
+                .replay_applied_sequence = 7,
+                .replay_target_sequence = 7,
+            }};
+            const initial = try cache.capturePublicationToken("docs");
+            _ = try cache.publishGroup(initial, "docs", .{
+                .group_id = 7,
+                .metadata = .{ .source = .live_writer_publish, .freshness = .fresh, .lsm_root_generation = 9 },
+                .stats = .{ .runtime_owner_id = 77, .index_count = 1, .indexes = indexes[0..] },
+            });
+            indexes[0].algebraic_schema_version = 1;
+            indexes[0].coverage_config_hash = 100;
+            indexes[0].coverage_summary_ready = false;
+            indexes[0].coverage_produced_count = 0;
+            indexes[0].doc_count = 0;
+            const changed = try cache.capturePublicationToken("docs");
+            _ = try cache.publishGroup(changed, "docs", .{
+                .group_id = 7,
+                .metadata = .{ .source = .live_writer_publish, .freshness = .fresh, .lsm_root_generation = 9 },
+                .stats = .{ .runtime_owner_id = 77, .index_count = 1, .indexes = indexes[0..] },
+            });
+            var snapshot = (try cache.snapshotGroupStatus(alloc, "docs", 7)).?;
+            defer snapshot.deinit(alloc);
+            const item = snapshot.stats.indexes[0];
+            try std.testing.expectEqual(@as(u32, 1), item.algebraic_schema_version);
+            try std.testing.expectEqual(@as(u64, 100), item.coverage_config_hash);
+            try std.testing.expect(!item.coverage_summary_ready);
+            try std.testing.expectEqual(@as(u64, 0), item.coverage_produced_count);
+            try std.testing.expectEqual(@as(u64, 0), item.doc_count);
         }
 
         test "owner replacement cannot regress serving facts but a new non-vector incarnation may reset them" {

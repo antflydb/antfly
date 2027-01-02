@@ -199,7 +199,10 @@ pub fn Callbacks(comptime Session: type, comptime projection: Projection) type {
             artifact_backup_id: []const u8,
             manifest: *const backups_api.TableBackupManifest,
         ) !void {
-            return Call.invoke(ptr, request, persistRestore, .{ alloc, request, table_name, location_uri, connection, artifact_backup_id, manifest });
+            // Native topology probes and apply waits compare platform time.
+            // Use one cutoff for the session, its attempts and the handler.
+            const native = try request.platformDeadline();
+            return Call.invoke(ptr, native, persistRestore, .{ alloc, native, table_name, location_uri, connection, artifact_backup_id, manifest });
         }
 
         fn persistRestore(svc: *Session, a: std.mem.Allocator, request: operation.RequestContext, table: []const u8, location: []const u8, connection: []const u8, id: []const u8, manifest: *const backups_api.TableBackupManifest) !void {

@@ -310,7 +310,7 @@ fn read(a: A, reader: anytype, group: u64, subject: Digest) !?Observation {
         !std.mem.eql(u8, bytes, try std.json.Stringify.valueAlloc(a, signed.*, .{}))) return error.InvalidCatalogRecord;
     const request = signed.command.settle_lost_native;
     if (!std.mem.eql(u8, &subject, &try request.before.digest())) return error.InvalidCatalogRecord;
-    const verifier = (try @import("../../hybrid_proof.zig").retainedRootVerifier(a, reader, group, signed.identity, true)) orelse return error.InvalidCatalogRecord;
+    const verifier = try @import("../../hybrid_proof.zig").retainedRootVerifier(a, reader, group, signed.identity);
     try signed.verifyBootPq(verifier);
     var cut: Cut = .{
         .request = request,

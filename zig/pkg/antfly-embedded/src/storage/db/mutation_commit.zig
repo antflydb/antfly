@@ -16,7 +16,8 @@
 //! Authoritative local commit, durable receipts and ordered publication.
 //! Receivers borrow local resources; lifetime and scheduling remain with DB.
 
-const DurableReplicationOutboxKind = @import("durable_outbox.zig").Kind;
+const replication_outbox = @import("durable_outbox.zig");
+const DurableReplicationOutboxKind = replication_outbox.Kind;
 const write_stage_profile = @import("../write_stage_profile.zig");
 pub const IndexTargetVisibility = @import("query_visibility.zig").IndexTargetVisibility;
 pub const QueryVisibilityEvent = @import("query_visibility.zig").QueryVisibilityEvent;
@@ -267,6 +268,29 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return sequence != 0 and previous == sequence - 1;
         }
 
+        /// Zero can mean either a new, empty projection or a pending
+        /// admission. Only the former permits inline sequence one. Prove
+        /// that distinction while apply is held, before taking index guards.
+        fn mayPublishFirstAlgebraic(self: *S.PreparedBatchOwner, names: []const []const u8) !bool {
+            const core = S.ownerField(self, "core").*;
+            if (core.index_manager.algebraic_indexes.items.len == 0) return false;
+            var cut = try core.store.beginReadTxn();
+            defer cut.abort();
+            if (try core.store.lastReplaySequenceFromTxn(&cut, 0) != 0) return false;
+            const stats = try doc_identity.fastStatsFromTxn(&cut);
+            if (stats.next_ordinal != 1 or stats.live_ordinals != 0) return false;
+            for (names) |name| {
+                if (core.index_manager.algebraicIndex(name) == null) continue;
+                if (!core.index_manager.indexLoadComplete(name)) return false;
+                const checkpoint = @import("core.zig").DBCore.callerReplayCheckpoint(core.index_manager, core.store, name, .{ .publish_inline = &cut }) catch |err| switch (err) {
+                    error.ArtifactRepairRequired => return false,
+                    else => return err,
+                };
+                if (checkpoint.applied_sequence != 0) return false;
+            }
+            return true;
+        }
+
         /// Leave the entire batch on the journal if any synchronous consumer
         /// still owes earlier work. Probe only under apply. Never replay here.
         fn needsSynchronousReplay(self: *S.PreparedBatchOwner, names: []const []const u8, sequence: u64) !bool {
@@ -399,6 +423,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         const MutationWriteBuffers = struct {
             alloc: Allocator,
+            preparation_alloc: Allocator,
+            batch_envelope: ?[]u8 = null,
+            replay_envelope: ?[]u8 = null,
             use_preprepared_rows: bool,
             // All receipt and document revision writes borrow the same
             // sequence through staging and the durability wait.
@@ -421,6 +448,41 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             prepared_embedding_artifact_count: usize = 0,
             prepared_graph_artifact_count: usize = 0,
 
+            fn stageBatchEnvelope(
+                buffers: *@This(),
+                mirror: ReplicationAsyncEffectMirror,
+                from_lsn: u64,
+                owner: *?[]u8,
+            ) !replication_outbox.Encoded {
+                if (owner.* == null) return error.ReplicationPublisherUnavailable;
+                std.debug.assert(buffers.batch_envelope == null);
+                const pending = try replication_outbox.takeBoundPending(buffers.preparation_alloc, from_lsn, owner, mirror.recoveryBinding());
+                buffers.batch_envelope = pending.value;
+                return pending;
+            }
+
+            fn stageReplayEnvelope(
+                buffers: *@This(),
+                mirror: ReplicationAsyncEffectMirror,
+                from_lsn: u64,
+                payload: []const u8,
+            ) !replication_outbox.Encoded {
+                // The journal still borrows the original for local apply.
+                std.debug.assert(buffers.replay_envelope == null);
+                const pending = try mirror.pending(buffers.preparation_alloc, from_lsn, payload);
+                buffers.replay_envelope = pending.value;
+                return pending;
+            }
+
+            fn stageTransactionMirror(buffers: *@This(), name: []const u8, pending: replication_outbox.Encoded) ![]const u8 {
+                try buffers.store_writes.ensureUnusedCapacity(buffers.alloc, 1);
+                try buffers.owned_store_keys.ensureUnusedCapacity(buffers.alloc, 1);
+                const key = try buffers.alloc.dupe(u8, name);
+                buffers.owned_store_keys.appendAssumeCapacity(key);
+                buffers.store_writes.appendAssumeCapacity(.{ .key = key, .value = pending.value });
+                return pending.payload;
+            }
+
             fn stageCoverage(
                 buffers: *@This(),
                 core: anytype,
@@ -440,6 +502,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
 
             noinline fn deinit(buffers: *@This()) void {
+                if (buffers.batch_envelope) |value| buffers.preparation_alloc.free(value);
+                if (buffers.replay_envelope) |value| buffers.preparation_alloc.free(value);
                 for (buffers.identity_visibility_deletes.items) |key| buffers.alloc.free(key);
                 buffers.identity_visibility_deletes.deinit(buffers.alloc);
 
@@ -565,6 +629,24 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (comptime @import("../engine_selection.zig").enabled) {
                 prepared_row_allocator.captureIoDomain();
                 return @import("antfly_source_root").antfly_sources.storage_engine.call("batchPrepared", .{ self, incoming_req, profile, opts, generated_memo, prepared_row_allocator });
+            }
+            // The isolated command has already been validated. Its inner
+            // batch carries no user rows. Commit the curation and its replay
+            // sequence together with control progress at the same log index.
+            const timeline_review = opts.timeline_clock != null and opts.resolver_review_command != null;
+            const timeline_cleanup = opts.timeline_clock != null and incoming_req.graph_endpoint_cleanup;
+            if (timeline_cleanup) {
+                try @import("../statement_range.zig").ArtifactEffect.requireGraphCleanup(incoming_req);
+            }
+            const timeline_activation = opts.timeline_clock != null and incoming_req.activate_range_tracking;
+            if (timeline_activation) {
+                // Carry the marker and ordered receipt in one primary commit.
+                // An activation cannot advance the logical row frontier.
+                if (opts.source_producer != .unlabelled or opts.group_source_command != null or
+                    opts.extra_store_writes.len != 0 or opts.extra_store_deletes.len != 0 or
+                    opts.outcome_marker_writes.len != 0 or opts.client_receipt != null)
+                    return error.InvalidBatchRequest;
+                try @import("../range_protection.zig").requireStatementActivation(incoming_req);
             }
             const timeline_group = opts.timeline_clock != null and opts.group_source_command != null;
             if (timeline_group) {
@@ -1490,10 +1572,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // Probe duplicate disposition here. The transaction
                     // manager owns the actual receipt for a stamped decision.
                     if (resolution.timeline_decision != null) .metadata else .legacy_resolution
-                else if (timeline_merge or timeline_group)
+                else if (timeline_merge or timeline_group or timeline_review or timeline_activation)
                     .{ .control = opts.timeline_clock.?.lineage }
                 else
-                    .{ .rows = .{ .batch = &incoming_req, .clock = opts.timeline_clock } };
+                    .mutation(&incoming_req, opts.timeline_clock);
                 ordered_writes = (try timeline_receipt.prepareAt(S.ownerField(self, "core").*.store, identity, effect, .{
                     .root = S.ownerField(self, "root_incarnation").*,
                     .namespace = S.ownerField(self, "core").*.identity_namespace,
@@ -1550,7 +1632,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (row_producer == .scoped_source) return error.InvalidSourceAdmission;
                     // The isolated, stamped worker mutates only private units.
                     // Keep the physical owner check after legacy producer closure.
-                    break :ordinary if ((ordered_topology or timeline_group) and row_producer == .unlabelled) policy.Producer.ordinary else row_producer;
+                    break :ordinary if ((ordered_topology or timeline_group or timeline_review or timeline_cleanup) and row_producer == .unlabelled) policy.Producer.ordinary else row_producer;
                 };
                 if (opts.transaction_resolution != null and opts.transaction_resolution.?.legacy_terminal != null) {
                     const resolution = opts.transaction_resolution.?;
@@ -1564,6 +1646,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var dag_merge_copy: ?@import("../artifact_input_capture.zig").DagMergeCopy = null;
             const vector_proof = @import("timeline_vector_proof.zig");
             var timeline_producers = vector_proof.Prepared{ .alloc = S.ownerField(self, "alloc").* };
+            var timeline_graphs = @import("online_graph_artifacts.zig").Timeline{};
             var timeline_cursor: ?[]u8 = null;
             defer if (timeline_cursor) |value| S.ownerField(self, "alloc").*.free(value);
             var merge_page_value: ?[]u8 = null;
@@ -1578,14 +1661,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 return error.InvalidBatchRequest;
             if (timeline_merge) {
                 const core = S.ownerField(self, "core").*;
-                var read = try core.store.beginProbeTxn();
+                // Ordered DAG enrollment enumerates all producer domains.
+                // A point probe cannot prove that the set is complete.
+                var read = try core.store.beginReadTxn();
                 defer read.abort();
-                timeline_cursor = try @import("merge_contract.zig").TimelineCopy.advancePageAlloc(S.ownerField(self, "alloc").*, &read, core.byteRange(), core.identity_namespace, incoming_req);
+                var copy = (try @import("merge_contract.zig").TimelineCopy.load(S.ownerField(self, "alloc").*, &read)) orelse return error.MergeCopyFenced;
+                defer copy.deinit(S.ownerField(self, "alloc").*);
+                timeline_cursor = try copy.advancePageAlloc(S.ownerField(self, "alloc").*, core.byteRange(), core.identity_namespace, incoming_req);
+                if (try copy.remoteDag(S.ownerField(self, "alloc").*, &read, core.identity_namespace)) |proof| {
+                    if (opts.ordered_apply_receipt == null or opts.transaction_resolution != null) return error.InvalidMergePage;
+                    dag_merge_copy = .{ .timeline = proof };
+                }
                 if (incoming_req.timeline_merge_vectors.len != 0) {
-                    var copy = (try @import("merge_contract.zig").TimelineCopy.load(S.ownerField(self, "alloc").*, &read)) orelse return error.MergeCopyFenced;
-                    defer copy.deinit(S.ownerField(self, "alloc").*);
                     const namespace = @import("online_source_contract.zig").namespaceBytes(core.identity_namespace);
                     try timeline_producers.init(preparation.effects_arena.allocator(), core.index_manager, &read, namespace, copy, opts.ordered_apply_receipt.?.index);
+                    timeline_graphs = try @import("online_graph_artifacts.zig").Timeline.capture(preparation.effects_arena.allocator(), &read, namespace);
                 }
             } else if (req.merge_replication) |replication| if (req.merge_checkpoint == null) {
                 const raw = try merge_state_mod.loadRawAlloc(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store);
@@ -1664,11 +1754,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     if (!enrollment.authority().eql(next.receiver_namespace)) {
                                         if (opts.ordered_apply_receipt == null or opts.transaction_resolution != null)
                                             return error.InvalidMergePage;
-                                        dag_merge_copy = .{
+                                        dag_merge_copy = .{ .page = .{
                                             .source = next.source,
                                             .receiver = next.receiver_namespace,
                                             .transition_id = next.transition_id,
-                                        };
+                                        } };
                                     }
                                 }
                                 merge_page_value = try pages.encode(S.ownerField(self, "alloc").*, next);
@@ -1878,7 +1968,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 effective_req.graph_writes.len != 0 or effective_req.graph_deletes.len != 0))
             {
                 const topology_read = try batchProbe(&batch_probe, self);
-                try @import("relational/integrity/topology.zig").requireWriteUnfenced(topology_read);
+                const topology = @import("relational/integrity/topology.zig");
+                topology.requireWriteUnfenced(topology_read) catch |err| {
+                    // A replicated topology fence is part of the ordered prefix.
+                    // Its refusal must advance the same receipt on every voter.
+                    // Local writer contention cannot establish that outcome.
+                    if (err == error.IntegrityTopologyBusy and opts.timeline_clock != null and
+                        opts.ordered_apply_receipt != null and !timeline_merge and
+                        try topology.current(topology_read) != null) return error.TimelineTopologyBusy;
+                    return err;
+                };
             }
 
             // A pending coalescer flush may itself run a complete nested batch and
@@ -2086,6 +2185,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try stage.deleteDocument(&index_writer, key);
             };
             var write_buffers = MutationWriteBuffers{
+                .preparation_alloc = preparation_alloc,
                 .alloc = S.ownerField(self, "alloc").*,
                 .use_preprepared_rows = use_preprepared_rows,
             };
@@ -2405,7 +2505,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_mapper_ns, mapper_extract_start_ns);
                 const graph_field_extract_start_ns = monotonicTimeNs();
-                if (!use_preprepared_rows) {
+                // The sealed image includes the exact graph postimage. A
+                // fresh extraction could recreate a removed edge or replace
+                // its weight, timestamp, source priority or generation.
+                if (!timeline_merge and !use_preprepared_rows) {
                     if (prepared_relational) |*prepared|
                         try augmentExtractedWriteWithGraphFieldEdgesParsed(self, S.ownerField(self, "alloc").*, write.key, prepared.parsedValue(), &extracted[i])
                     else if (if (prepared_document) |prepared| prepared.roots[i] else null) |root|
@@ -2439,6 +2542,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (!std.mem.eql(u8, source.key, write.key) or !std.mem.eql(u8, source.value, write.value))
                         return error.InvalidMergePage;
                     for (source.vectors) |sidecar| {
+                        if (sidecar.isGraph()) {
+                            const record = try timeline_graphs.importArtifact(group_alloc, sidecar.key, sidecar.value);
+                            try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = record.key, .value = record.value.? });
+                            continue;
+                        }
                         if (vector_proof.Frame.tagged(sidecar.value)) {
                             const exact = try timeline_producers.add(group_alloc, source, sidecar);
                             try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = sidecar.key, .value = exact });
@@ -2486,7 +2594,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     effects.graph_writes.clearRetainingCapacity();
                     try write_buffers.graph_artifact_clears.appendSlice(S.ownerField(self, "alloc").*, effects.graph_clears.items);
                     effects.graph_clears.clearRetainingCapacity();
-                } else {
+                } else if (!timeline_merge) {
                     for (extracted[i].graph_writes) |graph_write| {
                         const generation = (S.ownerField(self, "core").*.index_manager.graphIndex(graph_write.index_name) orelse return error.IndexNotFound).config.coverage_generation;
                         const graph_entry = S.ownerField(self, "core").*.index_manager.graphIndex(graph_write.index_name) orelse return error.IndexNotFound;
@@ -4007,14 +4115,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var durable_replication_replay_outbox_key: ?[]const u8 = null;
             if (!opts.bypass_replication_write_gate and (opts.transaction_resolution == null or scoped_replication)) {
                 if (S.ownerField(self, "local_execution").*.replication_async_batch_mirror) |mirror| if (scoped_replication or replicationMirrorRequiresDurableOutbox(mirror)) {
-                    const payload = preencoded_replication_batch_payload orelse return error.ReplicationPublisherUnavailable;
                     const from_lsn = mirror.publisher.nextLsn();
-                    const pending = try mirror.pending(S.ownerField(self, "alloc").*, from_lsn, payload);
+                    const pending = try write_buffers.stageBatchEnvelope(mirror, from_lsn, &preencoded_replication_batch_payload);
                     const outbox = pending.value;
-                    write_buffers.owned_store_values.append(S.ownerField(self, "alloc").*, outbox) catch |err| {
-                        S.ownerField(self, "alloc").*.free(outbox);
-                        return err;
-                    };
                     const outbox_key = try durableReplicationOutboxKeyAlloc(
                         S.ownerField(self, "alloc").*,
                         if (scoped_replication) .restore_batch else .batch,
@@ -4032,12 +4135,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 };
                 if (append_derived_replay and !scoped_replication) if (S.ownerField(self, "local_execution").*.replication_async_effect_mirror) |mirror| if (replicationMirrorRequiresDurableOutbox(mirror)) {
                     const from_lsn = mirror.publisher.nextLsn();
-                    const pending = try mirror.pending(S.ownerField(self, "alloc").*, from_lsn, replay_payload);
+                    const pending = try write_buffers.stageReplayEnvelope(mirror, from_lsn, replay_payload);
                     const outbox = pending.value;
-                    write_buffers.owned_store_values.append(S.ownerField(self, "alloc").*, outbox) catch |err| {
-                        S.ownerField(self, "alloc").*.free(outbox);
-                        return err;
-                    };
                     const outbox_key = try durableReplicationOutboxKeyAlloc(
                         S.ownerField(self, "alloc").*,
                         .replay,
@@ -4151,12 +4250,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var split_history_origin: [history.SplitOrigin.encoded_size]u8 = undefined;
             var split_sequence_buf: [8]u8 = undefined;
             var split_marker_buf: [4 * @sizeOf(u64) + 1]u8 = undefined;
+            var split_dag: ?[]u8 = null;
+            defer if (split_dag) |bytes| S.ownerField(self, "alloc").*.free(bytes);
             var persisted_range: ?types.ByteRange = null;
             var persisted_range_start_owned: ?[]u8 = null;
             defer if (persisted_range_start_owned) |value| S.ownerField(self, "alloc").*.free(value);
             var persisted_range_end_owned: ?[]u8 = null;
             defer if (persisted_range_end_owned) |value| S.ownerField(self, "alloc").*.free(value);
             if (req.split_replication) |replication| {
+                if (replication.operation == .dag_checkpoint) {
+                    if (opts.ordered_apply_receipt == null) return error.InvalidBatchRequest;
+                    try replication.validateDagCheckpoint(req.split_checkpoint);
+                    const a = S.ownerField(self, "alloc").*;
+                    split_dag = try std.json.Stringify.valueAlloc(a, replication, .{ .emit_strings_as_arrays = true });
+                    if (split_dag.?.len > types.SplitReplicationContext.max_dag_bytes) return error.GraphConstraintCapacity;
+                    try write_buffers.store_writes.append(a, .{ .key = range_state_mod.split_dag_key, .value = split_dag.? });
+                }
                 if (replication.operation == .delta) {
                     try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{
                         .key = range_state_mod.split_delta_final_seq_key,
@@ -4216,13 +4325,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 });
                 try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{
                     .key = range_state_mod.split_bootstrap_marker_key,
-                    .value = range_state_mod.encodeSplitBootstrapMarker(.{
+                    .value = range_state_mod.encodeSplitBootstrapRecord(.{
                         .transition_id = checkpoint.transition_id,
                         .attempt_epoch = checkpoint.attempt_epoch,
                         .source_group_id = checkpoint.source_group_id,
                         .destination_group_id = checkpoint.destination_group_id,
                         .bootstrap_complete = checkpoint.kind == .destination_complete,
-                    }, &split_marker_buf),
+                    }, split_dag != null, &split_marker_buf),
                 });
             }
             if (req.merge_checkpoint) |checkpoint| {
@@ -4438,23 +4547,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var transaction_replication_replay_payload: ?[]const u8 = null;
             if (opts.transaction_resolution) |resolution| if (!opts.bypass_replication_write_gate and !scoped_replication) {
                 if (S.ownerField(self, "local_execution").*.replication_async_batch_mirror) |mirror| if (replicationMirrorSyncEnabled(mirror)) {
-                    const payload = preencoded_replication_batch_payload orelse return error.ReplicationPublisherUnavailable;
-                    // The outbox borrows the request-owned buffer through commit
-                    // and the hot-standby wait; keep its original budgeted owner intact.
-                    const key_array = transactions_mod.makeTransactionReplicationBatchOutboxKey(resolution.txn_id);
-                    const key = try S.ownerField(self, "alloc").*.dupe(u8, &key_array);
-                    try write_buffers.owned_store_keys.append(S.ownerField(self, "alloc").*, key);
-                    try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = key, .value = payload });
-                    transaction_replication_batch_payload = payload;
+                    const pending = try write_buffers.stageBatchEnvelope(mirror, mirror.publisher.nextLsn(), &preencoded_replication_batch_payload);
+                    const key = transactions_mod.makeTransactionReplicationBatchOutboxKey(resolution.txn_id);
+                    transaction_replication_batch_payload = try write_buffers.stageTransactionMirror(&key, pending);
                 };
                 if (append_derived_replay) if (S.ownerField(self, "local_execution").*.replication_async_effect_mirror) |mirror| if (replicationMirrorSyncEnabled(mirror)) {
-                    const payload = try S.ownerField(self, "alloc").*.dupe(u8, replay_payload);
-                    try write_buffers.owned_store_values.append(S.ownerField(self, "alloc").*, payload);
-                    const key_array = transactions_mod.makeTransactionReplicationReplayOutboxKey(resolution.txn_id);
-                    const key = try S.ownerField(self, "alloc").*.dupe(u8, &key_array);
-                    try write_buffers.owned_store_keys.append(S.ownerField(self, "alloc").*, key);
-                    try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = key, .value = payload });
-                    transaction_replication_replay_payload = payload;
+                    const pending = try write_buffers.stageReplayEnvelope(mirror, mirror.publisher.nextLsn(), replay_payload);
+                    const key = transactions_mod.makeTransactionReplicationReplayOutboxKey(resolution.txn_id);
+                    transaction_replication_replay_payload = try write_buffers.stageTransactionMirror(&key, pending);
                 };
             };
             // Mutable: the journal-suppression block below (after every
@@ -4598,6 +4698,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     sync_targets.target_identities,
                 );
             }
+            const first_inline_algebraic = inline_executor_has_workers and sequence == 1 and append_derived_replay and
+                effective_req.sync_level == .full_index and try mayPublishFirstAlgebraic(self, sync_targets.all_indexes);
             const replay_synchronous_prefix = append_derived_replay and !inline_executor_has_workers and
                 syncLevelRequiresDerivedVisibility(effective_req.sync_level) and try needsSynchronousReplay(
                 self,
@@ -5240,12 +5342,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     const index_ref: index_manager_mod.ManagedIndexRef = .{ .name = target_name, .kind = .algebraic };
                     // Inline staging contributes only this batch's facts but
                     // advances the durable checkpoint through the entire prefix.
-                    // Leave gaps and initial admission to ordered replay before
-                    // suppressing any hints or enlisting a commit participant.
-                    if (inline_executor_has_workers) {
-                        const prior = S.ownerField(self, "executor").*.appliedSequence(target_name) orelse continue;
-                        if (prior == 0 or prior != sequence -| 1) continue;
-                    }
+                    // Leave gaps and unproven initial admission to ordered
+                    // replay before suppressing hints or staging any facts.
+                    if (inline_executor_has_workers and
+                        (!workerPrecedes(self, target_name, sequence) or (sequence == 1 and !first_inline_algebraic))) continue;
                     const prepared = prepareInlineAlgebraicPublication(
                         S.ownerField(self, "alloc").*,
                         S.ownerField(self, "core").*.store,
@@ -5282,10 +5382,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // what's left in those lists at this point is already the
                 // REMAINING, non-inline-serviced set for those four kinds
                 // -- "fully serviced" is exactly "nothing of that kind is
-                // left". Algebraic's own block does NOT strip (its targets
-                // stay in `all_indexes` whether handled or not), so its
-                // remaining count needs the handled ones subtracted back
-                // out explicitly.
+                // left". Algebraic publications still borrow these names
+                // until installation, so count their pending targets here
+                // by subtracting those staged in this transaction.
                 sync_targets.served_inline = inline_text_publication_count != 0 or inline_graph_publication != null or
                     inline_sparse_publication != null or inline_dense_publication != null or inline_algebraic_publication_count != 0;
                 const suppress_full_text = inline_text_publication_count != 0 and
@@ -5867,6 +5966,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                 }
             }
+            // Algebraic participants borrow their names through install.
+            // Once every remaining target has installed its facts and cursor
+            // with the primary, the visibility barrier owes no suffix replay.
+            // A partial set still takes the ordered, prefix-checked path.
+            if (inline_algebraic_publication_count != 0 and
+                inline_algebraic_publication_count == sync_targets.all_indexes.len)
+            {
+                const filter_alloc = S.ownerField(self, "alloc").*;
+                for (sync_targets.all_indexes) |name| filter_alloc.free(@constCast(name));
+                filter_alloc.free(sync_targets.all_indexes);
+                sync_targets.all_indexes = &.{};
+            }
             snapshot_mutation.release();
             // The inline publications retain shared catalog guards until
             // cleanup. DDL may already own the lane and be waiting for them.
@@ -6246,7 +6357,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try plan.*.appendIndexFieldEmbeddingsFromParsedToExtractedWrite(a, row.key, root, &extracted);
             var check = AuthoredMergeRow{};
             for (row.vectors) |vector| {
-                if (@import("timeline_vector_proof.zig").Frame.tagged(vector.value)) continue;
+                if (vector.isGraph() or @import("timeline_vector_proof.zig").Frame.tagged(vector.value)) continue;
                 if (!try check.attach(a, a, manager, catalog, row.key, &extracted, vector)) continue;
                 // Only active authored outputs mint a local receipt.
                 if (require_receipts and (row.timestamp == null or row.timestamp.?.version == 0))
@@ -6652,6 +6763,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return if (page.byte_limited) pending.len else 0;
         }
 
+        // Transaction sidecars previously contained the raw batch JSON or
+        // change journal. Only those payloads may take the legacy path.
+        // The general AHO1/2 envelopes never belonged to transaction keys.
+        fn transactionPending(alloc: Allocator, raw: []const u8, kind: transactions_mod.ReplicationOutboxKind) !?DurableReplicationOutbox {
+            const trimmed = std.mem.trim(u8, raw, &std.ascii.whitespace);
+            if (trimmed.len > 0 and trimmed[0] == '{') {
+                if (!try std.json.validate(alloc, trimmed)) return error.InvalidHAOutbox;
+                return null;
+            }
+            if (kind == .replay and change_journal_mod.looksLikeBinaryRecord(raw)) {
+                var record = try change_journal_mod.decodeBinaryRecordBorrowed(alloc, raw);
+                defer record.deinit();
+                return null;
+            }
+            const pending = try decodeDurableReplicationOutbox(raw);
+            if (pending.authority == null) return error.InvalidHAOutbox;
+            return pending;
+        }
+
         pub fn flushTransactionReplicationOutbox(self: anytype, txn_id: transactions_mod.TxnId) !void {
             var outbox = try S.ownerField(self, "core").*.loadTransactionReplicationOutbox(S.ownerField(self, "alloc").*, txn_id);
             defer outbox.deinit(S.ownerField(self, "alloc").*);
@@ -6672,15 +6802,24 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var ctx = self.batchContext();
             if (outbox.batch_payload != null) try preflightReplicationMirrorSyncCommitContext(&ctx, ctx.replication_async_batch_mirror);
             if (outbox.replay_payload != null) try preflightReplicationMirrorSyncCommitContext(&ctx, ctx.replication_async_effect_mirror);
+            // Decode both before publishing either. Each bound recovery
+            // checks its original authority under the transition lock, then
+            // waits on a matching retained record or appends a missing one.
+            const batch = if (outbox.batch_payload) |raw| try transactionPending(ctx.alloc, raw, .batch) else null;
+            const replay = if (outbox.replay_payload) |raw| try transactionPending(ctx.alloc, raw, .replay) else null;
 
             if (outbox.batch_payload) |payload| {
-                try self.mirrorReplicationEncodedBatchMutationCommit(payload);
+                if (batch) |pending| {
+                    try recoverDurableReplicationOutboxContext(&ctx, ctx.replication_async_batch_mirror.?, pending, .batch);
+                } else try self.mirrorReplicationEncodedBatchMutationCommit(payload);
                 try lockApplyForOutboxRetirement(self);
                 defer S.ownerField(self, "core").*.unlockApply();
                 try S.ownerField(self, "core").*.clearTransactionReplicationOutbox(txn_id, .batch);
             }
             if (outbox.replay_payload) |payload| {
-                try self.mirrorReplicationReplayPayloadCommit(payload);
+                if (replay) |pending| {
+                    try recoverDurableReplicationOutboxContext(&ctx, ctx.replication_async_effect_mirror.?, pending, .replay);
+                } else try self.mirrorReplicationReplayPayloadCommit(payload);
                 try lockApplyForOutboxRetirement(self);
                 defer S.ownerField(self, "core").*.unlockApply();
                 try S.ownerField(self, "core").*.clearTransactionReplicationOutbox(txn_id, .replay);
@@ -7067,7 +7206,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             source_purpose: ?[32]u8,
             completion_owner: ?@import("../transaction_completion.zig").RoutedOwner,
         ) !void {
-            return resolveTransactionIntentsInternalScoped(self, txn_id, status, commit_version, sync_level, visibility_cancellation, ordered_receipt, resolved_participant, source_purpose, completion_owner, null);
+            return resolveTransactionIntentsInternalScoped(self, txn_id, status, commit_version, sync_level, visibility_cancellation, ordered_receipt, resolved_participant, source_purpose, completion_owner, null, null);
         }
 
         pub fn resolveTransactionIntentsInternalScoped(
@@ -7082,24 +7221,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             source_purpose: ?[32]u8,
             completion_owner: ?@import("../transaction_completion.zig").RoutedOwner,
             source_scope: ?@import("../source_scope.zig").Reference,
+            decision: ?transactions_mod.TimelineDecision,
         ) !void {
             var preparation: RequestPreparationContext = undefined;
             preparation.init(self);
             defer preparation.deinit();
-            resolveTransactionIntentsPreparedScoped(
-                self,
-                txn_id,
-                status,
-                commit_version,
-                sync_level,
-                visibility_cancellation,
-                ordered_receipt,
-                resolved_participant,
-                source_purpose,
-                completion_owner,
-                &preparation.guard,
-                source_scope,
-            ) catch |err| return preparation.mapError(err);
+            resolveTransactionIntentsPreparedScopedWithLegacy(self, decision, txn_id, status, commit_version, sync_level, visibility_cancellation, ordered_receipt, resolved_participant, source_purpose, completion_owner, &preparation.guard, source_scope, null, null, null, null, &.{}, null) catch |err| return preparation.mapError(err);
         }
 
         pub fn resolveExternalTransactionIntents(
@@ -7486,6 +7613,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     return error.InvalidBatchRequest;
                 }
                 const marker = try S.ownerField(self, "core").*.loadSplitBootstrapMarker(S.ownerField(self, "alloc").*);
+                try replication.validateDagCheckpoint(req.split_checkpoint);
                 if ((replication.operation == .bootstrap_vectors) != (replication.vectors.len != 0))
                     return error.InvalidBatchRequest;
                 switch (replication.operation) {
@@ -7516,7 +7644,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             return error.SplitReplicationSequenceGap;
                         }
                     },
-                    .checkpoint => {
+                    .checkpoint, .dag_checkpoint => {
                         const checkpoint = req.split_checkpoint orelse return error.MissingSplitReplicationCheckpoint;
                         if (checkpoint.kind == .source_ack or
                             checkpoint.transition_id != replication.transition_id or

@@ -224,6 +224,21 @@ pub const MergeCut = struct {
             (self.ordinary_completion_drained orelse true);
     }
 
+    pub fn drainPending(a: A, txn: anytype, namespace: frame.Namespace) !bool {
+        const state = (try History.load(txn)) orelse return false;
+        if (!std.meta.eql(namespace, state.namespace)) return error.HistoryResynchronizationRequired;
+        return state.active() or state.reserved_bytes != 0 or state.floor() < state.latest or
+            try History.hasUnreleasedOrdinaryCompletions(a, txn);
+    }
+
+    pub fn requireDrain(txn: anytype, namespace: frame.Namespace, transition: u64, receiver: u64, generation: u64) !void {
+        const cut = try MergeCut.load(txn, transition) orelse return error.HistoryResynchronizationRequired;
+        const state = try History.load(txn) orelse return error.HistoryResynchronizationRequired;
+        if (!std.meta.eql(cut.namespace, namespace) or !std.meta.eql(state.namespace, namespace) or
+            cut.receiver_group != receiver or cut.root_generation != generation or state.latest != cut.latest or
+            !try admissionFenced(txn)) return error.HistoryResynchronizationRequired;
+    }
+
     pub fn admissionFenced(txn: anytype) !bool {
         return (try optional(txn, admission_fence_key)) != null;
     }

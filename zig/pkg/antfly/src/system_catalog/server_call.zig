@@ -318,7 +318,29 @@ pub const Call = union(enum) {
     native_raft_return_cutover: @import("../metadata/native_return_cutover.zig").Command,
     reserve_quepaxa_successor: @import("../metadata/quepaxa_successor_plan.zig").Plan,
     quepaxa_replacement_candidate: u64,
-    quepaxa_successor_plan: struct { group: u64, predecessor_epoch: u64 },
+    quepaxa_successor_plan: struct {
+        group: u64,
+        predecessor_epoch: u64,
+        check_native_return_decoder: bool = false,
+        required_native_return: ?[32]u8 = null,
+
+        // Ordinary reads must remain legible to strict older voters. Only
+        // the explicit probe changes the body covered by the admin grant.
+        pub fn jsonStringify(self: @This(), writer: anytype) !void {
+            if (self.required_native_return) |digest| return writer.write(.{
+                .group = self.group,
+                .predecessor_epoch = self.predecessor_epoch,
+                .check_native_return_decoder = self.check_native_return_decoder,
+                .required_native_return = digest,
+            });
+            if (self.check_native_return_decoder) return writer.write(.{
+                .group = self.group,
+                .predecessor_epoch = self.predecessor_epoch,
+                .check_native_return_decoder = true,
+            });
+            return writer.write(.{ .group = self.group, .predecessor_epoch = self.predecessor_epoch });
+        }
+    },
     record_quepaxa_successor_readiness: @import("../metadata/quepaxa_successor_plan.zig").Readiness,
     quepaxa_successor_ready_cut: struct { group: u64, predecessor_epoch: u64, active: bool = false, check_activation_decoder: bool = false },
     activate_quepaxa_successor: @import("../metadata/quepaxa_successor_plan.zig").ReadyCut,
@@ -606,6 +628,31 @@ pub const Call = union(enum) {
         return operation_policy.authorityFor(self) == .schema_validation;
     }
 };
+
+test "QuePaxa proof decoder advertisement preserves the ordinary read and binds native return preflight to the admin grant" {
+    const a = std.testing.allocator;
+    const old = "{\"quepaxa_successor_plan\":{\"group\":13,\"predecessor_epoch\":2}}";
+    const parsed = try std.json.parseFromSlice(Call, a, old, .{});
+    defer parsed.deinit();
+    var call = parsed.value;
+    try std.testing.expect(!call.quepaxa_successor_plan.check_native_return_decoder);
+    const ordinary = try std.json.Stringify.valueAlloc(a, call, .{});
+    defer a.free(ordinary);
+    try std.testing.expectEqualStrings(old, ordinary);
+    try std.testing.expect(call.readFailure(error.TableTopologyProtocolUpgradeRequired, false) == .ordinary);
+    call.quepaxa_successor_plan.check_native_return_decoder = true;
+    try std.testing.expect(!call.isMutation() and call.requiresAdministrativeGrant());
+    try std.testing.expect(call.readFailure(error.TableTopologyProtocolUpgradeRequired, false) == .propagate);
+    try std.testing.expect(call.readFailure(error.ConflictingSuccessorPlan, false) == .propagate);
+    try std.testing.expect(call.readFailure(error.SuccessorPlanNotApplied, false) == .propagate);
+    call.quepaxa_successor_plan.required_native_return = @splat(23);
+    const body = try std.json.Stringify.valueAlloc(a, call, .{});
+    defer a.free(body);
+    const restored = try std.json.parseFromSlice(Call, a, body, .{});
+    defer restored.deinit();
+    try std.testing.expect(restored.value.quepaxa_successor_plan.check_native_return_decoder);
+    try std.testing.expectEqualDeep(call.quepaxa_successor_plan.required_native_return, restored.value.quepaxa_successor_plan.required_native_return);
+}
 
 test "system catalog schema validation administrative observations use the read transport without weakening authority" {
     // Only the tag is examined: request validation/authorization remains in

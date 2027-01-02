@@ -1971,7 +1971,14 @@ fn acquirePublishedGenerationReadWithRuntimeAndIo(
     return read_lease;
 }
 
-pub fn syncTreePortable(alloc: Allocator, io: std.Io, root: []const u8, mode: enum { files_and_directories, directories }) !void {
+const TreeSyncMode = enum { files_and_directories, directories };
+
+pub fn syncTreePortable(alloc: Allocator, io: std.Io, root: []const u8, mode: TreeSyncMode) !void {
+    return syncTreePortableWithCancellation(alloc, io, root, mode, .none);
+}
+
+pub fn syncTreePortableWithCancellation(alloc: Allocator, io: std.Io, root: []const u8, mode: TreeSyncMode, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+    try cancellation.check();
     if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
 
     var dir = if (std.fs.path.isAbsolute(root))
@@ -1982,11 +1989,12 @@ pub fn syncTreePortable(alloc: Allocator, io: std.Io, root: []const u8, mode: en
 
     var iterator = dir.iterate();
     while (try iterator.next(io)) |entry| {
+        try cancellation.check();
         if (mode == .directories and entry.kind != .directory) continue;
         const child = try std.fs.path.join(alloc, &.{ root, entry.name });
         defer alloc.free(child);
         switch (entry.kind) {
-            .directory => try syncTreePortable(alloc, io, child, mode),
+            .directory => try syncTreePortableWithCancellation(alloc, io, child, mode, cancellation),
             .file => {
                 const file = if (std.fs.path.isAbsolute(child))
                     try std.Io.Dir.openFileAbsolute(io, child, .{})
@@ -1998,6 +2006,7 @@ pub fn syncTreePortable(alloc: Allocator, io: std.Io, root: []const u8, mode: en
             else => {},
         }
     }
+    try cancellation.check();
     try fs_paths.syncDirPortable(io, root);
 }
 

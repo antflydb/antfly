@@ -39,9 +39,10 @@ pub const Admission = struct {
     /// Require stable ownership, no topology/restore fence, compatible
     /// membership and active format. The normal write gate still applies.
     maintenance_allowed: bool,
-    // Captured under the mounted peer snapshot. submitAtPrefix checks
-    // this exact predecessor again under the peer's mutation lock.
+    // The mounted peer rechecks the exact predecessor under its
+    // mutation lock before admitting a slot-bound close.
     mounted: ?Proof.QuePaxaCut = null,
+    local_statement: ?Proof.LocalStatement = null,
 
     /// Called with the current-term proof from statementBarrierLocked.
     /// The committed prefix may be ahead of application. The log tail is
@@ -65,7 +66,7 @@ pub const Admission = struct {
         const cut = current.quepaxa orelse return error.InvalidTimelinePosition;
         if (current.native != null or current.local_mount != null or current.local_catalog != null or
             current.term != 0 or current.incarnation != 0 or current.applied_index == 0 or
-            cut.configuration == 0 or cut.mount_generation == 0 or std.mem.allEqual(u8, &cut.prefix, 0))
+            cut.positionEpoch(current.applied_index) == null or cut.mount_generation == 0 or std.mem.allEqual(u8, &cut.prefix, 0))
             return error.InvalidTimelinePosition;
         return .{
             .group_id = group,
@@ -79,6 +80,7 @@ pub const Admission = struct {
             .activation = active,
             .maintenance_allowed = true,
             .mounted = cut,
+            .local_statement = current.local_statement,
         };
     }
 };
@@ -93,7 +95,31 @@ pub fn admitsProposal(
     progress: visibility.Progress,
     now: Admission,
 ) !bool {
-    if (progress.seal != null) return false;
+    return admitsAtCut(fence, before, binding, progress, now, false);
+}
+
+pub fn admitsOwnerControl(
+    fence: *const Fence,
+    before: Proof,
+    binding: visibility.Binding,
+    progress: visibility.Progress,
+    now: Admission,
+    command: @import("ordered_control.zig").Command,
+) !bool {
+    return admitsAtCut(fence, before, binding, progress, now, command == .history and command.history.permitsMergeDrain());
+}
+
+fn admitsAtCut(
+    fence: *const Fence,
+    before: Proof,
+    binding: visibility.Binding,
+    progress: visibility.Progress,
+    now: Admission,
+    history_drain: bool,
+) !bool {
+    if (progress.seal) |seal| {
+        if (!history_drain or seal.drain == null) return false;
+    }
     const timeline = fence.statement_timeline orelse return false;
     try fence.validate();
     if (fence.route.execution != .replicated) return false;
@@ -106,7 +132,8 @@ pub fn admitsProposal(
             before.applied_index != now.completed or cut.mount_generation == 0 or cut.configuration == 0 or
             !std.meta.eql(cut, before.quepaxa orelse return false) or
             !std.meta.eql(cut.incarnation, fence.metadata_incarnation orelse return false)) return false;
-        if (progress.position.index != now.completed or progress.position.term != cut.configuration) return error.InvalidTimelinePosition;
+        if (!std.meta.eql(before.local_statement, now.local_statement)) return false;
+        if (!before.matchesStatement(progress.position)) return error.InvalidTimelinePosition;
     } else {
         if (before.quepaxa != null or before.incarnation == 0 or before.term == 0 or before.local_mount == null) return false;
         try before.requireMount(now.mount);
@@ -159,16 +186,33 @@ pub const Stamp = struct {
     /// header is internal to a capability-gated Raft entry. It is never an
     /// optional extension of an ordinary public batch.
     pub fn encode(fence: *const Fence, payload: Payload) !Bytes {
-        const timeline = try requireRange(fence);
+        return encodeBound(try Route.capture(fence), payload);
+    }
+
+    /// Copy the logical identity once when a mounted route will outlive its
+    /// descriptor lease. The ordinary encoder and the replay reader share
+    /// the same canonical header. There are no borrowed catalog fields.
+    pub const Route = struct {
+        header: [88]u8,
+
+        pub fn capture(fence: *const Fence) !Route {
+            const timeline = try requireRange(fence);
+            var b: [88]u8 = @splat(0);
+            @memcpy(b[0..4], magic);
+            const ns = fence.route.identity_namespace;
+            @memcpy(b[8..24], &timeline.lineage);
+            const keys = [_]u64{ timeline.activation_epoch, fence.metadata_group_id, fence.table_id, fence.topology_epoch, fence.route.group_id, fence.route.range_id, ns.shard_id, ns.range_id };
+            for (keys, 0..) |key, n| std.mem.writeInt(u64, b[24 + n * 8 ..][0..8], key, .big);
+            return .{ .header = b };
+        }
+    };
+
+    fn encodeBound(route: Route, payload: Payload) !Bytes {
         var b: Bytes = @splat(0);
-        @memcpy(b[0..4], magic);
-        const ns = fence.route.identity_namespace;
-        @memcpy(b[8..24], &timeline.lineage);
-        const keys = [_]u64{ timeline.activation_epoch, fence.metadata_group_id, fence.table_id, fence.topology_epoch, fence.route.group_id, fence.route.range_id, ns.shard_id, ns.range_id };
-        for (keys, 0..) |key, n| std.mem.writeInt(u64, b[24 + n * 8 ..][0..8], key, .big);
+        @memcpy(b[0..route.header.len], &route.header);
         switch (payload) {
             .rows => |clock| {
-                if (!std.meta.eql(clock.lineage, timeline.lineage)) return error.IncompatibleTimeline;
+                if (!std.meta.eql(clock.lineage, route.header[8..24].*)) return error.IncompatibleTimeline;
                 if (clock.physical == 0 or @backingInt(clock.dependency) >= std.math.maxInt(u128) - 1) return error.InvalidInstant;
                 b[4] = 1;
                 std.mem.writeInt(u64, b[88..96], clock.physical, .big);
@@ -246,6 +290,10 @@ pub const Stamp = struct {
     /// Use the replicated route for this position, never an HTTP header
     /// or the most recent routing cache after a split.
     pub fn decode(bytes: []const u8, expected: *const Fence) !Payload {
+        return decodeBound(bytes, try Route.capture(expected));
+    }
+
+    pub fn decodeBound(bytes: []const u8, expected: Route) !Payload {
         if (bytes.len != @sizeOf(Bytes) or !std.mem.eql(u8, bytes[0..4], magic) or
             std.mem.readInt(u64, bytes[120..128], .big) != std.hash.XxHash64.hash(0, bytes[0..120]))
             return error.InvalidTimelineRecord;
@@ -264,7 +312,7 @@ pub const Stamp = struct {
         };
         // Re-encoding checks all reserved fields, the complete route and
         // the logical epoch even when the table name has been reused.
-        if (!std.mem.eql(u8, bytes, &try encode(expected, payload))) return error.IncompatibleTimeline;
+        if (!std.mem.eql(u8, bytes, &try encodeBound(expected, payload))) return error.IncompatibleTimeline;
         return payload;
     }
 };
@@ -810,8 +858,26 @@ pub const CloseSchedule = struct {
         catalog_until: u64,
         started_ns: u64,
         attempt: u8 = 0,
+        allowance_ns: u64 = operation_ns,
         ready_ns: u64 = 0,
         fallback: ?Target = null,
+
+        // A mounted close obtains an authoritative route and a fresh
+        // quorum before it can propose and apply the exact prefix. Bound
+        // the entire visit, including the token probe and any busy retry.
+        // A slow range must still yield to its siblings well before the
+        // foreground admission clock expires.
+        pub fn start(table: []const u8, table_id: u64, group: u64, mounted: bool, catalog_now: u64, now: u64) Visit {
+            const allowance: u64 = if (mounted) std.time.ns_per_s else operation_ns;
+            return .{
+                .table = table,
+                .table_id = table_id,
+                .group = group,
+                .catalog_until = catalog_now +| allowance,
+                .started_ns = now,
+                .allowance_ns = allowance,
+            };
+        }
 
         pub fn orderedTarget(v: Visit, initial: Target, raised_goal: ?Target) Target {
             var next = raised_goal orelse initial;
@@ -835,7 +901,7 @@ pub const CloseSchedule = struct {
         }
 
         pub fn deadline(v: Visit) u64 {
-            return v.started_ns +| operation_ns;
+            return v.started_ns +| v.allowance_ns;
         }
     };
 
@@ -1234,6 +1300,23 @@ pub fn checkControlWake() !void {
 }
 
 pub fn checkCloseSchedule() !void {
+    // Keep the catalog and runtime clocks independent, and never refresh
+    // either deadline when a mounted vote yields to an unvisited sibling.
+    const Visit = CloseSchedule.Visit;
+    for ([_]bool{ false, true }) |mounted| {
+        const allowance: u64 = if (mounted) std.time.ns_per_s else 250 * std.time.ns_per_ms;
+        const first = Visit.start("docs", 7, 16, mounted, 400, 90);
+        try std.testing.expectEqual(400 + allowance, first.catalog_until);
+        try std.testing.expectEqual(90 + allowance, first.deadline());
+        var queue: CloseSchedule.Retries = .{};
+        queue.behindSiblings(first, .{ .physical_ns = 1, .decision = Time.tick(1) }, 200);
+        const retry = queue.pop();
+        try std.testing.expectEqual(first.catalog_until, retry.catalog_until);
+        try std.testing.expectEqual(first.deadline(), retry.deadline());
+        const last = Visit.start("docs", 7, 16, mounted, std.math.maxInt(u64) - 1, std.math.maxInt(u64) - 2);
+        try std.testing.expectEqual(std.math.maxInt(u64), last.catalog_until);
+        try std.testing.expectEqual(std.math.maxInt(u64), last.deadline());
+    }
     const tick = CloseSchedule.quantum;
     // Two slices cover sixteen ranges without paying two full quanta.
     // A notification arriving mid-sweep is reserved for the next pass.
@@ -2503,6 +2586,29 @@ pub fn checkAdmission() !void { // idle close requires a stable activated leader
     try std.testing.expectEqual(decision, (try eligibleThrough(&fence, voter, binding, progress, mounted, target)).?);
     try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, mounted, target) == null);
     try std.testing.expect(try admitsProposal(&fence, voter, binding, progress, mounted));
+    // A fresh mount serves its certified parent seal under the new
+    // configuration until the first successor command commits.
+    var inherited = voter;
+    inherited.quepaxa.?.parent_seal = voter.applied_index;
+    const successor_mount = try Admission.atPrefix(2, timeline, inherited);
+    var sealed = progress;
+    sealed.position.term -= 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, admitsProposal(&fence, inherited, binding, sealed, successor_mount));
+    try std.testing.expect(!try admitsProposal(&fence, inherited, binding, sealed, mounted));
+    try std.testing.expectError(error.InvalidTimelinePosition, admitsProposal(&fence, voter, binding, sealed, mounted));
+    try std.testing.expectError(error.InvalidTimelinePosition, admitsProposal(&fence, inherited, binding, progress, successor_mount));
+    // A seal itself carries no statement. Only this local proof may
+    // admit the previous statement as the predecessor at the seal.
+    sealed.position.index -= 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, admitsProposal(&fence, inherited, binding, sealed, successor_mount));
+    inherited.local_statement = .{ .term = sealed.position.term, .index = sealed.position.index, .through = inherited.applied_index };
+    const across_seal = try Admission.atPrefix(2, timeline, inherited);
+    try std.testing.expect(try admitsProposal(&fence, inherited, binding, sealed, across_seal));
+    try std.testing.expect(!try admitsProposal(&fence, inherited, binding, sealed, successor_mount));
+    sealed.position.index -= 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, admitsProposal(&fence, inherited, binding, sealed, across_seal));
+    inherited.applied_index += 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, Admission.atPrefix(2, timeline, inherited));
     try std.testing.expect(!try admitsProposal(&fence, proof, binding, progress, mounted));
     try std.testing.expect(!try admitsProposal(&fence, voter, binding, progress, now));
     for (0..5) |i| {

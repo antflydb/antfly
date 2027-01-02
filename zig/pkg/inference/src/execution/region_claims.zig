@@ -17,6 +17,7 @@
 //! Frame's preallocated array; cold preparation owns temporary metadata only.
 //! No numerical work or memory credit can be created by this owner.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const region = @import("region_route.zig");
 
 pub const Set = struct {
@@ -124,7 +125,7 @@ const Fixture = struct {
 
 test "region payload claims move exactly once without driver work or under-lock allocator cleanup" {
     try Fixture.check(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
     var storage: [1]?region.PayloadClaim = @splat(null);
     var other: [1]?region.PayloadClaim = @splat(null);
     var fixture = Fixture{};

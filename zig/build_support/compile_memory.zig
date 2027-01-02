@@ -65,11 +65,15 @@ pub const StrippedRemote = enum {
         .{ .name = "antfly-runtime-local_query", .darwin_debug = 174 * MB, .linux_debug = 187 * MB, .darwin_fast = 145 * MB },
         .{ .name = "antfly-runtime-enrichment_compute", .darwin_debug = 1_322_975_232, .linux_debug = 2 * GB, .darwin_fast = 1_461_878_784, .linux_fast = 707 * MB },
         .{ .name = "antfly-storage-ordinals", .darwin_debug = 140 * MB, .linux_debug = 160 * MB, .darwin_fast = 121 * MB, .linux_fast = 137 * MB },
+        .{ .name = "antfly-unicode-slug-tables", .darwin_debug = 117 * MB, .darwin_fast = 115 * MB },
+        .{ .name = "antfly-runtime-tables", .darwin_debug = 231 * MB, .darwin_fast = 242 * MB },
         .{ .name = "antfly-pdf-font-assets", .darwin_debug = 170 * MB, .linux_debug = 182 * MB, .darwin_fast = 146 * MB, .linux_fast = 157 * MB },
         .{ .name = "antfly-build-info", .darwin_debug = 98 * MB, .linux_debug = 94 * MB, .darwin_fast = 103 * MB, .linux_fast = 123 * MB },
         .{ .name = "antfly-debug-entry", .darwin_debug = 442 * MB },
         .{ .name = "antfly-server-entry", .darwin_fast = 471 * MB },
-        .{ .name = "antfly-native-executable-runtime", .darwin_debug = 169 * MB, .darwin_fast = 168 * MB },
+        // Both Darwin profiles compile the same fast ubsan_rt root with
+        // bundled compiler-rt. A cold ARM64 build peaked at 228,212,736 B.
+        .{ .name = "antfly-native-executable-runtime", .darwin_debug = 228_212_736, .darwin_fast = 228_212_736 },
         .{ .name = "antfly", .linux_debug = 4 * GB, .darwin_fast = 1_871_790_080 },
     };
 

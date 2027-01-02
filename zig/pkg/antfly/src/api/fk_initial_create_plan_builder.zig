@@ -371,7 +371,9 @@ pub fn buildWithPartitionAndScratch(
         .historical_reference_coverage = try publication.schemaHasUnvalidatedForeignKeys(alloc, child.schema_json),
         .id = id,
         .catalog_coverage = .checks_v1,
-        .expected_incarnation = context.expectedMetadataIncarnation() orelse if (partition_by != null or partition_of != null) prepared.metadata_incarnation else null,
+        // A generated name was reserved against this catalog's namespace.
+        // Bind the handoff even when the gateway had no incoming fence.
+        .expected_incarnation = context.expectedMetadataIncarnation() orelse if (partition_by != null or partition_of != null or prepared.constraint_name_admission != null) prepared.metadata_incarnation else null,
         .retirement_scope = retirementScopeForDeployment(server.cfg.deployment_mode),
         .column_sequences = column_sequences,
         .creation_copy = creation_copy,
@@ -391,6 +393,7 @@ pub fn buildWithPartitionAndScratch(
         .namespace_id = namespace_id,
     };
     var named_plan = plan;
+    named_plan.track_native_lifetime = plan.needsNativeLifetime();
     named_plan.constraint_name_admission = prepared.constraint_name_admission;
     try named_plan.validate(scratch);
     return named_plan;

@@ -881,122 +881,6 @@ fn temporaryMetalResidentValue(cb: *const ComputeBackend, tensor: CT) !Temporary
     return .{ .value = tensor };
 }
 
-const ResidentInputCacheEntry = struct {
-    remaining_consumers: u32 = 0,
-    value: ?CT = null,
-    owned: bool = false,
-    bytes: u64 = 0,
-};
-
-const ResidentInputCache = struct {
-    entries: std.AutoHashMapUnmanaged(NodeId, ResidentInputCacheEntry) = .empty,
-    live_bytes: u64 = 0,
-    peak_bytes: u64 = 0,
-
-    fn init(self: *ResidentInputCache, allocator: std.mem.Allocator, graph: *const Graph, node_ids: []const NodeId) !void {
-        var counts = std.AutoHashMapUnmanaged(NodeId, u32).empty;
-        defer counts.deinit(allocator);
-
-        for (node_ids) |node_id| {
-            const source_id = lowSyncResidentInputSource(graph, node_id) orelse continue;
-            const entry = try counts.getOrPut(allocator, source_id);
-            if (!entry.found_existing) entry.value_ptr.* = 0;
-            entry.value_ptr.* += 1;
-        }
-
-        var iter = counts.iterator();
-        while (iter.next()) |entry| {
-            const count = entry.value_ptr.*;
-            if (count < 2) continue;
-            try self.entries.put(allocator, entry.key_ptr.*, .{
-                .remaining_consumers = count,
-            });
-        }
-    }
-
-    pub fn deinit(self: *ResidentInputCache, allocator: std.mem.Allocator, cb: *const ComputeBackend) void {
-        var iter = self.entries.iterator();
-        while (iter.next()) |entry| {
-            if (entry.value_ptr.owned) {
-                if (entry.value_ptr.value) |ct| cb.free(ct);
-            }
-        }
-        self.entries.deinit(allocator);
-        self.* = .{};
-    }
-
-    fn hasEntries(self: *const ResidentInputCache) bool {
-        return self.entries.count() != 0;
-    }
-
-    fn residentValueForConsumer(
-        self: *ResidentInputCache,
-        cb: *const ComputeBackend,
-        graph: *const Graph,
-        source_id: NodeId,
-        source_value: CT,
-        stats: ?*PartitionExecutor.ExecutionStats,
-    ) !?CT {
-        const entry = self.entries.getPtr(source_id) orelse return null;
-        if (entry.value) |cached| {
-            if (stats) |s| {
-                s.metal_resident_input_cache_hits += 1;
-                s.metal_resident_input_cache_reused_bytes += entry.bytes;
-            }
-            return cached;
-        }
-        if (isMetalDeviceResident(cb, source_value)) return source_value;
-        if (stats) |s| s.metal_resident_input_cache_misses += 1;
-
-        const promoted = (try makeMetalDeviceResident(cb, source_value)) orelse return null;
-        if (!isMetalDeviceResident(cb, promoted)) return null;
-
-        const bytes = if (tensorElementCount(graph.node(source_id).output_shape)) |elems|
-            @as(u64, @intCast(elems * @sizeOf(f32)))
-        else
-            0;
-        entry.value = promoted;
-        entry.owned = promoted != source_value;
-        entry.bytes = bytes;
-        if (entry.owned) {
-            self.live_bytes += bytes;
-            self.peak_bytes = @max(self.peak_bytes, self.live_bytes);
-        }
-        if (stats) |s| {
-            s.metal_resident_input_cache_unique_promotions += 1;
-            s.metal_resident_input_cache_retained_live_bytes = self.live_bytes;
-            s.metal_resident_input_cache_retained_peak_bytes = @max(s.metal_resident_input_cache_retained_peak_bytes, self.peak_bytes);
-        }
-        return promoted;
-    }
-
-    fn releaseAfterConsumer(
-        self: *ResidentInputCache,
-        cb: *const ComputeBackend,
-        graph: *const Graph,
-        consumer_id: NodeId,
-        stats: ?*PartitionExecutor.ExecutionStats,
-    ) void {
-        const source_id = lowSyncResidentInputSource(graph, consumer_id) orelse return;
-        const entry = self.entries.getPtr(source_id) orelse return;
-        if (entry.remaining_consumers > 0) entry.remaining_consumers -= 1;
-        if (entry.remaining_consumers != 0) return;
-        if (entry.value) |ct| {
-            if (entry.owned) {
-                cb.free(ct);
-                if (self.live_bytes >= entry.bytes) self.live_bytes -= entry.bytes else self.live_bytes = 0;
-                if (stats) |s| {
-                    s.metal_resident_input_cache_released_bytes += entry.bytes;
-                    s.metal_resident_input_cache_retained_live_bytes = self.live_bytes;
-                    s.metal_resident_input_cache_retained_peak_bytes = @max(s.metal_resident_input_cache_retained_peak_bytes, self.peak_bytes);
-                }
-            }
-            entry.value = null;
-            entry.owned = false;
-        }
-    }
-};
-
 pub const MetalGraphPlanAllocation = struct {
     allocation: buffer_plan_mod.AllocationId,
     graph_slot: usize,
@@ -1013,290 +897,6 @@ pub const MetalPartitionGraphPlan = struct {
     }
 };
 
-/// Physical backing for compatibility output hints. The caller selects the
-/// retirement boundary. Escaping views retain the same physical lease.
-const OutputBufferPool = struct {
-    const Lease = ops_mod.physical_storage.Lease;
-    const Bank = struct { lease: ?*Lease = null, bytes: u64 = 0, chunk_output: NodeId = null_node };
-    allocator: std.mem.Allocator = undefined,
-    banks: []Bank = &.{},
-    built: bool = false,
-    allocations: u64 = 0,
-    reuse_hits: u64 = 0,
-    budget_declines: u64 = 0,
-    spill_bytes: u64 = 0,
-    live_bytes: u64 = 0,
-    peak_bytes: u64 = 0,
-
-    fn init(allocator: std.mem.Allocator, count: usize) !OutputBufferPool {
-        const banks = try allocator.alloc(Bank, count);
-        @memset(banks, .{});
-        return .{ .allocator = allocator, .banks = banks, .built = true };
-    }
-
-    fn release(self: *OutputBufferPool, bank: *Bank) u64 {
-        const lease = bank.lease orelse return 0;
-        const bytes = bank.bytes;
-        lease.release();
-        bank.* = .{};
-        self.live_bytes -= bytes;
-        return bytes;
-    }
-
-    fn deinit(self: *OutputBufferPool, allocator: std.mem.Allocator) void {
-        for (self.banks) |*bank| _ = self.release(bank);
-        allocator.free(self.banks);
-        self.* = .{};
-    }
-
-    const Candidate = struct { slot: *const buffer_plan_mod.LogicalSlot, bytes: u64, capacity: u64 };
-
-    fn candidate(self: *const OutputBufferPool, graph: *const Graph, plan: *const buffer_plan_mod.BufferPlan, id: NodeId, comptime persistent: bool) ?Candidate {
-        if (!self.built) return null;
-        const node = graph.node(id);
-        if (!opSupportsOutputHint(node.op)) return null;
-        const slot = plan.slotForNode(id) orelse return null;
-        if (!slot.reusable or slot.kind != .allocation or slot.roles.graph_output or
-            slot.backend != .metal or slot.storage != .metal_buffer or slot.allocation == buffer_plan_mod.invalid_allocation) return null;
-        if (!persistent and (slot.roles.partition_output or slot.roles.transfer_source)) return null;
-        const alloc = plan.allocationForSlot(slot.id) orelse return null;
-        if (!alloc.reusable or alloc.kind != .tensor or alloc.backend != .metal or alloc.storage != .metal_buffer) return null;
-        const bytes = f32BankBytes(node.output_shape, slot.desc) orelse return null;
-        return .{ .slot = slot, .bytes = bytes, .capacity = alloc.byte_size };
-    }
-
-    fn ensureBuffer(self: *OutputBufferPool, cb: *const ComputeBackend, id: buffer_plan_mod.AllocationId, bytes: u64, comptime budget: fn () u64) ?*Lease {
-        if (comptime !build_options.enable_metal) return null;
-        if (id >= self.banks.len or !metal_compute_mod.MetalCompute.isCanonicalVTable(cb.vtable)) return null;
-        const bank = &self.banks[id];
-        if (bank.lease) |existing| {
-            // An alias can outlive the partition or be held by another
-            // request. Logical slot reuse alone cannot authorize a write.
-            if (!existing.unique()) {
-                self.spill_bytes += bytes;
-                return null;
-            }
-            if (existing.byte_size == bytes) {
-                self.reuse_hits += 1;
-                return existing;
-            }
-        }
-        const bound = ops_mod.physical_storage.reservationBytes(cb.*, .{ .byte_size = bytes }) catch return null;
-        const limit = budget();
-        if (limit != 0 and (bound > limit or self.live_bytes - bank.bytes > limit - bound)) {
-            self.budget_declines += 1;
-            self.spill_bytes += bytes;
-            return null;
-        }
-        _ = self.release(bank);
-        const lease = (Lease.create(self.allocator, cb.*, bytes) catch null) orelse {
-            self.spill_bytes += bytes;
-            return null;
-        };
-        const actual = lease.backing_byte_size orelse bound;
-        if (actual > bound) {
-            lease.release();
-            self.spill_bytes += bytes;
-            return null;
-        }
-        bank.* = .{ .lease = lease, .bytes = actual };
-        self.allocations += 1;
-        self.live_bytes += actual;
-        self.peak_bytes = @max(self.peak_bytes, self.live_bytes);
-        return lease;
-    }
-
-    fn allocationCount(self: *const OutputBufferPool) usize {
-        var count: usize = 0;
-        for (self.banks) |bank| if (bank.lease != null) {
-            count += 1;
-        };
-        return count;
-    }
-};
-
-test "Metal compatibility output banks preserve live views through reuse budget denial resize and retirement" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
-    const Context = @import("../backends/compute_context.zig").BackendContext;
-    const a = std.testing.allocator;
-    var gpu = try Context.init(a, .metal, null);
-    defer gpu.deinit(a);
-    const cb = gpu.computeBackend();
-    var pool = try OutputBufferPool.init(a, 2);
-    defer pool.deinit(a);
-    const unit = 64 * 1024;
-    const limit = struct {
-        fn bytes() u64 {
-            return 2 * unit;
-        }
-    }.bytes;
-    const first = pool.ensureBuffer(&cb, 0, unit, limit) orelse return error.ExpectedMetalBank;
-    const view = try viewCtForShape(&cb, first, Shape.init(.f32, &.{unit / 4}));
-    var held: ?CT = view;
-    defer if (held) |value| cb.free(value);
-    _ = pool.ensureBuffer(&cb, 1, unit, limit) orelse return error.ExpectedMetalBank;
-    try std.testing.expect(pool.ensureBuffer(&cb, 0, unit, limit) == null);
-    const read = try cb.toFloat32(view, a);
-    defer a.free(read);
-    try std.testing.expectEqual(@as(usize, unit / 4), read.len);
-    cb.free(view);
-    held = null;
-    try std.testing.expectEqual(first, pool.ensureBuffer(&cb, 0, unit, limit).?);
-    try std.testing.expect(pool.ensureBuffer(&cb, 0, 2 * unit, limit) == null);
-    try std.testing.expectEqual(@as(u64, unit), pool.release(&pool.banks[1]));
-    _ = pool.ensureBuffer(&cb, 0, 2 * unit, limit) orelse return error.ExpectedMetalBank;
-    try std.testing.expectEqual(@as(u64, 2 * unit), pool.peak_bytes);
-    try std.testing.expectEqual(@as(u64, 2 * unit), pool.live_bytes);
-    try std.testing.expectEqual(@as(u64, 3 * unit), pool.spill_bytes);
-    try std.testing.expectEqual(@as(u64, 1), pool.reuse_hits);
-    try std.testing.expectEqual(@as(u64, 1), pool.budget_declines);
-    try std.testing.expectEqual(@as(u64, 3), pool.allocations);
-    try std.testing.expectEqual(@as(usize, 1), pool.allocationCount());
-}
-
-/// Per-execution Metal eager arena. Unlike the persistent slot-bound pool, this
-/// arena is torn down at partition end and is intended to approximate PyTorch's
-/// step-local working set: local reusable outputs borrow storage from physical
-/// buffer-plan allocation ids, while escaping values keep ordinary ownership.
-const MetalEagerArena = struct {
-    hints: OutputHintCounts = .{},
-    storage: OutputBufferPool = .{},
-    hazard_declines: u64 = 0,
-    alias_conflicts: u64 = 0,
-    alias_reclaims: u64 = 0,
-    alias_reclaim_bytes: u64 = 0,
-
-    fn outputHintForNode(
-        self: *MetalEagerArena,
-        cb: *const ComputeBackend,
-        graph: *const Graph,
-        buffer_plan: *const buffer_plan_mod.BufferPlan,
-        values: []const ?CT,
-        node_id: NodeId,
-    ) ?CT {
-        const bank = self.storage.candidate(graph, buffer_plan, node_id, false) orelse return null;
-        const slot = bank.slot;
-        const byte_len = bank.bytes;
-        if (byte_len < metalEagerArenaMinBytes()) return null;
-        if (bank.capacity < byte_len) {
-            self.hazard_declines += 1;
-            self.storage.spill_bytes += byte_len;
-            return null;
-        }
-        if (allocationHasMaterializedValue(buffer_plan, values, slot.allocation, node_id)) {
-            self.alias_conflicts += 1;
-            self.storage.spill_bytes += byte_len;
-            return null;
-        }
-        const arena_ct = self.storage.ensureBuffer(cb, slot.allocation, byte_len, metalEagerArenaMaxBytes) orelse return null;
-        return viewCtForShape(cb, arena_ct, slot.desc.shape) catch {
-            self.storage.spill_bytes += byte_len;
-            return null;
-        };
-    }
-
-    fn reclaimDeadAliasesForNode(
-        self: *MetalEagerArena,
-        references: PartitionReferences,
-        graph: *const Graph,
-        cb: *const ComputeBackend,
-        buffer_plan: *const buffer_plan_mod.BufferPlan,
-        values: []?CT,
-        value_device: []DeviceId,
-        node_pos: usize,
-        node_id: NodeId,
-        device_id: DeviceId,
-        last_use: []const u32,
-        runtime_region_plan: ?RuntimeRegionPlan,
-        rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
-        donated: std.AutoHashMapUnmanaged(NodeId, void),
-        exec_ctx: PartitionExecutor.ExecutionContext,
-    ) usize {
-        if (!self.storage.built) return 0;
-        const slot = buffer_plan.slotForNode(node_id) orelse return 0;
-        if (slot.kind != .allocation or slot.allocation == buffer_plan_mod.invalid_allocation) return 0;
-
-        var reclaimed: usize = 0;
-        const current_index: usize = @intCast(node_id);
-        for (values, 0..) |maybe_ct, raw_index| {
-            const ct = maybe_ct orelse continue;
-            if (raw_index == current_index) continue;
-            const other_node: NodeId = @intCast(raw_index);
-            const other_slot = buffer_plan.slotForNode(other_node) orelse continue;
-            if (other_slot.allocation != slot.allocation) continue;
-            if (arenaAliasStillLive(
-                references,
-                buffer_plan,
-                node_pos,
-                other_node,
-                node_id,
-                last_use,
-                runtime_region_plan,
-                rt_map,
-                donated,
-                exec_ctx,
-            )) continue;
-
-            values[raw_index] = null;
-            self.alias_reclaims += 1;
-            if (outputByteLen(graph.node(other_node).output_shape)) |bytes| {
-                self.alias_reclaim_bytes += bytes;
-            }
-            traceMetalValueLifetime("eager_arena_alias_reclaim_clear", node_id, other_node);
-
-            if (ctStillReferenced(values, ct)) continue;
-            freeDeviceValue(cb, exec_ctx, if (raw_index < value_device.len) value_device[raw_index] else device_id, ct);
-            traceMetalValueLifetime("eager_arena_alias_reclaim_release", node_id, other_node);
-            reclaimed += 1;
-        }
-        return reclaimed;
-    }
-
-    fn recordStats(self: *const MetalEagerArena, stats: ?*PartitionExecutor.ExecutionStats) void {
-        if (stats) |s| {
-            self.hints.accumulate(&s.metal_command_destinations.eager_arena);
-            s.metal_eager_arena_peak_bytes = @max(s.metal_eager_arena_peak_bytes, self.storage.peak_bytes);
-            s.metal_eager_arena_live_bytes = @max(s.metal_eager_arena_live_bytes, self.storage.live_bytes);
-            s.metal_eager_arena_reuse_hits += self.storage.reuse_hits;
-            s.metal_eager_arena_allocations += self.storage.allocations;
-            s.metal_eager_arena_spill_bytes += self.storage.spill_bytes;
-            s.metal_eager_arena_hazard_declines += self.hazard_declines;
-            s.metal_eager_arena_alias_conflicts += self.alias_conflicts;
-            s.metal_eager_arena_alias_reclaims += self.alias_reclaims;
-            s.metal_eager_arena_alias_reclaim_bytes += self.alias_reclaim_bytes;
-        }
-    }
-};
-
-test "Metal compatibility output banks publish completed command offers by owner" {
-    var stats: PartitionExecutor.ExecutionStats = .{};
-    var chunk: ChunkLocalOutputPool = .{};
-    var eager: MetalEagerArena = .{};
-    var diagnostics = @import("../execution/diagnostics.zig").Diagnostics{};
-    diagnostics.configure(true);
-    defer diagnostics.configure(false);
-
-    diagnostics.publish(.{ .execution = stats });
-    try std.testing.expect(diagnostics.snapshot().?.report.?.metal_command_destinations == null);
-
-    chunk.hints.record(true);
-    chunk.hints.record(false);
-    chunk.recordStats(&stats);
-    chunk.hints = .{};
-    chunk.hints.record(true);
-    chunk.recordStats(&stats);
-    eager.recordStats(&stats);
-
-    diagnostics.publish(.{ .execution = stats });
-    const result = diagnostics.snapshot().?.report.?.metal_command_destinations.?;
-    try std.testing.expectEqualDeep(OutputHintCounts{ .offered = 3, .consumed = 2, .declined = 1 }, result.chunk_local.?);
-    try std.testing.expectEqual(result.chunk_local.?.consumed, stats.metal_chunk_local_output_consumed_hints);
-    try std.testing.expectEqual(result.chunk_local.?.declined, stats.metal_chunk_local_output_unconsumed_hints);
-    try std.testing.expectEqualDeep(OutputHintCounts{}, result.eager_arena.?);
-    try std.testing.expect(result.slot_bound_pool == null);
-}
-
 fn outputByteLen(shape: Shape) ?u64 {
     const rank = shape.rank();
     if (rank == 0 or rank > ml.graph.shape.max_rank) return null;
@@ -1305,32 +905,7 @@ fn outputByteLen(shape: Shape) ?u64 {
     return std.math.mul(u64, @intCast(numel), shape.dtype.byteSize()) catch null;
 }
 
-fn f32BankBytes(shape: Shape, desc: @import("backend_contracts.zig").TensorDesc) ?u64 {
-    if (shape.dtype != .f32 or !shape.eq(desc.shape) or desc.quant_format != null or
-        desc.attention_kv_format != null or desc.attention_storage != null or desc.view_source != null) return null;
-    const bytes = outputByteLen(shape) orelse return null;
-    if (bytes / @sizeOf(f32) > std.math.maxInt(i32)) return null;
-    const dense = @import("backend_contracts.zig").TensorStrides.dense(shape);
-    return if (std.mem.eql(i64, dense.asSlice(), desc.strides.asSlice())) bytes else null;
-}
-
-test "Metal output banks require dense F32 destinations and count other graph values at their actual width" {
-    const TensorDesc = @import("backend_contracts.zig").TensorDesc;
-    const shape = Shape.init(.f32, &.{ 2, 3 });
-    var desc = TensorDesc.init(shape, .metal_buffer);
-    try std.testing.expectEqual(@as(?u64, 24), f32BankBytes(shape, desc));
-    desc.strides.values[0] = 4;
-    try std.testing.expect(f32BankBytes(shape, desc) == null);
-    const wide = Shape.init(.f32, &.{ 65536, 65536 });
-    try std.testing.expect(f32BankBytes(wide, TensorDesc.init(wide, .metal_buffer)) == null);
-    inline for (.{ .i16, .i64, .u8 }) |dtype| {
-        const typed = Shape.init(dtype, &.{ 2, 3 });
-        try std.testing.expectEqual(@as(?u64, 6 * typed.dtype.byteSize()), outputByteLen(typed));
-        try std.testing.expect(f32BankBytes(typed, TensorDesc.init(typed, .metal_buffer)) == null);
-    }
-}
-
-fn viewCtForShape(cb: *const ComputeBackend, lease: *OutputBufferPool.Lease, shape: Shape) !CT {
+fn viewCtForShape(cb: *const ComputeBackend, lease: *ops_mod.physical_storage.Lease, shape: Shape) !CT {
     const rank = shape.rank();
     if (rank == 0 or rank > ml.graph.shape.max_rank) return error.UnsupportedShape;
     var dims_buf: [ml.graph.shape.max_rank]i32 = undefined;
@@ -1343,104 +918,6 @@ fn viewCtForShape(cb: *const ComputeBackend, lease: *OutputBufferPool.Lease, sha
     return (try view(cb.ptr, .{ .storage = lease, .shape = dims_buf[0..rank] })) orelse error.UnsupportedShape;
 }
 
-const OutputHintCounts = @import("../execution/stats.zig").MetalOutputHintCounts;
-
-const OutputHintSource = enum {
-    chunk_local,
-    eager_arena,
-    slot_bound_pool,
-};
-
-/// Chunk-local output pool: command-output backing storage that is eligible to
-/// die at the next frame chunk boundary. This is intentionally shorter-lived
-/// than MetalEagerArena: borrowed views may be consumed by normal command ops,
-/// but backing buffers are released after submit/wait once no live value still
-/// references the corresponding buffer-plan allocation.
-const ChunkLocalOutputPool = struct {
-    storage: OutputBufferPool = .{},
-    hints: OutputHintCounts = .{},
-    alias_conflicts: u64 = 0,
-    reset_count: u64 = 0,
-    reset_freed_bytes: u64 = 0,
-    discard_freed_bytes: u64 = 0,
-    reset_live_carry_values: u64 = 0,
-
-    fn outputHintForNode(
-        self: *ChunkLocalOutputPool,
-        cb: *const ComputeBackend,
-        graph: *const Graph,
-        buffer_plan: *const buffer_plan_mod.BufferPlan,
-        values: []const ?CT,
-        node_ids: []const NodeId,
-        node_pos: usize,
-        chunk_boundary_pos: usize,
-        references: PartitionReferences,
-        node_id: NodeId,
-    ) ?CT {
-        if (node_pos > chunk_boundary_pos or chunk_boundary_pos >= node_ids.len) return null;
-        const bank = self.storage.candidate(graph, buffer_plan, node_id, false) orelse return null;
-        const slot = bank.slot;
-        const byte_len = bank.bytes;
-        if (!nodeCanConsumeOutputHint(graph, cb, values, node_id)) return null;
-        const boundary_node_id = node_ids[chunk_boundary_pos];
-        if (slot.last_use > buffer_plan.positionForNode(boundary_node_id)) return null;
-        if (references.usedFrom(node_id, chunk_boundary_pos + 1)) return null;
-        if (byte_len < metalChunkLocalOutputsMinBytes()) return null;
-        if (bank.capacity < byte_len) {
-            self.storage.spill_bytes += byte_len;
-            return null;
-        }
-        if (allocationHasMaterializedValue(buffer_plan, values, slot.allocation, node_id)) {
-            self.alias_conflicts += 1;
-            self.storage.spill_bytes += byte_len;
-            return null;
-        }
-        const pool_ct = self.storage.ensureBuffer(cb, slot.allocation, byte_len, metalChunkLocalOutputsMaxBytes) orelse return null;
-        const view = viewCtForShape(cb, pool_ct, slot.desc.shape) catch {
-            self.storage.spill_bytes += byte_len;
-            return null;
-        };
-        self.storage.banks[slot.allocation].chunk_output = node_id;
-        return view;
-    }
-
-    fn discardUnconsumedHintForNode(self: *ChunkLocalOutputPool, buffer_plan: *const buffer_plan_mod.BufferPlan, node_id: NodeId) void {
-        const slot = buffer_plan.slotForNode(node_id) orelse return;
-        if (slot.allocation < self.storage.banks.len) self.discard_freed_bytes += self.storage.release(&self.storage.banks[slot.allocation]);
-    }
-
-    fn resetAfterChunk(self: *ChunkLocalOutputPool, values: []const ?CT) void {
-        if (!self.storage.built) return;
-        self.reset_count += 1;
-        for (self.storage.banks) |*bank| {
-            const lease = bank.lease orelse continue;
-            if (lease.unique()) {
-                self.reset_freed_bytes += self.storage.release(bank);
-            } else if (bank.chunk_output < values.len and values[bank.chunk_output] != null) {
-                self.reset_live_carry_values += 1;
-            }
-        }
-    }
-
-    fn recordStats(self: *const ChunkLocalOutputPool, stats: ?*PartitionExecutor.ExecutionStats) void {
-        if (stats) |s| {
-            s.metal_chunk_local_output_peak_bytes = @max(s.metal_chunk_local_output_peak_bytes, self.storage.peak_bytes);
-            s.metal_chunk_local_output_live_bytes = @max(s.metal_chunk_local_output_live_bytes, self.storage.live_bytes);
-            s.metal_chunk_local_output_allocations += self.storage.allocations;
-            s.metal_chunk_local_output_reuse_hits += self.storage.reuse_hits;
-            self.hints.accumulate(&s.metal_command_destinations.chunk_local);
-            s.metal_chunk_local_output_consumed_hints += self.hints.consumed;
-            s.metal_chunk_local_output_unconsumed_hints += self.hints.declined;
-            s.metal_chunk_local_output_spill_bytes += self.storage.spill_bytes;
-            s.metal_chunk_local_output_alias_conflicts += self.alias_conflicts;
-            s.metal_chunk_local_output_resets += self.reset_count;
-            s.metal_chunk_local_output_reset_freed_bytes += self.reset_freed_bytes;
-            s.metal_chunk_local_output_discard_freed_bytes += self.discard_freed_bytes;
-            s.metal_chunk_local_output_reset_live_carry_values += self.reset_live_carry_values;
-        }
-    }
-};
-
 pub const MetalPartitionExecutor = struct {
     allocator: std.mem.Allocator,
     graph: *const Graph,
@@ -1449,7 +926,6 @@ pub const MetalPartitionExecutor = struct {
     owned: bool = false,
     partition_view: ?CachedPartitionBufferView = null,
     runtime_region_plan: ?RuntimeRegionPlan = null,
-    output_pool: OutputBufferPool = .{},
 
     const vtable = PartitionExecutor.VTable{
         .execute = &executeFn,
@@ -1490,7 +966,7 @@ pub const MetalPartitionExecutor = struct {
     }
 
     pub fn ownsPartition(actual: *const PartitionExecutor, graph: *const Graph, backend: *const ComputeBackend) bool {
-        if (actual.vtable != &vtable or backend.kind() != .metal or !ownedFramePolicyAvailable()) return false;
+        if (actual.vtable != &vtable or backend.kind() != .metal) return false;
         const self: *const MetalPartitionExecutor = @ptrCast(@alignCast(actual.ptr));
         return self.owned and self.graph == graph and self.backend.ptr == backend.ptr and self.backend.vtable == backend.vtable;
     }
@@ -1795,40 +1271,7 @@ pub const MetalPartitionExecutor = struct {
             view.deinit(self.allocator);
             self.partition_view = null;
         }
-        self.output_pool.deinit(self.allocator);
         if (self.owned) self.allocator.destroy(self);
-    }
-
-    fn ensureOutputPool(
-        self: *MetalPartitionExecutor,
-        buffer_plan: *const buffer_plan_mod.BufferPlan,
-    ) !void {
-        const allocation_count = buffer_plan.allocations.len;
-        if (self.output_pool.built and self.output_pool.banks.len == allocation_count) return;
-        self.output_pool.deinit(self.allocator);
-        self.output_pool = try OutputBufferPool.init(self.allocator, allocation_count);
-    }
-
-    /// Borrowed pool view for `node_id`'s planned allocation, or null if not
-    /// eligible. Reuse is allowed only when no currently-materialized graph
-    /// value still uses the same allocation id.
-    /// Caller owns the returned CT and frees it if the op doesn't consume it.
-    fn outputHintForNode(
-        self: *MetalPartitionExecutor,
-        cb: *const ComputeBackend,
-        graph: *const Graph,
-        buffer_plan: *const buffer_plan_mod.BufferPlan,
-        values: []const ?CT,
-        node_id: NodeId,
-    ) ?CT {
-        const bank = self.output_pool.candidate(graph, buffer_plan, node_id, true) orelse return null;
-        const slot = bank.slot;
-        const byte_len = bank.bytes;
-        if (byte_len < slotBoundOutputMinBytes()) return null;
-        if (bank.capacity < byte_len) return null;
-        if (allocationHasMaterializedValue(buffer_plan, values, slot.allocation, node_id)) return null;
-        const pool_ct = self.output_pool.ensureBuffer(cb, slot.allocation, byte_len, slotBoundOutputPoolMaxBytes) orelse return null;
-        return viewCtForShape(cb, pool_ct, slot.desc.shape) catch null;
     }
 
     fn partitionBufferView(
@@ -1872,8 +1315,6 @@ pub const MetalPartitionExecutor = struct {
         stats: ?*PartitionExecutor.ExecutionStats,
         transient: *?RuntimeRegionPlan,
     ) !RuntimeRegionPlan {
-        if (runtimeRegionPlanDisabled()) return .{};
-
         if (self.owned) {
             if (self.runtime_region_plan) |plan| {
                 if (plan.matches(graph, node_ids, value_count, reachable, last_use)) {
@@ -1963,12 +1404,9 @@ pub const MetalPartitionExecutor = struct {
         const chunk_ops = frameChunkOpsForExecution(exec_ctx.options);
         const planned_primitives = if (exec_ctx.options) |opts| opts.planned_device_execution else false;
         const owned_frame = if (options.physical_frame) |frame| frame.pool.completeOwnedPayload() != null and frame.pool.metal_frame_dispatch else false;
-        if (owned_frame and !ownedFramePolicyAvailable()) return error.PreparedMetalFramePolicyChanged;
         const compatibility_banks = !owned_frame and !synchronous_regions;
         const graph_plan_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
-        if (compatibility_banks and (reservePartitionGraphPlanForExecution(chunk_ops) or
-            (planned_primitives and !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_PARTITION_GRAPH_PLAN", false))))
-        {
+        if (compatibility_banks and (chunk_ops == 0 or planned_primitives)) {
             var metal_graph_plan = try buildMetalGraphPlan(allocator, buffer_plan, partition_view);
             defer metal_graph_plan.deinit(allocator);
             if (trace_nodes) printMetalGraphPlanTrace(partition_index, metal_graph_plan);
@@ -1985,34 +1423,7 @@ pub const MetalPartitionExecutor = struct {
         }
         if (collect_loop_profile) loop_profile.graph_plan_ns += metalPartitionElapsedNs(graph_plan_start_ns, metalPartitionNowNs());
 
-        // Phase-0 slot-bound output pool (persistent executor only). Binds
-        // node outputs to fixed device buffers reused across steps.
-        const slot_bound_outputs = compatibility_banks and self.owned and cb.kind() == .metal and slotBoundOutputsEnabled();
-        var slot_bound_hints: OutputHintCounts = .{};
-        if (slot_bound_outputs) self.ensureOutputPool(buffer_plan) catch {};
-        const runtime_commands_enabled = !metalPartitionRuntimeCommandsDisabled();
-        const eager_arena_outputs = compatibility_banks and self.owned and cb.kind() == .metal and metalEagerArenaEnabled();
-        var eager_arena = MetalEagerArena{};
-        defer eager_arena.storage.deinit(allocator);
-        if (eager_arena_outputs) {
-            eager_arena.storage = OutputBufferPool.init(allocator, buffer_plan.allocations.len) catch .{};
-        }
-        const chunk_local_outputs = compatibility_banks and self.owned and cb.kind() == .metal and chunk_ops > 0 and metalChunkLocalOutputsEnabled();
-        var chunk_local_pool = ChunkLocalOutputPool{};
-        defer chunk_local_pool.storage.deinit(allocator);
-        if (chunk_local_outputs) {
-            chunk_local_pool.storage = OutputBufferPool.init(allocator, buffer_plan.allocations.len) catch .{};
-        }
-        var resident_input_cache = ResidentInputCache{};
-        defer resident_input_cache.deinit(allocator, cb);
-        const resident_input_cache_enabled = compatibility_banks and self.owned and cb.kind() == .metal and (gatherPromoteInputEnabled() or reducePromoteInputEnabled());
-        if (resident_input_cache_enabled) {
-            try resident_input_cache.init(allocator, graph, node_ids);
-        }
-        const resident_input_cache_ptr: ?*ResidentInputCache = if (resident_input_cache_enabled and resident_input_cache.hasEntries())
-            &resident_input_cache
-        else
-            null;
+        const runtime_commands_enabled = true;
 
         var local_owned_runtime_transfers = std.AutoHashMapUnmanaged(NodeId, void).empty;
         defer local_owned_runtime_transfers.deinit(allocator);
@@ -2122,7 +1533,7 @@ pub const MetalPartitionExecutor = struct {
         if (trace_nodes) std.debug.print("graph_executor_node_trace: begin_frame_begin partition={d}\n", .{partition_index});
         if (trace_progress) std.debug.print("metal_partition_progress: phase=begin_frame_begin partition={d}\n", .{partition_index});
         const begin_frame_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
-        var frame_active = if (metalPartitionFrameDisabled() or (!owned_frame and !planned_primitives and runtime_region_plan.region_count == 0)) false else try cb.decoderRuntimeBeginFrame();
+        var frame_active = if ((!owned_frame and !planned_primitives and runtime_region_plan.region_count == 0)) false else try cb.decoderRuntimeBeginFrame();
         errdefer if (frame_active) cb.decoderRuntimeCancelFrame() catch {};
         if (owned_frame and !frame_active) return error.PreparedMetalFrameDispatchChanged;
         if (options.physical_frame) |frame| try frame.encodeMetalDeviceInputs(cb);
@@ -2130,7 +1541,7 @@ pub const MetalPartitionExecutor = struct {
         if (collect_loop_profile) loop_profile.begin_frame_ns += metalPartitionElapsedNs(begin_frame_start_ns, metalPartitionNowNs());
         if (trace_progress) std.debug.print("metal_partition_progress: phase=begin_frame_end partition={d} active={}\n", .{ partition_index, frame_active });
         if (trace_nodes) std.debug.print("graph_executor_node_trace: begin_frame_end partition={d} active={}\n", .{ partition_index, frame_active });
-        var planned_scope = if (frame_active and !metalPartitionPlannedScopeDisabled())
+        var planned_scope = if (frame_active)
             try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .ffn)
         else
             metal_compute_mod.MetalCompute.PlannedGraphScope{};
@@ -2248,8 +1659,7 @@ pub const MetalPartitionExecutor = struct {
             &.{};
         defer allocator.free(transient_products);
         const deferred_products = if (transient_products.len != 0) transient_products else runtime_region_plan.deferred_products;
-        const expired_boundary_threshold = metalFrameChunkExpiredBytesThreshold();
-        const references: PartitionReferences = if (!owned_frame or chunk_ops > 0 or expired_boundary_threshold > 0)
+        const references: PartitionReferences = if (!owned_frame or chunk_ops > 0)
             try .init(allocator, graph, node_ids, partition_view.transfers_out)
         else
             .{};
@@ -2519,83 +1929,19 @@ pub const MetalPartitionExecutor = struct {
                         break :physical try frame.execute(cb, values, node_id, try interpreter.ropePositionOverride(exec_state.options.attention));
                     };
                     if (owned_frame and physical_output == null) return error.PreparedMetalFrameDispatchChanged;
-                    var output_hint_source: ?OutputHintSource = null;
-                    const output_hint: ?CT = if (physical_output != null or !runtime_commands_enabled) null else blk: {
-                        if (chunk_local_outputs) {
-                            if (currentFrameChunkBoundaryPos(node_ids.len, node_pos, chunk_ops, chunk_executed)) |chunk_boundary_pos| {
-                                if (chunk_local_pool.outputHintForNode(cb, graph, buffer_plan, values, node_ids, node_pos, chunk_boundary_pos, references, node_id)) |hint| {
-                                    output_hint_source = .chunk_local;
-                                    break :blk hint;
-                                }
-                            }
-                        }
-                        if (eager_arena_outputs) {
-                            if (metalEagerArenaReclaimAliasesEnabled()) {
-                                _ = eager_arena.reclaimDeadAliasesForNode(
-                                    references,
-                                    graph,
-                                    cb,
-                                    buffer_plan,
-                                    values,
-                                    value_device,
-                                    node_pos,
-                                    node_id,
-                                    device_id,
-                                    last_use,
-                                    runtime_region_plan,
-                                    rt_map,
-                                    donated,
-                                    effective_exec_ctx,
-                                );
-                            }
-                            if (eager_arena.outputHintForNode(cb, graph, buffer_plan, values, node_id)) |hint| {
-                                output_hint_source = .eager_arena;
-                                break :blk hint;
-                            }
-                        }
-                        if (slot_bound_outputs) {
-                            if (self.outputHintForNode(cb, graph, buffer_plan, values, node_id)) |hint| {
-                                output_hint_source = .slot_bound_pool;
-                                break :blk hint;
-                            }
-                        }
-                        break :blk null;
-                    };
                     const command_output_opt = command: {
                         // Frame statistics account this dispatch once at the
                         // shared runtime boundary, including actual backing.
                         if (physical_output) |output| break :command output;
                         if (!runtime_commands_enabled) break :command null;
-                        errdefer if (output_hint) |hint| cb.free(hint);
                         if (runtime_region_plan.descriptorAt(node_pos)) |descriptor| {
-                            if (try tryExecuteAssignedMetal(cb, descriptor, graph.node(node_id).getInputs(), values, output_hint, if (descriptor.operation == .rope) (try interpreter.ropePositionOverride(exec_state.options.attention)) else null)) |output| {
+                            if (try tryExecuteAssignedMetal(cb, descriptor, graph.node(node_id).getInputs(), values, null, if (descriptor.operation == .rope) (try interpreter.ropePositionOverride(exec_state.options.attention)) else null)) |output| {
                                 if (exec_ctx.stats) |stats| stats.assigned_kernel_dispatches += 1;
                                 break :command output;
                             }
                         }
-                        break :command try tryExecuteMetalCommand(allocator, graph, cb, values, node_id, op_plan, &exec_state, output_hint, &attn_mask_cache, exec_ctx.stats, resident_input_cache_ptr);
+                        break :command try tryExecuteMetalCommand(allocator, graph, cb, values, node_id, op_plan, &exec_state, null, &attn_mask_cache);
                     };
-                    // Free an unconsumed pooled-output view (op didn't take the hint).
-                    if (output_hint) |hint| {
-                        const consumed = if (command_output_opt) |co| co == hint else false;
-                        const source = output_hint_source.?;
-                        const counts = switch (source) {
-                            .chunk_local => &chunk_local_pool.hints,
-                            .slot_bound_pool => &slot_bound_hints,
-                            .eager_arena => &eager_arena.hints,
-                        };
-                        counts.record(consumed);
-                        if (!consumed) {
-                            cb.free(hint);
-                            if (source == .chunk_local) {
-                                if (traceChunkLocalOutputHintsEnabled()) std.debug.print(
-                                    "metal_chunk_local_output_hint: unconsumed node={d} op={s} source=chunk_local\n",
-                                    .{ node_id, @tagName(graph.node(node_id).op) },
-                                );
-                                chunk_local_pool.discardUnconsumedHintForNode(buffer_plan, node_id);
-                            }
-                        }
-                    }
                     if (command_output_opt) |command_output| {
                         if (trace_node_progress) std.debug.print("metal_partition_progress: phase=metal_command_hit partition={d} pos={d} node={}\n", .{ partition_index, node_pos, node_id });
                         values[i] = command_output;
@@ -2711,9 +2057,6 @@ pub const MetalPartitionExecutor = struct {
             if (trace_nodes) {
                 if (values[i]) |node_value| printMetalNodeTraceEnd(graph, cb, node_id, node_value, traced_command);
             }
-            if (resident_input_cache_ptr) |cache| {
-                cache.releaseAfterConsumer(cb, graph, node_id, exec_ctx.stats);
-            }
 
             const alias_clone_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
             try interpreter.cloneOutputIfAliasedInputWouldBeFreed(
@@ -2729,7 +2072,7 @@ pub const MetalPartitionExecutor = struct {
             if (collect_loop_profile) loop_profile.alias_clone_ns += metalPartitionElapsedNs(alias_clone_start_ns, metalPartitionNowNs());
 
             const free_expired_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
-            const expired_free_stats = freeExpiredInputs(
+            _ = freeExpiredInputs(
                 graph,
                 cb,
                 values,
@@ -2752,9 +2095,8 @@ pub const MetalPartitionExecutor = struct {
             }
 
             if (!frame_active or node_pos + 1 == node_ids.len) continue;
-            const expired = expired_boundary_threshold > 0 and expired_free_stats.bytes >= expired_boundary_threshold;
             if (chunk_ops > 0) chunk_executed += 1;
-            if (expired or (chunk_ops > 0 and chunk_executed >= chunk_ops)) {
+            if (chunk_ops > 0 and chunk_executed >= chunk_ops) {
                 chunk_executed = 0;
                 const swept = sweepExpiredValuesThroughNode(
                     references,
@@ -2789,14 +2131,11 @@ pub const MetalPartitionExecutor = struct {
                 if (exec_ctx.stats) |stats| {
                     stats.metal_frame_chunk_boundaries += 1;
                     stats.metal_frame_chunk_promoted_values += promoted;
-                    stats.metal_frame_chunk_swept_values += swept + if (expired) expired_free_stats.count else 0;
-                }
-                if (chunk_local_outputs) {
-                    chunk_local_pool.resetAfterChunk(values);
+                    stats.metal_frame_chunk_swept_values += swept;
                 }
                 try exec_ctx.check();
                 frame_active = try cb.decoderRuntimeBeginFrame();
-                planned_scope = if (frame_active and !metalPartitionPlannedScopeDisabled())
+                planned_scope = if (frame_active)
                     try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .ffn)
                 else
                     metal_compute_mod.MetalCompute.PlannedGraphScope{};
@@ -2880,58 +2219,6 @@ pub const MetalPartitionExecutor = struct {
             printOpExecutionStats("metal_partition_host_output_reasons", &op_execution_stats.host_output_reason_counts, op_execution_stats.host_output_reason_used);
         }
         if (collect_loop_profile) loop_profile.print("metal_partition_loop_profile");
-        if (slot_bound_outputs) {
-            if (exec_ctx.stats) |stats| slot_bound_hints.accumulate(&stats.metal_command_destinations.slot_bound_pool);
-            std.debug.print(
-                "metal_slot_bound_outputs: consumed={d} fallback={d} pool_allocs={d} pool_reuses={d} pool_budget_declines={d} pool_live_bytes={d} pool_peak_bytes={d}\n",
-                .{
-                    slot_bound_hints.consumed,
-                    slot_bound_hints.declined,
-                    self.output_pool.allocationCount(),
-                    self.output_pool.reuse_hits,
-                    self.output_pool.budget_declines,
-                    self.output_pool.live_bytes,
-                    self.output_pool.peak_bytes,
-                },
-            );
-        }
-        if (eager_arena_outputs) {
-            eager_arena.recordStats(exec_ctx.stats);
-            std.debug.print(
-                "metal_eager_arena: peak_bytes={d} live_bytes={d} allocations={d} reuse_hits={d} spill_bytes={d} hazard_declines={d} alias_conflicts={d} alias_reclaims={d} alias_reclaim_bytes={d}\n",
-                .{
-                    eager_arena.storage.peak_bytes,
-                    eager_arena.storage.live_bytes,
-                    eager_arena.storage.allocations,
-                    eager_arena.storage.reuse_hits,
-                    eager_arena.storage.spill_bytes,
-                    eager_arena.hazard_declines,
-                    eager_arena.alias_conflicts,
-                    eager_arena.alias_reclaims,
-                    eager_arena.alias_reclaim_bytes,
-                },
-            );
-        }
-        if (chunk_local_outputs) {
-            chunk_local_pool.recordStats(exec_ctx.stats);
-            std.debug.print(
-                "metal_chunk_local_outputs: peak_bytes={d} live_bytes={d} allocations={d} reuse_hits={d} consumed_hints={d} unconsumed_hints={d} spill_bytes={d} alias_conflicts={d} resets={d} reset_freed_bytes={d} discard_freed_bytes={d} reset_live_carry_values={d}\n",
-                .{
-                    chunk_local_pool.storage.peak_bytes,
-                    chunk_local_pool.storage.live_bytes,
-                    chunk_local_pool.storage.allocations,
-                    chunk_local_pool.storage.reuse_hits,
-                    chunk_local_pool.hints.consumed,
-                    chunk_local_pool.hints.declined,
-                    chunk_local_pool.storage.spill_bytes,
-                    chunk_local_pool.alias_conflicts,
-                    chunk_local_pool.reset_count,
-                    chunk_local_pool.reset_freed_bytes,
-                    chunk_local_pool.discard_freed_bytes,
-                    chunk_local_pool.reset_live_carry_values,
-                },
-            );
-        }
         if (trace_progress) std.debug.print("metal_partition_progress: phase=executor_end partition={d}\n", .{partition_index});
     }
 };
@@ -3316,7 +2603,7 @@ fn materializeDeferredSkippedInputs(
             traceFirstMissingInput(graph, values, input_id, "materialize_deferred_missing_input");
             continue;
         }
-        const materialized = (try tryExecuteMetalCommand(allocator, graph, cb, values, input_id, null, exec_state, null, null, null, null)) orelse
+        const materialized = (try tryExecuteMetalCommand(allocator, graph, cb, values, input_id, null, exec_state, null, null)) orelse
             try interpreter.executeNode(graph, cb, values, input_id, exec_state);
         values[input_index] = materialized;
         if (input_index < value_device.len) value_device[input_index] = device_id;
@@ -3891,105 +3178,12 @@ fn traceMetalGraphNodesEnabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_GRAPH_EXECUTOR_TRACE_NODES", false);
 }
 
-fn slotBoundOutputsEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_SLOT_BOUND_OUTPUTS", false);
-}
-
-fn slotBoundOutputMinBytes() u64 {
-    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_SLOT_BOUND_MIN_BYTES") orelse (4 * 1024 * 1024));
-}
-
-fn slotBoundOutputPoolMaxBytes() u64 {
-    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_SLOT_BOUND_POOL_MAX_BYTES") orelse (1024 * 1024 * 1024));
-}
-
-fn metalEagerArenaEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_EAGER_ARENA", false);
-}
-
-fn metalEagerArenaMinBytes() u64 {
-    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_EAGER_ARENA_MIN_BYTES") orelse (1024 * 1024));
-}
-
-fn metalEagerArenaMaxBytes() u64 {
-    return @intCast(platform.env.getenvU64("ANTFLY_METAL_EAGER_ARENA_MAX_BYTES") orelse (@as(u64, 4) * 1024 * 1024 * 1024));
-}
-
-fn metalEagerArenaReclaimAliasesEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_EAGER_ARENA_RECLAIM_ALIASES", false);
-}
-
-fn metalChunkLocalOutputsEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_CHUNK_LOCAL_OUTPUTS", false);
-}
-
-fn metalChunkLocalOutputsMinBytes() u64 {
-    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_CHUNK_LOCAL_OUTPUT_MIN_BYTES") orelse (1024 * 1024));
-}
-
-fn metalChunkLocalOutputsMaxBytes() u64 {
-    return @intCast(platform.env.getenvU64("ANTFLY_METAL_CHUNK_LOCAL_OUTPUT_MAX_BYTES") orelse (@as(u64, 4) * 1024 * 1024 * 1024));
-}
-
-fn metalFrameChunkExpiredBytesThreshold() u64 {
-    if (!platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_EXPERIMENTAL_LIVENESS_BOUNDARIES", false)) return 0;
-    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_FRAME_CHUNK_ON_EXPIRED_BYTES") orelse 0);
-}
-
 fn currentFrameChunkBoundaryPos(node_count: usize, node_pos: usize, chunk_ops: usize, chunk_executed: usize) ?usize {
     if (chunk_ops == 0 or node_pos >= node_count) return null;
     const remaining_in_chunk = chunk_ops - @min(chunk_ops, chunk_executed);
     if (remaining_in_chunk == 0) return node_pos;
     const boundary = node_pos + remaining_in_chunk - 1;
     return @min(boundary, node_count - 1);
-}
-
-fn allocationHasMaterializedValue(
-    buffer_plan: *const buffer_plan_mod.BufferPlan,
-    values: []const ?CT,
-    allocation_id: buffer_plan_mod.AllocationId,
-    node_id: NodeId,
-) bool {
-    const node_index: usize = @intCast(node_id);
-    for (values, 0..) |maybe_value, raw_index| {
-        if (raw_index == node_index or maybe_value == null) continue;
-        const other_node: NodeId = @intCast(raw_index);
-        const other_slot = buffer_plan.slotForNode(other_node) orelse continue;
-        if (other_slot.allocation == allocation_id) return true;
-    }
-    return false;
-}
-
-fn arenaAliasStillLive(
-    references: PartitionReferences,
-    buffer_plan: *const buffer_plan_mod.BufferPlan,
-    node_pos: usize,
-    alias_node: NodeId,
-    current_node: NodeId,
-    last_use: []const u32,
-    runtime_region_plan: ?RuntimeRegionPlan,
-    rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
-    donated: std.AutoHashMapUnmanaged(NodeId, void),
-    exec_ctx: PartitionExecutor.ExecutionContext,
-) bool {
-    const alias_index: usize = @intCast(alias_node);
-    if (alias_index >= last_use.len) return true;
-    if (last_use[alias_index] == std.math.maxInt(u32)) return true;
-    const slot = buffer_plan.slotForNode(alias_node) orelse return true;
-    if (slot.last_use >= buffer_plan.positionForNode(current_node)) return true;
-    if (last_use[alias_index] >= @as(u32, @intCast(current_node))) return true;
-    if (references.usedFrom(alias_node, node_pos)) return true;
-    if (slot.roles.graph_output or slot.roles.partition_output or slot.roles.transfer_source) return true;
-    if (runtime_region_plan) |plan| {
-        if (plan.needsAttentionInputAfterNode(alias_node, current_node)) return true;
-    }
-    if (rt_map.contains(alias_node) and
-        !donated.contains(alias_node) and
-        !exec_ctx.ownsRuntimeTransfer(alias_node))
-    {
-        return true;
-    }
-    return false;
 }
 
 fn freeDeviceValue(cb: *const ComputeBackend, exec_ctx: PartitionExecutor.ExecutionContext, device_id: DeviceId, value: CT) void {
@@ -4004,17 +3198,6 @@ fn ctStillReferenced(values: []const ?CT, ct: CT) bool {
         if (maybe_ct == ct) return true;
     }
     return false;
-}
-
-/// Ops whose device path can write into a caller-provided output buffer
-/// through a `*Into` runtime command. The allocation-backed pool only enables
-/// these when the buffer plan proves the output allocation is reusable and no
-/// current value still materializes that allocation.
-fn opSupportsOutputHint(op: anytype) bool {
-    return switch (op) {
-        .mul, .fused_elem_multiply, .add, .fused_elem_add, .transpose, .dot_general, .reduce_sum, .reduce_max, .reduce_mean, .broadcast_in_dim, .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs, .sub, .div, .fused_gelu, .fused_gelu_exact, .fused_relu, .fused_silu, .fused_quick_gelu, .fused_disentangled_attention, .fused_disentangled_attention_backward, .fused_layer_norm_backward, .fused_gelu_backward, .fused_gelu_exact_backward, .fused_gqa_causal_attention => true,
-        else => false,
-    };
 }
 
 fn nodeCanConsumeOutputHint(
@@ -4143,10 +3326,6 @@ fn transposeIsSimpleEnoughForHint(attrs: anytype, input_shape: Shape) bool {
     return true;
 }
 
-fn traceChunkLocalOutputHintsEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_CHUNK_LOCAL_OUTPUT_HINTS", false);
-}
-
 fn metalGraphProgressInterval() usize {
     return platform.env.getenvUsize("ANTFLY_METAL_PARTITION_PROGRESS_INTERVAL") orelse 0;
 }
@@ -4159,13 +3338,9 @@ fn metalGraphProgressEnd() usize {
     return platform.env.getenvUsize("ANTFLY_METAL_PARTITION_PROGRESS_END") orelse std.math.maxInt(usize);
 }
 
-fn metalPartitionFrameDisabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_DISABLE_FRAME", false);
-}
-
 const controlled_frame_chunk_ops: usize = 32;
 
-/// Coarse frame chunking: when `ANTFLY_METAL_FRAME_CHUNK_OPS=N` (N>0), the
+/// Coarse frame chunking: with a nonzero chunk size N, the
 /// partition's single command-buffer frame is split — after every N executed
 /// nodes the executor closes the planned scope, submits+waits the frame (which
 /// releases that chunk's dead/pooled device buffers), then reopens a new frame
@@ -4175,9 +3350,10 @@ const controlled_frame_chunk_ops: usize = 32;
 /// allowed only when the consumer is provably inside the current chunk, so no
 /// deferred/lazy value straddles a submit boundary (regions already execute
 /// atomically within one iteration, so a node-boundary == a region boundary).
-/// An explicit 0 disables chunking. Without an override, controlled requests
-/// use a bounded chunk while offline/uncontrolled execution stays single-frame.
+/// Controlled requests use a bounded chunk while offline/uncontrolled execution
+/// stays single-frame.
 fn frameChunkOpsForExecution(options: ?interpreter.ExecuteOptions) usize {
+    // The GLiNER2 LoRA perf gate sets 128; kept until that measurement moves.
     if (platform.env.getenvUsize("ANTFLY_METAL_FRAME_CHUNK_OPS")) |configured| return configured;
     const execution_options = options orelse return 0;
     if (execution_options.execution_control == null) return 0;
@@ -4197,9 +3373,6 @@ fn deferredProducerConsumerStaysInFrameChunk(
     last_use: []const u32,
 ) bool {
     if (chunk_ops == 0) return true;
-    // Experimental byte-triggered boundaries can split the frame before the
-    // structural consumer even when it lies before the coarse op boundary.
-    if (metalFrameChunkExpiredBytesThreshold() > 0) return false;
     const node_index: usize = @intCast(node_id);
     if (node_index >= last_use.len) return false;
     const consumer_id: NodeId = @intCast(last_use[node_index]);
@@ -4211,12 +3384,6 @@ fn deferredProducerConsumerStaysInFrameChunk(
         if (node_ids[consumer_pos] == consumer_id) return true;
     }
     return false;
-}
-
-fn reservePartitionGraphPlanForExecution(chunk_ops: usize) bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_PARTITION_GRAPH_PLAN", false)) return false;
-    if (chunk_ops == 0) return true;
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_RESERVE_PARTITION_GRAPH_PLAN_WITH_CHUNKS", false);
 }
 
 /// ANTFLY_DISABLE_GRAPH_OUTPUT_OWNED_COPY=1 skips the partition-end
@@ -4235,13 +3402,7 @@ fn graphOutputElisionOverrideDisabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_DISABLE_GRAPH_OUTPUT_ELISION_OVERRIDE", false);
 }
 
-fn metalPartitionPlannedScopeDisabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_DISABLE_PLANNED_SCOPE", false);
-}
-
 fn partitionViewCacheEnabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_PARTITION_VIEW_CACHE", false)) return false;
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_PARTITION_VIEW_CACHE", false)) return true;
     return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
         !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
@@ -4250,16 +3411,7 @@ fn tracePartitionViewCacheEnabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_PARTITION_VIEW_CACHE", false);
 }
 
-fn metalPartitionFusedPatternsDisabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_DISABLE_FUSED_PATTERNS", false);
-}
-
-fn metalPartitionRuntimeCommandsDisabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_DISABLE_RUNTIME_COMMANDS", false);
-}
-
 fn fusedPatternProbingDisabled(exec_ctx: PartitionExecutor.ExecutionContext) bool {
-    if (metalPartitionFusedPatternsDisabled()) return true;
     if (exec_ctx.options) |options| return options.skip_metal_fused_patterns;
     return false;
 }
@@ -4355,86 +3507,24 @@ fn debertaAttentionRuntimeRegionEnabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_ENABLE_DEBERTA_ATTENTION_RUNTIME_REGION", false);
 }
 
-fn debertaFfnForwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_DEBERTA_FFN_FORWARD_RUNTIME_REGION", false)) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_DEBERTA_FFN_FORWARD_RUNTIME_REGION", false);
-}
-
-fn headMlpForwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_HEAD_MLP_FORWARD_RUNTIME_REGION", false)) return false;
-    // ponytail: schema parity caught this fusion; keep it opt-in until the head-MLP contract is fixed.
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_HEAD_MLP_FORWARD_RUNTIME_REGION", false);
-}
-
 fn groupedHeadDotRuntimeCommandEnabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_GROUPED_HEAD_DOT", false)) return false;
     return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
         !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
-/// When set, promote a gather's input operand to device residency before the
-/// gather command. Frozen embedding-table gathers otherwise run the host
-/// fallback (no_input_metal) and force a host-output drain. Default OFF; this
-/// uploads the (possibly large) input per step, so it is an experiment knob
-/// pending a persistent frozen-parameter device cache.
-fn gatherPromoteInputEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_GATHER_PROMOTE_INPUT", false);
-}
-
-fn reducePromoteInputEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_REDUCE_PROMOTE_INPUT", false);
-}
-
-fn lowSyncResidentInputSource(graph: *const Graph, node_id: NodeId) ?NodeId {
-    if (node_id == null_node or node_id >= graph.nodeCount()) return null;
-    const node = graph.node(node_id);
-    const inputs = node.getInputs();
-    if (inputs.len == 0 or inputs[0] == null_node) return null;
-    return switch (node.op) {
-        .gather => if (gatherPromoteInputEnabled()) inputs[0] else null,
-        .reduce_sum, .reduce_max, .reduce_mean => if (reducePromoteInputEnabled()) inputs[0] else null,
-        else => null,
-    };
-}
-
-fn runtimeRegionPlanDisabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_RUNTIME_REGION_PLAN", false);
-}
-
-fn loraBackwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_LORA_BACKWARD_RUNTIME_REGION", false)) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_LORA_BACKWARD_RUNTIME_REGION", true);
-}
-
-fn lowRankLoraBackwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_LOW_RANK_LORA_BACKWARD_RUNTIME_REGION", false)) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_LOW_RANK_LORA_BACKWARD_RUNTIME_REGION", false);
-}
-
 fn rankAdapterBackwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_RANK_ADAPTER_BACKWARD_RUNTIME_REGION", false)) return false;
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_RANK_ADAPTER_BACKWARD_RUNTIME_REGION", false)) return true;
     return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
         !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
 fn ffnGeluBackwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_FFN_GELU_BACKWARD_RUNTIME_REGION", false)) return false;
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_FFN_GELU_BACKWARD_RUNTIME_REGION", false)) return true;
     return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
         !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
 fn rank1DotSpecializationEnabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_RANK1_DOT_SPECIALIZATION", false)) return false;
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_RANK1_DOT_SPECIALIZATION", false)) return true;
     return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
         !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
-}
-
-fn rawLinearBiasPairRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_RAW_LINEAR_BIAS_PAIR_RUNTIME_REGION", false)) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_RAW_LINEAR_BIAS_PAIR_RUNTIME_REGION", true);
 }
 
 /// Training-graph-executor runs require bit-parity with the direct
@@ -4445,34 +3535,10 @@ fn rawLinearBiasPairRuntimeRegionEnabled() bool {
 /// training graph (first at the [127,768] x [768,768]ᵀ relative-position
 /// projection). When the training graph executor is active, decline those
 /// region matches so the dots execute through the interpreter-equivalent
-/// dot_general command instead. `ANTFLY_METAL_ENABLE_RAW_LINEAR_RUNTIME_REGIONS_IN_TRAINING=1`
-/// restores the previous behavior.
+/// dot_general command instead.
 fn rawLinearRuntimeRegionsSuppressedForTraining() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_RAW_LINEAR_RUNTIME_REGIONS_IN_TRAINING", false)) return false;
     return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
         !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
-}
-
-fn gatedFfnGraphFusionDisabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_GATED_FFN_GRAPH_FUSION", false);
-}
-
-fn gatedFfnGraphFusionEnabled() bool {
-    if (gatedFfnGraphFusionDisabled()) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_GATED_FFN_GRAPH_FUSION", true);
-}
-
-fn attentionOutputResidualGraphFusionDisabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_ATTENTION_OUTPUT_RESIDUAL_GRAPH_FUSION", false);
-}
-
-fn attentionOutputResidualGraphFusionEnabled() bool {
-    if (attentionOutputResidualGraphFusionDisabled()) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_ATTENTION_OUTPUT_RESIDUAL_GRAPH_FUSION", true);
-}
-
-fn debertaEncoderLoraLayerRuntimeRegionEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_DEBERTA_ENCODER_LAYER_LORA_REGION", false);
 }
 
 fn buildRuntimeRegionPlan(
@@ -4520,14 +3586,10 @@ fn buildRuntimeRegionPlan(
     // Hoist the env-flag region gates out of the per-node loop below — each is an
     // uncached getenv (an environ scan, and several read 2-4 vars), so reading them
     // once per plan build instead of once per node avoids O(nodes * gates) scans.
-    const deberta_encoder_lora_enabled = debertaEncoderLoraLayerRuntimeRegionEnabled();
-    const deberta_ffn_forward_enabled = debertaFfnForwardRuntimeRegionEnabled();
-    const head_mlp_forward_enabled = headMlpForwardRuntimeRegionEnabled();
-    const raw_linear_bias_pair_enabled = rawLinearBiasPairRuntimeRegionEnabled();
+    // Opt-in kept for GLiNER2 LoRA training; the perf gate turns it on.
+    const deberta_encoder_lora_enabled = platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_DEBERTA_ENCODER_LAYER_LORA_REGION", false);
     const deberta_attention_enabled = debertaAttentionRuntimeRegionEnabled();
     const rank_adapter_backward_enabled = rankAdapterBackwardRuntimeRegionEnabled();
-    const low_rank_lora_backward_enabled = lowRankLoraBackwardRuntimeRegionEnabled();
-    const lora_backward_enabled = loraBackwardRuntimeRegionEnabled();
     const ffn_gelu_backward_enabled = ffnGeluBackwardRuntimeRegionEnabled();
     for (node_ids, 0..) |node_id, node_pos| {
         const i: usize = @intCast(node_id);
@@ -4538,22 +3600,6 @@ fn buildRuntimeRegionPlan(
             if (matchDebertaEncoderLoraLayerPattern(graph, node_ids, node_pos, reachable, skipped, regions)) |pattern| {
                 regions[node_pos] = .{ .deberta_encoder_lora_layer = pattern };
                 markDebertaEncoderLoraLayerSkipped(skipped, pattern);
-                region_count += 1;
-                continue;
-            }
-        }
-        if (deberta_ffn_forward_enabled) {
-            if (matchDebertaFfnForwardPattern(graph, node_ids, node_pos, reachable, skipped)) |pattern| {
-                regions[node_pos] = .{ .deberta_ffn_forward = pattern };
-                markDebertaFfnForwardSkipped(skipped, pattern);
-                region_count += 1;
-                continue;
-            }
-        }
-        if (head_mlp_forward_enabled) {
-            if (matchHeadMlpForwardPattern(graph, node_ids, node_pos, reachable, skipped)) |pattern| {
-                regions[node_pos] = .{ .deberta_ffn_forward = pattern };
-                markDebertaFfnForwardSkipped(skipped, pattern);
                 region_count += 1;
                 continue;
             }
@@ -4569,7 +3615,7 @@ fn buildRuntimeRegionPlan(
                 continue;
             }
         }
-        if (!raw_linear_regions_suppressed and raw_linear_bias_pair_enabled) {
+        if (!raw_linear_regions_suppressed) {
             if (matchRawLinearBiasPairPattern(graph, node_ids, node_pos, reachable, last_use, skipped)) |pattern| {
                 regions[node_pos] = .{ .raw_linear_bias_pair = pattern };
                 markRawLinearBiasPairSkipped(skipped, pattern);
@@ -4617,23 +3663,12 @@ fn buildRuntimeRegionPlan(
                 continue;
             }
         }
-        if (low_rank_lora_backward_enabled) {
-            if (matchLowRankLoraBackwardPattern(graph, node_ids, node_pos, reachable, skipped)) |pattern| {
-                regions[node_pos] = .{ .low_rank_lora_backward = pattern };
-                pre_skip_stats.add(markLowRankLoraBackwardPreSkipped(graph, reachable, skipped, pre_skipped_by_region, pattern));
-                markLowRankLoraBackwardSkipped(skipped, pattern);
-                region_count += 1;
-                continue;
-            }
-        }
-        if (lora_backward_enabled) {
-            if (matchLoraBackwardPattern(graph, node_ids, node_pos, reachable, skipped)) |pattern| {
-                regions[node_pos] = .{ .lora_backward = pattern };
-                pre_skip_stats.add(markLoraBackwardPreSkipped(graph, reachable, skipped, pre_skipped_by_region, pattern));
-                markLoraBackwardSkipped(skipped, pattern);
-                region_count += 1;
-                continue;
-            }
+        if (matchLoraBackwardPattern(graph, node_ids, node_pos, reachable, skipped)) |pattern| {
+            regions[node_pos] = .{ .lora_backward = pattern };
+            pre_skip_stats.add(markLoraBackwardPreSkipped(graph, reachable, skipped, pre_skipped_by_region, pattern));
+            markLoraBackwardSkipped(skipped, pattern);
+            region_count += 1;
+            continue;
         }
         if (ffn_gelu_backward_enabled) {
             if (matchFfnGeluBackwardPattern(graph, node_ids, node_pos, reachable, skipped)) |pattern| {
@@ -4674,28 +3709,24 @@ fn buildRuntimeRegionPlan(
             continue;
         }
 
-        if (attentionOutputResidualGraphFusionEnabled()) {
-            if (matchAttentionOutputResidualPattern(graph, node_ids, node_pos, reachable, skipped, last_use)) |pattern| {
-                regions[node_pos] = .{ .attention_output_residual = pattern };
-                markAttentionOutputResidualSkipped(skipped, pattern);
-                region_count += 1;
-                continue;
-            }
+        if (matchAttentionOutputResidualPattern(graph, node_ids, node_pos, reachable, skipped, last_use)) |pattern| {
+            regions[node_pos] = .{ .attention_output_residual = pattern };
+            markAttentionOutputResidualSkipped(skipped, pattern);
+            region_count += 1;
+            continue;
         }
 
-        if (gatedFfnGraphFusionEnabled()) {
-            if (matchRmsNormGatedFfnResidualPattern(graph, node_ids, node_pos, reachable, skipped, last_use)) |pattern| {
-                regions[node_pos] = .{ .rms_norm_gated_ffn_residual = pattern };
-                markRmsNormGatedFfnResidualSkipped(skipped, pattern);
-                region_count += 1;
-                continue;
-            }
-            if (matchGatedFfnResidualPattern(graph, node_ids, node_pos, reachable, skipped, last_use)) |pattern| {
-                regions[node_pos] = .{ .gated_ffn_residual = pattern };
-                markGatedFfnResidualSkipped(skipped, pattern);
-                region_count += 1;
-                continue;
-            }
+        if (matchRmsNormGatedFfnResidualPattern(graph, node_ids, node_pos, reachable, skipped, last_use)) |pattern| {
+            regions[node_pos] = .{ .rms_norm_gated_ffn_residual = pattern };
+            markRmsNormGatedFfnResidualSkipped(skipped, pattern);
+            region_count += 1;
+            continue;
+        }
+        if (matchGatedFfnResidualPattern(graph, node_ids, node_pos, reachable, skipped, last_use)) |pattern| {
+            regions[node_pos] = .{ .gated_ffn_residual = pattern };
+            markGatedFfnResidualSkipped(skipped, pattern);
+            region_count += 1;
+            continue;
         }
 
         if (matchPleResidualPattern(graph, node_ids, node_pos, reachable, skipped)) |pattern| {
@@ -6839,7 +5870,6 @@ fn tryExecuteAttentionOutputResidualPattern(
     skipped_nodes: []bool,
     last_use: []const u32,
 ) !bool {
-    if (!attentionOutputResidualGraphFusionEnabled()) return false;
     const pattern = matchAttentionOutputResidualPattern(graph, node_ids, node_pos, reachable, skipped_nodes, last_use) orelse return false;
     const prepared = (try prepareAttentionOutputResidualRegion(graph, &PreparationBackend{ .backend = cb, .nonce = metal_compute_mod.nextPreparationNonce() }, values, pattern, exec_ctx.stats)) orelse return false;
     return executeAttentionOutputResidualPattern(
@@ -7132,7 +6162,6 @@ fn tryExecuteRmsNormGatedFfnResidualPattern(
     last_use: []const u32,
     stats: ?*PartitionExecutor.ExecutionStats,
 ) !bool {
-    if (!gatedFfnGraphFusionEnabled()) return false;
     const pattern = matchRmsNormGatedFfnResidualPattern(graph, node_ids, node_pos, reachable, skipped_nodes, last_use) orelse return false;
     const prepared = (try prepareRmsNormGatedFfnResidualRegion(graph, &PreparationBackend{ .backend = cb, .nonce = metal_compute_mod.nextPreparationNonce() }, values, pattern, stats)) orelse return false;
     return executeRmsNormGatedFfnResidualPattern(
@@ -7242,7 +6271,6 @@ fn tryExecuteGatedFfnResidualPattern(
     last_use: []const u32,
     stats: ?*PartitionExecutor.ExecutionStats,
 ) !bool {
-    if (!gatedFfnGraphFusionEnabled()) return false;
     const pattern = matchGatedFfnResidualPattern(graph, node_ids, node_pos, reachable, skipped_nodes, last_use) orelse {
         if (traceMetalGraphFusionsEnabled()) traceGatedFfnResidualCandidate(graph, node_ids, node_pos, reachable, skipped_nodes, last_use);
         return false;
@@ -9309,11 +8337,6 @@ fn executeFfnGeluBackwardOutputPattern(
     pattern: FfnGeluBackwardPattern,
     skipped_nodes: []bool,
 ) !bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_FFN_GELU_BACKWARD_OUTPUT_CHAIN", false)) {
-        traceFfnGeluBackwardOutputDecline("disabled", pattern, 0, 0);
-        return false;
-    }
-
     const first_dot_node = graph.node(pattern.first_dot_id);
     const first_attrs = switch (first_dot_node.op) {
         .dot_general => |attrs| attrs,
@@ -9473,10 +8496,8 @@ fn executeFfnGeluBackwardChainPattern(
     pattern: FfnGeluBackwardPattern,
     skipped_nodes: []bool,
 ) !bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_FFN_GELU_BACKWARD_CHAIN", false)) return false;
-    if (!platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_FFN_GELU_BACKWARD_CHAIN", false) and
-        !(platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-            !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false)))
+    if (!(platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false)))
     {
         return false;
     }
@@ -9666,7 +8687,7 @@ fn tryExecuteGroupedHeadDotPattern(
     runtime_region_plan: RuntimeRegionPlan,
     stats: ?*PartitionExecutor.ExecutionStats,
 ) !bool {
-    if (!groupedHeadDotRuntimeCommandEnabled() or metalPartitionRuntimeCommandsDisabled()) return false;
+    if (!groupedHeadDotRuntimeCommandEnabled()) return false;
     if (node_pos >= node_ids.len) return false;
 
     var candidates: [8]GroupedHeadDotCandidate = undefined;
@@ -10309,117 +9330,6 @@ fn matchDebertaFfnForwardPattern(
     };
 }
 
-fn matchHeadMlpForwardPattern(
-    graph: *const Graph,
-    node_ids: []const NodeId,
-    node_pos: usize,
-    reachable: []const bool,
-    skipped_nodes: []const bool,
-) ?DebertaFfnForwardPattern {
-    const first = matchDebertaFfnLinearFromBaseDot(graph, node_ids, node_pos, reachable, skipped_nodes) orelse return null;
-    if (first.rows == 0 or first.in_dim == 0 or first.out_dim == 0) return traceDebertaFfnForwardMatchDecline("head_zero_shape", node_ids[node_pos], null, null, null);
-    const first_name = graph.parameterName(graph.node(first.weight_id));
-    if (!isGlinerHeadMlpFirstWeightName(first_name)) return null;
-    traceDebertaFfnForwardMatchCandidate("head_first_linear", first);
-
-    var relu_candidate_count: usize = 0;
-    var matched: ?DebertaFfnForwardPattern = null;
-    var node_id: NodeId = 0;
-    while (node_id < graph.nodeCount()) : (node_id += 1) {
-        if (!isReachableUnskippedNode(reachable, skipped_nodes, node_id)) continue;
-        const relu = matchReluActivationConsumerNode(graph, reachable, skipped_nodes, node_id, first.output_id) orelse continue;
-        relu_candidate_count += 1;
-        const relu_node = graph.node(relu.output_id);
-        if (!relu_node.output_shape.eq(graph.node(first.output_id).output_shape)) {
-            _ = traceDebertaFfnForwardMatchDecline("head_relu_shape", first.dot_id, first.output_id, relu.output_id, null);
-            continue;
-        }
-
-        const output_dot_id = findHeadMlpBaseDotConsumer(graph, relu.output_id, first.rows, reachable, skipped_nodes) orelse {
-            _ = traceDebertaFfnForwardMatchDecline("head_missing_output_dot", first.dot_id, first.output_id, relu.output_id, null);
-            continue;
-        };
-        const output_pos = findNodePos(node_ids, output_dot_id) orelse {
-            _ = traceDebertaFfnForwardMatchDecline("head_missing_output_pos", first.dot_id, first.output_id, relu.output_id, output_dot_id);
-            continue;
-        };
-        const second = matchDebertaFfnLinearFromBaseDot(graph, node_ids, output_pos, reachable, skipped_nodes) orelse {
-            _ = traceDebertaFfnForwardMatchDecline("head_bad_second_linear", first.dot_id, first.output_id, relu.output_id, output_dot_id);
-            continue;
-        };
-        const second_name = graph.parameterName(graph.node(second.weight_id));
-        if (!isGlinerHeadMlpWeightPair(first_name, second_name)) {
-            _ = traceDebertaFfnForwardMatchDecline("head_weight_pair", first.dot_id, first.output_id, relu.output_id, second.dot_id);
-            continue;
-        }
-        if (second.input_id != relu.output_id) {
-            _ = traceDebertaFfnForwardMatchDecline("head_second_input", first.dot_id, first.output_id, relu.output_id, second.input_id);
-            continue;
-        }
-        if (second.rows != first.rows or second.in_dim != first.out_dim) {
-            _ = traceDebertaFfnForwardMatchDecline("head_second_shape", first.dot_id, first.output_id, relu.output_id, second.dot_id);
-            continue;
-        }
-        if (matched != null) return traceDebertaFfnForwardMatchDecline("head_ambiguous_match", first.dot_id, first.output_id, relu.output_id, second.dot_id);
-        traceDebertaFfnForwardMatchCandidate("head_matched", second);
-        matched = .{
-            .first_dot_id = first.dot_id,
-            .first_base_add_id = first.base_add_id,
-            .first_add_id = first.output_id,
-            .gelu_id = relu.output_id,
-            .output_dot_id = second.dot_id,
-            .output_base_add_id = second.base_add_id,
-            .output_add_id = second.output_id,
-            .input_id = first.input_id,
-            .first_weight_id = first.weight_id,
-            .first_bias_id = first.bias_id,
-            .second_weight_id = second.weight_id,
-            .second_bias_id = second.bias_id,
-            .activation_aux_id = relu.aux_id,
-            .first_lora = first.lora,
-            .second_lora = second.lora,
-            .rows = first.rows,
-            .hidden_size = first.in_dim,
-            .intermediate_size = first.out_dim,
-            .output_size = second.out_dim,
-            .activation = .relu,
-            .is_head_mlp = true,
-        };
-    }
-    if (matched) |pattern| return pattern;
-    if (relu_candidate_count == 0) {
-        traceDebertaFfnForwardConsumers(graph, reachable, skipped_nodes, first.output_id, "head_missing_relu");
-        return traceDebertaFfnForwardMatchDecline("head_missing_relu", first.dot_id, first.output_id, null, null);
-    }
-    return traceDebertaFfnForwardMatchDecline("head_no_matching_output", first.dot_id, first.output_id, null, null);
-}
-
-fn isGlinerHeadMlpFirstWeightName(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, "classifier.0.weight") or
-        std.mem.endsWith(u8, name, "count_pred.0.weight") or
-        std.mem.endsWith(u8, name, "span_rep.span_rep_layer.project_start.0.weight") or
-        std.mem.endsWith(u8, name, "span_rep.span_rep_layer.project_end.0.weight") or
-        std.mem.endsWith(u8, name, "span_rep.span_rep_layer.out_project.0.weight") or
-        std.mem.endsWith(u8, name, "count_embed.transformer.out_projector.0.weight") or
-        std.mem.endsWith(u8, name, "count_embed.transformer.out_projector.2.weight");
-}
-
-fn isGlinerHeadMlpWeightPair(first_name: []const u8, second_name: []const u8) bool {
-    const pairs = [_]struct { first: []const u8, second: []const u8 }{
-        .{ .first = "classifier.0.weight", .second = "classifier.2.weight" },
-        .{ .first = "count_pred.0.weight", .second = "count_pred.2.weight" },
-        .{ .first = "span_rep.span_rep_layer.project_start.0.weight", .second = "span_rep.span_rep_layer.project_start.3.weight" },
-        .{ .first = "span_rep.span_rep_layer.project_end.0.weight", .second = "span_rep.span_rep_layer.project_end.3.weight" },
-        .{ .first = "span_rep.span_rep_layer.out_project.0.weight", .second = "span_rep.span_rep_layer.out_project.3.weight" },
-        .{ .first = "count_embed.transformer.out_projector.0.weight", .second = "count_embed.transformer.out_projector.2.weight" },
-        .{ .first = "count_embed.transformer.out_projector.2.weight", .second = "count_embed.transformer.out_projector.4.weight" },
-    };
-    for (pairs) |pair| {
-        if (std.mem.endsWith(u8, first_name, pair.first) and std.mem.endsWith(u8, second_name, pair.second)) return true;
-    }
-    return false;
-}
-
 fn traceDebertaFfnForwardMatchDecline(reason: []const u8, dot_id: NodeId, output_id: ?NodeId, gelu_id: ?NodeId, detail_id: ?NodeId) ?DebertaFfnForwardPattern {
     if (traceDebertaFfnForwardMatchingEnabled()) {
         std.debug.print(
@@ -10690,34 +9600,6 @@ fn findDebertaFfnBaseDotConsumer(
     return found;
 }
 
-fn findHeadMlpBaseDotConsumer(
-    graph: *const Graph,
-    producer_id: NodeId,
-    rows: usize,
-    reachable: []const bool,
-    skipped_nodes: []const bool,
-) ?NodeId {
-    var found: ?NodeId = null;
-    var node_id: NodeId = 0;
-    while (node_id < graph.nodeCount()) : (node_id += 1) {
-        if (!isReachableUnskippedNode(reachable, skipped_nodes, node_id)) continue;
-        const node = graph.node(node_id);
-        const attrs = switch (node.op) {
-            .dot_general => |dot_attrs| dot_attrs,
-            else => continue,
-        };
-        if (!isLinearDotAttrs(attrs) or node.num_inputs < 2 or node.inputs[0] != producer_id) continue;
-        const shape = node.output_shape;
-        if (shape.rank() != 2) continue;
-        if (shapeDimUsize(shape, 0) != rows) continue;
-        const weight_id = sourceParameterFromSimpleTranspose(graph, node.inputs[1]) orelse continue;
-        if (isLoRAAdapterParameterName(graph.parameterName(graph.node(weight_id)))) continue;
-        if (found != null) return null;
-        found = node_id;
-    }
-    return found;
-}
-
 fn singleExactGeluConsumerForInput(
     graph: *const Graph,
     producer_id: NodeId,
@@ -10738,44 +9620,6 @@ fn singleExactGeluConsumerForInput(
         found = node_id;
     }
     return found;
-}
-
-fn matchReluActivationConsumerNode(
-    graph: *const Graph,
-    reachable: []const bool,
-    skipped_nodes: []const bool,
-    node_id: NodeId,
-    producer_id: NodeId,
-) ?ReluActivationConsumerMatch {
-    if (node_id == null_node or node_id >= graph.nodeCount()) return null;
-    const node = graph.node(node_id);
-    switch (node.op) {
-        .fused_relu => {
-            if (node.num_inputs < 1 or node.inputs[0] != producer_id) return null;
-            return .{ .output_id = node_id };
-        },
-        .where_select => {
-            if (node.num_inputs < 3) return null;
-            if (node.inputs[2] != producer_id) return null;
-            const zero = scalarConstantF32(graph, node.inputs[1]) orelse return null;
-            if (zero != 0.0) return null;
-
-            const cmp_id = node.inputs[0];
-            if (cmp_id == null_node or !isReachableUnskippedNode(reachable, skipped_nodes, cmp_id)) return null;
-            const cmp = graph.node(cmp_id);
-            switch (cmp.op) {
-                .less_than => {},
-                else => return null,
-            }
-            if (cmp.num_inputs < 2 or cmp.inputs[0] != producer_id) return null;
-            const threshold = scalarConstantF32(graph, cmp.inputs[1]) orelse return null;
-            if (threshold != 0.0) return null;
-
-            const aux_id = if (hasOnlyExpectedUses(graph, reachable, skipped_nodes, cmp_id, &.{node_id})) cmp_id else null_node;
-            return .{ .output_id = node_id, .aux_id = aux_id };
-        },
-        else => return null,
-    }
 }
 
 fn linearBiasForAdd(graph: *const Graph, add_id: NodeId, producer_id: NodeId, expected_dim: usize) ?NodeId {
@@ -14230,8 +13074,6 @@ fn tryExecuteMetalCommand(
     exec_state: *interpreter.ExecState,
     output_hint: ?CT,
     attn_mask_cache: ?*AttnMaskCache,
-    stats: ?*PartitionExecutor.ExecutionStats,
-    resident_input_cache: ?*ResidentInputCache,
 ) !?CT {
     const n = graph.node(node_id);
     const inputs = n.getInputs();
@@ -14314,7 +13156,7 @@ fn tryExecuteMetalCommand(
         .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs => try executeRuntimeUnary(cb, values, inputs, ops_mod.kernel_descriptor.unary(n.op).?, output_hint),
         .slice => |attrs| try executeRuntimeSlice(graph, cb, values, inputs, attrs),
         .concat_prim => |attrs| try executeRuntimeConcatPrim(graph, cb, values, inputs, attrs),
-        .gather => |attrs| try executeRuntimeGather(graph, cb, values, node_id, inputs, attrs, stats, resident_input_cache),
+        .gather => |attrs| try executeRuntimeGather(graph, cb, values, inputs, attrs),
         .scatter_add => |attrs| try executeRuntimeScatterAdd(graph, cb, values, node_id, inputs, attrs),
         .convert_dtype => |attrs| try executeRuntimeConvertDType(graph, cb, values, inputs, attrs),
         .fused_gelu => try executeRuntimeActivation(cb, values, inputs, .gelu, n.output_shape, output_hint),
@@ -14333,9 +13175,9 @@ fn tryExecuteMetalCommand(
         .div => try executeRuntimeBinary(graph, cb, values, node_id, inputs, n.output_shape, .divide, output_hint),
         .less_than => try executeRuntimeBinary(graph, cb, values, node_id, inputs, n.output_shape, .less_than, null),
         .where_select => try executeRuntimeWhereSelect(cb, values, inputs),
-        .reduce_sum => |attrs| try executeRuntimeReduce(graph, cb, values, inputs, attrs, .sum, output_hint, stats, resident_input_cache),
-        .reduce_max => |attrs| try executeRuntimeReduce(graph, cb, values, inputs, attrs, .max, output_hint, stats, resident_input_cache),
-        .reduce_mean => |attrs| try executeRuntimeReduce(graph, cb, values, inputs, attrs, .mean, output_hint, stats, resident_input_cache),
+        .reduce_sum => |attrs| try executeRuntimeReduce(graph, cb, values, inputs, attrs, .sum, output_hint),
+        .reduce_max => |attrs| try executeRuntimeReduce(graph, cb, values, inputs, attrs, .max, output_hint),
+        .reduce_mean => |attrs| try executeRuntimeReduce(graph, cb, values, inputs, attrs, .mean, output_hint),
         .fused_softmax => |attrs| try executeRuntimeSoftmax(cb, values, inputs, attrs.dim),
         .fused_log_softmax => |attrs| try executeRuntimeLogSoftmax(cb, values, inputs, attrs.dim),
         .fused_masked_bce_with_logits_loss => |attrs| blk: {
@@ -14791,50 +13633,26 @@ fn executeRuntimeReduce(
     attrs: anytype,
     comptime op: RuntimeReduceOp,
     output_hint: ?CT,
-    stats: ?*PartitionExecutor.ExecutionStats,
-    resident_input_cache: ?*ResidentInputCache,
 ) !?CT {
     const input = valueFor(values, inputs[0]) orelse return null;
     var in_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
     const in_shape = try fillShapeDims(graph.node(inputs[0]).output_shape, &in_shape_buf);
     const axes = attrs.axes[0..attrs.num_axes];
-    var cached_input: ?CT = null;
-    if (resident_input_cache) |cache| {
-        cached_input = try cache.residentValueForConsumer(cb, graph, inputs[0], input, stats);
-    }
-    const promote_input = cached_input == null and cb.kind() == .metal and reducePromoteInputEnabled() and !isMetalDeviceResident(cb, input);
-    const promotion_start_ns = if (promote_input) metalPartitionNowNs() else 0;
-    const input_resident = if (cached_input) |cached|
-        TemporaryMetalResidentValue{ .value = cached }
-    else if (promote_input)
-        try temporaryMetalResidentValue(cb, input)
-    else
-        TemporaryMetalResidentValue{ .value = input };
-    defer input_resident.deinit(cb);
-    if (promote_input and isMetalDeviceResident(cb, input_resident.value)) {
-        if (stats) |s| {
-            s.metal_reduce_input_promotions += 1;
-            s.metal_reduce_input_promotion_ns += metalPartitionNowNs() - promotion_start_ns;
-            if (tensorElementCount(graph.node(inputs[0]).output_shape)) |elems| {
-                s.metal_reduce_input_promotion_bytes += @intCast(elems * @sizeOf(f32));
-            }
-        }
-    }
-    // Slot-bound output: last-axis reduce directly into the pooled buffer.
+    // Output hint: last-axis reduce directly into the caller's buffer.
     if (output_hint) |hint| {
-        if (isMetalDeviceResident(cb, input_resident.value)) {
+        if (isMetalDeviceResident(cb, input)) {
             const kind_id: u32 = switch (op) {
                 .sum => 0,
                 .max => 1,
                 .mean => 2,
             };
-            if (try metal_compute_mod.MetalCompute.reduceLastDimInto(cb, input_resident.value, axes, in_shape, kind_id, hint)) |out| return out;
+            if (try metal_compute_mod.MetalCompute.reduceLastDimInto(cb, input, axes, in_shape, kind_id, hint)) |out| return out;
         }
     }
     return switch (op) {
-        .sum => cb.primReduceSum(input_resident.value, axes, in_shape),
-        .max => cb.primReduceMax(input_resident.value, axes, in_shape),
-        .mean => cb.primReduceMean(input_resident.value, axes, in_shape),
+        .sum => cb.primReduceSum(input, axes, in_shape),
+        .max => cb.primReduceMax(input, axes, in_shape),
+        .mean => cb.primReduceMean(input, axes, in_shape),
     } catch |err| switch (err) {
         error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
         else => return err,
@@ -15757,11 +14575,8 @@ fn executeRuntimeGather(
     graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
-    node_id: NodeId,
     inputs: []const NodeId,
     attrs: anytype,
-    stats: ?*PartitionExecutor.ExecutionStats,
-    resident_input_cache: ?*ResidentInputCache,
 ) !?CT {
     if (inputs.len < 2 or attrs.nd or attrs.elements) return null;
     var input_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
@@ -15770,33 +14585,7 @@ fn executeRuntimeGather(
     const indices_value = valueFor(values, inputs[1]) orelse return null;
     const indices = try temporaryMetalResidentValue(cb, indices_value);
     defer indices.deinit(cb);
-    var cached_input: ?CT = null;
-    if (resident_input_cache) |cache| {
-        cached_input = try cache.residentValueForConsumer(cb, graph, inputs[0], input_value, stats);
-    }
-    const input_bytes = if (tensorElementCount(graph.node(inputs[0]).output_shape)) |elems| elems * @sizeOf(f32) else 0;
-    const output_bytes = if (tensorElementCount(graph.node(node_id).output_shape)) |elems| elems * @sizeOf(f32) else 0;
-    const promote_output = cached_input == null and cb.kind() == .metal and gatherPromoteInputEnabled() and !isMetalDeviceResident(cb, input_value) and output_bytes > 0 and input_bytes > output_bytes;
-    const promote_input = cached_input == null and !promote_output and cb.kind() == .metal and gatherPromoteInputEnabled() and !isMetalDeviceResident(cb, input_value);
-    const promotion_start_ns = if (promote_input) metalPartitionNowNs() else 0;
-    const input_resident = if (cached_input) |cached|
-        TemporaryMetalResidentValue{ .value = cached }
-    else if (promote_input)
-        try temporaryMetalResidentValue(cb, input_value)
-    else
-        TemporaryMetalResidentValue{ .value = input_value };
-    defer input_resident.deinit(cb);
-    if (promote_input and isMetalDeviceResident(cb, input_resident.value)) {
-        if (stats) |s| {
-            s.metal_gather_input_promotions += 1;
-            s.metal_gather_input_promotion_ns += metalPartitionNowNs() - promotion_start_ns;
-            if (tensorElementCount(graph.node(inputs[0]).output_shape)) |elems| {
-                s.metal_gather_input_promotion_bytes += @intCast(elems * @sizeOf(f32));
-            }
-        }
-    }
-
-    if (!promote_output and attrs.axis == 0) gather_add_bias: {
+    if (attrs.axis == 0) gather_add_bias: {
         const biased = ops_mod.kernel_descriptor.MatrixColumnBias.match(graph, inputs[0]) orelse break :gather_add_bias;
         var matrix_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
         const matrix_shape = try fillShapeDims(biased.matrix_shape, &matrix_shape_buf);
@@ -15809,27 +14598,10 @@ fn executeRuntimeGather(
         if (fused) |output| return output;
     }
 
-    const gathered = cb.primGather(input_resident.value, indices.value, attrs.axis, input_shape) catch |err| switch (err) {
+    const gathered = cb.primGather(input_value, indices.value, attrs.axis, input_shape) catch |err| switch (err) {
         error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedTensorType, error.UnsupportedShape, error.ShapeMismatch, error.InvalidTensorShape => null,
         else => return err,
     };
-    if (promote_output) {
-        if (gathered) |host_result| {
-            if (!isMetalDeviceResident(cb, host_result)) {
-                errdefer cb.free(host_result);
-                const output_promotion_start_ns = metalPartitionNowNs();
-                if (try makeMetalDeviceResident(cb, host_result)) |device_result| {
-                    if (stats) |s| {
-                        s.metal_gather_output_promotions += 1;
-                        s.metal_gather_output_promotion_ns += metalPartitionNowNs() - output_promotion_start_ns;
-                        s.metal_gather_output_promotion_bytes += @intCast(output_bytes);
-                    }
-                    if (device_result != host_result) cb.free(host_result);
-                    return device_result;
-                }
-            }
-        }
-    }
     return gathered;
 }
 
@@ -17497,7 +16269,6 @@ test "metal partition executor fuses sibling no-bias linears into one pair comma
 // Exercise the same cold structural proof and elision accounting used to
 // install routes. No Metal runtime is needed until immutable weights bind.
 fn expectDecoderDispatchRequirements(graph: *const Graph, nodes: []const NodeId, reachable: []const bool, last_use: []const u32, expected: []const std.meta.Tag(region_schedule.DispatchRequirement)) !void {
-    if (!ownedFramePolicyAvailable()) return;
     const Stub = struct {
         fn kind(_: *anyopaque) ops_mod.BackendKind {
             return .metal;
@@ -17836,192 +16607,6 @@ test "metal partition executor recognizes lora-wrapped deberta ffn forward graph
     try std.testing.expectEqual(out, second_adapter.output);
     try std.testing.expectEqual(w2_lora_b_t, second_adapter.transposes[1].?);
     try std.testing.expectEqual(@as(f32, 2), second_adapter.coefficient);
-}
-
-test "metal partition executor recognizes gliner head relu mlp forward graph region" {
-    const allocator = std.testing.allocator;
-    var g = Graph.init(allocator);
-    defer g.deinit();
-    var b = ml.graph.Builder.init(&g);
-
-    const rows: usize = 3;
-    const hidden: usize = 4;
-    const intermediate: usize = 8;
-    const output_dim: usize = 1;
-    const x = try b.parameter("schema_hidden", ml.graph.Shape.init(.f32, &.{ rows, hidden }));
-    const w1 = try b.parameter("classifier.0.weight", ml.graph.Shape.init(.f32, &.{ intermediate, hidden }));
-    const b1 = try b.parameter("classifier.0.bias", ml.graph.Shape.init(.f32, &.{intermediate}));
-    const w2 = try b.parameter("classifier.2.weight", ml.graph.Shape.init(.f32, &.{ output_dim, intermediate }));
-    const b2 = try b.parameter("classifier.2.bias", ml.graph.Shape.init(.f32, &.{output_dim}));
-
-    const w1_t = try b.transpose(w1, &.{ 1, 0 });
-    const first_dot = try b.matmul(x, w1_t);
-    const first_add = try b.add(first_dot, b1);
-    const relu = try b.relu(first_add);
-    const w2_t = try b.transpose(w2, &.{ 1, 0 });
-    const output_dot = try b.matmul(relu, w2_t);
-    const out = try b.add(output_dot, b2);
-    try g.markOutput(out);
-
-    const reachable = try interpreter.computeReachable(allocator, &g);
-    defer allocator.free(reachable);
-    const node_ids = try allocator.alloc(NodeId, @intCast(g.nodeCount()));
-    defer allocator.free(node_ids);
-    for (node_ids, 0..) |*node_id, idx| node_id.* = @intCast(idx);
-    const skipped = try allocator.alloc(bool, node_ids.len);
-    defer allocator.free(skipped);
-    @memset(skipped, false);
-
-    const pattern = matchHeadMlpForwardPattern(&g, node_ids, @intCast(first_dot), reachable, skipped) orelse return error.ExpectedHeadMlpForwardPattern;
-    try std.testing.expectEqual(first_dot, pattern.first_dot_id);
-    try std.testing.expectEqual(first_add, pattern.first_add_id);
-    try std.testing.expectEqual(relu, pattern.gelu_id);
-    try std.testing.expectEqual(output_dot, pattern.output_dot_id);
-    try std.testing.expectEqual(out, pattern.output_add_id);
-    try std.testing.expectEqual(w1, pattern.first_weight_id);
-    try std.testing.expectEqual(b1, pattern.first_bias_id);
-    try std.testing.expectEqual(w2, pattern.second_weight_id);
-    try std.testing.expectEqual(b2, pattern.second_bias_id);
-    try std.testing.expectEqual(@as(usize, rows), pattern.rows);
-    try std.testing.expectEqual(@as(usize, hidden), pattern.hidden_size);
-    try std.testing.expectEqual(@as(usize, intermediate), pattern.intermediate_size);
-    try std.testing.expectEqual(@as(usize, output_dim), pattern.output_size);
-    try std.testing.expectEqual(ops_mod.DecoderRuntimeActivationKind.relu, pattern.activation);
-    try std.testing.expect(pattern.is_head_mlp);
-}
-
-test "metal partition executor recognizes gliner head decomposed relu mlp forward graph region" {
-    const allocator = std.testing.allocator;
-    var g = Graph.init(allocator);
-    defer g.deinit();
-    var b = ml.graph.Builder.init(&g);
-
-    const rows: usize = 3;
-    const hidden: usize = 4;
-    const intermediate: usize = 8;
-    const output_dim: usize = 1;
-    const x = try b.parameter("schema_hidden", ml.graph.Shape.init(.f32, &.{ rows, hidden }));
-    const w1 = try b.parameter("classifier.0.weight", ml.graph.Shape.init(.f32, &.{ intermediate, hidden }));
-    const b1 = try b.parameter("classifier.0.bias", ml.graph.Shape.init(.f32, &.{intermediate}));
-    const w2 = try b.parameter("classifier.2.weight", ml.graph.Shape.init(.f32, &.{ output_dim, intermediate }));
-    const b2 = try b.parameter("classifier.2.bias", ml.graph.Shape.init(.f32, &.{output_dim}));
-
-    const w1_t = try b.transpose(w1, &.{ 1, 0 });
-    const first_dot = try b.matmul(x, w1_t);
-    const first_add = try b.add(first_dot, b1);
-    const zero = try b.scalarConst(.f32, 0.0);
-    const cmp = try g.addNode(.{
-        .op = .{ .less_than = {} },
-        .output_shape = g.node(first_add).output_shape,
-        .inputs = .{ first_add, zero, null_node, null_node },
-        .num_inputs = 2,
-    });
-    const relu = try g.addNode(.{
-        .op = .{ .where_select = {} },
-        .output_shape = g.node(first_add).output_shape,
-        .inputs = .{ cmp, zero, first_add, null_node },
-        .num_inputs = 3,
-    });
-    const w2_t = try b.transpose(w2, &.{ 1, 0 });
-    const output_dot = try b.matmul(relu, w2_t);
-    const out = try b.add(output_dot, b2);
-    const cmp_probe = try b.add(cmp, zero);
-    try g.markOutput(out);
-    try g.markOutput(cmp_probe);
-
-    const reachable = try interpreter.computeReachable(allocator, &g);
-    defer allocator.free(reachable);
-    const node_ids = try allocator.alloc(NodeId, @intCast(g.nodeCount()));
-    defer allocator.free(node_ids);
-    for (node_ids, 0..) |*node_id, idx| node_id.* = @intCast(idx);
-    const skipped = try allocator.alloc(bool, node_ids.len);
-    defer allocator.free(skipped);
-    @memset(skipped, false);
-
-    const pattern = matchHeadMlpForwardPattern(&g, node_ids, @intCast(first_dot), reachable, skipped) orelse return error.ExpectedHeadMlpForwardPattern;
-    try std.testing.expectEqual(first_dot, pattern.first_dot_id);
-    try std.testing.expectEqual(first_add, pattern.first_add_id);
-    try std.testing.expectEqual(relu, pattern.gelu_id);
-    try std.testing.expectEqual(null_node, pattern.activation_aux_id);
-    try std.testing.expectEqual(output_dot, pattern.output_dot_id);
-    try std.testing.expectEqual(out, pattern.output_add_id);
-    try std.testing.expectEqual(w1, pattern.first_weight_id);
-    try std.testing.expectEqual(w2, pattern.second_weight_id);
-    try std.testing.expectEqual(@as(usize, rows), pattern.rows);
-    try std.testing.expectEqual(@as(usize, hidden), pattern.hidden_size);
-    try std.testing.expectEqual(@as(usize, intermediate), pattern.intermediate_size);
-    try std.testing.expectEqual(@as(usize, output_dim), pattern.output_size);
-    try std.testing.expectEqual(ops_mod.DecoderRuntimeActivationKind.relu, pattern.activation);
-    try std.testing.expect(pattern.is_head_mlp);
-}
-
-test "metal partition executor selects gliner head relu mlp among multiple activation consumers" {
-    const allocator = std.testing.allocator;
-    var g = Graph.init(allocator);
-    defer g.deinit();
-    var b = ml.graph.Builder.init(&g);
-
-    const rows: usize = 3;
-    const hidden: usize = 4;
-    const intermediate: usize = 8;
-    const output_dim: usize = 1;
-    const x = try b.parameter("schema_hidden", ml.graph.Shape.init(.f32, &.{ rows, hidden }));
-    const w1 = try b.parameter("classifier.0.weight", ml.graph.Shape.init(.f32, &.{ intermediate, hidden }));
-    const b1 = try b.parameter("classifier.0.bias", ml.graph.Shape.init(.f32, &.{intermediate}));
-    const probe_w2 = try b.parameter("classifier.probe.weight", ml.graph.Shape.init(.f32, &.{ output_dim, intermediate }));
-    const probe_b2 = try b.parameter("classifier.probe.bias", ml.graph.Shape.init(.f32, &.{output_dim}));
-    const w2 = try b.parameter("classifier.2.weight", ml.graph.Shape.init(.f32, &.{ output_dim, intermediate }));
-    const b2 = try b.parameter("classifier.2.bias", ml.graph.Shape.init(.f32, &.{output_dim}));
-
-    const w1_t = try b.transpose(w1, &.{ 1, 0 });
-    const first_dot = try b.matmul(x, w1_t);
-    const first_add = try b.add(first_dot, b1);
-    const zero = try b.scalarConst(.f32, 0.0);
-    const probe_cmp = try g.addNode(.{
-        .op = .{ .less_than = {} },
-        .output_shape = g.node(first_add).output_shape,
-        .inputs = .{ first_add, zero, null_node, null_node },
-        .num_inputs = 2,
-    });
-    const probe_relu = try g.addNode(.{
-        .op = .{ .where_select = {} },
-        .output_shape = g.node(first_add).output_shape,
-        .inputs = .{ probe_cmp, zero, first_add, null_node },
-        .num_inputs = 3,
-    });
-    const probe_w2_t = try b.transpose(probe_w2, &.{ 1, 0 });
-    const probe_dot = try b.matmul(probe_relu, probe_w2_t);
-    const probe_out = try b.add(probe_dot, probe_b2);
-    const relu = try b.relu(first_add);
-    const w2_t = try b.transpose(w2, &.{ 1, 0 });
-    const output_dot = try b.matmul(relu, w2_t);
-    const out = try b.add(output_dot, b2);
-    try g.markOutput(probe_out);
-    try g.markOutput(out);
-
-    const reachable = try interpreter.computeReachable(allocator, &g);
-    defer allocator.free(reachable);
-    const node_ids = try allocator.alloc(NodeId, @intCast(g.nodeCount()));
-    defer allocator.free(node_ids);
-    for (node_ids, 0..) |*node_id, idx| node_id.* = @intCast(idx);
-    const skipped = try allocator.alloc(bool, node_ids.len);
-    defer allocator.free(skipped);
-    @memset(skipped, false);
-
-    const pattern = matchHeadMlpForwardPattern(&g, node_ids, @intCast(first_dot), reachable, skipped) orelse return error.ExpectedHeadMlpForwardPattern;
-    try std.testing.expectEqual(first_dot, pattern.first_dot_id);
-    try std.testing.expectEqual(first_add, pattern.first_add_id);
-    try std.testing.expectEqual(relu, pattern.gelu_id);
-    try std.testing.expectEqual(output_dot, pattern.output_dot_id);
-    try std.testing.expectEqual(out, pattern.output_add_id);
-    try std.testing.expectEqual(w1, pattern.first_weight_id);
-    try std.testing.expectEqual(w2, pattern.second_weight_id);
-    try std.testing.expectEqual(@as(usize, rows), pattern.rows);
-    try std.testing.expectEqual(@as(usize, hidden), pattern.hidden_size);
-    try std.testing.expectEqual(@as(usize, intermediate), pattern.intermediate_size);
-    try std.testing.expectEqual(@as(usize, output_dim), pattern.output_size);
-    try std.testing.expectEqual(ops_mod.DecoderRuntimeActivationKind.relu, pattern.activation);
-    try std.testing.expect(pattern.is_head_mlp);
 }
 
 test "metal partition executor recognizes gemma qkv sibling linear graph region" {
@@ -18514,22 +17099,20 @@ test "metal partition executor defers same shape multiply for multiply-add" {
     try std.testing.expectEqual(@as(usize, 1), reachableUseCount(&g, multiplied, reachable, 2));
     try std.testing.expect(deferredElementwiseMul(&g, multiplied, g.node(out).output_shape) != null);
     try std.testing.expect(deferredProduct(&g, multiplied, reachable, last_use, null) == .elementwise);
-    if (ownedFramePolicyAvailable()) {
-        const Stub = struct {
-            fn kind(_: *anyopaque) ops_mod.BackendKind {
-                return .metal;
-            }
-        };
-        var table = native_compute.vtable_impl;
-        table.backendKind = Stub.kind;
-        var marker: u8 = 0;
-        const backend: ComputeBackend = .{ .ptr = &marker, .vtable = &table };
-        const executor = try MetalPartitionExecutor.create(allocator, &g, &backend);
-        const pe = executor.partitionExecutor();
-        defer pe.deinitExecutor();
-        const reason = try MetalPartitionExecutor.ownedFrameDispatchDecline(pe, &g, &backend, &.{ x, y, z, multiplied, out }, reachable, last_use, null);
-        try std.testing.expectEqual(@as(?@import("../execution/owned_coverage.zig").Reason, .deferred_producer), reason);
-    }
+    const Stub = struct {
+        fn kind(_: *anyopaque) ops_mod.BackendKind {
+            return .metal;
+        }
+    };
+    var table = native_compute.vtable_impl;
+    table.backendKind = Stub.kind;
+    var marker: u8 = 0;
+    const backend: ComputeBackend = .{ .ptr = &marker, .vtable = &table };
+    const executor = try MetalPartitionExecutor.create(allocator, &g, &backend);
+    const pe = executor.partitionExecutor();
+    defer pe.deinitExecutor();
+    const reason = try MetalPartitionExecutor.ownedFrameDispatchDecline(pe, &g, &backend, &.{ x, y, z, multiplied, out }, reachable, last_use, null);
+    try std.testing.expectEqual(@as(?@import("../execution/owned_coverage.zig").Reason, .deferred_producer), reason);
 }
 
 test "metal partition executor allows deferred multiply-add inside current frame chunk" {
@@ -18778,7 +17361,7 @@ test "Metal chunk output bank accepts the live operands of deferred and material
     defer cb.free(product);
     values[y] = rhs;
     try std.testing.expect(!nodeCanConsumeOutputHint(&graph, &cb, values, pair));
-    const lease = (try OutputBufferPool.Lease.create(a, cb, 4 * @sizeOf(f32))) orelse return error.ExpectedMetalBank;
+    const lease = (try ops_mod.physical_storage.Lease.create(a, cb, 4 * @sizeOf(f32))) orelse return error.ExpectedMetalBank;
     defer lease.release();
     const dest = try viewCtForShape(&cb, lease, shape);
     defer cb.free(dest);
@@ -20334,7 +18917,7 @@ test "metal partition executor runtime add keeps resident input device backed" {
         .options = .{},
         .last_use = &.{},
     };
-    const out = (try tryExecuteMetalCommand(allocator, &g, &cb, values, sum, null, &exec_state, null, null, null, null)) orelse return error.UnsupportedPrimitiveOp;
+    const out = (try tryExecuteMetalCommand(allocator, &g, &cb, values, sum, null, &exec_state, null, null)) orelse return error.UnsupportedPrimitiveOp;
     defer cb.free(out);
     try std.testing.expect(isMetalDeviceResident(&cb, out));
 
@@ -20403,7 +18986,7 @@ test "metal partition executor runtime rms norm supports row-wise resident shape
         .options = .{},
         .last_use = &.{},
     };
-    const out = (try tryExecuteMetalCommand(allocator, &g, &cb, values, normed, null, &exec_state, null, null, null, null)) orelse return error.UnsupportedPrimitiveOp;
+    const out = (try tryExecuteMetalCommand(allocator, &g, &cb, values, normed, null, &exec_state, null, null)) orelse return error.UnsupportedPrimitiveOp;
     defer cb.free(out);
     try std.testing.expect(isMetalDeviceResident(&cb, out));
 
@@ -22959,7 +21542,6 @@ fn preparedFrameRmsDecline(pool: *const @import("../execution/physical_buffers.z
 
 pub fn preparedFrameDecline(pool: *const @import("../execution/physical_buffers.zig").Pool, target: ComputeBackend, graph: *const Graph) ?@import("../execution/owned_coverage.zig").Reason {
     if (comptime !build_options.enable_metal) return .execution_path;
-    if (!ownedFramePolicyAvailable()) return .execution_path;
     if (pool.selection == null) return .no_selected_routes;
     for ((pool.root_pool orelse pool).metal_dispatch_requirements) |requirement| switch (requirement) {
         .adapter_gradient => |recipe| {
@@ -23026,8 +21608,10 @@ pub fn preparedFrameDecline(pool: *const @import("../execution/physical_buffers.
 /// The proof preserves current command/encoder policy. Turning a required
 /// facility off invalidates eligibility rather than silently choosing an
 /// allocating compatibility path after an exact admission has been granted.
+/// Owned Metal frames are always available. Kept for callers outside the
+/// Metal executor until they drop the check.
 pub fn ownedFramePolicyAvailable() bool {
-    return !metalPartitionFrameDisabled() and !metalPartitionRuntimeCommandsDisabled() and !runtimeRegionPlanDisabled();
+    return true;
 }
 
 fn usesSynchronousPhysicalRegions(options: interpreter.ExecuteOptions) bool {

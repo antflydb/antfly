@@ -82,6 +82,7 @@ const State = struct {
         for (value.insert_rows) |row| for (row) |optional| if (optional) |*cell| try self.program(cell);
     }
     fn bound(self: *@This(), value: describe.BoundStatement, needed: ?[]const bool, depth: usize) anyerror!void {
+        try value.requireManagedAdmission();
         if (depth > 64 or self.visited == 16384) return error.SqlProgramLimitExceeded;
         self.visited += 1;
         try check(self);

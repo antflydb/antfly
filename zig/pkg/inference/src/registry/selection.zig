@@ -23,7 +23,7 @@ const install_layout = @import("install_layout.zig");
 const catalog_publication = @import("catalog_publication.zig");
 pub const ResolvedModel = @import("model_selection.zig").ResolvedModel;
 
-pub const tasks = [_][]const u8{ "embedders", "rerankers", "chunkers", "generators", "extractors", "deciders", "rewriters", "readers", "transcribers", "classifiers" };
+pub const tasks = [_][]const u8{ "embedders", "rerankers", "chunkers", "generators", "extractors", "deciders", "rewriters", "readers", "transcribers", "classifiers", "memory_modules" };
 
 pub fn scopes(task: []const u8) []const []const u8 {
     if (std.mem.eql(u8, task, "readers")) return &.{ "readers", "transcribers", "generators" };
@@ -150,12 +150,14 @@ pub const Inventory = struct {
             try control.check();
             var candidate = std.heap.ArenaAllocator.init(allocator);
             defer candidate.deinit();
-            const managed = try registry.managedModelSelectorsAlloc(candidate.allocator(), io, entry.path);
+            const proof = try registry.managedModelSelectionAlloc(candidate.allocator(), io, entry.path);
+            const managed = proof.names;
             selectors.* = try a.alloc([]const u8, if (managed.len > 0) managed.len else if (std.mem.indexOfAny(u8, entry.name, ":@") == null) @as(usize, 1) else 0);
             if (managed.len > 0) {
                 for (managed, @constCast(selectors.*)) |name, *owned| owned.* = try a.dupe(u8, name);
             } else if (selectors.len > 0) @constCast(selectors.*)[0] = try a.dupe(u8, entry.name);
             out.* = entry;
+            out.publication = proof.publication;
             out.path = try a.dupe(u8, entry.path);
             // Qualified, immutable keys keep distinct capability descriptors.
             const canonical = if (managed.len == 4) managed[2] else if (managed.len > 0) managed[managed.len - 1] else entry.name;

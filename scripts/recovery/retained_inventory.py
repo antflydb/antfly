@@ -21,7 +21,12 @@ import re
 import stat
 from pathlib import Path
 
+from recovery import quepaxa_siblings
 from recovery.authority import open_pinned, read_bytes
+from recovery.native_return import (
+    RETURN_FILES,
+    validate_inventory_item as validate_return_inventory,
+)
 from recovery.standby_inventory import (
     PLAINTEXT_METADATA,
     TOPOLOGY,
@@ -44,8 +49,12 @@ from recovery.replica_directories import (
     job_sibling,
     jobs_present,
 )
-from recovery.quepaxa_journals import SELECTOR_NAME, transfer_member
+from recovery.quepaxa_journals import REBUILD_PENDING, SELECTOR_NAME, transfer_member
 from recovery.quepaxa import (
+    CATALOG_APP,
+    CATALOG_GROUP,
+    catalog_snapshot_owner,
+    initial_catalog_root,
     metadata_role,
     parse_consensus_owner,
     require_ready_cut,
@@ -56,6 +65,7 @@ from recovery.evidence import (
     canonical_json_sha256,
     auth_root_id,
     validate_data_root,
+    validate_voter_generation,
     enrollment_envelopes,
     pin_inventory_file,
     inherited_journal_marker,
@@ -84,6 +94,7 @@ from recovery.managed_generations import (
     track_managed_member,
 )
 from recovery.key_dependency import (
+    require_no_checkpoint_pins,
     restore_spool_paths,
     valid_source_pin,
     valid_name,
@@ -91,10 +102,15 @@ from recovery.key_dependency import (
     quepaxa_generation,
     quepaxa_package_digest,
     quepaxa_transfer,
+    raft_return_binding,
     RAFT_SNAPSHOT_OWNER,
     valid_transfer_scope,
     validate_wal_owner,
     NATIVE_PRIMARY_AFE_FORMAT,
+    NATIVE_RETURN_BUNDLE_FORMAT,
+    RAFT_TRANSFER_CUT,
+    RAFT_TRANSFER_FORMAT,
+    validate_raft_transfer_cut,
     physical_wrapper_locations,
     RAFT_RETENTION_ARTIFACTS,
     PHYSICAL_FORMAT,
@@ -174,8 +190,20 @@ def require_generation_pin(copy):
     if pin is None or not isinstance(copy.get("owner"), str):
         raise ValueError("missing QuePaxa generation pin or owner")
     quepaxa_package_digest(copy)
-    _, application, group, epoch, node, role = parse_consensus_owner(copy["owner"])
+    incarnation, application, group, epoch, node, role = parse_consensus_owner(
+        copy["owner"]
+    )
     path = Path(copy["path"])
+    if "catalog_owner" in pin:
+        if (
+            (application, group, epoch, role) != (CATALOG_APP, CATALOG_GROUP, 1, "wal")
+            or node != pin["catalog_node"]
+            or catalog_snapshot_owner(incarnation) != pin["catalog_owner"]
+            or ".." in path.parts
+            or path.parts[-3:] != ("quepaxa-wal-" + pin["id"], "wal", "directory.key")
+        ):
+            raise ValueError("catalog WAL owner or path differs from the selector")
+        return
     voter = f"node-{node}" + (f"-quepaxa-epoch-{epoch}" if epoch != 1 else "")
     parent = (voter,) if pin["id"] is None else (voter, "quepaxa-wal-" + pin["id"])
     suffix = (*parent, "wal", "directory.key")
@@ -512,7 +540,15 @@ def validate_job_inventory(copies, base, pins, key_descriptors, *, audit=False):
             raise ValueError("missing artifact reprocess directory")
 
 
-def inventory(raw, *, key_descriptors=None, mount_pins=None, base=Path(), audit=False):
+def inventory(
+    raw,
+    *,
+    key_descriptors=None,
+    mount_pins=None,
+    base=Path(),
+    audit=False,
+    retained_returns=None,
+):
     manifest = json.loads(raw, object_pairs_hook=unique_fields)
     if (
         not isinstance(manifest, dict)
@@ -521,6 +557,7 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None, base=Path(), audit=
     ):
         raise ValueError("expected inventory version 1")
     copies = manifest.get("copies")
+    require_no_checkpoint_pins(manifest, None)
     if not isinstance(copies, list) or not copies:
         raise ValueError("expected a nonempty copies array")
     seen = set()
@@ -531,7 +568,14 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None, base=Path(), audit=
             for k in ("ref", "format", "path", "sha256")
         ):
             raise ValueError(f"invalid copy at index {i}")
+        if quepaxa_siblings.FIELD in manifest or quepaxa_siblings.FIELD in copy:
+            raise ValueError("QuePaxa sibling evidence belongs to directory coverage")
         fmt = copy["format"]
+        require_no_checkpoint_pins(copy, fmt)
+        if "native_return" in copy:
+            if fmt != "raft_snapshot":
+                raise ValueError("unexpected native Raft return binding")
+            raft_return_binding(copy)
         if fmt not in RETAINED_FORMATS or not re.fullmatch(
             "[0-9a-f]{64}", copy["sha256"]
         ):
@@ -555,6 +599,21 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None, base=Path(), audit=
             and Path(copy["path"]).parent.parent.name.startswith("quepaxa-wal-")
         ):
             raise ValueError("missing QuePaxa generation pin")
+        if "quepaxa_voter_generation" in copy:
+            if (
+                "disposition" in copy
+                or initial_catalog_root(Path(copy["path"]), copy) is None
+            ):
+                raise ValueError("unexpected QuePaxa voter generation")
+            validate_voter_generation(copy["quepaxa_voter_generation"])
+        if ("catalog_recovery_profile" in copy) != (
+            "catalog_owner" in copy.get("quepaxa_generation", {})
+        ):
+            raise ValueError(
+                "catalog keyring requires a selected catalog and vice versa"
+            )
+        if "quepaxa_catalog_snapshot" in copy:
+            raise ValueError("a catalog receipt must come from native verification")
         if fmt == "native_repository" and "disposition" not in copy:
             generation, pair = policy_binding(trust_pin(copy))
             if signers.setdefault(generation, pair) != pair:
@@ -601,7 +660,8 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None, base=Path(), audit=
         ):
             raise ValueError(f"invalid index WAL control reference at index {i}")
         if "transfer_scope" in copy and (
-            fmt != "raft_snapshot"
+            fmt
+            not in ("raft_snapshot", NATIVE_RETURN_BUNDLE_FORMAT, RAFT_TRANSFER_FORMAT)
             or "disposition" in copy
             or not valid_transfer_scope(copy["transfer_scope"])
         ):
@@ -620,6 +680,7 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None, base=Path(), audit=
             ),
             "field_recovery_profile": (PHYSICAL_FORMAT, MANAGED_PRIMARY_FORMAT),
             "primary_recovery_profile": (NATIVE_PRIMARY_AFE_FORMAT,),
+            "catalog_recovery_profile": ("directory_key",),
         }.items():
             if key in copy and (
                 fmt not in formats
@@ -640,6 +701,19 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None, base=Path(), audit=
             if copy["disposition"] != "destroyed" or "recovery_profile" in copy:
                 raise ValueError(f"invalid destruction disposition at index {i}")
             continue
+        if fmt == NATIVE_RETURN_BUNDLE_FORMAT:
+            validate_return_inventory(copy)
+        if fmt == RAFT_TRANSFER_FORMAT:
+            if copy.keys() - {
+                "ref",
+                "format",
+                "path",
+                "sha256",
+                "recovery_profile",
+                *RAFT_TRANSFER_CUT,
+            } or not valid_nonempty_pin(copy["sha256"]):
+                raise ValueError("unexpected standalone Raft transfer inventory")
+            validate_raft_transfer_cut(copy)
         if fmt == NATIVE_PRIMARY_AFE_FORMAT:
             native_primary_owner_groups(copy.get("native_primary_owners"))
         elif "native_primary_owners" in copy:
@@ -859,11 +933,24 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None, base=Path(), audit=
             raise ValueError(
                 f"native recovery profile supplies the policy at index {i}"
             )
+    # A physical transfer can have separately named retained links. The
+    # same pathname cannot also stand for a different voter or retained copy.
+    if any(row["format"] == RAFT_TRANSFER_FORMAT for row in copies):
+        paths = {}
+        for row in copies:
+            path = os.path.abspath(base / row["path"])
+            previous = paths.setdefault(path, row)
+            if previous is not row and RAFT_TRANSFER_FORMAT in (
+                previous["format"],
+                row["format"],
+            ):
+                raise ValueError("duplicate Raft transfer path")
     # Do not let retained links silently fall back to outer-only evidence.
     transfer_modes = {
         "transfer_scope" in copy
         for copy in copies
-        if copy["format"] == "raft_snapshot" and "disposition" not in copy
+        if copy["format"] in ("raft_snapshot", RAFT_TRANSFER_FORMAT)
+        and "disposition" not in copy
     }
     if len(transfer_modes) > 1:
         raise ValueError("incomplete Raft snapshot transfer coverage")
@@ -879,13 +966,23 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None, base=Path(), audit=
         raise ValueError(
             "standalone workflow audit requires key descriptors and WAL coverage"
         )
-    validate_captures(copies, mount_pins)
+    validate_captures(copies, mount_pins, manifest.get("standby_roots", {}))
     validate_standalone_mounts(copies, key_descriptors, mount_pins, audit=audit)
     rosters = manifest.get("standalone_workflows", [])
     validate_workflow_inventory(rosters, copies)
     validate_job_inventory(copies, base, mount_pins, key_descriptors, audit=audit)
     if rosters and mount_pins is not None:
         mount_pins.update(pin_workflow_mounts(rosters, copies))
+    if "retained_quepaxa_returns" in manifest:
+        from . import retained_return
+
+        if retained_returns is None or key_descriptors is not True:
+            raise ValueError(
+                "retained donors require key descriptors and fleet recovery"
+            )
+        plans = manifest[retained_return.FIELD]
+        retained_return.require_donors(plans, copies)
+        retained_returns.update(plans)
     return copies
 
 
@@ -1367,6 +1464,53 @@ def verify_reopened_envelopes(root, authenticated, rotated):
     return len(rotated)
 
 
+RAFT_TRANSPORT_SUFFIXES = (".v2", ".v2.part")
+_RAFT_PROTECTED_BIT = 1 << 31
+_RAFT_MANIFEST_LIMIT = 256 << 10
+
+
+def reserved_raft_transport(path):
+    """Recognize the default store, donor pins, and live HTTP upload IDs."""
+    name = path.name
+    return name.endswith(RAFT_TRANSPORT_SUFFIXES) and (
+        path.parent.name == "snapshots"
+        or name.startswith(("managed-79-", "cohort-v1-"))
+        or re.fullmatch(r"[0-9]+(?:-[0-9]+){4}\.v2(?:\.part)?", name) is not None
+    )
+
+
+def require_settled_raft_transport(path, generation):
+    """A transport spool is independent of the voter's state snapshot receipts."""
+    # FileSnapshotStore creates the part before writing its length word and
+    # retains the committed image until release. Neither name proves that the
+    # nested key dependencies were verified. Don't trust the flag, size, or
+    # apparent completeness of a file in the transport namespace.
+    name = path.name
+    if not name.endswith(RAFT_TRANSPORT_SUFFIXES):
+        return
+    if reserved_raft_transport(path):
+        raise ValueError("unresolved Raft snapshot transfer")
+    if generation is None:  # An unrelated directory, e.g. a versioned archive.
+        return
+
+    # A custom snapshot root and locator can override both names. Inspect
+    # only the framing under the same file generation, never the sparse
+    # payload. A .v2 suffix alone also matches QuePaxa result journals.
+    with open_pinned([(path, generation)]) as (stream, size):
+        header = stream.read1(12)
+        if len(header) != min(size, 12):
+            raise ValueError("short Raft snapshot transfer header read")
+    # The four-byte word precedes even the manifest magic. Creation can
+    # stop after writing just this protected length (snapshot_transfer.zig).
+    protected_len = int.from_bytes(header[:4], "little") - _RAFT_PROTECTED_BIT
+    if (
+        header[4:] == b"AFSNAP2\x00"
+        or 0 <= protected_len <= _RAFT_MANIFEST_LIMIT
+        or (name.endswith(".v2.part") and len(header) < 4)
+    ):
+        raise ValueError("unresolved Raft snapshot transfer")
+
+
 def directory_envelope_members(
     root, *, track_payloads=False, table_group=False, siblings_only=False
 ):
@@ -1383,6 +1527,7 @@ def directory_envelope_members(
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode):
             raise ValueError("expected a physical directory")
+        require_settled_raft_transport(directory, None)
         generations[directory] = file_generation(info)
         with os.scandir(directory) as members:
             for item in members:
@@ -1434,6 +1579,7 @@ def directory_envelope_members(
                     raise ValueError("unexpected directory envelope root member")
                 elif (
                     snapshot_entry
+                    or item.name.endswith(RAFT_TRANSPORT_SUFFIXES)
                     or track_payloads
                     or track_managed_member(member)
                     # Auth migrations can publish to an operator-selected name.
@@ -1451,8 +1597,16 @@ def directory_envelope_members(
                     or primary_spool_member(member)
                     or item.name.startswith(("source.spool.key", "rewrite-frame."))
                     or item.name in ("restore-source.scope", "restore-source.released")
-                    or item.name in (SELECTOR_NAME, SELECTOR_NAME + ".partial")
+                    or item.name
+                    in (
+                        SELECTOR_NAME,
+                        SELECTOR_NAME + ".partial",
+                        "quepaxa-generation.v1",
+                        "quepaxa-generation.pending",
+                    )
+                    or item.name in REBUILD_PENDING
                     or transfer_member(item.name)
+                    or item.name in RETURN_FILES
                     or (
                         directory.name == "wal"
                         and (
@@ -1470,6 +1624,7 @@ def directory_envelope_members(
                     generations[member] = file_generation(
                         item.stat(follow_symlinks=False)
                     )
+                    require_settled_raft_transport(member, generations[member])
     if not siblings_only:
         required.update(restore_source_envelopes(None, generations))
     required.update(key for _, _, key in restore_primary_envelopes(generations))
@@ -1489,26 +1644,99 @@ def directory_envelope_members(
     return envelopes, required, generations, snapshot_files
 
 
+def valid_raft_snapshot_name(path, item):
+    """Published cuts use their position. Retained links use nonzero references."""
+    if path.parent.name == "retained":
+        return bool(
+            re.fullmatch("[0-9a-f]{64}[.]snap", path.name) and int(path.stem, 16)
+        )
+    return path.name == f"state-{item['index']}-{item['term']}.snap"
+
+
+def reserved_raft_snapshot_root(path, *, directory=False):
+    """Identify Raft files even if the voter WAL did not survive the copy."""
+    parent = path.parent
+    retained = parent.name == "retained"
+    root = parent.parent if retained else parent
+    if root.name != "snapshots":
+        return None
+    if directory and not retained and path.name == "retained":
+        return None
+    # A native voter owns the entire namespace. On a detached disk that
+    # lost its group/node prefix, reserve only the native payload names.
+    if (
+        replica_wal_path(root.parent / "raft-log/state-wal")
+        or re.fullmatch(r"state-[0-9]+-[0-9]+\.snap(?:\.tmp-[0-9]+)?", path.name)
+        or (retained and re.fullmatch(r"[0-9a-fA-F]{64}\.snap", path.name))
+    ):
+        return root
+    return None
+
+
+def check_detached_raft_snapshot(path, item):
+    """A detached image can prove its own cut, never another voter's WAL."""
+    if ".." in path.parts:
+        raise ValueError("ambiguous detached Raft snapshot path")
+    root = reserved_raft_snapshot_root(path)
+    if root is None:
+        return
+    owner = validate_wal_owner(item["owner"])
+    if owner is None or not valid_raft_snapshot_name(path, item):
+        raise ValueError("invalid detached Raft snapshot identity")
+    voter = f"group-{owner[2]}", f"node-{owner[3]}"
+    if (
+        replica_wal_path(root.parent / "raft-log/state-wal")
+        and root.parent.parts[-2:] != voter
+    ):
+        raise ValueError("Raft WAL owner differs from detached Raft snapshot directory")
+
+
+def independent_raft_snapshots(base, items):
+    """Authenticated images, generations and transfer trees cover exact cuts."""
+    for item in items:
+        if "disposition" in item:
+            continue
+        if item["format"] in RAFT_DIRECTORY_FORMATS:
+            root = Path(os.path.abspath(base / item["path"]))
+            for snapshot in item["descriptor"].get("snapshots", ()):
+                yield root / snapshot["path"]
+        elif item["format"] in ("raft_snapshot", RAFT_TRANSFER_FORMAT):
+            path = Path(os.path.abspath(base / item["path"]))
+            if valid_raft_snapshot_name(path, item):
+                yield path
+
+
 class RaftSnapshotIndex:
     """Join declared snapshot locations to WAL coverage across local audits."""
 
     def __init__(self):
         self.by_wal = {}
         self.locations = {}
+        self.active_refs = set()
 
     def register(self, base, item):
-        if item["format"] != "raft_snapshot":
+        # Only a WAL-bound snapshot can occupy its tree. A detached archive
+        # or envelope at the same physical location must not bypass the
+        # one-audit-per-WAL rule by reporting a different format. Disposable
+        # caches use host-local path namespaces, as in retained_path_bindings.
+        if item["format"] == "lake_cache_key":
             return
-        path = Path(os.path.abspath(base / item["path"]))
-        directory = (
-            path.parent.parent if path.parent.name == "retained" else path.parent
-        )
-        if directory.name == "snapshots":
-            self.locations.setdefault(directory, set()).add(item["ref"])
+        for field in ("path", "envelope"):
+            name = item.get(field)
+            if not isinstance(name, str):
+                continue
+            path = Path(os.path.abspath(base / name))
+            if "snapshots" not in path.parts:
+                continue
+            for directory in (path, *path.parents):
+                if directory.name == "snapshots":
+                    self.locations.setdefault(directory, set()).add(item["ref"])
+            if item["format"] == "raft_snapshot" and path.parent.name == "snapshots":
+                self.active_refs.add(item["ref"])
 
     def validate(self, scope, paths, base, locations):
         for ref, path in paths.items():
-            envelope = base / path
+            envelope = Path(os.path.abspath(base / path))
             if envelope.parts[-3:] != ("raft-log", "state-wal", "directory.key"):
                 continue
             directory = envelope.parents[2] / "snapshots"
@@ -1580,15 +1808,16 @@ def raft_snapshot_members(
         if directory.name == "snapshots" and directory.parent in managed:
             raise ValueError("ordinary snapshot overlaps managed aggregate")
         if directory not in voters:
+            # Keep detached copies in the fleet inventory without charging
+            # their wrappers to the live voter's restart key set.
+            check_detached_raft_snapshot(path, item)
             continue
         if voters[directory].startswith("antfly/metadata-raft/"):
             raise ValueError("unexpected external Raft catalog snapshot")
-        valid_name = (
-            re.fullmatch("[0-9a-f]{64}[.]snap", path.name) and int(path.stem, 16)
-            if retained
-            else path.name == f"state-{item['index']}-{item['term']}.snap"
-        )
-        if not valid_name or voters[directory] != item["owner"]:
+        if (
+            not valid_raft_snapshot_name(path, item)
+            or voters[directory] != item["owner"]
+        ):
             raise ValueError("Raft snapshot differs from voter directory")
         if by_wal is not None:
             # Each retained name can be rewrapped independently. Nested

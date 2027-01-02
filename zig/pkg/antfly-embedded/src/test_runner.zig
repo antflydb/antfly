@@ -334,6 +334,18 @@ const Progress = struct {
     }
 };
 
+// Match at most one exact diagnostic on the replaying thread, and only
+// once its simulated failure has fired. Unrelated and duplicate errors still
+// count as unexpected. The caller owns both pointers until it disarms.
+threadlocal var fault_log: ?struct { fired: *const bool, line: []const u8 } = null;
+
+pub export fn antfly_test_fault_log(fired: ?*const bool, line: [*]const u8, len: usize) callconv(.c) void {
+    if (fired) |flag| {
+        std.debug.assert(fault_log == null);
+        fault_log = .{ .fired = flag, .line = line[0..len] };
+    } else fault_log = null;
+}
+
 pub export fn antfly_test_expect_error_logs(count: usize) callconv(.c) void {
     _ = expected_error_log_count.fetchAdd(count, .monotonic);
 }
@@ -422,6 +434,16 @@ pub fn log(
     @disableInstrumentation();
     if (@backingInt(message_level) <= @backingInt(std.log.Level.err)) {
         _ = log_err_count.fetchAdd(1, .monotonic);
+        if (fault_log) |expected| {
+            if (expected.fired.*) {
+                var buf: [512]u8 = undefined;
+                const line = std.fmt.bufPrint(&buf, format, args) catch "";
+                if (std.mem.eql(u8, line, expected.line)) {
+                    fault_log = null;
+                    antfly_test_expect_error_logs(1);
+                }
+            }
+        }
     }
     // Match Zig's default runner: tests may opt into info/debug output via
     // testing.log_level, while warnings and all error accounting stay visible.

@@ -36,6 +36,7 @@ const manifest_mod = @import("../models/manifest.zig");
 const tensor_store_mod = @import("../models/tensor_store.zig");
 const gguf_mod = @import("../gguf/root.zig");
 const c_file = @import("../util/c_file.zig");
+const built = @import("built.zig");
 
 pub const ArchType = enum {
     bert,
@@ -55,24 +56,67 @@ pub const ArchType = enum {
     layoutlmv3,
 };
 
-/// Architecture-specific config, tagged union.
+/// Architecture-specific config, tagged union. A family excluded from a
+/// development build (`built.zig`) has a `noreturn` payload.
 pub const ArchConfig = union(ArchType) {
-    bert: bert.Config,
-    modern_bert: modern_bert_arch.Config,
-    nomic_bert: nomic_bert_arch.Config,
-    embedding_gemma2: embedding_gemma2_arch.Config,
-    deberta: deberta_mod.Config,
-    t5: t5_mod.Config,
-    gpt: gpt_mod.Config,
-    whisper: whisper_mod.Config,
-    florence: florence_mod.Config,
-    clip: clip_mod.Config,
-    clap: clap_mod.Config,
-    gliner: deberta_mod.Config,
-    gliner_modern_bert: modern_bert_arch.Config,
-    gliner_boundary: gliner_boundary_model.Config,
-    layoutlmv3: layoutlmv3_mod.Config,
+    bert: built.Payload(&.{.bert}, bert.Config),
+    modern_bert: built.Payload(&.{ .modern_bert, .gliner }, modern_bert_arch.Config),
+    nomic_bert: built.Payload(&.{.nomic_bert}, nomic_bert_arch.Config),
+    embedding_gemma2: built.Payload(&.{.embedding_gemma2}, embedding_gemma2_arch.Config),
+    deberta: built.Payload(&.{ .deberta, .gliner }, deberta_mod.Config),
+    t5: built.Payload(&.{.t5}, t5_mod.Config),
+    gpt: built.Payload(&.{.gpt}, gpt_mod.Config),
+    whisper: built.Payload(&.{.whisper}, whisper_mod.Config),
+    florence: built.Payload(&.{.florence}, florence_mod.Config),
+    clip: built.Payload(&.{.clip}, clip_mod.Config),
+    clap: built.Payload(&.{.clap}, clap_mod.Config),
+    gliner: built.Payload(&.{.gliner}, deberta_mod.Config),
+    gliner_modern_bert: built.Payload(&.{.gliner}, modern_bert_arch.Config),
+    gliner_boundary: built.Payload(&.{.gliner}, gliner_boundary_model.Config),
+    layoutlmv3: built.Payload(&.{.layoutlmv3}, layoutlmv3_mod.Config),
 };
+
+const arch_families = std.EnumArray(ArchType, built.Family).init(.{
+    .bert = .bert,
+    .modern_bert = .modern_bert,
+    .nomic_bert = .nomic_bert,
+    .embedding_gemma2 = .embedding_gemma2,
+    .deberta = .deberta,
+    .t5 = .t5,
+    .gpt = .gpt,
+    .whisper = .whisper,
+    .florence = .florence,
+    .clip = .clip,
+    .clap = .clap,
+    .gliner = .gliner,
+    .gliner_modern_bert = .gliner,
+    .gliner_boundary = .gliner,
+    .layoutlmv3 = .layoutlmv3,
+});
+
+/// Whether this build includes `tag`'s payload. A function that reads a
+/// payload through a `*ArchConfig` must return early when this is false:
+/// Zig 0.17 lowers a pointer access of a `noreturn` union payload to an
+/// unconditional trap at the access, even behind a runtime tag check, so the
+/// tag check alone does not protect a pruned development build.
+pub fn hasPayload(comptime tag: ArchType) bool {
+    return comptime @FieldType(ArchConfig, @tagName(tag)) != noreturn;
+}
+
+/// False in a development build that compiles no ArchConfig family (for
+/// example `-Ddev-architectures=inkling2`): no architecture session can exist.
+pub fn hasAnyPayload() bool {
+    return comptime blk: {
+        for (@typeInfo(ArchType).@"enum".field_names) |name| if (@FieldType(ArchConfig, name) != noreturn) break :blk true;
+        break :blk false;
+    };
+}
+
+/// Builds `ArchConfig.tag`, or fails when this build excludes the family.
+fn arch(comptime tag: ArchType, value: anytype) error{ArchitectureNotBuilt}!ArchConfig {
+    if (comptime @FieldType(ArchConfig, @tagName(tag)) == noreturn) return built.notBuilt(comptime arch_families.get(tag));
+    return @unionInit(ArchConfig, @tagName(tag), value);
+}
 
 /// Backend-independent load result. Owns artifact metadata and the original
 /// typed weight source; preparation selects residency, packing and schedules.
@@ -117,6 +161,73 @@ pub const LoadedModel = struct {
     }
 };
 
+/// The language-model weight prefix a safetensors checkpoint actually uses,
+/// probed once from its tensor names: the config's (`model.language_model`
+/// for a multimodal export), none (a text-only export's `model.layers.*`),
+/// or `language_model` (bare `language_model.*`). Every weight then resolves
+/// under that one prefix (`gpt.getModelWeight` never falls back per name).
+/// Null when no checkpoint names are readable or none of them match: the
+/// config's prefix stands.
+fn checkpointWeightPrefix(allocator: std.mem.Allocator, model_path: []const u8, configured: []const u8) !?[]const u8 {
+    const names = (try checkpointTensorNames(allocator, model_path)) orelse return null;
+    defer allocator.free(names);
+    return checkpointWeightPrefixFromNames(names, configured);
+}
+
+/// `checkpointWeightPrefix` over the bytes that list a checkpoint's tensor
+/// names (a safetensors header or an index's weight map).
+fn checkpointWeightPrefixFromNames(names: []const u8, configured: []const u8) ?[]const u8 {
+    const Candidate = struct { prefix: []const u8, probe: []const u8 };
+    var configured_probe: [256]u8 = undefined;
+    const configured_name = std.fmt.bufPrint(&configured_probe, "\"{s}.embed_tokens.weight\"", .{configured}) catch return null;
+    if (std.mem.indexOf(u8, names, configured_name) != null) return configured;
+    const candidates = [_]Candidate{
+        .{ .prefix = "model.language_model", .probe = "\"model.language_model.embed_tokens.weight\"" },
+        .{ .prefix = "", .probe = "\"model.embed_tokens.weight\"" },
+        .{ .prefix = "language_model", .probe = "\"language_model.embed_tokens.weight\"" },
+    };
+    for (candidates) |candidate| {
+        if (std.mem.indexOf(u8, names, candidate.probe) != null) return candidate.prefix;
+    }
+    return null;
+}
+
+/// The bytes naming a safetensors checkpoint's tensors: the index's weight
+/// map, else the single file's JSON header. Null without either.
+fn checkpointTensorNames(allocator: std.mem.Allocator, model_path: []const u8) !?[]u8 {
+    const index_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{model_path});
+    defer allocator.free(index_path);
+    if (c_file.readFileMax(allocator, index_path, 64 * 1024 * 1024)) |bytes| return bytes else |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {},
+    }
+    const single_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors", .{model_path});
+    defer allocator.free(single_path);
+    const length_bytes = c_file.readRegion(allocator, single_path, 0, 8) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer allocator.free(length_bytes);
+    if (length_bytes.len != 8) return null;
+    const header_len = std.mem.readInt(u64, length_bytes[0..8], .little);
+    if (header_len == 0 or header_len > 256 * 1024 * 1024) return null;
+    return c_file.readRegion(allocator, single_path, 8, @intCast(header_len)) catch |err| switch (err) {
+        error.OutOfMemory => err,
+        else => null,
+    };
+}
+
+test "a checkpoint's weight prefix is the naming its tensors use" {
+    const multimodal = "{\"model.language_model.embed_tokens.weight\":{},\"model.visual.blocks.0.attn.qkv.weight\":{}}";
+    const text_only = "{\"model.embed_tokens.weight\":{},\"model.layers.0.input_layernorm.weight\":{}}";
+    const bare = "{\"language_model.embed_tokens.weight\":{},\"visual.blocks.0.attn.qkv.weight\":{}}";
+    try std.testing.expectEqualStrings("model.language_model", checkpointWeightPrefixFromNames(multimodal, "model.language_model").?);
+    try std.testing.expectEqualStrings("", checkpointWeightPrefixFromNames(text_only, "model.language_model").?);
+    try std.testing.expectEqualStrings("language_model", checkpointWeightPrefixFromNames(bare, "model.language_model").?);
+    try std.testing.expectEqualStrings("vlm.model.language_model", checkpointWeightPrefixFromNames("{\"vlm.model.language_model.embed_tokens.weight\":{}}", "vlm.model.language_model").?);
+    try std.testing.expect(checkpointWeightPrefixFromNames("{\"lm_head.weight\":{}}", "model.language_model") == null);
+}
+
 pub fn detectArchitecture(allocator: std.mem.Allocator, model_path: []const u8, mf: manifest_mod.ModelManifest) !ArchConfig {
     return detectArchitectureWithGgufFile(allocator, model_path, mf, null);
 }
@@ -132,7 +243,7 @@ pub fn detectArchitectureWithGgufFile(
     try mf.requireRecognizedGlinerArchitecture();
     if (mf.gliner_architecture == .boundary) {
         const config = mf.gliner_boundary_config orelse return error.InvalidGlinerBoundaryConfig;
-        return .{ .gliner_boundary = config };
+        return try arch(.gliner_boundary, config);
     }
     // Try to read config.json for model_type
     const config_path: ?[]u8 = if (mf.config_path) |selected|
@@ -157,7 +268,7 @@ pub fn detectArchitectureWithGgufFile(
                     try verifyGlinerDecisionSnapshot(config_bytes, mf.gliner_span_config_digest);
                 const wrapper = try parseLegacyGlinerWrapper(allocator, config_bytes);
                 if (mf.gliner_span_encoder_family == .modern_bert) {
-                    return .{ .modern_bert = try loadGlinerModernBertEncoderConfigVerified(allocator, model_path, mf.gliner_span_encoder_digest) };
+                    return try arch(.modern_bert, try loadGlinerModernBertEncoderConfigVerified(allocator, model_path, mf.gliner_span_encoder_digest));
                 }
                 // Original Fastino checkpoints keep wrapper metadata here and
                 // the actual DeBERTa geometry/activation in a local sidecar.
@@ -165,7 +276,7 @@ pub fn detectArchitectureWithGgufFile(
                 cfg.gliner_count_layer = wrapper.count_layer;
                 cfg.gliner_quantized_weights = try glinerGgufMatricesQuantized(allocator, mf, parsed_gguf);
                 try applyGlinerLabelTokenIds(allocator, model_path, mf, &cfg);
-                return .{ .gliner = cfg };
+                return try arch(.gliner, cfg);
             }
             if (mf.gliner_model_type.len > 0) {
                 // Split GLiNER bundles keep the DeBERTa encoder config in
@@ -174,24 +285,25 @@ pub fn detectArchitectureWithGgufFile(
                 var cfg = try deberta_mod.parseConfig(allocator, config_bytes);
                 cfg.gliner_quantized_weights = try glinerGgufMatricesQuantized(allocator, mf, parsed_gguf);
                 try applyGlinerLabelTokenIds(allocator, model_path, mf, &cfg);
-                return .{ .gliner = cfg };
+                return try arch(.gliner, cfg);
             }
             if (embedding_gemma2_arch.isModel(model_type)) {
                 if (mf.usesGgufWeights()) return error.UnsupportedEmbeddingGemma2Precision;
-                return .{ .embedding_gemma2 = try embedding_gemma2_arch.parseConfig(allocator, config_bytes) };
+                return try arch(.embedding_gemma2, try embedding_gemma2_arch.parseConfig(allocator, config_bytes));
             }
             if (modern_bert_arch.isModernBertModel(model_type)) {
-                return .{ .modern_bert = try modern_bert_arch.parseConfig(allocator, config_bytes) };
+                return try arch(.modern_bert, try modern_bert_arch.parseConfig(allocator, config_bytes));
             }
             if (nomic_bert_arch.isNomicBertModel(model_type)) {
-                return .{ .nomic_bert = try nomic_bert_arch.parseConfig(allocator, config_bytes) };
+                return try arch(.nomic_bert, try nomic_bert_arch.parseConfig(allocator, config_bytes));
             }
             if (deberta_mod.isDebertaModel(model_type)) {
-                return .{ .deberta = try deberta_mod.parseConfig(allocator, config_bytes) };
+                return try arch(.deberta, try deberta_mod.parseConfig(allocator, config_bytes));
             }
             if (t5_mod.isT5Model(model_type)) {
-                return .{ .t5 = try t5_mod.parseConfig(allocator, config_bytes) };
+                return try arch(.t5, try t5_mod.parseConfig(allocator, config_bytes));
             }
+            if (gpt_mod.isUnsupportedGemmaModelType(model_type)) return error.UnsupportedModelArchitecture;
             if (gpt_mod.isGenerativeModel(model_type) or
                 std.mem.eql(u8, model_type, "colqwen2") or
                 std.mem.eql(u8, model_type, "jina_embeddings_v5"))
@@ -213,7 +325,7 @@ pub fn detectArchitectureWithGgufFile(
                         _ = try @import("projector_format.zig").inspectQwen35ClipContract(&projector.parsed, &cfg);
                         cfg.norm_weight_offset = 0;
                         cfg.weight_prefix = "";
-                        return .{ .gpt = cfg };
+                        return try arch(.gpt, cfg);
                     }
                     const gguf_path = mf.gguf_path.?;
                     if (try detectArchitectureFromOptionalGgufFile(allocator, gguf_path, parsed_gguf)) |gguf_config| {
@@ -222,26 +334,28 @@ pub fn detectArchitectureWithGgufFile(
                             else => {},
                         }
                     }
+                } else if (cfg.weight_prefix.len != 0) {
+                    if (try checkpointWeightPrefix(allocator, model_path, cfg.weight_prefix)) |prefix| cfg.weight_prefix = prefix;
                 }
-                return .{ .gpt = cfg };
+                return try arch(.gpt, cfg);
             }
             if (whisper_mod.isWhisperModel(model_type)) {
-                return .{ .whisper = try whisper_mod.parseConfig(allocator, config_bytes) };
+                return try arch(.whisper, try whisper_mod.parseConfig(allocator, config_bytes));
             }
             if (florence_mod.isFlorenceModel(model_type)) {
-                return .{ .florence = try florence_mod.parseConfig(allocator, config_bytes) };
+                return try arch(.florence, try florence_mod.parseConfig(allocator, config_bytes));
             }
             if (clip_mod.isClipModel(model_type)) {
-                return .{ .clip = try clip_mod.parseConfig(allocator, config_bytes) };
+                return try arch(.clip, try clip_mod.parseConfig(allocator, config_bytes));
             }
             if (clap_mod.isClapModel(model_type)) {
-                return .{ .clap = try clap_mod.parseConfig(allocator, config_bytes) };
+                return try arch(.clap, try clap_mod.parseConfig(allocator, config_bytes));
             }
             if (std.mem.eql(u8, model_type, "layoutlmv3")) {
-                return .{ .layoutlmv3 = try layoutlmv3_mod.parseConfig(allocator, config_bytes) };
+                return try arch(.layoutlmv3, try layoutlmv3_mod.parseConfig(allocator, config_bytes));
             }
             if (bert.isBertModel(model_type)) {
-                return .{ .bert = try bert.parseConfig(allocator, config_bytes) };
+                return try arch(.bert, try bert.parseConfig(allocator, config_bytes));
             }
         }
     }
@@ -254,7 +368,7 @@ pub fn detectArchitectureWithGgufFile(
     }
 
     // Default: BERT
-    return .{ .bert = makeBertConfig(mf) };
+    return try arch(.bert, makeBertConfig(mf));
 }
 
 pub const legacy_gliner_encoder_config_max_bytes: usize = 1024 * 1024;
@@ -370,11 +484,14 @@ fn loadGlinerModernBertEncoderConfigVerified(allocator: std.mem.Allocator, model
 }
 
 // Sidecars supply multimodal token IDs and preprocessing. Verify that the
-// decoder uses the matching hybrid geometry and Q4_K_M serialization.
+// decoder uses the matching hybrid geometry and a Q4_K_M (file type 15: Q4_K
+// and Q6_K matrices) or Q8_0 (file type 7) serialization.
 fn validateLightOnGguf(file: *const gguf_mod.format.File, cfg: gpt_mod.Config) !void {
     const view = gguf_mod.metadata.View.init(file);
+    const file_type = view.getU64("general.file_type");
+    const q8_0 = file_type == 7;
     if (!std.mem.eql(u8, view.getString("general.architecture") orelse "", "qwen35") or
-        view.getU64("general.file_type") != 15 or
+        (file_type != 15 and !q8_0) or
         view.getU64("qwen35.block_count") != cfg.num_hidden_layers or
         view.getU64("qwen35.embedding_length") != cfg.hidden_size or
         view.getU64("qwen35.feed_forward_length") != cfg.intermediate_size or
@@ -401,8 +518,8 @@ fn validateLightOnGguf(file: *const gguf_mod.format.File, cfg: gpt_mod.Config) !
     const kv = @as(u64, cfg.num_key_value_heads) * cfg.headDim();
     const k = @as(u64, cfg.qwen35_linear_num_key_heads) * cfg.qwen35_linear_key_head_dim;
     const v = @as(u64, cfg.qwen35_linear_num_value_heads) * cfg.qwen35_linear_value_head_dim;
-    try requireLightOnTensor(catalog, "token_embd.weight", &.{ h, cfg.vocab_size }, true);
-    try requireLightOnTensor(catalog, "output_norm.weight", &.{h}, false);
+    try requireLightOnTensor(catalog, "token_embd.weight", &.{ h, cfg.vocab_size }, true, q8_0);
+    try requireLightOnTensor(catalog, "output_norm.weight", &.{h}, false, q8_0);
     const Spec = struct { []const u8, []const u64, bool };
     const shared = [_]Spec{
         .{ "attn_norm.weight", &.{h}, false },
@@ -436,17 +553,138 @@ fn validateLightOnGguf(file: *const gguf_mod.format.File, cfg: gpt_mod.Config) !
         for ([_][]const Spec{ &shared, layer }) |group| {
             for (group) |spec| {
                 const suffix, const dims, const quantized = spec;
-                try requireLightOnTensor(catalog, try std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ i, suffix }), dims, quantized);
+                try requireLightOnTensor(catalog, try std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ i, suffix }), dims, quantized, q8_0);
             }
         }
     }
 }
 
-fn requireLightOnTensor(catalog: gguf_mod.tensor_catalog.Catalog, name: []const u8, dims: []const u64, quantized: bool) !void {
+/// A LightOnOCR-3 0.8B decoder GGUF header (no tensor data) whose matrices
+/// are `matrix` and whose vectors are `vector`, under `file_type`.
+fn lightOnTestGguf(arena: std.mem.Allocator, cfg: gpt_mod.Config, file_type: u32, matrix: gguf_mod.tensor_types.KnownTensorType, vector: gguf_mod.tensor_types.KnownTensorType) !gguf_mod.format.File {
+    const format = gguf_mod.format;
+    var metadata: std.ArrayList(format.MetadataEntry) = .empty;
+    const Scalar = struct { []const u8, u64 };
+    const k = @as(u64, cfg.qwen35_linear_num_key_heads) * cfg.qwen35_linear_key_head_dim;
+    const v = @as(u64, cfg.qwen35_linear_num_value_heads) * cfg.qwen35_linear_value_head_dim;
+    const scalars = [_]Scalar{
+        .{ "general.file_type", file_type },
+        .{ "qwen35.block_count", cfg.num_hidden_layers },
+        .{ "qwen35.embedding_length", cfg.hidden_size },
+        .{ "qwen35.feed_forward_length", cfg.intermediate_size },
+        .{ "qwen35.attention.head_count", cfg.num_attention_heads },
+        .{ "qwen35.attention.head_count_kv", cfg.num_key_value_heads },
+        .{ "qwen35.attention.key_length", cfg.headDim() },
+        .{ "qwen35.attention.value_length", cfg.headDim() },
+        .{ "qwen35.full_attention_interval", cfg.qwen35_full_attention_interval },
+        .{ "qwen35.ssm.conv_kernel", cfg.qwen35_linear_conv_kernel_dim },
+        .{ "qwen35.ssm.group_count", cfg.qwen35_linear_num_key_heads },
+        .{ "qwen35.ssm.time_step_rank", cfg.qwen35_linear_num_value_heads },
+        .{ "qwen35.ssm.state_size", cfg.qwen35_linear_key_head_dim },
+        .{ "qwen35.ssm.inner_size", v },
+    };
+    try metadata.append(arena, .{ .key = "general.architecture", .value = .{ .string = "qwen35" } });
+    for (scalars) |entry| try metadata.append(arena, .{ .key = entry[0], .value = .{ .u32 = @intCast(entry[1]) } });
+    const flags = try arena.alloc(format.MetadataValue, cfg.num_hidden_layers);
+    for (flags, 0..) |*flag, i| flag.* = .{ .bool_ = cfg.layerUsesQwen35LinearAttention(i) };
+    try metadata.append(arena, .{ .key = "qwen35.attention.recurrent_layers", .value = .{ .array = .{ .element_type = .bool_, .values = flags } } });
+
+    var tensors: std.ArrayList(format.TensorInfo) = .empty;
+    const Add = struct {
+        fn add(a: std.mem.Allocator, list: *std.ArrayList(format.TensorInfo), name: []const u8, dims: []const u64, known: gguf_mod.tensor_types.KnownTensorType) !void {
+            try list.append(a, .{ .name = name, .dimensions = try a.dupe(u64, dims), .tensor_type = .{ .known = known }, .offset = 0, .data_offset = 0 });
+        }
+    };
+    const h = cfg.hidden_size;
+    const inter = cfg.intermediate_size;
+    const q = @as(u64, cfg.num_attention_heads) * cfg.headDim();
+    const kv = @as(u64, cfg.num_key_value_heads) * cfg.headDim();
+    const heads = cfg.qwen35_linear_num_value_heads;
+    try Add.add(arena, &tensors, "token_embd.weight", &.{ h, cfg.vocab_size }, matrix);
+    try Add.add(arena, &tensors, "output_norm.weight", &.{h}, vector);
+    const Spec = struct { []const u8, []const u64, bool };
+    for (0..cfg.num_hidden_layers) |i| {
+        const shared = [_]Spec{
+            .{ "attn_norm.weight", &.{h}, false },        .{ "post_attention_norm.weight", &.{h}, false },
+            .{ "ffn_gate.weight", &.{ h, inter }, true }, .{ "ffn_up.weight", &.{ h, inter }, true },
+            .{ "ffn_down.weight", &.{ inter, h }, true },
+        };
+        const recurrent = [_]Spec{
+            .{ "attn_qkv.weight", &.{ h, 2 * k + v }, true },                    .{ "attn_gate.weight", &.{ h, v }, true },
+            .{ "ssm_alpha.weight", &.{ h, heads }, true },                       .{ "ssm_beta.weight", &.{ h, heads }, true },
+            .{ "ssm_out.weight", &.{ v, h }, true },                             .{ "ssm_conv1d.weight", &.{ cfg.qwen35_linear_conv_kernel_dim, 2 * k + v }, false },
+            .{ "ssm_a", &.{heads}, false },                                      .{ "ssm_dt.bias", &.{heads}, false },
+            .{ "ssm_norm.weight", &.{cfg.qwen35_linear_value_head_dim}, false },
+        };
+        const attention = [_]Spec{
+            .{ "attn_q.weight", &.{ h, 2 * q }, true },          .{ "attn_k.weight", &.{ h, kv }, true },
+            .{ "attn_v.weight", &.{ h, kv }, true },             .{ "attn_output.weight", &.{ q, h }, true },
+            .{ "attn_q_norm.weight", &.{cfg.headDim()}, false }, .{ "attn_k_norm.weight", &.{cfg.headDim()}, false },
+        };
+        const layer: []const Spec = if (cfg.layerUsesQwen35LinearAttention(i)) &recurrent else &attention;
+        for ([_][]const Spec{ &shared, layer }) |group| for (group) |spec| {
+            try Add.add(arena, &tensors, try std.fmt.allocPrint(arena, "blk.{d}.{s}", .{ i, spec[0] }), spec[1], if (spec[2]) matrix else vector);
+        };
+    }
+    return .{
+        .header = .{ .version = 3, .tensor_count = tensors.items.len, .metadata_count = metadata.items.len },
+        .metadata = metadata.items,
+        .tensors = tensors.items,
+        .alignment = format.default_alignment,
+        .data_region_offset = 0,
+    };
+}
+
+test "LightOnOCR-3 GGUF validation accepts Q8_0 (file type 7) and Q4_K_M, and rejects mixed serializations" {
+    try built.skipUnlessPayload(.gpt);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cfg = try gpt_mod.parseConfig(arena, @embedFile("../models/testdata/lightonocr3/config.json"));
+
+    // Q8_0: Q8_0 matrices, F32 vectors and convolution.
+    const q8 = try lightOnTestGguf(arena, cfg, 7, .Q8_0, .F32);
+    try validateLightOnGguf(&q8, cfg);
+    // Q4_K_M keeps its own matrix types.
+    const q4 = try lightOnTestGguf(arena, cfg, 15, .Q4_K, .F32);
+    try validateLightOnGguf(&q4, cfg);
+
+    // File type 7 does not admit K-quant matrices, nor 15 Q8_0 ones.
+    const q8_label_k_matrices = try lightOnTestGguf(arena, cfg, 7, .Q4_K, .F32);
+    try std.testing.expectError(error.UnsupportedTensorType, validateLightOnGguf(&q8_label_k_matrices, cfg));
+    const q4_label_q8_matrices = try lightOnTestGguf(arena, cfg, 15, .Q8_0, .F32);
+    try std.testing.expectError(error.UnsupportedTensorType, validateLightOnGguf(&q4_label_q8_matrices, cfg));
+    // Vectors stay F32; other file types (F16 = 1, Q8_0 pure = 7 only) are refused.
+    const f16_vectors = try lightOnTestGguf(arena, cfg, 7, .Q8_0, .F16);
+    try std.testing.expectError(error.UnsupportedTensorType, validateLightOnGguf(&f16_vectors, cfg));
+    const f16_file = try lightOnTestGguf(arena, cfg, 1, .Q8_0, .F32);
+    try std.testing.expectError(error.InvalidMultimodalConfig, validateLightOnGguf(&f16_file, cfg));
+
+    // One Q8_0 matrix replaced by F16 is refused.
+    var one_f16 = try lightOnTestGguf(arena, cfg, 7, .Q8_0, .F32);
+    for (one_f16.tensors) |*tensor| {
+        if (std.mem.eql(u8, tensor.name, "blk.3.attn_q.weight")) tensor.tensor_type = .{ .known = .F16 };
+    }
+    try std.testing.expectError(error.UnsupportedTensorType, validateLightOnGguf(&one_f16, cfg));
+    // A missing tensor or a wrong shape is refused.
+    var missing = try lightOnTestGguf(arena, cfg, 7, .Q8_0, .F32);
+    missing.tensors = missing.tensors[0 .. missing.tensors.len - 1];
+    try std.testing.expectError(error.MissingWeight, validateLightOnGguf(&missing, cfg));
+    var reshaped = try lightOnTestGguf(arena, cfg, 7, .Q8_0, .F32);
+    reshaped.tensors[0].dimensions[1] -= 1;
+    try std.testing.expectError(error.InvalidTensorShape, validateLightOnGguf(&reshaped, cfg));
+}
+
+fn requireLightOnTensor(catalog: gguf_mod.tensor_catalog.Catalog, name: []const u8, dims: []const u64, quantized: bool, q8_0: bool) !void {
     const tensor = catalog.find(name) orelse return error.MissingWeight;
     if (!std.mem.eql(u64, tensor.dimensions, dims)) return error.InvalidTensorShape;
     if (tensor.tensor_type != .known) return error.UnsupportedTensorType;
-    const supported = if (quantized) tensor.tensor_type.known == .Q4_K or tensor.tensor_type.known == .Q6_K else tensor.tensor_type.known == .F32;
+    const supported = if (!quantized)
+        tensor.tensor_type.known == .F32
+    else if (q8_0)
+        tensor.tensor_type.known == .Q8_0
+    else
+        tensor.tensor_type.known == .Q4_K or tensor.tensor_type.known == .Q6_K;
     if (!supported) return error.UnsupportedTensorType;
 }
 
@@ -574,7 +812,7 @@ pub fn detectArchitectureFromGguf(allocator: std.mem.Allocator, gguf_path: []con
             if (store.mmap_region) |region| {
                 refineRopeDimFromFreqs(&refined, file, region.data);
             }
-            break :blk .{ .gpt = refined };
+            break :blk try arch(.gpt, refined);
         },
         else => detected,
     };
@@ -582,36 +820,37 @@ pub fn detectArchitectureFromGguf(allocator: std.mem.Allocator, gguf_path: []con
 
 fn detectArchitectureFromGgufFile(file: *const gguf_mod.format.File) !?ArchConfig {
     const meta = gguf_mod.metadata.View.init(file);
+    if (gpt_mod.isUnsupportedGemmaModelType(meta.getString("general.architecture") orelse "")) return error.UnsupportedModelArchitecture;
     if (gpt_mod.parseGgufMetadata(meta)) |cfg| {
         var refined = cfg;
         refineGptConfigFromGgufFile(&refined, file);
-        return .{ .gpt = refined };
+        return try arch(.gpt, refined);
     }
     if (bert.parseGgufMetadata(meta)) |cfg| {
         var refined = cfg;
         refineBertConfigFromGgufTensorInfo(&refined, file);
-        return .{ .bert = refined };
+        return try arch(.bert, refined);
     }
     if (t5_mod.parseGgufMetadata(meta)) |cfg| {
-        return .{ .t5 = cfg };
+        return try arch(.t5, cfg);
     }
     if (whisper_mod.parseGgufMetadata(meta)) |cfg| {
-        return .{ .whisper = cfg };
+        return try arch(.whisper, cfg);
     }
     if (deberta_mod.parseGgufMetadata(meta)) |cfg| {
-        return .{ .deberta = cfg };
+        return try arch(.deberta, cfg);
     }
     if (layoutlmv3_mod.parseGgufMetadata(meta)) |cfg| {
-        return .{ .layoutlmv3 = cfg };
+        return try arch(.layoutlmv3, cfg);
     }
     if (florence_mod.parseGgufMetadata(meta)) |cfg| {
-        return .{ .florence = cfg };
+        return try arch(.florence, cfg);
     }
     if (clip_mod.parseGgufMetadata(meta)) |cfg| {
-        return .{ .clip = cfg };
+        return try arch(.clip, cfg);
     }
     if (clap_mod.parseGgufMetadata(meta)) |cfg| {
-        return .{ .clap = cfg };
+        return try arch(.clap, cfg);
     }
     return null;
 }
@@ -817,8 +1056,8 @@ pub fn overlayGptStructuralConfig(target: *gpt_mod.Config, source: gpt_mod.Confi
     // does not match them.
     //
     // weight_tying is set by observing whether the file carries a separate output.weight.
-    // Gemma 3 GGUFs have no output.weight, and their config.json omits tie_word_embeddings,
-    // so without this the runtime looks for a lm_head.weight that does not exist.
+    // A GGUF with no output.weight may ship a config.json that omits tie_word_embeddings;
+    // without this the runtime looks for a lm_head.weight that does not exist.
     target.weight_tying = source.weight_tying;
     // rope_partial_factor is derived from rope.dimension_count against the head dim, which
     // is how llama.cpp reads the same file. unsloth's Gemma 4 config.json claims 0.25 while
@@ -1065,11 +1304,13 @@ test "context generation keeps GGUF EOS defaults with a minimal model sidecar" {
 
 pub fn applyQualifiedGlinerSpecialtyExecutionPolicy(arch_config: *ArchConfig, profile: gliner_specialty.Profile) !void {
     if (profile != .pii) return;
-    if (arch_config.* != .gliner) return error.UnsupportedGlinerSpecialtyArtifact;
+    if (comptime !hasPayload(.gliner)) return error.UnsupportedGlinerSpecialtyArtifact;
+    if (std.meta.activeTag(arch_config.*) != .gliner) return error.UnsupportedGlinerSpecialtyArtifact;
     arch_config.gliner.metal_require_f32_weight_mirrors = true;
 }
 
 test "qualified PII specialty requires DeBERTa F32 mirrors without changing GLiGuard" {
+    try built.skipUnlessPayload(.gliner);
     var pii = ArchConfig{ .gliner = .{} };
     try applyQualifiedGlinerSpecialtyExecutionPolicy(&pii, .pii);
     try std.testing.expect(pii.gliner.metal_require_f32_weight_mirrors);
