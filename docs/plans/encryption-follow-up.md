@@ -50,6 +50,17 @@ the Zig declarations and requires each named result in the candidate log.
 A build from before the merge started against the old contract. It was
 stopped when the new sources became available.
 
+Both hosts selected 363 packaged cases (`332d90663050`) and verified
+the new 668-file fixture set (`37bf19ecb305`). The transport and release
+runners passed 2,701 Python tests (`5c4e234846a1`). The updated backup
+check follows the cancellation owner through the adapter to immutable
+publication and lease cleanup. The storage, receipt and scratch check
+suites passed 428 tests and 1,225 subtests (`3e000e4eec42`).
+
+All 23 direct tests reported success in the stripped Debug run of
+`6f5b33ea0f` (excerpt `b710a9cc0667`). Only a completed build and the
+matching drill report can establish the full release result.
+
 ### Live released-library checks
 
 [The writer check](https://github.com/antflydb/antfly/commit/8189092a1e)

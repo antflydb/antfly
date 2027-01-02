@@ -9455,14 +9455,35 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             call = reconcile.split(name + "(", 1)[1].split(";", 1)[0]
             self.assertIn("checked.deadlineCancellation()", call, name)
 
+        # Retain the same cancellation owner when backup publication is
+        # delegated to the coordinator, including cleanup after commit.
         foreground = function_flow(server, "executePublicClusterBackup")
-        for name, count in (
-            ("deleteClusterBackupAttemptMarker", 2),
-            ("commitClusterBackupAttemptHeadIfOwned", 1),
-            ("cleanupClusterReservationIfOwnedAtLocation", 1),
+        init = foreground.index("varadapter:BackupAdapter=.{")
+        run = foreground.index("backup_runtime.run(&.{.ptr=&adapter,", init)
+        self.assertIn(".control=&operation_control,", foreground[init:run])
+        self.assertIn(".publish=BackupAdapter.publish,", foreground[run:])
+        adapter = server.split("const BackupAdapter = struct {", 1)[1].split(
+            "\n    };", 1
+        )[0]
+        publish = function_flow(adapter, "publish")
+        self.assertIn("constctx=from(raw);", publish)
+        self.assertLess(
+            publish.index("ctx.commit(&decision)"), publish.index("returndecision;")
+        )
+        commit = function_flow(adapter, "commit")
+        control = commit.index("constoperation_control=ctx.control;")
+        aggregate = commit.index("publishOwnedClusterManifest(", control)
+        committed = commit.index("decision.*=.committed;", aggregate)
+        for owner, name, count in (
+            (foreground, "deleteClusterBackupAttemptMarker", 2),
+            (commit, "publishOwnedClusterManifest", 1),
+            (commit, "commitClusterBackupAttemptHeadIfOwned", 1),
+            (commit, "cleanupClusterReservationIfOwnedAtLocation", 1),
         ):
-            calls = foreground.split(name + "(")[1:]
+            calls = owner.split(name + "(")[1:]
             self.assertEqual(len(calls), count, name)
+            if owner is commit and name != "publishOwnedClusterManifest":
+                self.assertGreater(commit.index(name + "("), committed)
             for call in calls:
                 self.assertIn("operation_control.token()", call.split("catch", 1)[0])
 
