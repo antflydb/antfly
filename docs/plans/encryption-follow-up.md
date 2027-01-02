@@ -81,6 +81,29 @@ named document or relational table changes first.
 | Better Auth | Native Linux arm64 passed four remote cases and all 109 upstream cases with their original deadlines. | `a5f420f69621` |
 | Kubernetes helpers | All 609 passed with the CLI and library supplied, including the two packaged control checks. | `8d5298b35769` |
 
+### Installed ReleaseFast packages on macOS arm64
+
+The stripped ReleaseFast build used native manifest `871af623c25d`
+before the read-only snapshot handoff, one Zig job and disabled local
+inference. All 119 build steps completed. The CLI, library and LEANN
+benchmark digests begin with `ddb375be3164`, `9f6ec3684e1d` and
+`04e73de1c2c3`. The library declares macOS 15.0 as its minimum.
+The installation host ran macOS 27.0.1. A run on macOS 15 is still
+needed to establish behavior on the minimum OS.
+
+Local packages used [source revision `1f2834afa1`](https://github.com/antflydb/antfly/commit/1f2834afa1ca340b624e6704dd66b1efbbfdaac7)
+and the same library digest. The `0.4.0` label identifies these
+unpublished test packages. The released database writer remains
+v0.3.12. The tests overlap across bindings.
+
+| Consumer | Observation | Log SHA-256 prefix |
+| --- | --- | --- |
+| Python | The [installed wheel](../../scripts/packaging/check_embedded_wheel.sh) (`a5bd6526d164`) passed all 115 cases. | `a782e8166ed2` |
+| Node | The [offline install](../../scripts/packaging/check_embedded_npm.mjs) used binding `c8807b9544a2` and native package `6f3dd26f42e8`. Write, restore, rotation and read passed across processes. | `a8704f71e7d3` |
+| Go | The native suite and [isolated module consumer](../../scripts/recovery/embedded_go.py) passed. The latter reported 17 results including subtests. | `afc4e189dd03` |
+| Rust | The two native crates passed 41 tests. The manual SQL throughput benchmark stayed disabled. | `c01df3e68917` |
+| Installed Rust crates | [Six consumer tests](../../scripts/packaging/check_embedded_cargo.py) passed, including rewrap, resumable rekey, revocation and v0.3.12 migration. | `1a9ae441e188` |
+
 ### Local recovery without Kubernetes
 
 The [local cluster adapter](../../scripts/recovery/local_cluster.py)
@@ -113,7 +136,10 @@ restored inventories together before handing them to the voters.
 All 71 disk fixture tests passed on macOS, including a real encrypted
 remount (`5bca9b3716c9`). The new local collection and replay checks
 passed 104 tests (`0d34150c73ac`), and the rolling read barrier and
-replay diagnostics passed 24 (`3e07ac53dd42`).
+replay diagnostics passed 24 (`3e07ac53dd42`). The complete offline
+[recovery fixture job](../../.github/workflows/zig-tests.yml) passed
+540 cases (`6222b9a1bb66`). It selects the APFS failure simulations
+explicitly so the real remount stays in the volume run.
 
 The executable predates the [read-only snapshot handoff](https://github.com/antflydb/antfly/commit/ed1cef5cf467b87e4b192afdf94f41194cd1a5eb).
 A separate rolling enrollment failed on a fresh QuePaxa successor
