@@ -22848,6 +22848,14 @@ fn cacheAttentionRowsOp(ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: 
     return try cb.cacheRowsEach(self.allocator, q, null, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window);
 }
 
+/// Several sequences' decode rows as one entry, one row at a time over this
+/// backend (`ComputeBackend.decodeAttentionRowsEach`).
+fn decodeAttentionRowsOp(ctx: *anyopaque, q: CT, k: ?CT, v: ?CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, head_dim: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const cb = self.computeBackend();
+    return try cb.decodeAttentionRowsEach(self.allocator, q, k, v, k_caches, v_caches, lengths, heads, head_dim);
+}
+
 fn copyRows2DOp(
     ctx: *anyopaque,
     dst: CT,
@@ -24257,14 +24265,25 @@ fn reducedRowPairProjection(self: *const CudaCompute) bool {
     return strictReducedProjection(self) and self.runtime_policy.seq2seq.projection_schedule == .rowpair_epilogue;
 }
 
+/// Rows up to this many take the reduced route's one-row kernel each
+/// (`runReducedProjection`); wider inputs take cuBLASLt.
+const reduced_row_projection_rows = 16;
+
 /// Caller owns the output before entry. Only capability/metadata inspection
 /// may decline before staging. Every staging/SDK failure propagates unchanged.
 fn runReducedProjection(self: *CudaCompute, destination: buffer_mod.DeviceBuffer, input: *const CudaTensor, weight: *const CudaTensor, bias: ?*const CudaTensor, rows: usize, inputs: usize, outputs: usize, epilogue: kernels_mod.KernelModule.F16RowPairEpilogue) !void {
     if (!reducedRowPairProjection(self) or !isF16Weight(weight)) return error.UnsupportedTensorType;
     const offset = if (bias) |value| value.buffer else buffer_mod.DeviceBuffer{};
-    if (rows == 1) {
-        try self.kernels.launchLinearF16RowPair(&self.ctx, epilogue, destination, input.buffer, weight.buffer, offset, inputs, outputs);
-        self.stats.f16_scalar_linear_calls += 1;
+    if (rows <= reduced_row_projection_rows) {
+        // A few rows (a shared decode step's windows, a prompt block) each
+        // take the one-row kernel, so every row's sums are the bits its own
+        // step gets; a weight read by the first row is in L2 for the next.
+        for (0..rows) |row| {
+            const row_input = try input.buffer.borrowRange(row * inputs * @sizeOf(f32), inputs * @sizeOf(f32));
+            const row_output = try destination.borrowRange(row * outputs * @sizeOf(f32), outputs * @sizeOf(f32));
+            try self.kernels.launchLinearF16RowPair(&self.ctx, epilogue, row_output, row_input, weight.buffer, offset, inputs, outputs);
+        }
+        self.stats.f16_scalar_linear_calls += rows;
     } else {
         const blas = if (self.cublaslt) |*value| value else return error.CudaKernelUnavailable;
         if (epilogue == .gelu and (bias == null or self.kernels.add_bias_gelu_rows_f32 == null)) return error.CudaKernelUnavailable;
@@ -36535,6 +36554,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .cacheAttention = &cacheAttentionOp,
     .cacheAppendAttentionRows = &cacheAppendAttentionRowsOp,
     .cacheAttentionRows = &cacheAttentionRowsOp,
+    .decodeAttentionRows = &decodeAttentionRowsOp,
     .residentStage = &residentStageOp,
     .unmaskedAttentionTensorCore = &sdpaUnmaskedVisionTensorCore,
     .unmaskedAttentionF32 = &sdpaUnmaskedF32,

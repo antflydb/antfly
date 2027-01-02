@@ -376,10 +376,12 @@ test "Whisper CUDA checkpoint transcribes English with reusable model state" {
         };
         var count: usize = 0;
         backend.execution_control = .{ .ptr = &count, .check_fn = CancelBetweenLayers.check, .native_call_policy = .in_process };
-        try std.testing.expectError(error.Cancelled, whisper.DecodeCache.initPrepared(&backend, a, cfg, oracle_input, 2, &prepared));
+        const plan = try @import("plan/root.zig").PlanCompute.create(a, backend, whisper.decoderPlanOptions(&backend));
+        defer plan.destroy();
+        try std.testing.expectError(error.Cancelled, whisper.DecodeCache.initPrepared(plan, &backend, a, cfg, oracle_input, 2, &prepared));
         try std.testing.expectEqual(cfg.decoder_layers, prepared.weights.layers.len);
         backend.execution_control = null;
-        var retry = try whisper.DecodeCache.initPrepared(&backend, a, cfg, oracle_input, 2, &prepared);
+        var retry = try whisper.DecodeCache.initPrepared(plan, &backend, a, cfg, oracle_input, 2, &prepared);
         defer retry.deinit(&backend);
         try std.testing.expectEqual(cfg.decoder_layers, retry.layers.len);
     }

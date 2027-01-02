@@ -34,6 +34,7 @@ const ResidentOutputs = @import("../backends/session.zig").ResidentOutputs;
 const ResidentTextEmbeddingRequest = @import("../backends/session.zig").ResidentTextEmbeddingRequest;
 const Tensor = @import("../backends/tensor.zig").Tensor;
 const plan_mod = @import("../plan/root.zig");
+const whisper_rows = @import("whisper_rows.zig");
 const TensorInfo = @import("../backends/tensor.zig").TensorInfo;
 const BackendType = @import("../backends/backends.zig").BackendType;
 const InferenceExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
@@ -2997,6 +2998,8 @@ const ArchSession = struct {
     /// sequences they share, made by the first one (`planCache`).
     plan_cache: ?*plan_mod.Cache = null,
     plan_cache_lock: std.atomic.Mutex = .unlocked,
+    /// Whisper: the concurrent windows' shared decode steps (`whisperRows`).
+    whisper_rows: whisper_rows.Rows = .{},
     model_lifetime: Session.ModelLifetime = .{ .owner = undefined, .destroy_fn = archClose, .destroy_with_boundary_fn = archCloseWithBoundary, .quiesce_fn = archQuiesce },
     // Independent of the model execution lane: preparation can overlap model
     // work. Session close follows worker shutdown, like the borrowed device.
@@ -4320,15 +4323,43 @@ fn isWhisperEncoderInput(first: Tensor) bool {
     return first.dtype == .f32 and std.mem.eql(u8, first.name, "input_features");
 }
 
+/// `input_features` as PCM rows (`audio.whisperPcmRows`, F32
+/// `[1, rows, hop]`) rather than log-mel (`[batch, mels, frames]`, whose
+/// frame count is a whole number of seconds and never one hop): the log-mel
+/// front end runs on the device as the encoder plan's first ops
+/// (`whisper.plannedEncoderPcm`).
+pub fn isWhisperPcmRows(first: Tensor) bool {
+    return first.shape.len == 3 and first.shape[2] == @import("../pipelines/audio.zig").WHISPER_HOP_LENGTH;
+}
+
+/// The encoder output `[batch, rows, d_model]` of either input form, through
+/// its plan on `cb`.
+fn plannedWhisperEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, first: Tensor) !struct { encoded: ops.CT, batch: i64, rows: usize } {
+    const config = self.arch_config.whisper;
+    if (isWhisperPcmRows(first)) {
+        const audio = @import("../pipelines/audio.zig");
+        // Concurrent windows' rows arrive stacked (`tensor_dispatch`).
+        if (first.shape.len != 3 or first.shape[0] < 1 or first.shape[2] != audio.WHISPER_HOP_LENGTH or first.shape[1] < audio.WhisperPcmRows.blocks or !first.isAlignedFor(f32)) return error.InvalidInputShape;
+        const batch: usize = @intCast(first.shape[0]);
+        const count: usize = @intCast(first.shape[1]);
+        const frames = count - (audio.WhisperPcmRows.blocks - 1);
+        const encoded = (try whisper_arch.plannedEncoderPcm(cb, try planCache(self), allocator, config, first.asFloat32(), batch, count, frames)) orelse return error.PlanUnsupportedOp;
+        return .{ .encoded = encoded, .batch = first.shape[0], .rows = (frames + 1) / 2 };
+    }
+    const input = try whisperEncoderInput(config, first);
+    const encoded = (try whisper_arch.plannedEncoder(cb, try planCache(self), allocator, config, first.asFloat32(), input.mel_shape)) orelse return error.PlanUnsupportedOp;
+    return .{ .encoded = encoded, .batch = first.shape[0], .rows = input.rows };
+}
+
 /// The raw session forward of Whisper's encoder (host `last_hidden_state`)
 /// through the same plan as the resident encoder output, on the request's
 /// backend.
 fn archRunWhisperEncoderHost(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, first: Tensor) ![]Tensor {
     const config = self.arch_config.whisper;
-    const input = try whisperEncoderInput(config, first);
-    const encoded = (try whisper_arch.plannedEncoder(cb, try planCache(self), allocator, config, first.asFloat32(), input.mel_shape)) orelse return error.PlanUnsupportedOp;
+    const planned = try plannedWhisperEncoder(self, cb, allocator, first);
+    const encoded = planned.encoded;
     defer cb.free(encoded);
-    const shape = [_]i64{ first.shape[0], std.math.cast(i64, input.rows) orelse return error.ResourceLimitExceeded, config.d_model };
+    const shape = [_]i64{ planned.batch, std.math.cast(i64, planned.rows) orelse return error.ResourceLimitExceeded, config.d_model };
     const result = try allocator.alloc(Tensor, 1);
     errdefer allocator.free(result);
     const hidden = try cb.toFloat32(encoded, allocator);
@@ -4342,9 +4373,6 @@ fn archRunIncrementalEncoderResident(self: *ArchSession, inputs: []const Tensor,
     const first = inputs[0];
     if (!isWhisperEncoderInput(first)) return null;
     const config = self.arch_config.whisper;
-    const input = try whisperEncoderInput(config, first);
-    const mel_shape = input.mel_shape;
-    const rows = input.rows;
     var cleanup = if (self.backend_type == .metal and publication_epoch == null)
         try @import("cleanup_owner.zig").Owner.beginResidentModel(.metal, &self.model_lifetime)
     else
@@ -4359,9 +4387,10 @@ fn archRunIncrementalEncoderResident(self: *ArchSession, inputs: []const Tensor,
         if (!try cb.bindCleanupEpoch(epoch)) return error.BackendOperationCleanupUnavailable;
     }
     if (control) |active| try active.check();
-    const encoded = (try whisper_arch.plannedEncoder(cb, try planCache(self), allocator, config, first.asFloat32(), mel_shape)) orelse return error.PlanUnsupportedOp;
+    const planned = try plannedWhisperEncoder(self, cb, allocator, first);
+    const encoded = planned.encoded;
     defer cb.free(encoded);
-    const hidden = try cb.primReshape(encoded, &.{ first.shape[0], std.math.cast(i64, rows) orelse return error.ResourceLimitExceeded, config.d_model });
+    const hidden = try cb.primReshape(encoded, &.{ planned.batch, std.math.cast(i64, planned.rows) orelse return error.ResourceLimitExceeded, config.d_model });
     errdefer cb.free(hidden);
     const outputs = try allocator.alloc(ops.CT, 1);
     errdefer allocator.free(outputs);
@@ -5597,6 +5626,33 @@ pub fn videoPreparationContext(session: Session, prepare: bool) !struct { io: ?s
 /// serializes with other users of the model exactly like `Session.run`.
 /// The model's plan cache for a Whisper decoder on `session`; null for a
 /// session that is not an architecture session.
+/// The shared decode steps of a Whisper model's concurrent windows
+/// (`whisper_rows.Rows`): CUDA models whose steps run planned. A Metal
+/// request holds the shared native provider for its whole stream and a
+/// second one beside it is refused (`lockSharedMetalData`), so Metal
+/// transcriptions keep their turns one at a time.
+pub fn whisperRows(session: Session) ?*whisper_rows.Rows {
+    if (session.vtable != &arch_vtable) return null;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (std.meta.activeTag(self.arch_config) != .whisper or self.backend_type != .cuda or !plan_mod.requested()) return null;
+    return &self.whisper_rows;
+}
+
+/// The model gate a shared Whisper decoder takes per call (`whisperRows`),
+/// which the window's other device work beside its decoder takes too.
+pub fn whisperSharedGate(session: Session) ?*std.atomic.Mutex {
+    if (whisperRows(session) == null) return null;
+    return session.execution_gate;
+}
+
+/// Whether a Whisper encoder session takes PCM rows (`isWhisperPcmRows`)
+/// and runs the log-mel front end on the device: GPU models.
+pub fn whisperDeviceFrontend(session: Session) bool {
+    if (session.vtable != &arch_vtable) return false;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    return std.meta.activeTag(self.arch_config) == .whisper and (self.backend_type == .metal or self.backend_type == .cuda);
+}
+
 fn whisperPlanCache(session: Session) ?*plan_mod.Cache {
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
@@ -5657,6 +5713,17 @@ pub const WhisperNativeDecoder = struct {
     /// later request's forwards follow the guides earlier ones recorded.
     /// Null makes a plan for this decoder alone.
     plan_cache: ?*plan_mod.Cache = null,
+    /// The model's shared steps (`whisperRows`): a greedy step past the
+    /// prompt runs beside the other windows' steps. The decoder then holds
+    /// the model gate (`shared_gate`) per call instead of for its lifetime.
+    rows: ?*whisper_rows.Rows = null,
+    shared_gate: ?*std.atomic.Mutex = null,
+    /// `shared_gate` is held across pipelined steps (`setPipelined`).
+    held: bool = false,
+    /// Counted among the decoders whose steps share (`Rows.beginSteps`).
+    stepping: bool = false,
+    /// The plan of the shared steps this decoder runs for the windows.
+    rows_plan: ?*plan_mod.PlanCompute = null,
 
     /// Decoder-private reservations. The caller's encoder lease and shared
     /// model/program residency are reported by their respective owners.
@@ -5683,6 +5750,8 @@ pub const WhisperNativeDecoder = struct {
         return .{ .unsupported = result != .encoded };
     }
     fn discardPending(self: *WhisperNativeDecoder) !bool {
+        const locked = self.enterGate();
+        defer self.leaveGate(locked);
         if (!self.cb.backend.decoderRuntimeHasActiveFrame()) {
             if (self.encoded_position_pending) return error.PendingDecodeCancelDeclined;
             return false;
@@ -5725,6 +5794,119 @@ pub const WhisperNativeDecoder = struct {
     }
 
     fn stepWithImpl(self: *WhisperNativeDecoder, tokens: []const i64, output: whisper_arch.StepOutput) !whisper_arch.StepResult {
+        if (self.rows) |rows| {
+            // A pipelined lookahead stops once other windows are being
+            // transcribed: the window continues in shared steps.
+            if (output == .pipelined and output.pipelined.device_token_slot != null and rows.crowded()) return .none;
+            if (!self.held and output == .stats and tokens.len == 1 and whisper_arch.batchable(&self.cache, self.config, &output.stats)) {
+                if (!self.stepping) {
+                    rows.beginSteps();
+                    self.stepping = true;
+                }
+                if (rows.shared()) {
+                    var entry = whisper_rows.Rows.Entry{ .row = .{ .cache = &self.cache, .token = tokens[0], .request = output.stats }, .owner = self };
+                    if (rows.step(&entry, .{ .context = self, .run = runShared })) {
+                        if (entry.result) |result| return result;
+                    }
+                    // A row the shared step could not take runs on its own.
+                }
+            }
+        }
+        const locked = self.enterGate();
+        defer self.leaveGate(locked);
+        return self.stepOwn(tokens, output);
+    }
+
+    /// Take the model gate for one call when the decoder does not hold it.
+    fn enterGate(self: *WhisperNativeDecoder) bool {
+        const gate = self.shared_gate orelse return false;
+        if (self.held) return false;
+        platform.sync.lockYielding(gate);
+        return true;
+    }
+
+    fn leaveGate(self: *WhisperNativeDecoder, locked: bool) void {
+        if (locked) self.shared_gate.?.unlock();
+    }
+
+    /// This window's steps no longer share until its next step.
+    pub fn endSteps(self: *WhisperNativeDecoder) void {
+        if (!self.stepping) return;
+        self.rows.?.endSteps();
+        self.stepping = false;
+    }
+
+    fn rowsPlan(self: *WhisperNativeDecoder) !*plan_mod.PlanCompute {
+        if (self.rows_plan) |plan| return plan;
+        const options = whisper_arch.decoderPlanOptions(&self.cb.backend);
+        const plan = if (self.plan_cache) |cache|
+            try cache.checkout(rows_plan_key, self.cb.backend, options)
+        else
+            try plan_mod.PlanCompute.create(self.allocator, self.cb.backend, options);
+        self.rows_plan = plan;
+        return plan;
+    }
+
+    const rows_plan_key = plan_mod.key("whisper-decoder-rows", &.{});
+
+    /// Run `entries`, rows of several windows' decoders, as one step on
+    /// this decoder's backend under the model gate (`Rows.Runner`).
+    fn runShared(context: *anyopaque, entries: []const *whisper_rows.Rows.Entry) void {
+        const self: *WhisperNativeDecoder = @ptrCast(@alignCast(context));
+        const locked = self.enterGate();
+        defer self.leaveGate(locked);
+        if (entries.len == 1) {
+            const owner: *WhisperNativeDecoder = @ptrCast(@alignCast(entries[0].owner));
+            entries[0].result = owner.stepOwn(&.{entries[0].row.token}, .{ .stats = entries[0].row.request }) catch |err| {
+                entries[0].failed = err;
+                return;
+            };
+            return;
+        }
+        var fail: ?anyerror = null;
+        defer if (fail) |err| for (entries) |entry| {
+            entry.failed = err;
+        };
+        if (self.cb.backend.execution_control) |control| control.check() catch |err| {
+            fail = err;
+            return;
+        };
+        const plan = self.rowsPlan() catch |err| {
+            fail = err;
+            return;
+        };
+        const norm_scope = whisper_arch.beginDecoderHostNormScope(&self.cb.backend);
+        defer whisper_arch.endDecoderHostNormScope(norm_scope);
+        // The leader's row goes first: the step reads the first row's
+        // weights, and this backend's own handles keep its model slots.
+        var order: [whisper_arch.max_batch_rows]*whisper_rows.Rows.Entry = undefined;
+        @memcpy(order[0..entries.len], entries);
+        for (order[0..entries.len], 0..) |entry, i| if (entry.owner == @as(*anyopaque, self)) {
+            std.mem.swap(*whisper_rows.Rows.Entry, &order[0], &order[i]);
+            break;
+        };
+        var rows: [whisper_arch.max_batch_rows]whisper_arch.BatchRow = undefined;
+        var out: [whisper_arch.max_batch_rows]whisper_arch.StepResult = undefined;
+        for (order[0..entries.len], 0..) |entry, i| rows[i] = entry.row;
+        whisper_arch.plannedRowsCached(plan, &self.cb.backend, self.allocator, self.config, rows[0..entries.len], out[0..entries.len]) catch |err| {
+            fail = err;
+            return;
+        };
+        for (order[0..entries.len], out[0..entries.len]) |entry, result| {
+            const owner: *WhisperNativeDecoder = @ptrCast(@alignCast(entry.owner));
+            if (result == .logits and owner != self) {
+                // The row's logits belong to its own decoder's allocator.
+                defer self.allocator.free(result.logits);
+                const copy = owner.allocator.dupe(f32, result.logits) catch |err| {
+                    entry.failed = err;
+                    continue;
+                };
+                entry.result = .{ .logits = copy };
+            } else entry.result = result;
+        }
+    }
+
+    fn stepOwn(self: *WhisperNativeDecoder, tokens: []const i64, output: whisper_arch.StepOutput) !whisper_arch.StepResult {
         if (self.encoded_position_pending) return error.FrameAlreadyActive;
         if (self.cb.backend.execution_control) |control| try control.check();
         // Set on the backend itself, so a planned step's ops see it at flush.
@@ -5782,7 +5964,7 @@ pub const WhisperNativeDecoder = struct {
         }
         // The frame's single rows reduce in parallel, as a plan's own frame
         // and the eager step's do.
-        const parallel_rows = frame != null and whisper_arch.whisperMetalParallelRowKernels();
+        const parallel_rows = frame != null;
         if (parallel_rows) self.cb.backend.decoderRuntimeSetParallelRowKernels(true);
         defer if (parallel_rows) self.cb.backend.decoderRuntimeSetParallelRowKernels(false);
         const result = try whisper_arch.plannedStepCached(plan, &self.cb.backend, self.allocator, self.config, tokens, &self.cache, output, workspace);
@@ -5794,7 +5976,7 @@ pub const WhisperNativeDecoder = struct {
         }
         if (frame) |*open| {
             // Its commands go to the device now, behind the step in flight.
-            if (whisper_arch.pipelinedStreamAhead()) self.cb.backend.decoderRuntimeStreamFrame();
+            self.cb.backend.decoderRuntimeStreamFrame();
             try open.handoff();
         }
         return result;
@@ -5803,16 +5985,32 @@ pub const WhisperNativeDecoder = struct {
     /// Enter or leave pipelined decoding (`.pipelined` steps); false when
     /// the backend cannot keep a step in flight.
     pub fn setPipelined(self: *WhisperNativeDecoder, enabled: bool) bool {
+        if (!enabled) {
+            const result = whisper_arch.setPipelinedDecode(&self.cb.backend, &self.cache, false);
+            if (self.held) {
+                self.held = false;
+                self.shared_gate.?.unlock();
+            }
+            return result;
+        }
+        // Beside other windows the steps are shared, not pipelined. Alone,
+        // the decoder holds the model gate across its steps in flight.
+        if (self.rows) |rows| if (rows.crowded()) return false;
+        const locked = self.enterGate();
         // A pipelined step embeds the token the previous one chose on the
         // device; a table the device lookup cannot read (a quantized one)
         // keeps synchronous steps.
         const backend = &self.cb.backend;
-        if (enabled and backend.vtable.embeddingDeviceTokenTable != null and !backend.embeddingDeviceTokenTable(self.cache.weights.embed, self.config.d_model)) return false;
-        return whisper_arch.setPipelinedDecode(&self.cb.backend, &self.cache, enabled);
+        const pipelined = !(backend.vtable.embeddingDeviceTokenTable != null and !backend.embeddingDeviceTokenTable(self.cache.weights.embed, self.config.d_model)) and
+            whisper_arch.setPipelinedDecode(&self.cb.backend, &self.cache, true);
+        if (pipelined and locked) self.held = true else self.leaveGate(locked);
+        return pipelined;
     }
 
     /// Seed the device timestamp-grammar state before pipelined steps.
     pub fn seedGrammar(self: *WhisperNativeDecoder, state: *const ops.WhisperGrammarState) bool {
+        const locked = self.enterGate();
+        defer self.leaveGate(locked);
         return self.cb.backend.whisperGrammarWrite(state);
     }
 
@@ -5823,6 +6021,8 @@ pub const WhisperNativeDecoder = struct {
     }
 
     fn submitStep(self: *WhisperNativeDecoder) !void {
+        const locked = self.enterGate();
+        defer self.leaveGate(locked);
         var pending: @import("submission.zig").Pending = .{ .backend = &self.cb.backend, .active = self.submitted_step };
         defer self.submitted_step = pending.active;
         try pending.submitBorrowed();
@@ -5846,6 +6046,8 @@ pub const WhisperNativeDecoder = struct {
 
     fn awaitStep(self: *WhisperNativeDecoder, slot: usize) !?ops.WhisperLogitsStatsRaw {
         if (!self.submitted_step) return null;
+        const locked = self.enterGate();
+        defer self.leaveGate(locked);
         var pending: @import("submission.zig").Pending = .{ .backend = &self.cb.backend, .active = true };
         defer self.submitted_step = pending.active;
         try pending.wait();
@@ -5863,6 +6065,8 @@ pub const WhisperNativeDecoder = struct {
     }
 
     pub fn drain(self: *WhisperNativeDecoder) void {
+        const locked = self.enterGate();
+        defer self.leaveGate(locked);
         // A failed fence cannot authorize freeing cache/provider addresses.
         // Preserve process fail-closed policy instead of unlocking/replaying.
         self.pending_observation.call(&self.cb.backend, .drain, .unavailable, retirePending, .{&self.cb.backend}) catch platform.inference_process_supervisor.restartWorker();
@@ -5894,14 +6098,26 @@ pub const WhisperNativeDecoder = struct {
     }
 
     pub fn deinit(self: *WhisperNativeDecoder) void {
-        var trace = whisper_arch.SetupTrace.begin();
-        defer trace.mark("teardown");
+        self.endSteps();
+        // From here the decoder tears down under the model gate: a shared
+        // decoder takes it now (pipelined steps may still hold it).
+        if (self.shared_gate) |gate| {
+            if (!self.held) platform.sync.lockYielding(gate);
+            self.held = false;
+            self.gate = gate;
+            self.shared_gate = null;
+        }
         // The plan owns none of the cache: it only held foreign handles.
         if (self.plan) |plan| {
             if (plan_mod.stats_requested()) plan_mod.logStats(plan);
             if (self.plan_cache) |cache| cache.checkin(whisper_arch.decoderPlanKey(), plan) else plan.destroy();
         }
         self.plan = null;
+        if (self.rows_plan) |plan| {
+            if (plan_mod.stats_requested()) plan_mod.logStats(plan);
+            if (self.plan_cache) |cache| cache.checkin(rows_plan_key, plan) else plan.destroy();
+        }
+        self.rows_plan = null;
         var cleanup = self.receiver_cleanup;
         self.receiver_cleanup = null;
         // Published constructors always own a cold B. A manual raw decoder
@@ -6433,6 +6649,11 @@ fn createResidentIncrementalDecoder(session: Session, allocator: std.mem.Allocat
             }
         }
     };
+    // A shared decoder takes the model gate per call from here on.
+    if (decoder.shared_gate) |mutex| if (decoder.gate != null) {
+        decoder.gate = null;
+        mutex.unlock();
+    };
     return decoder;
 }
 
@@ -6604,6 +6825,14 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
         .observed_transfers = if (audit) |record| record.measurements() else null,
     } };
     decoder.diagnostics_binding = binding;
+    // Beside other windows the decoder takes the model gate per call, so
+    // their steps can share (`whisperRows`).
+    // (`createResidentIncrementalDecoder` lets the gate go once the source
+    // pin is settled.)
+    if (whisperRows(session)) |shared_rows| if (gate) |mutex| {
+        decoder.rows = shared_rows;
+        decoder.shared_gate = mutex;
+    };
     transferred = true;
     return decoder;
 }
@@ -7650,7 +7879,7 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
     if (comptime !build_options.enable_metal) return;
     if (session.backend() != .metal) return;
     const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (std.meta.activeTag(owner.arch_config) != .whisper or !whisper_arch.metalPackedPrefillEnabled()) return;
+    if (std.meta.activeTag(owner.arch_config) != .whisper) return;
     if (comptime !built.has(.whisper)) return built.notBuilt(.whisper);
     const config = owner.arch_config.whisper;
     var receiver = try getComputeBackendWithControl(session, owner.allocator, control);
@@ -7662,8 +7891,7 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
     const slots = try owner.allocator.alloc([3]usize, config.decoder_layers);
     defer owner.allocator.free(slots);
     const published = try whisper_arch.PreparedDecoderWeights.prepareModelQkvSlots(&receiver.backend, owner.allocator, config.d_model, slots);
-    if (!platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_MODEL_SCHEDULE_SLOTS"))
-        _ = try whisper_arch.PreparedDecoderWeights.prepareModelScheduleSlots(&receiver.backend, owner.allocator, config);
+    _ = try whisper_arch.PreparedDecoderWeights.prepareModelScheduleSlots(&receiver.backend, owner.allocator, config);
     if (published == 0) return;
     // The Q/K/V packs below are leased against the model's admission domain.
     const policy = session.run_admission orelse return;
@@ -13152,7 +13380,7 @@ test "native incremental borrowed provider retires pending command callbacks bef
     const source = try outputs.retainResources(a);
     var source_open = true;
     defer if (source_open) source.release();
-    const cache = try whisper_arch.DecodeCache.init(&cb, a, config, encoded, 2);
+    const cache = try @import("testing/incremental_encoder_decoder.zig").plannedCache(&cb, a, config, encoded, 2);
     var decoder = WhisperNativeDecoder{ .allocator = a, .cb = .{ .backend = cb, .guard = .{}, .owns_backend = false }, .config = config, .cache = cache, .gate = null, .source_resources = source, .receiver_cleanup = cleanup };
     cleanup_moved = true;
     source_open = false;
@@ -21270,10 +21498,12 @@ test "Native Whisper cross-cache construction cancels between layers without ado
     };
     var checks: usize = 0;
     backend.execution_control = .{ .ptr = &checks, .check_fn = Probe.check, .native_call_policy = .in_process };
-    try std.testing.expectError(error.Cancelled, whisper_arch.DecodeCache.initPrepared(&backend, a, decoder.config, oracle_input, 2, &weights));
+    const plan = try plan_mod.PlanCompute.create(a, backend, whisper_arch.decoderPlanOptions(&backend));
+    defer plan.destroy();
+    try std.testing.expectError(error.Cancelled, whisper_arch.DecodeCache.initPrepared(plan, &backend, a, decoder.config, oracle_input, 2, &weights));
     try std.testing.expectEqual(decoder.config.decoder_layers, weights.weights.layers.len);
     backend.execution_control = null;
-    var retried = try whisper_arch.DecodeCache.initPrepared(&backend, a, decoder.config, oracle_input, 2, &weights);
+    var retried = try whisper_arch.DecodeCache.initPrepared(plan, &backend, a, decoder.config, oracle_input, 2, &weights);
     defer retried.deinit(&backend);
     try std.testing.expectEqual(decoder.config.decoder_layers, retried.layers.len);
 }

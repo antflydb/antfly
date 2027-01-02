@@ -4969,6 +4969,18 @@ pub const ComputeBackend = struct {
         /// The same without the write: row b of `q` attends over the first
         /// `lengths[b]` rows of its caches.
         cacheAttentionRows: ?*const fn (ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT = null,
+        /// Decode rows of several sequences, each attending as a one-row
+        /// `crossAttention` does: row b of `q` attends over the first
+        /// `lengths[b]` rows of `k_caches[b]` and `v_caches[b]`. With `k`
+        /// and `v`, row b of each is first stored in those caches at row
+        /// `lengths[b] - 1` and the attention reads a view of the rows so
+        /// far (a self-attention step); without, the caches hold exactly
+        /// `lengths[b]` rows (cross-attention over an encoder's keys). The
+        /// lengths are a slice, so a plan holds them as host data rather
+        /// than one scalar each. Null declines;
+        /// `ComputeBackend.decodeAttentionRows` runs the rows one at a time
+        /// (`decodeAttentionRowsEach`).
+        decodeAttentionRows: ?*const fn (ctx: *anyopaque, q: CT, k: ?CT, v: ?CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, head_dim: usize) anyerror!?CT = null,
         /// Stage `stage` of the step a resident model registered with this
         /// backend under `model` (a model with its own kernels and device
         /// state, such as Qwen4). Its kernels take their positions and
@@ -6817,6 +6829,51 @@ pub const ComputeBackend = struct {
             if (try attend(self.ptr, q, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window)) |out| return out;
         }
         return self.cacheRowsEach(allocator, q, null, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window);
+    }
+
+    /// Decode rows of several sequences attending over their own caches
+    /// (`VTable.decodeAttentionRows`; else `decodeAttentionRowsEach`).
+    pub fn decodeAttentionRows(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k: ?CT, v: ?CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, head_dim: usize) !CT {
+        if (self.vtable.decodeAttentionRows) |attend| {
+            if (try attend(self.ptr, q, k, v, k_caches, v_caches, lengths, heads, head_dim)) |out| return out;
+        }
+        return self.decodeAttentionRowsEach(allocator, q, k, v, k_caches, v_caches, lengths, heads, head_dim);
+    }
+
+    /// Each sequence's row on its own, through the calls a one-row decode
+    /// step makes (`cacheWrite`, a view of the written rows, a one-row
+    /// `crossAttention`), so each row's result is the bits its own step
+    /// gets. The rows are joined in order. A backend's
+    /// `decodeAttentionRows` can be this over itself.
+    pub fn decodeAttentionRowsEach(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k: ?CT, v: ?CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, head_dim: usize) !CT {
+        if (lengths.len == 0 or k_caches.len != lengths.len or v_caches.len != lengths.len or (k == null) != (v == null)) return error.InvalidTensorShape;
+        const width = heads * head_dim;
+        var joined: ?CT = null;
+        errdefer if (joined) |tensor| self.free(tensor);
+        for (lengths, 0..) |length, item| {
+            if (length == 0) return error.InvalidTensorShape;
+            const q_row = try self.sliceRows2D(allocator, q, item, 1, width);
+            defer self.free(q_row);
+            const out = if (k) |keys| written: {
+                inline for (.{ keys, v.? }, .{ k_caches[item], v_caches[item] }) |rows, cache| {
+                    const row = try self.sliceRows2D(allocator, rows, item, 1, width);
+                    defer self.free(row);
+                    try self.cacheWrite(cache, row, length - 1, 1, width);
+                }
+                const k_view = try self.sliceRows2D(allocator, k_caches[item], 0, length, width);
+                defer self.free(k_view);
+                const v_view = try self.sliceRows2D(allocator, v_caches[item], 0, length, width);
+                defer self.free(v_view);
+                break :written try self.crossAttention(q_row, k_view, v_view, null, 1, 1, length, heads, head_dim);
+            } else try self.crossAttention(q_row, k_caches[item], v_caches[item], null, 1, 1, length, heads, head_dim);
+            if (joined) |previous| {
+                defer self.free(out);
+                const both = try self.concatRows2D(allocator, previous, out, item, 1, width);
+                self.free(previous);
+                joined = both;
+            } else joined = out;
+        }
+        return joined.?;
     }
 
     /// Each sequence's row on its own: with `written`, a

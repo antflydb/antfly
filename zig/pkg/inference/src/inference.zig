@@ -204,6 +204,7 @@ test {
     _ = execution.decoder_checkpoint;
     _ = execution.prepared_invocation;
     _ = execution.decoder_pending_step;
+    _ = execution.whisper_rows;
     _ = execution.decoder_prefill;
     _ = @import("execution/cold_metadata.zig");
     _ = @import("execution/periodic_workspace.zig");

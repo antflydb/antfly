@@ -67,6 +67,15 @@ fn validateEncoder(ptr: *anyopaque, inputs: []const capture.Input) anyerror!void
     if (inputs.len != 1) return error.UnexpectedModelProgramInput;
     const mel = (try get(inputs, "input_features")) orelse return error.MissingInputs;
     try typed(mel, .f32, 3);
+    // PCM rows for the device front end: `[1, rows, hop]`
+    // (`audio.whisperPcmRows`), `rows - 2` frames.
+    const audio = @import("../../pipelines/audio.zig");
+    if (mel.shape[2] == audio.WHISPER_HOP_LENGTH) {
+        const blocks: i64 = audio.WhisperPcmRows.blocks;
+        const frames = mel.shape[1] - (blocks - 1);
+        if (mel.shape[0] < 1 or frames < 1 or @divTrunc(frames, 2) + @mod(frames, 2) > cfg.max_source_positions) return error.InvalidInputShape;
+        return;
+    }
     if (mel.shape[1] != cfg.num_mel_bins or @divTrunc(mel.shape[2], 2) + @mod(mel.shape[2], 2) > cfg.max_source_positions) return error.InvalidInputShape;
 }
 fn validateDecoder(ptr: *anyopaque, inputs: []const capture.Input) anyerror!void {

@@ -5032,7 +5032,6 @@ pub fn decoderRuntimeEmbeddingLookupDeviceToken(self: anytype, weight: MetalTens
         output.deviceByteOffset(),
     );
     if (rc != 0) {
-        if (getenvBool("ANTFLY_WHISPER_TRACE_PIPELINE")) std.debug.print("whisper_pipeline: device token embedding rc={d}\n", .{rc});
         output.deinit();
         return null;
     }
@@ -5056,7 +5055,6 @@ pub fn decoderRuntimeNative16EmbeddingLookupDeviceToken(comptime bf16: bool, sel
     errdefer output.deinit();
     const rc = antfly_metal_decode_runtime_embedding_lookup_raw16_prepared_device_token(runtime, @intFromBool(bf16), token_slot, dim, output.deviceHandle(), output.deviceByteOffset());
     if (rc != 0) {
-        if (getenvBool("ANTFLY_WHISPER_TRACE_PIPELINE")) std.debug.print("whisper_pipeline: 16-bit device token embedding rc={d}\n", .{rc});
         output.deinit();
         return null;
     }

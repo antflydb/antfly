@@ -18487,7 +18487,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// stage, or a head size it has none for).
     fn prepareCrossKvOp(ctx: *anyopaque, k_ct: CT, v_ct: CT) anyerror!?ops.LinearNoBiasPairResult {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!metal_runtime.decoderRuntimeCrossAttentionF16KvReady(self.provider_impl) or disableHalfCrossCache()) return null;
+        if (!metal_runtime.decoderRuntimeCrossAttentionF16KvReady(self.provider_impl)) return null;
         const k_buf = toBuf(k_ct);
         const v_buf = toBuf(v_ct);
         if (bufHasAnyQuantizedStorage(k_buf) or bufHasAnyQuantizedStorage(v_buf) or k_buf.integer_storage or v_buf.integer_storage) return null;
@@ -18513,14 +18513,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn crossKvPairReservationBytesOp(ctx: *anyopaque, elements_per_plane: usize) anyerror!?usize {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!metal_runtime.decoderRuntimeCrossAttentionF16KvReady(self.provider_impl) or disableHalfCrossCache()) return null;
+        if (!metal_runtime.decoderRuntimeCrossAttentionF16KvReady(self.provider_impl)) return null;
         const request = (try halfCrossKvRequest(elements_per_plane)) orelse return null;
         return try ops.physical_storage.reservationBytes(self.computeBackend(), request);
-    }
-
-    /// `ANTFLY_WHISPER_METAL_DISABLE_HALF_CROSS_CACHE=1` keeps F32 cross planes.
-    fn disableHalfCrossCache() bool {
-        return getenvBool("ANTFLY_WHISPER_METAL_DISABLE_HALF_CROSS_CACHE");
     }
 
     fn tryCrossAttentionResidentBatch(
@@ -27974,6 +27969,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const cb = self.computeBackend();
         return try cb.cacheRowsEach(self.allocator, q, null, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window);
+    }
+
+    /// Several sequences' decode rows as one entry, one row at a time over
+    /// this backend (`ComputeBackend.decodeAttentionRowsEach`).
+    fn decodeAttentionRowsOp(ctx: *anyopaque, q: CT, k: ?CT, v: ?CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, head_dim: usize) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const cb = self.computeBackend();
+        return try cb.decodeAttentionRowsEach(self.allocator, q, k, v, k_caches, v_caches, lengths, heads, head_dim);
     }
 
     fn pagedKvViewOp(ctx: *anyopaque, request: *const ops.PagedKvViewRequest) anyerror!?CT {
@@ -41324,6 +41327,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.kvCacheWrite = kvCacheWriteOp;
         vt.cacheAppendAttentionRows = cacheAppendAttentionRowsOp;
         vt.cacheAttentionRows = cacheAttentionRowsOp;
+        vt.decodeAttentionRows = decodeAttentionRowsOp;
         vt.concatRows2D = concatRows2DOp;
         vt.sliceRows2D = sliceRows2DOp;
         vt.embeddingLookup = embeddingLookupOp;

@@ -37,6 +37,10 @@ def store_dir(org_name):
     """The model store directory of org/name, with or without a receipt suffix."""
     p = os.path.join(STORE, org_name)
     if os.path.isdir(p):
+        # A pull with named variants keeps the checkpoint in `default/`.
+        leaf = os.path.join(p, "default")
+        if not os.path.exists(os.path.join(p, "config.json")) and os.path.isdir(leaf):
+            return leaf
         return p
     c = sorted(glob.glob(p + "--antfly-*"), key=os.path.getmtime)
     return c[-1] if c else p
@@ -115,6 +119,20 @@ def groups(inp):
                     "audio": f"{D}/speech_180s.wav",
                     "warm": 1,
                     "n": 3 if big else 5,
+                },
+                {
+                    "name": "30s x4",
+                    "audio": f"{A}/clip_30s.wav",
+                    "concurrency": 4,
+                    "warm": 2,
+                    "n": 5,
+                },
+                {
+                    "name": "30s x8",
+                    "audio": f"{A}/clip_30s.wav",
+                    "concurrency": 8,
+                    "warm": 2,
+                    "n": 5,
                 },
             ],
         }
@@ -570,7 +588,7 @@ def torch_case(g, c, quick):
     d = dict(c)
     if quick:
         d["warm"], d["n"] = 1, 2
-    if g["family"] == "parakeet":
+    if g["family"] in ("parakeet", "whisper"):
         d["batch"] = c.get("concurrency", 1)
     if g["family"] == "eg2" and "text" in c:
         d["text"] = g["prefix"] + c["text"]

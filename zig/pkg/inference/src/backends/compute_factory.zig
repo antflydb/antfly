@@ -229,6 +229,10 @@ pub fn beginRequest(session: @import("session.zig").Session, backend: *const ops
 pub fn beginRequestWithCleanup(session: @import("session.zig").Session, backend: *const ops.ComputeBackend, current: @import("../execution/cleanup_context.zig").Context) !void {
     if (comptime build_options.enable_cuda) {
         if (backend.kind() == .cuda) {
+            // Beside another Whisper window of the model, its planned decode
+            // steps still relaunch frames over the request scratch a request
+            // boundary retires: the boundary waits for a window alone.
+            if (@import("../execution/architecture_session.zig").whisperRows(session)) |rows| if (rows.crowded()) return;
             try @import("../ops/cuda/cuda_compute.zig").CudaCompute.checkRequestCacheRetirement(backend);
             const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(backend.ptr));
             try compute.configureCacheAdmissionWithCleanup(if (session.run_admission) |admission| .{

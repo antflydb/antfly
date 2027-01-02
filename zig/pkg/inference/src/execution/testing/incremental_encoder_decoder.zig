@@ -29,7 +29,16 @@ pub fn encoderOperand(cb: *const ops.ComputeBackend, values: []const f32, rows: 
 pub fn referenceCache(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, cfg: @TypeOf(config), values: []const f32, rows: usize) !whisper.DecodeCache {
     const operand = try encoderOperand(cb, values, rows, cfg.d_model);
     defer cb.free(operand);
-    return whisper.DecodeCache.init(cb, allocator, cfg, operand, rows);
+    return plannedCache(cb, allocator, cfg, operand, rows);
+}
+
+/// A decode cache over `operand` whose cross projections ran through a plan
+/// of their own, as a decoder's do.
+pub fn plannedCache(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, cfg: anytype, operand: ops.CT, rows: usize) !whisper.DecodeCache {
+    const plan_mod = @import("../../plan/root.zig");
+    const plan = try plan_mod.PlanCompute.create(allocator, cb.*, whisper.decoderPlanOptions(cb));
+    defer plan.destroy();
+    return whisper.DecodeCache.initPlanned(plan, cb, allocator, cfg, operand, rows);
 }
 
 fn put(store: *NativeData, name: []const u8, shape: []const i64, norm: bool) !void {

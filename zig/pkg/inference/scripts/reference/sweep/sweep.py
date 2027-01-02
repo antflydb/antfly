@@ -341,7 +341,6 @@ class WhisperCppArm(Arm):
     def run_case(self, case, i):
         long = wav_seconds(case["audio"]) > 30
         bnd = "b" + uuid.uuid4().hex
-        body = bytearray()
         fields = {
             "language": "en",
             "temperature": "0",
@@ -352,6 +351,31 @@ class WhisperCppArm(Arm):
             "no_context": "true",
             "no_timestamps": "false" if long else "true",
         }
+        conc = case.get("concurrency", 1)
+        if conc > 1:
+            # whisper-server takes concurrent requests in turn.
+            def one(k):
+                return post(
+                    f"http://127.0.0.1:{self.port}/inference",
+                    self.body(case, i * conc + k, bnd, fields),
+                    "multipart/form-data; boundary=" + bnd,
+                )
+
+            t = time.perf_counter()
+            with concurrent.futures.ThreadPoolExecutor(conc) as ex:
+                outs = list(ex.map(one, range(conc)))
+            return (time.perf_counter() - t) * 1e3, {
+                "text": (outs[0][1].get("text") or "").strip()
+            }
+        ms, r = post(
+            f"http://127.0.0.1:{self.port}/inference",
+            self.body(case, i, bnd, fields),
+            "multipart/form-data; boundary=" + bnd,
+        )
+        return ms, {"text": (r.get("text") or "").strip()}
+
+    def body(self, case, i, bnd, fields):
+        body = bytearray()
         for k, v in fields.items():
             body += f'--{bnd}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
         body += (
@@ -359,12 +383,7 @@ class WhisperCppArm(Arm):
             + ROWS.wav_bytes(case["audio"], i)
             + f"\r\n--{bnd}--\r\n".encode()
         )
-        ms, r = post(
-            f"http://127.0.0.1:{self.port}/inference",
-            bytes(body),
-            "multipart/form-data; boundary=" + bnd,
-        )
-        return ms, {"text": (r.get("text") or "").strip()}
+        return bytes(body)
 
 
 class TorchArm(Arm):

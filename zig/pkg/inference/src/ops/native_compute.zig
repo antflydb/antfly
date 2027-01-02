@@ -8181,6 +8181,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .cacheAttention = &cacheAttentionOp,
     .cacheAppendAttentionRows = &cacheAppendAttentionRowsOp,
     .cacheAttentionRows = &cacheAttentionRowsOp,
+    .decodeAttentionRows = &decodeAttentionRowsOp,
     .kvCacheWrite = &kvCacheWriteOp,
     .pagedKvView = &pagedKvViewOp,
     .unmaskedAttentionRetrieval = &embeddingGemma2VisionAttentionOp,
@@ -45301,6 +45302,14 @@ fn cacheAttentionRowsOp(ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: 
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const cb = self.computeBackend();
     return try cb.cacheRowsEach(self.allocator, q, null, k_caches, v_caches, lengths, heads, kv_heads, head_dim, window);
+}
+
+/// Several sequences' decode rows as one entry, one row at a time over this
+/// backend (`ComputeBackend.decodeAttentionRowsEach`).
+fn decodeAttentionRowsOp(ctx: *anyopaque, q: CT, k: ?CT, v: ?CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, head_dim: usize) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const cb = self.computeBackend();
+    return try cb.decodeAttentionRowsEach(self.allocator, q, k, v, k_caches, v_caches, lengths, heads, head_dim);
 }
 
 fn copyRows2DOp(ctx: *anyopaque, dst: CT, dst_row: usize, src: CT, src_row: usize, rows: usize, cols: usize) anyerror!bool {
