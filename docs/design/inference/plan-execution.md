@@ -33409,6 +33409,7 @@ same prompt file:
 |---:|---|---|---|
 | ~8,192 | 4,996 / **21.1** | **1,807** / 16.9 | 10,155 MiB (nvidia-smi) / 9,993 MiB (allocator peak) |
 | 131,073 | 56,611 / 5.84 | **43,020** / **8.76** | 18,733 / 30,831 MiB (both nvidia-smi) |
+| ~258,048 | 128,065 / 3.42 | queued at hand-back | |
 
 At 8,192 decode leads the reference. At 131,073 both fall behind: prefill
 by 1.3x and decode by 1.5x, in 39% less device memory. At 131,073 both
@@ -33417,7 +33418,9 @@ ran without `--raw-prompt`). Decode at depth is the attention over the
 131k-row cache. At 8,192 prefill is 2.8x behind: the generic decoder's
 planned prompt chunks for Qwen 3.5, the generic-decoder agent's path, not
 the Decider readout forward (1.1 s at 8,192 tokens). The readout forward
-does not take the chunked route. 262,144 was queued and had not run at hand-back.
+does not take the chunked route. A 262,145-token prompt is refused for generation (`PromptTooLong`: prompt plus
+64 new tokens exceed the 262,144 positions), so the deep row uses about
+258,048 tokens.
 
 ### CUDA readouts (GB10)
 
