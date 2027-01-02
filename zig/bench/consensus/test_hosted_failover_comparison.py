@@ -1315,12 +1315,15 @@ class ComparisonTests(unittest.TestCase):
         enroll = Mock()
         gate = PlacedTableReadiness()
         voters = (100, 101, 102)
-        stores = {i: {"replica_root_incarnation": i + 1} for i in voters}
+        stores = {
+            i: {"replica_root_incarnation": i + 1, "replica_root_public_key": [i] * 32}
+            for i in voters
+        }
         placed = {"name": "placed", "table_id": 7, "requires_statement_timeline": True}
         view = {"tables": [placed], "status": {"metadata_incarnation": "abc"}}
         for _ in range(2):
             self.assertFalse(gate.ready(view, voters, stores, enroll))
-        enroll.assert_called_once_with("abc", voters)
+        enroll.assert_called_once_with("abc", voters, registered=stores)
         placed["statement_timeline"] = {"activation_epoch": 1}
         self.assertTrue(gate.ready(view, voters, stores, enroll))
         for target, change in (
@@ -1329,20 +1332,24 @@ class ComparisonTests(unittest.TestCase):
             (placed, {"statement_timeline": {"activation_epoch": 0}}),
             (view["status"], {"metadata_incarnation": "abc2"}),
             (stores[101], {"replica_root_incarnation": 888}),
+            (stores[101], {"replica_root_public_key": [88] * 32}),
         ):
             with patch.dict(target, change), self.assertRaises(AssertionError):
                 gate.ready(view, voters, stores, enroll)
-        enroll.assert_called_once_with("abc", voters)
+        enroll.assert_called_once_with("abc", voters, registered=stores)
 
     def test_public_create_enrolls_before_the_first_installation(self):
         gate = PlacedTableReadiness()
         voters = tuple(range(100, 105))
-        stores = {i: {"replica_root_incarnation": i + 1} for i in voters}
+        stores = {
+            i: {"replica_root_incarnation": i + 1, "replica_root_public_key": [i] * 32}
+            for i in voters
+        }
         enroll = Mock()
         old = {"name": "physical:prior", "table_id": 3}
         view = {"tables": [old], "status": {"metadata_incarnation": "abc"}}
         gate.before_public_create(view, voters, stores, enroll)
-        enroll.assert_called_once_with("abc", voters)
+        enroll.assert_called_once_with("abc", voters, registered=stores)
         gate.before_public_create(view, voters, stores, enroll)
         self.assertIsNone(gate.placed(view))
         with (
@@ -1362,7 +1369,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertFalse(gate.ready(view, voters, stores, enroll))
         table["statement_timeline"] = {"activation_epoch": 2}
         self.assertTrue(gate.ready(view, voters, stores, enroll))
-        enroll.assert_called_once_with("abc", voters)
+        enroll.assert_called_once_with("abc", voters, registered=stores)
 
     def test_placement_without_a_statement_timeline_needs_no_proof(self):
         enroll = Mock()

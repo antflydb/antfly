@@ -989,6 +989,29 @@ def test_replacement_root_uses_one_hybrid_grant_before_and_after_reopen(
     assert len(calls) == 7
 
 
+@pytest.mark.parametrize("status", [403, 409, 503])
+def test_interrupted_http_status(monkeypatch, status):
+    import http.client
+    import urllib.error
+    import hosted_catalog_recovery as hosted
+
+    class LostBody:
+        def read(self):
+            raise http.client.IncompleteRead(b"partial")
+
+        def close(self):
+            pass
+
+    def interrupted(*args, **kwargs):
+        raise urllib.error.HTTPError(
+            "http://127.0.0.1/", status, "error", {}, LostBody()
+        )
+
+    monkeypatch.setattr(hosted.urllib.request, "urlopen", interrupted)
+    observed, payload, headers = hosted.json_response("http://127.0.0.1/", "POST", {})
+    assert observed == status and payload == b"" and not headers
+
+
 def test_replacement_readiness_uses_enrolled_issuer_once():
     import hosted_catalog_recovery as hosted
 

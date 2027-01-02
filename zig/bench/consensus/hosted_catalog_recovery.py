@@ -26,6 +26,7 @@ from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from graphlib import CycleError, TopologicalSorter
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import groupby
 from pathlib import Path
@@ -196,7 +197,12 @@ def json_response(uri, method, body=None, *, headers=None, timeout=8):
         with urllib.request.urlopen(outgoing, timeout=timeout) as res:
             return res.status, res.read(), res.headers
     except urllib.error.HTTPError as err:
-        return err.code, err.read(), err.headers
+        # A truncated diagnostic cannot turn a known denial into an ambiguous write.
+        try:
+            payload = err.read()
+        except (IncompleteRead, TimeoutError, ConnectionError, urllib.error.URLError):
+            payload = b""
+        return err.code, payload, err.headers
 
 
 def start_dropped_http_reply(pool, resources, release, payload, dispatch):
@@ -6139,14 +6145,21 @@ class PlacedTableReadiness:
 
     def enroll_once(self, snapshot, voters, stores, enroll):
         incarnation = snapshot["status"]["metadata_incarnation"]
-        roots = tuple((i, stores[i]["replica_root_incarnation"]) for i in voters)
+        roots = tuple(
+            (
+                i,
+                stores[i]["replica_root_incarnation"],
+                tuple(stores[i]["replica_root_public_key"]),
+            )
+            for i in voters
+        )
         identity = incarnation, roots
         if self.enrolled is not None:
             assert self.enrolled == identity, (
                 "catalog or root changed during activation"
             )
             return
-        enroll(incarnation, voters)
+        enroll(incarnation, voters, registered=stores)
         self.enrolled = identity
 
     def ready(self, snapshot, voters, stores, enroll):
@@ -7829,7 +7842,7 @@ def assert_initial_placement(
     initial_roots = None
     placed_id = None
 
-    def enroll_voters(incarnation, voters, registered=None):
+    def enroll_voters(incarnation, voters, *, registered):
         cli = (
             store_root_cli
             or verify_encrypted_replacement
@@ -8536,8 +8549,10 @@ def assert_initial_placement(
             raise AssertionError("replacement store failed to register")
 
         if not previous_replacement_data_binary:
-            view, _ = snapshot()
-            enroll_voters(view["status"]["metadata_incarnation"], successor)
+            view, registered = snapshot()
+            enroll_voters(
+                view["status"]["metadata_incarnation"], successor, registered=registered
+            )
 
         shutdown = f"/internal/v1/nodes/{retired}/shutdown"
         if live_drain:
@@ -8590,8 +8605,10 @@ def assert_initial_placement(
                 repair_placements=True,
             )
             await_ready(cluster, (3,))
-            view, _ = snapshot()
-            enroll_voters(view["status"]["metadata_incarnation"], successor)
+            view, registered = snapshot()
+            enroll_voters(
+                view["status"]["metadata_incarnation"], successor, registered=registered
+            )
             approved = catalog_call(cluster, node, plan_request)
             assert catalog_call(cluster, node, plan_query) == candidate
 
@@ -9727,7 +9744,13 @@ def assert_initial_placement(
             )
 
         if initial_roots is None:
-            enroll_voters(incarnation, predecessor)
+            view = catalog_snapshot()
+            assert view["status"]["metadata_incarnation"] == incarnation
+            enroll_voters(
+                incarnation,
+                predecessor,
+                registered={s["node_id"]: s for s in view["stores"]},
+            )
         else:
             # Reopening transfer-only donors cannot authorize a different
             # physical signer. Observe the old grant instead of re-enrolling.

@@ -317,6 +317,8 @@ def qualify(binary, sha256, selected=None):
     if not valid_nonempty_pin(sha256) or builds["antfly"][1] != sha256:
         raise ValueError("antfly package digest mismatch")
     started = datetime.now(UTC)
+    # Packaged fixtures can run in a checkout with no previous Zig builds.
+    local.OUT.mkdir(parents=True, exist_ok=True)
     records = {}
     for case in cases:
         mode, history = CASES[case]
