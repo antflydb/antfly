@@ -123,7 +123,8 @@ def test_private_credentials_and_retired_key_removal_before_relaunch(
     def rotate(cli, home, root, voter, targets, checkpoint, **kwargs):
         checkpoint.write_bytes(b"published")
         return [], {
-            "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+            "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+            "predecessors": {},
         }
 
     def launch(voter, command, home, env):
@@ -167,7 +168,17 @@ def test_private_credentials_and_retired_key_removal_before_relaunch(
     assert launched == list(cluster.voters)
 
 
-@pytest.mark.parametrize("duplicate", ["store_id", "envelope_sha256", "auth_store"])
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        "store_id",
+        "envelope_sha256",
+        "auth_store",
+        "reused_old",
+        "old_as_new",
+        "auth_as_old",
+    ],
+)
 def test_rolling_admission_stops_at_first_reused_identity(
     cluster, monkeypatch, duplicate
 ):
@@ -175,9 +186,22 @@ def test_rolling_admission_stops_at_first_reused_identity(
     cluster.auth.update({r["voter"]: r["auth"] for r in report["rotation_restarts"]})
     cluster.evidence.extend(report["rotations"])
     prior = cluster.evidence[-1]
+    earlier = report["rotation_restarts"][:3]
+    cluster.restarts.extend(earlier)
+    previous = next(iter(earlier[-1]["progress"]["predecessors"].values()))["key"][
+        "sha256"
+    ]
+    progress = report["rotation_restarts"][3]["progress"]
+    first = next(iter(progress["predecessors"].values()))["key"]
     candidate = [r for r in report["catalog_rotations"] if r["voter"] == 1]
     if duplicate == "auth_store":
         candidate[-1]["store_id"] = cluster.auth[3]["store_id"]
+    elif duplicate == "reused_old":
+        first["sha256"] = previous
+    elif duplicate == "old_as_new":
+        candidate[-1]["envelope_sha256"] = previous
+    elif duplicate == "auth_as_old":
+        first["sha256"] = cluster.auth[3]["sha256"]
     else:
         candidate[-1][duplicate] = prior[duplicate]
 
@@ -187,7 +211,8 @@ def test_rolling_admission_stops_at_first_reused_identity(
         assert ("envelope", prior["envelope_sha256"]) in reserved
         assert ("store", cluster.auth[3]["store_id"]) in reserved
         checkpoint.write_bytes(b"published")
-        return candidate, {}
+        assert ("envelope", previous) in reserved
+        return candidate, progress
 
     stopped = []
     cluster.create_rings(1, voters.CATALOG_STORES)
@@ -203,7 +228,7 @@ def test_rolling_admission_stops_at_first_reused_identity(
     assert stopped == [1]
     assert set(p.name for p in old.iterdir()) == {*voters.CATALOG_STORES, "profile"}
     assert cluster.evidence == report["rotations"]
-    assert not cluster.restarts and not cluster.saved_checkpoints
+    assert cluster.restarts == earlier and not cluster.saved_checkpoints
 
 
 @pytest.mark.parametrize("change", ["binary", "live", "checkpoint"])

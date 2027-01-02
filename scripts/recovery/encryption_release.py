@@ -610,8 +610,7 @@ def _review(pins, started, collect, generations, *, sources=None, boundary=None)
             reconcile(report["local_storage_recovery"].values(), storage_identities)
         start = drill_report.run_time(report.get("started_at"))
         finish = drill_report.run_time(report.get("finished_at"))
-        if not cursor <= start <= finish:
-            raise ValueError(f"out of order release drill for {focus}")
+        drill_report.check_order(focus, start, finish, after=cursor)
         cursor = finish
         reports[name] = report
         passed.extend(report["passed"])

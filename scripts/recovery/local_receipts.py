@@ -249,8 +249,13 @@ def predecessor_identities(inventory):
         yield from _store_identities(store, key, key["sha256"])
 
 
-def voter_identities(rows, *, accounts=()):
+def voter_identities(rows, *, accounts=(), predecessors=()):
     """Share the same identity namespaces between rolling admission and replay."""
+    # Rewrap preserves the store and data root. Only the old envelope
+    # adds another independent identity to the successor inventory.
+    for inventory in predecessors:
+        for item in inventory.values():
+            yield "envelope", item["key"]["sha256"]
     for auth in accounts:
         yield "auth root", auth["key_dependency"]["member"]
         yield from _store_identities(AUTH_ROOT, auth, auth["sha256"])
@@ -287,6 +292,10 @@ def drill_identities(report):
     yield from voter_identities(
         report["rotations"] + report.get("catalog_rotations", []),
         accounts=(restart["auth"] for restart in report["rotation_restarts"]),
+        predecessors=(
+            restart["progress"]["predecessors"]
+            for restart in report["rotation_restarts"]
+        ),
     )
 
 

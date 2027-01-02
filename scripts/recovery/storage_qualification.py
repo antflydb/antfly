@@ -33,6 +33,7 @@ def qualify_suite(receipts, *, binary_sha256, max_age_seconds):
         "storage",
         receipts,
         focuses=(local.LOCAL_STORAGE_FOCUS, local.LOCAL_VOLUME_FOCUS),
+        ordered=True,
         digests={"antfly": binary_sha256},
         verify=verify,
         max_age_seconds=max_age_seconds,

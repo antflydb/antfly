@@ -21658,9 +21658,11 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.storage_qualif
   --receipt local-volumes.json "$VOLUMES_SHA256"
 ```
 
-The offline check reads both files, verifies every case and rejects
-reuse of voter, checkpoint or storage identities across fleets. It
-needs no Antfly executable, mount privileges or cluster. A `consistent`
+The offline check accepts files in either order. The ordinary run must
+finish before volume replacement starts. The verifier checks each case
+and rejects duplicate storage, voter, checkpoint and key envelope
+identities across fleets, including envelopes from before rotation.
+It needs no Antfly executable, mount privileges or cluster. A `consistent`
 result covers the two named reports only. Full release and deployment
 checks remain separate.
 

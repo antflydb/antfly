@@ -70,11 +70,20 @@ def run_time(value):
     return observed
 
 
-def audit_suite(name, receipts, *, focuses, digests, verify, max_age_seconds):
-    """Verify pinned full-focus reports in any order, then recheck the whole set."""
+def check_order(focus, start, finish, *, after=None):
+    if (after is not None and start < after) or finish < start:
+        raise ValueError(f"out of order release drill for {focus}")
+
+
+def audit_suite(
+    name, receipts, *, focuses, digests, verify, max_age_seconds, ordered=False
+):
+    """Accept files in any order. Ordered suites must run in focus order."""
+    focuses = tuple(focuses)
     scopes = {f"local-loopback/{focus}": focus for focus in focuses}
     if (
         not scopes
+        or len(focuses) != len(scopes)
         or len(receipts) != len(scopes)
         or not digests
         or not all(map(valid_nonempty_pin, digests.values()))
@@ -87,7 +96,7 @@ def audit_suite(name, receipts, *, focuses, digests, verify, max_age_seconds):
         )
     pins = []
     drills = {}
-    starts, ends = [], []
+    intervals = {}
     for path, digest in receipts:
         operation_control.check()
         if not valid_nonempty_pin(digest):
@@ -105,11 +114,17 @@ def audit_suite(name, receipts, *, focuses, digests, verify, max_age_seconds):
         end = run_time(report.get("finished_at"))
         if not start <= end <= datetime.now(UTC):
             raise ValueError(f"inconsistent {name} drill interval")
-        starts.append(start)
-        ends.append(end)
+        intervals[focus] = (start, end)
         pins.extend(source.pins)
         drills[focus] = {"report_sha256": digest, "cases": len(report["passed"])}
 
+    if ordered:
+        cursor = None
+        for focus in focuses:
+            start, end = intervals[focus]
+            check_order(focus, start, end, after=cursor)
+            cursor = end
+    starts, ends = zip(*intervals.values(), strict=True)
     if not current_generations(pins, check=operation_control.check):
         raise ValueError(f"{name} reports changed during verification")
     if not fresh_observation(min(starts), datetime.now(UTC), max_age_seconds):

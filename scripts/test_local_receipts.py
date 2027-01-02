@@ -680,6 +680,37 @@ def test_independent_cold_reads_are_not_membership_changes():
         local_cluster.verify("volumes", report)
 
 
+def replace_first_predecessor(report, envelope):
+    """Recompute local progress so only cross-generation ownership can reject it."""
+    restart = report["rotation_restarts"][0]
+    voter = restart["voter"]
+    progress = restart["progress"]
+    before = progress["predecessors"]
+    next(iter(before.values()))["key"]["sha256"] = envelope
+    rows = [row for row in report["rotations"] if row["voter"] == voter]
+    binary = report["binary_sha256"]
+    restart["progress"] = local_rotation._progress(
+        binary, voter, progress["plan_sha256"], before, rows
+    )
+    restart["restart_sha256"] = local_fleet.restart_digest(restart, binary)
+
+
+@pytest.mark.parametrize("source", ["auth", "successor", "predecessor"])
+def test_prior_envelopes_belong_to_one_voter(reports, source):
+    data = deepcopy(reports["data"])
+    second = data["rotation_restarts"][1]
+    envelope = {
+        "auth": second["auth"]["sha256"],
+        "successor": data["catalog_rotations"][0]["envelope_sha256"],
+        "predecessor": next(iter(second["progress"]["predecessors"].values()))["key"][
+            "sha256"
+        ],
+    }[source]
+    replace_first_predecessor(data, envelope)
+    with pytest.raises(ValueError, match="reused envelope"):
+        local_cluster.verify("data", data)
+
+
 @pytest.mark.parametrize(
     "reused", ["incarnation", "storage", "auth root", "store", "envelope", "data root"]
 )

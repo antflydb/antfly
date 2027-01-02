@@ -404,7 +404,13 @@ class CatalogDrill:
         self.storage.check()
         checkpoint = self.workspace / f"rewrap-{node}.json"
         reserved = distinct_identities(
-            voter_identities(self.evidence, accounts=self.auth.values())
+            voter_identities(
+                self.evidence,
+                accounts=self.auth.values(),
+                predecessors=(
+                    item["progress"]["predecessors"] for item in self.restarts
+                ),
+            )
         )
         rows, progress = local_rotation.rotate(
             self.cli,
@@ -417,7 +423,10 @@ class CatalogDrill:
             reserved=reserved,
         )
         # Do not revoke the old keys or launch a conflicting successor.
-        distinct_identities(voter_identities(rows), reserved=reserved)
+        distinct_identities(
+            voter_identities(rows, predecessors=(progress["predecessors"],)),
+            reserved=reserved,
+        )
         self.saved_checkpoints[node] = pin_file(checkpoint)
         restart = dict(
             voter=node,

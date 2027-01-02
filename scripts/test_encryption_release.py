@@ -2062,6 +2062,9 @@ def test_local_storage_suite_rejects_incomplete_or_replaced_evidence(
         "overlong-restore",
         "unmounted",
         "replayed-fleet",
+        "replayed-predecessor",
+        "overlap-storage",
+        "reversed-storage",
         "restored-cut",
     ],
 )
@@ -2085,6 +2088,20 @@ def test_archived_release_rechecks_local_recovery_and_mounts(release, fault):
         ordinary[cases["lite"]]["lite"]["rekey_to_verified_restore_seconds"] = 9000
     elif fault == "unmounted":
         del physical["volume_recovery"]
+    elif fault in ("overlap-storage", "reversed-storage"):
+        start = datetime.fromisoformat(report["local_storage"]["finished_at"])
+        if fault == "overlap-storage":
+            physical["started_at"] = (start - timedelta(microseconds=1)).isoformat()
+        else:
+            finish = datetime.fromisoformat(report["local_storage"]["started_at"])
+            physical["started_at"] = (finish - timedelta(seconds=2)).isoformat()
+            physical["finished_at"] = (finish - timedelta(seconds=1)).isoformat()
+    elif fault == "replayed-predecessor":
+        from test_local_receipts import replace_first_predecessor
+
+        donor = volumes[cases["volumes"]]["rotation_restarts"][0]
+        prior = next(iter(donor["progress"]["predecessors"].values()))
+        replace_first_predecessor(ordinary[cases["data"]], prior["key"]["sha256"])
     elif fault == "replayed-fleet":
         # Both reports pass individually, but the data rotation in the
         # second report was already credited to the first drill.
@@ -2094,13 +2111,14 @@ def test_archived_release_rechecks_local_recovery_and_mounts(release, fault):
     else:
         restored = volumes[cases["volumes"]]
         restored["post_restore_checkpoints"] = restored["restored_checkpoints"]
-    with pytest.raises(
-        ValueError, match="reused local recovery" if fault == "replayed-fleet" else None
-    ):
+    reason = None
+    if fault.startswith("replayed-"):
+        reason = "reused local recovery"
+    elif fault.endswith("-storage"):
+        reason = "out of order release drill"
+    with pytest.raises(ValueError, match=reason):
         gate.audit(binary, log, path, _save_report(path, report), 3600)
-    with pytest.raises(
-        ValueError, match="reused local recovery" if fault == "replayed-fleet" else None
-    ):
+    with pytest.raises(ValueError, match=reason):
         storage_qualification.qualify_suite(**_storage_suite(path, report))
 
 
