@@ -35,6 +35,51 @@ one candidate passed the entire release contract.
 
 Each result below identifies its scope and the build or inputs used.
 
+### Paged statements and passage authorization
+
+[The stripped Debug build at `0958dd8226`](https://github.com/antflydb/antfly/commit/0958dd8226)
+matched all 7,562 native inputs in manifest `6a8000deac6a`. The CLI hash
+begins with `e5c407214efa` and the library hash with `780acd1600d6`.
+All four stages passed. Log `5e8522c9da36` recorded 10,301 passes
+including repeats, zero failures and zero leaks. The 12 optional skips
+were five Lite throughput cases and seven OCR replays. The log matched
+all 377 required results for that revision. The 378-result gate rejected
+it because it predates directory admission.
+
+The reader checks passed for Raft, QuePaxa and hot standby. Each consensus
+backend recovered a partial checkpoint and activated 4,096 ranges across
+64 pages with three issuers. The 4 MiB command limit applies to the first
+three sizes below. Each recovery snapshot includes many pages.
+
+| Backend | Prepare bytes | Largest page bytes on the wire | Activation bytes | Partial snapshot bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Raft | 1,041,867 | 462,083 | 1,278,074 | 32,014,531 |
+| QuePaxa | 1,792,801 | 462,083 | 1,278,074 | 37,908,579 |
+
+The same CLI passed [three local passage cases](../../zig/e2e/antfly/test_context_sources_auth.py).
+Revocation hid a published task and stopped an in-flight answer before
+its citations could be delivered. The caller could submit fresh requests
+after regrant, including the ordinary MCP task that previously timed out.
+Raft (`426315a953ef`) and QuePaxa (`a71bdffc3cf9`) authenticated and
+scanned the derived storage. The third case (`882e08d37911`) used an
+encrypted APFS volume. Each report covers one selected case.
+
+### Saved archive workload checks
+
+[The archive reviewer](https://github.com/antflydb/antfly/commit/121fea3958)
+can require the expected workload independently of the measured archive
+and both report digests. On the recorded 96-row probe, the reviewer
+accepted the original fixture digest and rejected all four alternatives
+for large, indexed, mixed and search workloads. The prepare and restore
+report digests begin with `50c4ccbf0ba4` and `fecad24e3711`. This tests
+the review procedure. It does not measure a new restore.
+
+The two archive test modules passed 348 cases on Python 3.12 and 3.14.
+They also check the boundary between the last native publication sample
+and the peak immediately after import, before closing the database.
+A one-byte excess fails even if the process stays under its limit
+through close.
+
 ### Released directory writer admission
 
 The v0.3.12 macOS arm64 library `f08d60b9c5b6` wrote a graph while a
@@ -141,7 +186,7 @@ zero leaks. All three reader checks passed. Raft and QuePaxa each
 activated 4,096 ranges using 64 pages. The largest wire page on each
 backend was 462,083 bytes.
 
-That log passed its original 374 checks. The current gate rejected it
+That log passed its original 374 checks. The 377-result gate rejected it
 because the two new background results were absent. On encrypted Raft
 the control CLI passed the passage task assertions and timed out on the
 ordinary generation task. Log `0c83ef102e8d` records the failure.
