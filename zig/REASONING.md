@@ -966,9 +966,10 @@ Setup, which differs from the earlier runs and limits what this shows:
   model calls fell from 4.4 to 3.8.
 - The same two questions stayed wrong in both arms (gold 11 and gold 19), as
   in every earlier run.
-- No request failed. Seven sessions of the first attempt returned an empty
-  result from the pilot driver before reaching the server and were run again
-  under new ids; the cause is in the pilot scripts, not the server.
+- No request failed. Four sessions of the first attempt ended at once with an
+  empty result because their ids had been used in an earlier pilot and its
+  completion markers were still on disk. They and the sessions not yet started
+  ran under unused ids.
 
 What this supports: rules are usable by the agent as written, they shorten
 multi-hop questions, and they do not hurt accuracy. It does not show an
