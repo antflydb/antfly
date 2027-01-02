@@ -4234,7 +4234,18 @@ pub const CudaCompute = struct {
             }
             return error.UnpreparedCacheAdmission;
         }
-        if (!current.outside_execution) return error.UnpreparedCacheAdmission;
+        if (!current.outside_execution) {
+            // The Decider's readouts bound their temporaries per request
+            // (`prepareReadoutBatch`, `request_high_water`); a request that
+            // brings no prepared funding declines the optional retention.
+            if (!self.decider.cuda) return error.UnpreparedCacheAdmission;
+            self.lockConstantMetadata();
+            self.ocr_retention_configured = true;
+            self.ocr_temp_cache_budget_bytes = 0;
+            self.ocr_deferred_free_budget_bytes = 0;
+            self.unlockConstantMetadata();
+            return;
+        }
         // Historical unmanaged outside-execution API keeps its availability and
         // pressure-halving policy. Accepted managed callers use the cold token.
         var step: usize = 0;
@@ -4268,7 +4279,11 @@ pub const CudaCompute = struct {
     pub fn configureCacheAdmissionWithCleanup(self: *CudaCompute, admission: ?@import("video_cache_budget.zig").Admission, current: CacheCleanup) !void {
         // Validate all cold publication requirements BEFORE policy mutation,
         // stream waits, cache destruction, or supplier-visible ownership moves.
+        // A Decider request without prepared funding (text generation
+        // through the generate scheduler) keeps no retained OCR cache:
+        // `configureOcrRetainedCache` declines retention for it.
         if ((self.capability_profile == .lightonocr3 or self.capability_profile == .florence2) and admission != null and !current.outside_execution and
+            !(self.decider.cuda and self.ctx.prepared_cache_funding == null) and
             (!sameCacheAdmission(self.constant_policy, admission) or !self.ocr_retained_cache_quota.hasLease()))
         {
             const funding = self.ctx.prepared_cache_funding orelse return error.UnpreparedCacheAdmission;
@@ -5470,10 +5485,6 @@ pub const CudaCompute = struct {
             self.temp_arena_planner.active or self.temp_arena_planner.ready_for_capture or
             cudaEffectiveTempSlotPeriod(self) != 0) return;
         defer beginHighWaterRequest(self);
-        if (platform.env.getenvBool("ANTFLY_DECIDER_CUDA_RETAIN_SHAPES")) {
-            self.decider.request_shape = shape;
-            return;
-        }
         if (self.decider.request_shape) |previous| {
             if (std.mem.eql(usize, &previous, &shape)) return;
             while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
@@ -62028,7 +62039,7 @@ test "Decider CUDA tiled FFN matches separate operations across tile tails" {
             };
             defer cb.free(actual);
             if (rows == 2048 and @import("gated_projection.zig").supported(&compute.ctx, &compute.cublaslt.?) and
-                compute.runtime_policy.workspace_bytes == 0 and platform.env.getenvUsize("ANTFLY_DECIDER_CUDA_FFN_TILE_ROWS") == null)
+                compute.runtime_policy.workspace_bytes == 0)
             {
                 // The separate path is numerically equivalent. Verify that
                 // the intended 18 panel epilogues actually ran.

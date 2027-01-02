@@ -774,6 +774,10 @@ pub const PlanCompute = struct {
     stats: Stats = .{},
     /// Name of the first unsupported entry a forward reached.
     unsupported: ?[]const u8 = null,
+    /// Optional-entry outcomes a forward guessed wrong, over this plan's
+    /// life. Each is asked from then on, so a rerun after one cannot repeat
+    /// it (`root.runCached` reruns while forwards keep teaching).
+    mispredictions: usize = 0,
 
     next_id: u64 = 1,
     epoch_base: u64 = 1,
@@ -2911,6 +2915,7 @@ pub const PlanCompute = struct {
     fn requirePredicted(self: *PlanCompute, comptime op: Op, stored: *const Wrapper(op).Arguments, result: ?CT) !CT {
         return result orelse {
             self.outcomes.put(self.allocator, self.outcomeKey(Wrapper(op).shapeKey(stored)), .mixed) catch {};
+            self.mispredictions += 1;
             if (self.options.guides) |guides| guides.noteEntry(op, self.band, true);
             return error.PlanDiverged;
         };
@@ -4815,6 +4820,7 @@ fn Wrapper(comptime op: Op) type {
                 // Synchronous borrowed calls may decline on any invocation.
                 if (comptime op == .segmentAttention or op == .segmentAttentionGrouped) return;
                 self.outcomes.put(self.allocator, self.outcomeKey(shapeKey(stored)), .mixed) catch {};
+                self.mispredictions += 1;
                 if (self.options.guides) |guides| guides.noteEntry(op, self.band, true);
                 return error.PlanDiverged;
             } else result;

@@ -170,6 +170,7 @@ pub const Session = struct {
         platform.sync.lockYielding(&self.lock);
         defer self.lock.unlock();
         var attempt: usize = 0;
+        var taught: usize = if (self.active()) |plan| plan.mispredictions else 0;
         while (self.active()) |plan| : (attempt += 1) {
             plan.begin(plan_key);
             const failure: anyerror = blk: {
@@ -188,7 +189,7 @@ pub const Session = struct {
             // A genuine failure recurs on the rerun without a decline.
             if (plan.takeFrameDeclined() and attempt < max_frame_retries) continue;
             switch (failure) {
-                error.PlanDiverged => if (attempt != 0) return failure,
+                error.PlanDiverged => if (!rerunAfterDivergence(plan, &taught, attempt)) return failure,
                 // Tensors a model cached through the plan stay valid until
                 // `deinit`; only new forwards leave it.
                 error.PlanUnsupportedOp => if (self.required) return failure else {
@@ -454,6 +455,7 @@ fn runCachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, opti
     var forward = plan.backend();
     forward.execution_control = backend.execution_control;
     var attempt: usize = 0;
+    var taught = plan.mispredictions;
     while (true) : (attempt += 1) {
         plan.begin(plan_key);
         const failure: anyerror = blk: {
@@ -480,15 +482,41 @@ fn runCachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, opti
         plan.abandon();
         if (plan.takeFrameDeclined() and attempt < max_frame_retries) continue;
         switch (failure) {
-            error.PlanDiverged => if (attempt != 0) return failure,
+            error.PlanDiverged => if (!rerunAfterDivergence(plan, &taught, attempt)) return failure,
             error.PlanUnsupportedOp => {
-                if (stats_requested()) std.log.info("plan: unsupported entry {s}; running eagerly", .{plan.unsupported orelse "?"});
+                cache.last_unsupported = plan.unsupported;
+                if (stats_requested()) std.log.info("plan: unsupported entry {s}", .{plan.unsupported orelse "?"});
                 return null;
             },
             else => return failure,
         }
     }
 }
+
+/// For a model with no route off plans: the result of a `runOnce` family
+/// call, or `PlanUnsupportedOp` naming the entry the plan could not
+/// represent, instead of running the forward on the wrapped backend.
+pub fn requireSupported(cache: *const Cache, comptime what: []const u8, result: anytype) !@typeInfo(@TypeOf(result)).optional.child {
+    if (result) |value| return value;
+    std.log.warn("plan: " ++ what ++ " needs entry {s}, which plans cannot represent", .{cache.last_unsupported orelse "?"});
+    return error.PlanUnsupportedOp;
+}
+
+/// Whether a forward that ended in `PlanDiverged` runs again: always after
+/// its first attempt, and after a later one only when that attempt guessed
+/// another optional entry wrong (`PlanCompute.mispredictions`). A new shape
+/// can mispredict several entries (each declines at its own row bound), and
+/// each is asked from then on, so every rerun gets further; a divergence
+/// that taught nothing recurs and fails.
+fn rerunAfterDivergence(plan: *const PlanCompute, taught: *usize, attempt: usize) bool {
+    const learned = plan.mispredictions != taught.*;
+    taught.* = plan.mispredictions;
+    if (stats_requested()) std.log.info("plan: diverged on attempt {d} ({d} mispredictions, declined {s})", .{ attempt, plan.mispredictions, if (plan.declined_op) |op| @tagName(op) else "-" });
+    return attempt == 0 or (learned and attempt < max_divergence_retries);
+}
+
+/// Reruns after divergences that each taught a new optional-entry outcome.
+pub const max_divergence_retries = 64;
 
 /// `ANTFLY_INFERENCE_PLAN_STATS=1` logs each per-request plan's counts.
 pub fn stats_requested() bool {
@@ -4209,4 +4237,64 @@ test "plan compute follows a forward whose step operand matched another step val
         try std.testing.expectEqualSlices(f32, want, got);
     }
     try std.testing.expectEqual(@as(u64, 2), plan.stats.guided_forwards);
+}
+
+test "a cached forward reruns past several optional entries that decline at a new shape" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    // zeroTensor and siluMultiply both answer at two rows and decline at
+    // four, as the Decider's staged projections and fused FFN decline below
+    // their row bounds: a forward at four rows guided by two mispredicts
+    // both, one per rerun.
+    const Entries = struct {
+        var inner: ops.ComputeBackend = undefined;
+        fn zeroTensor(ctx: *anyopaque, rows: usize, dim: usize) anyerror!?ops.CT {
+            if (rows == 4) return null;
+            const zeros = try std.testing.allocator.alloc(f32, rows * dim);
+            defer std.testing.allocator.free(zeros);
+            @memset(zeros, 0);
+            return try inner.vtable.fromFloat32Shape(ctx, zeros, &.{ @intCast(rows), @intCast(dim) });
+        }
+        fn siluMultiply(ctx: *anyopaque, gate: ops.CT, up: ops.CT) anyerror!?ops.CT {
+            _ = gate;
+            const rows = (try inner.vtable.toFloat32(ctx, up, std.testing.allocator));
+            defer std.testing.allocator.free(rows);
+            if (rows.len == 8) return null;
+            return try inner.vtable.fromFloat32Shape(ctx, rows, &.{ @intCast(rows.len / 2), 2 });
+        }
+    };
+    Entries.inner = native.cb;
+    var vtable = native.cb.vtable.*;
+    vtable.zeroTensor = Entries.zeroTensor;
+    vtable.siluMultiply = Entries.siluMultiply;
+    const wrapped: ops.ComputeBackend = .{ .ptr = native.cb.ptr, .vtable = &vtable };
+    const Forward = struct {
+        allocator: std.mem.Allocator,
+        rows: usize,
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) ![]f32 {
+            const values = try f.allocator.alloc(f32, f.rows * 2);
+            defer f.allocator.free(values);
+            for (values, 0..) |*value, i| value.* = @floatFromInt(i + 1);
+            const ones = try backend.fromFloat32Shape(values, &.{ @intCast(f.rows), 2 });
+            defer backend.free(ones);
+            const zeros = (try backend.zeroTensor(f.rows, 2)) orelse try backend.fromFloat32Shape(values, &.{ @intCast(f.rows), 2 });
+            defer backend.free(zeros);
+            const product = (try backend.siluMultiply(zeros, ones)) orelse try backend.add(zeros, ones);
+            defer backend.free(product);
+            return backend.toFloat32(product, f.allocator);
+        }
+        pub fn discard(f: @This(), result: []f32) void {
+            f.allocator.free(result);
+        }
+    };
+    var cache = Cache.init(a, .{});
+    defer cache.deinit();
+    for ([_]usize{ 2, 2, 4, 4 }) |rows| {
+        const out = (try runOnce(a, wrapped, &cache, key("shape", &.{rows}), .hidden, Forward, Forward{ .allocator = a, .rows = rows })).?;
+        defer a.free(out);
+        try std.testing.expectEqual(rows * 2, out.len);
+        // Two rows: the product is `ones`; four rows: `values + values`.
+        for (out, 0..) |value, i| try std.testing.expectEqual(@as(f32, @floatFromInt((i + 1) * @as(usize, if (rows == 4) 2 else 1))), value);
+    }
 }

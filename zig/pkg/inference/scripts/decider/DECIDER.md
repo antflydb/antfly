@@ -137,19 +137,13 @@ evaluation loss differed by less than 0.00005. All three runs reduced
 training loss and increased evaluation loss. Use a larger held-out set
 to assess quality. The 27B training path remains unqualified.
 
-## Experimental NF4 inference
+## NF4 inference (removed)
 
-Set `ANTFLY_DECIDER_CUDA_NF4=1` before loading a Decider CUDA session to
-compress decoder projections into host memory. Each 64-weight block stores
-32 code bytes and one F32 scale. CUDA expands weights to F16 as needed for
-the existing GEMMs. Embeddings, normalization and the F32 readout retain
-their usual precision. This trades transfer and expansion work for lower
-resident projection memory. Disk usage stays unchanged.
-
-The flag also applies to teacher export. Leave it unset for a dense reference
-and for checkpoints merged from QLoRA to avoid another quantization pass.
-Training selects precision by method. Strict F32 mode conflicts with NF4.
-Check probability drift on held-out examples before using confidence thresholds.
+Serving no longer offers NF4 projections: the `ANTFLY_DECIDER_CUDA_NF4`
+switch was deleted with the other Decider CUDA switches, because the NF4
+arm failed the 0.05 probability parity limit (below). NF4 stays only where
+training asks for it by method (QLoRA sessions). The measurements that
+decided it:
 
 On GB10, Flash compressed 248 projections to 2,007,613,440 host bytes.
 Using the three short states below plus the 2,048-token state, the dense and
@@ -320,8 +314,9 @@ uses one GB10, five samples per 27B input, and no optional
 `causal_conv1d` extension. These results do not establish a general
 advantage across workloads or devices.
 
-The 27B measurements used `ANTFLY_DECIDER_CUDA_FFN_TILE_ROWS=2048` to
-select the schedule before making it the default under the 1 GiB budget.
+The 27B measurements used a 2,048-row FFN tile (then a switch, now
+deleted) to select the schedule before making it the default under the
+1 GiB budget.
 At 4,096 and 6,144 tokens, the 4,096-row control with the other fusions
 enabled took 4,561.79 and 5,937.79 ms. A separate 4 GiB retention trial
 overlapped another GPU process. We kept the ordinary cache budget and

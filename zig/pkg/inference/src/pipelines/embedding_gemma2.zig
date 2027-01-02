@@ -4538,7 +4538,9 @@ pub fn preparedTexts(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encod
 }
 
 /// `preparedTexts` through the model's plans when `cache` is set: the
-/// forward is recorded once per cohort shape and later cohorts replay it.
+/// forward is recorded once per cohort shape and later cohorts replay it. A
+/// cohort whose forward needs an entry plans cannot represent fails with
+/// `PlanUnsupportedOp`.
 pub fn preparedTextsPlanned(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, batch: usize, sequence: usize, dimensions: usize, cache: ?*plan_mod.Cache) ![][]f32 {
     return preparedTextsImpl(cb, a, cfg, ids, mask, batch, sequence, dimensions, cache, false);
 }
@@ -4581,16 +4583,14 @@ fn preparedTextsImpl(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encod
         planned_cfg.layer_scalars = &scalars;
     }
     const text = PooledText{ .a = a, .cfg = planned_cfg, .ids = selected orelse ids, .mask = mask, .batch = batch, .sequence = sequence, .dimensions = dimensions, .compact_input = compact_input };
+    // With a cache the forward runs only through its plan: one that needs
+    // an entry plans cannot represent fails instead of running eagerly.
     const output = if (required)
-        try plan_mod.runDetached(a, cb.*, cache.?, text.planKey(), .hidden, PooledText, text) orelse return error.PlanUnsupportedOp
-    else blk: {
-        if (cache) |plans| {
-            if (try plan_mod.runDetachedWith(cb.*, plans, text.planKey(), PooledText.options(cb), PooledText, text)) |output| break :blk output;
-        }
-        var eager = text;
-        eager.cfg = cfg;
-        break :blk try eager.run(cb);
-    };
+        try plan_mod.requireSupported(cache.?, "the EmbeddingGemma 2 text forward", try plan_mod.runDetached(a, cb.*, cache.?, text.planKey(), .hidden, PooledText, text))
+    else if (cache) |plans|
+        try plan_mod.requireSupported(plans, "the EmbeddingGemma 2 text forward", try plan_mod.runDetachedWith(cb.*, plans, text.planKey(), PooledText.options(cb), PooledText, text))
+    else
+        try text.run(cb);
     defer cb.free(output);
     return readPooledBatch(a, a, cb, output, batch, dimensions);
 }

@@ -358,8 +358,7 @@ pub fn gatedDeltaLinearCorePrefillBatch(cb: *const ops.ComputeBackend, states: [
 pub fn canStartChunk(self: *const CudaCompute, n: usize, kh: usize, vh: usize) bool {
     const fused = self.decider.grouped_chunk16 and (vh == 32 or vh == 48);
     return self.decider.cuda and !self.strict_f32_weights and
-        (n >= 256 or (fused and n >= 128)) and kh == 16 and (vh == 32 or vh == 48) and
-        !platform.env.getenvBool("ANTFLY_DECIDER_CUDA_DISABLE_CHUNK_CORE");
+        (n >= 256 or (fused and n >= 128)) and kh == 16 and (vh == 32 or vh == 48);
 }
 
 /// The schedule of a multi-row recurrent prefix (dim 128, kernel 4). The

@@ -33524,3 +33524,263 @@ GPU runs are deferred on glowworm). The Gemma 4 E2B arms of the same report
 - The Decider LoRA end to end (`PlanDiverged` in the frozen backbone's
   feature forward) belongs to the inference plan work, not this round.
 - M1 (Qwen4/Gemma 4 heads from planned features) was not started.
+
+## Plans only: the fallback latch, the Decider's eager forward and CUDA switches, 2027-01-02
+
+Branch `plan-2106-latch` (from `1d870da8da`, `plan-followups` merged). Every
+number below is a plan forward; the paths this section covers have no
+non-plan arm left.
+
+### What still ran off the plan
+
+A session set `plans_unsupported` when a planned forward used an entry the
+plan could not represent, then ran that forward and every later one of the
+model on the raw backend. Callers: the BERT resident encoder, EmbeddingGemma 2
+text on CUDA (two session paths and `getEmbeddingGemma2PlanCache`, which the
+Metal pipeline reads), the Decider (`runPlannedDecoder`, then the eager
+`forward.run(cb)` and `jointLogits`), the Qwen3 rerankers
+(`runPlannedDispatch`), NomicBERT on Metal (added by the `plan-followups`
+merge) and the dev `gpt rerank --eager` arm (`disableSessionPlans`). Three
+more fallbacks sat below the session: EmbeddingGemma 2's pipeline ran a
+cohort eagerly when its plan declined, its per-item branch for cohorts past
+8,192 rows called the eager `preparedText`, and the Qwen3-VL multimodal
+reranker ran `forward.run` when `runDetachedReplayable` returned null. On
+Metal a BERT whose projections the eager encoder did not mirror as F16
+(BGE-M3 by name, or mirrors past 768 MiB) stayed eager
+(`metalPlannedSlotsMatchEager`).
+
+Missing entries: none. With every fallback gone, all filtered tests and
+dev-CLI runs below complete through their plans on CUDA and Metal; no
+forward returned `PlanUnsupportedOp`. The BGE-M3 exclusion was stale: its
+exact-F32 projections went with the environment switches (`947e71be2e`), so
+its eager encoder had used the plan rewrites' F16 mirrors since.
+
+### Change
+
+- `plan.requireSupported(cache, what, result)` returns a `runOnce`-family
+  result or fails with `PlanUnsupportedOp`, logging the entry that was
+  missing (`Cache.last_unsupported`).
+- Deleted: `plans_unsupported`, `disableSessionPlans`, `planEnabled`,
+  `metalPlannedSlotsMatchEager`, the Decider's eager `jointLogits` and
+  `forward.run(cb)` calls, the Qwen3-VL reranker's `Options.planned`, the
+  eager NomicBERT `forwardEmbeddingCT`, and `gpt rerank --eager/--compare`.
+- EmbeddingGemma 2: a cohort with a plan cache runs only through it, and the
+  per-item branch plans too. The eager `preparedTexts` remains only for
+  callers without a session: the browser decisions, the bench and the
+  pipeline's own tests.
+- Every BERT and NomicBERT on the Metal list plans (BGE-M3 included).
+- The ten `ANTFLY_DECIDER_CUDA_*` switches are deleted, each keeping its
+  measured default: `FP32` (strict F32 weights), `NF4` (host NF4
+  projections, 0.143 probability error against the 0.05 bound; training
+  still asks for NF4 by method through `CudaWeightOptions.decider_nf4`),
+  `DISABLE_CHUNK_CORE`, `DISABLE_SHARED_PROJECTIONS`, `SHARED_ROWS`
+  (262,144), `DISABLE_TILED_FFN`, `FFN_TILE_ROWS` (the panel planner's tile),
+  `FLASH_ATTENTION` (on), `NO_DENSE_ATTENTION` (dense tiles on) and
+  `RETAIN_SHAPES`.
+- Comments that cited the deleted `ANTFLY_INFERENCE_PLAN=0` now name what
+  turns plans off: a test or the browser host (`plan.requested()`).
+
+### The Decider's frozen feature forwards diverged (PlanDiverged)
+
+The training agent saw Decider LoRA end to end fail with `PlanDiverged` in
+the frozen backbone's `decider-readout` plans (with `last_ffn_input`) on
+base and head. Reproduced with its base `train-decider` (method `lora`, its
+48-state training file, `ANTFLY_INFERENCE_PLAN_STATS=1`): `plan: diverged at
+trace[236]: op=takeRows recorded_sig=... got_sig=... row_ids=[...]`.
+
+Cause: the Decider's plan keys were `(batch, padded length, marker count[,
+last_ffn_input])`. The readout gather (`takeRows`) carries the marker
+positions in its call signature, and the pruned final layer's query
+visibility reads them too. So two examples of one length and question count
+with their markers elsewhere (the training set is full of them) shared a key
+and a guide whose recorded `takeRows` did not match. The same held for served
+joint requests (`decider-joint`) whose questions differ in length.
+
+Fix: both keys also hash the mask and the marker positions
+(`deciderLayoutHash`), so a layout never follows another's guide.
+
+Separately, a cached forward at a new shape guesses every optional entry
+that answered at the model's other shapes (`Options.share_entry_outcomes`),
+and the runner reran only once after a wrong guess. A forward that
+mispredicts two entries (the Decider's staged projections and fused entries
+decline below different row bounds) failed on the second. `root.runCached`
+and `Session.run` now rerun while each failed attempt taught a new outcome
+(`PlanCompute.mispredictions`, at most `max_divergence_retries`). A
+divergence that teaches nothing, like the signature mismatch above, still
+fails.
+
+End to end, the same `train-decider` job (method `lora`, 1 epoch, batch 8):
+the agent's base fails with `PlanDiverged` before training. Head trains 12
+updates, with train NLL 1.30333 → 0.78792 and eval NLL 1.30855 → 0.78647
+(glowworm, Debug, shared lane).
+
+Regression tests:
+- "a cached forward reruns past several optional entries that decline at a
+  new shape" (plan layer).
+- "Decider CUDA frozen feature rows plan across examples of one shape": the
+  real checkpoint on the served session and on the trainer's own session.
+  It runs an example, the same length with other content, the same length
+  with every marker one token earlier, another length, and the first
+  example again, which must return its first rows bit for bit.
+
+### Decider text generation on CUDA (`UnpreparedCacheAdmission`)
+
+The Decider's CUDA session uses the `lightonocr3` capability profile. A
+request under an admission that brings no prepared cache funding (the
+generate scheduler, used by `antfly inference generate` and the dev CLI's
+`gpt generate`) failed while configuring the profile's optional OCR cache
+retention. A Decider request without funding now declines that retention:
+its readouts bound their temporaries per request (`prepareReadoutBatch`,
+`request_high_water`). Served Decider readouts bring funding and are
+unchanged. LightOnOCR-3's own `generate` still fails this way; its served
+path is the reader epoch, which prepares funding. `gpt generate` also
+forwards `--*-budget-mb` now: the default 9 GiB backend budget is below the
+Decider's 9.15 GB of weights (`ResourceLimitExceeded`).
+
+Decider text generation on plans (ReleaseFast dev CLI, `--raw`, greedy, 64
+tokens, `--ignore-eos`), against PyTorch 2.x eager (BF16 with SDPA;
+transformers falls back to its reference `causal_conv1d`). Both read the
+same prompt file:
+
+| Prompt tokens | Ours: prefill ms / decode tok/s | PyTorch: prefill ms / decode tok/s | Device: ours / PyTorch |
+|---:|---|---|---|
+| ~8,192 | 4,996 / **21.1** | **1,807** / 16.9 | 10,155 MiB (nvidia-smi) / 9,993 MiB (allocator peak) |
+| 131,073 | 56,611 / 5.84 | **43,020** / **8.76** | 18,733 / 30,831 MiB (both nvidia-smi) |
+| ~258,048 | 128,065 / 3.42 | queued at hand-back | |
+
+At 8,192 decode leads the reference. At 131,073 both fall behind: prefill
+by 1.3x and decode by 1.5x, in 39% less device memory. At 131,073 both
+engines produce the same first 16 ids (`--raw --raw-prompt`; at 8,192 ours
+ran without `--raw-prompt`). Decode at depth is the attention over the
+131k-row cache. At 8,192 prefill is 2.8x behind: the generic decoder's
+planned prompt chunks for Qwen 3.5, the generic-decoder agent's path, not
+the Decider readout forward (1.1 s at 8,192 tokens). The readout forward
+does not take the chunked route. A 262,145-token prompt is refused for generation (`PromptTooLong`: prompt plus
+64 new tokens exceed the 262,144 positions), so the deep row uses about
+258,048 tokens.
+
+### CUDA readouts (GB10)
+
+`decider-cuda-tests` ReleaseFast, base `1d870da8da` against head. Each arm
+held the exclusive GPU lock after three quiet samples, with no gate window.
+Times run from request text to host probabilities, and device memory is
+nvidia-smi's peak for the process.
+
+| Tokens | Head | Base | PyTorch graph | Device MiB: head / PyTorch | Largest dprob: head / PyTorch (flips) |
+|---:|---:|---:|---:|---|---|
+| 131,072 | 45,661 (45,522 / 45,661 / 46,134) | 46,568 | **45,337** (43,952 / 45,405 / 45,337) | 29,704 / 32,008 | 0.0096 / 0.0103 (0 / 0) |
+| 262,144 | **140,541** (137,852 / 143,230) | 146,033 | 139,495 (140,006 / 138,984) | 50,293 / 59,563 | 0.0085 / 0.0109 (0 / 0) |
+
+262,144 tokens is the default context, and this is its first run. Its
+oracle is the publisher's eager BF16 forward (442 s for a forward, 6.8 GB of
+host RSS). Ours is level with PyTorch's graph at both depths, inside the
+spread of either engine's samples, and uses 7–16% less device memory. Ours
+is not ahead. This session's PyTorch sample at 131,072 is 7% slower than on
+2026-12-28 (42.4 s) and ours is 9% slower (42.0 s then). Both moved
+together, which points to the host rather than either code.
+
+Why ours is not ahead: at 131,072, attention is about 70% of device time
+(eight full-attention layers of about 3.7 s each, the width-256 unmasked
+flash kernel). A shared-lane microbenchmark on the GB10 (ratios only, not a
+timing) gives 124.5 TFLOP/s for `mma.sync` m16n8k16 with F32 accumulation
+and the same with F16 accumulation. An F16-accumulated P·V variant of the
+flash kernel was therefore 8–12% slower, not faster (max output difference
+3.3e-4), and was not kept. The kernel runs at about half of that peak: 255
+registers with small spills at one 8-warp CTA per SM. The gap to PyTorch is
+in that kernel's occupancy, not in the plan. Gate/up fusion was not tried;
+the FFN is under 20% of the time at this depth.
+
+### Metal (stinkbug, M4 Max)
+
+ReleaseFast `decider-metal-tests`, with PyTorch 2.16 MPS (eager, BF16
+backbone) in the same session. stinkbug matches wolfspider: MPS gives the
+same times as on 2026-12-28 there.
+
+| Tokens | Ours | PyTorch MPS | Peak footprint: ours / MPS |
+|---:|---:|---:|---|
+| 152 | **126.9** | 150.6 | 0.81 / 11.4 GB (short set) |
+| 164 | **145.5** | 160.7 | |
+| 363 | **275.3** | 312.5 | |
+| 152 + 164 + 363 | **491.6** | 881.9 | |
+| 8,192 | **6,884** | 7,337 | 2.84 / 13.6 GB |
+
+There are 0 flips everywhere, and the largest probability difference is
+0.0067 short and 0.0064 at 8,192. llama.cpp was not rerun: stinkbug's disk
+had no room for its 9 GB GGUF. On 2026-12-28 it took 136.3 / 155.5 / 292.0
+/ 583.7 ms and 7,374 ms at 8,192, with a 1.1 GB footprint at 8,192 plus its
+mapped GGUF.
+
+Memory is not met: ours needs 2.84 GB at 8,192 against llama.cpp's 1.1 GB.
+The forward holds three `[rows, 9,216]` F32 FFN planes (gate, up and
+product: 0.9 GB at 8,192), because Metal has no fused gated FFN. Row tiles
+(tried: 1,024, 2,048 and 4,096 rows through `sliceRows2D` and `copyRows2D`)
+cut the 8,192-token peak to 2.07 / 2.15 / 2.68 GB. They also took 7.92 /
+7.97 / 7.86 s against 6.88 s, slower than MPS, so the tiling was reverted.
+A fused Metal gated FFN that never materializes the planes is the way to
+close this.
+
+The Metal forward-level fallbacks (`linearNoBiasQuad`, `headNormMrope`,
+`interleavedGateProjection` absent on Metal) are plain ops that plans
+represent, so the forward never leaves its plan. Fused Metal entries for
+them were not written. At Decider lengths (128 rows and up) the Q/K/V-style
+staging a quad entry would share does not apply to Metal's tiled
+projections. The short-prompt gap that motivated the fused entries is also
+gone: ours leads MPS and the earlier llama.cpp numbers.
+
+### Verification
+
+- `zig build check -Dstrip=true`: passes plain and with `-Dcuda=true` on
+  glowworm, and Metal on stinkbug.
+- `scripts/check_pruned_builds.sh`: 68 builds, 0 failed, then 12 (bert, gpt,
+  embedding_gemma2) after the last code changes, 0 failed (glowworm).
+- Browser builds: `wasm -Dwasm=true` and root `inference-wasm -Dmetal=false`
+  pass (glowworm).
+- CUDA filtered tests (Debug, pruned to bert, embedding_gemma2 and gpt):
+  - "BERT on Metal and CUDA", new, all-MiniLM-L6-v2: 1 passed. The planned
+    hidden states and resident encoder are bit-identical to the direct
+    forward (max diff 0).
+  - "embeddinggemma2 CUDA": 51 of 54 passed, 3 skipped.
+  - "Qwen3 reranker": 3 passed.
+  - "Qwen3-VL reranker": 10 passed.
+  - "plan compute": 73 passed, 2 skipped.
+  - "Decider": 48 passed, 1 failed. The failure is "Decider CUDA shared
+    projection staging matches independent projections": it fails the same
+    way in a base Debug build (58 passed, 1 failed) and passes in the
+    ReleaseFast suite on base and head. It is pre-existing, not from the
+    switch deletion.
+- The ReleaseFast Decider CUDA suite fails "Decider CUDA packed BF16 weights
+  roll back errors and preserve each storage dtype" identically on base and
+  head.
+- Metal filtered tests (Debug, pruned):
+  - "embeddinggemma2 Metal": 61 passed.
+  - "Qwen3 reranker": 3 passed.
+  - "Qwen3-VL": 58 passed.
+  - "Decider": 40 passed.
+  - "plan compute": 74 passed.
+  - "NomicBERT": 4 passed.
+  - "a cached forward reruns...": 1 passed.
+  - "BERT actual Metal architecture classifier...": passed. It had leaked
+    the plan cache its planned dispatch keeps; the test now frees it as
+    `archClose` does.
+- Dev CLI:
+  - `gpt rerank`, Qwen3-Reranker-0.6B on Metal: ranks Paris first, 0.994.
+  - `embedding_gemma2 embed --compare` on CUDA and Metal: planned is
+    bit-identical to eager.
+- On CUDA, the Qwen3-Reranker-0.6B safetensors fail with `WeightNotFound` in
+  both arms. This is the known issue listed in #2105, not touched here.
+
+### Not done
+
+- The Decider is level with PyTorch on CUDA at 131,072 and 262,144, not
+  ahead. That needs a higher-occupancy width-256 flash kernel (see above).
+- Metal Decider memory (2.84 GB against llama.cpp's 1.1 GB at 8,192) needs a
+  fused gated FFN on Metal. The fused `headNormMrope`,
+  `interleavedGateProjection` and `linearNoBiasQuad` entries were not
+  written for Metal.
+- Metal past 16,384 tokens was not rerun, and llama.cpp was not rerun
+  (disk).
+- The real-model BERT test on Metal fails while loading the session
+  (`QueueFull`). It passes on CUDA. The Metal planned BERT path is covered
+  by the synthetic task test.
+- The Qwen3 reranker's eager forward stays for backends without plans
+  (webgpu), reached from `archDispatch`.
