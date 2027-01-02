@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const objectstore = @import("objectstore");
 const platform_sync = @import("antfly_platform").sync;
 const object_storage = @import("antfly_local_sources").storage_object_storage;
@@ -270,7 +272,7 @@ pub const ObjectStore = struct {
         };
 
         const records = if (current) |value| try cloneNamespaceRecordsAlloc(alloc, value.records) else try alloc.alloc(catalog_types.NamespaceRecord, 0);
-        std.mem.sort(catalog_types.NamespaceRecord, records, {}, lessNamespaceRecord);
+        stable_sort.sort(catalog_types.NamespaceRecord, records, {}, lessNamespaceRecord);
         return records;
     }
 
@@ -312,7 +314,7 @@ pub const ObjectStore = struct {
             };
             initialized += 1;
         }
-        std.mem.sort(catalog_types.TableNamespaceRecord, out, {}, lessTableRecord);
+        stable_sort.sort(catalog_types.TableNamespaceRecord, out, {}, lessTableRecord);
         return out;
     }
 
@@ -684,7 +686,7 @@ fn encodeTableBindingsAlloc(alloc: std.mem.Allocator, bindings: []const TableBin
 fn decodeStateAlloc(alloc: std.mem.Allocator, raw: []const u8) ![]catalog_types.NamespaceRecord {
     if (std.mem.trim(u8, raw, &std.ascii.whitespace).len == 0) return try alloc.alloc(catalog_types.NamespaceRecord, 0);
 
-    var parsed = try std.json.parseFromSlice([]PersistedNamespace, alloc, raw, .{});
+    var parsed = try record_reader.parseFromSlice([]PersistedNamespace, alloc, raw, .{});
     defer parsed.deinit();
 
     const out = try alloc.alloc(catalog_types.NamespaceRecord, parsed.value.len);
@@ -707,7 +709,7 @@ fn decodeStateAlloc(alloc: std.mem.Allocator, raw: []const u8) ![]catalog_types.
 fn decodeTableBindingsAlloc(alloc: std.mem.Allocator, raw: []const u8) ![]TableBinding {
     if (std.mem.trim(u8, raw, &std.ascii.whitespace).len == 0) return try alloc.alloc(TableBinding, 0);
 
-    var parsed = try std.json.parseFromSlice([]PersistedTableBinding, alloc, raw, .{});
+    var parsed = try record_reader.parseFromSlice([]PersistedTableBinding, alloc, raw, .{});
     defer parsed.deinit();
 
     const out = try alloc.alloc(TableBinding, parsed.value.len);

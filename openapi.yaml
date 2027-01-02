@@ -5232,6 +5232,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          description: The generator connection failed or the generator returned an unusable response.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/QueryDependencyError'
+                  - $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/AgentTemporarilyUnavailable'
         '500':
@@ -6890,6 +6898,34 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: filter_query
+          in: query
+          required: false
+          x-go-type-skip-optional-pointer: false
+          description: >
+            Optional URL-encoded JSON filter for a managed document key.
+
+            Use an exact term such as `{"term":{"visits":7}}` or
+
+            `{"term":{"path":"patient.ward","value":14}}`.
+
+            Combine up to 16 terms on distinct public paths with `conjuncts`.
+
+            Values must be strings, booleans or signed 64-bit integers.
+
+            The decoded JSON may contain at most 2048 bytes.
+
+            The owner checks all paths before lookup and evaluates the filter
+
+            before decryption. Protected paths and overlapping paths return
+
+            403 even for missing keys. A nonmatch returns 404. Unsupported
+
+            filters and lookups on other table types return 400.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 2048
       responses:
         '200':
           description: Record found
@@ -10387,6 +10423,34 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: filter_query
+          in: query
+          required: false
+          x-go-type-skip-optional-pointer: false
+          description: >
+            Optional URL-encoded JSON filter for a managed document key.
+
+            Use an exact term such as `{"term":{"visits":7}}` or
+
+            `{"term":{"path":"patient.ward","value":14}}`.
+
+            Combine up to 16 terms on distinct public paths with `conjuncts`.
+
+            Values must be strings, booleans or signed 64-bit integers.
+
+            The decoded JSON may contain at most 2048 bytes.
+
+            The owner checks all paths before lookup and evaluates the filter
+
+            before decryption. Protected paths and overlapping paths return
+
+            403 even for missing keys. A nonmatch returns 404. Unsupported
+
+            filters and lookups on other table types return 400.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 2048
       responses:
         '200':
           description: Record found
@@ -28162,8 +28226,14 @@ components:
             - index_rebuilding
             - query_embedding_temporarily_unavailable
             - reranker_temporarily_unavailable
+            - generator_outbound_overloaded
             - decision_provider_unavailable
-          description: Stable machine-readable retry classification.
+          description: >
+            Stable machine-readable retry classification. `generator_outbound_overloaded`
+
+            means that local outbound workers were busy before the agent submitted
+
+            any model request. Retry after the delay in `Retry-After`.
         message:
           type: string
           description: Human-readable error summary.
@@ -28175,8 +28245,7 @@ components:
     QueryDependencyError:
       type: object
       additionalProperties: false
-      description: A stable failure envelope for query execution policy and embedding, reranking, and
-        decision dependencies.
+      description: A stable error for query policy, embeddings, reranking, generation, or decisions.
       required:
         - code
         - message
@@ -28197,6 +28266,7 @@ components:
             - query_embedding_upstream_failure
             - reranker_rate_limited
             - reranker_upstream_failure
+            - generator_transport_failure
             - decision_limit_exceeded
             - invalid_decision_evaluation
             - value_verification_requires_scan
@@ -30202,14 +30272,20 @@ components:
             - published
             - superseded
             - unverified
-          description: Published has a manifest receipt for the accepted request and can include extraction
-            failures. Pending has no matching publication. Superseded means the configured producer changed
-            or a newer source revision replaced the input of a pending model replay. Unverified is a legacy
-            intent whose target generation was reached without a publication receipt.
+            - failed
+          description: Published has a matching manifest and can include failed pages. Pending awaits
+            publication. Failed means the accepted request ended without publishing its target. The previous
+            generation remains available for inspection or guarded repair. Superseded means the configured
+            producer changed or a newer source revision replaced a pending model input. Unverified means
+            a legacy target was reached without a matching receipt.
         worker:
           $ref: '#/components/schemas/DocumentArtifactReprocessWorker'
         last_retry:
           $ref: '#/components/schemas/DocumentArtifactReprocessRetry'
+        error_code:
+          type: string
+          description: Terminal error for this accepted sequence when status is failed. Worker diagnostics
+            can refer to other requests.
     DocumentArtifactReprocessRetry:
       type: object
       description: Most recent durable deferral for this accepted extraction attempt, retained independently
@@ -31239,12 +31315,11 @@ components:
         model:
           type: string
           maxLength: 256
-          description: Provider model ID. An Antfly registry model requires a revision or an inline @
-            pin.
+          description: Provider model ID. An Antfly registry model accepts an optional inline @ pin.
         revision:
           type: string
-          description: Registry revision, omitted for a model ID that already includes its version. Hosted
-            visual descriptions require an explicit revision.
+          description: Optional registry or hosted caption deployment revision. Omit when the ID includes
+            a version.
         reprocess:
           $ref: '#/components/schemas/ModelReprocessOptions'
     ModelReprocessOptions:
@@ -33440,6 +33515,11 @@ components:
             table_id:
               type: string
               description: Immutable physical table identity, preserved by catalog renames.
+            statement_ready:
+              type: boolean
+              description: False while a distributed table awaits its initial statement timeline. Omitted
+                for tables without this requirement.
+              x-go-type-skip-optional-pointer: false
             storage_status:
               $ref: '#/components/schemas/StorageStatus'
             artifact_enrichments:
@@ -34622,6 +34702,20 @@ components:
             failure needs operator repair and will not be retried indefinitely. Inspect
 
             `failure` when present; retrying the document write is unnecessary.
+        revision_token:
+          type: string
+          description: >
+            Optional opaque commit revision for a distributed proposal with
+
+            asynchronous participant delivery. Pass this value as
+
+            consistency.minimum_revision_token with mode at_least on the same
+
+            table to wait for visibility. A committed_pending response is a
+
+            durable decision even when the token is absent. Do not resubmit
+
+            the write. The token retains no snapshot and grants no access.
         inserted:
           type: integer
           description: Number of documents successfully inserted
@@ -35535,6 +35629,10 @@ components:
             Object locations enforce bucket and prefix scopes; filesystem URI
 
             paths resolve beneath the connection root.
+        table_manifest_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: SHA-256 of the exact independent table manifest. Excludes cohorts and native restores.
     ClusterBackupRequest:
       type: object
       description: >
@@ -35987,6 +36085,10 @@ components:
           type: string
           pattern: ^[0-9a-f]{64}$
           description: SHA-256 of the pinned SLH-DSA-SHA2-256s public key.
+        table_manifest_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: SHA-256 of the independent table manifest pinned at restore admission.
     RestoreJobList:
       type: object
       additionalProperties: false
@@ -39408,6 +39510,8 @@ components:
           example:
             query: +body:computer +category:technology
             boost: 1.0
+        consistency:
+          $ref: '#/components/schemas/SearchReadRequirement'
         full_text_index:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -42071,6 +42175,22 @@ components:
             physical generation; lake tokens retain the archive publication, metadata and accepted WAL
             cut, for the configured retention period (default five minutes; maximum one hour). Every use
             rechecks access, incarnation and recipe. Unavailable retained generations return 409.
+        consistency:
+          $ref: '#/components/schemas/SearchReadObservation'
+        freshness:
+          $ref: '#/components/schemas/SearchReadFreshness'
+        revision_token:
+          type: string
+          description: Opaque lower bound for subsequent reads on this table. Does not pin storage. A
+            change in revision domain can invalidate the token.
+        shard_reads:
+          type: array
+          description: Published observations for a coordinated read across independent shard revision
+            spaces. Replaces top-level consistency and freshness. Revisions are comparable only within
+            the same shard. A scalar minimum_revision cannot describe this frontier.
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/SearchShardRead'
         live_read:
           type: boolean
           description: True when an ordered query read live state because this deployment's storage (Lite)
@@ -42116,6 +42236,73 @@ components:
         table:
           type: string
           description: Which table this result came from
+    SearchReadRequirement:
+      type: object
+      additionalProperties: false
+      required:
+        - mode
+      properties:
+        mode:
+          type: string
+          enum:
+            - published
+            - at_least
+            - snapshot
+        minimum_revision:
+          type: integer
+          format: uint64
+          minimum: 0
+          description: Minimum visible revision for at_least. Use remote_snapshot for snapshot mode.
+        minimum_revision_token:
+          type: string
+          description: Opaque revision_token returned by a query or batch on this table. Use with at_least
+            instead of a numeric minimum_revision. Does not retain a snapshot or convey permissions.
+    SearchShardRead:
+      type: object
+      required:
+        - group_id
+        - consistency
+        - freshness
+      properties:
+        group_id:
+          type: integer
+          format: uint64
+          minimum: 1
+        consistency:
+          $ref: '#/components/schemas/SearchReadObservation'
+        freshness:
+          $ref: '#/components/schemas/SearchReadFreshness'
+    SearchReadFreshness:
+      type: object
+      required:
+        - target_revision
+        - caught_up
+      properties:
+        target_revision:
+          type: integer
+          format: uint64
+        caught_up:
+          type: boolean
+    SearchReadObservation:
+      type: object
+      required:
+        - mode
+        - read_revision
+      properties:
+        mode:
+          type: string
+        read_revision:
+          type: integer
+          format: uint64
+        revision_token:
+          type: string
+          description: Opaque identity of a composite read frontier. Never a bearer credential.
+        index:
+          type: string
+        config:
+          type: object
+          additionalProperties: true
+          description: Public retrieval projection observed by this query.
     QueryResult:
       description: Result of a canonical query operation.
       allOf:
@@ -46637,7 +46824,7 @@ components:
           type: integer
           minimum: 1
           maximum: 8
-          description: Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits
+          description: Opt in to bounded region reads after an Antfly PDF reader truncates a page. Limits
             additional reader calls per affected page. Requires visible marks separable by whitespace
             and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit
             to disable. Changing this execution limit preserves published generations.
@@ -46743,8 +46930,8 @@ components:
         caption_revision:
           type: string
           pattern: ^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$
-          description: Operator-declared revision of an external vision deployment. Required for external
-            captions. Antfly models use the immutable model reference instead.
+          description: Optional external deployment revision. Antfly selectors accept an optional inline
+            revision.
         prompt:
           type: string
           description: Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple
@@ -46755,14 +46942,14 @@ components:
           $ref: '#/components/schemas/DocumentExtractionTextQualityConfig'
         recovery_model:
           type: string
-          description: Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires
-            a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits
+          description: Antfly reader name or pin for bounded PDF OCR recovery after truncation. Requires
+            an Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits
             the primary endpoint and effective request settings. Part of the extraction recipe.
         recovery_generator:
           $ref: '#/components/schemas/AntflyGeneratorConfig'
-          description: Optional revision-pinned vision generator for bounded crop transcription after
-            the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must
-            corroborate the source before publication.
+          description: Optional Antfly vision generator for bounded crop transcription after the primary
+            Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate
+            the source before publication.
         detector:
           $ref: '#/components/schemas/DocumentExtractionReaderConfig'
         content_aware:
@@ -46773,11 +46960,11 @@ components:
         preserve_from:
           type: string
           description: Frozen PDF producer to preserve verified literal OCR during a grounded migration.
-            Requires a pinned reader. Disagreements require review.
+            Requires an Antfly reader. Disagreements require review.
         compare_with:
           type: array
-          description: Frozen PDF producers used only to flag literal disagreements during pinned grounded
-            OCR. No text is copied from these producers. Keep the optional preservation producer separate.
+          description: Frozen PDF producers used only to flag literal disagreements during grounded OCR.
+            No text is copied from these producers. Keep the optional preservation producer separate.
           minItems: 1
           maxItems: 4
           uniqueItems: true
@@ -78379,6 +78566,36 @@ components:
             write admission, and
 
             resources.inference.admission.max_concurrent_requests.
+        max_concurrent_generations:
+          type: integer
+          minimum: 0
+          maximum: 256
+          x-go-type-skip-optional-pointer: false
+          description: >
+            Maximum active agent model calls per API server. Omitting this or
+
+            setting it to zero selects four calls per available CPU, bounded
+
+            by the outbound worker budget.
+
+            Set a lower value for a constrained upstream. Provider rate limits
+
+            and the overall query admission budget still apply.
+        max_queued_generations:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+          x-go-type-skip-optional-pointer: false
+          description: >
+            Maximum additional agent model calls waiting for a generation slot.
+
+            Omit to cover the remaining query budget, with at least one wave
+
+            of active calls. Zero disables waiting. Queue time counts against
+
+            the original deadline. Unsent overflow returns retryable HTTP 503
+
+            with Retry-After before response streaming starts.
     GraphExecutionConfig:
       type: object
       additionalProperties: false
@@ -79531,7 +79748,8 @@ components:
           schema:
             $ref: '#/components/schemas/QueryDependencyError'
     QueryBadGateway:
-      description: A query embedding or reranking provider returned an unusable response
+      description: A query provider returned an unusable response or the connection to the generator failed.
+        A generator transport failure does not establish whether the provider processed the request.
       content:
         application/json:
           schema:

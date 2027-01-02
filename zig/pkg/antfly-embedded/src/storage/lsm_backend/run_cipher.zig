@@ -78,7 +78,7 @@ pub const ReadStream = struct {
     }
 
     fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
-        const self: *ReadStream = @fieldParentPtr("reader", r);
+        const self: *ReadStream = @alignCast(@fieldParentPtr("reader", r));
         if (self.offset == self.source.length) return error.EndOfStream;
         const target = limit.slice(try w.writableSliceGreedy(1));
         const n = self.read(target) catch |err| {
@@ -121,7 +121,7 @@ pub const Writer = struct {
         writer: std.Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
 
         fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-            const self: *Stream = @fieldParentPtr("writer", w);
+            const self: *Stream = @alignCast(@fieldParentPtr("writer", w));
             var consumed: usize = 0;
             for (data, 0..) |part, i| {
                 const repeat = if (i + 1 == data.len) splat else 1;

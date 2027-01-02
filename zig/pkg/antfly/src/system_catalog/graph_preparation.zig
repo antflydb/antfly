@@ -17,6 +17,7 @@
 //! and bounded outcome journal establish reader capability before user work.
 //! Read-only captures never raise a floor and hot captures do not propose.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const snapshot = @import("trigger_snapshot.zig");
 const effects = local.storage_db_prepared_graph_effects;
@@ -118,7 +119,7 @@ pub fn capture(a: A, captured: snapshot.Snapshot, names: []const []const u8) !So
         index.* = .{ .name = try a.dupe(u8, name), .digest = digest };
         initialized += 1;
     }
-    std.mem.sort(effects.Definition, indexes, {}, struct {
+    stable_sort.sort(effects.Definition, indexes, {}, struct {
         fn less(_: void, x: effects.Definition, y: effects.Definition) bool {
             return std.mem.lessThan(u8, x.name, y.name);
         }

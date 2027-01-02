@@ -826,7 +826,14 @@ const RetirementCampaign = struct {
         // Admit the real immutable job, then reopen before any worker can
         // pin/copy sources. Cold scheduling must adopt this exact work.
         const server = ctx.metadata.server.owned_public_http_server orelse return error.MissingMetadataPublicApi;
-        server.restore_dispatch_paused.store(true, .release);
+        // Pausing the owner before the request also fences admission. Hold
+        // only the nonblocking dispatcher while the authority is live, then
+        // keep the queued work paused until this fixture closes the owner.
+        @import("antfly_platform").sync.lockYielding(&server.restore_dispatch_mutex);
+        defer {
+            server.restore_dispatch_paused.store(true, .release);
+            server.restore_dispatch_mutex.unlock();
+        }
         var coordinator = ctx.*;
         coordinator.base = ctx.metadata_uri;
         var response = try client.execute(&coordinator, self.drop_sql, .write_admission);
@@ -845,6 +852,7 @@ const RetirementCampaign = struct {
         }
         const receipt = value.value.catalog_receipt orelse return error.MissingTypeReceipt;
         try std.testing.expectEqual(.pending, receipt.state);
+        try std.testing.expect(server.restore_dispatch_requested.load(.acquire));
         self.token_len = receipt.recovery_token.len;
         try std.testing.expect(self.token_len <= self.token.len);
         @memcpy(self.token[0..self.token_len], receipt.recovery_token);

@@ -38,14 +38,147 @@ pub const AppliedReadTracker = struct {
     const Waiter = struct {
         target_index: ?u64 = null,
         complete: bool = false,
+        // A zero reference count is an ordinary, single-consumer gate.
+        shared_refs: usize = 0,
+        submissions: u64 = 0,
+        next_attempt_ns: u64 = 0,
+        retry_ns: u64 = 0,
+        first_submit_ns: u64 = 0,
+        ready_ns: ?u64 = null,
     };
 
+    // Visibility changes when the read tracker publishes the applied position.
+    // Subscribe and publish under one lock, including a recovered cursor that
+    // advances without a new write outcome. Each mounted group borrows at
+    // most one signal, allocated only while readers are actually parked.
+    pub const max_progress_waiters: usize = 256;
+
+    const ProgressSignal = struct {
+        io: std.Io,
+        observers: usize = 0,
+        epoch: std.atomic.Value(u32) = .init(0),
+
+        fn wake(self: *@This()) void {
+            _ = self.epoch.fetchAdd(1, .release);
+            std.Io.futexWake(self.io, u32, &self.epoch.raw, std.math.maxInt(u32));
+        }
+    };
+
+    pub const ProgressWatch = struct {
+        tracker: *AppliedReadTracker,
+        group: u64,
+        signal: *ProgressSignal,
+        observed: u32,
+        position: u64,
+
+        pub fn arm(tracker: *AppliedReadTracker, io: std.Io, group: u64, expected: ?u64) ?ProgressWatch {
+            if (!tracker.mutex.tryLock()) return null;
+            defer tracker.mutex.unlock();
+            if (!tracker.accepting or tracker.progress_waiters >= max_progress_waiters) return null;
+            const slot = tracker.applied_indexes.getPtr(group) orelse return null;
+            const position = slot.progress.completed;
+            if (position == 0 or (expected != null and expected.? != position)) return null;
+            const signal = slot.signal orelse blk: {
+                const created = tracker.allocator.create(ProgressSignal) catch return null;
+                created.* = .{ .io = io };
+                slot.signal = created;
+                break :blk created;
+            };
+            tracker.progress_waiters += 1;
+            signal.observers += 1;
+            return .{
+                .tracker = tracker,
+                .group = group,
+                .signal = signal,
+                .observed = signal.epoch.load(.acquire),
+                .position = position,
+            };
+        }
+
+        pub fn notified(self: ProgressWatch) bool {
+            return self.signal.epoch.load(.acquire) != self.observed;
+        }
+
+        // The watch pins its signal across retirement. A replacement cannot
+        // reuse that address until every reader of the old mount has left.
+        pub fn release(self: ProgressWatch) ReadSafetyBarrier.ProgressWake {
+            const tracker = self.tracker;
+            lock(&tracker.mutex);
+            defer tracker.mutex.unlock();
+            tracker.progress_waiters -= 1;
+            self.signal.observers -= 1;
+            const last = self.signal.observers == 0;
+            defer if (last) tracker.allocator.destroy(self.signal);
+            const slot = tracker.applied_indexes.getPtr(self.group) orelse return .replaced;
+            if (slot.signal != self.signal) return .replaced;
+            if (last) slot.signal = null;
+            if (slot.progress.completed <= self.position) return .unchanged;
+            return .{ .applied = slot.progress.completed };
+        }
+
+        pub fn deinit(self: ProgressWatch) void {
+            _ = self.release();
+        }
+
+        pub fn now(io: std.Io) u64 {
+            return @intCast(@max(0, std.Io.Clock.now(.awake, io).nanoseconds));
+        }
+
+        pub fn wait(self: ProgressWatch, end: u64) !bool {
+            while (!self.notified()) {
+                const remaining = end -| now(self.signal.io);
+                if (remaining == 0) return false;
+                try std.Io.futexWaitTimeout(self.signal.io, u32, &self.signal.epoch.raw, self.observed, .{
+                    .duration = .{ .clock = .awake, .raw = .fromNanoseconds(@intCast(remaining)) },
+                });
+            }
+            return true;
+        }
+    };
+
+    const Applied = struct {
+        signal: ?*ProgressSignal = null,
+        progress: ReadSafetyBarrier.Progress = .{},
+        leader: ?*raft_engine.core.raft.Raft.LeadershipObservation = null,
+        mount: u64 = 0,
+        // A published reader can lag the leader's first entry. Recovery
+        // must have observed application through an entry in this term.
+        current_term_applied: bool = false,
+
+        fn resetObservers(self: *@This()) void {
+            if (self.signal) |signal| signal.wake();
+            self.signal = null;
+        }
+
+        fn detach(self: *@This()) void {
+            if (self.leader) |leader| leader.release();
+            self.leader = null;
+            self.current_term_applied = false;
+        }
+    };
+
+    pub const ReadCounts = struct {
+        registrations: u64 = 0,
+        joins: u64 = 0,
+        submissions: u64 = 0,
+        retries: u64 = 0,
+        runtime_waits: u64 = 0,
+        runtime_wait_ns: u64 = 0,
+        coalesced_waits: u64 = 0,
+        completed: u64 = 0,
+        submit_to_ready_ns: u64 = 0,
+        observed: u64 = 0,
+        ready_to_observe_ns: u64 = 0,
+    };
+
+    progress_waiters: usize = 0,
+    counts: ReadCounts = .{},
     allocator: std.mem.Allocator,
     incarnation: u128,
     mutex: std.atomic.Mutex = .unlocked,
     accepting: bool = true,
     next_request_id: u64 = 1,
-    applied_indexes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    applied_indexes: std.AutoHashMapUnmanaged(u64, Applied) = .empty,
     waiters: std.AutoHashMapUnmanaged(Token, Waiter) = .empty,
 
     /// The owner supplies a fresh identity on every restart. VOPR obtains it
@@ -55,52 +188,121 @@ pub const AppliedReadTracker = struct {
     }
 
     pub fn deinit(self: *AppliedReadTracker) void {
+        self.detachLeaders();
         self.applied_indexes.deinit(self.allocator);
         self.waiters.deinit(self.allocator);
         self.* = undefined;
     }
 
-    pub fn register(
-        self: *AppliedReadTracker,
-        group_id: u64,
-        context_buffer: []u8,
-    ) !Registration {
-        lock(&self.mutex);
-        if (!self.accepting) {
-            self.mutex.unlock();
-            return error.Canceled;
-        }
-        if (self.next_request_id == 0) {
-            self.mutex.unlock();
-            return error.AppliedReadIdentityExhausted;
-        }
-        const request_id = self.next_request_id;
-        self.next_request_id +%= 1;
-        const token = Token{ .group_id = group_id, .request_id = request_id };
-        const result = self.waiters.getOrPut(self.allocator, token) catch |err| {
-            self.mutex.unlock();
-            return err;
-        };
-        if (result.found_existing) {
-            self.mutex.unlock();
-            return error.DuplicateAppliedReadToken;
-        }
-        result.value_ptr.* = .{};
-        self.mutex.unlock();
-        errdefer self.cancel(token);
+    pub fn register(self: *AppliedReadTracker, group_id: u64, buffer: []u8) !Registration {
+        return self.registerRead(group_id, buffer, false);
+    }
 
-        const request_ctx = std.fmt.bufPrint(
-            context_buffer,
-            context_prefix ++ "{x:0>32}:{x}",
-            .{ self.incarnation, request_id },
-        ) catch return error.ReadIndexContextTooLong;
-        return .{ .token = token, .request_ctx = request_ctx };
+    /// Metadata has a single group per tracker. A caller may join the newest
+    /// registration only until the first submission has been claimed. No
+    /// completed or in-flight quorum proof can admit a later caller.
+    pub fn registerPending(self: *AppliedReadTracker, group_id: u64, buffer: []u8) !Registration {
+        return self.registerRead(group_id, buffer, true);
+    }
+
+    fn registerRead(self: *AppliedReadTracker, group_id: u64, buffer: []u8, comptime shared: bool) !Registration {
+        const token = try self.reserve(group_id, shared);
+        errdefer self.cancel(token);
+        // Each submitter owns its own bytes. Canceling the first caller
+        // cannot invalidate the context of a surviving caller.
+        const ctx = std.fmt.bufPrint(buffer, context_prefix ++ "{x:0>32}:{x}", .{ self.incarnation, token.request_id }) catch
+            return error.ReadIndexContextTooLong;
+        return .{ .token = token, .request_ctx = ctx };
+    }
+
+    fn reserve(self: *AppliedReadTracker, group_id: u64, comptime shared: bool) !Token {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        if (!self.accepting) return error.Canceled;
+        if (shared) {
+            const prior: Token = .{ .group_id = group_id, .request_id = self.next_request_id -% 1 };
+            if (self.waiters.getPtr(prior)) |waiter| {
+                if (waiter.shared_refs != 0 and waiter.retry_ns == 0 and waiter.target_index == null) {
+                    waiter.shared_refs = try std.math.add(usize, waiter.shared_refs, 1);
+                    self.counts.registrations +|= 1;
+                    self.counts.joins +|= 1;
+                    return prior;
+                }
+            }
+        }
+        if (self.next_request_id == 0) return error.AppliedReadIdentityExhausted;
+        const token: Token = .{ .group_id = group_id, .request_id = self.next_request_id };
+        self.next_request_id +%= 1;
+        const result = try self.waiters.getOrPut(self.allocator, token);
+        if (result.found_existing) return error.DuplicateAppliedReadToken;
+        result.value_ptr.* = .{ .shared_refs = @intFromBool(shared) };
+        if (shared) self.counts.registrations +|= 1;
+        return token;
     }
 
     pub fn cancel(self: *AppliedReadTracker, token: Token) void {
         lock(&self.mutex);
         defer self.mutex.unlock();
+        const waiter = self.waiters.getPtr(token) orelse return;
+        if (waiter.shared_refs > 1) {
+            waiter.shared_refs -= 1;
+            return;
+        }
         _ = self.waiters.remove(token);
+    }
+
+    pub fn noteReadWait(self: *AppliedReadTracker, ns: u64, coalesced: bool) void {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        self.counts.runtime_waits +|= 1;
+        self.counts.runtime_wait_ns +|= ns;
+        if (coalesced) self.counts.coalesced_waits +|= 1;
+    }
+
+    pub fn readCounts(self: *AppliedReadTracker) ReadCounts {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        return self.counts;
+    }
+
+    pub const Pending = struct { index: ?u64, due: bool, submissions: u64 };
+
+    /// Non-consuming. Each waiter releases its reference on every exit.
+    pub fn pending(self: *AppliedReadTracker, token: Token, now_ns: u64) error{Canceled}!Pending {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        const waiter = self.waiters.getPtr(token) orelse return error.Canceled;
+        std.debug.assert(waiter.shared_refs != 0);
+        // A joined cohort has one submission clock and one first observer,
+        // regardless of retries, followers or cancellation of the submitter.
+        if (waiter.ready_ns) |ready| {
+            self.counts.observed +|= 1;
+            self.counts.ready_to_observe_ns +|= now_ns -| ready;
+            waiter.ready_ns = null;
+        }
+        return .{
+            .index = if (waiter.complete) waiter.target_index else null,
+            .due = waiter.target_index == null and now_ns >= waiter.next_attempt_ns,
+            .submissions = waiter.submissions,
+        };
+    }
+
+    /// Called with runtime ownership immediately before requestReadIndex.
+    /// Close registration before releasing this lock. The runtime may
+    /// deliver a ReadState synchronously. Never lock it from the tracker.
+    pub fn claimPending(self: *AppliedReadTracker, token: Token, now_ns: u64, initial_ns: u64, cap_ns: u64) error{Canceled}!bool {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        const waiter = self.waiters.getPtr(token) orelse return error.Canceled;
+        std.debug.assert(waiter.shared_refs != 0 and initial_ns > 0 and cap_ns >= initial_ns);
+        if (waiter.target_index != null or now_ns < waiter.next_attempt_ns) return false;
+        if (waiter.submissions == 0) waiter.first_submit_ns = now_ns;
+        if (waiter.retry_ns != 0) self.counts.retries +|= 1;
+        self.counts.submissions +|= 1;
+        waiter.submissions +|= 1;
+        waiter.retry_ns = if (waiter.retry_ns == 0) initial_ns else @min(waiter.retry_ns *| 2, cap_ns);
+        waiter.next_attempt_ns = now_ns +| waiter.retry_ns;
+        return true;
     }
 
     pub fn takeCompleted(self: *AppliedReadTracker, token: Token) bool {
@@ -117,7 +319,10 @@ pub const AppliedReadTracker = struct {
         lock(&self.mutex);
         defer self.mutex.unlock();
         self.accepting = accepting;
-        if (!accepting) self.waiters.clearRetainingCapacity();
+        if (!accepting) {
+            self.detachLeaders();
+            self.waiters.clearRetainingCapacity();
+        }
     }
 
     pub fn takeActiveCompletedIndex(self: *AppliedReadTracker, token: Token) error{Canceled}!?u64 {
@@ -138,26 +343,117 @@ pub const AppliedReadTracker = struct {
         return waiter.target_index == null;
     }
 
+    /// One slot per mounted group, shared with ReadIndex completion.
+    /// A missed scheduling hint must never reject a durable write.
+    pub fn noteDelivered(self: *AppliedReadTracker, group_id: u64, index: u64) void {
+        if (index == 0) return;
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        const entry = self.applied_indexes.getOrPut(self.allocator, group_id) catch return;
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        entry.value_ptr.progress.delivered = @max(index, entry.value_ptr.progress.delivered);
+    }
+
+    pub fn progress(self: *AppliedReadTracker, group_id: u64) ReadSafetyBarrier.Progress {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        return (self.applied_indexes.get(group_id) orelse Applied{}).progress;
+    }
+
+    fn detachLeaders(self: *AppliedReadTracker) void {
+        var it = self.applied_indexes.valueIterator();
+        while (it.next()) |entry| {
+            entry.resetObservers();
+            entry.detach();
+        }
+    }
+
+    /// Install under the driver mutex after checking the durable cursor.
+    /// Retire with this mount's existing apply slot, never with a query.
+    pub fn bindLeader(self: *AppliedReadTracker, group: u64, mount: u64, node: *raft_engine.core.raft.Raft, applied_term: ?u64) !void {
+        const leader = try node.observeLeadership(self.allocator);
+        errdefer leader.release();
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        if (!self.accepting) return error.Canceled;
+        const entry = self.applied_indexes.getPtr(group) orelse return error.ReadUnavailable;
+        if (entry.mount != 0 and entry.mount != mount) entry.resetObservers();
+        entry.detach();
+        entry.mount = mount;
+        entry.leader = leader;
+        entry.current_term_applied = applied_term != null and applied_term.? == leader.term;
+    }
+
+    /// Never touch driver-owned state here. Only noteApplied advances the
+    /// cursor. Check revocation after sampling it so an overlapping step-down
+    /// cannot pair a previous leader with a later completion.
+    pub fn publishedPrefix(self: *AppliedReadTracker, group: u64) ?ReadSafetyBarrier.FrozenProof {
+        return self.observedPrefix(group, false);
+    }
+
+    /// A recovery cursor may advance only within a certified leader term.
+    /// This is not a quorum read or an admission proof for a proposal.
+    pub fn recoveryPrefix(self: *AppliedReadTracker, group: u64) ?ReadSafetyBarrier.FrozenProof {
+        return self.observedPrefix(group, true);
+    }
+
+    fn observedPrefix(self: *AppliedReadTracker, group: u64, require_current_term: bool) ?ReadSafetyBarrier.FrozenProof {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        if (!self.accepting) return null;
+        const entry = self.applied_indexes.get(group) orelse return null;
+        if (require_current_term and !entry.current_term_applied) return null;
+        const leader = entry.leader orelse return null;
+        if (entry.progress.completed == 0 or !leader.current()) return null;
+        return .{ .incarnation = self.incarnation, .term = leader.term, .applied_index = entry.progress.completed, .local_mount = entry.mount };
+    }
+
     pub fn noteApplied(self: *AppliedReadTracker, group_id: u64, applied_index: u64) !void {
-        if (applied_index == 0) return;
+        _ = try self.noteAppliedAt(group_id, applied_index, null);
+    }
+
+    fn completeLocked(self: *AppliedReadTracker, waiter: *Waiter, now_ns: ?u64) bool {
+        if (waiter.complete) return false;
+        waiter.complete = true;
+        if (waiter.shared_refs == 0) return false;
+        if (now_ns) |ready| {
+            if (waiter.submissions != 0) {
+                waiter.ready_ns = ready;
+                self.counts.completed +|= 1;
+                self.counts.submit_to_ready_ns +|= ready -| waiter.first_submit_ns;
+            }
+        }
+        return true;
+    }
+
+    /// Return a wake hint only for a newly completed shared cohort. The
+    /// caller signals after dropping the tracker lock. Delivery still
+    /// requires polling the original registration, including its incarnation.
+    pub fn noteAppliedAt(self: *AppliedReadTracker, group_id: u64, applied_index: u64, now_ns: ?u64) !bool {
+        if (applied_index == 0) return false;
         lock(&self.mutex);
         defer self.mutex.unlock();
         const entry = try self.applied_indexes.getOrPut(self.allocator, group_id);
-        if (entry.found_existing and applied_index <= entry.value_ptr.*) return;
-        entry.value_ptr.* = applied_index;
-        const visible_index = entry.value_ptr.*;
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        if (applied_index <= entry.value_ptr.progress.completed) return false;
+        var wake = false;
+        entry.value_ptr.progress.completed = applied_index;
+        entry.value_ptr.progress.delivered = @max(applied_index, entry.value_ptr.progress.delivered);
+        if (entry.value_ptr.signal) |signal| signal.wake();
+        const visible_index = applied_index;
         var waiters = self.waiters.iterator();
         while (waiters.next()) |waiter| {
             if (waiter.key_ptr.group_id != group_id) continue;
             const target_index = waiter.value_ptr.target_index orelse continue;
-            if (visible_index >= target_index) waiter.value_ptr.complete = true;
+            if (visible_index >= target_index and self.completeLocked(waiter.value_ptr, now_ns)) wake = true;
         }
+        return wake;
     }
 
     pub fn appliedIndex(self: *AppliedReadTracker, group_id: u64) u64 {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        return self.applied_indexes.get(group_id) orelse 0;
+        return (self.applied_indexes.get(group_id) orelse Applied{}).progress.completed;
     }
 
     /// Consume the quorum proof independently of apply completion. Frozen
@@ -177,10 +473,20 @@ pub const AppliedReadTracker = struct {
         group_id: u64,
         read_states: []const raft_engine.core.ReadState,
     ) void {
-        if (read_states.len == 0) return;
+        _ = self.observeReadStatesAt(group_id, read_states, null);
+    }
+
+    pub fn observeReadStatesAt(
+        self: *AppliedReadTracker,
+        group_id: u64,
+        read_states: []const raft_engine.core.ReadState,
+        now_ns: ?u64,
+    ) bool {
+        if (read_states.len == 0) return false;
+        var wake = false;
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const applied_index = self.applied_indexes.get(group_id) orelse 0;
+        const applied_index = (self.applied_indexes.get(group_id) orelse Applied{}).progress.completed;
         for (read_states) |read_state| {
             if (!std.mem.startsWith(u8, read_state.request_ctx, context_prefix)) continue;
             const suffix = read_state.request_ctx[context_prefix.len..];
@@ -199,13 +505,18 @@ pub const AppliedReadTracker = struct {
             // or turn a completed waiter back into pending work.
             if (waiter.target_index != null) continue;
             waiter.target_index = read_state.index;
-            waiter.complete = applied_index >= read_state.index;
+            if (applied_index >= read_state.index and self.completeLocked(waiter, now_ns)) wake = true;
         }
+        return wake;
     }
 
     pub fn retireGroup(self: *AppliedReadTracker, group_id: u64) void {
         lock(&self.mutex);
         defer self.mutex.unlock();
+        if (self.applied_indexes.getPtr(group_id)) |entry| {
+            entry.resetObservers();
+            entry.detach();
+        }
         _ = self.applied_indexes.remove(group_id);
         var waiters = self.waiters.iterator();
         while (waiters.next()) |waiter| {

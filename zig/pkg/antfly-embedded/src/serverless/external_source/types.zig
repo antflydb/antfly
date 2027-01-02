@@ -17,6 +17,7 @@
 //! serverless manifests.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Format = enum(u8) {
@@ -144,7 +145,7 @@ pub const FieldMetric = struct {
     field_id: i32,
     value: []u8,
     pub fn normalize(metrics: []FieldMetric) !void {
-        std.mem.sort(FieldMetric, metrics, {}, struct {
+        stable_sort.sort(FieldMetric, metrics, {}, struct {
             fn less(_: void, left: FieldMetric, right: FieldMetric) bool {
                 return left.field_id < right.field_id;
             }
@@ -184,6 +185,14 @@ pub const FileEntry = struct {
     lower_bounds: []FieldMetric = &.{},
     upper_bounds: []FieldMetric = &.{},
     row_groups: []RowGroup,
+
+    pub fn sortById(files: []FileEntry) void {
+        stable_sort.sort(FileEntry, files, {}, lessById);
+    }
+
+    fn lessById(_: void, l: FileEntry, r: FileEntry) bool {
+        return std.mem.lessThan(u8, l.file_id, r.file_id);
+    }
 
     pub fn deinit(self: *FileEntry, alloc: Allocator) void {
         FieldMetric.freeAll(alloc, self.lower_bounds);
@@ -358,6 +367,20 @@ pub const Inventory = struct {
 
 pub fn freeInventory(alloc: Allocator, inventory: *Inventory) void {
     inventory.deinit(alloc);
+}
+
+test "external source inventory sorts equal file IDs stably" {
+    var ids = [_]u8{ 'b', 'a', 'a' };
+    var files: [3]FileEntry = undefined;
+    for (&files, 0..) |*file, i| file.* = .{
+        .file_id = ids[i..][0..1],
+        .object_uri = &.{},
+        .row_groups = &.{},
+        .byte_len = i,
+        .row_count = 0,
+    };
+    FileEntry.sortById(&files);
+    for (files, [_]u64{ 1, 2, 0 }) |file, expected| try std.testing.expectEqual(expected, file.byte_len);
 }
 
 test "external source inventory validates files and row groups" {

@@ -18,6 +18,7 @@
 //! All conversions use semantic names, never generated enum ordinals.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const wire = @import("antfly_schema_openapi");
 const native = @import("antfly_local_sources").storage_relational_index;
 const storage = @import("antfly_local_sources").storage_schema;
@@ -63,7 +64,7 @@ pub const IndexKey = struct {
     pub fn toWireArena(arena: std.mem.Allocator, value: native.RelationalIndexKey) !wire.RelationalIndexKey {
         return .{
             .column = if (value.column.len != 0) value.column else null,
-            .expression = if (value.expression_json) |json| try std.json.parseFromSliceLeaky(wire.RelationalScalarExpression, arena, json, .{}) else null,
+            .expression = if (value.expression_json) |json| try record_reader.parseFromSliceLeaky(wire.RelationalScalarExpression, arena, json, .{}) else null,
             .result_type = if (value.result_type) |kind| std.meta.stringToEnum(wire.RelationalExpressionType, @tagName(kind)) orelse return error.InvalidRelationalIndexDefinition else null,
             .collation = value.collation,
             .direction = IndexKeyDirection.toWire(value.direction),

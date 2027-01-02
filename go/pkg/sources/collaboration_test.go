@@ -54,6 +54,7 @@ func fixtureClient(t *testing.T, handler func(*http.Request) (int, any)) *http.C
 func TestWorkspaceGmailAttachmentsRevisionAndAccountScope(t *testing.T) {
 	account := "alice@example.com"
 	body := "retry budget"
+	history, missing := "12", ""
 	revoked := false
 	cycle := false
 	client := fixtureClient(t, func(r *http.Request) (int, any) {
@@ -72,14 +73,20 @@ func TestWorkspaceGmailAttachmentsRevisionAndAccountScope(t *testing.T) {
 			}
 			return 200, map[string]any{"messages": []any{map[string]any{"id": "mail1"}}, "nextPageToken": next}
 		case "/gmail/messages/mail1":
+			if missing == "message" {
+				return 404, nil
+			}
 			if revoked {
 				return 403, nil
 			}
-			return 200, map[string]any{"id": "mail1", "threadId": "thread1", "historyId": "12", "labelIds": []string{"INBOX"}, "payload": map[string]any{"mimeType": "multipart/mixed", "headers": []any{map[string]any{"name": "Subject", "value": "Budget"}, map[string]any{"name": "Message-ID", "value": "<mail@example.com>"}}, "parts": []any{
+			return 200, map[string]any{"id": "mail1", "threadId": "thread1", "historyId": history, "labelIds": []string{"INBOX"}, "payload": map[string]any{"mimeType": "multipart/mixed", "headers": []any{map[string]any{"name": "Subject", "value": "Budget"}, map[string]any{"name": "Message-ID", "value": "<mail@example.com>"}}, "parts": []any{
 				map[string]any{"partId": "0", "mimeType": "text/html", "body": map[string]any{"data": base64.RawURLEncoding.EncodeToString([]byte(`<p>` + body + `</p><a href="https://docs.google.com/document/d/drive1/edit">Design</a>`))}},
 				map[string]any{"partId": "1", "filename": "notes.txt", "mimeType": "text/plain", "body": map[string]any{"attachmentId": "att1", "size": 16}},
 			}}}
 		case "/gmail/messages/mail1/attachments/att1":
+			if missing == "attachment" {
+				return 404, nil
+			}
 			return 200, map[string]any{"data": base64.RawURLEncoding.EncodeToString([]byte("attachment retry")), "size": 16}
 		default:
 			t.Errorf("unexpected request %s", r.URL)
@@ -109,9 +116,31 @@ func TestWorkspaceGmailAttachmentsRevisionAndAccountScope(t *testing.T) {
 	data, err = c.Read(t.Context(), r, message)
 	require.NoError(t, err)
 	require.Contains(t, string(data), "retry budget")
+	require.NoError(t, c.AuthorizeInventory(t.Context(), r, inv))
+	mismatched := message
+	mismatched.ID = attachment.ID
+	err = c.AuthorizeInventory(t.Context(), r, Inventory{Objects: []Item{mismatched}})
+	require.ErrorIs(t, err, ErrInvalidInput)
+	require.NotErrorIs(t, err, ErrSourceSelectionChanged)
+
 	body = "changed"
 	_, err = c.Read(t.Context(), r, message)
 	require.ErrorAs(t, err, new(*RevisionChangedError))
+	require.NotErrorAs(t, err, new(*ParentChangeError))
+	history = "13"
+	_, err = c.Read(t.Context(), r, message)
+	require.ErrorAs(t, err, new(*RevisionChangedError))
+	require.ErrorAs(t, err, new(*ParentChangeError))
+	missing = "message"
+	_, err = c.Read(t.Context(), r, attachment)
+	require.ErrorAs(t, err, new(*ProviderHTTPError))
+	require.ErrorAs(t, err, new(*ParentChangeError))
+	require.NotErrorIs(t, err, ErrSourceSelectionChanged)
+	missing = "attachment"
+	_, err = c.Read(t.Context(), r, attachment)
+	require.ErrorAs(t, err, new(*ProviderHTTPError))
+	require.NotErrorAs(t, err, new(*ParentChangeError))
+	missing = ""
 	account = "bob@example.com"
 	require.Error(t, c.CheckAccess(t.Context(), r, message))
 	account = "alice@example.com"

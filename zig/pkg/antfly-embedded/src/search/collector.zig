@@ -20,6 +20,7 @@
 //!   - FilterCollector: collects all matching doc IDs (no scoring)
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 
 pub const ScoredHit = struct {
@@ -76,7 +77,7 @@ pub const TopKCollector = struct {
     /// Return results sorted by score descending. Caller owns the slice.
     pub fn results(self: *TopKCollector) ![]ScoredHit {
         const owned = try self.alloc.dupe(ScoredHit, self.heap.items);
-        std.mem.sort(ScoredHit, owned, {}, struct {
+        stable_sort.sort(ScoredHit, owned, {}, struct {
             fn cmp(_: void, a: ScoredHit, b: ScoredHit) bool {
                 return a.score > b.score;
             }

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const metadata_openapi = @import("antfly_metadata_openapi");
 const metadata_server_openapi = @import("antfly_metadata_server_openapi");
 const query_contract = @import("antfly_local_sources").api_query_contract;
@@ -502,7 +503,7 @@ pub fn parseInternalScanKeysRequest(alloc: std.mem.Allocator, body: []const u8) 
 }
 
 pub fn parseRelationalRowQueryRequest(alloc: std.mem.Allocator, body: []const u8) !OwnedScanKeysRequest {
-    var parsed = std.json.parseFromSlice(metadata_openapi.types.RelationalRowQueryRequest, alloc, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(metadata_openapi.types.RelationalRowQueryRequest, alloc, body, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidQueryRequest,
     };

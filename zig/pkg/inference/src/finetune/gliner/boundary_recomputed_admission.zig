@@ -95,7 +95,7 @@ pub fn headAdmission(a: A, base: *const seeded.Session, stages: ?*const staged.S
             // Native interpreter outputs can share a handle for repeated graph
             // IDs. Normalize ownership without charging every large gradient
             // twice; independent resident snapshots only need cheap leases.
-            if (base.options.execution == .native) {
+            if (!base.options.execution.isResident()) {
                 result.duplicate_gradient_copy_bytes = try add(result.duplicate_gradient_copy_bytes, n);
                 result.duplicate_gradient_host_staging_bytes = @max(result.duplicate_gradient_host_staging_bytes, n);
             }
@@ -105,7 +105,7 @@ pub fn headAdmission(a: A, base: *const seeded.Session, stages: ?*const staged.S
     result.enclosing.head_gradient_bytes = result.gradient_output_bytes;
     result.pending_merge_backend_bytes = result.largest_gradient_bytes;
     var local: usize = 0;
-    if (base.options.execution != .native) {
+    if (base.options.execution.isResident()) {
         const compiled = if (base.resident) |*value| value else return error.InvalidRecomputeAdmission;
         const expected_forwards = if (stages) |value| value.stages.len else 1;
         if (compiled.forward.len != expected_forwards or compiled.admission.retained_capture_bytes != result.retained_tape_bytes or
@@ -183,7 +183,7 @@ fn fixture(a: A, execution: seeded.Execution) !void {
     try std.testing.expectEqual(@as(usize, 48), admission.enclosing.head_gradient_bytes);
     try std.testing.expect(admission.enclosing.head_local_bytes > 24);
     try std.testing.expectEqual(admission.finite_control_readback_upper_bound_bytes + admission.instruction_control_readback_upper_bound_bytes, admission.control_readback_upper_bound_bytes);
-    if (execution != .native) try std.testing.expect(admission.finite_control_readback_upper_bound_bytes > 0) else try std.testing.expectEqual(@as(usize, 0), admission.control_readback_upper_bound_bytes);
+    if (execution.isResident()) try std.testing.expect(admission.finite_control_readback_upper_bound_bytes > 0) else try std.testing.expectEqual(@as(usize, 0), admission.control_readback_upper_bound_bytes);
 }
 
 test "boundary recomputed head admission accounts staged programs bindings gradients and pending sums" {

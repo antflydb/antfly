@@ -125,12 +125,13 @@ func TestSourceNativeMultimodalIntegration(t *testing.T) {
 			item.Size = int64(len(test.data))
 			item.Metadata = map[string]any{"mime_type": test.mime}
 			fixture.data = map[string][]byte{item.ID: test.data}
-			origin := httptest.NewServer(http.NotFoundHandler())
+			mux := http.NewServeMux()
+			origin := httptest.NewServer(mux)
 			defer origin.Close()
 			service, err := NewService(ServiceOptions{Profile: runner.Profile, StateDir: t.TempDir(), PublicURL: origin.URL, AdminToken: serviceTestToken, MediaKey: serviceTestKey, Factory: runner.Factory})
 			require.NoError(t, err)
-			defer service.Close()
-			origin.Config.Handler = service
+			defer func() { require.NoError(t, service.Close()) }()
+			mux.Handle("/", service)
 			publisher := &Publisher{Endpoint: endpoint, Client: &http.Client{Transport: smokeDiagnosticTransport{t}}}
 			producer, _ := json.Marshal(map[string]any{"type": "document_extraction", "config": test.config})
 			enrichments := []any{map[string]any{"name": "native_units", "kind": "asset", "template": "{{content.resource.uri}}", "content_type": "application/json", "producer": json.RawMessage(producer)}}
@@ -144,15 +145,12 @@ func TestSourceNativeMultimodalIntegration(t *testing.T) {
 			_, err = publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": 1, "indexes": map[string]any{"unit_text": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": artifact, "field": "text"}}, "enrichments": enrichments}}})
 
 			require.NoError(t, err)
-			defer func() {
+			// The service must join any pending sync before table teardown.
+			t.Cleanup(func() {
 				_, _ = publisher.call(context.Background(), "DELETE", tablePath(table), nil)
 				_, _ = publisher.call(context.Background(), "DELETE", tablePath(runner.Profile.CatalogTable), nil)
-			}()
-			response := serviceCall(service, "POST", "/v1/sync", map[string]any{})
-			require.Equal(t, 202, response.Code, response.Body.String())
-			var job SyncJob
-			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &job))
-			require.Equal(t, "completed", waitServiceJob(t, service, job.ID).State)
+			})
+			runNativeServiceJob(t, service, map[string]any{})
 			key, err := RecordKey(source.ID, item.ID)
 			require.NoError(t, err)
 			var manifest []byte

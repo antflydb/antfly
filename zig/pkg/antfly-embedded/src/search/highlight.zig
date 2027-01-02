@@ -20,6 +20,7 @@
 //! with byte-offset highlight spans for rendering (bold, underline, etc.).
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const analysis_mod = @import("analysis.zig");
 const wildcard_mod = @import("wildcard.zig");
@@ -102,7 +103,7 @@ pub const Program = struct {
             },
             else => try self.patterns.append(a, m),
         };
-        std.mem.sort(usize, self.lengths.items, {}, std.sort.asc(usize));
+        stable_sort.sort(usize, self.lengths.items, {}, std.sort.asc(usize));
         return self;
     }
     pub fn deinit(self: *Program, a: Allocator) void {
@@ -492,14 +493,14 @@ fn siftWindows(windows: []ScoredWindow, count: usize, first: usize, poller: *Pol
 fn controlledSort(comptime T: type, a: Allocator, values: []T, poller: *Poller, comptime less: fn (void, T, T) bool) !void {
     try poller.control.check();
     if (poller.control.ptr == null) {
-        std.mem.sort(T, values, {}, less);
+        stable_sort.sort(T, values, {}, less);
         return;
     }
     const block = 256;
     var begin: usize = 0;
     while (begin < values.len) : (begin += block) {
         try poller.control.check();
-        std.mem.sort(T, values[begin..@min(begin + block, values.len)], {}, less);
+        stable_sort.sort(T, values[begin..@min(begin + block, values.len)], {}, less);
     }
     if (values.len <= block) return;
     const scratch = try a.alloc(T, values.len);
@@ -1487,7 +1488,7 @@ fn referenceHighlightMatchers(
         try windows.append(alloc, .{ .start = win_start, .end = win_end, .score = match_count });
     }
 
-    std.mem.sort(ScoredWindow, windows.items, {}, struct {
+    stable_sort.sort(ScoredWindow, windows.items, {}, struct {
         fn cmp(_: void, a: ScoredWindow, b: ScoredWindow) bool {
             if (a.score != b.score) return a.score > b.score;
             if (a.start != b.start) return a.start < b.start;
@@ -1509,7 +1510,7 @@ fn referenceHighlightMatchers(
         if (!overlaps) try selected.append(alloc, w);
     }
 
-    std.mem.sort(ScoredWindow, selected.items, {}, struct {
+    stable_sort.sort(ScoredWindow, selected.items, {}, struct {
         fn cmp(_: void, a: ScoredWindow, b: ScoredWindow) bool {
             return a.start < b.start;
         }

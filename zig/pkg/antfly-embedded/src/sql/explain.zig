@@ -32,6 +32,7 @@ const cost = @import("cost_model.zig");
 const Plan = struct {
     source_ordinal: ?usize = null,
     estimates: ?cost.Estimate = null,
+    managed_read: ?cost.Protection = null,
     node_type: []const u8,
     relation: ?[]const u8 = null,
     join_kind: ?[]const u8 = null,
@@ -161,6 +162,7 @@ fn relationPlan(alloc: Allocator, bound: *const relation.Bound, node: *const rel
             const source = bound.scans[scan.index];
             break :blk .{
                 .source_ordinal = scan.index,
+                .managed_read = if (source.table.managed_relational != null) @import("relation_runtime.zig").scanProtection(node, bound.scans) else null,
                 .node_type = if (source.table.external_base_source != null) "Lake Scan" else if (source.request.index_equality != null) "Index Scan" else if (source.table.index_definitions.len != 0) "Native Table Access" else "Table Scan",
                 .index_selection = if (source.table.external_base_source == null and source.request.index_equality == null and source.table.index_definitions.len != 0) "snapshot-local" else null,
                 .declared_indexes = if (source.request.index_equality == null) try declaredIndexes(alloc, source.table) else null,
@@ -170,7 +172,7 @@ fn relationPlan(alloc: Allocator, bound: *const relation.Bound, node: *const rel
                 .index = if (source.request.index_equality) |index| index.name else null,
                 .table_id = if (verbose) source.table.id else null,
                 .schema_version = if (verbose) source.table.schema_version else null,
-                .fields = if (verbose) source.request.fields else null,
+                .fields = if (verbose and source.table.managed_relational == null) source.request.fields else null,
             };
         },
         .join => |join| blk: {
@@ -213,6 +215,7 @@ fn statementPlan(alloc: Allocator, statement: ast.Statement, bound: describe.Bou
     else if (if (statement == .insert) null else bound.table) |table|
         try alloc.dupe(Plan, &.{.{
             .source_ordinal = 0,
+            .managed_read = if (table.managed_relational != null) cost.Protection.fromTable(table) else null,
             .node_type = if (table.external_base_source != null) "Lake Scan" else "Native Table Access",
             .index_selection = if (table.external_base_source == null and table.index_definitions.len != 0) "snapshot-local" else null,
             .declared_indexes = try declaredIndexes(alloc, table),
@@ -279,6 +282,7 @@ fn appendText(alloc: Allocator, out: *std.ArrayList(u8), plan: Plan, depth: usiz
         }
         try out.append(alloc, ']');
     }
+    if (plan.managed_read) |read| try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, " [managed read, private cells per row={d}, frame bytes per row={d}]", .{ read.private_cells, read.framing() }));
     if (plan.schema_version) |version| try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, " [schema {d}]", .{version}));
     if (plan.source_format) |format| try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, " [format {s}]", .{format}));
     if (plan.snapshot_mode) |mode| try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, " [snapshot {s}]", .{mode}));
@@ -356,6 +360,13 @@ pub fn renderMeasuredWithContext(alloc: Allocator, explanation: ast.Explain, bou
         try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "Execution: {d} result rows\n", .{measured.result_rows}));
         for (measured.nodes.items) |node| {
             try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "  {s}: rows={d} calls={d}", .{ node.node_type, node.rows, node.calls }));
+            if (node.managed_access) |access| {
+                try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, " managed_access={s} public_conditions={d} public_columns_per_row={d} private_cells_per_row={d} row_upper_bound={?d} candidate_limit_per_shard={d}", .{ @tagName(access.path), access.public_conditions, access.public_columns_per_row, access.private_cells_per_row, node.row_upper_bound, access.candidate_limit_per_shard }));
+            }
+            if (node.managed_work) |work| {
+                try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, " owner_pages={d} records_examined={d} primary_lookups={d} public_scores={d} projected_bytes={d} decrypted_cells={d}", .{ work.owner_pages, work.records_examined, work.primary_lookups, work.public_scores, work.projected_bytes, work.decrypted_cells }));
+            }
+            if (node.hash_build) |side| try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, " hash_build={s} hash_budget_bytes={?d}", .{ @tagName(side), node.hash_budget_bytes }));
             if (explanation.timingEnabled()) try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, " elapsed_ns={?d}", .{node.elapsed_ns}));
             try out.appendSlice(alloc, "\n");
         }
@@ -391,4 +402,32 @@ test "SQL EXPLAIN distinguishes declared indexes from snapshot-local physical ch
     const json = try renderMeasured(a, .{ .statement = &statement, .format = .json, .costs = false }, bound, null, undefined, &.{});
     try std.testing.expect(std.mem.indexOf(u8, json, "\"index_selection\":\"snapshot-local\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"declared_indexes\":[\"email_key\"]") != null);
+}
+
+test "SQL managed hash join explains structural cost without private field names or policy material" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const statement: ast.Statement = .{ .select = .{} };
+    const bound: describe.BoundStatement = .{
+        .table = .{
+            .id = 3,
+            .physical_name = "people",
+            .schema_version = 2,
+            .columns = &.{},
+            .managed_relational = .{ .policy_id = @splat(7), .generation = 4, .catalog_epoch = 10 },
+            .managed_frame_bytes = 48,
+            .managed_private_projections = &.{"private_name"},
+        },
+        .action = .read,
+        .columns = &.{},
+        .parameter_types = &.{},
+        .json_literals = .empty,
+    };
+    const json = try renderMeasured(a, .{ .statement = &statement, .format = .json, .costs = false, .verbose = true }, bound, null, undefined, &.{});
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"private_cells\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "private_name") == null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "policy_id") == null);
+    const text = try renderMeasured(a, .{ .statement = &statement, .costs = false }, bound, null, undefined, &.{});
+    try std.testing.expect(std.mem.indexOf(u8, text, "private cells per row=1, frame bytes per row=48") != null);
 }

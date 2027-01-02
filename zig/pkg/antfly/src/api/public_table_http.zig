@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const builtin = @import("builtin");
 const metadata_openapi = @import("antfly_metadata_openapi");
@@ -84,6 +85,7 @@ pub const TableApi = struct {
         RelationalIndexKeyTooLarge,
         InvalidBatchRequest,
         IdentifiedBatchUnsupported,
+        IdentifiedReceiptAbsent,
         IdentifiedGraphIndexRemoved,
         RequestConflict,
         RequestExpired,
@@ -245,6 +247,7 @@ pub const TableApi = struct {
         BackupOutcomeAmbiguous,
         BackupDecoderUnavailable,
         MethodNotAllowed,
+        BackupSealWalBudgetExceeded,
         BackupManifestTooLarge,
         UnsupportedBackupFormat,
         UnsupportedBackupMigrationState,
@@ -921,6 +924,16 @@ pub const QueryTemporarilyUnavailableReason = enum {
     reranker_temporarily_unavailable,
 };
 
+test "execution separates queue pressure from all public retry reasons" {
+    const alloc = std.testing.allocator;
+    inline for (@typeInfo(QueryTemporarilyUnavailableReason).@"enum".field_names) |name| {
+        var response = try queryTemporarilyUnavailableOwnedResponse(alloc, @field(QueryTemporarilyUnavailableReason, name));
+        defer response.deinit(alloc);
+        try std.testing.expectEqual(503, response.status);
+        try std.testing.expectEqualStrings(name, query_contract.operation_trace.availabilityCause(QueryTemporarilyUnavailableReason, response.status, response.body));
+    }
+}
+
 pub fn queryTemporarilyUnavailableOwnedResponse(
     alloc: std.mem.Allocator,
     reason: QueryTemporarilyUnavailableReason,
@@ -1131,6 +1144,7 @@ pub const schema_authority_unavailable_message = "The metadata service is tempor
 /// Only for reads known to precede *every* mutation attempt. This code
 /// authorizes replay, including by callers without an idempotency key.
 pub fn precommitReadUnavailable(alloc: std.mem.Allocator, comptime read: enum { routing, integrity }) !OwnedResponse {
+    if (db_mod.types.write_stall_trace.enabled()) std.log.info("antfly_stall_batch phase=precommit_read_unavailable stage={s} at_ns={d}", .{ @tagName(read), @import("antfly_platform").time.monotonicNs() });
     const message = switch (read) {
         .routing => "Table routing is unavailable. No mutation was admitted.",
         .integrity => "a required integrity read is unavailable; no mutation was admitted",
@@ -1747,7 +1761,7 @@ fn selectorRefUnsupported(selector: std.json.Value) bool {
 }
 
 fn graphMatchOperationCountFromBody(alloc: std.mem.Allocator, body: []const u8) usize {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return graph_query_mod.max_match_queries_per_request + 1;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, body, .{}) catch return graph_query_mod.max_match_queries_per_request + 1;
     defer parsed.deinit();
     if (parsed.value != .object) return graph_query_mod.max_match_queries_per_request + 1;
     if (parsed.value.object.get("graph_queries")) |queries| {
@@ -1796,7 +1810,7 @@ pub fn handleTableBatch(
 }
 
 pub fn handleRelationalRowsMutation(alloc: std.mem.Allocator, table_name: []const u8, body: []const u8, api: TableApi) !OwnedResponse {
-    var parsed = std.json.parseFromSlice(@import("antfly_metadata_openapi").types.RelationalRowMutationRequest, alloc, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(@import("antfly_metadata_openapi").types.RelationalRowMutationRequest, alloc, body, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"invalid relational mutation request\"}"), .json = true },
     };
@@ -1824,7 +1838,7 @@ pub fn handleTypedRelationalRowsMutation(alloc: std.mem.Allocator, table_name: [
 }
 
 pub fn handleRelationalConstraintRetry(alloc: std.mem.Allocator, table_name: []const u8, body: []const u8, api: TableApi) !OwnedResponse {
-    var parsed = std.json.parseFromSlice(struct { schema_version: u32 }, alloc, body, .{}) catch
+    var parsed = record_reader.parseFromSlice(struct { schema_version: u32 }, alloc, body, .{}) catch
         return .{ .status = 400, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"schema_version is required\"}") };
     defer parsed.deinit();
     return executeRelationalLifecycle(alloc, table_name, parsed.value.schema_version, api);
@@ -1834,7 +1848,7 @@ pub fn handleRelationalConstraintRetirement(alloc: std.mem.Allocator, table_name
     // The generated public contract owns these fields. Preserve target_schema
     // as exact JSON here: generated optional/default normalization must not
     // turn an omitted property into a new property in subtract-only DDL.
-    var parsed = std.json.parseFromSlice(struct { schema_version: u32, target_schema: ?std.json.Value = null, drop: bool = false }, alloc, body, .{ .allocate = .alloc_always, .parse_numbers = false }) catch
+    var parsed = record_reader.parseFromSlice(struct { schema_version: u32, target_schema: ?std.json.Value = null, drop: bool = false }, alloc, body, .{ .allocate = .alloc_always, .parse_numbers = false }) catch
         return .{ .status = 400, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"invalid retirement request\"}") };
     defer parsed.deinit();
     if (parsed.value.drop == (parsed.value.target_schema != null)) return .{ .status = 400, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"provide target_schema or drop=true, and schema_version\"}") };
@@ -1937,12 +1951,15 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
     defer seed_collector.deinit();
     var execute_req = batch_req.req;
     execute_req.seed_report = seed_collector.sink();
+    var receipt: ?db_mod.types.StatementMinimum = null;
     var failure: operation.BatchFailure = .{};
     var caller = api;
     caller.request.batch_failure = &failure;
+    if (execute_req.sync_level == .propose) caller.request.batch_decision = &receipt;
     caller.executeTableBatch(alloc, table_name, execute_req) catch |err| switch (batchFailureForRequest(api.request, err)) {
         error.RelationalIndexKeyTooLarge => return .{ .status = 413, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"RelationalIndexKeyTooLarge\",\"message\":\"encoded relational index keys, including the document ID, must not exceed 1048576 bytes\"}") },
         error.Forbidden => return .{ .status = 403, .body = try alloc.dupe(u8, "write permission required for every table affected by this mutation") },
+        error.IdentifiedReceiptAbsent => return .{ .status = 503, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"mutation is not continuously replicated while HA is active\",\"code\":\"ha_mutation_not_replicated\",\"surface\":\"document_batch\"}") },
         error.IdentifiedBatchUnsupported => return .{ .status = 400, .body = try alloc.dupe(u8, "Idempotency-Key requires a single document shard with idempotent writes enabled and sync_level=write") },
         error.RequestConflict => return .{ .status = 409, .body = try alloc.dupe(u8, "Idempotency-Key was already used for a different batch") },
         error.RequestExpired => return .{ .status = 410, .body = try alloc.dupe(u8, "windowed Idempotency-Key expired") },
@@ -2056,10 +2073,12 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
             }, .{}),
             .json = true,
         },
-        error.CommittedPending => return .{
-            .status = 202,
-            .body = try batch_api.encodeBatchResponse(alloc, batch_req.resultWithStatus("committed_pending")),
-            .json = true,
+        error.CommittedPending => {
+            var pending = batch_req.resultWithStatus("committed_pending");
+            // Encoding a hint must never turn a known commit into a retry.
+            if (receipt) |floor| pending.revision_token = query_contract.encodeStatementRevision(alloc, table_name, floor) catch null;
+            defer if (pending.revision_token) |token| alloc.free(token);
+            return .{ .status = 202, .body = try batch_api.encodeBatchResponse(alloc, pending), .json = true };
         },
         error.CommittedRepairRequired => return .{
             .status = 202,
@@ -2100,9 +2119,12 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
         },
     };
 
+    var completed = batch_req.result();
+    if (receipt) |floor| completed.revision_token = query_contract.encodeStatementRevision(alloc, table_name, floor) catch null;
+    defer if (completed.revision_token) |token| alloc.free(token);
     return .{
         .status = 201,
-        .body = try seed_collector.spliceAlloc(alloc, try batch_api.encodeBatchResponse(alloc, batch_req.result())),
+        .body = try seed_collector.spliceAlloc(alloc, try batch_api.encodeBatchResponse(alloc, completed)),
         .json = true,
     };
 }
@@ -2424,7 +2446,7 @@ fn publicFilterQueryErrorResponse(
 }
 
 fn bodyHasInternalShardQueryFields(alloc: std.mem.Allocator, body: []const u8) !bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return error.InvalidQueryRequest;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, body, .{}) catch return error.InvalidQueryRequest;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
     return objectHasInternalShardQueryField(parsed.value.object);
@@ -2560,6 +2582,11 @@ pub fn handleTableBackupExpectedFence(
                 parsed_req.value.backup_id,
                 execution_receipt.artifactBackupId(),
             ),
+            .json = true,
+        },
+        error.BackupSealWalBudgetExceeded => return .{
+            .status = 409,
+            .body = try alloc.dupe(u8, backups_api.backup_wal_budget_body),
             .json = true,
         },
         error.BackupManifestTooLarge => return .{ .status = 400, .body = try alloc.dupe(u8, backups_api.manifest_too_large_message) },
@@ -2774,7 +2801,7 @@ pub fn handleTableCreateIndex(
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"not_found\",\"message\":\"not found\",\"retryable\":false}"), .json = true },
         error.ResolverMergeNamespaceChange => {
-            const parsed = try std.json.parseFromSlice(struct { resolvers: []const struct { name: []const u8 } = &.{} }, alloc, body, .{ .ignore_unknown_fields = true });
+            const parsed = try record_reader.parseFromSlice(struct { resolvers: []const struct { name: []const u8 } = &.{} }, alloc, body, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             return .{ .status = 409, .json = true, .body = try std.json.Stringify.valueAlloc(alloc, .{
                 .@"error" = "resolver_namespace_conflict",
@@ -2951,7 +2978,7 @@ pub fn handlePutArtifactEnrichment(
 /// effective tracking (and what made a snapshot one), so a ranking clause
 /// can never silently turn a live source into a snapshot.
 fn putEnrichmentResponseAlloc(alloc: std.mem.Allocator, body: []const u8) ![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return alloc.dupe(u8, "{}");
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, body, .{}) catch return alloc.dupe(u8, "{}");
     defer parsed.deinit();
     if (parsed.value != .object) return alloc.dupe(u8, "{}");
     const sources = parsed.value.object.get("context_sources") orelse return alloc.dupe(u8, "{}");
@@ -3027,7 +3054,7 @@ pub fn handleDocumentArtifactManifest(
     defer manifest.deinit(alloc);
 
     var resolution: ?std.json.Parsed(std.json.Value) = if (std.mem.eql(u8, manifest.content_type, "application/vnd.antfly.resolution+json"))
-        try std.json.parseFromSlice(std.json.Value, alloc, manifest.manifest_json, .{})
+        try ant_json.parseFromSlice(ant_json.Value, alloc, manifest.manifest_json, .{})
     else
         null;
     defer if (resolution) |*parsed| parsed.deinit();
@@ -3363,7 +3390,7 @@ pub fn handleReprocessDocumentArtifactRange(
         shard_cursors: []const ShardCursorResponse,
     };
 
-    var parsed = std.json.parseFromSlice(Request, alloc, if (body.len > 0) body else "{}", .{}) catch {
+    var parsed = record_reader.parseFromSlice(Request, alloc, if (body.len > 0) body else "{}", .{}) catch {
         return .{ .status = 400, .body = try alloc.dupe(u8, "invalid request") };
     };
     defer parsed.deinit();
@@ -4188,6 +4215,7 @@ test "public table batch handler returns actionable descriptor pressure" {
     try std.testing.expectEqual(@as(u16, 503), resp.status);
     try std.testing.expect(resp.json);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "storage_descriptor_pressure") != null);
+    try std.testing.expectEqualStrings("storage_descriptor_pressure", query_contract.operation_trace.availabilityCause(QueryTemporarilyUnavailableReason, resp.status, resp.body));
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "RLIMIT_NOFILE") != null);
     try std.testing.expectEqual(@as(?u32, 1), resp.retry_after_seconds);
 }
@@ -4317,6 +4345,27 @@ test "public table batch handler maps write unavailable errors" {
         try std.testing.expectEqualStrings(tc.body, resp.body);
         try std.testing.expectEqual(tc.json, resp.json);
         try std.testing.expectEqual(tc.retry_after_seconds, resp.retry_after_seconds);
+        if (resp.status == 503) {
+            const cause: []const u8 = switch (tc.err) {
+                error.GraphConstraintCapacity => "graph_constraint_capacity",
+                error.GraphConstraintNotReady => "graph_constraint_not_ready",
+                error.WriteUnavailable => "write_unavailable",
+                error.WritePrecommitReadUnavailable => "transaction_precommit_read_unavailable",
+                error.ConstraintActivationUnavailable => "constraint_activation_pending",
+                error.WriteDefinitelyAbortedUnavailable => "transaction_precommit_aborted",
+                else => return error.UnexpectedWriteAvailabilityFailure,
+            };
+            try std.testing.expectEqualStrings(cause, query_contract.operation_trace.availabilityCause(QueryTemporarilyUnavailableReason, resp.status, resp.body));
+        }
+    }
+    var routing = try precommitReadUnavailable(std.testing.allocator, .routing);
+    defer routing.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("transaction_precommit_read_unavailable", query_contract.operation_trace.availabilityCause(QueryTemporarilyUnavailableReason, routing.status, routing.body));
+    inline for (.{ "transaction_precommit_read_unavailable", "constraint_activation_pending", "storage_descriptor_pressure" }) |name| {
+        inline for (.{ "code", "error" }) |field| {
+            const private = "{\"" ++ field ++ "\":\"" ++ name ++ "_private\",\"message\":\"secret\"}";
+            try std.testing.expectEqualStrings("unclassified_unavailable", query_contract.operation_trace.availabilityCause(QueryTemporarilyUnavailableReason, 503, private));
+        }
     }
 
     // Rejecting today's attempt says nothing about an earlier submission
@@ -4354,7 +4403,8 @@ test "public table batch handler returns accepted for durable pending commits" {
             } };
         }
 
-        fn executeTableBatch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest, _: operation.RequestContext) TableApi.ExecuteBatchError!void {
+        fn executeTableBatch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest, ctx: operation.RequestContext) TableApi.ExecuteBatchError!void {
+            if (ctx.batch_decision) |receipt| receipt.* = .{ .table_id = 9, .lineage = @splat(4), .instant = 123 };
             return error.CommittedPending;
         }
     };
@@ -4366,6 +4416,12 @@ test "public table batch handler returns accepted for durable pending commits" {
     try std.testing.expectEqual(@as(u16, 202), resp.status);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"inserted\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"status\":\"committed_pending\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"revision_token\":\"rev3_") != null);
+    var sync = try handleTableBatch(std.testing.allocator, "docs",
+        \\{"inserts":{"doc-a":{"title":"alpha"}},"sync_level":"write"}
+    , Backend.iface());
+    defer sync.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.indexOf(u8, sync.body, "revision_token") == null);
 }
 
 test "public table batch handler identifies committed repair-required writes" {
@@ -4513,6 +4569,7 @@ test "public table batch handler exposes pending HA durability without claiming 
         "write committed locally; standby durability acknowledgment pending",
         resp.body,
     );
+    try std.testing.expectEqualStrings("standby_durability_pending", query_contract.operation_trace.availabilityCause(QueryTemporarilyUnavailableReason, resp.status, resp.body));
 }
 
 test "public table batch handler maps doc identity unavailable errors" {
@@ -6353,6 +6410,7 @@ test "public table backup handler exposes non-retryable fenced outcomes" {
 
     const cases = [_]struct { failure: TableApi.ExecuteBackupError, status: u16 = 409, expected: []const u8 }{
         .{ .failure = error.CatalogChanged, .expected = backups_api.catalog_changed_body },
+        .{ .failure = error.BackupSealWalBudgetExceeded, .expected = backups_api.backup_wal_budget_body },
         .{
             .failure = error.BackupOutcomeAmbiguous,
             .expected = "{\"code\":\"backup_outcome_ambiguous\",\"error\":\"backup outcome is ambiguous; inspect the backup id before retrying\",\"message\":\"backup outcome is ambiguous; inspect the backup id and artifact id before retrying\",\"retryable\":false,\"backup_id\":\"snap\",\"artifact_backup_id\":\"artifact-123\"}",

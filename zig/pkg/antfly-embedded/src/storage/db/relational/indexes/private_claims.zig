@@ -17,6 +17,8 @@
 //! apply exclusion and commit these primitives with their ordered durable
 //! effect/outbox. No API here authenticates metadata or acknowledges a cohort.
 const std = @import("std");
+const stable_sort = @import("../../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const jobs = @import("owner_job.zig");
 const catalog = @import("../integrity/catalog.zig");
 const integrity = @import("../integrity/contract.zig");
@@ -1100,7 +1102,7 @@ pub const Prepared = struct {
             try entries.append(owned, .{ .address = address, .value = value, .expected = expected, .sequence = if (position) |cut| positionNumber(cut) else 0, .position = position });
         }
         // Stable transport order, independent of request order/coalescing.
-        std.mem.sort(Entry, entries.items, {}, struct {
+        stable_sort.sort(Entry, entries.items, {}, struct {
             fn less(_: void, left: Entry, right: Entry) bool {
                 return std.mem.order(u8, &left.address.claimKey(), &right.address.claimKey()) == .lt;
             }
@@ -1275,7 +1277,7 @@ pub const InventoryValidation = struct {
         pub fn decode(alloc: Allocator, bytes: []const u8) !Record {
             if (bytes.len <= 40 or bytes.len > max_record_bytes or !std.mem.eql(u8, bytes[0..8], "AICV\x03\x00\x00\x00") or
                 !std.mem.eql(u8, bytes[bytes.len - 32 ..], &hash(bytes[8 .. bytes.len - 32]))) return error.InvalidPrivateIndexClaimInventory;
-            var parsed = try std.json.parseFromSlice(Record, alloc, bytes[8 .. bytes.len - 32], .{ .ignore_unknown_fields = false, .max_value_len = 128 });
+            var parsed = try record_reader.parseFromSlice(Record, alloc, bytes[8 .. bytes.len - 32], .{ .ignore_unknown_fields = false, .max_value_len = 128 });
             defer parsed.deinit();
             try parsed.value.validate();
             const canonical = try parsed.value.encode(alloc);

@@ -19,7 +19,6 @@
 //! caps are applied. Neural calibration, proposal admission and graph utility
 //! are separate contracts; no encoder is run by this module.
 const std = @import("std");
-const compute = @import("../ops/ops.zig");
 const model = @import("../models/gliner_boundary.zig");
 const head = @import("../architectures/gliner/boundary_head.zig");
 const tasks = @import("../architectures/gliner/boundary_tasks.zig");
@@ -32,13 +31,6 @@ const scoring = @import("gliner_boundary_scoring.zig");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const Allocator = std.mem.Allocator;
 
-pub const Input = struct {
-    prepared: *const processor.PreparedBatch,
-    compiled: *const schema_mod.CompiledSchema,
-    sample_index: usize,
-    core: head.Input,
-    scores: *const head.Result,
-};
 pub const ScoredInput = struct {
     prepared: *const processor.PreparedBatch,
     compiled: *const schema_mod.CompiledSchema,
@@ -358,26 +350,6 @@ fn findQuery(sample: processor.Sample, kind: processor.QueryKind, schema_index: 
 fn finite(values: []const f32, length: usize) !void {
     if (values.len != length) return error.InvalidJointRouting;
     for (values) |value| if (!std.math.isFinite(value)) return error.NonFiniteBoundaryScore;
-}
-
-/// Assemble one document's sparse score set from an already encoded batch.
-/// The source batch width is retained for relation distance normalization.
-pub fn buildNative(cb: *const compute.ComputeBackend, allocator: Allocator, config: *const model.Config, input: Input, options_: Options) !Candidates {
-    var options = options_;
-    options.control = options.control orelse input.core.control;
-    if (cb.kind() != .native and cb.kind() != .wasm) return error.UnsupportedGlinerBoundaryBackend;
-    try cb.checkExecutionControl();
-    if (options.control) |control| try control.check();
-    const core = input.core;
-    const h: usize = config.encoder.hidden_size;
-    if (input.sample_index >= input.prepared.samples.len or core.batch != input.prepared.samples.len or core.text_length != input.prepared.word_width or core.queries != input.prepared.query_width or
-        core.text_lengths.len != core.batch or core.query_mask.len != try mul(core.batch, core.queries) or
-        !std.mem.eql(bool, core.query_mask, input.prepared.query_marker_mask)) return error.InvalidJointRouting;
-    if (input.prepared.samples[input.sample_index].words.len != core.text_lengths[input.sample_index]) return error.InvalidJointRouting;
-    try finite(core.text_states, try mul(try mul(core.batch, core.text_length), h));
-    try finite(core.query_states, try mul(try mul(core.batch, core.queries), h));
-    var native = scoring.NativeContext{ .cb = cb, .config = config, .prepared = input.prepared, .core = .{ .text_states = core.text_states, .query_states = core.query_states, .classification_states = &.{}, .text_lengths = core.text_lengths }, .scores = input.scores };
-    return buildScored(allocator, config, .{ .prepared = input.prepared, .compiled = input.compiled, .sample_index = input.sample_index, .scores = scoring.CandidateScoreView.fromNative(input.scores) }, native.scorer(), options);
 }
 
 /// Candidate admission/calibration is shared across CPU and resident devices.

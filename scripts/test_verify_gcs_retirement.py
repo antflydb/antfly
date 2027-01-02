@@ -21,7 +21,8 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from recovery import gcp
 import verify_gcs_retirement as gcs
-import verify_key_retirement_evidence as evidence
+import verify_key_retirement_evidence as verifier
+from recovery import retirement as evidence
 
 OLD = "projects/backup/locations/global/keyRings/keys/cryptoKeys/old"
 NEXT = OLD.removesuffix("old") + "next"
@@ -952,12 +953,12 @@ def test_archive_key_only_inventory_is_not_provider_clearance(
         )
     plan["fleet_retiring_keys"] = ["prior"]
     plan["scopes"][0]["retiring_keys"] = []
-    assert evidence.main([str(publish())]) == 1
+    assert verifier.main([str(publish())]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["keys"][0]["key"] == "prior"
     assert result["scopes"][0]["audit_status"] == "inventory_verified"
     audit["status"] = "verified_clear"
-    assert evidence.main([str(publish())]) == 2
+    assert verifier.main([str(publish())]) == 2
 
 
 @pytest.mark.parametrize(

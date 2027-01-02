@@ -16,6 +16,7 @@
 //! One authenticated chunk result, projected to its immutable catalog consumers.
 //! Per-member acceptance is deliberately not document-wide coverage completion.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const publication = @import("artifact_publication.zig");
 const keys = @import("../internal_keys.zig");
 const manager = @import("catalog/index_manager.zig");
@@ -195,7 +196,7 @@ pub const Fence = struct {
                         completed = .empty;
                         const metadata = try @import("../../chunking/chunk.zig").modelMetadataAlloc(alloc, input.value orelse return error.EnrichmentSourceChanged) orelse return error.InvalidBatchRequest;
                         defer metadata.deinit(alloc);
-                        var results = try std.json.parseFromSlice([]@import("inference_chunker").outputs.Result, alloc, metadata.outputs_json orelse return error.InvalidBatchRequest, .{});
+                        var results = try record_reader.parseFromSlice([]@import("inference_chunker").outputs.Result, alloc, metadata.outputs_json orelse return error.InvalidBatchRequest, .{});
                         defer results.deinit();
                         for (results.value) |result| {
                             if (result.kind != .embedding or !std.mem.eql(u8, result.name, "embedding") or result.status != .complete) continue;
@@ -249,7 +250,7 @@ pub const Fence = struct {
             return;
         };
         const O = @import("inference_chunker").outputs;
-        var receipts = std.json.parseFromSlice([]O.Result, alloc, raw, .{}) catch |err| switch (err) {
+        var receipts = record_reader.parseFromSlice([]O.Result, alloc, raw, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidBatchRequest,
         };

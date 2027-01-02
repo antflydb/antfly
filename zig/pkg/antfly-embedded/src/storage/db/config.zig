@@ -124,6 +124,10 @@ pub const primary_lsm_options_default = lsm_backend_mod.Options{
     // after a sustained pause, with the maximum-age and resource limits below
     // retaining their existing safety bounds.
     .mutable_idle_flush_after_ns = primary_idle_flush_after_ns,
+    // Sealed epochs can only coalesce with another rotation. Give those
+    // rotations half the mutable batching interval before reclaiming the
+    // sealed memory. A new mutable can continue growing independently.
+    .immutable_idle_flush_cap_ns = primary_idle_flush_after_ns / 2,
     .mutable_idle_flush_min_bytes = 1024 * 1024,
     .mutable_idle_flush_max_age_ns = durable_lsm_idle_flush_max_age_ns,
     .bulk_ingest_flush_threshold_bytes_multiplier = 2,
@@ -721,6 +725,7 @@ test "index lsm profiles preserve current flush profiles" {
     try std.testing.expectEqual(@as(usize, 2), primary_opts.bulk_ingest_l0_delta_seal_ratio_denominator);
     try std.testing.expectEqual(@as(u64, 0), primary_opts.bulk_ingest_current_scan_clone_max_bytes);
     try std.testing.expectEqual(primary_idle_flush_after_ns, primary_opts.mutable_idle_flush_after_ns);
+    try std.testing.expectEqual(15 * std.time.ns_per_s, primary_opts.immutable_idle_flush_cap_ns);
     try std.testing.expectEqual(@as(u64, mib), primary_opts.mutable_idle_flush_min_bytes);
     try std.testing.expectEqual(@as(u64, 5 * 60 * std.time.ns_per_s), primary_opts.mutable_idle_flush_max_age_ns);
     try std.testing.expectEqual(@as(usize, 2), primary_opts.bulk_ingest_flush_threshold_bytes_multiplier);

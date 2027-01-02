@@ -16,6 +16,7 @@
 //! Compact recovery for callable mutations on the shared catalog outcome ring.
 //! The token binds a nonce/digest and target, never function text or authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const routines = @import("../../../system_catalog/routines.zig");
@@ -56,7 +57,7 @@ pub fn newReceipt(a: A, scratch: A, request: routines.OutcomeRequest, revision: 
     return withToken(a, request, token);
 }
 pub fn decodeOutcome(a: A, bytes: []const u8, request: routines.OutcomeRequest, revision: u64) ?routines.Outcome {
-    const result = (std.json.parseFromSliceLeaky(?routines.Outcome, a, bytes, .{}) catch return null) orelse return null;
+    const result = (record_reader.parseFromSliceLeaky(?routines.Outcome, a, bytes, .{}) catch return null) orelse return null;
     if (result == .success) {
         const value = result.success;
         value.validate() catch return null;
@@ -83,10 +84,10 @@ pub fn recoverIfCallable(server: *http.ApiHttpServer, identity: ?http.Authentica
     const size = base64.Decoder.calcSizeForSlice(encoded) catch return error.InvalidSqlRecoveryToken;
     const bytes = try scratch.alloc(u8, size);
     base64.Decoder.decode(bytes, encoded) catch return error.InvalidSqlRecoveryToken;
-    const header = std.json.parseFromSliceLeaky(struct { version: u8, kind: common.Receipt.Kind }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
+    const header = record_reader.parseFromSliceLeaky(struct { version: u8, kind: common.Receipt.Kind }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
     if (header.version == 1 and header.kind == .sequence) return null;
     if (header.version != 2 or (header.kind != .function and header.kind != .procedure and header.kind != .operator and header.kind != .aggregate)) return error.InvalidSqlRecoveryToken;
-    const token = std.json.parseFromSliceLeaky(Token, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidSqlRecoveryToken;
+    const token = record_reader.parseFromSliceLeaky(Token, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidSqlRecoveryToken;
     try token.request.validate();
     if (!std.mem.eql(u8, @tagName(token.kind), @tagName(token.request.kind))) return error.InvalidSqlRecoveryToken;
     try context.ensureActive();

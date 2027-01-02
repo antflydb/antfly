@@ -15,6 +15,7 @@
 
 //! Scoped name resolution and journaled ICU collation declarations.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const records = catalog.collations;
@@ -40,7 +41,7 @@ pub fn execute(root: *execution.Adapter, allocators: catalog.DdlAllocators, inpu
     var private = root.context;
     private.setting_admin = true;
     const bytes = try root.server.source.systemCatalog(a, private, .{ .sql_collation_snapshot = request });
-    const cut = try std.json.parseFromSliceLeaky(records.Snapshot, a, bytes, .{});
+    const cut = try record_reader.parseFromSliceLeaky(records.Snapshot, a, bytes, .{});
     try cut.validate(request);
 
     if (input.name.namespace != null and cut.scopes[0].namespace_id == null) return error.NamespaceNotFound;

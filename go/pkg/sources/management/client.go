@@ -60,7 +60,14 @@ func (c *Client) call(ctx context.Context, method, path, key string, input, outp
 		}
 		body = bytes.NewReader(raw)
 	}
-	r, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
+	requestCtx := ctx
+	var cancel context.CancelFunc
+	switch output.(type) {
+	case *RankedCatalog, *RankedResponse:
+		requestCtx, cancel = context.WithCancel(ctx)
+		defer cancel()
+	}
+	r, err := http.NewRequestWithContext(requestCtx, method, c.base+path, body)
 	if err != nil {
 		return err
 	}
@@ -85,6 +92,13 @@ func (c *Client) call(ctx context.Context, method, path, key string, input, outp
 		return transportFailure(ctx, err)
 	}
 	defer response.Body.Close()
+	if cancel != nil && response.StatusCode != http.StatusOK {
+		// A 2xx envelope other than 200 is not a complete catalog or search.
+		if response.StatusCode >= 200 && response.StatusCode < 300 {
+			return Failure(http.StatusBadGateway, "incomplete_response")
+		}
+		return rankedHTTPFailure(ctx, requestCtx, cancel, response)
+	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, MaxResponseBytes+1))
 	if err != nil {
 		return transportFailure(ctx, err)
@@ -99,6 +113,14 @@ func (c *Client) call(ctx context.Context, method, path, key string, input, outp
 			failure.Code = "request_failed"
 		}
 		return Failure(response.StatusCode, failure.Code)
+	}
+	// Ranked envelopes contain concrete types. Unmarshal validates the
+	// entire bounded body without copying it into a second decoder buffer.
+	switch dst := output.(type) {
+	case *RankedResponse:
+		return decodeRankedResponse(raw, input.(RankedRequest), dst)
+	case *RankedCatalog:
+		return decodeRankedCatalog(raw, dst)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
@@ -127,10 +149,16 @@ func (c *Client) Capabilities(ctx context.Context) (out Capabilities, err error)
 func (c *Client) RankedCatalog(ctx context.Context, limit int, cursor string) (out RankedCatalog, err error) {
 	q := url.Values{"limit": {fmt.Sprint(limit)}, "cursor": {cursor}}
 	err = c.call(ctx, "GET", "/search/catalog?"+q.Encode(), "", nil, &out)
+	if err != nil {
+		return RankedCatalog{}, err
+	}
 	return
 }
 func (c *Client) RankedSearch(ctx context.Context, input RankedRequest) (out RankedResponse, err error) {
 	err = c.call(ctx, "POST", "/search", "", input, &out)
+	if err != nil {
+		return RankedResponse{}, err
+	}
 	return
 }
 func (c *Client) ListSources(ctx context.Context, limit int, cursor string) (out SourcePage, err error) {

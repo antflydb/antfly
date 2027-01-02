@@ -18,6 +18,7 @@
 //! concurrent re-add cannot be deleted by a stale cleanup command. Appends do
 //! not trigger scans; only catalog activation or ownership changes do.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const identity = @import("group_source_identity.zig");
 const transfer = @import("group_source_transfer.zig");
 const reads = @import("group_source_reads.zig");
@@ -27,7 +28,7 @@ pub const Progress = struct { generation: u64, incarnation: u64 = 0, cursor: []c
 pub const Result = struct { changed_artifacts: []const []const u8, deleted_sources: []const []const u8 };
 pub fn load(a: A, txn: anytype, epoch: u64) !Progress {
     const raw = txn.get(progress_key) catch |err| if (err == error.NotFound) return .{ .generation = epoch } else return err;
-    const stored = try std.json.parseFromSliceLeaky(Progress, a, raw, .{});
+    const stored = try record_reader.parseFromSliceLeaky(Progress, a, raw, .{});
     return if (stored.generation == epoch) stored else .{ .generation = epoch, .incarnation = stored.incarnation };
 }
 fn active(plan: anytype, configuration: [32]u8) bool {

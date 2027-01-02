@@ -38,28 +38,59 @@ fn fixtureAuth(comptime azure: bool, endpoint: []const u8, ca: []const u8) !(if 
         .minimum = if (std.mem.eql(u8, minimum, "require_mlkem1024_mldsa87")) .hybrid_on_tls else .require_mlkem1024_mldsa87,
     };
     if (azure) {
-        const identity = try Azure.auth.Identity.clientSecretAlloc(alloc, "tenant", "client", "fixture", endpoint);
-        const source = try Azure.auth.TokenSource.createWithTls(alloc, identity, io, io, policy);
+        var identity = try Azure.auth.Identity.clientSecretAlloc(alloc, "tenant", "client", "fixture", endpoint);
+        const source = Azure.auth.TokenSource.createWithTls(alloc, identity, io, io, policy) catch |err| {
+            identity.deinit(alloc);
+            return err;
+        };
         errdefer source.destroy();
         try std.testing.expect(source.shared == null);
         return .{ .token_source = source };
     }
     const source = try alloc.create(google.CachedTokenSource);
     errdefer alloc.destroy(source);
-    source.* = try google.CachedTokenSource.initWithIo(alloc, .{
-        .issuer_tls = policy,
-        .credentials = .{ .authorized_user = .{
-            .client_id = try alloc.dupe(u8, "client"),
-            .client_secret = try alloc.dupe(u8, "fixture"),
-            .refresh_token = try alloc.dupe(u8, "refresh"),
-            .token_uri = try std.fmt.allocPrint(alloc, "{s}/token", .{endpoint}),
-        } },
-        .scope = try alloc.dupe(u8, google.default_scope),
-    }, io);
+    // Both providers take ownership only after validating transport policy.
+    // An invalid inherited policy must leave no fixture credentials behind.
+    var config = try googleFixtureConfig(alloc, endpoint, policy);
+    source.* = google.CachedTokenSource.initWithIo(alloc, config, io) catch |err| {
+        config.deinit(alloc);
+        return err;
+    };
     errdefer source.deinit();
     source.shareToken();
     try std.testing.expect(source.shared == null);
     return .{ .google_token_source = source };
+}
+
+fn googleFixtureConfig(alloc: std.mem.Allocator, endpoint: []const u8, policy: google.tokens.TransportPolicy) !google.Config {
+    const client = try alloc.dupe(u8, "client");
+    errdefer alloc.free(client);
+    const secret = try alloc.dupe(u8, "fixture");
+    errdefer google.tokens.freeSensitive(alloc, secret);
+    const refresh = try alloc.dupe(u8, "refresh");
+    errdefer google.tokens.freeSensitive(alloc, refresh);
+    const uri = try std.fmt.allocPrint(alloc, "{s}/token", .{endpoint});
+    errdefer alloc.free(uri);
+    return .{
+        .issuer_tls = policy,
+        .credentials = .{ .authorized_user = .{
+            .client_id = client,
+            .client_secret = secret,
+            .refresh_token = refresh,
+            .token_uri = uri,
+        } },
+        .scope = try alloc.dupe(u8, google.default_scope),
+    };
+}
+
+test "object store TLS fixture releases partially prepared issuer credentials" {
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var config = try googleFixtureConfig(alloc, "https://localhost", .{});
+            defer config.deinit(alloc);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 fn checkAuthorization(info: httpx.testing_mod.RequestInfo) !void {

@@ -127,21 +127,13 @@ pub const Context = struct {
     }
 
     pub fn documents(self: Context, a: std.mem.Allocator, path: []const u8) !FsStore {
-        const key = self.session orelse return FsStore.init(a, path);
+        const key = self.session orelse return FsStore.openDirectory(a, path, .plaintext, .open_or_create);
         // The artifact envelope has a distinct scope from the job directory.
         const owner = Role.document.owner(key.owner);
-        const config = FsStore.Protection{ .provider = key.provider, .owner = &owner };
-        const cwd = std.Io.Dir.cwd();
-        const stat = cwd.statFile(key.io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => {
-                if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(key.io, parent);
-                return FsStore.createProtected(a, path, config);
-            },
-            else => return err,
-        };
-        if (stat.kind != .directory) return error.InvalidArtifactKey;
-        // Never initialize a missing envelope over existing objects.
-        return FsStore.openProtected(a, path, config);
+        return FsStore.openDirectory(a, path, .{ .managed = .{
+            .io = key.io,
+            .config = .{ .provider = key.provider, .owner = &owner },
+        } }, .open_or_create);
     }
 };
 

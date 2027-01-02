@@ -16,6 +16,7 @@
 //! One-shot SQL uses the same generated public contract as every SDK. There
 //! is no local SQL substitution, transaction emulation, or automatic retry.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const client_mod = @import("antfly-client");
 const cli = @import("mod.zig");
 
@@ -88,7 +89,7 @@ fn execute(alloc: std.mem.Allocator, io: std.Io, client: *client_mod.AntflyClien
     const defaults = cli.CatalogFlags.defaultsFromEnv();
     // JSON numbers stay lexical until server-side column binding. Passing an
     // integer through f64 here would corrupt bigint parameters before SQL ran.
-    var parameters = std.json.parseFromSlice([]const std.json.Value, alloc, options.parameters orelse "[]", .{ .parse_numbers = false }) catch {
+    var parameters = record_reader.parseFromSlice([]const std.json.Value, alloc, options.parameters orelse "[]", .{ .parse_numbers = false }) catch {
         if (!cli.isAgent()) cli.output.notice("SQL --parameters must be a JSON array\n", .{});
         return cli.output.argumentFailure(error.InvalidArguments);
     };

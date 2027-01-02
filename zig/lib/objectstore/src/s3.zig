@@ -1267,6 +1267,11 @@ pub const Client = struct {
             else => return unexpectedStatusError(response.status),
         }
 
+        // A HEAD probe cannot stand in for the GET's response tag. A
+        // compatible endpoint might ignore the condition and return 206.
+        if (effective_if_match) |expected| {
+            if (!types.sameEntityTag(expected, response.etag)) return error.PreconditionFailed;
+        }
         meta.content_length = @intCast(response.body.len);
         if (response.etag) |value| {
             const next = try alloc.dupe(u8, stripQuotes(value));
@@ -1309,6 +1314,7 @@ pub const Client = struct {
         return .{
             .body = out_body,
             .metadata = meta,
+            .conditional_etag_verified = opts.if_match_etag != null,
             .response_status = response_status,
             .response_etag_strong = response_etag_strong,
             .response_range = response_range,
@@ -2437,11 +2443,33 @@ fn unexpectedStatusError(status: u16) anyerror {
         404 => error.FileNotFound,
         409 => error.Conflict,
         412 => error.PreconditionFailed,
+        507 => error.InsufficientStorage,
         else => error.UnexpectedHttpStatus,
     };
 }
 
-fn parseListResponse(alloc: Allocator, xml: []const u8) !types.ListResult {
+// A 200 status alone does not prove this is a listing. In particular,
+// treating an encoded or truncated body as the last page hides backups.
+fn listBucketBody(response: []const u8) ![]const u8 {
+    var xml = std.mem.trim(u8, response, &std.ascii.whitespace);
+    if (std.mem.startsWith(u8, xml, "\xef\xbb\xbf")) xml = std.mem.trimStart(u8, xml[3..], &std.ascii.whitespace);
+    if (xml.len > 5 and std.mem.startsWith(u8, xml, "<?xml") and std.ascii.isWhitespace(xml[5])) {
+        const end = std.mem.indexOf(u8, xml, "?>") orelse return error.InvalidListResponse;
+        xml = std.mem.trimStart(u8, xml[end + 2 ..], &std.ascii.whitespace);
+    }
+    const root = "<ListBucketResult";
+    const close = "</ListBucketResult>";
+    if (!std.mem.startsWith(u8, xml, root) or !std.mem.endsWith(u8, xml, close))
+        return error.InvalidListResponse;
+    const element = xml[root.len .. xml.len - close.len];
+    if (element.len == 0 or (element[0] != '>' and !std.ascii.isWhitespace(element[0])))
+        return error.InvalidListResponse;
+    const start = std.mem.indexOfScalar(u8, element, '>') orelse return error.InvalidListResponse;
+    return element[start + 1 ..];
+}
+
+fn parseListResponse(alloc: Allocator, response: []const u8) !types.ListResult {
+    const xml = try listBucketBody(response);
     var entries = std.ArrayListUnmanaged(types.ListEntry).empty;
     errdefer {
         for (entries.items) |*entry| entry.deinit(alloc);
@@ -2502,7 +2530,16 @@ fn parseListResponse(alloc: Allocator, xml: []const u8) !types.ListResult {
         for (owned_prefixes) |prefix| alloc.free(prefix);
         alloc.free(owned_prefixes);
     }
-    const next_token = try optionalTagAlloc(alloc, xml, "NextContinuationToken");
+    const next_token = if (findBlock(xml, "NextContinuationToken", 0) != null)
+        try decodeXmlAlloc(alloc, xml, "NextContinuationToken")
+    else
+        null;
+    errdefer if (next_token) |token| alloc.free(token);
+    if (next_token) |token| if (token.len == 0) return error.InvalidListResponse;
+    if (findBlock(xml, "IsTruncated", 0)) |flag| {
+        const expected = if (next_token == null) "false" else "true";
+        if (!std.mem.eql(u8, flag.inner, expected)) return error.InvalidListResponse;
+    }
     return .{
         .entries = owned_entries,
         .common_prefixes = owned_prefixes,
@@ -2790,6 +2827,44 @@ test "s3 GET signing ownership survives every allocation failure" {
         }.run,
         .{},
     );
+}
+
+test "s3 list parser rejects unreadable and incomplete successful replies" {
+    const alloc = std.testing.allocator;
+    // A proxy that strips Content-Encoding can leave a gzip body behind.
+    // Returning an empty list would hide backups during cold recovery.
+    for ([_][]const u8{
+        "",
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00",
+        "<Error><Code>InternalError</Code></Error>",
+        "<ListBucketResult><IsTruncated>false</IsTruncated>",
+        "<ListBucketResults></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>false</IsTruncated><NextContinuationToken>x</NextContinuationToken></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>invalid</IsTruncated></ListBucketResult>",
+        "<ListBucketResult><NextContinuationToken></NextContinuationToken></ListBucketResult>",
+    }) |body| try std.testing.expectError(error.InvalidListResponse, parseListResponse(alloc, body));
+
+    var empty = try parseListResponse(alloc,
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+        \\  <IsTruncated>false</IsTruncated>
+        \\</ListBucketResult>
+        \\
+    );
+    defer empty.deinit(alloc);
+    try std.testing.expectEqual(0, empty.entries.len);
+    try std.testing.expectEqual(0, empty.common_prefixes.len);
+    try std.testing.expect(empty.next_continuation_token == null);
+
+    var page = try parseListResponse(alloc,
+        \\<ListBucketResult>
+        \\  <IsTruncated>true</IsTruncated>
+        \\  <NextContinuationToken>two&amp;more</NextContinuationToken>
+        \\</ListBucketResult>
+    );
+    defer page.deinit(alloc);
+    try std.testing.expectEqualStrings("two&more", page.next_continuation_token.?);
 }
 
 test "s3 list parser extracts entries and prefixes" {
@@ -3796,12 +3871,19 @@ test "s3 exact reads reject contradictory response versions and retain qualified
     const a = std.testing.allocator;
     const State = struct {
         response_version: ?[]const u8 = "v2",
+        response_tag: ?[]const u8 = null,
         fn request(raw: ?*anyopaque, alloc: Allocator, method: HttpMethod, url: []const u8, _: []const HeaderPair, _: ?[]const u8, _: ?[]const u8, _: ?usize, _: ?types.CancellationToken) !TransportResponse {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             try std.testing.expect(std.mem.indexOf(u8, url, "versionId=v1") != null);
-            const body = try alloc.dupe(u8, if (method == .HEAD) "" else "x");
-            errdefer alloc.free(body);
-            return .{ .status = 200, .body = body, .content_length = 1, .version_id = if (method == .HEAD) null else if (self.response_version) |version| try alloc.dupe(u8, version) else null };
+            var reply = TransportResponse{ .status = 200, .body = try alloc.dupe(u8, if (method == .HEAD) "" else "x"), .content_length = 1 };
+            errdefer reply.deinit(alloc);
+            if (method == .HEAD) {
+                reply.etag = try alloc.dupe(u8, "\"pinned\"");
+            } else {
+                if (self.response_version) |version| reply.version_id = try alloc.dupe(u8, version);
+                if (self.response_tag) |tag| reply.etag = try alloc.dupe(u8, tag);
+            }
+            return reply;
         }
     };
     const cfg: Config = .{ .credentials = .{ .endpoint = try a.dupe(u8, "example.com"), .use_ssl = true, .access_key_id = try a.dupe(u8, "key"), .secret_access_key = try a.dupe(u8, "secret"), .region = try a.dupe(u8, "us-east-1") }, .addressing_style = .path };
@@ -3817,6 +3899,19 @@ test "s3 exact reads reject contradictory response versions and retain qualified
         defer result.deinit(a);
         try std.testing.expectEqualStrings("v1", result.metadata.version_id.?);
         try std.testing.expectEqualStrings("x", result.body);
+
+        // A probe's matching tag cannot make up for contradictory or
+        // missing evidence on the actual payload.
+        const opts: types.GetOptions = .{ .version_id = "v1", .if_match_etag = "pinned", .skip_metadata_probe = skip, .max_response_bytes = 1 };
+        for ([_]?[]const u8{ null, "\"another\"", "W/\"pinned\"" }) |bad| {
+            state.response_tag = bad;
+            try std.testing.expectError(error.PreconditionFailed, client.getObject("bucket", "key", opts));
+        }
+        state.response_tag = "\"pinned\"";
+        var verified = try client.getObject("bucket", "key", opts);
+        defer verified.deinit(a);
+        try std.testing.expect(verified.conditional_etag_verified);
+        try std.testing.expectEqualStrings("pinned", verified.metadata.etag.?);
     }
 }
 
@@ -3916,6 +4011,7 @@ test "s3 long error pages keep their status" {
         .{ 403, error.AccessDenied },
         .{ 404, error.FileNotFound },
         .{ 503, error.UnexpectedHttpStatus },
+        .{ 507, error.InsufficientStorage },
         .{ 200, error.ResponseTooLarge },
     }) |case| {
         var server = try httpx.testing_mod.TestServer.start(alloc, io, &.{.{ .path = "/bucket/small", .respond = .{ .status = case[0], .body = &page } }});

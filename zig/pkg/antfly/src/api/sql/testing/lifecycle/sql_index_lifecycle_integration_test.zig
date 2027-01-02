@@ -1111,13 +1111,19 @@ fn nativeIndexLostAck(ctx: *fixture.Context, gin: bool) !void {
     const Probe = struct {
         source: server.StatusSource,
         hidden: bool = true,
+        refuse: bool = true,
+        observations: usize = 0,
         mutations: usize = 0,
         fn status(raw: *anyopaque) !@import("../../../../metadata/api.zig").MetadataStatus {
             return (@as(*@This(), @ptrCast(@alignCast(raw)))).source.status();
         }
         fn catalog(raw: *anyopaque, a: std.mem.Allocator, context: sources.api_operation.RequestContext, call: Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (call == .sql_native_index_outcome and self.hidden) return error.MetadataMutationOutcomeUnknown;
+            if (call == .sql_native_index_mutate and self.refuse) return error.MetadataMutationNotApplied;
+            if (call == .sql_native_index_outcome and self.hidden) {
+                self.observations += 1;
+                return error.MetadataMutationOutcomeUnknown;
+            }
             const bytes = try self.source.systemCatalog(a, context, call);
             if (call == .sql_native_index_mutate) {
                 self.mutations += 1;
@@ -1135,7 +1141,14 @@ fn nativeIndexLostAck(ctx: *fixture.Context, gin: bool) !void {
     const drop_sql = if (gin) "DROP INDEX lost_ack_gin" else "DROP INDEX lost_ack_fts";
     var parsed = try sources.sql_compiler.compile(ctx.alloc, create_sql, .{});
     defer parsed.deinit();
+    // An admission rejection has no journal entry. A missing reply
+    // after delivery requires observing that exact command once.
+    try std.testing.expectError(error.MetadataMutationNotApplied, @import("../../catalog/catalog.zig").execute(&gateway, null, .{}, "default", "public", ctx.alloc, .{ .catalog_ddl = parsed.statement.catalog_ddl }));
+    try std.testing.expectEqual(@as(usize, 0), probe.mutations);
+    try std.testing.expectEqual(@as(usize, 0), probe.observations);
+    probe.refuse = false;
     const outcome = try @import("../../catalog/catalog.zig").execute(&gateway, null, .{}, "default", "public", ctx.alloc, .{ .catalog_ddl = parsed.statement.catalog_ddl });
+    try std.testing.expectEqual(@as(usize, 1), probe.observations);
     const receipt = outcome.catalog_receipt orelse return error.MissingNativeIndexReceipt;
     defer receipt.deinit(ctx.alloc);
     try std.testing.expectEqual(.unknown, receipt.state);

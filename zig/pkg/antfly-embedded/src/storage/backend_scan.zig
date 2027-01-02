@@ -255,6 +255,11 @@ pub fn scanPrefixKeysPage(
     var cur = try txn.openCursor();
     defer cur.close();
 
+    const upper = try @import("internal_keys.zig").nextPrefixAlloc(alloc, prefix);
+    defer if (upper) |end| alloc.free(end);
+    cur.setUpperBound(upper);
+    defer cur.setUpperBound(null);
+
     return scanPrefixKeysCursorPage(alloc, &cur, prefix, limit);
 }
 
@@ -333,7 +338,12 @@ pub fn scanPrefixKeysLimited(
     return keys;
 }
 
-fn scanPrefixCursor(alloc: std.mem.Allocator, cur: *backend_erased.Cursor, prefix: []const u8) ![]OwnedKVPair {
+pub fn scanPrefixCursor(alloc: std.mem.Allocator, cur: *backend_erased.Cursor, prefix: []const u8) ![]OwnedKVPair {
+    const upper = try @import("internal_keys.zig").nextPrefixAlloc(alloc, prefix);
+    defer if (upper) |end| alloc.free(end);
+    cur.setUpperBound(upper);
+    defer cur.setUpperBound(null);
+
     var results = std.ArrayListUnmanaged(OwnedKVPair).empty;
     errdefer {
         for (results.items) |item| {

@@ -16,6 +16,7 @@
 //! Capture one native lifetime before ordinary table creation. Metadata must
 //! rejoin this same boot and bind placement in its atomic create transaction.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const lifetimes = @import("relation_lifetimes.zig");
 const boots = @import("../../../metadata/sql/relation_lifecycle/boots.zig");
@@ -45,7 +46,7 @@ pub fn prepare(server: anytype, a: A, context: local.api_operation.RequestContex
     if (owner) |value| {
         const bytes = try server.source.systemCatalog(a, private, .{ .sql_relation_lifetime_page = .{ .selection = .{ .connection = value }, .limit = 1 } });
         defer a.free(bytes);
-        var page = try std.json.parseFromSlice(directory.Page, a, bytes, .{});
+        var page = try record_reader.parseFromSlice(directory.Page, a, bytes, .{});
         defer page.deinit();
         if (page.value.entries.len > 1 or (page.value.entries.len == 0 and page.value.next != null)) return error.InvalidSqlBackendResponse;
         if (page.value.entries.len != 0) {
@@ -64,7 +65,7 @@ pub fn prepare(server: anytype, a: A, context: local.api_operation.RequestContex
         try context.ensureActive();
         const bytes = try server.source.systemCatalog(a, private, .{ .sql_relation_boot_read = query });
         defer a.free(bytes);
-        var observed = try std.json.parseFromSlice(boots.Observation, a, bytes, .{});
+        var observed = try record_reader.parseFromSlice(boots.Observation, a, bytes, .{});
         defer observed.deinit();
         if (observed.value.record == null) {
             if (query.node != null or observed.value.after == null) return error.SqlRelationOwnerUnavailable;

@@ -17,6 +17,7 @@
 //! file offsets, decoded scores, or caller output buffers. Values are always
 //! resolved through the current scope's pinned checkpoint.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const platform = @import("antfly_platform");
 const keys = @import("internal_keys.zig");
 const ScoreSink = @import("backend_types.zig").ScoreSink;
@@ -167,7 +168,7 @@ pub const PreparedScorePlan = struct {
             if (!ascending and !descending) break;
         }
         if (!ascending) {
-            if (descending) std.mem.reverse(usize, rows) else std.mem.sort(usize, rows, RowOrder{ .nodes = owned_nodes }, RowOrder.less);
+            if (descending) std.mem.reverse(usize, rows) else stable_sort.sort(usize, rows, RowOrder{ .nodes = owned_nodes }, RowOrder.less);
         }
         const columns = try a.alloc(usize, owned_prefixes.len);
         var column_count: usize = 0;
@@ -182,7 +183,7 @@ pub const PreparedScorePlan = struct {
                 return order == .lt or (order == .eq and x < y);
             }
         };
-        std.mem.sort(usize, columns[0..column_count], ColumnOrder{ .prefixes = owned_prefixes }, ColumnOrder.less);
+        stable_sort.sort(usize, columns[0..column_count], ColumnOrder{ .prefixes = owned_prefixes }, ColumnOrder.less);
         const targets = try a.alloc(Target, count);
         var index: usize = 0;
         var position: usize = 0;
@@ -216,7 +217,7 @@ pub const PreparedScorePlan = struct {
                     return std.mem.order(u8, x.key(bytes), y.key(bytes)) == .lt;
                 }
             };
-            std.mem.sort(Target, targets, @as([]const u8, self.storage.?), Order.less);
+            stable_sort.sort(Target, targets, @as([]const u8, self.storage.?), Order.less);
         }
         const read_keys = try a.alloc([]const u8, count);
         const ends = try a.alloc(usize, count);

@@ -1364,17 +1364,10 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 .packed_prefill_items = ctx.features.packed_prefill_items,
                 .prepared_qwen_prefill_chunk_rows = ctx.features.prepared_prefill_chunk_rows,
                 .packed_shared_frame = ctx.features.packed_shared_frame,
-                .single_frame_lighton_decode = ctx.features.single_frame,
-                .gpu_token_burst_lighton_decode = ctx.features.gpu_token_burst,
-                .gpu_token_burst_width = ctx.features.gpu_token_burst_width,
-                .gpu_greedy_stream_lighton_decode = ctx.features.gpu_greedy_stream,
             };
-            // Decode-only steps as planned steps (`planned_batch.zig`).
-            // `ANTFLY_LIGHTONOCR3_PLANNED_DECODE=1` takes them.
-            const planned_batch: ?*@import("../execution/planned_batch.zig").PlannedBatch = if (platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PLANNED_DECODE"))
-                @import("../execution/planned_batch.zig").PlannedBatch.create(ctx.allocator, ctx.cb.?) catch null
-            else
-                null;
+            // Decode steps run as planned steps (`planned_batch.zig`): the
+            // executor has no eager decode batch.
+            const planned_batch: ?*@import("../execution/planned_batch.zig").PlannedBatch = @import("../execution/planned_batch.zig").PlannedBatch.create(ctx.allocator, ctx.cb.?) catch null;
             defer if (planned_batch) |batch| batch.destroy();
             executor.planned_batch = planned_batch;
             if (planned_batch != null and @import("../plan/root.zig").stats_requested()) std.log.info("planned batch: reader epoch {d} takes planned decode steps", .{ctx.execution_id});

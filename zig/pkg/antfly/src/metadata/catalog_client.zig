@@ -17,6 +17,7 @@
 //! application contract. Bind after routing so even a follower uses the
 //! same signed RPC as an ordinary catalog operation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Lease = @import("table_manager.zig").ShuffleJoinLeaseRecord;
 
 pub fn complete(comptime methods: anytype) @TypeOf(methods) {
@@ -27,7 +28,7 @@ pub fn complete(comptime methods: anytype) @TypeOf(methods) {
             const a = std.heap.page_allocator;
             const body = try catalog(ptr, a, .{}, .{ .shuffle_join_lease_read = job });
             defer a.free(body);
-            var decoded = try std.json.parseFromSlice(?Lease, a, body, .{});
+            var decoded = try record_reader.parseFromSlice(?Lease, a, body, .{});
             defer decoded.deinit();
             if (decoded.value) |record| if (record.job_id != job) return error.InvalidCatalogRecord;
             return decoded.value;

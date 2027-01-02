@@ -26,7 +26,12 @@ const topology_protocol = @import("../topology_protocol.zig");
 /// Result of an aborting owner-side initial-FK admission transaction. Keep
 /// expected CAS conflicts out of generic storage error statuses so the
 /// storage-free control process can return a definite non-admission result.
-pub const InitialFkPreflight = enum { ready, generation_changed, catalog_exists, table_transition_active };
+pub const InitialFkPreflight = union(enum) {
+    ready: [32]u8,
+    generation_changed,
+    catalog_exists,
+    table_transition_active,
+};
 
 pub const AppliedMetadataCheckpoint = struct {
     commit_index: u64,
@@ -58,6 +63,24 @@ pub const TableTransitionFence = struct {
 
     pub fn membership(self: @This(), table_id: u64) topology_protocol.RangeMembership {
         return self.range_membership.finish(table_id);
+    }
+};
+
+/// The control loop must never fold a terminal marker into an older
+/// partition. Keep this projection private to reconciliation so ordinary
+/// provisioning consumers never see transition payloads.
+pub const ReconciliationCatalog = struct {
+    provisioning: @import("../restore_staging.zig").ProvisioningProjection,
+    splits: []metadata.SplitTransitionRecord,
+    merges: []metadata.MergeTransitionRecord,
+
+    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        self.provisioning.deinit(alloc);
+        for (self.splits) |record| metadata_table_manager.freeSplitTransitionRecord(alloc, record);
+        alloc.free(self.splits);
+        for (self.merges) |record| metadata_table_manager.freeMergeTransitionRecord(alloc, record);
+        alloc.free(self.merges);
+        self.* = undefined;
     }
 };
 
@@ -243,12 +266,8 @@ pub const TableTopologyMutation = union(enum) {
         table_id: u64,
         expected_name: []const u8,
         expected_transition_generation: u64,
-        range_contract: union(enum) {
-            /// Fixed-size membership proof used by topology protocol v2.
+        range_contract: struct {
             membership: topology_protocol.RangeMembership,
-            /// Decode-only compatibility for v1 entries already present in a
-            /// Raft log during a rolling binary upgrade.
-            legacy_group_ids: []const u64,
         },
     },
 };
@@ -292,6 +311,8 @@ pub const ColumnDescriptionCommand = struct {
 
 pub const SystemCatalogCommand = struct {
     pub const creation_sources_version: u16 = 8;
+    /// Highest envelope revision understood by catalog admission and apply.
+    pub const max_envelope_version: u16 = 9;
     version: u16 = 1,
     expected_revision: u64,
     mutation: system_catalog.Mutation,
@@ -446,6 +467,71 @@ const feed = @import("../changefeed_control.zig");
 /// independently compiled owner boundary without transporting Zig errors.
 pub const TableIndexMutationValidation = @import("index_mutation_validation.zig").Result;
 
+/// One native metadata transaction. Missing identity alone proves nothing
+/// about whether a prospective learner has prior application history.
+pub const StatementOwnerStatus = enum { verified, invalid, enrollment_required };
+
+/// Durable metadata incarnation extension. Both consensus engines require
+/// the complete native contract once any timeline has been reserved.
+/// Tags 5..13 belonged to unreleased partial formats.
+pub const StatementFormat = enum(u16) {
+    none = 0,
+    native = 14,
+};
+
+pub const StatementProtocolObservation = struct {
+    state: enum { empty, unidentified, initialized },
+    checkpoint: ?u64,
+    incarnation: ?[32]u8,
+    // The decoder requirement survives retirement of the last table.
+    format: StatementFormat,
+};
+
+pub const PendingStatementPage = struct { after: u64, table: ?u64 };
+
+/// Read-only discovery for a pending activated split. Placement comes
+/// from the current voters. Neither this hint nor a route cache grants
+/// permission to mutate an owner.
+/// Only unresolved transitions from the transaction admission index. Ties
+/// are possible because split and merge identifiers have separate key spaces.
+pub const RangeWork = struct {
+    split: ?metadata.SplitTransitionRecord = null,
+    merge: ?metadata.MergeTransitionRecord = null,
+
+    pub fn deinit(self: @This(), a: std.mem.Allocator) void {
+        if (self.split) |row| metadata_table_manager.freeSplitTransitionRecord(a, row);
+        if (self.merge) |row| metadata_table_manager.freeMergeTransitionRecord(a, row);
+    }
+};
+
+pub const StatementSplitBase = struct {
+    receipt: [124]u8,
+    fence_generation: u64,
+    ranges: []const @import("statement_activation.zig").Base.Range,
+};
+
+pub const SplitBasis = struct {
+    /// Observed at initial planning only. Apply independently checks all
+    /// current parents against the reservation's decoder tag and roster.
+    mounted: bool = false,
+    activation: [32]u8,
+    generation: u64,
+    active: bool,
+    ranges: u64,
+};
+
+pub const StatementSplitStepCheck = struct {
+    merge: bool = false,
+    require_unfrozen: bool = false,
+    freeze: ?[32]u8 = null,
+    table: u64,
+    transition: u64,
+    activation: [32]u8,
+    generation: u64,
+    active: bool,
+    record: [32]u8,
+};
+
 /// Process-local request only. Never place the keyring locator in the seed
 /// topology, the exported logical catalog or any replication message.
 pub const ProtectedCheckpointTarget = struct {
@@ -463,7 +549,23 @@ pub const ProtectedCheckpointTarget = struct {
     }
 };
 
+/// The first owner read may not know the incarnation yet. The name and
+/// accepted digest still have to belong to the very same catalog snapshot.
+pub const StatementPreparationSelection = struct {
+    table: u64,
+    name: []const u8,
+    digest: [32]u8,
+};
+
+pub const StatementPreparationCheck = struct {
+    table: u64,
+    name: []const u8,
+    incarnation: [32]u8,
+    digest: [32]u8,
+};
+
 pub const CatalogProjectionRequest = union(enum) {
+    statement_protocol: void,
     // Closed extension-family projections use the existing owned JSON CABI.
     // Preflight is read-only; the accepted mutation retains its decoder floor.
     sql_extension_registration_preflight: @import("../../extensions/mod.zig").PackageManifest,
@@ -587,6 +689,7 @@ pub const CatalogProjectionRequest = union(enum) {
     native_schema_migration_ready: u64,
     quepaxa_replica_admission: @import("../initial_placement.zig").AdmissionRequest,
     native_return_cutover_digest: u64,
+    native_return_reservation_digest: struct { group: u64, epoch: u64 },
     quepaxa_replacement_candidate: u64,
     quepaxa_pool_candidate: struct { group: u64, query: @import("../quepaxa_successor_plan.zig").RepairQuery },
     quepaxa_pending_successor: ?[]const u8,
@@ -723,14 +826,73 @@ pub const CatalogProjectionRequest = union(enum) {
     sql_graph_preparation_outcome: @import("../../system_catalog/graph_preparation.zig").Observation,
     sql_trigger_snapshot: @import("../../system_catalog/trigger_snapshot.zig").Request,
     has_index_alias_lifecycle_state: void,
+    statement_base: struct { incarnation: [32]u8, table: u64, ids: []const u64 },
+    statement_fresh_page: u64,
+    statement_split_page: u64,
+    // The raw decision is empty if absent. Delivery prefixes the
+    // count and both enrolled key pins for each selected parent.
+    // Partition keys need not be UTF-8.
+    statement_split_basis: u64,
+    statement_split_parents: struct { table: u64, generation: u64, activation: [32]u8, ids: []const u64 },
+    statement_split_base: struct { table: u64, ids: []const u64 },
+    statement_split_freeze: u64,
+    statement_split_decision: u64,
+    statement_split_delivery: struct { table: u64, receiver: u64, expected: [32]u8 },
+    statement_split_matches: StatementSplitStepCheck,
+    statement_split_published: struct { table: u64, decision: [32]u8 },
+    statement_activation_matches: struct { table: u64, receipt: [124]u8 },
+    statement_page_matches: @import("statement_evidence.zig").PageProbe,
+    statement_signer_pin: @import("statement_activation.zig").SignerClaim,
+    statement_owner_proof: struct {
+        table: u64,
+        shard: u64,
+        challenge: [32]u8,
+        proof: *const @import("statement_activation.zig").OwnerProof,
+
+        // Borrow the large proof so every unrelated projection stays
+        // small. Serialize its value with the canonical statement codec.
+        pub fn nativeJsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+            try writer.write(.{ .table = self.table, .shard = self.shard, .challenge = self.challenge, .proof = self.proof.* });
+        }
+    },
+    statement_preparation: u64,
+    statement_preparation_for_install: StatementPreparationSelection,
+    statement_preparation_matches: StatementPreparationCheck,
     policy_create_has_capacity: void,
     native_restore_manifest_required: void,
     managed_raft_bootstrap_ticket: @import("../managed_table_file.zig").TicketRequest,
+
+    pub fn jsonStringify(self: *const @This(), writer: anytype) !void {
+        return @import("../../system_catalog/tagged_request.zig").write(self, writer);
+    }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         return @import("../../system_catalog/tagged_request.zig").parse(@This(), allocator, source, options);
     }
 };
+
+test "metadata raft apply store statement frontier carries owner evidence through the native projection encoder" {
+    const a = std.testing.allocator;
+    const activation = @import("statement_activation.zig");
+    const proof: activation.OwnerProof = .{
+        .term = 9,
+        .primary_root = 11,
+        .placement = .{ .node = 1, .store = 3, .replica = 4, .version = 5, .root = 7 },
+        .signature = activation.Seal.fixture(17),
+    };
+    const Input = @FieldType(CatalogProjectionRequest, "statement_owner_proof");
+    const request: Input = .{ .table = 12, .shard = 16, .challenge = @splat(19), .proof = &proof };
+    const direct = try std.json.Stringify.valueAlloc(a, request, .{});
+    defer a.free(direct);
+    var out = std.Io.Writer.Allocating.init(a);
+    defer out.deinit();
+    var stream: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    try @import("antfly_local_sources").storage_db_relational_integrity_json.write(request, &stream);
+    try std.testing.expectEqualSlices(u8, direct, out.written());
+    var decoded = try std.json.parseFromSlice(Input, a, out.written(), .{});
+    defer decoded.deinit();
+    try std.testing.expectEqualDeep(proof, decoded.value.proof.*);
+}
 
 test "system catalog creation sources have a distinct strict command version" {
     const guard: system_catalog.RelationMutationGuard = .{ .target = .{ .name = "source" }, .logical_table = "source", .owner = .{ .table_id = 7, .schema_version = 1, .schema_digest = @splat(1), .kind = .table }, .incarnation = @splat(1) };

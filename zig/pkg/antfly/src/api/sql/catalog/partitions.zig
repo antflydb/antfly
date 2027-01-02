@@ -17,6 +17,8 @@
 //! metadata independently rejoins both owners, exact schemas and complete range
 //! cover at admission and publication. Owner preparation is not publication.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const ast = local.sql_ast;
 const catalog = local.sql_catalog;
@@ -34,7 +36,7 @@ pub fn advanceBirth(server: *http.ApiHttpServer, a: std.mem.Allocator, input: op
     var context = input;
     context.schema_validation_authority = true;
     const encoded = try server.source.systemCatalog(a, context, .{ .fk_initial_create_status = work.child_table_id });
-    const initial = try std.json.parseFromSliceLeaky(publication.InitialPublication, a, encoded, .{ .allocate = .alloc_always });
+    const initial = try record_reader.parseFromSliceLeaky(publication.InitialPublication, a, encoded, .{ .allocate = .alloc_always });
     try initial.validateState(a);
     if (initial.revision != work.revision or !std.mem.eql(u8, &initial.plan.id, &work.plan_id)) return false;
     const birth = initial.plan.partition_birth orelse return error.InvalidGenerationPublication;
@@ -66,7 +68,7 @@ pub fn advanceBirth(server: *http.ApiHttpServer, a: std.mem.Allocator, input: op
             const receipt = @import("../../../metadata/schema_validation/receipt.zig");
             const request: receipt.Request = .{ .lookup = lookup, .expected = .admission };
             const response = try server.source.systemCatalog(a, context, .{ .schema_validation_receipt_read = request });
-            const observation = try std.json.parseFromSliceLeaky(receipt.Observation, a, response, .{ .allocate = .alloc_always });
+            const observation = try record_reader.parseFromSliceLeaky(receipt.Observation, a, response, .{ .allocate = .alloc_always });
             if (!try observation.isAcknowledged(request)) return false;
             const head = observation.head orelse return error.GenerationPublicationChanged;
             return head.phase == .installed or head.phase == .canceled;
@@ -153,14 +155,14 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
         if (table.table_id == id) break table;
     } else return error.CatalogGenerationChanged;
     if (!std.mem.eql(u8, pair[0].schema_json, parent_definition.schema_json) or !std.mem.eql(u8, pair[1].schema_json, child_definition.schema_json)) return error.CatalogGenerationChanged;
-    std.mem.sort(tables.TableRecord, &pair, {}, struct {
+    stable_sort.sort(tables.TableRecord, &pair, {}, struct {
         fn less(_: void, left: tables.TableRecord, right: tables.TableRecord) bool {
             return left.table_id < right.table_id;
         }
     }.less);
     var ranges: std.ArrayList(tables.RangeRecord) = .empty;
     for (snapshot.ranges) |range| if (range.table_id == parent.table.table_id or range.table_id == child.table.table_id) try ranges.append(a, range);
-    std.mem.sort(tables.RangeRecord, ranges.items, {}, struct {
+    stable_sort.sort(tables.RangeRecord, ranges.items, {}, struct {
         fn less(_: void, left: tables.RangeRecord, right: tables.RangeRecord) bool {
             if (left.table_id != right.table_id) return left.table_id < right.table_id;
             return std.mem.order(u8, left.start_key, right.start_key) == .lt;

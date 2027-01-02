@@ -17,6 +17,7 @@
 //! this statement from an actual pinned batch and metadata-issued routes.
 //! Possession alone does not authorize consumption or schema publication.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const native = local.storage_db_relational_index_owner_control;
 const jobs = local.storage_db_relational_index_owner_job;
@@ -69,7 +70,7 @@ pub const Targets = struct {
         limited.max_value_len = @min(options.max_value_len orelse std.math.maxInt(usize), publication.SignedClaimDelivery.signature_bytes);
         while (try source.peekNextTokenType() != .array_end) {
             if (items.items.len >= max_parts) return error.LengthMismatch;
-            const item = try std.json.innerParse(Delivered, alloc, source, limited);
+            const item = try record_reader.innerParse(Delivered, alloc, source, limited);
             // Borrowed unescaped JSON strings bypass the scanner's allocation limit.
             if (item.signed.claim_mldsa87) |bytes| if (bytes.len > limited.max_value_len.?) return error.ValueTooLong;
             try items.append(alloc, item);
@@ -114,7 +115,7 @@ pub const Parts = struct {
         limited.max_value_len = @min(options.max_value_len orelse std.math.maxInt(usize), publication.SignedClaimDelivery.signature_bytes);
         while (try source.peekNextTokenType() != .array_end) {
             if (items.items.len >= max_parts) return error.LengthMismatch;
-            const item = try std.json.innerParse(Part, alloc, source, limited);
+            const item = try record_reader.innerParse(Part, alloc, source, limited);
             // Borrowed unescaped JSON strings bypass the scanner's allocation limit.
             if (item.target.claim_mldsa87) |bytes| if (bytes.len > limited.max_value_len.?) return error.ValueTooLong;
             try items.append(alloc, item);

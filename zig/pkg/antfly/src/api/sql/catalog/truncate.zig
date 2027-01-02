@@ -16,11 +16,14 @@
 //! TRUNCATE is a durable, fenced fresh-generation publication. No row scan,
 //! delete batch, source artifact, or retained tail is involved.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const server_mod = @import("../../http_server.zig");
 const catalog = @import("antfly_local_sources").sql_catalog;
 const ast = @import("antfly_local_sources").sql_ast;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const records = @import("antfly_local_sources").common_topology_records;
+const DeploymentMode = @import("antfly_local_sources").common_config.DeploymentMode;
 const metadata = @import("../../../metadata/table_manager.zig");
 const stages = @import("../../../metadata/restore_staging.zig");
 const jobs = @import("../../restore_jobs.zig");
@@ -53,7 +56,7 @@ fn currentIntegrityCatalog(alloc: std.mem.Allocator, source: @import("antfly_loc
     var response = (try source.integrityCatalog(alloc, table.name)) orelse return error.IntegrityCatalogUnavailable;
     defer response.deinit(alloc);
     const Envelope = struct { catalog: []const u8, schema_version: u32, table_id: []const u8 };
-    var envelope = try std.json.parseFromSlice(Envelope, alloc, response.json, .{});
+    var envelope = try record_reader.parseFromSlice(Envelope, alloc, response.json, .{});
     defer envelope.deinit();
     if ((std.fmt.parseInt(u64, envelope.value.table_id, 10) catch return error.InvalidIntegrityCatalog) != table.table_id) return error.CatalogGenerationChanged;
     const length = std.base64.standard.Decoder.calcSizeForSlice(envelope.value.catalog) catch return error.InvalidIntegrityCatalog;
@@ -155,7 +158,7 @@ fn buildExternalParents(
             var response = (try reads.lookup(alloc, draft.table.name, range.start_key, .{ .relational_topology_json = "{\"mode\":\"identity\"}", .execution_deadline_ns = (try context.platformDeadline()).deadline_ns, .cancellation = context.cancellation }, .read_index)) orelse return error.TableNotFound;
             defer response.deinit(alloc);
             const Native = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity;
-            const native = try std.json.parseFromSliceLeaky(Native, alloc, response.json, .{ .ignore_unknown_fields = true });
+            const native = try record_reader.parseFromSliceLeaky(Native, alloc, response.json, .{ .ignore_unknown_fields = true });
             if (native.namespace.table_id != draft.table.table_id or native.namespace.shard_id != metadata.rangeDocIdentityShardId(range) or native.namespace.range_id != metadata.rangeDocIdentityRangeId(range)) return error.TableGenerationChanged;
             try native.requireGenerationHandoffReceipts();
             fence.* = .{ .transition_id = std.mem.readInt(u64, id[0..8], .little), .attempt = 1, .admission_epoch = native.next_epoch, .owner_group_id = range.group_id, .peer_group_id = range.group_id, .role = .truncate_parent, .namespace = native.namespace, .catalog_digest = native.catalog_digest };
@@ -225,7 +228,7 @@ fn selectInternal(alloc: std.mem.Allocator, tables: []const records.TableRecord,
         // bound into the staged replacement below. Untouched graph tables do
         // not join this FK cohort merely because they have graph indexes.
     }
-    std.mem.sort(records.TableRecord, result, {}, struct {
+    stable_sort.sort(records.TableRecord, result, {}, struct {
         fn less(_: void, a: records.TableRecord, b: records.TableRecord) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
@@ -247,6 +250,14 @@ test "SQL TRUNCATE planned child FK generation is table-incarnation bound" {
     const first_generation = first.catalog.find(.foreign_key, "fk").?.generation;
     try std.testing.expectEqualDeep(first_generation, replay.catalog.find(.foreign_key, "fk").?.generation);
     try std.testing.expect(!std.mem.eql(u8, &first_generation, &replacement.catalog.find(.foreign_key, "fk").?.generation));
+}
+
+fn prepareTruncateTimeline(alloc: std.mem.Allocator, target: *stages.Target, deployment: DeploymentMode) !void {
+    // Only the predecessor pinned in replace retains the installed timeline.
+    var parsed = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(alloc, @import("../../tables.zig").effectiveSchemaJson(target.table.schema_json));
+    defer parsed.deinit(alloc);
+    target.table.statement_timeline = null;
+    target.table.requires_statement_timeline = !deployment.isStandalone() and try target.documentTimeline(&parsed);
 }
 
 fn generation(id: stages.Id, original: u64, ordinal: u64, label: []const u8) u64 {
@@ -321,13 +332,13 @@ pub fn executeWithAdapterBound(root: *@import("../execution/execution.zig").Adap
         if (!try server_mod.tablePermissionCurrentlyAllowed(identity, resource, .admin)) return error.Forbidden;
         if (try server_mod.resolveEffectiveRowFilterJson(a, identity, resource) != null) return error.Forbidden;
     }
-    const resolved = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, try server.source.systemCatalog(a, context, .{ .resolve_many = .{ .targets = targets, .include_source_epoch = context.bound_catalog_incarnation != null } }), .{});
+    const resolved = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, try server.source.systemCatalog(a, context, .{ .resolve_many = .{ .targets = targets, .include_source_epoch = context.bound_catalog_incarnation != null } }), .{});
     try context.checkCatalogIncarnation(resolved.source_epoch);
     if (resolved.tables.len != targets.len) return error.InvalidSqlBackendResponse;
     if (expected) |guard| for (resolved.tables, 0..) |table, i| {
         if (guard[i].id != (if (table) |t| t.table_id else 0)) return error.CatalogGenerationChanged;
     };
-    const logical_state = try std.json.parseFromSliceLeaky(domain.State, a, try server.source.systemCatalog(a, context, .snapshot), .{});
+    const logical_state = try record_reader.parseFromSliceLeaky(domain.State, a, try server.source.systemCatalog(a, context, .snapshot), .{});
     var logical_index = try domain.StateIndex.init(a, logical_state);
     defer logical_index.deinit(a);
     for (resolved.tables, targets) |resolved_table, target| {
@@ -387,7 +398,7 @@ pub fn executeWithAdapterBound(root: *@import("../execution/execution.zig").Adap
             var lifecycle_context = context;
             lifecycle_context.setting_admin = true;
             const bytes = try server.source.systemCatalog(a, lifecycle_context, .{ .sql_relation_boot_read = .{ .node = previous.owner_node_id } });
-            const observed = try std.json.parseFromSliceLeaky(@import("../../../metadata/sql/relation_lifecycle/boots.zig").Observation, a, bytes, .{});
+            const observed = try record_reader.parseFromSliceLeaky(@import("../../../metadata/sql/relation_lifecycle/boots.zig").Observation, a, bytes, .{});
             const current = try observed.requireReady();
             if (current.identity.store_id != previous.owner_store_id or
                 (previous.kind == .temporary and !std.mem.eql(u8, &previous.generation_instance, &current.instance))) return error.SqlRelationOwnerChanged;
@@ -419,11 +430,12 @@ pub fn executeWithAdapterBound(root: *@import("../execution/execution.zig").Adap
         }
         binding = try binding.withPhysicalRelationId(table.table_id);
         target.* = .{ .source_table_id = before.table_id, .table = table, .catalog_binding = binding, .ranges = ranges, .empty_generation = true, .graph_retirement_digest = try stages.graphRetirementDigest(a, before.table_id, table.table_id, table.indexes_json), .generation_handoffs = handoffs, .replace = .{ .table = before, .ranges = old_ranges.items, .fences = fences } };
+        try prepareTruncateTimeline(a, target, server.cfg.deployment_mode);
     }
     var sequence_context = context;
     sequence_context.setting_admin = true;
     const sequence_bytes = try server.source.systemCatalog(a, sequence_context, .{ .sql_column_sequence_handoffs = .{ .targets = planned, .restart = ddl.restart_identity } });
-    planned = try std.json.parseFromSliceLeaky([]const stages.Target, a, sequence_bytes, .{});
+    planned = try record_reader.parseFromSliceLeaky([]const stages.Target, a, sequence_bytes, .{});
     try stages.prepareEmptyGenerationHandoffMappingsAlloc(a, @constCast(planned));
     const external_parents = try buildExternalParents(server, identity, context, a, snapshot, selected, planned, id);
     if (external_parents.len != 0) {
@@ -511,7 +523,7 @@ pub fn executeWithAdapterBound(root: *@import("../execution/execution.zig").Adap
     var unknown_admission = accepted == .unknown;
     var known_admission = false;
     if (!unknown_admission) {
-        const state = std.json.parseFromSliceLeaky(jobs.JobState, a, state_bytes, .{}) catch null;
+        const state = record_reader.parseFromSliceLeaky(jobs.JobState, a, state_bytes, .{}) catch null;
         if (state) |actual| {
             reference.requireState(a, actual) catch {
                 unknown_admission = true;
@@ -532,6 +544,48 @@ pub fn executeWithAdapterBound(root: *@import("../execution/execution.zig").Adap
         notices_transferred = true;
     }
     return .{ .mutation_outcome = if (unknown_admission) null else .committed_pending, .receipt = result };
+}
+
+test "SQL TRUNCATE derives fresh document timelines and preserves predecessor identities in a mixed cohort" {
+    const alloc = std.testing.allocator;
+    const document = @import("../../tables.zig").default_schema_json;
+    const relational =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    const incarnation: [32]u8 = @splat('a');
+    const sources = [_]records.TableRecord{
+        .{ .table_id = 7, .name = "active", .schema_json = document, .requires_statement_timeline = true, .statement_timeline = try records.TableRecord.StatementTimeline.derive(incarnation, 7, 1) },
+        .{ .table_id = 8, .name = "legacy", .schema_json = document },
+        .{ .table_id = 9, .name = "rows", .schema_json = relational },
+    };
+    for ([_]DeploymentMode{ .distributed, .standalone }) |mode| {
+        var targets: [sources.len]stages.Target = undefined;
+        for (sources, &targets) |before, *target| {
+            target.* = .{
+                .source_table_id = before.table_id,
+                .empty_generation = true,
+                .table = before,
+                .ranges = &.{},
+                .replace = .{ .table = before, .ranges = &.{} },
+            };
+            target.table.table_id += 100;
+            try prepareTruncateTimeline(alloc, target, mode);
+            try std.testing.expect(target.table.statement_timeline == null);
+            try std.testing.expect(metadata.tableDefinitionsEqual(before, target.replace.?.table));
+        }
+        try std.testing.expectEqual(mode == .distributed, targets[0].table.awaitingStatementTimeline());
+        try std.testing.expectEqual(mode == .distributed, targets[1].table.awaitingStatementTimeline());
+        try std.testing.expect(!targets[2].table.requires_statement_timeline);
+        if (mode == .distributed) {
+            const plan: stages.Plan = .{ .id = @splat(1), .expected_incarnation = incarnation, .cohort_digest = @splat(2), .targets = &targets };
+            try plan.requireDistributedTimelines(alloc);
+            targets[1].table.requires_statement_timeline = false;
+            try std.testing.expectError(error.InvalidRestoreStaging, plan.requireDistributedTimelines(alloc));
+            targets[1].table.requires_statement_timeline = true;
+            targets[0].table.statement_timeline = sources[0].statement_timeline;
+            try std.testing.expectError(error.InvalidRestoreStaging, plan.requireDistributedTimelines(alloc));
+        }
+    }
 }
 
 test "SQL TRUNCATE closure follows incoming FKs without emptying an untouched parent" {
@@ -599,7 +653,7 @@ const NativeResetDiagnosticStage = enum { planning, existing_job, admitted };
 var native_reset_job_observations: std.atomic.Value(u16) = .init(0);
 fn diagnoseNativeResetJob(a: std.mem.Allocator, bytes: []const u8) void {
     if (comptime @import("builtin").mode == .debug) {
-        var parsed = std.json.parseFromSlice(jobs.JobState, a, bytes, .{}) catch return;
+        var parsed = record_reader.parseFromSlice(jobs.JobState, a, bytes, .{}) catch return;
         defer parsed.deinit();
         const job = parsed.value;
         const has_reason = job.last_error != null or job.staging_failure.len != 0;
@@ -695,7 +749,7 @@ fn recoverNativeLossObserved(server: *server_mod.ApiHttpServer, backing: std.mem
         };
     }
     const selected = selected_tables.items;
-    std.mem.sort(records.TableRecord, selected, {}, struct {
+    stable_sort.sort(records.TableRecord, selected, {}, struct {
         fn less(_: void, left: records.TableRecord, right: records.TableRecord) bool {
             return left.table_id < right.table_id;
         }
@@ -754,20 +808,20 @@ fn recoverNativeLossObserved(server: *server_mod.ApiHttpServer, backing: std.mem
             var identity_response = (try reads.lookup(a, before.name, old.start_key, .{ .relational_topology_json = "{\"mode\":\"identity\"}", .execution_deadline_ns = (try context.platformDeadline()).deadline_ns, .cancellation = context.cancellation }, .read_index)) orelse return error.TableGenerationChanged;
             defer identity_response.deinit(a);
             const Native = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity;
-            const native = try std.json.parseFromSliceLeaky(Native, a, identity_response.json, .{ .ignore_unknown_fields = true });
+            const native = try record_reader.parseFromSliceLeaky(Native, a, identity_response.json, .{ .ignore_unknown_fields = true });
             if (native.namespace.table_id != before.table_id or native.namespace.shard_id != metadata.rangeDocIdentityShardId(old) or native.namespace.range_id != metadata.rangeDocIdentityRangeId(old)) return error.TableGenerationChanged;
             try native.requireGenerationHandoffReceipts();
             fences[0] = .{ .transition_id = std.mem.readInt(u64, id[0..8], .little), .attempt = 1, .admission_epoch = native.next_epoch, .owner_group_id = old.group_id, .peer_group_id = group, .role = .rewrite_source, .namespace = native.namespace, .catalog_digest = native.catalog_digest };
             var response = (try reads.lookup(a, before.name, old.start_key, .{ .relational_topology_json = "{\"mode\":\"generation_handoff_summary\"}", .execution_deadline_ns = (try context.platformDeadline()).deadline_ns, .cancellation = context.cancellation }, .read_index)) orelse return error.TableGenerationChanged;
             defer response.deinit(a);
-            const summary = try std.json.parseFromSliceLeaky(@import("antfly_local_sources").storage_db_empty_generation_handoff.Summary, a, response.json, .{ .allocate = .alloc_always });
+            const summary = try record_reader.parseFromSliceLeaky(@import("antfly_local_sources").storage_db_empty_generation_handoff.Summary, a, response.json, .{ .allocate = .alloc_always });
             if (!summary.namespace.eql(native.namespace) or summary.intent != null or summary.seal != null) return error.TableGenerationChanged;
             handoffs[0] = .{ .source_group_id = old.group_id, .target_group_id = group, .source_namespace = summary.namespace, .admissions = summary.admissions, .admissions_digest = summary.admissions_digest, .retired_digest = summary.retired_digest, .retired_count = summary.retired_count };
         }
         target.* = .{ .source_table_id = before.table_id, .table = table, .catalog_binding = binding, .ranges = ranges, .empty_generation = true, .graph_retirement_digest = graph_digest, .generation_handoffs = handoffs, .native_reset = guard, .replace = .{ .table = before, .ranges = old_ranges.items, .fences = fences } };
     }
     const sequence_bytes = try server.source.systemCatalog(a, context, .{ .sql_column_sequence_handoffs = .{ .targets = planned, .restart = false } });
-    const with_sequences = try std.json.parseFromSliceLeaky([]stages.Target, a, sequence_bytes, .{});
+    const with_sequences = try record_reader.parseFromSliceLeaky([]stages.Target, a, sequence_bytes, .{});
     // Trigger provenance shares the actual native source directory; neither
     // recovery nor an ordinal-derived reconstruction invents old column IDs.
     var incarnation: [16]u8 = undefined;
@@ -776,7 +830,7 @@ fn recoverNativeLossObserved(server: *server_mod.ApiHttpServer, backing: std.mem
         if (!try stages.needsTriggerHandoff(a, before.schema_json)) continue;
         const captured = try loadRecoveryCapture(server, a, context, &captures, .{ .table_id = before.table_id, .expected_revision = revision });
         if (captured.relation.source.value != .table) return error.CatalogGenerationChanged;
-        const columns = try std.json.parseFromSliceLeaky(@import("antfly_local_sources").system_catalog_column_identities.State, a, captured.relation.source.value.table.column_identities_json orelse return error.CatalogGenerationChanged, .{});
+        const columns = try record_reader.parseFromSliceLeaky(@import("antfly_local_sources").system_catalog_column_identities.State, a, captured.relation.source.value.table.column_identities_json orelse return error.CatalogGenerationChanged, .{});
         try stages.prepareTargetTriggersAlloc(a, target, .{ .source_schema_json = before.schema_json, .source_columns = columns, .destination_incarnation = incarnation });
     }
     // Carry only the approved drop intent across a lost native image.
@@ -843,7 +897,7 @@ fn buildRecoveryExternalParents(server: *server_mod.ApiHttpServer, context: oper
                 if (parent_ranges > 4096) return error.SqlProgramLimitExceeded;
                 var response = (try reads.lookup(a, parent.name, range.start_key, .{ .relational_topology_json = "{\"mode\":\"generation_handoff_summary\"}", .execution_deadline_ns = (try context.platformDeadline()).deadline_ns, .cancellation = context.cancellation }, .read_index)) orelse return error.TableGenerationChanged;
                 defer response.deinit(a);
-                const summary = try std.json.parseFromSliceLeaky(@import("antfly_local_sources").storage_db_empty_generation_handoff.Summary, a, response.json, .{ .allocate = .alloc_always });
+                const summary = try record_reader.parseFromSliceLeaky(@import("antfly_local_sources").storage_db_empty_generation_handoff.Summary, a, response.json, .{ .allocate = .alloc_always });
                 if (summary.namespace.table_id != parent.table_id or summary.namespace.shard_id != metadata.rangeDocIdentityShardId(range) or summary.namespace.range_id != metadata.rangeDocIdentityRangeId(range) or summary.intent != null or summary.seal != null) return error.TableGenerationChanged;
                 const accepted = for (summary.admissions) |scope| {
                     if (scope.child_table_id == child.table_id and std.mem.eql(u8, scope.child_table_name, child.name) and std.mem.eql(u8, scope.constraint_name, fk.name)) break scope.active_generation orelse return error.GenerationAdmissionChanged;
@@ -881,7 +935,7 @@ fn buildRecoveryExternalParents(server: *server_mod.ApiHttpServer, context: oper
             var response = (try reads.lookup(a, draft.table.name, range.start_key, .{ .relational_topology_json = "{\"mode\":\"identity\"}", .execution_deadline_ns = (try context.platformDeadline()).deadline_ns, .cancellation = context.cancellation }, .read_index)) orelse return error.TableGenerationChanged;
             defer response.deinit(a);
             const Native = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity;
-            const native = try std.json.parseFromSliceLeaky(Native, a, response.json, .{ .ignore_unknown_fields = true });
+            const native = try record_reader.parseFromSliceLeaky(Native, a, response.json, .{ .ignore_unknown_fields = true });
             if (native.namespace.table_id != draft.table.table_id or native.namespace.shard_id != metadata.rangeDocIdentityShardId(range) or native.namespace.range_id != metadata.rangeDocIdentityRangeId(range)) return error.TableGenerationChanged;
             try native.requireGenerationHandoffReceipts();
             fence.* = .{ .transition_id = std.mem.readInt(u64, id[0..8], .little), .attempt = 1, .admission_epoch = native.next_epoch, .owner_group_id = range.group_id, .peer_group_id = range.group_id, .role = .truncate_parent, .namespace = native.namespace, .catalog_digest = native.catalog_digest };
@@ -900,7 +954,7 @@ fn loadRecoveryCapture(server: *server_mod.ApiHttpServer, a: std.mem.Allocator, 
     }
     if (captures.items.len == 256) return error.SqlProgramLimitExceeded;
     const bytes = try server.source.systemCatalog(a, context, .{ .sql_relation_boot_read = .{ .recovery_capture = request } });
-    const value = try std.json.parseFromSliceLeaky(RecoveryCapture, a, bytes, .{});
+    const value = try record_reader.parseFromSliceLeaky(RecoveryCapture, a, bytes, .{});
     if (captures.items.len != 0 and (value.relation.revision != captures.items[0].relation.revision or !std.meta.eql(value.relation.epoch, captures.items[0].relation.epoch))) return error.CatalogGenerationChanged;
     try captures.append(a, value);
     return value;

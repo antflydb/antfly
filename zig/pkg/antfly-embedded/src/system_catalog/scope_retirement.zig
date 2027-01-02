@@ -17,6 +17,8 @@
 //! publication contract, not authority to delete a table or terminate a backend.
 //! Physical retirement remains the responsibility of native owner protocols.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const domain = @import("domain.zig");
 const privileges = @import("privileges.zig");
 const A = std.mem.Allocator;
@@ -85,7 +87,7 @@ pub const Table = struct {
             std.mem.indexOfScalar(u8, self.physical_name, 0) != null or !std.unicode.utf8ValidateSlice(self.physical_name) or
             std.mem.allEqual(u8, &self.definition, 0) or std.mem.allEqual(u8, &self.ranges, 0) or self.preimage.len == 0 or self.preimage.len > max_manifest_bytes) return error.InvalidScopeRetirement;
         if (!std.mem.eql(u8, &self.definition, &definitionDigest(self.preimage))) return error.InvalidScopeRetirement;
-        var header = try std.json.parseFromSlice(struct { table_id: u64, name: []const u8 }, a, self.preimage, .{ .ignore_unknown_fields = true });
+        var header = try record_reader.parseFromSlice(struct { table_id: u64, name: []const u8 }, a, self.preimage, .{ .ignore_unknown_fields = true });
         defer header.deinit();
         if (header.value.table_id != self.id or !std.mem.eql(u8, header.value.name, self.physical_name)) return error.InvalidScopeRetirement;
     }
@@ -134,7 +136,7 @@ pub const Dependency = struct {
             if (self.resource) |resource| if (!std.mem.eql(u8, resource.storage_name, table.physical_name)) return error.InvalidScopeRetirement;
             if (self.view_owner) |view| {
                 if (view == 0 or self.resource != null) return error.InvalidScopeRetirement;
-                var header = try std.json.parseFromSlice(struct { sql_materialized_view_id: ?u64 = null }, a, table.preimage, .{ .ignore_unknown_fields = true });
+                var header = try record_reader.parseFromSlice(struct { sql_materialized_view_id: ?u64 = null }, a, table.preimage, .{ .ignore_unknown_fields = true });
                 defer header.deinit();
                 if (header.value.sql_materialized_view_id != view) return error.InvalidScopeRetirement;
             }
@@ -353,7 +355,7 @@ pub const Manifest = struct {
         for (self.dependencies) |dependency| if (dependency.view_owner) |view| {
             const resource = retired_views.get(view) orelse return error.InvalidScopeRetirement;
             const Header = struct { materialization: ?struct { table_id: u64, storage_name: []const u8 } = null };
-            var header = try std.json.parseFromSlice(Header, a, resource.source_json, .{ .ignore_unknown_fields = true });
+            var header = try record_reader.parseFromSlice(Header, a, resource.source_json, .{ .ignore_unknown_fields = true });
             defer header.deinit();
             const generation = header.value.materialization orelse return error.InvalidScopeRetirement;
             if (generation.table_id != dependency.id or !std.mem.eql(u8, generation.storage_name, dependency.table.?.physical_name)) return error.InvalidScopeRetirement;
@@ -405,7 +407,7 @@ pub const Manifest = struct {
             const resource = dependency.resource orelse return error.InvalidScopeRetirement;
             try counters.append(a, .{ .sequence_id = resource.id, .namespace_id = resource.parent_id, .incarnation = self.metadata_incarnation });
         };
-        std.mem.sort(sequences.DefaultRetirement, counters.items, {}, struct {
+        stable_sort.sort(sequences.DefaultRetirement, counters.items, {}, struct {
             fn less(_: void, left: sequences.DefaultRetirement, right: sequences.DefaultRetirement) bool {
                 return left.sequence_id < right.sequence_id;
             }
@@ -423,7 +425,7 @@ pub const Manifest = struct {
             try table.validate(a);
             table.physical_name = try a.dupe(u8, table.physical_name);
             table.preimage = try a.dupe(u8, table.preimage);
-            const header = try std.json.parseFromSliceLeaky(struct { schema_json: []const u8 = "{}" }, a, table.preimage, .{ .ignore_unknown_fields = true });
+            const header = try record_reader.parseFromSliceLeaky(struct { schema_json: []const u8 = "{}" }, a, table.preimage, .{ .ignore_unknown_fields = true });
             const schema = if (header.schema_json.len == 0) "{}" else header.schema_json;
             try inputs.append(a, .{ .table_id = table.id, .name = table.physical_name, .schema_json = schema });
             try survivors.append(a, .{ .dependency = @intCast(ordinal), .before = table, .schema_after = schema });
@@ -578,13 +580,13 @@ pub fn capture(a: A, reader: anytype, group: u64, scope: Scope, incarnation: [16
             }
         }
     }
-    std.mem.sort(domain.Resource, resources.items, {}, resourceLess);
+    stable_sort.sort(domain.Resource, resources.items, {}, resourceLess);
     var tables: std.ArrayList(Table) = .empty;
     for (resources.items) |resource| if (resource.kind == .table) {
         if (tables.items.len == max_tables) return error.SqlProgramLimitExceeded;
         try tables.append(a, try reader.table(resource));
     };
-    std.mem.sort(Table, tables.items, {}, struct {
+    stable_sort.sort(Table, tables.items, {}, struct {
         fn less(_: void, left: Table, right: Table) bool {
             return left.id < right.id;
         }
@@ -750,7 +752,7 @@ fn exerciseManifest(a: A) !void {
         .{ .kind = .routine, .id = 13, .parent_id = 10, .name = "audit", .signature = "text" },
         .{ .kind = .routine, .id = 14, .parent_id = 10, .name = "audit", .signature = "bigint" },
     };
-    std.mem.sort(domain.Resource, &resources, {}, resourceLess);
+    stable_sort.sort(domain.Resource, &resources, {}, resourceLess);
     const preimage = "{\"table_id\":111,\"name\":\"table:111\"}";
     const tables = [_]Table{.{ .id = 111, .physical_name = "table:111", .definition = Table.definitionDigest(preimage), .ranges = @splat(4), .preimage = preimage }};
     var manifest: Manifest = .{ .metadata_group_id = 7, .scope = .{ .kind = .database, .database = database }, .metadata_incarnation = @splat(1), .catalog_revision = 17, .creator = .bootstrap, .cascade = true, .resources = &resources, .tables = &tables };
@@ -759,7 +761,7 @@ fn exerciseManifest(a: A) !void {
     try std.testing.expectEqual(@as(u16, 5), reference.resources);
     const encoded = try std.json.Stringify.valueAlloc(a, manifest, .{});
     defer a.free(encoded);
-    var cold = try std.json.parseFromSlice(Manifest, a, encoded, .{});
+    var cold = try record_reader.parseFromSlice(Manifest, a, encoded, .{});
     defer cold.deinit();
     try std.testing.expectEqualDeep(reference.digest, try cold.value.digest(a));
     manifest.metadata_group_id = 8;
@@ -856,7 +858,7 @@ fn exerciseDependencyFootprint(a: A) !void {
     try std.testing.expect(manifest.tableById(999) == null);
     const encoded = try std.json.Stringify.valueAlloc(a, manifest, .{});
     defer a.free(encoded);
-    var cold = try std.json.parseFromSlice(Manifest, a, encoded, .{});
+    var cold = try record_reader.parseFromSlice(Manifest, a, encoded, .{});
     defer cold.deinit();
     try std.testing.expectEqualDeep(reference.digest, try cold.value.digest(a));
     dependencies[1].action = .hold;

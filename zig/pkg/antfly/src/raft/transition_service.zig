@@ -44,9 +44,31 @@ const CachedMergeObservation = struct {
     observation: metadata.MergeObservation,
 };
 
+// A retry of the same split key can reuse the transition ID. Epochs
+// order attempts on a single source within one table incarnation.
+const SplitAttempt = struct {
+    table: u64,
+    source: u64,
+    destination: u64,
+    epoch: u64,
+
+    fn from(record: metadata.SplitTransitionRecord) SplitAttempt {
+        return .{
+            .table = record.table_contract.table_id,
+            .source = record.source_group_id,
+            .destination = record.destination_group_id,
+            .epoch = record.attempt_epoch,
+        };
+    }
+
+    fn newerThan(self: SplitAttempt, other: SplitAttempt) bool {
+        return self.table == other.table and self.source == other.source and self.epoch > other.epoch;
+    }
+};
+
 const CompletedSplitObservation = struct {
     transition_id: u64,
-    attempt_epoch: u64,
+    attempt: SplitAttempt,
     observation: metadata.SplitObservation,
 };
 
@@ -104,6 +126,14 @@ pub const TransitionService = struct {
     /// Deliberately uninstalled in production until the whole source snapshot
     /// and authenticated transfer capability bundle is available.
     online_driver: ?@import("../metadata/online_merge.zig").Driver = null,
+    split_driver_guard: ?struct {
+        ptr: *anyopaque,
+        allow: *const fn (*anyopaque, metadata.SplitTransitionRecord, bool) anyerror!bool,
+    } = null,
+    merge_driver_guard: ?struct {
+        ptr: *anyopaque,
+        allow: *const fn (*anyopaque, metadata.MergeTransitionRecord) anyerror!bool,
+    } = null,
     ordinary_merge_guard: ?OrdinaryMergeGuard = null,
     alloc: std.mem.Allocator,
     retry_clock: RetryClock,
@@ -194,25 +224,39 @@ pub const TransitionService = struct {
         self.* = undefined;
     }
 
+    /// A control poll may skip the empty interval between two attempts.
+    /// Preserve the executor's local phase on a repeated projection. Only
+    /// explicit updates carry phase changes for an already queued attempt.
+    pub fn hydrateSplit(self: *TransitionService, record: metadata.SplitTransitionRecord) !void {
+        return self.updateSplit(record, .projection);
+    }
+
     pub fn submitSplit(self: *TransitionService, record: metadata.SplitTransitionRecord) !void {
-        if (findCompletedSplitIndex(self.completed_split_observations.items, record.transition_id)) |index| {
-            if (self.completed_split_observations.items[index].attempt_epoch == record.attempt_epoch) {
-                // A completed attempt is idempotent. Delayed controller
-                // records must not resurrect work the local executor already
-                // drove to a terminal shard state.
-                return;
-            }
-            _ = self.removeCompletedSplit(record.transition_id);
+        return self.updateSplit(record, .delivery);
+    }
+
+    fn updateSplit(self: *TransitionService, record: metadata.SplitTransitionRecord, origin: enum { projection, delivery }) !void {
+        const attempt = SplitAttempt.from(record);
+        const completed = findCompletedSplitIndex(self.completed_split_observations.items, record.transition_id);
+        if (completed) |index| {
+            const prior = self.completed_split_observations.items[index].attempt;
+            if (prior.newerThan(attempt) or std.meta.eql(prior, attempt)) return;
         }
         if (findSplitIndex(self.pending_split.items, record.transition_id)) |index| {
             const previous = self.pending_split.items[index];
+            const prior = SplitAttempt.from(previous);
+            if (prior.newerThan(attempt)) return;
+            const observation_context_changed = !std.meta.eql(prior, attempt);
             var effective_record = record;
-            const observation_context_changed =
-                previous.attempt_epoch != record.attempt_epoch or
-                previous.source_group_id != record.source_group_id or
-                previous.destination_group_id != record.destination_group_id;
             const rollback_requested =
                 previous.rollback_reason == null and record.rollback_reason != null;
+            if (origin == .projection and !observation_context_changed) {
+                // Polls do not drive the executor phase. They may be the only
+                // delivery of the controller's decision to cancel this copy.
+                if (!rollback_requested or previous.phase == .finalized or previous.phase == .rolled_back) return;
+                effective_record = previous;
+                effective_record.rollback_reason = record.rollback_reason;
+            }
             if (!observation_context_changed) {
                 if (previous.phase == .finalized or previous.phase == .rolled_back) {
                     // Terminal shard state is immutable for one attempt.
@@ -257,6 +301,8 @@ pub const TransitionService = struct {
             errdefer deinitSplitRecord(self.alloc, &owned);
             try self.pending_split.append(self.alloc, owned);
         }
+        // Allocation failure must not forget a terminal attempt.
+        if (completed != null) _ = self.removeCompletedSplit(record.transition_id);
         self.metrics.queued_split_transitions = self.pending_split.items.len;
     }
 
@@ -466,6 +512,14 @@ pub const TransitionService = struct {
         return transitionRecordEqual(current.*, expected);
     }
 
+    fn allowMergeDriver(self: *TransitionService, record: metadata.MergeTransitionRecord) !bool {
+        if (self.merge_driver_guard) |guard| {
+            if (!try guard.allow(guard.ptr, record)) return false;
+            if (!self.pendingRecordMatches(record)) return false;
+        }
+        return true;
+    }
+
     /// Refresh read-only observations outside status/planning request paths.
     /// Non-authority replicas retain a bounded, recent snapshot for takeover.
     pub fn refreshPendingObservations(self: *TransitionService) !void {
@@ -513,6 +567,7 @@ pub const TransitionService = struct {
             if (mergeObservationFresh(&self.cached_merge_observations, record.transition_id, now_ms)) continue;
             if (retryPending(&self.merge_observation_retries, record.transition_id, now_ms)) continue;
             if (!self.pendingRecordMatches(record)) continue;
+            if (!try self.allowMergeDriver(record)) continue;
             const observation = runtime.observeMerge(record) catch |err| {
                 if (!self.pendingRecordMatches(record)) continue;
                 try recordRetry(
@@ -571,6 +626,19 @@ pub const TransitionService = struct {
                 .ready_to_finalize => result.split_ready_to_finalize += 1,
                 else => {},
             }
+            if (self.split_driver_guard) |guard| {
+                const copying = switch (state.tag) {
+                    .awaiting_source_start, .bootstrapping_destination, .replay_blocked => true,
+                    else => false,
+                };
+                const allowed = guard.allow(guard.ptr, expected, copying) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    try recordRetry(self.alloc, &self.split_retries, record.transition_id, now_ms, self.retry_jitter_salt);
+                    std.log.warn("split driver admission deferred transition_id={d} err={s}", .{ record.transition_id, @errorName(err) });
+                    continue;
+                };
+                if (!allowed or !self.pendingRecordMatches(expected)) continue;
+            }
             _ = metadata.TransitionDriver.stepSplitObserved(runtime, record, observation) catch |err| {
                 if (!self.pendingRecordMatches(expected)) continue;
                 try recordRetry(self.alloc, &self.split_retries, record.transition_id, now_ms, self.retry_jitter_salt);
@@ -603,11 +671,7 @@ pub const TransitionService = struct {
                     updated,
                 );
                 if (record.phase == .finalized or record.phase == .rolled_back) {
-                    try self.rememberCompletedSplitObservation(
-                        record.transition_id,
-                        record.attempt_epoch,
-                        updated,
-                    );
+                    try self.rememberCompletedSplitObservation(record.*, updated);
                 }
             }
             result.stepped_split += 1;
@@ -620,6 +684,7 @@ pub const TransitionService = struct {
             if (record.phase == .finalized or record.phase == .rolled_back) continue;
             if (retryPending(&self.merge_retries, record.transition_id, now_ms)) continue;
             if (!self.pendingRecordMatches(expected)) continue;
+            if (!try self.allowMergeDriver(expected)) continue;
             if (record.online == null and record.phase == .prepare and record.rollback_reason == null) {
                 if (self.online_driver) |driver| if (driver.admit) |admit| {
                     const admitted = admit(driver.ptr, record.*) catch |err| {
@@ -853,6 +918,7 @@ pub const TransitionService = struct {
             }
             if (retryPending(&self.merge_retries, record.transition_id, now_ms)) continue;
             if (!self.pendingRecordMatches(record)) continue;
+            if (!try self.allowMergeDriver(record)) continue;
             const observation = runtime.observeMerge(record) catch |err| {
                 if (!self.pendingRecordMatches(record)) continue;
                 try recordRetry(
@@ -881,11 +947,7 @@ pub const TransitionService = struct {
             const cached = self.cached_split_observations.get(record.transition_id) orelse continue;
             if (cached.attempt_epoch != record.attempt_epoch) continue;
             if (!splitObservationMatchesTerminalRecord(record, cached.observation)) continue;
-            try self.rememberCompletedSplitObservation(
-                record.transition_id,
-                record.attempt_epoch,
-                cached.observation,
-            );
+            try self.rememberCompletedSplitObservation(record, cached.observation);
         }
 
         for (self.pending_merge.items) |record| {
@@ -908,7 +970,7 @@ pub const TransitionService = struct {
                 record.transition_id,
             )) |index| blk: {
                 const observation = self.completed_split_observations.items[index];
-                break :blk observation.attempt_epoch == record.attempt_epoch and
+                break :blk std.meta.eql(observation.attempt, SplitAttempt.from(record)) and
                     splitObservationMatchesTerminalRecord(record, observation.observation);
             } else false;
             if (completed) {
@@ -959,30 +1021,25 @@ pub const TransitionService = struct {
 
     fn rememberCompletedSplitObservation(
         self: *TransitionService,
-        transition_id: u64,
-        attempt_epoch: u64,
+        record: metadata.SplitTransitionRecord,
         observation: metadata.SplitObservation,
     ) !void {
-        if (findCompletedSplitIndex(self.completed_split_observations.items, transition_id)) |index| {
-            self.completed_split_observations.items[index].attempt_epoch = attempt_epoch;
-            self.completed_split_observations.items[index].observation = observation;
+        const entry = CompletedSplitObservation{
+            .transition_id = record.transition_id,
+            .attempt = SplitAttempt.from(record),
+            .observation = observation,
+        };
+        if (findCompletedSplitIndex(self.completed_split_observations.items, record.transition_id)) |index| {
+            self.completed_split_observations.items[index] = entry;
             return;
         }
         if (self.completed_split_observations.items.len == max_completed_transition_observations) {
-            self.completed_split_observations.items[self.completed_split_evict_index] = .{
-                .transition_id = transition_id,
-                .attempt_epoch = attempt_epoch,
-                .observation = observation,
-            };
+            self.completed_split_observations.items[self.completed_split_evict_index] = entry;
             self.completed_split_evict_index =
                 (self.completed_split_evict_index + 1) % max_completed_transition_observations;
             return;
         }
-        try self.completed_split_observations.append(self.alloc, .{
-            .transition_id = transition_id,
-            .attempt_epoch = attempt_epoch,
-            .observation = observation,
-        });
+        try self.completed_split_observations.append(self.alloc, entry);
     }
 
     fn rememberCachedSplitObservation(
@@ -1259,6 +1316,9 @@ test "metadata transition driver online service never invokes ordinary merge fal
         recovered_durable: ?@import("../metadata/online_merge.zig").State = null,
         admission_mode: enum { transient, eligible, ineligible } = .transient,
         initial: @import("../metadata/online_merge.zig").State = undefined,
+        fn statementOwned(_: *anyopaque, _: metadata.MergeTransitionRecord) !bool {
+            return false;
+        }
         fn admit(ptr: *anyopaque, _: metadata.MergeTransitionRecord) !?@import("../metadata/online_merge.zig").State {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.admission_calls += 1;
@@ -1343,6 +1403,14 @@ test "metadata transition driver online service never invokes ordinary merge fal
     var capabilities: @import("../metadata/online_merge.zig").Capabilities = .{};
     inline for (comptime std.meta.fieldNames(@TypeOf(capabilities))) |reflected_name| @field(capabilities, reflected_name) = true;
     service.online_driver = .{ .ptr = &stub, .capabilities = capabilities, .observe = Stub.observe, .execute = Stub.execute, .compare_and_set = Stub.cas, .admit = Stub.admit };
+    // A statement nomination is also a plain prepare row. Neither a
+    // follower's observation nor a leader's admission may start legacy I/O.
+    service.merge_driver_guard = .{ .ptr = &stub, .allow = Stub.statementOwned };
+    try service.refreshPendingObservations();
+    try std.testing.expectEqual(0, (try service.stepPending()).stepped_merge);
+    try std.testing.expectEqual(0, stub.admission_calls);
+    try std.testing.expectEqual(0, stub.ordinary_calls);
+    service.merge_driver_guard = null;
     _ = try service.stepPending();
     try std.testing.expectEqual(@as(usize, 1), stub.admission_calls);
     try std.testing.expectEqual(@as(usize, 0), stub.ordinary_calls);
@@ -2141,7 +2209,7 @@ test "transition service compaction preserves live records after terminal record
         .phase = .replay_deltas,
         .split_key = "doc:t",
     });
-    try svc.rememberCompletedSplitObservation(2, 1, .{ .status = .{
+    try svc.rememberCompletedSplitObservation(svc.pending_split.items[1], .{ .status = .{
         .phase = .finalized,
         .source_split_phase = .none,
         .bootstrapped = true,
@@ -2208,7 +2276,8 @@ test "transition service invalidates completed observations only on resubmit" {
     var svc = try TransitionService.init(std.testing.allocator, .{});
     defer svc.deinit();
 
-    try svc.rememberCompletedSplitObservation(17, 1, .{
+    const prior: metadata.SplitTransitionRecord = .{ .transition_id = 17, .attempt_epoch = 1, .source_group_id = 71, .destination_group_id = 72 };
+    try svc.rememberCompletedSplitObservation(prior, .{
         .status = .{
             .phase = .rolled_back,
             .source_split_phase = null,
@@ -2221,13 +2290,14 @@ test "transition service invalidates completed observations only on resubmit" {
             .dest_delta_sequence = 0,
         },
     });
+    try svc.hydrateSplit(prior);
     try std.testing.expect(svc.hasCompletedSplit(17));
-    try svc.submitSplit(.{
-        .transition_id = 17,
-        .attempt_epoch = 2,
-        .source_group_id = 71,
-        .destination_group_id = 72,
-    });
+    try std.testing.expectEqual(0, svc.pending_split.items.len);
+    var retry = prior;
+    retry.attempt_epoch += 1;
+    try svc.hydrateSplit(retry);
+    try svc.hydrateSplit(prior);
+    try std.testing.expectEqual(2, svc.splitRecord(17).?.attempt_epoch);
     try std.testing.expect(!svc.hasCompletedSplit(17));
     try std.testing.expectEqual(@as(usize, 1), svc.pending_split.items.len);
     try std.testing.expect(svc.removeSplit(17));

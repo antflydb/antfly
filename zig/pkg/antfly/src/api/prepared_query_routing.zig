@@ -17,6 +17,7 @@
 //! normally. New peers require a matching catalog fence before consuming it;
 //! the operation layer still validates that fence against local storage.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const types = @import("antfly_local_sources").storage_db_types;
 const metadata = @import("../metadata/api.zig");
 pub const header_name = "x-antfly-prepared-query-routing";
@@ -52,11 +53,11 @@ pub fn apply(alloc: std.mem.Allocator, table: []const u8, encoded: ?[]const u8, 
     const fence_bytes = fence_json orelse return false;
     // Bound this header independently of request-body limits.
     if (bytes.len > 8192) return error.InvalidQueryRequest;
-    var parsed = std.json.parseFromSlice(Envelope, alloc, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidQueryRequest;
+    var parsed = record_reader.parseFromSlice(Envelope, alloc, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidQueryRequest;
     defer parsed.deinit();
     const value = parsed.value;
     if (value.version != 1) return false;
-    var fence = std.json.parseFromSlice(metadata.CatalogRouteFence, alloc, fence_bytes, .{}) catch return error.InvalidCatalogRouteFence;
+    var fence = record_reader.parseFromSlice(metadata.CatalogRouteFence, alloc, fence_bytes, .{}) catch return error.InvalidCatalogRouteFence;
     defer fence.deinit();
     try fence.value.validate();
     if (value.table_id == 0 or value.table_id != fence.value.table_id or !std.mem.eql(u8, table, value.table_name)) return error.InvalidCatalogRouteFence;

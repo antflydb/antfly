@@ -18,10 +18,13 @@
 
 import base64
 import errno
+import hashlib
 import json
+import re
 import secrets
 import sys
 import time
+from itertools import cycle
 from urllib.error import URLError
 from urllib.parse import quote
 
@@ -29,6 +32,7 @@ from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run, vote
 from recovery.batch_admission import precommit_retry_delay
 from recovery.evidence import data_root_id, unique_fields
 from recovery.kind import main, rotation_scripts
+from recovery.kind_wal import sample_initial_wals
 from recovery.kind_receipts import (
     DataProgress,
     checked_groups,
@@ -51,6 +55,72 @@ DATA = (4, 5, 6)
 ROLES = ("wal", "primary", "data")
 
 
+def _proof_hex(value, size):
+    return (
+        isinstance(value, str)
+        and len(value) == 2 * size
+        and re.fullmatch("[0-9a-f]+", value) is not None
+    )
+
+
+def _matches_root(observed, expected):
+    # JSON floats compare equal to integer IDs in Python.
+    return (
+        observed == expected
+        and type(observed["node_id"]) is int
+        and type(observed["store_id"]) is int
+    )
+
+
+def _owned_root_proof(proof, node, store, incarnation):
+    """Check the CLI's public binding before POST. The server verifies both signatures."""
+    if not isinstance(proof, dict) or proof.keys() != {
+        "identity",
+        "signature",
+        "mldsa87",
+    }:
+        return False
+    binding = proof["mldsa87"]
+    if (
+        not isinstance(binding, dict)
+        or binding.keys() != {"public_key", "signature"}
+        or not _proof_hex(binding["public_key"], 2592)
+        or not _proof_hex(binding["signature"], 4627)
+        or not _proof_hex(proof["signature"], 64)
+    ):
+        return False
+    # Match root_signing_identity.pqKeyId over the decoded verifier bytes.
+    pin = hashlib.sha256(
+        b"antfly/root-key/v2/ml-dsa-87" + bytes.fromhex(binding["public_key"])
+    ).hexdigest()
+    root = store["replica_root_incarnation"]
+    key = store["replica_root_public_key"]
+    # Fixed byte arrays in the native catalog can be UTF-8 strings or octets.
+    if isinstance(key, str):
+        key = key.encode()
+    elif isinstance(key, list) and all(type(n) is int and 0 <= n <= 255 for n in key):
+        key = bytes(key)
+    else:
+        return False
+    return (
+        type(root) is int
+        and 0 < root < 2**128
+        and len(key) == 32
+        and any(key)
+        and _matches_root(
+            proof["identity"],
+            dict(
+                metadata_incarnation=incarnation,
+                node_id=node,
+                store_id=node,
+                root_incarnation=str(root),
+                public_key=key.hex(),
+                pq_key_id=pin,
+            ),
+        )
+    )
+
+
 class DataDrill(Drill):
     diagnostic_nodes = (*NODES, *DATA)
     shards = 1
@@ -58,6 +128,7 @@ class DataDrill(Drill):
     def __init__(self, kubeconfig, cluster, image):
         super().__init__(kubeconfig, cluster, image)
         self.data_roots = {}
+        self.wal_pins = {}
         self.applied_indexes = {}
         self.rotation_progress = None
         self.checkpoint_prefixes = CheckpointPrefixes()
@@ -192,7 +263,7 @@ class DataDrill(Drill):
             self.launch(node, 1)
         for node in DATA:
             self.connect(node)
-        self.wait_for_registration()
+        self.enroll_store_roots(self.wait_for_registration())
 
     def wait_for_registration(self):
         # Initial admission can precede local root recovery. Require another
@@ -212,35 +283,199 @@ class DataDrill(Drill):
             except (TimeoutError, URLError, ConnectionError):
                 status = 503
             if status == 200:
+                snapshot = json.loads(body, object_pairs_hook=unique_fields)
+                if snapshot["status"]["metadata_incarnation"] != self.incarnation:
+                    raise RuntimeError("unexpected catalog incarnation")
+                stores = {row["store_id"]: row for row in snapshot["stores"]}
+                if len(stores) != len(snapshot["stores"]) or any(
+                    node not in DATA or row["node_id"] != node
+                    for node, row in stores.items()
+                ):
+                    raise RuntimeError("unexpected data store owner")
                 live = {
-                    int(store["store_id"]): int(store["status_generation"])
-                    for store in json.loads(body)["stores"]
-                    if store["live"] is True and store["status_generation"]
+                    node: int(row["status_generation"])
+                    for node, row in stores.items()
+                    if row["live"] is True
+                    and row["status_generation"]
+                    and row["reporter_incarnation"]
+                    and row["replica_root_incarnation"]
+                    and any(row["replica_root_public_key"])
                 }
                 if set(live) != set(DATA):
                     baseline = None
                 elif baseline is None or any(live[n] < baseline[n] for n in DATA):
                     baseline = live
                 elif all(live[n] > baseline[n] for n in DATA):
-                    return
+                    return stores
             elif status not in (409, 503):
                 raise RuntimeError(f"data registration check failed with HTTP {status}")
             time.sleep(0.5)
         raise TimeoutError("waiting for live data store reports")
 
-    def call(self, node, suffix, body=None, *, request_deadline=None):
+    def public(self, node, path, body, *, request_deadline):
         password = self.api.credentials["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"]
         auth = base64.b64encode(f"admin:{password}".encode()).decode()
         return request(
             self.api,
             node,
             "GET" if body is None else "POST",
-            "/db/v1/tables/" + self.table + suffix,
+            "/db/v1/" + path,
             body,
             signed=False,
             headers={"Authorization": "Basic " + auth},
             request_deadline=request_deadline,
         )
+
+    def call(self, node, suffix, body=None, *, request_deadline=None):
+        return self.public(
+            node,
+            "tables/" + self.table + suffix,
+            body,
+            request_deadline=request_deadline,
+        )
+
+    def store_root_proof(self, node, store):
+        # Sign only in the owner pod in this drill's namespace. The catalog
+        # can confirm the identity, never select the pod, path or incarnation.
+        raw = run(
+            self.kube
+            + [
+                "exec",
+                f"voter-{node}",
+                "--",
+                CLI,
+                "internal",
+                "store-root",
+                "proof",
+                "--replica-root-dir",
+                "/disk/replicas",
+                "--metadata-incarnation",
+                self.incarnation,
+                "--node-id",
+                str(node),
+                "--store-id",
+                str(node),
+            ]
+        )
+        try:
+            proof = json.loads(raw, object_pairs_hook=unique_fields)
+            if not _owned_root_proof(proof, node, store, self.incarnation):
+                raise ValueError
+        except (KeyError, ValueError, RecursionError):
+            raise RuntimeError(
+                f"unexpected store-root proof for voter {node}"
+            ) from None
+        return proof
+
+    def enroll_store_roots(self, stores):
+        proofs = [self.store_root_proof(node, stores[node]) for node in DATA]
+        # Pin the checkpoint byte order used by stores() during rotation.
+        roots = {}
+        for proof in proofs:
+            identity = proof["identity"]
+            root = int(identity["root_incarnation"])
+            roots[identity["node_id"]] = root.to_bytes(16, "little").hex()
+        for field in ("root_incarnation", "public_key", "pq_key_id"):
+            if len({p["identity"][field] for p in proofs}) != len(DATA):
+                raise RuntimeError(f"duplicate voter root {field}")
+        routes = cycle(DATA)
+
+        def post(action, payload, deadline):
+            try:
+                return self.public(
+                    next(routes),
+                    "store-roots/" + action,
+                    payload,
+                    request_deadline=min(deadline, time.monotonic() + 8),
+                )
+            except (TimeoutError, URLError, ConnectionError):
+                return None, None
+
+        for proof in proofs:
+            identity = proof["identity"]
+            deadline = time.monotonic() + 30
+            # request() retries only proven non-application. A missing or
+            # uncertain reply permits only observation from another gateway.
+            status, raw = post("enroll", proof, deadline)
+            if status == 200:
+                if not _matches_root(
+                    json.loads(raw, object_pairs_hook=unique_fields), identity
+                ):
+                    raise RuntimeError("store-root enrollment identity mismatch")
+            elif status is not None:
+                try:
+                    error = json.loads(raw)
+                except ValueError:
+                    error = raw.strip()
+                if isinstance(error, dict):
+                    error = error.get("code") or error.get("error")
+                if status != 503 or error not in (
+                    b"MetadataMutationOutcomeUnknown",
+                    "MetadataMutationOutcomeUnknown",
+                ):
+                    raise RuntimeError(
+                        f"store-root enrollment failed with HTTP {status}"
+                    )
+            while time.monotonic() < deadline:
+                status, raw = post("enrollment-status", identity, deadline)
+                if status == 200:
+                    if not _matches_root(
+                        json.loads(raw, object_pairs_hook=unique_fields), identity
+                    ):
+                        raise RuntimeError("store-root status identity mismatch")
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("store-root confirmation exceeded deadline")
+                    break
+                if status not in (None, 404, 503, 504):
+                    raise RuntimeError(f"store-root status failed with HTTP {status}")
+                time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+            else:
+                raise TimeoutError(
+                    f"store-root confirmation for voter {identity['node_id']}"
+                )
+        self.data_roots = roots
+
+    def create_table(self):
+        status, raw = self.call(DATA[0], "", {"num_shards": self.shards})
+        if status not in (200, 201, 202):
+            raise RuntimeError(f"table create failed with HTTP {status}")
+        table = json.loads(raw, object_pairs_hook=unique_fields)
+        if status == 202 and table.get("status") not in (
+            "committed_visibility_pending",
+            "committed_repair_required",
+        ):
+            raise RuntimeError("unexpected table create outcome")
+        # A committed 202 may omit the ID. Pin the first visible identity
+        # and never repeat CREATE while publication or repair is pending.
+        table_id = None
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            visible = status in (200, 201)
+            if (visible or "name" in table) and table.get("name") != self.table:
+                raise RuntimeError("unexpected table name")
+            if visible or "table_id" in table:
+                current = str(table.get("table_id"))
+                current = int(current) if current.isdecimal() else 0
+                if current <= 0 or table_id not in (None, current):
+                    raise RuntimeError("unexpected table identity")
+                table_id = current
+            if visible and table.get("statement_ready") is True:
+                return table_id
+            time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                break
+            try:
+                status, raw = self.call(DATA[0], "", request_deadline=deadline)
+            except (TimeoutError, URLError, ConnectionError):
+                status = 503
+            if status not in (200, 404, 503):
+                raise RuntimeError(f"table observation failed with HTTP {status}")
+            table = (
+                json.loads(raw, object_pairs_hook=unique_fields)
+                if status == 200
+                else {}
+            )
+        raise TimeoutError("waiting for statement-ready recovery table")
 
     def placement(self):
         status, body = request(
@@ -470,15 +705,10 @@ class DataDrill(Drill):
                     self.check_rows(current, local=True)
 
     def stores(self, node, *, capture=None):
-        root = "/disk/replicas"
-
-        def read(path):
-            out = run(
-                self.kube + ["exec", f"voter-{node}", "--", "base64", root + "/" + path]
-            )
-            return base64.b64decode(out)
-
-        identity = data_root_id(read("root_identity.checkpoint")).hex()
+        pins = sample_initial_wals(
+            run, self.kube, node, self.groups, self.incarnation.encode().hex()
+        )
+        identity = data_root_id(pins.root).hex()
         if self.data_roots.get(node, identity) != identity or any(
             other != node and root_id == identity
             for other, root_id in self.data_roots.items()
@@ -486,26 +716,22 @@ class DataDrill(Drill):
             raise RuntimeError("changed or duplicate voter root")
         applications = {}
         indexes = {}
-        cursors = {}
-        for group in self.groups:
-            cursor = read(f"group-{group}/node-{node}/quepaxa-applied.v1")
-            app, index = applied_checkpoint(cursor, group)
+        for group, cursor in pins.cursors:
+            app, index = applied_checkpoint(cursor, group, allow_restored=False)
             if index < self.applied_indexes.get((node, group), 0):
                 raise RuntimeError("voter checkpoint regressed")
             self.checkpoint_prefixes.observe(Shard(group, app), index, cursor[28:60])
-            cursors[str(group)] = cursor.hex()
             applications[group] = app
             indexes[node, group] = index
         if applications != getattr(self, "applications", applications):
             raise RuntimeError("inconsistent WAL application")
-        targets = data_targets(
-            node, self.incarnation.encode().hex(), applications, identity
-        )
+        targets = data_targets(node, pins.incarnation, applications, identity)
         self.applications = applications
         self.data_roots[node] = identity
+        self.wal_pins[node] = pins
         self.applied_indexes.update(indexes)
         if capture is not None:
-            capture[str(node)] = cursors
+            capture[str(node)] = pins.encoded()
         return targets
 
     def capture_data_checkpoints(self, *, offline=None):
@@ -533,7 +759,7 @@ class DataDrill(Drill):
     def rotation(self, node):
         if node in NODES:
             return super().rotation(node)
-        return rotation_scripts(CLI, self.targets)
+        return rotation_scripts(CLI, self.targets, wal_pins=self.wal_pins[node])
 
     def verify_fleet(self):
         verified = super().verify_fleet()
@@ -543,6 +769,7 @@ class DataDrill(Drill):
             if voter not in self.forwards:
                 raise RuntimeError(f"data voter {voter} unavailable")
             self.check_rows(voter, local=True)
+            self.stores(voter)
         return dict(
             verified,
             **self.group_fields(),
@@ -570,12 +797,14 @@ class DataDrill(Drill):
                 self.check_rows(voter, local=True)
         captures["during"] = self.wait_for_checkpoints(capture.during, offline=node)
         placements["during"] = self.observe_placement(offline=node)
-        receipts = self.restart_rotation(node, self.targets)
+        resumed = self.restart_rotation(
+            node, self.targets, wal_pins=self.wal_pins[node]
+        )
         self.check_rows(node, local=True)
         placements["after"] = self.observe_placement()
         captures["after"] = self.wait_for_checkpoints(capture.after)
         self.write(node)
-        self.complete_rotation(node, receipts)
+        self.complete_rotation(node, resumed)
         self.checkpoints[-1].update(
             data_checkpoints=captures, placement_reports=placements
         )
@@ -621,10 +850,7 @@ class DataDrill(Drill):
         self.start()
         self.docs = {}
         self.table = "recovery_" + secrets.token_hex(5)
-        status, body = self.call(4, "", {"num_shards": self.shards})
-        if status not in (200, 201):
-            raise RuntimeError((status, body[:300]))
-        self.table_id = int(json.loads(body)["table_id"])
+        self.table_id = self.create_table()
         deadline = time.monotonic() + 90
         while True:
             self.groups = self.placement()

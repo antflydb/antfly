@@ -17,6 +17,7 @@
 //! Metadata CAS binds checkpoints to the exact collection cut. Uploads for the
 //! collector share a private attempt excluded from sweeping until completion.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const gc = @import("lake_index_gc.zig");
 const lifecycle = @import("../metadata/lake_index_lifecycle.zig");
@@ -224,7 +225,7 @@ pub const Progress = struct {
                             return;
                         }
                         if (visitor.contributions) {
-                            const value = try std.json.parseFromSliceLeaky(local.metadata_lake_index_catalog.FileContribution, visitor.a, bytes, .{ .allocate = .alloc_always });
+                            const value = try record_reader.parseFromSliceLeaky(local.metadata_lake_index_catalog.FileContribution, visitor.a, bytes, .{ .allocate = .alloc_always });
                             try @import("lake_index_contributions.zig").validate(value);
                             if (!std.mem.eql(u8, key, &@import("lake_index_contributions.zig").identity(value))) return error.InvalidLakeIndexCatalog;
                             try visitor.progress.enqueue(.{ .artifact = value.artifact });
@@ -251,11 +252,7 @@ pub const Progress = struct {
             std.mem.writeInt(u64, bytes[0..8], entry.value_ptr.byte_len, .big);
             change.* = .{ .key = entry.key_ptr.*, .value = bytes };
         }
-        std.mem.sort(tree.Mutation, changes, {}, struct {
-            fn less(_: void, l: tree.Mutation, r: tree.Mutation) bool {
-                return std.mem.order(u8, l.key, r.key) == .lt;
-            }
-        }.less);
+        tree.Mutation.sortByKey(changes);
         self.value.marks = try tree.apply(self.work_a, self.page_cache.store(), self.value.marks, changes);
         self.value.work = try tree.apply(self.work_a, self.page_cache.store(), self.value.work, self.queued.items);
         const bytes = try std.json.Stringify.valueAlloc(self.a, self.value, .{});
@@ -342,7 +339,7 @@ pub fn run(collector: *gc.Collector, state: lifecycle.State) !gc.Result {
         const checkpoint_scope = (try stores.uploadScopeFromArtifactId(ref.artifact_id)) orelse return error.InvalidNativeLakeGcReference;
         if (!std.mem.eql(u8, &checkpoint_scope.domain, &domain) or checkpoint_scope.fencingToken() != collection.upload_cutoff - 1) return error.InvalidNativeLakeGcReference;
         const bytes = try artifacts.readArtifact(a, collector.store, .{ .artifact_id = ref.artifact_id, .checksum = ref.checksum, .byte_len = ref.byte_len }, collector.cancellation(), null);
-        value = try std.json.parseFromSliceLeaky(Checkpoint, a, bytes, .{ .allocate = .alloc_always });
+        value = try record_reader.parseFromSliceLeaky(Checkpoint, a, bytes, .{ .allocate = .alloc_always });
         if (value.version != 1 or value.next > value.end or value.floor != collection.upload_floor or value.cutoff != collection.upload_cutoff or !std.mem.eql(u8, &value.domain, &domain)) return error.InvalidNativeLakeGcReference;
     }
     const progress_scope: stores.UploadScope = .{ .domain = domain, .attempt = value.attempt };
@@ -381,7 +378,7 @@ pub fn run(collector: *gc.Collector, state: lifecycle.State) !gc.Result {
         const bytes = if (progress.value.next < progress.old_end) (try cursor.next() orelse return error.InvalidNativeLakeGcReference).value else progress.queued.items[@intCast(progress.value.next - progress.old_end)].value.?;
         var job_arena = std.heap.ArenaAllocator.init(progress.work_a);
         defer job_arena.deinit();
-        const job = try std.json.parseFromSliceLeaky(Job, job_arena.allocator(), bytes, .{ .allocate = .alloc_always });
+        const job = try record_reader.parseFromSliceLeaky(Job, job_arena.allocator(), bytes, .{ .allocate = .alloc_always });
         try progress.process(job);
         progress.value.next += 1;
     }
@@ -412,11 +409,7 @@ pub fn run(collector: *gc.Collector, state: lifecycle.State) !gc.Result {
         paused = true;
     };
     const sorted = try a.dupe([]const u8, visitor.ids.items);
-    std.mem.sort([]const u8, sorted, {}, struct {
-        fn less(_: void, left: []const u8, right: []const u8) bool {
-            return std.mem.order(u8, left, right) == .lt;
-        }
-    }.less);
+    @import("sort_strings.zig").sort(sorted);
     const found = try a.alloc(bool, sorted.len);
     try tree.containsMany(progress.work_a, page_cache.store(), progress.value.marks, sorted, found);
     for (sorted, found, 0..) |id, live, index| {

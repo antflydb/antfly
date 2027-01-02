@@ -17,6 +17,7 @@ from .client import (
     SchemaValidationStatus,
     SQLExecutionError,
     antfly_embedder,
+    verify_restore_progress,
 )
 from .client_generated.models import (
     BackupRequest,
@@ -331,6 +332,7 @@ __all__ = [
     "IndexEmbedderConfig",
     "EmbedderProvider",
     "antfly_embedder",
+    "verify_restore_progress",
     "AntflyException",
     "ClientCapacityError",
     "IndexMutationTemporarilyUnavailableError",

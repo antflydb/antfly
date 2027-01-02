@@ -129,7 +129,7 @@ fn retireNativeReplicationSourceRoots(
     var found_checkpoint = false;
     for (names.keys()) |name| {
         try context.ensureActive();
-        var routing = (try api_table_catalog.authoritativeTableRoutingSnapshot(scratch, catalog, name, context.deadline_ns)) orelse return error.TopologyChanged;
+        var routing = (try api_table_catalog.captureTableRouting(scratch, catalog, name, catalog.requestBudget(context), true)) orelse return error.TopologyChanged;
         defer routing.deinit(scratch);
         if (!routing.coversKeyspace() or routing.snapshot.value.metadata_group_id != authority.owner.metadata_group_id or
             !std.meta.eql(routing.snapshot.value.metadata_incarnation, @as(?[32]u8, authority.owner.metadata_incarnation)))
@@ -231,7 +231,7 @@ fn readMergeCheckpointReceiver(
     binding: [32]u8,
     context: api_operation.RequestContext,
 ) !@import("source_control.zig").checkpoint_authority.Owner {
-    var routing = (try api_table_catalog.authoritativeTableRoutingSnapshot(a, catalog, table, context.deadline_ns)) orelse return error.TopologyChanged;
+    var routing = (try api_table_catalog.captureTableRouting(a, catalog, table, catalog.requestBudget(context), true)) orelse return error.TopologyChanged;
     defer routing.deinit(a);
     const receiver = for (routing.ranges) |range| {
         if (range.group_id == receiver_group) break range;
@@ -320,13 +320,16 @@ fn advanceCheckpointOwnership(svc: anytype, a: std.mem.Allocator, state: @import
     if (snapshot.actor_revision != state.revision) return error.SourcePendingWork;
 
     const authority = if (state.checkpoint_preparation == null) donor else target;
-    var routing = (try api_table_catalog.authoritativeTableRoutingSnapshot(a, catalog, authority.table_name, context.deadline_ns)) orelse return error.TopologyChanged;
+    var routing = (try api_table_catalog.captureTableRouting(a, catalog, authority.table_name, catalog.requestBudget(context), true)) orelse return error.TopologyChanged;
     defer routing.deinit(a);
     if (state.checkpoint_preparation != null) {
-        // Preparation hands publication back to the merge driver. The
-        // source worker resumes after the donor route disappears.
-        for (routing.ranges) |range| {
-            if (range.group_id == donor.owner.group_id) return;
+        // A merge-scoped install needs the catalog's cutover or rollback
+        // proof, even if our routing view already excludes the donor.
+        if (snapshot.prepared_install == null) return;
+        if (state.checkpoint_transfer_merge_id == null) {
+            for (routing.ranges) |range| {
+                if (range.group_id == donor.owner.group_id) return;
+            }
         }
     }
     const owner_range = for (routing.ranges) |range| {

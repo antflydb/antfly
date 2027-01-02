@@ -17,6 +17,8 @@
 //! capabilities and cache ownership stay with the runtime. All system
 //! commands use the same request envelope and policy, including new tags.
 const std = @import("std");
+const delivery = @import("remote_catalog_delivery.zig");
+const record_reader = @import("antfly-json").records;
 const antfly = @import("runtime_root.zig");
 const platform_time = @import("antfly_platform").time;
 const convergence = @import("../metadata/catalog_convergence.zig");
@@ -151,17 +153,27 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             const start_ns = self.awakeNs();
             var attempts: usize = 0;
             defer if (probe and self.awakeNs() -| start_ns >= std.time.ns_per_s) {
-                std.log.debug("slow retirement read selector={s} attempts={} elapsed_ms={}", .{ @tagName(input), attempts, (self.awakeNs() -| start_ns) / std.time.ns_per_ms });
+                std.log.debug("slow catalog read selector={s} attempts={} elapsed_ms={}", .{ @tagName(input), attempts, (self.awakeNs() -| start_ns) / std.time.ns_per_ms });
             };
-            var attempt_limit_ms: u32 = if (probe and self.base_uris.len > 1) @min(500, wire_limit_ms) else wire_limit_ms;
+            const cancellation_poll_ns = 10 * std.time.ns_per_ms;
+            var retry_delay_ns: u64 = cancellation_poll_ns;
+            var attempt_limit_ms: u32 = if (probe and self.base_uris.len > 1) @min(delivery.initial_read_probe_ms, wire_limit_ms) else wire_limit_ms;
             while (true) {
                 const endpoints = self.metadataAuthorityOrder();
                 var terminal_error: ?anyerror = null;
                 var unsupported_peer = false;
                 for (0..self.base_uris.len) |attempt| {
                     try request.ensureActive();
-                    const remaining_ns = deadline -| self.awakeNs();
-                    if (remaining_ns == 0) return error.DeadlineExceeded;
+                    const now_ns = self.awakeNs();
+                    if (now_ns >= deadline) return error.DeadlineExceeded;
+                    // The caller may already have spent most of its budget.
+                    // Reserve a share for each untried voter on the initial
+                    // probe pass, even when less than 500 ms remains.
+                    const attempt_end = if (probe and attempts < self.base_uris.len)
+                        delivery.attemptDeadline(now_ns, deadline, self.base_uris.len - attempt)
+                    else
+                        deadline;
+                    const remaining_ns = attempt_end - now_ns;
                     const index = endpoints.index(attempt);
                     var client = self.metadataClient(alloc);
                     var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(request.cancellation);
@@ -170,7 +182,11 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                         @max(1, remaining_ns / std.time.ns_per_ms),
                     ));
                     attempts += 1;
-                    const read = client.readSystemCatalog(self.base_uris[index], input, attempt_ms, &cancellation) catch |err| {
+                    var sample: antfly.public_api.operation.CatalogTiming = .{};
+                    const profile = if (input == .resolve_many) request.catalog_timing else null;
+                    var accepted = false;
+                    defer if (profile) |result| result.includeAttempt(&sample, accepted);
+                    const read = client.readSystemCatalogObserved(self.base_uris[index], input, attempt_ms, &cancellation, if (profile != null) &sample else null) catch |err| {
                         switch (input.readFailure(err, self.sql_snapshot_floor != 0)) {
                             .snapshot_unavailable => return error.SqlStatementReadUnavailable,
                             .propagate => return err,
@@ -212,6 +228,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                     // A successful body alone cannot qualify the read on QuePaxa.
                     if (self.sql_snapshot_floor != 0 and input.requiresSqlSnapshotCapability() and read.sql_snapshot_version < self.sql_snapshot_floor)
                         return error.SqlStatementReadUnavailable;
+                    accepted = true;
                     self.noteMetadataAuthoritySuccess(index);
                     if (request.sql_scope_supersession_ready) |ready| ready.* = read.sql_scope_supersession_ready;
                     if (request.sql_sequence_decoder_ready) |ready| ready.* = read.sql_sequence_decoder_ready;
@@ -223,12 +240,17 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                 // peers and receiving an explicit unsupported response.
                 if (unsupported_peer) return error.UnsupportedOperation;
                 attempt_limit_ms = @min(wire_limit_ms, attempt_limit_ms *| 2);
-                // Reads can safely cross an election, unlike ambiguous mutations.
-                // Keep one absolute budget and a short cancellation-bounded pause.
-                try request.ensureActive();
-                const remaining_ns = deadline -| self.awakeNs();
-                if (remaining_ns == 0) return error.DeadlineExceeded;
-                try self.io.sleep(.fromNanoseconds(@intCast(@min(remaining_ns, 10 * std.time.ns_per_ms))), .awake);
+                // Back off only after every endpoint failed. During a sustained
+                // outage, polling cancellation must not probe the whole roster.
+                const retry_at = @min(deadline, self.awakeNs() +| retry_delay_ns);
+                retry_delay_ns = @min(250 * std.time.ns_per_ms, 2 * retry_delay_ns);
+                while (true) {
+                    try request.ensureActive();
+                    const now = self.awakeNs();
+                    if (now >= deadline) return error.DeadlineExceeded;
+                    if (now >= retry_at) break;
+                    try self.io.sleep(.fromNanoseconds(@intCast(@min(retry_at - now, cancellation_poll_ns))), .awake);
+                }
             }
         }
 
@@ -273,7 +295,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                     const head_started = self.awakeNs();
                     const bytes = try readSystemCatalog(self, alloc, bounded, .write_validation_revision);
                     defer alloc.free(bytes);
-                    var parsed = try std.json.parseFromSlice(antfly.metadata_api.MetadataHead, alloc, bytes, .{});
+                    var parsed = try record_reader.parseFromSlice(antfly.metadata_api.MetadataHead, alloc, bytes, .{});
                     defer parsed.deinit();
                     self.validation_head = parsed.value;
                     self.validation_head_started_ns = head_started;
@@ -322,7 +344,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
         fn readCatalogTable(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, context: antfly.public_api.operation.RequestContext) !?antfly.metadata.TableRecord {
             const bytes = try remoteSystemCatalog(ptr, a, context, .{ .table_record_read = name });
             defer a.free(bytes);
-            var parsed = try std.json.parseFromSlice(?antfly.metadata.TableRecord, a, bytes, .{ .allocate = .alloc_always });
+            var parsed = try record_reader.parseFromSlice(?antfly.metadata.TableRecord, a, bytes, .{ .allocate = .alloc_always });
             defer parsed.deinit();
             return if (parsed.value) |table| try antfly.metadata.table_manager.cloneTable(a, table) else null;
         }
@@ -344,6 +366,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
             try request.ensureActive();
             try input.authorizeDelegation(request);
+            if (input.policy().requiresLocalAssignment()) return error.Forbidden;
             if (input.policy().read_strategy == .write_validation) return readWriteValidation(self, alloc, request, input.write_validation);
             if (!isSystemCatalogMutation(input)) return readSystemCatalog(self, alloc, request, input);
             // Even ambiguous definition writes may have committed new topology.
@@ -576,6 +599,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
         fn remoteRestoreTable(
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
+            request: antfly.public_api.operation.RequestContext,
             table_name: []const u8,
             location_uri: []const u8,
             connection: []const u8,
@@ -583,6 +607,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             manifest: *const antfly.public_api.backups.TableBackupManifest,
         ) !void {
             const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
+            try request.ensureActive();
             const body = try std.json.Stringify.valueAlloc(alloc, .{
                 .backup_id = manifest.backup_id,
                 .artifact_backup_id = artifact_backup_id,
@@ -591,11 +616,34 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                 .manifest = manifest.*,
             }, .{});
             defer alloc.free(body);
-            try withDirectTableMutation(self, void, struct {
-                fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !void {
-                    try client.restoreTable(base_uri, ctx.table_name, ctx.body);
+            self.withMetadataMutationApiClientControlled(void, struct {
+                fn call(
+                    source: *RemoteMetadataSource,
+                    client: *antfly.metadata_http_client.MetadataHttpClient,
+                    base_uri: []const u8,
+                    forwarding: antfly.public_api.raft_mutation_forwarding.Context,
+                    ctx: anytype,
+                ) !void {
+                    // Discovery may have spent most of the original request.
+                    // Recheck its owner before dispatch on the metadata clock.
+                    const remaining_ns = @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
+                    const deadline = try requestDeadlineOnClock(ctx.request, source.awakeNs(), remaining_ns);
+                    const signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(ctx.request.cancellation);
+                    try client.restoreTableWithBudget(base_uri, ctx.table_name, ctx.body, .{
+                        .deadline_ns = deadline,
+                        .io = source.io,
+                        .cancellation = &signal,
+                    });
                 }
-            }.call, .{ .table_name = table_name, .body = body });
+            }.call, .{ .table_name = table_name, .body = body, .request = request }, request, .{ .routing = .direct }) catch |err| {
+                // Normalize exhausted discovery and proven pre-admission
+                // failures only. A lost acknowledgement must remain unknown.
+                switch (err) {
+                    error.NotLeader, error.RaftMutationRequestNotSent, error.Timeout, error.Cancelled => try request.ensureActive(),
+                    else => {},
+                }
+                return err;
+            };
             self.invalidateCache();
         }
 

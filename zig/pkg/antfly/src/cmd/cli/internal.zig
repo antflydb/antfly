@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const antfly_client = @import("antfly-client");
 const cli = @import("mod.zig");
 
@@ -110,7 +111,7 @@ fn storeRootEnroll(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
     const bytes = try cli.readFileAlloc(io, allocator, path orelse cli.argumentError("--file is required", .{}), @import("../../api/store_root_enrollment_http.zig").max_body_bytes);
     defer allocator.free(bytes);
     const proof_http = @import("../../api/store_root_enrollment_http.zig");
-    var parsed = try std.json.parseFromSlice(proof_http.Request, allocator, bytes, .{ .ignore_unknown_fields = false });
+    var parsed = try record_reader.parseFromSlice(proof_http.Request, allocator, bytes, .{ .ignore_unknown_fields = false });
     defer parsed.deinit();
     const binding = parsed.value.mldsa87 orelse return error.InvalidStoreRootEnrollment;
     _ = try parsed.value.toDomain();
@@ -149,7 +150,7 @@ fn storeRootStatus(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
     const proof_http = @import("../../api/store_root_enrollment_http.zig");
     const bytes = try cli.readFileAlloc(io, allocator, path orelse cli.argumentError("--file is required", .{}), proof_http.max_body_bytes);
     defer allocator.free(bytes);
-    var parsed = try std.json.parseFromSlice(proof_http.Request, allocator, bytes, .{ .ignore_unknown_fields = false });
+    var parsed = try record_reader.parseFromSlice(proof_http.Request, allocator, bytes, .{ .ignore_unknown_fields = false });
     defer parsed.deinit();
     const proof = try parsed.value.toDomain();
     if (proof.identity.node_id > std.math.maxInt(i64) or proof.identity.store_id > std.math.maxInt(i64))

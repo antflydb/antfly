@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const vector_codec = @import("antfly_vector").codec;
 const regex_mod = @import("antfly_regex");
@@ -1055,7 +1056,7 @@ pub const TextProjectionBatchBuilder = struct {
     store_source_columns: bool = false,
     selected_plans: std.StringHashMapUnmanaged(SelectedValueFields) = .empty,
     text_docs: std.ArrayListUnmanaged(introducer_mod.TextDocument) = .empty,
-    numeric_coverage_terminals: std.StringHashMapUnmanaged(*NumericCoverageNode) = .empty,
+    numeric_coverage_terminals: @import("../../common/string_pointer_map.zig").StringPointerMap(NumericCoverageNode) = .empty,
     numeric_coverage_emitted: std.ArrayListUnmanaged(*NumericCoverageNode) = .empty,
     numeric_coverage_root: NumericCoverageNode = .{},
     omitted_text_sources: OmittedTextSources = .empty,
@@ -1196,9 +1197,9 @@ pub const TextProjectionBatchBuilder = struct {
                         const end = if (components.index) |next| next - 1 else field.field.len;
                         const created = try alloc.create(NumericCoverageNode);
                         created.* = .{ .path = field.field[0..end] };
-                        child.value_ptr.* = created;
+                        child.set(created);
                     }
-                    node = child.value_ptr.*;
+                    node = child.value();
                 }
                 node.terminal = true;
                 try self.numeric_coverage_terminals.put(alloc, field.field, node);
@@ -3438,7 +3439,7 @@ const NumericCoverageNode = struct {
     path: []const u8 = "",
     terminal: bool = false,
     observed: ??typed_dv.NumericValue = null,
-    children: std.StringHashMapUnmanaged(*NumericCoverageNode) = .empty,
+    children: @import("../../common/string_pointer_map.zig").StringPointerMap(NumericCoverageNode) = .empty,
 
     fn rejectIncomplete(
         self: *const NumericCoverageNode,
@@ -5097,13 +5098,9 @@ fn buildRelationalRowValueFromParsedInternal(
             if (isSpecialField(required_name) or root.object.get(required_name) == null)
                 return error.InvalidBatchRequest;
         }
-        std.mem.sort(relational_row_codec.Cell, cells.items, columns, struct {
-            fn lessThan(schema_columns: []const runtime_schema.RelationalColumn, lhs: relational_row_codec.Cell, rhs: relational_row_codec.Cell) bool {
-                return std.mem.lessThan(u8, schema_columns[lhs.ordinal].name, schema_columns[rhs.ordinal].name);
-            }
-        }.lessThan);
+        relational_row_codec.sortCellsByName(cells.items, columns);
         const digest = try document_content_hash.hashRelationalSparseCellsCanonicalWithLayout(scratch, cells.items, table_schema, physical_layout);
-        std.mem.sort(relational_row_codec.Cell, cells.items, {}, ordinalSort);
+        stable_sort.sort(relational_row_codec.Cell, cells.items, {}, ordinalSort);
         break :blk digest;
     } else blk: {
         // Dense rows use worker-local ordinal scratch. Its width is at most

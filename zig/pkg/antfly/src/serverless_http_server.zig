@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const http_common = @import("raft/transport/http_common.zig");
 const serverless_http_routes = @import("serverless/api/http_routes.zig");
@@ -201,7 +202,7 @@ pub const ServerlessHttpServer = struct {
         const key = path["/secrets/".len..];
         if (req.method == .PUT) {
             if (req.body.len > 6 * @import("antfly_local_sources").common_secret_contract.max_value_bytes + 1024) return error.InvalidRequest;
-            var parsed = std.json.parseFromSlice(struct { value: []const u8 }, self.alloc, req.body, .{}) catch return error.InvalidRequest;
+            var parsed = record_reader.parseFromSlice(struct { value: []const u8 }, self.alloc, req.body, .{}) catch return error.InvalidRequest;
             defer parsed.deinit();
             var result = try store.put(self.alloc, key, parsed.value.value);
             defer result.deinit(self.alloc);

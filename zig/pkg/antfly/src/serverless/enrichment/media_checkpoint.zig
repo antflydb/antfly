@@ -18,6 +18,7 @@
 //! it never rewrites the acknowledged output prefix. The fact reachability
 //! walker owns retention of these links under the ordinary manifest lease.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const facts = @import("../build/document_facts.zig");
 const PageStore = @import("../graph_segment/page_store.zig").PageStore;
 const outputs = @import("inference_chunker").outputs;
@@ -46,7 +47,7 @@ pub fn get(a: std.mem.Allocator, document: std.json.Value) !?Group {
     const state = document.object.get("_enrichment") orelse return null;
     if (state != .object) return null;
     const raw = state.object.get("chunk_embeddings_checkpoint") orelse return null;
-    const group = try std.json.parseFromValueLeaky(Group, a, raw, .{});
+    const group = try record_reader.parseFromValueLeaky(Group, a, raw, .{});
     if ((group.format != 1 and group.format != 2) or (group.format == 2) != (group.repair_base != null) or (group.repair_base != null and (group.index_recipe == null or group.index_recipe.?.len != 64)) or group.start >= group.end or group.recipe.len != 64 or group.plan_id.len != 64 or (group.start == 0) != (group.parent == null)) return error.InvalidMediaCheckpoint;
     return group;
 }
@@ -105,7 +106,7 @@ fn expandSelected(a: std.mem.Allocator, context: Context, document: *std.json.Va
         if (next.end != current.start or next.start >= current.start or !std.mem.eql(u8, &next.key_digest, &last.key_digest) or !std.mem.eql(u8, next.recipe, last.recipe) or !std.mem.eql(u8, next.plan_id, last.plan_id) or !std.mem.eql(u8, &next.generation, &last.generation) or !std.meta.eql(next.repair_base, last.repair_base) or !optionalEqual(next.index_recipe, last.index_recipe)) return error.InvalidMediaCheckpoint;
         const encoded = try std.json.Stringify.valueAlloc(context.allocator, next, .{ .emit_null_optional_fields = false });
         defer context.allocator.free(encoded);
-        current = try std.json.parseFromSliceLeaky(Group, a, encoded, .{ .allocate = .alloc_always });
+        current = try record_reader.parseFromSliceLeaky(Group, a, encoded, .{ .allocate = .alloc_always });
     }
     var vectors = std.ArrayList(std.json.Value).empty;
     var previews = std.ArrayList(std.json.Value).empty;
@@ -135,7 +136,7 @@ fn expandSelected(a: std.mem.Allocator, context: Context, document: *std.json.Va
         const plan = media.object.get("plan_id") orelse return error.InvalidMediaCheckpoint;
         if (plan != .string or !std.mem.eql(u8, plan.string, last.plan_id)) return error.InvalidMediaCheckpoint;
         const raw_rows = media.object.get("chunks") orelse return error.InvalidMediaCheckpoint;
-        var cached = try std.json.parseFromValue([]outputs.Row, context.allocator, raw_rows, .{});
+        var cached = try record_reader.parseFromValue([]outputs.Row, context.allocator, raw_rows, .{});
         defer cached.deinit();
         if (baseline.object.get("chunk_embeddings")) |old| {
             const old_previews = baseline.object.get("chunk_preview");
@@ -152,7 +153,7 @@ fn expandSelected(a: std.mem.Allocator, context: Context, document: *std.json.Va
             if (ordinal < last.end) continue;
             const encoded = try std.json.Stringify.valueAlloc(context.allocator, row, .{});
             defer context.allocator.free(encoded);
-            try rows.append(a, try std.json.parseFromSliceLeaky(outputs.Row, a, encoded, .{ .allocate = .alloc_always }));
+            try rows.append(a, try record_reader.parseFromSliceLeaky(outputs.Row, a, encoded, .{ .allocate = .alloc_always }));
         }
     };
     try document.object.put(a, "chunk_embeddings", .{ .array = vectors.toManaged(a) });

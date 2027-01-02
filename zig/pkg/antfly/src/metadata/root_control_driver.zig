@@ -18,6 +18,7 @@
 //! CAS. Accepted work uses its original receipt for read-only recovery.
 //! A known receipt is returned even when metadata persistence fails.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const control = @import("changefeed_control.zig");
 const outcome = @import("root_control_outcome.zig");
 const intent = control.root_intent;
@@ -39,6 +40,23 @@ pub const Result = struct {
     settlement: ?intent.Settlement = null,
     reconciliation: ?intent.Reconciliation = null,
     deferred_error: ?anyerror = null,
+
+    /// Another worker may finish the operation between selecting a root
+    /// and loading its authorized state. Idle alone proves nothing. Accept
+    /// only the exact evidence the original intent could have installed.
+    pub fn forPending(self: Result, pending: intent.State) Result {
+        if (self.status != .idle or self.deferred_error != null) return self;
+        if (self.settlement) |receipt| {
+            if (self.reconciliation != null) return self;
+            pending.verifySettlement(receipt) catch return self;
+            return .{ .status = .settled, .settlement = receipt };
+        }
+        if (self.reconciliation) |observed| {
+            pending.verifyReconciliation(observed) catch return self;
+            return .{ .status = .reconciled, .reconciliation = observed };
+        }
+        return self;
+    }
 };
 fn same(a: anytype, b: @TypeOf(a)) bool {
     return std.mem.eql(u8, &a, &b);
@@ -57,7 +75,7 @@ fn mutate(svc: anytype, a: A, state: control.State, namespace: control.Namespace
     return control.mutateOnService(svc, a, .{ .id = state.id, .authority = state.authority, .owner = definition.owner, .authorization = definition.authorization, .expected_revision = state.revision, .expected_epoch = state.epoch, .mutation = .{ .root_control = .{ .namespace = namespace, .operation = operation } } }, request);
 }
 fn fence(a: A, payload: intent.Payload) !std.json.Parsed(metadata.CatalogRouteFence) {
-    return std.json.parseFromSlice(metadata.CatalogRouteFence, a, payload.fence, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+    return record_reader.parseFromSlice(metadata.CatalogRouteFence, a, payload.fence, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
 }
 fn resolveFence(policy: anytype, state: control.State, namespace: control.Namespace, frozen: metadata.CatalogRouteFence, table: []const u8, request: anytype) !metadata.CatalogRouteFence {
     const Policy = @typeInfo(@TypeOf(policy)).pointer.child;
@@ -148,13 +166,21 @@ pub fn drive(svc: anytype, policy: anytype, port: operations.Port, a: A, id: con
             const context = try policy.context(request);
             try context.ensureActive();
             const actor = try policy.newAttempt(state, namespace, request);
-            try mutate(svc, a, state, namespace, .{ .begin = .{ .sequence = pending.sequence, .actor = actor } }, request);
-            // A confirmed begin belongs only to this stack invocation. Reload
-            // before dispatch; an ACK-lost begin never reaches this branch.
+            // This invocation has not submitted any native command yet.
+            // Its unique actor appearing on the linearizable reload proves
+            // the BEGIN even if the metadata acknowledgement was lost.
+            // A later driver encountering .dispatching has no such right.
+            mutate(svc, a, state, namespace, .{ .begin = .{ .sequence = pending.sequence, .actor = actor } }, request) catch |err| {
+                if (err != error.MetadataMutationOutcomeUnknown) return err;
+            };
             var begun = load(svc, a, id, request) catch |err| return .{ .status = .ambiguous, .deferred_error = err };
             defer begun.deinit();
             const active = begun.value.roots[try begun.value.rootIndex(namespace)].pending_control orelse return error.ChangefeedConflict;
-            if (active.sequence != pending.sequence or active.stage != .dispatching or !same(active.actor, actor) or !same(active.digest, pending.digest)) return error.ChangefeedConflict;
+            if (begun.value.epoch != state.epoch or !same(begun.value.authority, state.authority) or
+                active.sequence != pending.sequence or active.ownership_epoch != pending.ownership_epoch or
+                active.grant_sequence != pending.grant_sequence or !same(active.digest, pending.digest)) return error.ChangefeedConflict;
+            if (active.stage == .prepared) return error.MetadataMutationOutcomeUnknown;
+            if (active.stage != .dispatching or !same(active.actor, actor)) return error.ChangefeedConflict;
             return perform(svc, policy, port, a, begun.value, namespace, true, request);
         },
     }

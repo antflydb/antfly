@@ -18,6 +18,7 @@
 import hashlib
 import json
 import sys
+from copy import deepcopy
 from datetime import UTC, datetime
 
 import pytest
@@ -1139,11 +1140,81 @@ def shared_proxy_routes(gcs, s3):
     return plan, events
 
 
+def add_kms_route(route, templates, when, change):
+    """Add an independently observed KMS operation alongside an archive GET."""
+    plan, events = route
+    plan["proxies"] = ["proxy"]
+    probe = "key-unwrap" if change else "kms"
+    plan["required_service_probes"].append(probe)
+    for document, template in zip(route, templates, strict=True):
+        origin, terminal = deepcopy(template["hops"][2:4])
+        for hop in (origin, terminal):
+            hop.update(id=probe + "-" + hop["id"], probe_id=probe)
+        client, server = origin["client_request"], terminal["server_request"]
+        if document is events:
+            client["observed_at"] = server["observed_at"] = when
+            if change == "kms_other_request":
+                client["request_id"] = server["request_id"] = "other"
+            if change == "kms_session":
+                origin["connection_id"] = "different-client-session"
+        elif change == "kms_policy":
+            terminal["policy"] = "require_hybrid"
+        if change and change.startswith("kms_window_"):
+            # Two requests can reuse a connection. A separate collector's
+            # earliest observation of its handshake must cover both.
+            if document is events:
+                later = "2026-12-17T11:59:25Z"
+                client["request_id"] = server["request_id"] = "other"
+                client["observed_at"] = server["observed_at"] = later
+                leg = terminal if change == "kms_window_terminal" else origin
+                leg["observed_at"] = when if change == "kms_window_touch" else later
+                if change == "kms_window_distinct":
+                    leg["connection_id"] = "other-session"
+            if change == "kms_window_link":
+                del origin["client_request"], terminal["server_request"]
+                if document is plan:
+                    plan["required_service_probes"].remove(probe)
+        if change == "kms_resource":
+            client["resource_sha256"] = server["resource_sha256"] = "bd" * 32
+        if change in (
+            "kms_principal",
+            "kms_other_request",
+            "kms_other_run",
+            "kms_other_deployment",
+        ):
+            client["principal_sha256"] = server["principal_sha256"] = "bd" * 32
+        if change == "kms_operation":
+            client["operation"] = server["operation"] = "Encrypt"
+        if change == "kms_authority":
+            # A wholly unrelated route can have consistent session claims
+            # while assigning a different target to the same request.
+            terminal["endpoint"] = "keys.example.org:443"
+            client["authority"] = server["authority"] = terminal["endpoint"]
+            if document is events:
+                terminal["connection_id"] = "other-target"
+        document["hops"].extend((origin, terminal))
+
+
 @pytest.mark.parametrize(
     "claim,conflict",
     [
         ("compatible", False),
         ("shared_proxy", False),
+        ("kms_alias", False),
+        ("kms_window_origin", True),
+        ("kms_window_terminal", True),
+        ("kms_window_link", True),
+        ("kms_window_distinct", False),
+        ("kms_window_touch", False),
+        ("kms_other_request", False),
+        ("kms_other_run", False),
+        ("kms_other_deployment", False),
+        ("kms_operation", True),
+        ("kms_principal", True),
+        ("kms_resource", True),
+        ("kms_session", True),
+        ("kms_authority", True),
+        ("kms_policy", True),
         ("leaf", True),
         ("mutual_tls", True),
         ("issuer_rotation", True),
@@ -1173,7 +1244,7 @@ def shared_proxy_routes(gcs, s3):
     ],
 )
 def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
-    tmp_path, rotation, mutual_tls, claim, conflict
+    tmp_path, rotation, mutual_tls, recovery_routes, claim, conflict
 ):
     import verify_key_retirement_evidence as fleet
     from recovery import cloudtrail, gcs_transport
@@ -1181,8 +1252,8 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
     from test_verify_aws_storage_encryption import s3_transport_fixture
     from test_verify_gcs_backup_recovery import gcs_transport_documents
 
-    # The independently approved routes have distinct archives, request
-    # IDs and principals. Only their TLS identity claims can conflict.
+    # The independently approved routes have distinct archives, media
+    # request IDs and principals. They may also observe the same KMS call.
     when = "2026-12-17T11:59:10Z"
     scope = dict(deployment="offline", run_id="restore-1")
     reports, results = {}, {}
@@ -1218,8 +1289,16 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
         else rotation[0]["hops"][1]["issuer_rotation"]["active_spki_sha256"]
     )
     interval = dict(started_at=when, completed_at=when)
-    first = dict(scope, run_id="earlier") if claim.startswith("later") else scope
-    if claim in ("independent_deployment", "other_deployment_session"):
+    first = (
+        dict(scope, run_id="earlier")
+        if claim.startswith("later") or claim == "kms_other_run"
+        else scope
+    )
+    if claim in (
+        "independent_deployment",
+        "other_deployment_session",
+        "kms_other_deployment",
+    ):
         first = dict(scope, deployment="other")
     gcs = dict(
         environment="gcs",
@@ -1243,7 +1322,9 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
             client_build_sha256="4" * 64,
         )
     events["hops"][0]["server_signature"] = (
-        "ML-DSA-87" if claim in ("compatible", "split_compatible") else "ML-DSA-65"
+        "ML-DSA-87"
+        if claim in ("compatible", "split_compatible") or claim.startswith("kms_")
+        else "ML-DSA-65"
     )
     google_route = plan, events
     connection = events["hops"][0]["connection_id"]
@@ -1337,6 +1418,15 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
             google_route[1]["hops"][-1][field] = claim == "split_negative_match"
         if claim == "split_both":
             split(google_route, (plan, events))
+    if claim.startswith("kms_"):
+        add_kms_route(google_route, recovery_routes, when, None)
+        add_kms_route((plan, events), recovery_routes, when, claim)
+        # Only the other endpoint's time proves the conflict.
+        origin, terminal = google_route[1]["hops"][-2:]
+        if claim == "kms_window_origin":
+            origin["client_request"]["observed_at"] = "2026-12-17T11:59:30Z"
+        elif claim == "kms_window_terminal":
+            terminal["server_request"]["observed_at"] = "2026-12-17T11:59:30Z"
     if claim == "shared_proxy":
         google_route = shared_proxy_routes(google_route, (plan, events))
         plan, events = google_route

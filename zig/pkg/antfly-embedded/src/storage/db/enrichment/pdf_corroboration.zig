@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const doc = @import("document_extraction.zig");
 const registry = @import("asset_producer.zig");
 const readers = @import("antfly_readers");
@@ -85,7 +86,7 @@ const LeafRegions = struct {
         if (try source.next() != .array_begin) return error.UnexpectedToken;
         var leaves: LeafRegions = .{};
         while (try source.peekNextTokenType() != .array_end) {
-            const item = try std.json.innerParse(Region, a, source, options);
+            const item = try record_reader.innerParse(Region, a, source, options);
             if (!std.mem.eql(u8, item.origin, "transcription") or item.response_model_mismatch or item.validated or item.warning != null or item.extraction_warning != null or
                 item.base_reader_attribution != null or item.reader_attribution != null) return error.UnexpectedToken;
             // A region can echo a bare name or a pin. Retain the most
@@ -173,7 +174,7 @@ pub fn completeRead(a: std.mem.Allocator, result: std.json.ObjectMap, configured
         reader_evidence: [0]struct {} = .{},
         regions: LeafRegions = .{},
     };
-    var parsed = std.json.parseFromSlice(Frame, a, raw.string, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Frame, a, raw.string, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };
@@ -315,7 +316,7 @@ fn matchesFrame(unit: doc.Unit, reader: []const u8) bool {
     };
     var storage: [2048]u8 = undefined;
     var bounded = std.heap.FixedBufferAllocator.init(&storage);
-    const frame = std.json.parseFromSliceLeaky(Frame, bounded.allocator(), unit.grounded_page_json.?, .{ .ignore_unknown_fields = true }) catch return false;
+    const frame = record_reader.parseFromSliceLeaky(Frame, bounded.allocator(), unit.grounded_page_json.?, .{ .ignore_unknown_fields = true }) catch return false;
     return frame.version == 1 and !frame.rejected_visual and frame.recovery_reader.len == 0 and
         frame.width == unit.ocr_rendered_width.? and frame.height == unit.ocr_rendered_height.? and
         std.mem.eql(u8, frame.reader, reader);
@@ -328,7 +329,7 @@ pub fn confirmed(unit: doc.Unit) bool {
     if (raw.len > 8192 or std.mem.indexOf(u8, raw, "\"embedded_text_proof\"") == null) return false;
     var storage: [2048]u8 = undefined;
     var bounded = std.heap.FixedBufferAllocator.init(&storage);
-    const envelope = std.json.parseFromSliceLeaky(struct { embedded_text_proof: Receipt }, bounded.allocator(), raw, .{ .ignore_unknown_fields = true }) catch return false;
+    const envelope = record_reader.parseFromSliceLeaky(struct { embedded_text_proof: Receipt }, bounded.allocator(), raw, .{ .ignore_unknown_fields = true }) catch return false;
     const proof = envelope.embedded_text_proof;
     return proof.version == 1 and proof.page == unit.page_number.? and readerPin(proof.reader) != null and
         std.mem.eql(u8, proof.pdf_sha256, unit.source_sha256.?) and doc.isValidSha256Hex(proof.reading_sha256) and

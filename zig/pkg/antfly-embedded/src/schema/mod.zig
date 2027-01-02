@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const storage_schema = @import("../storage/schema.zig");
 const impl = @import("table_schema_impl.zig");
 pub const sql_view_index_binding = @import("sql_view_index_binding.zig");
@@ -1008,7 +1009,7 @@ fn derivePhysicalFieldValidations(
             try appendPhysicalDocumentFieldValidations(alloc, &out, &seen_types, "", variant);
         }
     }
-    std.mem.sort(impl.PhysicalFieldValidation, out.items, {}, physicalFieldValidationLessThan);
+    stable_sort.sort(impl.PhysicalFieldValidation, out.items, {}, physicalFieldValidationLessThan);
     return try out.toOwnedSlice(alloc);
 }
 
@@ -2385,7 +2386,7 @@ pub fn bindTextProjectionPolicies(alloc: std.mem.Allocator, runtime: *storage_sc
         var paths: std.StringHashMapUnmanaged(usize) = .empty;
         defer paths.deinit(alloc);
         try appendRuntimeDocumentSchemaExactFields(alloc, &fields, &paths, declaration);
-        std.mem.sort(storage_schema.ExactField, fields.items, {}, exactFieldLessThan);
+        stable_sort.sort(storage_schema.ExactField, fields.items, {}, exactFieldLessThan);
         document.physical_exact_fields = try fields.toOwnedSlice(alloc);
     }
 }
@@ -2401,7 +2402,7 @@ fn deriveRuntimeExactDocumentFields(alloc: std.mem.Allocator, schema: ParsedTabl
     for (schema.document_schemas) |document_schema| {
         try appendRuntimeDocumentSchemaExactFields(alloc, &out, &exact_paths, document_schema);
     }
-    std.mem.sort(storage_schema.ExactField, out.items, {}, exactFieldLessThan);
+    stable_sort.sort(storage_schema.ExactField, out.items, {}, exactFieldLessThan);
     return try out.toOwnedSlice(alloc);
 }
 
@@ -2487,7 +2488,7 @@ fn appendEquivalentVariantExactFields(
         var branch_paths = std.StringHashMapUnmanaged(usize).empty;
         defer branch_paths.deinit(alloc);
         try appendRuntimeDocumentExactFields(alloc, &branch, &branch_paths, path, variant);
-        std.mem.sort(storage_schema.ExactField, branch.items, {}, exactFieldLessThan);
+        stable_sort.sort(storage_schema.ExactField, branch.items, {}, exactFieldLessThan);
         const owned_branch = try branch.toOwnedSlice(alloc);
 
         if (canonical) |fields| {
@@ -2617,7 +2618,7 @@ fn deriveRuntimeDeclaredDocumentFields(
     // reorder cannot perturb runtime schema equality or create a new physical
     // index generation. Multiple document types may contribute the same
     // shorthand declaration, so collapse exact duplicates at the same time.
-    std.mem.sort(storage_schema.DeclaredField, out.items, {}, declaredFieldLessThan);
+    stable_sort.sort(storage_schema.DeclaredField, out.items, {}, declaredFieldLessThan);
     var write_index: usize = 0;
     for (out.items) |field| {
         if (write_index > 0 and declaredFieldsEqual(out.items[write_index - 1], field)) {

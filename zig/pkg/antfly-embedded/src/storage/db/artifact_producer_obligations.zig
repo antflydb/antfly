@@ -209,7 +209,7 @@ pub fn mark(alloc: std.mem.Allocator, txn: anytype, authority: publication.Autho
     var state = (try loadMetadata(txn)) orelse return false;
     try state.requireAuthority(authority);
     if (state.sealed_attempt != null) return error.RetainedEffectsFenceMismatch;
-    if (try @import("merge_state.zig").retainedAfterRollback(alloc, txn, document)) return false;
+    if (try @import("merge_state.zig").deferProducerWork(alloc, txn, document)) return false;
     const dirty = try documentKey(alloc, authority, document);
     defer alloc.free(dirty);
     const previous = txn.get(dirty) catch |err| switch (err) {
@@ -364,7 +364,10 @@ fn removeWork(alloc: std.mem.Allocator, txn: anytype, authority: publication.Aut
 pub fn requireDrained(txn: anytype, authority: publication.Authority) !State {
     const state = (try loadMetadata(txn)) orelse return error.ArtifactCatalogDrift;
     try state.requireAuthority(authority);
-    if (!state.baseline_complete or state.pending_documents != 0) return error.ArtifactCatalogDrift;
+    if (!state.baseline_complete or state.pending_documents != 0) {
+        std.log.debug("vector transfer waiting for producer drain baseline_complete={} remaining={d} revision={d}", .{ state.baseline_complete, state.pending_documents, state.work_revision });
+        return error.ArtifactCatalogDrift;
+    }
     return state;
 }
 

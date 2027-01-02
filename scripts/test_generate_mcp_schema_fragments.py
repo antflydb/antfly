@@ -24,6 +24,27 @@ from scripts import generate_mcp_schema_fragments as generator
 
 
 class McpSchemaFragmentTests(unittest.TestCase):
+    def test_restore_portable_manifest_and_native_destination_are_exclusive(self):
+        with generator.SPEC.open(encoding="utf-8") as handle:
+            schemas = yaml.safe_load(handle)["components"]["schemas"]
+        fragment = next(
+            f for f in generator.FRAGMENTS if f.component == "RestoreRequest"
+        )
+        schema = json.loads(generator.generated_content(fragment, schemas))
+        validator = Draft202012Validator(schema)
+        restore = dict(
+            tableName="books", backupId="snapshot", location="path", connection="local"
+        )
+        native = dict(destinationPrimaryKeyPolicyId="b" * 32)
+        portable = dict(tableManifestSha256="a" * 64)
+        for options in ({}, native, portable):
+            self.assertEqual([], list(validator.iter_errors(restore | options)))
+        self.assertTrue(list(validator.iter_errors(restore | native | portable)))
+        for pin in (None, 3, "a" * 63, "F" * 64, "f" * 65):
+            self.assertTrue(
+                list(validator.iter_errors(dict(restore, tableManifestSha256=pin)))
+            )
+
     def test_raw_query_preserves_value_search_budgets_and_retained_cursors(
         self,
     ) -> None:
@@ -204,6 +225,7 @@ class McpSchemaFragmentTests(unittest.TestCase):
             "search_after",
             "read_requirements",
             "remote_snapshot",
+            "consistency",
         }
         self.assertEqual(
             set(query_schema["properties"]),
@@ -227,6 +249,11 @@ class McpSchemaFragmentTests(unittest.TestCase):
             "search_after": ["hn1/revision/artifact/1/0/fingerprint", "artifact:unit"],
         }
         self.assertEqual([], list(validator.iter_errors(valid)))
+        published = {**valid, "consistency": {"mode": "published"}}
+        self.assertEqual([], list(validator.iter_errors(published)))
+        self.assertTrue(
+            list(validator.iter_errors({**valid, "consistency": {"mode": "stale"}}))
+        )
         conditional = {**valid, "select": {"text": {"field": "text"}}, "params": {}}
         self.assertEqual([], list(validator.iter_errors(conditional)))
         computed = {**valid, "computed": {"snippet": {"field": "text"}}}

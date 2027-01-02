@@ -126,9 +126,8 @@ pub fn run(init: std.process.Init) !void {
     std.debug.print("Gemma4 moe={} hidden={} vocab={} cap={} rank={}/{}\n", .{ cfg.usesMoe(), cfg.hidden_size, cfg.vocab_size, cfg.final_logit_softcapping, world.rank, world.size });
     var base = if (j.qat != null) try trainingHead(a, &cb, ctx, cfg) else Buffer{};
     defer base.free(ctx);
-    var trainer = try training.Trainer.init(a, ctx, &blas, if (j.qat != null) base else null, cfg.hidden_size, cfg.vocab_size, j.rank, 1, cfg.final_logit_softcapping, j.seed);
+    var trainer = try training.Trainer.init(a, compute, &blas, if (j.qat != null) base else null, cfg.hidden_size, cfg.vocab_size, j.rank, 1, cfg.final_logit_softcapping, j.seed);
     defer trainer.deinit();
-    try trainer.enablePlan(a, compute);
     var quantized = if (j.qat != null) try qat.Head.init(a, &trainer, j.qat.?) else null;
     defer if (quantized) |*q| q.deinit(a, &trainer);
     const Hash = std.crypto.hash.sha2.Sha256;

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const wire = @import("antfly_schema_openapi");
 const schema = @import("../storage/schema.zig");
 const codec = @import("../storage/db/algebraic/relational_row_codec.zig");
@@ -182,7 +183,7 @@ pub const Set = struct {
             count += 1;
         }
         if (historical and count == 0) return @splat(0);
-        std.mem.sort([32]u8, entries[0..count], {}, struct {
+        stable_sort.sort([32]u8, entries[0..count], {}, struct {
             fn less(_: void, a: [32]u8, b: [32]u8) bool {
                 return std.mem.order(u8, &a, &b) == .lt;
             }

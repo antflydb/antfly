@@ -18,6 +18,7 @@
 //! Expiry fences execution first; only independent decision authority permits
 //! lock retirement. This module does not sample clocks or decide transactions.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const ledger = @import("ledger.zig");
 const locks = @import("contract.zig");
 const A = std.mem.Allocator;
@@ -235,7 +236,7 @@ pub const Data = struct {
         var checksum: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(body, &checksum, .{});
         if (!std.mem.eql(u8, raw[body.len..], &checksum)) return error.InvalidLockRecord;
-        const result = try std.json.parseFromSliceLeaky(Participant, a, body, .{ .allocate = .alloc_always });
+        const result = try record_reader.parseFromSliceLeaky(Participant, a, body, .{ .allocate = .alloc_always });
         try result.validate(ns, backend);
         if (result.admission.generation != generation or !std.mem.eql(u8, body, try std.json.Stringify.valueAlloc(a, result, .{}))) return error.InvalidLockRecord;
         return result;
@@ -455,7 +456,7 @@ fn readWith(a: A, txn: anytype, ns: ledger.Namespace, backend: locks.Backend) !?
     const body = bytes[0 .. bytes.len - 32];
     std.crypto.hash.Blake3.hash(body, &checksum, .{});
     if (!std.mem.eql(u8, &checksum, bytes[body.len..])) return error.InvalidLockRecord;
-    const value = std.json.parseFromSliceLeaky(Record, a, body, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidLockRecord;
+    const value = record_reader.parseFromSliceLeaky(Record, a, body, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidLockRecord;
     try value.validate(ns);
     if (!value.registration.lease.backend.eql(backend) or !std.mem.eql(u8, try std.json.Stringify.valueAlloc(a, value, .{}), body)) return error.InvalidLockRecord;
     return value;

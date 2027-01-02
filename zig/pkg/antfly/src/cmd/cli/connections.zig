@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const cli = @import("mod.zig");
 const AntflyClient = @import("antfly-client").AntflyClient;
@@ -120,7 +121,7 @@ fn requireData(response: anytype) !void {
     if (response.status_code == 401) return error.ConnectionAuthenticationRequired;
     if (response.status_code == 403) {
         if (response.err_body) |body| {
-            var detail = std.json.parseFromSlice(struct { error_code: []const u8 = "" }, std.heap.page_allocator, body, .{ .ignore_unknown_fields = true }) catch return error.ConnectionOwnerOrLocalServerRequired;
+            var detail = record_reader.parseFromSlice(struct { error_code: []const u8 = "" }, std.heap.page_allocator, body, .{ .ignore_unknown_fields = true }) catch return error.ConnectionOwnerOrLocalServerRequired;
             defer detail.deinit();
             if (std.mem.eql(u8, detail.value.error_code, "ChatGPTDisabled")) return error.ChatGPTDisabled;
         }

@@ -16,6 +16,7 @@
 //! Contract-only consumer for the separately compiled media compute unit.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const abi = @import("enrichment_compute_abi");
 const error_identity = @import("kernel_error_identity");
 const extraction = @import("document_extraction.zig");
@@ -44,7 +45,7 @@ const Context = struct {
 
     fn onUnitsJson(ptr: ?*anyopaque, encoded: abi.BorrowedBytes) callconv(.c) abi.Status {
         const self: *@This() = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
-        var parsed = std.json.parseFromSlice([]extraction.Unit, self.alloc, encoded.slice(), .{
+        var parsed = record_reader.parseFromSlice([]extraction.Unit, self.alloc, encoded.slice(), .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = false,
         }) catch |err| return self.error_relay.capture(err);

@@ -893,7 +893,7 @@ pub fn execute(gpa: std.mem.Allocator, io: std.Io, c: Config, admission: *memory
         var dims: [8]i32 = undefined;
         if (t.shape.len > dims.len or t.data.len == 0) return error.InvalidLayaWeights;
         for (t.shape, dims[0..t.shape.len]) |dim, *dst| dst.* = std.math.cast(i32, dim) orelse return error.InvalidLayaWeights;
-        const value = if (execution == .native)
+        const value = if (!execution.isResident())
             try owner.cb.fromFloat32Shape(t.data, dims[0..t.shape.len])
         else
             try owner.cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = t.data, .shape = dims[0..t.shape.len] } }, .{});

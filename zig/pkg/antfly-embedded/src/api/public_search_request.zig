@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const public_embedding_query_mod = @import("public_embedding_query.zig");
 const public_text_query_mod = @import("public_text_query.zig");
 
@@ -149,7 +150,7 @@ pub fn parseEmbeddingsAlloc(
 
 fn embeddingParsingAllocationScenario(alloc: std.mem.Allocator) !void {
     const Wire = struct { embeddings: ?std.json.ArrayHashMap(std.json.Value) = null };
-    var json = try std.json.parseFromSlice(Wire, alloc,
+    var json = try record_reader.parseFromSlice(Wire, alloc,
         \\{"embeddings":{"dense":[1,0.5],"sparse":{"packed_indices":"AQAAAA==","packed_values":"AAAAPw==","k":3}}}
     , .{ .parse_numbers = false });
     defer json.deinit();

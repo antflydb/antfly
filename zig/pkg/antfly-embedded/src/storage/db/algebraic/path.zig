@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const law = @import("law.zig");
 const tensor = @import("tensor.zig");
@@ -172,7 +173,7 @@ pub fn boundedReachabilityWithOptionsAlloc(
         const provenance = try alloc.dupe(u8, entry.value_ptr.provenance);
         out.appendAssumeCapacity(.{ .node = node, .provenance = provenance, .depth = entry.value_ptr.depth });
     }
-    std.mem.sort(PathResult, out.items, {}, lessPathResult);
+    stable_sort.sort(PathResult, out.items, {}, lessPathResult);
     return try out.toOwnedSlice(alloc);
 }
 

@@ -16,6 +16,7 @@
 //! Query-owned, publication-pinned lazy provider selectors. Independent client
 //! and reader ownership outlive short SQL index cursors sharing this source.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const nav = @import("lake_source_navigation.zig");
 const Store = @import("lake_index_store.zig").Store;
@@ -60,7 +61,7 @@ pub fn install(source: *Source, store: *Store, publication: local.metadata_lake_
     owner.store.implementation.cloud_io = context.io;
     try owner.store.bindPublication(publication, token);
     const oa = owner.arena.allocator();
-    const owned_root = try std.json.parseFromSliceLeaky(nav.Root, oa, try std.json.Stringify.valueAlloc(oa, root, .{}), .{ .allocate = .alloc_always });
+    const owned_root = try record_reader.parseFromSliceLeaky(nav.Root, oa, try std.json.Stringify.valueAlloc(oa, root, .{}), .{ .allocate = .alloc_always });
     var reads = cached;
     reads.context = context;
     owner.resolver = .{ .root = owned_root, .store = owner.store.artifactStore(), .cached = reads, .token = token };

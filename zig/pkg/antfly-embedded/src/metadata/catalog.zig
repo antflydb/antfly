@@ -14,6 +14,7 @@
 // limitations under the License.
 
 pub const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 
 pub const topology_records = @import("../common/topology_records.zig");
 pub const TableRecord = topology_records.TableRecord;
@@ -21,7 +22,7 @@ pub const TableRecord = topology_records.TableRecord;
 // TableDefinition is the preferred product/control-plane name. TableRecord
 // remains as the current storage/runtime name during the migration.
 pub fn sortKeyspaceRanges(comptime Range: type, ranges: []Range) void {
-    std.mem.sort(Range, ranges, {}, struct {
+    stable_sort.sort(Range, ranges, {}, struct {
         pub fn lessThan(_: void, lhs: Range, rhs: Range) bool {
             return std.mem.order(u8, lhs.start_key, rhs.start_key) == .lt;
         }
@@ -105,6 +106,8 @@ fn cloneTableMode(alloc: std.mem.Allocator, record: TableRecord, publication: bo
         .sql_native_indexes_json = sql_native_indexes_json,
         .schema_reader_requirements = record.schema_reader_requirements,
         .full_text_read_index = full_text_read_index,
+        .requires_statement_timeline = record.requires_statement_timeline,
+        .statement_timeline = record.statement_timeline,
         .storage = record.storage,
         .routing_storage_binding = record.routing_storage_binding,
         .routing_has_dag = record.routing_has_dag,

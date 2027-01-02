@@ -15,6 +15,7 @@
 
 //! Offline enrollment for an existing QuePaxa metadata voter.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const lsm = local.storage_lsm_backend;
 const enrollment = @import("directory_enrollment.zig");
@@ -60,7 +61,7 @@ pub const Report = struct {
 
 pub fn migrate(a: std.mem.Allocator, io: std.Io, request: Request) !Report {
     if (!local.metadata_incarnation.isValid(request.incarnation)) return error.InvalidConfiguration;
-    std.mem.sort(u64, request.members, {}, comptime std.sort.asc(u64));
+    stable_sort.sort(u64, request.members, {}, comptime std.sort.asc(u64));
     return switch (request.members.len) {
         3 => migrateVoter(3, a, io, request),
         5 => if (request.kind == .catalog) migrateVoter(5, a, io, request) else error.InvalidConfiguration,

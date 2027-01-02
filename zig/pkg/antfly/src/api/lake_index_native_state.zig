@@ -16,6 +16,8 @@
 //! Snapshot-independent private row identities and authenticated per-file build
 //! state. Public row IDs remain fenced to the current serving snapshot.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const stores = @import("../serverless/artifacts/store.zig");
 const artifacts = @import("lake_index_aggregate_artifact.zig");
@@ -165,7 +167,7 @@ pub const Selection = struct {
         return .{ .id = id, .digest = entry.digest };
     }
     pub fn finish(self: *Selection) void {
-        std.mem.sort(Range, self.unchanged.items, {}, struct {
+        stable_sort.sort(Range, self.unchanged.items, {}, struct {
             fn less(_: void, l: Range, r: Range) bool {
                 return std.mem.lessThan(u8, &l.first, &r.first);
             }
@@ -221,7 +223,7 @@ pub fn directoryFiles(a: A, store: stores.ArtifactStore, root: @import("../serve
     return result.toOwnedSlice(a);
 }
 pub fn decodeDirectoryFile(a: A, key: []const u8, bytes: []const u8, domain: [32]u8) !File {
-    const file = try std.json.parseFromSliceLeaky(File, a, bytes, .{ .allocate = .alloc_always });
+    const file = try record_reader.parseFromSliceLeaky(File, a, bytes, .{ .allocate = .alloc_always });
     if (!std.mem.eql(u8, key, &Selection.idKey(file.id))) return error.InvalidNativeLakeFileState;
     try validate(&.{file}, domain);
     return file;
@@ -411,7 +413,7 @@ pub const Plan = struct {
             const positions = try a.alloc(usize, self.count());
             defer a.free(positions);
             for (positions, 0..) |*position, index| position.* = index;
-            std.mem.sort(usize, positions, self, struct {
+            stable_sort.sort(usize, positions, self, struct {
                 fn less(plan: *Plan, left: usize, right: usize) bool {
                     const files_ = plan.logical_provider.?.source.inventory.files;
                     return std.mem.lessThan(u8, &Selection.idKey(files_[left].file_id), &Selection.idKey(files_[right].file_id));

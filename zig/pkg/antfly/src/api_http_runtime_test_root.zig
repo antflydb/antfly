@@ -18,6 +18,10 @@
 //! changes from forcing code generation for every storage and search test.
 
 const http_server = @import("api/http_server.zig");
+comptime {
+    _ = @import("api/sql/execution/execution.zig");
+    _ = @import("api/sql/transport/pgwire.zig");
+}
 test {
     _ = @import("storage/auth_directory.zig");
     _ = @import("system_catalog/sql_notifications.zig");
@@ -28,6 +32,7 @@ test {
     _ = @import("api/row_policy_publication_coordinator.zig");
     _ = @import("api/retained_read_rpc.zig");
     _ = @import("api/context_host.zig");
+    _ = @import("api/sort_strings.zig");
     _ = @import("api/context_statement_transport.zig");
     _ = @import("api/replication_subscription_apply.zig");
     _ = @import("antfly_local_sources").api_batch;
@@ -55,6 +60,9 @@ test {
     _ = @import("api/protected_future.zig");
     _ = @import("api/sql/testing/graph_overlay_test.zig");
     _ = @import("api/graph_execution.zig");
+    _ = @import("api/mutation_constraints.zig");
+    _ = @import("api/generated_graph_publication.zig");
+    _ = @import("api/sql/session/prepared_coordinator.zig");
     _ = @import("api/graph_statement_source.zig");
     _ = @import("api/retained_read_client.zig").consumer_tests;
     _ = @import("api/sql/session/connection_record.zig");
@@ -69,9 +77,10 @@ test {
     _ = @import("api/sql/execution/execution.zig");
     _ = @import("api/kernel_owner_source.zig");
     _ = @import("api/sql/execution/managed_relation.zig");
+    _ = @import("api/managed_point_client.zig");
+    _ = @import("api/managed_range_operations.zig");
     _ = @import("api/lake_row_payloads.zig");
     _ = @import("api/lake_expiring_objects.zig");
-    _ = @import("api/sql/transport/pgwire.zig");
     _ = @import("api/sql/testing/catalog_campaign_test.zig");
     _ = @import("api/sql/testing/conflict_scope_test.zig");
     _ = @import("api/table_catalog.zig");
@@ -89,6 +98,7 @@ test {
     _ = @import("api/distributed_graph.zig");
     _ = @import("antfly_inference_query_embedding_cache");
     _ = @import("api/agent_tools.zig");
+    _ = @import("api/protocol_adapters.zig");
     _ = @import("antfly_local_sources").generating_mod;
     _ = @import("api/query_builder_agent.zig");
     _ = @import("api/retrieval_agent.zig");
@@ -243,6 +253,8 @@ test {
     _ = @import("api/native_query_repository.zig");
     _ = @import("api/lake_query_metrics.zig");
     _ = @import("api/lake_index_native_text.zig");
+    _ = @import("api/lake_index_native_files.zig");
+    _ = @import("antfly_local_sources").serverless_query_lake_parquet_cursor;
     _ = @import("api/lake_index_text_query.zig");
     _ = @import("api/lake_index_ordered_rows.zig");
     _ = @import("api/lake_index_sort_stream.zig");
@@ -274,6 +286,7 @@ test "external lake SQL schema cache discovery" {
 
 // Filtered roots must reach the mounted transport tests through a named anchor.
 test "api HTTP runtime discovery" {
+    _ = http_server;
     _ = httpx_handler;
     _ = @import("api/artifact_history_operations.zig");
     _ = @import("api/backup_cohort_driver.zig");

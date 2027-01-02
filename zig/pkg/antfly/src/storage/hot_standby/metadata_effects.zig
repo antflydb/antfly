@@ -15,6 +15,7 @@
 
 //! Incremental metadata KV effects and bounded full-authority checkpoints.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const capture_mod = @import("antfly_local_sources").storage_txn_mutation_capture;
 const root_enrollment = @import("../../metadata/store_root_enrollment.zig");
 const GroupFloor = @import("../../metadata/hybrid_proof.zig").GroupFloor;
@@ -208,7 +209,7 @@ pub fn encode(alloc: std.mem.Allocator, capture: *capture_mod.Capture, txn: anyt
         index += 1;
     }
     const replicated = keys[0..index];
-    std.mem.sort([]const u8, replicated, {}, struct {
+    stable_sort.sort([]const u8, replicated, {}, struct {
         fn less(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.lessThan(u8, a, b);
         }

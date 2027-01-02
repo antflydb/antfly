@@ -16,6 +16,7 @@
 //! Durable, bounded background coverage. Each published result describes an
 //! observation interval, not an authorization proof or a cross-shard snapshot.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const Value = std.json.Value;
 
@@ -90,7 +91,7 @@ pub fn appendFailures(a: A, prior: Value, incoming: Value) !Value {
 /// Allocations belong to the caller's pass arena, which must live until the
 /// metadata CAS serializes this state. Failed pages never advance the cursor.
 pub fn accept(a: A, state: *State, raw: []const u8, now: i64) !void {
-    const page = (try std.json.parseFromSlice(Page, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always })).value;
+    const page = (try record_reader.parseFromSlice(Page, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always })).value;
     state.updated_at_millis = now;
     if (!page.available) {
         state.page_size = @max(1, state.page_size / 2);

@@ -16,6 +16,7 @@
 //! Table index parsing and validation, independent of storage ownership.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const db_types = @import("../storage/db/types.zig");
 const algebraic = @import("../storage/db/algebraic/mod.zig");
 const managed_embedder = @import("../inference/managed_embedder.zig");
@@ -90,7 +91,7 @@ pub fn validateIndexConfigWithOptions(
         alloc.free(cfg.config_json);
     }
     if (cfg.kind == .algebraic) {
-        var parsed = std.json.parseFromSlice(algebraic.index.Config, alloc, cfg.config_json, .{
+        var parsed = record_reader.parseFromSlice(algebraic.index.Config, alloc, cfg.config_json, .{
             .allocate = .alloc_always,
         }) catch return error.InvalidCreateTableRequest;
         defer parsed.deinit();

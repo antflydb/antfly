@@ -93,6 +93,9 @@ pub const ManagedProgressDriver = struct {
     progress_requested: std.atomic.Value(bool) = .init(false),
     source_owned: bool = false,
     failure_event: std.Io.Event = .unset,
+    /// Optional borrowed notice for a serving loop that also waits on
+    /// maintenance. Installed before start and kept alive through deinit.
+    failure_wake: ?ProgressWake = null,
     failed: std.atomic.Value(bool) = .init(false),
     /// Even generations are idle; odd generations identify one active round.
     /// The generation brackets `round_started_ns`, giving observers a stable
@@ -275,6 +278,7 @@ pub const ManagedProgressDriver = struct {
         self.failure = err;
         self.failed.store(true, .release);
         self.failure_event.set(self.io);
+        if (self.failure_wake) |wake| wake.notify();
     }
 
     fn isStalled(self: *const ManagedProgressDriver, now_ns: u64) bool {
@@ -608,11 +612,21 @@ test "managed raft progress driver publishes source failure" {
         .ptr = &source,
         .run_once = FailingSource.runOnce,
     }, std.time.ns_per_ms);
+    var notified: std.atomic.Value(bool) = .init(false);
+    driver.failure_wake = .{
+        .ptr = &notified,
+        .notify_fn = struct {
+            fn notify(raw: *anyopaque) void {
+                const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+                flag.store(true, .release);
+            }
+        }.notify,
+    };
     defer driver.deinit();
     try driver.start();
 
     const deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s;
-    while (!driver.failed.load(.acquire)) {
+    while (!notified.load(.acquire)) {
         if (platform_time.monotonicNs() >= deadline_ns) return error.TestExpectedEqual;
         try io_impl.io().sleep(.fromMilliseconds(1), .awake);
     }

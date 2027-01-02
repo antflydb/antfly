@@ -213,7 +213,7 @@ function pageView(info, url, offset, transcript, version, evidenceMarks) {
         if (error.name !== "AbortError") more.append(element("small", "Region map unavailable. Search again to retry."));
       });
   }
-  if (!platform && version && info.reviewsEnabled) reviewControls(more, url, page, version, info.pipeline);
+  if (!platform && version && info.reviewsEnabled) reviewControls(more, url, page, version, info.pipeline, info.expectedGeneration);
   compare.append(text, frame, more);
   return { node: compare, close: () => lookup?.abort() };
 }

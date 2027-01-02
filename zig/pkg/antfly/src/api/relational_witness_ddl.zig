@@ -19,6 +19,7 @@
 //! unindexed admitted dependency. Unreferenced definitions are recoverable
 //! after a failed request without an in-memory cleanup receipt.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const schema = @import("antfly_local_sources").schema_mod;
 const support = @import("antfly_local_sources").schema_relational_witness_indexes;
@@ -60,7 +61,7 @@ pub fn needed(alloc: Allocator, proposed: []const u8, before: []const u8) !bool 
 }
 
 fn canonical(alloc: Allocator, value: std.json.Value) ![]const u8 {
-    const parsed = try std.json.parseFromValue(wire.RelationalIndexDefinition, alloc, value, .{});
+    const parsed = try record_reader.parseFromValue(wire.RelationalIndexDefinition, alloc, value, .{});
     return std.json.Stringify.valueAlloc(alloc, parsed.value, .{ .emit_null_optional_fields = false });
 }
 
@@ -176,7 +177,7 @@ pub fn cleanup(alloc: Allocator, tables: []const records.TableRecord, parent: re
     const Dependencies = struct { foreign_keys: ?[]const struct { parent_table: []const u8, parent_columns: []const []const u8, match: ?wire.ForeignKeyMatch = null } = null };
     for (tables) |table| for ([_][]const u8{ table.schema_json, table.read_schema_json }) |json| {
         if (json.len == 0) continue;
-        var candidate = try std.json.parseFromSlice(Dependencies, alloc, json, .{ .ignore_unknown_fields = true });
+        var candidate = try record_reader.parseFromSlice(Dependencies, alloc, json, .{ .ignore_unknown_fields = true });
         defer candidate.deinit();
         for (candidate.value.foreign_keys orelse &.{}) |fk| {
             if ((fk.match orelse .simple) != .partial or !std.mem.eql(u8, fk.parent_table, parent.name)) continue;
@@ -199,7 +200,7 @@ pub fn cleanup(alloc: Allocator, tables: []const records.TableRecord, parent: re
             try kept.append(definition);
             continue;
         }
-        const index = try std.json.parseFromValue(wire.RelationalIndexDefinition, owned, definition, .{});
+        const index = try record_reader.parseFromValue(wire.RelationalIndexDefinition, owned, definition, .{});
         if (index.value.keys.len != 1 or index.value.keys[0].column == null or !std.mem.eql(u8, name, &support.supportName(index.value.keys[0].column.?))) return error.InvalidIntegrityDefinition;
         const column = index.value.keys[0].column.?;
         if (referenced.get(column)) |covers| {
@@ -218,11 +219,7 @@ pub fn cleanup(alloc: Allocator, tables: []const records.TableRecord, parent: re
                 var iterator = covers.keyIterator();
                 var i: usize = 0;
                 while (iterator.next()) |covered| : (i += 1) columns[i] = covered.*;
-                std.mem.sort([]const u8, columns, {}, struct {
-                    fn less(_: void, a: []const u8, b: []const u8) bool {
-                        return std.mem.lessThan(u8, a, b);
-                    }
-                }.less);
+                @import("sort_strings.zig").sort(columns);
                 var next = index.value;
                 next.include_columns = columns;
                 const encoded = try std.json.Stringify.valueAlloc(owned, next, .{ .emit_null_optional_fields = false });

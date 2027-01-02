@@ -888,7 +888,13 @@ fn artifactReferenceKey(authority: publication.Authority, artifact: []const u8) 
 /// matching cached value is insufficient: validate the accepted output's
 /// position and ALL original primary/derived inputs, including absences.
 pub fn readCurrentForArtifact(alloc: std.mem.Allocator, txn: anytype, artifact: []const u8, expected_value: ?[]const u8) !?Owned {
-    return readCurrentArtifactProof(alloc, txn, artifact, expected_value, true);
+    return readCurrentArtifactProof(alloc, txn, artifact, expected_value, true, null);
+}
+
+/// A pinned merge can refuse a dangling artifact reference or invalid APF.
+/// Preserve errors from the underlying reader, owner and revision checks.
+pub fn readCurrentForMerge(alloc: std.mem.Allocator, txn: anytype, artifact: []const u8, expected_value: []const u8) !?Owned {
+    return readCurrentArtifactProof(alloc, txn, artifact, expected_value, true, error.InvalidMergePage);
 }
 
 /// Metadata-only census read. The caller independently enumerates the physical
@@ -896,7 +902,7 @@ pub fn readCurrentForArtifact(alloc: std.mem.Allocator, txn: anytype, artifact: 
 /// witnesses and all causal inputs are validated; no vector/blob body is read.
 /// This is not a cross-owner adoption certificate.
 pub fn readCurrentArtifactMetadata(alloc: std.mem.Allocator, txn: anytype, artifact: []const u8) !?Owned {
-    return readCurrentArtifactProof(alloc, txn, artifact, null, false);
+    return readCurrentArtifactProof(alloc, txn, artifact, null, false, null);
 }
 
 /// Receiver-local preparation evidence, never a portable producer receipt.
@@ -960,26 +966,34 @@ fn graphOutputFence(proof: Proof, effect: Effect, position: publication.Position
     return publication.GraphOutputFence.init(proof.inputCommand(), proof.sources[effect.source_index], position);
 }
 
-fn readCurrentArtifactProof(alloc: std.mem.Allocator, txn: anytype, artifact: []const u8, expected_value: ?[]const u8, comptime verify_value: bool) !?Owned {
+fn readCurrentArtifactProof(alloc: std.mem.Allocator, txn: anytype, artifact: []const u8, expected_value: ?[]const u8, comptime verify_value: bool, comptime evidence_error: ?anyerror) !?Owned {
+    const malformed = evidence_error orelse error.ArtifactCatalogCorrupt;
     const authority = (try publication.authority(txn)) orelse return null;
     const reference = artifactReferenceKey(authority, artifact);
     const raw = txn.get(&reference) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
     };
-    if (raw.len != 32 + publication.Position.encoded_len) return error.ArtifactCatalogCorrupt;
+    if (raw.len != 32 + publication.Position.encoded_len) return malformed;
     const digest: publication.Digest = raw[0..32].*;
-    const position = publication.Position.decode(raw[32..]) catch return error.ArtifactCatalogCorrupt;
+    const position = publication.Position.decode(raw[32..]) catch return malformed;
     if (!std.meta.eql(try publication.artifactRevision(txn, authority.namespace, artifact), @as(?publication.Position, position))) return error.EnrichmentSourceChanged;
-    var owned = try decodeAlloc(alloc, try txn.get(&key(authority.namespace, digest)));
+    const bytes = txn.get(&key(authority.namespace, digest)) catch |err| switch (err) {
+        error.NotFound => return evidence_error orelse err,
+        else => return err,
+    };
+    var owned = decodeAlloc(alloc, bytes) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return evidence_error orelse err;
+    };
     errdefer owned.deinit();
     const proof = owned.proof;
     if (proof.authority_epoch != authority.epoch or !std.mem.eql(u8, &proof.namespace, &authority.namespace) or
-        !std.mem.eql(u8, &proof.catalog_digest, &authority.catalog_digest) or !std.mem.eql(u8, &proof.publication_digest, &digest)) return error.ArtifactCatalogCorrupt;
+        !std.mem.eql(u8, &proof.catalog_digest, &authority.catalog_digest) or !std.mem.eql(u8, &proof.publication_digest, &digest)) return malformed;
     try proof.validateInputs(alloc, txn);
     const effect = for (proof.effects) |candidate| {
         if (std.mem.eql(u8, candidate.key, artifact)) break candidate;
-    } else return error.ArtifactCatalogCorrupt;
+    } else return malformed;
     if (try graphOutputFence(proof, effect, position)) |fence| try fence.requireCurrent(txn);
     if (verify_value) if (effect.value_digest) |expected| {
         const value = expected_value orelse return error.EnrichmentSourceChanged;
@@ -1169,6 +1183,102 @@ pub fn referenceKey(command: publication.Command, source: publication.Source) [r
     @memcpy(result[reference_prefix.len + 24 + 8 ..], receipt[receipt.len - 32 ..]);
     return result;
 }
+
+/// A restarted timeline copy deletes rows in the still-inactive donor range.
+/// A row omitted from the new cut will never get a replacement publication.
+/// Prepare only the previous attempt's one-source, one-output adoptions. Leave
+/// ordinary publications, absent outputs, and shared proof graphs alone.
+pub const TimelineDelete = struct {
+    const hooks = @import("../commit_participant.zig");
+    const Entry = struct {
+        document: []const u8,
+        artifact: []const u8,
+        certificate: ArtifactCertificate,
+        source_ref: [reference_prefix.len + 24 + 8 + 32]u8,
+        document_ref: []const u8,
+        receipt: publication.ReceiptKey,
+    };
+
+    alloc: std.mem.Allocator,
+    authority: publication.Authority,
+    entries: []const Entry,
+
+    /// The caller owns the preparation arena and the borrowed delete keys.
+    pub fn prepare(arena: std.mem.Allocator, txn: anytype, namespace: publication.Namespace, documents: []const []const u8, artifacts: []const []u8) !?TimelineDelete {
+        const current = (try publication.authority(txn)) orelse return null;
+        if (!std.meta.eql(current.namespace, namespace)) return error.ArtifactCatalogDrift;
+        const alloc = @import("antfly_platform").allocator.reclaimingScratch(arena);
+        var entries: std.ArrayListUnmanaged(Entry) = .empty;
+        for (artifacts) |artifact| {
+            if (!internal_keys.isEmbeddingArtifactKey(artifact)) continue;
+            var owned = (readCurrentArtifactMetadata(alloc, txn, artifact) catch |err| switch (err) {
+                error.EnrichmentSourceChanged => continue,
+                else => return err,
+            }) orelse continue;
+            defer owned.deinit();
+            const proof = owned.proof;
+            if (proof.origin == null or proof.producer_kind != .index or proof.producer_scope_key.len != 0 or
+                proof.sources.len != 1 or proof.artifact_sources.len != 0 or proof.effects.len != 1 or
+                proof.effects[0].family != .base_vector or proof.effects[0].value_digest == null or
+                !proof.sources[0].exists) continue;
+            try proof.validatePortableShape(alloc);
+            const source = proof.sources[0];
+            const document = for (documents) |candidate| {
+                if (std.mem.eql(u8, candidate, source.document_key)) break candidate;
+            } else return error.InvalidMergePage;
+            const command = proof.inputCommand();
+            const reference = referenceKey(command, source);
+            try entries.append(arena, .{
+                .document = document,
+                .artifact = artifact,
+                .certificate = try captureCurrentArtifactCertificate(txn, current, artifact, proof),
+                .source_ref = reference,
+                .document_ref = try documentReferenceKeyAlloc(arena, namespace, current.epoch, document, reference[reference.len - 32 ..]),
+                .receipt = publication.receiptKey(command, source),
+            });
+        }
+        if (entries.items.len == 0) return null;
+        return .{ .alloc = alloc, .authority = current, .entries = entries.items };
+    }
+
+    pub fn participant(self: *TimelineDelete) hooks.Participant {
+        return .{ .ptr = self, .reset = reset, .observe = observe, .stage = retire };
+    }
+
+    fn reset(_: *anyopaque) void {}
+    fn observe(_: *anyopaque, _: []const u8, _: ?[]const u8) void {}
+
+    /// Both postimages must be absent at this exact ordered position. Keep
+    /// the tombstone revisions and any work obligations for future writers.
+    fn retire(ptr: *anyopaque, view: hooks.View, encoded: []const u8) !void {
+        const self: *TimelineDelete = @ptrCast(@alignCast(ptr));
+        const current = (try publication.authority(view)) orelse return error.ArtifactCatalogDrift;
+        if (!std.meta.eql(current, self.authority)) return error.ArtifactCatalogDrift;
+        const position: ?publication.Position = try publication.Position.decode(encoded);
+        for (self.entries) |entry| {
+            const tombstone = try publication.capturePrimaryTombstoneSource(self.alloc, view, current.namespace, entry.document);
+            defer self.alloc.free(tombstone.document_key);
+            if (!std.meta.eql(tombstone.input_position, position) or
+                !std.meta.eql(try publication.artifactRevision(view, current.namespace, entry.artifact), position))
+                return error.EnrichmentSourceChanged;
+            if (view.get(entry.artifact)) |_| {
+                return error.EnrichmentSourceChanged;
+            } else |err| if (err != error.NotFound) return err;
+            try entry.certificate.requireCurrent(view);
+            const digest: publication.Digest = entry.certificate.value[0..32].*;
+            const receipt = (try publication.receiptAt(view, entry.receipt)) orelse return error.ArtifactCatalogCorrupt;
+            if (!std.meta.eql(receipt.publication_digest, digest) or
+                !std.mem.eql(u8, try view.get(&entry.source_ref), &digest) or
+                !std.mem.eql(u8, try view.get(entry.document_ref), &digest)) return error.EnrichmentSourceChanged;
+            try view.delete(&entry.receipt);
+            try view.delete(entry.document_ref);
+            try view.delete(&entry.source_ref);
+            try changeReferences(view, current.namespace, digest, false);
+            try view.delete(&entry.certificate.reference);
+            try changeReferences(view, current.namespace, digest, false);
+        }
+    }
+};
 
 /// One bounded maintenance page can release old-epoch references independently
 /// of proof size. The caller supplies a key obtained from the private prefix

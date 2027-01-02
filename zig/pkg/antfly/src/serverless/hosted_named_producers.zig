@@ -23,6 +23,7 @@
 //! A host that cannot serve a request fails it; the document is retried on a
 //! later cycle. Sparse vectors have no hosted task and stay pending.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Reply = @import("objectstore").wasm_host.Reply;
 const named_outputs = @import("enrichment/named_outputs.zig");
 const hosted_embedding = @import("hosted_embedding.zig");
@@ -59,7 +60,7 @@ pub const Hosted = struct {
         defer std.heap.wasm_allocator.free(header);
         if (reply.body_len != 0) std.heap.wasm_allocator.free(@as([*]u8, @ptrFromInt(reply.body_ptr))[0..reply.body_len]);
         if (status != 0) return error.HostedAssetFailed;
-        const parsed = try std.json.parseFromSlice(struct { output: []const u8 }, a, header, .{ .ignore_unknown_fields = true });
+        const parsed = try record_reader.parseFromSlice(struct { output: []const u8 }, a, header, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         return named_outputs.outputValue(a, cfg.content_type, try a.dupe(u8, parsed.value.output));
     }

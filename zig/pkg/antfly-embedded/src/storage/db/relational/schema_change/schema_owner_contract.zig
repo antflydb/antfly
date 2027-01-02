@@ -17,6 +17,7 @@
 //! Canonical decoding grants no metadata permission, commit cut or publication
 //! authority. Physical preparation and execution remain in the storage owner.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const Digest = [32]u8;
 const topology = @import("../integrity/topology_contract.zig");
@@ -480,7 +481,7 @@ pub const Header = struct {
             return error.InvalidSchemaValidationJob;
         var scratch: [64 * 1024]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-        const result = std.json.parseFromSliceLeaky(Header, fixed.allocator(), bytes[12 .. bytes.len - 32], .{}) catch return error.InvalidSchemaValidationJob;
+        const result = record_reader.parseFromSliceLeaky(Header, fixed.allocator(), bytes[12 .. bytes.len - 32], .{}) catch return error.InvalidSchemaValidationJob;
         try result.validate();
         var canonical: [max_header]u8 = undefined;
         var writer = std.Io.Writer.fixed(&canonical);
@@ -607,7 +608,7 @@ pub const PageCommand = struct {
             return error.InvalidSchemaValidationPageCommand;
         var buffer: [64 * 1024]u8 = undefined;
         var scratch = std.heap.FixedBufferAllocator.init(&buffer);
-        const descriptor = std.json.parseFromSliceLeaky(Descriptor, scratch.allocator(), bytes[16..][0..metadata_len], .{}) catch return error.InvalidSchemaValidationPageCommand;
+        const descriptor = record_reader.parseFromSliceLeaky(Descriptor, scratch.allocator(), bytes[16..][0..metadata_len], .{}) catch return error.InvalidSchemaValidationPageCommand;
         if ((bytes[4] == 1) != (descriptor.reference_coverage == null)) return error.InvalidSchemaValidationPageCommand;
         var canonical: [max_header]u8 = undefined;
         var writer = std.Io.Writer.fixed(&canonical);
@@ -914,7 +915,7 @@ pub const Command = struct {
         const header = bytes[16..][0..metadata_len];
         var buffer: [64 * 1024]u8 = undefined;
         var scratch = std.heap.FixedBufferAllocator.init(&buffer);
-        const descriptor = std.json.parseFromSliceLeaky(CommandDescriptor, scratch.allocator(), header, .{}) catch return error.InvalidSchemaOwnerControl;
+        const descriptor = record_reader.parseFromSliceLeaky(CommandDescriptor, scratch.allocator(), header, .{}) catch return error.InvalidSchemaOwnerControl;
         return .{ .descriptor = descriptor, .header = header, .payload = bytes[16 + metadata_len ..][0..payload_len] };
     }
 

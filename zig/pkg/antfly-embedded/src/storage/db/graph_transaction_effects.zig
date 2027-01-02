@@ -16,6 +16,7 @@
 //! Graph effects use reserved transaction intent addresses. Their envelopes
 //! survive prepare/restart and are consumed by ordinary native batch commit.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const types = @import("types.zig");
 const txn = @import("../transactions.zig");
 const A = std.mem.Allocator;
@@ -67,7 +68,7 @@ pub const Prepare = struct {
 
 pub fn decode(a: A, key: []const u8, value: []const u8) !Effect {
     if (!isEffect(key)) return error.InvalidTxnRecord;
-    const envelope = try std.json.parseFromSliceLeaky(Envelope, a, value, .{});
+    const envelope = try record_reader.parseFromSliceLeaky(Envelope, a, value, .{});
     if (envelope.version != 1) return error.InvalidTxnRecord;
     const expected = try address(a, envelope.effect);
     defer a.free(expected);

@@ -185,6 +185,9 @@ pub const Select = struct {
     /// Internal sorted prefix includes OFFSET rows for post-sort projection.
     /// The enclosing consumer applies OFFSET only after those values exist.
     selection_prefix: bool = false,
+    /// Compiler-only wrapper over an explicit result list. Forward bound
+    /// outputs by ordinal after the inner query expands any user wildcards.
+    forward_bound_outputs: bool = false,
     /// Compiler-only ordinal forwarding; its width is not a user projection
     /// or a physical storage-field request. Retained-memory limits still apply.
     internal_projection: bool = false,
@@ -198,14 +201,33 @@ pub const Select = struct {
         return if (self.scalar_cardinality_limit) @min(requested, 2) else requested;
     }
 };
-pub const NamedWindow = struct { name: []const u8, window: Window };
+pub const NamedWindow = struct {
+    name: []const u8,
+    window: Window,
+    /// Partition inputs followed by order inputs with scheduled scalar
+    /// producers, demanded even when no output uses the window.
+    staged_inputs: ?[]const bool = null,
+};
 
 pub const PhaseScope = struct {
     /// Forwarded source identities; null denotes a hidden computed result.
     columns: []const ?[]const u8,
     grouped: bool,
 };
-pub const SetKind = enum { @"union", intersect, except };
+pub const SetKind = enum {
+    @"union",
+    intersect,
+    except,
+
+    /// INTERSECT ALL and EXCEPT ALL compare entire rows to compute
+    /// multiplicity. Only UNION ALL can stream without retaining keys.
+    pub fn comparesRows(self: SetKind, all: bool) bool {
+        return switch (self) {
+            .@"union" => !all,
+            .intersect, .except => true,
+        };
+    }
+};
 pub const Cte = struct {
     pub const Materialization = enum { automatic, materialized, not_materialized };
     name: []const u8,
@@ -213,6 +235,9 @@ pub const Cte = struct {
     query: *const Select,
     recursive: bool = false,
     materialization: Materialization = .automatic,
+    /// A table function constructs its whole declared row before the
+    /// caller projects it. Ordinary CTEs can still prune unused fields.
+    construct_all_fields: bool = false,
     /// A statement-effect definition binds only earlier sibling slots.
     statement_cte_visibility: ?usize = null,
 };
@@ -356,6 +381,17 @@ pub const Merge = struct {
 };
 /// Array element identity belongs to the accompanying binding descriptor;
 /// an array is never represented as a JSON column or an unknown NULL type.
+pub fn scalarTypeOf(kind: @import("array/value.zig").ElementType) ColumnType {
+    return switch (kind) {
+        .text => .string,
+        .uuid => .uuid,
+        .int16, .int32, .int64 => .integer,
+        .float32, .float64, .numeric => .number,
+        .boolean => .boolean,
+        .jsonb => .json,
+    };
+}
+
 pub const ColumnType = enum { string, uuid, integer, number, boolean, datetime, json, array, numrange, daterange, tsrange, tstzrange, enumeration, bytea, void };
 pub const ForeignKey = struct {
     not_valid: bool = false,

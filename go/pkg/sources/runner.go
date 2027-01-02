@@ -40,14 +40,17 @@ import (
 const maxOwnedSourceObjects = 1000000
 
 type Profile struct {
-	LocalMigrations   map[string]LocalMigrationReceipt `json:"local_migrations,omitempty"`
-	CatalogTable      string                           `json:"catalog_table,omitempty"`
-	Version           int                              `json:"version"`
-	Endpoint          string                           `json:"endpoint"`
-	DataPlaneTokenEnv string                           `json:"data_plane_token_env,omitempty"`
-	Principals        []string                         `json:"principals,omitempty"`
-	Connections       map[string]Connection            `json:"connections"`
-	Sources           []Source                         `json:"sources"`
+	// RequirePublishedText applies to ranked full-text reads through the
+	// local management service. It never grants access or changes ingestion.
+	RequirePublishedText bool                             `json:"require_published_text,omitempty"`
+	LocalMigrations      map[string]LocalMigrationReceipt `json:"local_migrations,omitempty"`
+	CatalogTable         string                           `json:"catalog_table,omitempty"`
+	Version              int                              `json:"version"`
+	Endpoint             string                           `json:"endpoint"`
+	DataPlaneTokenEnv    string                           `json:"data_plane_token_env,omitempty"`
+	Principals           []string                         `json:"principals,omitempty"`
+	Connections          map[string]Connection            `json:"connections"`
+	Sources              []Source                         `json:"sources"`
 }
 
 // Identity names the opaque prefix that scopes a source's row keys,
@@ -858,15 +861,17 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 		if err := journalOwnership(journalPath, ownershipEvent{Add: pageOwners}); err != nil {
 			return err
 		}
-		if _, err := writer.Upsert(ctx, page); err != nil {
+		if _, err := writer.Write(ctx, page, WriteOptions{}); err != nil {
 			return err
 		}
-		proofs := make(map[string]string, len(page))
-		for key := range page {
-			proofs[key] = writer.PublicationProofs()[key]
-		}
-		if err := journalOwnership(journalPath, ownershipEvent{Proofs: proofs}); err != nil {
-			return err
+		if projectedPages {
+			proofs := make(map[string]string, len(page))
+			for key := range page {
+				proofs[key] = writer.PublicationProofs()[key]
+			}
+			if err := journalOwnership(journalPath, ownershipEvent{Proofs: proofs}); err != nil {
+				return err
+			}
 		}
 		clear(page)
 		clear(pageOwners)
@@ -939,28 +944,20 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 		if err != nil {
 			return 0, "", err
 		}
-		if projectedPages {
-			if len(page) > 0 && pageBytes+len(doc.Content) > projectedPageBatchBytes {
-				if err := flush(); err != nil {
-					return 0, "", err
-				}
+		// All indexed sources share bounded, non-destructive Linear Merge
+		// pages, even when the connector delivers a single object at a time.
+		if len(page) > 0 && pageBytes+len(doc.Content) > projectedPageBatchBytes {
+			if err := flush(); err != nil {
+				return 0, "", err
 			}
-			page[key], pageOwners[item.ID] = doc, item.Revision
-			state.Owned[item.ID] = item.Revision
-			pageBytes += len(doc.Content)
-			if len(page) == projectedPageBatchCount || pageBytes >= projectedPageBatchBytes {
-				if err := flush(); err != nil {
-					return 0, "", err
-				}
-			}
-			continue
 		}
-		if err := journalOwnership(journalPath, ownershipEvent{ID: item.ID, Revision: item.Revision}); err != nil {
-			return 0, "", err
-		}
+		page[key], pageOwners[item.ID] = doc, item.Revision
 		state.Owned[item.ID] = item.Revision
-		if _, err := writer.Upsert(ctx, map[string]Document{key: doc}); err != nil {
-			return 0, "", err
+		pageBytes += len(doc.Content)
+		if len(page) == projectedPageBatchCount || pageBytes >= projectedPageBatchBytes {
+			if err := flush(); err != nil {
+				return 0, "", err
+			}
 		}
 	}
 	phase = "publish"
@@ -968,6 +965,9 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 		return 0, "", err
 	}
 
+	if err := writer.Verify(ctx); err != nil {
+		return 0, "", err
+	}
 	if state.Pending.Authoritative {
 		absent := []string{}
 		for id := range state.Owned {

@@ -74,6 +74,22 @@ is recorded in the [lake owner evidence](../docs/design/compilation/history/prod
 
 ## Compile-cost qualification
 
+To compare the internal JSON scanner and writer with `std.json`, run
+`python3 tools/measure_json_wire.py HEAD --operation internal --quick --rounds 31`
+from `zig/`. This builds two stripped probes per mode and checks their output
+hashes before timing alternating runs. The key cases consume four fields with
+boolean values. The record cases include small, sparse, populated and nested
+requests. Omit `--quick` for separate local build caches. The reference for
+this operation is always the current toolchain's `std.json`.
+
+For generated client and server records and owning HTTP handlers, use
+`--previous <compatible-revision> --budgets --rounds 31`. If the paired 95%
+interval clears the latency allowance (1% ReleaseFast or 2% Debug), the
+tool repeats the comparison with the opposite binary first. Both intervals
+must exceed the allowance to fail the timing check. The summary retains the
+first measurement and reports the repeat separately. Size changes against
+the previous revision remain advisory.
+
 Standalone index/tensor and Q8 screening experiments were removed after the
 investigation. Accepted decisions, measured limits and pinned detailed evidence
 are in the [qualification summary](../docs/design/compilation/history/production-owners-2026-11-02.md).
@@ -453,20 +469,20 @@ measurement leaves the existing reservation in place.
 | Compiler | Mac Debug GiB | Linux Debug GiB | Mac Fast GiB | Linux Fast GiB |
 | --- | ---: | ---: | ---: | ---: |
 | API kernel | 13.29 | 16.76 | 22.75 | — |
-| Storage adapter | 11.59 | 14.53 | 20.12 | — |
+| Storage adapter | 11.59 | 14.53 | 26.63 | — |
 | Storage engine | 12.29 | 14.53 | 25.01 | 8.94 |
 | Distributed | 9.21 | 11.18 | 17.99 | — |
 | Serverless | 4.86 | 6.71 | 8.63 | — |
 | CLI | 2.73 | 3.35 | 4.00 | — |
 | Local query | 0.19 | 0.21 | 0.16 | — |
-| Enrichment | 1.19 | 2.24 | 1.63 | 0.79 |
+| Enrichment | 1.48 | 2.24 | 1.63 | 0.79 |
 | Storage ordinals | 0.16 | 0.18 | 0.14 | 0.15 |
 | PDF fonts | 0.19 | 0.20 | 0.16 | 0.18 |
 | Build info | 0.11 | 0.11 | 0.12 | 0.14 |
 | Debug entry | 0.49 | — | — | — |
 | Mapped Fast entry | — | — | 0.53 | — |
 | Native compiler runtime | 0.19 | — | 0.19 | — |
-| Zig executable link | — | 4.47 | 1.14 | — |
+| Zig executable link | — | 4.47 | 2.09 | — |
 
 The [Linux Debug job](https://github.com/antflydb/antfly/actions/runs/52357493112/job/161941604148)
 used the baseline GNU target and included local inference. We use its
@@ -488,8 +504,23 @@ with `-Dserver-link-map=true` on the same Mac reported a storage engine
 peak of 22,377,906,176 bytes. Zig reported the overrun of the previous
 21.60 GB reservation even though its final summary reported 86 successful
 steps. The table includes the higher measured peaks from this run and
-the compiler steps specific to the external link. The upper bound for
-the storage adapter uses the reported 17G bucket.
+the compiler steps specific to the external link. The initial storage
+adapter estimate used the reported 17G bucket.
+
+On Apple Silicon, Zig 0.17.0 reported peaks of 23,827,415,040 bytes for
+`antfly-storage-kernel` and 1,871,790,080 bytes for the `antfly` executable
+at c05aa09e80. This run used `--release=fast -Dstrip=true -j1`,
+`-Dlocal-inference=false` and `-Dstatement-terminal-trace=false` with
+the default link. Both compilers exceeded their reservations even though
+the build reported 83 successful steps. The updated values use the same
+20% headroom. The wrapper still enforces its host budget. This profile
+requires at least 26.63 GiB of scheduler capacity with a single worker.
+
+The stripped Apple Silicon ReleaseFast link on the encryption follow-up
+(CLI SHA-256 prefix `ce6f01ba6d78`, `-Dlocal-inference=false -j1`) peaked
+at 1,778,221,056 bytes. Zig reported the overrun of the old link budget
+even though all 99 build steps completed. The executable link now reserves
+2,133,865,472 bytes with the same 20% margin and 256-byte rounding.
 
 The initial cold Debug comparison used separate empty local caches, a
 shared toolchain, six jobs, and a temporary linker map. The original
@@ -520,6 +551,67 @@ resolves the target CRT and libraries, then the bundled LLD links the same
 objects with map output enabled. This adds a link pass without recompiling
 the server. Staging checks the executable digest and requires internal
 storage names. See [release symbolication](../RELEASE.md) for lookup.
+
+For a local size investigation, use `-Dserver-analysis-map=true` with
+`-Dstrip=true` in a planned server build. This implies `-Dserver-link-map`
+and requests data sections on Linux. Keep `zig-out/antfly.analysis.map`
+private because it contains local paths and data symbol names. The ordinary
+release map omits those records. Save the binary and the analysis map together
+before switching configurations. From `zig/`, compare existing pairs with
+
+```sh
+python3 tools/analyze_server_size.py zig-out/bin/antfly zig-out/antfly.analysis.map \
+  --before old/antfly old/antfly.analysis.map --top 20
+```
+
+The JSON report verifies the binary digest, groups live linker ranges by
+archive or standalone object, and shows byte deltas relative to the earlier
+pair. Use `--raw` only for original Apple ld or ELF LLD maps whose binary
+you have verified independently. ELF results depend on the input section
+granularity. The report counts matching function names separately from
+identical linked bytes, and compares data ranges of at least 64 bytes.
+For each match spanning units it counts bytes outside the largest unit.
+These figures overlap. Relocations, specialization and inlining can change
+the instructions. The specialization list uses Zig naming patterns and can
+include anonymous functions. Confirm any savings in an actual link.
+
+For a faster check, run `python3 tools/measure_runtime_tables.py` on macOS
+or Linux with the pinned Zig. It compares stripped five-unit programs with
+local and shared Unicode and AAC data, checks equal results and reports
+median paired timings. Build times include cache hits. The maximum compiler
+RSS is for library steps only. The full server is unnecessary for this check.
+
+Run `python3 tools/measure_runtime_tables.py --functions` for the corresponding
+five-unit comparison of runtime-length ID sorts, bytewise string ordering,
+SQL builtin lookup and public ClientHello framing. The first consumer also
+provides the shared functions. A separate archive added another copy of Debug
+support code. Keep fixed-size integer sorts local so LLVM can specialize them.
+On macOS the native storage kernel provides the hidden symbols. Linux keeps
+these functions local. Two native x86-64 Linux runs measured 1.5–2.7% more
+Debug time and 3.3–4.0% more ReleaseFast time for the shared variant. Both
+platforms share immutable tables. The probe measures both function variants
+independently of production policy so future toolchains can be evaluated.
+The macOS maintenance fixture supplies the hidden functions when linking the API archive independently.
+Only units built together with the same Zig toolchain and target may use these
+interfaces. This includes the borrowed array of Zig string slices. SQL ordinals
+are internal to the linked build. The caller retains TLS keys and session state.
+
+Run `python3 tools/measure_runtime_tables.py --aacplus` to compare five
+independent decoders with one shared implementation. Each unit decodes a
+complete HE-AAC or HE-AAC v2 stream and hashes the PCM and output format.
+On macOS and Linux the storage kernel supplies initialization, configuration
+and frame decoding to the API, distributed and serverless archives. The
+standalone maintenance fixture supplies them when linking the API alone.
+The caller retains the decoder state, scratch memory, work checks and sink.
+The hidden interface uses the codec's C-layout state and integer results.
+Standalone audio builds and other targets keep their local implementation.
+
+Run `python3 tools/measure_runtime_tables.py --mp3` for the corresponding
+mono and stereo synthesis comparison. This probe feeds synthetic subband
+values through independent filter histories and checks both PCM and final
+history. The same native units that share AAC also share MP3 synthesis
+except in Linux Fast builds, where local calls measured 3% faster.
+Callers check dimensions before passing fixed-size sample arrays.
 
 The following measurements predate compile-time stripping of the server.
 The successful
@@ -1049,6 +1141,53 @@ Text sizes and repeated names identify candidates; they do not measure LLVM
 work or establish that every same-named function is identical. The profile
 workflow retains this report for all production owners. Native CPU observations
 do not lower the separately qualified GPU, Linux or cross-SDK reservations.
+
+#### Compare independent archives without linking a server
+
+The profile workflow also saves `archive-costs.json`. For a small local check,
+run this from `zig/` with the pinned Zig on each host. The table probe always
+uses stripped objects. Replace its build step and glob with matching production
+archives for owner measurements. Use only the libraries from the measured build.
+
+```sh
+set -eo pipefail
+mkdir -p .zig-cache
+for mode in debug fast; do
+  log=".zig-cache/tables-$mode.log"
+  python3 tools/run_bounded_zig_build.py -- build \
+    --build-file build_support/runtime_tables.build.zig archives \
+    --cache-dir "$PWD/.zig-cache" --prefix "$PWD/zig-out" \
+    -Doptimize="$mode" -Dshared=true --summary all 2>&1 | tee "$log"
+  python3 ../scripts/report_zig_archive_costs.py zig-out/lib/libtable-*.a \
+    --target "$(uname -sm)" --mode "$mode" --profile "zig$(zig version)-native-strip-shared" \
+    --summary "$log" --output ".zig-cache/tables-$mode.json"
+done
+```
+
+Save each baseline before rerunning. Add `--baseline path/to/before.json` to
+compare the same host, toolchain, features, mode and owner set. The report
+records deltas and exits unsuccessfully for any unit exceeding its budget.
+Defaults allow zero growth in archive or attributed code bytes and 20% growth
+in time or RSS. Override them with `--size-growth`, `--time-growth` and
+`--rss-growth` in percent. Cached steps appear under `unmeasured`. Omit the
+summary on both runs for size-only comparisons. A measurement on just one side
+fails comparison. Pass `--memory build.memory.json` with the summary to include
+process samples. If the build uses `-Dcli-optimize=small`, pass `--cli-mode small`
+so the reporter matches the CLI archive to its own compilation mode. Zig 0.17
+truncates summary RSS to decimal units (for example, `1G` means a lower bound
+of 1,000,000,000 bytes). Suggested reservations use the larger peak plus 20%, rounded
+up to 256 bytes. Confirm with repeated native measurements before changing
+scheduler limits because compiler summaries round down and sampling misses spikes.
+
+The reader supports little-endian 64-bit Mach-O and ELF objects. It counts
+Mach-O `__text` and file-backed executable ELF sections, including padding.
+Format version 2 counts bytes without a symbol in `unattributed_text_bytes`.
+These bytes contribute to the size budget but have no function identity for
+duplicate analysis. Regenerate version 1 baselines before comparing. Data-only
+units still contribute archive bytes. Repeated bytes include every named range matching another unit
+before relocation. Different references can have the same bytes. Family names
+and categories are hints for profiling and cannot attribute inlined safety
+checks or predict linked savings.
 
 Backend exclusion must cover implementation owners, including cleanup, runtime
 backend dispatch and shared dry-run entry points. A runtime null check in cleanup

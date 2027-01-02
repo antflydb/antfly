@@ -17,6 +17,7 @@
 //! producer envelope carries private, immutable validation instructions; the
 //! storage materializer validates output before publishing any derived bytes.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const contract = @import("contract.zig");
 const inspection = @import("inspection.zig");
 pub const Marker = struct {
@@ -36,7 +37,7 @@ pub fn output(a: std.mem.Allocator, source: []const u8, producer_json: []const u
     defer config.deinit();
     if (config.value != .object) return error.InvalidPrivacyProducer;
     const raw_marker = config.value.object.get("privacy") orelse return null;
-    var marker = try std.json.parseFromValue(Marker, a, raw_marker, .{});
+    var marker = try record_reader.parseFromValue(Marker, a, raw_marker, .{});
     defer marker.deinit();
     return try outputPrepared(a, source, marker.value, produced);
 }

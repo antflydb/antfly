@@ -40,6 +40,9 @@ pub const backup_fence_topology_header = "X-Antfly-Backup-Topology-SHA256";
 pub const backup_cohort_fence_header = "X-Antfly-Backup-Cohort-Fence";
 pub const backup_pin_rebuilding = "backup pin waiting for index repair";
 pub const backup_pin_enriching = "backup pin waiting for enrichment";
+pub const backup_wal_budget_body =
+    \\{"code":"backup_seal_wal_budget_exceeded","error":"backup WAL limit exceeded","message":"The active WALs cannot be sealed within the 16 MiB backup copy limit. Check index checkpoint progress before retrying.","retryable":false}
+;
 pub const backup_pin_control_header = "X-Antfly-Backup-Pin-Control";
 pub const backup_sealed_handle_header = "X-Antfly-Backup-Sealed-Handle";
 pub const SealedHandle = @import("../metadata/backup_cohort.zig").SealReceipt;
@@ -333,7 +336,16 @@ pub const BackupOperationControl = struct {
             .is_cancelled_fn = struct {
                 fn call(raw: *const anyopaque) bool {
                     const control: *const BackupOperationControl = @ptrCast(@alignCast(raw));
-                    return control.isCancelled();
+                    // HTTP probes can run on another task. Do not invoke a
+                    // lease checkpoint from the transport's event loop.
+                    return (control.cancellation.is_cancelled_fn != null and control.cancellation.isCancelled()) or
+                        platform_time.monotonicNs() >= control.deadline_ns;
+                }
+            }.call,
+            .check_fn = struct {
+                fn call(raw: *const anyopaque) !void {
+                    const control: *const BackupOperationControl = @ptrCast(@alignCast(raw));
+                    try control.ensureActive();
                 }
             }.call,
         };

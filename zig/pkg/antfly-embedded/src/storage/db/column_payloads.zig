@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const store = @import("../docstore.zig");
 const dv = @import("../../section/typed_doc_values.zig");
 const prefix = "\x00\x00__columnar__:blocks:";
@@ -114,7 +115,7 @@ pub fn prepare(target: *store.DocStore, alloc: std.mem.Allocator, generation: u6
     var result: Prepared = .{};
     if (deltas.len == 0) return result;
     const sorted = try alloc.dupe(Delta, deltas);
-    std.mem.sort(Delta, sorted, {}, struct {
+    stable_sort.sort(Delta, sorted, {}, struct {
         fn less(_: void, a: Delta, b: Delta) bool {
             return std.mem.order(u8, &a.digest, &b.digest) == .lt;
         }

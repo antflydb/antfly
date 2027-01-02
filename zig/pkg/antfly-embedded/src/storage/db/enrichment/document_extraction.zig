@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const Crc32 = @import("antfly_hash").Crc32;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -1295,7 +1297,7 @@ pub const PageReview = struct {
 };
 
 /// Request provenance, separate from the attribution of the selected text.
-/// One recovery pass uses the same pinned recipe for all of its crops.
+/// One recovery pass uses the same configured selector for all of its crops.
 pub const Recovery = struct {
     configured_model_sha256: [64]u8,
     calls: u8,
@@ -1629,7 +1631,7 @@ fn hasStampReceipt(u: Unit, comptime key: []const u8) bool {
     if (raw.len > 8192 or std.mem.indexOf(u8, raw, "\"" ++ key ++ "\"") == null) return false;
     var storage: [2048]u8 = undefined;
     var bounded = std.heap.FixedBufferAllocator.init(&storage);
-    const flags = std.json.parseFromSliceLeaky(struct { panel_footer_match: bool = false, sparse_footer_match: bool = false, grounded_sheet_gap: bool = false }, bounded.allocator(), raw, .{ .ignore_unknown_fields = true }) catch return false;
+    const flags = record_reader.parseFromSliceLeaky(struct { panel_footer_match: bool = false, sparse_footer_match: bool = false, grounded_sheet_gap: bool = false, conflicting_label_boxes: bool = false }, bounded.allocator(), raw, .{ .ignore_unknown_fields = true }) catch return false;
     return @field(flags, key);
 }
 
@@ -1642,6 +1644,21 @@ pub fn shortStampFragment(prefix: []const u8) bool {
 
 fn hasGroundedDescription(u: Unit) bool {
     return std.mem.indexOf(u8, u.grounded_page_json orelse "", "\"generated\":[{") != null;
+}
+
+// Some scans emit a vertical rule as one isolated "I" per line.
+// Only use this shape to request better evidence. Never erase those
+// glyphs, infer a blank page or corroborate them with a footer.
+fn isolatedScanMarks(prefix: []const u8) bool {
+    var lines = std.mem.tokenizeAny(u8, prefix, "\r\n");
+    var count: usize = 0;
+    while (lines.next()) |line| {
+        const mark = std.mem.trim(u8, line, " \t");
+        if (mark.len == 0) continue;
+        if (mark.len != 1 or std.mem.indexOfScalar(u8, "Ii)(", mark[0]) == null or count == 4) return false;
+        count += 1;
+    }
+    return count != 0;
 }
 
 // Hidden marks can mask an otherwise isolated footer. Preserve the
@@ -1691,8 +1708,9 @@ pub fn marginOnlyStamp(u: Unit) bool {
     const id = @import("pdf_evidence.zig").nativeStamp(text) orelse return false;
     if (!std.mem.endsWith(u8, text, id)) return false;
     const header = std.mem.trimEnd(u8, text[0 .. text.len - id.len], &std.ascii.whitespace);
-    const edge_mark = header.len == 1 and std.ascii.isAlphabetic(header[0]);
-    if (header.len == 0 or header.len > 48 or std.mem.indexOfAny(u8, header, "\r\n\t|<>[]") != null or
+    const isolated = isolatedScanMarks(header);
+    const edge_mark = isolated or (header.len == 1 and std.ascii.isAlphabetic(header[0]));
+    if (header.len == 0 or header.len > 48 or (!isolated and std.mem.indexOfAny(u8, header, "\r\n\t|<>[]") != null) or
         (!edge_mark and !hasMeaningfulOcrContent(header)) or std.ascii.findIgnoreCase(header, "redact") != null) return false;
     const id_start = std.mem.trimEnd(u8, u.text, &std.ascii.whitespace).len - id.len;
     var end: usize = 0;
@@ -1705,7 +1723,9 @@ pub fn marginOnlyStamp(u: Unit) bool {
         if (next <= id_start) {
             // Font ascenders and side bearings may overhang the media
             // box slightly. Require real overlap and bound the overhang.
-            const slack = @min(2.0, height / 256);
+            // A narrow rule can extend beyond the edge by its own
+            // width. Never apply that allowance to a word or number.
+            const slack = if (isolated) @min(b[2] - b[0], @min(6.0, height / 96)) else @min(2.0, height / 256);
             if (b[0] < bounds[0] - slack or b[2] > bounds[2] + slack or b[1] < bounds[1] or b[3] > bounds[3] + slack) return false;
             if (edge_mark) {
                 const edge = (bounds[2] - bounds[0]) / 64;
@@ -1806,7 +1826,7 @@ pub fn missingContactLabels(text: []const u8) bool {
 pub fn numberedLabel(word: []const u8) bool {
     const dot = std.mem.lastIndexOfScalar(u8, word, '.') orelse return false;
     if (dot == 0 or !std.ascii.isDigit(word[dot - 1])) return false;
-    for ([_][]const u8{ "jpg", "jpeg", "png", "tif", "tiff", "gif", "bmp", "heic", "webp", "cr2", "cr3", "nef", "arw", "dng", "psd" }) |ext| {
+    for ([_][]const u8{ "jpg", "jpeg", "png", "tif", "tiff", "gif", "bmp", "heic", "webp", "cr2", "cr3", "nef", "arw", "dng", "psd", "dcr" }) |ext| {
         if (std.ascii.eqlIgnoreCase(word[dot + 1 ..], ext)) return true;
     }
     return false;
@@ -1883,31 +1903,202 @@ pub fn hasNumberedPhotoLabels(text: []const u8) bool {
     return contactCounts(text).labels >= 4;
 }
 
-/// A strict fall in the number of printed labels is evidence of loss
-/// even when the reader produced a syntactically successful answer.
-/// Ignore placeholder targets. A count alone never authorizes replacement.
+/// An unchanged count can conceal a duplicate replacing a different
+/// printed name. Check ordered coverage, including multiplicity. A gap
+/// only records a disagreement and never authorizes text substitution.
 pub fn contactLabelsLost(before: []const u8, after: []const u8) bool {
-    if (std.mem.indexOfScalar(u8, before, '.') == null) return false;
-    const frozen = contactCounts(before);
-    return frozen.labels >= 4 and frozen.images >= 4 and contactCounts(after).labels < frozen.labels;
+    if (std.mem.indexOfAny(u8, before, ".!") == null) return false;
+    const source = visibleGrid(before);
+    const candidate = visibleGrid(after);
+    if (missingSequence(.{ .rest = source }, .{ .rest = candidate })) return true;
+    // Numeric-only labels are distinguishable from ordinary tabular
+    // values only on a sheet with real image cells.
+    if (std.mem.indexOf(u8, source, "![") == null) return false;
+    if (std.mem.indexOf(u8, source, "□") != null and hasNumberedPhotoLabels(source)) {
+        // A filename can survive while its printed rating vanishes.
+        // Opaque attachments and appended OCR rows are not ratings.
+        if (missingSequence(.{ .rest = source, .mode = .marks }, .{ .rest = candidate, .mode = .marks })) return true;
+    }
+    return missingSequence(.{ .rest = source, .mode = .cells }, .{ .rest = candidate, .mode = .digits });
 }
 
-fn contactCounts(text: []const u8) struct { images: usize, labels: usize } {
-    var rest = text;
-    var images: usize = 0;
-    var labels: usize = 0;
-    while (nextContactToken(&rest)) |token| {
-        if (token[0] == '<') continue;
-        if (std.mem.startsWith(u8, token, "![")) {
-            if (std.mem.indexOf(u8, token, "](") != null and token[token.len - 1] == ')') images += 1;
-            continue;
-        }
-        var words = std.mem.tokenizeAny(u8, token, "|,;()[]\"");
-        while (words.next()) |word| {
-            if (numberedLabel(word)) labels += 1;
+fn visibleGrid(text: []const u8) []const u8 {
+    const rows = "\n\n--- Embedded PDF rows preserved for numeric accuracy ---\n";
+    return text[0 .. std.mem.indexOf(u8, text, rows) orelse text.len];
+}
+
+fn missingSequence(prior: ContactLabels, replacement: ContactLabels) bool {
+    var old = prior;
+    var current = replacement;
+    var count: usize = 0;
+    var lost = false;
+    while (old.next()) |expected| {
+        count += 1;
+        if (!lost) {
+            while (current.next()) |actual| {
+                if (std.mem.eql(u8, expected, actual)) break;
+            } else lost = true;
         }
     }
-    return .{ .images = images, .labels = labels };
+    return lost and count >= 4 and (old.mode == .files or old.images >= 4);
+}
+
+// Check individually mapped labels in reading order. Grounded spans use
+// UTF-8 byte offsets and PDF points. Compare in display space, where y
+// increases downwards. A page-level citation remains usable on disagreement.
+pub fn conflictingLabelBoxes(text: []const u8, regions: []const TextRegion, rotation: ?i32) bool {
+    if (regions.len < 4 or std.mem.indexOfScalar(u8, text, '.') == null) return false;
+    const body = visibleGrid(text);
+    var count: usize = 0;
+    var end: usize = 0;
+    var conflict = false;
+    var right: f64 = 0;
+    var top: f64 = 0;
+    var bottom: f64 = 0;
+    var row_end = -std.math.inf(f64);
+    var previous_end = -std.math.inf(f64);
+    for (regions) |region| {
+        const start, const stop = region.span;
+        if (start >= stop or stop > text.len) return hasNumberedPhotoLabels(body);
+        if (stop > body.len) continue;
+        // Never walk overlapping ranges repeatedly on malformed input.
+        if (start < end) return hasNumberedPhotoLabels(body);
+        end = stop;
+        const line = std.mem.trim(u8, body[start..stop], &std.ascii.whitespace);
+        if (!numberedLabel(line) or std.mem.indexOfAny(u8, line, "\n\r<>") != null) continue;
+        const x0, const y0, const x1, const y1 = region.bbox;
+        const box: [4]f64 = switch (@mod(rotation orelse 0, 360)) {
+            0 => .{ x0, -y1, x1, -y0 },
+            90 => .{ y0, x0, y1, x1 },
+            180 => .{ -x1, y0, -x0, y1 },
+            270 => .{ -y1, -x1, -y0, -x0 },
+            else => return true,
+        };
+        for (box) |v| if (!std.math.isFinite(v)) {
+            conflict = true;
+        };
+        if (x0 >= x1 or y0 >= y1) conflict = true;
+        // The shared band determines row membership. Every cell must
+        // also clear the full extent of the preceding row.
+        if (count == 0 or box[1] >= bottom) {
+            previous_end = row_end;
+            top = box[1];
+            bottom = box[3];
+        } else {
+            // Same row must share a horizontal band. Returning to a
+            // previous row or reusing a cell is ambiguous.
+            if (box[3] <= top or box[0] < right) conflict = true;
+            top = @max(top, box[1]);
+            bottom = @min(bottom, box[3]);
+        }
+        if (box[1] < previous_end) conflict = true;
+        row_end = @max(row_end, box[3]);
+        right = box[2];
+        count += 1;
+    }
+    return count >= 4 and conflict;
+}
+
+test "content aware OCR checks ordered visible sheet labels and citations" {
+    const check = std.testing.expect;
+    try check(contactLabelsLost("01.TIF 02.TIF 03.TIF 04.TIF", "01.TIF 02.TIF 04.TIF"));
+    try check(contactLabelsLost("<td>01.JPG</td> 02.JPG 03.JPG 04.JPG", "01.JPG 02.JPG 04.JPG 03.JPG"));
+    const marker = "<td>![image](image_1.png)</td>";
+    const images = marker ++ marker ++ marker ++ marker;
+    const numbers = "<td>010</td><td>012</td><td>011</td><td>011</td>";
+    try check(!contactLabelsLost(numbers, "010"));
+    const opaque_image = "<td>![image](attachment)</td>";
+    try check(contactLabelsLost(opaque_image ++ opaque_image ++ opaque_image ++ opaque_image ++ numbers, "010 012 011"));
+    try check(contactLabelsLost(images ++ numbers, "010 012 011\n\n--- Embedded PDF rows preserved for numeric accuracy ---\n011"));
+    try check(!contactLabelsLost(images ++ numbers, "010 012 011 011"));
+    try check(contactLabelsLost(images ++ numbers, "010 012 011 011.JPG"));
+    const ratings = images ++ "□ + +<br>1.JPG 2.JPG 3.JPG 4.JPG";
+    try check(contactLabelsLost(ratings, "□ + 1.JPG 2.JPG 3.JPG 4.JPG"));
+    try check(!contactLabelsLost(ratings, "□ + + 1.JPG 2.JPG 3.JPG 4.JPG"));
+    const text = "1.JPG\n2.JPG\n3.JPG\n4.JPG";
+    var spans = [_]TextRegion{
+        .{ .span = .{ 0, 5 }, .bbox = .{ 0, 20, 10, 30 } },
+        .{ .span = .{ 6, 11 }, .bbox = .{ 20, 21, 30, 31 } },
+        .{ .span = .{ 12, 17 }, .bbox = .{ 0, 0, 10, 10 } },
+        .{ .span = .{ 18, 23 }, .bbox = .{ 20, 0, 30, 10 } },
+    };
+    try check(!conflictingLabelBoxes(text, &spans, 0));
+    var crossed = spans;
+    crossed[2].bbox[3] = 20.5;
+    try check(conflictingLabelBoxes(text, &crossed, 0));
+    crossed = spans;
+    crossed[3].bbox[3] = 20.5;
+    try check(conflictingLabelBoxes(text, &crossed, 0));
+    for (&crossed) |*cell| {
+        const x0, const y0, const x1, const y1 = cell.bbox;
+        cell.bbox = .{ 40 - y1, x0, 40 - y0, x1 };
+    }
+    try check(conflictingLabelBoxes(text, &crossed, 90));
+    spans[3].bbox = spans[2].bbox;
+    try check(conflictingLabelBoxes(text, &spans, 0));
+    spans[3].bbox = spans[0].bbox;
+    try check(conflictingLabelBoxes(text, &spans, 0));
+    spans[3].span = .{ 0, 5 };
+    try check(conflictingLabelBoxes(text, &spans, 0));
+    spans[3].span = .{ 18, 99 };
+    try check(conflictingLabelBoxes(text, &spans, 0));
+}
+
+// Both the router and the witness check must skip markup and synthetic
+// attachment targets identically. Borrow each token without a label array.
+const ContactLabels = struct {
+    rest: []const u8,
+    word: []const u8 = "",
+    images: usize = 0,
+    mode: enum { files, cells, digits, marks } = .files,
+    in_cell: bool = false,
+
+    fn next(self: *@This()) ?[]const u8 {
+        while (true) {
+            while (self.word.len != 0) {
+                const end = std.mem.indexOfAny(u8, self.word, "|,;()[]\"") orelse self.word.len;
+                const label = self.word[0..end];
+                self.word = if (end < self.word.len) self.word[end + 1 ..] else "";
+                if (numberedLabel(label)) return label;
+            }
+            const token = nextContactToken(&self.rest) orelse return null;
+            if (token[0] == '<') {
+                self.in_cell = std.ascii.eqlIgnoreCase(token, "<td>") or std.ascii.eqlIgnoreCase(token, "<th>");
+                continue;
+            }
+            if (std.mem.startsWith(u8, token, "![")) {
+                if ((self.mode != .cells or self.in_cell) and std.mem.indexOf(u8, token, "](") != null and token[token.len - 1] == ')') self.images += 1;
+                self.in_cell = false;
+                continue;
+            }
+            if (self.mode == .files) {
+                self.word = token;
+                continue;
+            }
+            if (self.mode == .marks) {
+                if (std.mem.eql(u8, token, "□") or std.mem.eql(u8, token, "+") or numberedLabel(token)) return token;
+                continue;
+            }
+            if (self.mode == .cells) {
+                if (!self.in_cell) continue;
+                self.in_cell = false;
+                const suffix = std.mem.trimStart(u8, self.rest, &std.ascii.whitespace);
+                if (!std.ascii.startsWithIgnoreCase(suffix, "</td>") and !std.ascii.startsWithIgnoreCase(suffix, "</th>")) continue;
+            }
+            if (token.len <= 8) {
+                for (token) |c| {
+                    if (!std.ascii.isDigit(c)) break;
+                } else return token;
+            }
+        }
+    }
+};
+
+fn contactCounts(text: []const u8) struct { images: usize, labels: usize } {
+    var it = ContactLabels{ .rest = text };
+    var labels: usize = 0;
+    while (it.next()) |_| labels += 1;
+    return .{ .images = it.images, .labels = labels };
 }
 
 test "OCR resume contact sheet placeholders are not labels" {
@@ -2467,7 +2658,11 @@ pub const Config = struct {
     compare_with: []const []const u8 = &.{},
     recovery_render: ?struct { dpi: u16, pixels: u64, dimension: u32, sampling: pdf.ImageSamplingPolicy, resolution: pdf.RenderResolutionPolicy } = null,
     max_ocr_recovery_regions: ?u8 = null,
+    // Eligibility for normal OCR is independent from proof of a fixed
+    // revision. Only the latter can authorize a pin-based scan receipt.
+    antfly_ocr_reader: bool = false,
     pinned_ocr_reader: bool = false,
+
     ocr_recovery_model: []const u8 = "",
     ocr_recovery_generator_json: []const u8 = "",
     ocr_executor: OcrExecutor = .reader,
@@ -2493,6 +2688,10 @@ pub const Config = struct {
     pdf_render_max_parallel_pages: usize = 1,
     pdf_render_max_inflight_pixels: u64 = 50_000_000,
     pdf_render_max_inflight_bytes: usize = 256 * 1024 * 1024,
+
+    pub fn usesAntflyReader(self: *const Config) bool {
+        return self.antfly_ocr_reader or self.pinned_ocr_reader;
+    }
 
     pub fn deinit(self: *Config, alloc: Allocator) void {
         if (self.filename.len > 0) alloc.free(@constCast(self.filename));
@@ -2548,14 +2747,15 @@ fn rotateOcrModel(alloc: Allocator, config: *Config, model: []const u8, recovery
     const visual = !recovery and config.ocr_mode == .visual_descriptions;
     var wire_model = model;
     const next = if (visual and !config.pinned_ocr_reader and raw.len != 0) blk: {
-        const current = try std.json.parseFromSlice(struct { provider: []const u8 }, alloc, raw.*, .{ .ignore_unknown_fields = true });
+        const current = try record_reader.parseFromSlice(struct { provider: []const u8 }, alloc, raw.*, .{ .ignore_unknown_fields = true });
         defer current.deinit();
         if (std.mem.eql(u8, current.value.provider, "antfly")) break :blk try alloc.dupe(u8, model);
-        const pin = std.mem.lastIndexOfScalar(u8, model, '@') orelse return error.InvalidEnrichmentExecutionConfig;
-        const rev = model[pin + 1 ..];
-        if (pin == 0 or (rev.len != 40 and rev.len != 64)) return error.InvalidEnrichmentExecutionConfig;
-        for (rev) |c| if (!std.ascii.isHex(c)) return error.InvalidEnrichmentExecutionConfig;
-        wire_model = model[0..pin];
+        if (std.mem.lastIndexOfScalar(u8, model, '@')) |pin| {
+            const rev = model[pin + 1 ..];
+            if (pin == 0 or (rev.len != 40 and rev.len != 64)) return error.InvalidEnrichmentExecutionConfig;
+            for (rev) |c| if (!std.ascii.isHex(c)) return error.InvalidEnrichmentExecutionConfig;
+            wire_model = model[0..pin];
+        }
         break :blk try std.fmt.allocPrint(alloc, "{s}/{s}", .{ current.value.provider, model });
     } else try alloc.dupe(u8, model);
     errdefer alloc.free(next);
@@ -2569,7 +2769,7 @@ fn rotateOcrModel(alloc: Allocator, config: *Config, model: []const u8, recovery
         }
         alloc.free(raw.*);
         raw.* = invocation;
-    } else if (!recovery or !config.pinned_ocr_reader or !@import("asset_producer.zig").immutableAntflyModel(model)) return error.InvalidEnrichmentExecutionConfig;
+    } else if (!recovery or !config.usesAntflyReader() or !@import("asset_producer.zig").validAntflyModel(model)) return error.InvalidEnrichmentExecutionConfig;
     if (!recovery) {
         if (config.ocr_quality.configured_reader.len > 0) config.ocr_quality.configured_reader = next;
         if (config.ocr_quality.grounded_reader.len > 0) config.ocr_quality.grounded_reader = next;
@@ -2669,7 +2869,7 @@ test "content aware OCR generator rotation binds the credentialed adapter and re
     try std.testing.expect(std.mem.indexOf(u8, effectiveOcrConfigJson(config), "\"model\":\"wrapper\"") != null);
 }
 
-test "recovery model requires immutable reader pins and inherits effective invocation settings" {
+test "content aware OCR recovery respects user selectors and inherits effective invocation settings" {
     const alloc = std.testing.allocator;
     const primary = "acme/main@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const fallback = "acme/detector@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -2685,8 +2885,22 @@ test "recovery model requires immutable reader pins and inherits effective invoc
     try std.testing.expectEqualStrings("http://example.test/inference", parsed.value.object.get("api_url").?.string);
     try std.testing.expectEqual(@as(i64, 64), parsed.value.object.get("max_tokens").?.integer);
     try std.testing.expect(std.mem.indexOf(u8, config.ocr_config_json, primary) != null);
-    try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(alloc, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ primary ++ "\"},\"recovery_model\":\"acme/mutable\"}}"));
-    try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(alloc, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"acme/mutable\"},\"recovery_model\":\"" ++ fallback ++ "\"}}"));
+    var rolling = try parseConfig(alloc,
+        \\{"ocr":{"reader":{"provider":"antfly","model":"acme/mutable"},"recovery_model":"large","content_aware":true,"prompt":"grounding","detector":{"provider":"antfly","model":"det"}}}
+    );
+    defer rolling.deinit(alloc);
+    try std.testing.expect(rolling.usesAntflyReader() and !rolling.pinned_ocr_reader);
+    try applyExecutionPolicy(alloc, &rolling,
+        \\{"ocr_reader_model":"reader","ocr_recovery_model":"fallback","ocr_detector_model":"det-v2"}
+    );
+    try std.testing.expectEqualStrings("reader", rolling.ocr_model);
+    try std.testing.expectEqualStrings("det-v2", rolling.detector_model);
+    const alternate = (try recoveryReaderConfigAlloc(alloc, rolling)).?;
+    defer alloc.free(alternate);
+    try std.testing.expect(std.mem.indexOf(u8, alternate, "\"fallback\"") != null);
+    try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(alloc,
+        \\{"ocr":{"reader":{"provider":"antfly","model":"acme/mutable"},"recovery_model":"acme/large@bad"}}
+    ));
     const prefix = "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ primary ++ "\"},\"recovery_generator\":{\"provider\":\"antfly\",\"model\":\"" ++ fallback ++ "\"";
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(alloc, prefix ++ ",\"output_schema\":{}}}}"));
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(alloc, prefix ++ "},\"recovery_model\":\"" ++ fallback ++ "\"}}"));
@@ -3068,6 +3282,7 @@ pub fn chooseOcrTextForContentAlloc(alloc: Allocator, embedded_text: []const u8,
     if (std.mem.trim(u8, embedded_text, &std.ascii.whitespace).len == 0) return .ocr;
     const quality_prefers_ocr = preferOcrText(embedded, ocr);
     if (!quality_prefers_ocr) return .embedded;
+    if (@import("grounded_page.zig").matchesEmbeddedGrid(embedded_text, ocr_text)) return .ocr;
     const numeric_recall = try numericTokenRecallAlloc(alloc, embedded_text, ocr_text);
     // A page that exceeds the bounded comparison workspace is too dense to
     // prove OCR numeric recall safely. Preserve the embedded text rather than
@@ -3083,6 +3298,7 @@ pub fn chooseOcrTextForContentAlloc(alloc: Allocator, embedded_text: []const u8,
 /// Candidate token counts are consumed in document order, so repeated and
 /// signed values are handled as a multiset instead of one set membership.
 pub fn mergeOcrWithEmbeddedNumericRowsAlloc(alloc: Allocator, embedded_text: []const u8, ocr_text: []const u8) ![]u8 {
+    if (@import("grounded_page.zig").matchesEmbeddedGrid(embedded_text, ocr_text)) return alloc.dupe(u8, ocr_text);
     return try mergeOcrWithEmbeddedNumericRowsWithLimitsAlloc(
         alloc,
         embedded_text,
@@ -3382,17 +3598,33 @@ pub fn pdfReaderQualityAlloc(alloc: Allocator, quality: TextQuality, text: []con
 
 // Only a new, complete grounded read can create this receipt. Never
 // recompute a legacy manifest's retry histogram from the current heuristic.
+pub fn hasCitationConflict(u: Unit) bool {
+    return u.grounded_page_json != null and hasStampReceipt(u, "conflicting_label_boxes");
+}
+
 pub fn hasSheetGap(u: Unit) bool {
-    return u.grounded_page_json != null and hasStampReceipt(u, "grounded_sheet_gap");
+    return u.grounded_page_json != null and (hasStampReceipt(u, "grounded_sheet_gap") or hasCitationConflict(u));
 }
 
 pub fn sheetGap(u: Unit, images: usize, literal: []const u8, embedded: bool) bool {
     if (images < 4 or u.page_number == null or u.tables_json != null or
-        !std.mem.eql(u8, u.ocr_trigger_reasons orelse "", "too_short") or
         (@hasField(Unit, "page_review") and u.page_review != null)) return false;
+    const trigger = u.ocr_trigger_reasons orelse return false;
+    if (!std.mem.eql(u8, trigger, "too_short") and
+        !(std.mem.eql(u8, trigger, "garbled") and @import("pdf_corroboration.zig").suspect(u.native_text_diagnostics orelse return false))) return false;
     const stamp = @import("pdf_evidence.zig").nativeStamp(literal) orelse return false;
     if (!std.mem.endsWith(u8, std.mem.trimEnd(u8, literal, &std.ascii.whitespace), stamp)) return false;
-    if (embedded) return sparseHiddenStamp(u) != null;
+    // A complete visual response can still omit every filename. The
+    // receipt only routes a bounded alternate read and flags the gap.
+    // Preserve the embedded path's stricter hidden-layer requirements.
+    if (embedded and sparseHiddenStamp(u) != null) return true;
+    const body = std.mem.trimEnd(u8, literal, &std.ascii.whitespace);
+    const prefix = std.mem.trim(u8, body[0 .. body.len - stamp.len], &std.ascii.whitespace);
+    if (prefix.len == 0) return true;
+    // Multiple independently grounded images supply the evidence
+    // missing on a lone scan mark. Outside a sheet require margin geometry.
+    if (prefix.len <= 48 and isolatedScanMarks(prefix) and
+        (!embedded or @import("pdf_corroboration.zig").eligible(u.native_text_diagnostics orelse return false))) return true;
     const counts = contactCounts(literal);
     return counts.labels != 0 and counts.labels < images;
 }
@@ -3564,21 +3796,22 @@ pub fn parseConfig(alloc: Allocator, raw: []const u8) !Config {
         if (ocr.contains("prompt") or producer.contains("prompt") or ocr.contains("quality") or config.ocr_recovery_model.len != 0 or
             object.contains("transcription") or std.mem.eql(u8, provider, "apple")) return error.InvalidDocumentExtractionConfig;
         if (std.mem.eql(u8, provider, "antfly")) {
-            if (ocr.contains("caption_revision") or !@import("asset_producer.zig").immutableAntflyModel(model)) return error.InvalidDocumentExtractionConfig;
+            if (ocr.contains("caption_revision") or !@import("asset_producer.zig").validAntflyModel(model)) return error.InvalidDocumentExtractionConfig;
         } else {
             // Keep provider-native names on the wire. The declared pin is
             // operator metadata, never a claim of installation verification.
-            const rev = ocr.get("caption_revision") orelse return error.InvalidDocumentExtractionConfig;
-            if (rev != .string or (rev.string.len != 40 and rev.string.len != 64)) return error.InvalidDocumentExtractionConfig;
-            for (rev.string) |c| if (!std.ascii.isHex(c)) return error.InvalidDocumentExtractionConfig;
             for (model) |c| if (c <= ' ' or c == 0x7f or c == '@') return error.InvalidDocumentExtractionConfig;
-            const pinned = try std.fmt.allocPrint(alloc, "{s}/{s}@{s}", .{ provider, model, rev.string });
-            if (pinned.len > 512) {
-                alloc.free(pinned);
+            const identity = if (ocr.get("caption_revision")) |rev| blk: {
+                if (rev != .string or (rev.string.len != 40 and rev.string.len != 64)) return error.InvalidDocumentExtractionConfig;
+                for (rev.string) |c| if (!std.ascii.isHex(c)) return error.InvalidDocumentExtractionConfig;
+                break :blk try std.fmt.allocPrint(alloc, "{s}/{s}@{s}", .{ provider, model, rev.string });
+            } else try std.fmt.allocPrint(alloc, "{s}/{s}", .{ provider, model });
+            if (identity.len > 512) {
+                alloc.free(identity);
                 return error.InvalidDocumentExtractionConfig;
             }
             alloc.free(model);
-            config.ocr_model = pinned;
+            config.ocr_model = identity;
         }
         if (config.ocr_executor == .generator) {
             for ([_][]const u8{ "generator", "output_schema", "instructions", "output", "batch", "tools", "tool_choice", "tool_name", "tool_output", "response_format", "chain", "fallback", "messages", "system_prompt" }) |key| if (producer.contains(key)) return error.InvalidDocumentExtractionConfig;
@@ -3588,6 +3821,10 @@ pub fn parseConfig(alloc: Allocator, raw: []const u8) !Config {
         if (format != .string) return error.InvalidDocumentExtractionConfig;
         const instruction: []const u8 = if (std.mem.eql(u8, format.string, "page")) visual.page_prompt else if (std.mem.eql(u8, format.string, "regions")) visual.prompt else if (config.ocr_executor == .reader and std.mem.eql(u8, format.string, "grounding")) "grounding" else return error.InvalidDocumentExtractionConfig;
         if (config.native_text.captions.regions.len > 0 and std.mem.eql(u8, format.string, "page")) return error.InvalidDocumentExtractionConfig;
+        // Borrow only after external provider qualification has finalized
+        // the owned model string. Keep the selector separate from any
+        // installation the reader reports for this particular image.
+        config.ocr_quality.configured_reader = config.ocr_model;
         config.ocr_quality.caption_regions = config.native_text.captions.regions;
         config.ocr_prompt = try alloc.dupe(u8, instruction);
     }
@@ -3720,22 +3957,23 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
     const nested = config.ocr_executor.nested(&producer);
     config.ocr_config_json = try producerConfigJsonAlloc(alloc, producer, if (nested == null) &config.ocr_model else null);
     if (nested) |adapter| config.ocr_model = try alloc.dupe(u8, try producerModelName(adapter.*));
-    config.pinned_ocr_reader = reader != null and std.mem.eql(u8, producer.object.get("provider").?.string, "antfly") and
-        @import("asset_producer.zig").immutableAntflyModel(config.ocr_model);
+    config.antfly_ocr_reader = reader != null and std.mem.eql(u8, producer.object.get("provider").?.string, "antfly") and
+        @import("asset_producer.zig").validAntflyModel(config.ocr_model);
+    config.pinned_ocr_reader = config.antfly_ocr_reader and @import("asset_producer.zig").immutableAntflyModel(config.ocr_model);
     if (ocr.get("recovery_generator")) |candidate| {
-        if (!config.pinned_ocr_reader or ocr.contains("recovery_model") or candidate != .object) return error.InvalidDocumentExtractionConfig;
+        if (!config.usesAntflyReader() or ocr.contains("recovery_model") or candidate != .object) return error.InvalidDocumentExtractionConfig;
         // A recovery crop requires ordinary vision transcription. Structured
         // generation and tool dispatch consume a different output contract.
         try rejectUnknownFields(candidate.object, &.{ "provider", "model", "api_url", "temperature", "max_tokens", "top_p", "top_k", "timeout" });
         const provider = candidate.object.get("provider") orelse return error.InvalidDocumentExtractionConfig;
         const model = candidate.object.get("model") orelse return error.InvalidDocumentExtractionConfig;
         if (provider != .string or !std.mem.eql(u8, provider.string, "antfly") or model != .string or
-            !@import("asset_producer.zig").immutableAntflyModel(model.string)) return error.InvalidDocumentExtractionConfig;
+            !@import("asset_producer.zig").validAntflyModel(model.string)) return error.InvalidDocumentExtractionConfig;
         config.ocr_recovery_generator_json = try producerConfigJsonAlloc(alloc, candidate, &config.ocr_recovery_model);
     }
     if (ocr.get("recovery_model")) |model| {
-        if (!config.pinned_ocr_reader or model != .string or
-            !@import("asset_producer.zig").immutableAntflyModel(model.string))
+        if (!config.usesAntflyReader() or model != .string or
+            !@import("asset_producer.zig").validAntflyModel(model.string))
             return error.InvalidDocumentExtractionConfig;
         config.ocr_recovery_model = try alloc.dupe(u8, model.string);
     }
@@ -3770,7 +4008,7 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         if (prompt != .string) return error.InvalidDocumentExtractionConfig;
         config.ocr_prompt = try alloc.dupe(u8, prompt.string);
     }
-    // Visual captions have their own pinned identity and can replace the
+    // Visual captions have their own configured identity and can replace the
     // owned model string during parsing. Never borrow it for literal OCR.
     if (config.ocr_mode != .visual_descriptions) config.ocr_quality.configured_reader = config.ocr_model;
     if (config.content_aware and reader != null and std.mem.eql(u8, config.ocr_prompt, "grounding")) config.ocr_quality.grounded_reader = config.ocr_model;
@@ -3778,7 +4016,7 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         std.mem.eql(u8, producer.object.get("provider").?.string, "antfly") and
         @import("pdf_corroboration.zig").readerPin(config.ocr_model) != null;
     if (ocr.contains("preserve_from") or ocr.contains("compare_with")) {
-        if (!config.pinned_ocr_reader or config.ocr_quality.grounded_reader.len == 0) return error.InvalidDocumentExtractionConfig;
+        if (!config.usesAntflyReader() or config.ocr_quality.grounded_reader.len == 0) return error.InvalidDocumentExtractionConfig;
         if (ocr.get("preserve_from")) |reference| config.preserve_from = try literalProducerName(alloc, reference);
         if (ocr.get("compare_with")) |references| {
             if (references != .array or references.array.items.len == 0 or references.array.items.len > Config.max_comparisons) return error.InvalidDocumentExtractionConfig;
@@ -3920,7 +4158,7 @@ fn boolField(object: std.json.ObjectMap, field: []const u8) !?bool {
 }
 
 fn validateReaderConfigJson(alloc: Allocator, raw: []const u8, prompt: []const u8) !void {
-    var parsed = std.json.parseFromSlice(reader_config.Config, alloc, raw, .{
+    var parsed = record_reader.parseFromSlice(reader_config.Config, alloc, raw, .{
         .allocate = .alloc_always,
         // Provider-owned options remain forward-compatible; the fields known
         // to the active reader contract, especially its provider enum and
@@ -5302,7 +5540,7 @@ fn extractPdfTextRegionsFromAnalysisAlloc(
         });
     }
     try cancellation.check();
-    std.mem.sort(TextRegion, regions.items, {}, struct {
+    stable_sort.sort(TextRegion, regions.items, {}, struct {
         fn less(_: void, left: TextRegion, right: TextRegion) bool {
             return left.span[0] < right.span[0];
         }
@@ -5711,7 +5949,7 @@ fn extractPptxAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u
         }
         try parts.append(alloc, .{ .index = slide_index, .text = text });
     }
-    std.mem.sort(OoxmlPart, parts.items, {}, OoxmlPart.lessThan);
+    stable_sort.sort(OoxmlPart, parts.items, {}, OoxmlPart.lessThan);
 
     var units = std.ArrayListUnmanaged(Unit).empty;
     errdefer {
@@ -5826,7 +6064,7 @@ fn extractXlsxAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u
 fn extractZipArchiveAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8) !Result {
     const entries = try zipEntriesAlloc(alloc, bytes);
     defer alloc.free(entries);
-    std.mem.sort(ZipEntry, entries, {}, zipEntryLessThanName);
+    stable_sort.sort(ZipEntry, entries, {}, zipEntryLessThanName);
 
     var units = std.ArrayListUnmanaged(Unit).empty;
     errdefer {
@@ -7907,6 +8145,48 @@ test "OCR text selection checks availability before quality ratios" {
     try std.testing.expectEqual(OcrTextChoice.embedded, try chooseOcrTextForContentAlloc(alloc, substantial, short_text, substantial_quality, short_quality));
 }
 
+test "content aware OCR recognizes exact numeric grids without appending duplicate rows" {
+    const alloc = std.testing.allocator;
+    const header = "<table border=\"1\" class=\"dataframe\"><thead><tr style=\"text-align: right;\"><th></th><th></th></tr></thead><tbody>";
+    const row = "<tr><td>-12</td><td>+13</td></tr>";
+    const grid = header ++ row ++ row ++ row ++ "<tr><td>24</td><td>105</td></tr></tbody></table>";
+    const stamp = "PAGE00012345";
+    const ocr = grid ++ "\n" ++ stamp;
+    const native = "-12 +13\r\n-12 +13\n-12 +13\n24 105";
+    const exact = native ++ "\n" ++ stamp;
+    const matches = @import("grounded_page.zig").matchesEmbeddedGrid;
+    try std.testing.expect(matches(native, grid));
+    try std.testing.expect(matches(native, ocr)); // A stamp may be visible only in the scan.
+    var sheet = std.ArrayList(u8).empty;
+    defer sheet.deinit(alloc);
+    var values = std.ArrayList(u8).empty;
+    defer values.deinit(alloc);
+    try sheet.appendSlice(alloc, header);
+    for (0..513) |i| {
+        try sheet.appendSlice(alloc, row);
+        try values.appendSlice(alloc, "-12 +13\n");
+        if (i < 511) continue;
+        const end = sheet.items.len;
+        try sheet.appendSlice(alloc, "</tbody></table>");
+        try std.testing.expectEqual(i == 511, matches(values.items, sheet.items));
+        sheet.shrinkRetainingCapacity(end);
+    }
+    try std.testing.expect(matches(exact, ocr));
+    try std.testing.expectEqual(OcrTextChoice.ocr, try chooseOcrTextForContentAlloc(alloc, exact, ocr, assessTextQuality(exact, .{}), assessTextQuality(ocr, .{})));
+    const same = try mergeOcrWithEmbeddedNumericRowsAlloc(alloc, exact, ocr);
+    defer alloc.free(same);
+    try std.testing.expectEqualStrings(ocr, same);
+    for ([_][]const u8{ native ++ "\nPAGE00012346", native ++ "\n42", native ++ "\n-12 +13", "-12 +13\n-12 +13\n24 105", "-12 +13\n-12 +13\n-12 +13\n105 24", "12 +13\n-12 +13\n-12 +13\n24 105", "-12 +13 -12\n+13\n-12 +13\n24 105" }) |different| {
+        try std.testing.expect(!matches(different, ocr));
+        const merged = try mergeOcrWithEmbeddedNumericRowsAlloc(alloc, different, ocr);
+        defer alloc.free(merged);
+        try std.testing.expect(std.mem.indexOf(u8, merged, "Embedded PDF rows") != null);
+    }
+    try std.testing.expect(!matches(exact, grid));
+    try std.testing.expect(!matches(native, grid ++ " 42"));
+    try std.testing.expect(!matches(native, grid[0 .. grid.len - 1]));
+}
+
 test "OCR text selection preserves dense embedded numeric tables" {
     const alloc = std.testing.allocator;
     const config = TextQualityConfig{};
@@ -8946,7 +9226,7 @@ test "execution budgets preserve extraction fingerprints while model changes inv
     try std.testing.expect(!std.mem.eql(u8, before, fingerprint));
 }
 
-test "visual descriptions require independent pinned PDF producers" {
+test "content aware OCR visual descriptions support rolling and fixed PDF producers" {
     const a = std.testing.allocator;
     const prefix = "{\"route_preset\":\"explicit_only\",\"routes\":[{\"extractor\":{\"type\":\"pdf\"}}],\"ocr\":{\"mode\":\"visual_descriptions\",";
     const pin = "@0123456789abcdef0123456789abcdef01234567";
@@ -8956,7 +9236,12 @@ test "visual descriptions require independent pinned PDF producers" {
         defer config.deinit(a);
         try std.testing.expectEqual(OcrMode.visual_descriptions, config.ocr_mode);
         try std.testing.expect(config.ocr_prompt.len > 0);
-        try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, head ++ "\"}}}"));
+        var rolling = try parseConfig(a, head ++ "\"}}}");
+        defer rolling.deinit(a);
+        try std.testing.expectEqualStrings(model, rolling.ocr_model);
+        try applyExecutionPolicy(a, &rolling, "{\"ocr_reader_model\":\"next\"}");
+        try std.testing.expectEqualStrings("next", rolling.ocr_model);
+        try std.testing.expectEqualStrings("next", rolling.ocr_quality.configured_reader);
     }
 }
 
@@ -8975,6 +9260,15 @@ test "content aware OCR visual descriptions keep external provider model names s
     try std.testing.expectEqualStrings("openai/next@" ++ pin, config.ocr_model);
     try std.testing.expect(std.mem.indexOf(u8, config.ocr_config_json, "\"model\":\"next\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, config.ocr_config_json, pin) == null);
+    try applyExecutionPolicy(a, &config, "{\"ocr_reader_model\":\"rolling\"}");
+    try std.testing.expectEqualStrings("openai/rolling", config.ocr_model);
+    try std.testing.expectEqualStrings("openai/rolling", config.ocr_quality.configured_reader);
+    try std.testing.expect(std.mem.indexOf(u8, config.ocr_config_json, "\"model\":\"rolling\"") != null);
+    var plain = try parseConfig(a,
+        \\{"route_preset":"explicit_only","routes":[{"extractor":{"type":"pdf"}}],"ocr":{"mode":"visual_descriptions","caption_format":"page","generator":{"provider":"openai","model":"rolling"}}}
+    );
+    defer plain.deinit(a);
+    try std.testing.expectEqualStrings(config.ocr_model, plain.ocr_model);
 }
 
 test "visual descriptions cannot override the pinned generator or use constrained output" {
@@ -9061,7 +9355,7 @@ test "content aware OCR detail caps are independent of the primary and full-page
     }
 }
 
-test "content aware OCR literal preservation requires a pinned grounded reader and physical producer" {
+test "content aware OCR literal preservation requires an Antfly grounded reader and physical producer" {
     const a = std.testing.allocator;
     const reader =
         \\{"ocr":{"reader":{"provider":"antfly","model":"org/model@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"content_aware":true,"prompt":"grounding","preserve_from":
@@ -9092,7 +9386,7 @@ test "content aware OCR literal preservation requires a pinned grounded reader a
         try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, reader ++ bad ++ "}}"));
     }
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a,
-        \\{"ocr":{"reader":{"provider":"antfly","model":"fixture"},"content_aware":true,"prompt":"grounding","preserve_from":"units"}}
+        \\{"ocr":{"reader":{"provider":"openai","model":"fixture"},"content_aware":true,"prompt":"grounding","preserve_from":"units"}}
     ));
 }
 
@@ -9168,7 +9462,7 @@ test "content aware OCR model rotation changes the invocation without changing t
     const recipe = "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"owner/read" ++ pin ++ "\",\"api_url\":\"https://inference.example\"},\"recovery_model\":\"owner/recover" ++ pin ++ "\",\"content_aware\":true,\"prompt\":\"grounding\"}}";
     var cfg = try parseConfig(a, recipe);
     defer cfg.deinit(a);
-    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, applyExecutionPolicy(a, &cfg, "{\"ocr_reader_model\":\"owner/unstable\"}"));
+    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, applyExecutionPolicy(a, &cfg, "{\"ocr_reader_model\":\"owner/unstable@bad\"}"));
     try applyExecutionPolicy(a, &cfg, "{\"ocr_reader_model\":\"owner/new" ++ pin ++ "\",\"ocr_recovery_model\":\"owner/large" ++ pin ++ "\",\"max_output_tokens_per_item\":8192}");
     try std.testing.expectEqualStrings("owner/new" ++ pin, cfg.ocr_quality.grounded_reader);
     try std.testing.expectEqualStrings("owner/new" ++ pin, cfg.ocr_model);
@@ -9222,5 +9516,5 @@ test "content aware OCR standalone transcription replacement does not require a 
     defer cfg.deinit(a);
     try applyExecutionPolicy(a, &cfg, "{\"invocation_model\":\"owner/next@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}");
     try std.testing.expect(std.mem.indexOf(u8, cfg.transcription_config_json, "owner/next@") != null);
-    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, applyExecutionPolicy(a, &cfg, "{\"ocr_detector_model\":\"owner/det\"}"));
+    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, applyExecutionPolicy(a, &cfg, "{\"ocr_detector_model\":\"owner/det@bad\"}"));
 }

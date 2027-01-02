@@ -17,6 +17,7 @@
 //! shadow. The canonical physical claim keys do not change; normal readers and
 //! participants may only observe the live base interval until atomic publish.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ranges = @import("range_state.zig");
 const ByteRange = @import("types.zig").ByteRange;
 const types = @import("types.zig");
@@ -39,7 +40,7 @@ pub fn load(alloc: std.mem.Allocator, txn: anytype) !?std.json.Parsed(State) {
         else => return err,
     };
     if (raw.len > 16384) return error.InvalidMergeState;
-    return try std.json.parseFromSlice(State, alloc, raw, .{ .allocate = .alloc_always });
+    return try record_reader.parseFromSlice(State, alloc, raw, .{ .allocate = .alloc_always });
 }
 
 pub fn requireBinding(alloc: std.mem.Allocator, txn: anytype, source: pages.Source) !void {

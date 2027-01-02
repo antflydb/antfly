@@ -16,6 +16,7 @@
 //! Bounded source delivery preparation. These data commitments grant neither
 //! metadata authority nor permission to consume a durable source batch.
 const std = @import("std");
+const stable_sort = @import("../../../../common/stable_sort.zig");
 const claims = @import("private_claims.zig");
 const Source = claims.SourceStream;
 const integrity = @import("../integrity/contract.zig");
@@ -70,7 +71,7 @@ pub const Subset = struct {
             target.end = try a.dupe(u8, routingBound(target.end));
             if (target.end.len != 0 and std.mem.order(u8, target.start, target.end) != .lt) return error.InvalidIndexPublicationCandidate;
         }
-        std.mem.sort(Target, targets, {}, struct {
+        stable_sort.sort(Target, targets, {}, struct {
             fn less(_: void, left: Target, right: Target) bool {
                 return std.mem.order(u8, left.start, right.start) == .lt;
             }
@@ -149,10 +150,10 @@ pub const Cohort = struct {
             target.start = try a.dupe(u8, target.start);
             target.end = try a.dupe(u8, target.end);
         }
-        std.mem.sort(u64, groups, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, groups, {}, std.sort.asc(u64));
         for (groups[1..], groups[0 .. groups.len - 1]) |next, prior|
             if (next == prior) return error.InvalidIndexPublicationCandidate;
-        std.mem.sort(Target, targets, {}, struct {
+        stable_sort.sort(Target, targets, {}, struct {
             fn less(_: void, left: Target, right: Target) bool {
                 return std.mem.order(u8, left.start, right.start) == .lt;
             }
@@ -285,7 +286,7 @@ pub const Plan = struct {
             item.* = .{ .row = @intCast(i), .target = try cohort.route(address.routing, &comparisons), .routing = address.routing, .bytes = try Source.targetBytes(view.scope.table_name.len, row.key.len, row.tuple.len) };
         }
         const active = items[0..view.rows.len];
-        std.mem.sort(Item, active, view.rows, struct {
+        stable_sort.sort(Item, active, view.rows, struct {
             fn less(rows: []const Source.Row, a: Item, b: Item) bool {
                 if (a.target != b.target) return a.target < b.target;
                 const order = std.mem.order(u8, &a.routing, &b.routing);

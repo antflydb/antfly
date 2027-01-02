@@ -41,6 +41,7 @@ pub const OwnedRuntime = struct {
         teardown: *const fn (*anyopaque) void,
         stats: *const fn (*anyopaque) Stats,
         run_once: *const fn (*anyopaque) anyerror!void,
+        notify_delivery: ?*const fn (*anyopaque, transactions.TxnId) void = null,
     };
 };
 pub const Factory = struct {

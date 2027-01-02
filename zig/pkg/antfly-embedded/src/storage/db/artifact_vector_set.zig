@@ -17,6 +17,8 @@
 //! this witness atomically, so a consumer can fence an arbitrarily large set
 //! without retaining one read guard per vector. It never replaces provenance.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const keys = @import("../internal_keys.zig");
 pub const suffix: u8 = 0x55;
 pub fn keyAlloc(a: std.mem.Allocator, document: []const u8, embedding: []const u8) ![]u8 {
@@ -48,7 +50,7 @@ pub fn indices(a: std.mem.Allocator, payload: []const u8) ![]u32 {
     const metadata = try @import("../../chunking/chunk.zig").modelMetadataAlloc(a, payload);
     defer if (metadata) |value| value.deinit(a);
     if (metadata) |value| if (value.outputs_json) |raw| {
-        var parsed = try std.json.parseFromSlice([]@import("inference_chunker").outputs.Result, a, raw, .{});
+        var parsed = try record_reader.parseFromSlice([]@import("inference_chunker").outputs.Result, a, raw, .{});
         defer parsed.deinit();
         return indicesFromResults(a, parsed.value);
     };
@@ -73,7 +75,7 @@ pub fn indicesFromResults(a: std.mem.Allocator, results: []const @import("infere
         try result.append(a, receipt.sub_index);
     };
     if (result.items.len == 0) try result.append(a, 0);
-    std.mem.sort(u32, result.items, {}, std.sort.asc(u32));
+    stable_sort.sort(u32, result.items, {}, std.sort.asc(u32));
     for (result.items, 0..) |value, i| if (value != i) return error.InvalidChunkOutput;
     return result.toOwnedSlice(a);
 }

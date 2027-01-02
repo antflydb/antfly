@@ -49,6 +49,38 @@ fn recvLogical(a: A, program: []const u8, dsn: []const u8, start: []const u8) ![
     return child.stdout;
 }
 
+pub fn bindAfterLostReply(svc: anytype, registry: anytype) !void {
+    const Policy = struct {
+        checks: usize = 0,
+
+        pub fn nowSeconds(_: *@This(), _: Context) !u64 {
+            return 100;
+        }
+
+        pub fn authorize(self: *@This(), state: control.State, selected: control.pg_slot.Binding, request: Context) !void {
+            try request.ensureActive();
+            if (state.definition == null or selected.publications.len != 1 or
+                !std.mem.eql(u8, selected.publications[0], "rows_pub")) return error.Forbidden;
+            self.checks += 1;
+        }
+    };
+    var policy: Policy = .{};
+    const selected: control.pg_slot.Binding = .{ .publications = &.{"rows_pub"}, .projection = @splat(8) };
+    const metadata = Port.fromService(svc);
+    const prior = svc.proposals;
+    svc.lose_ack_at = prior + 2;
+    defer svc.lose_ack_at = null;
+    const owner = try retained.Owner.open(&metadata, registry, &policy, std.testing.allocator, svc.id, "upload_slot", @splat(2), 0, selected, .{ .require_shared = false, .lease_seconds = 50 }, close_context);
+    try std.testing.expectEqual(prior + 2, svc.proposals);
+    try std.testing.expectEqual(@as(usize, 3), policy.checks);
+    var bound = try svc.load(std.testing.allocator);
+    defer bound.deinit();
+    const slot = bound.value.slot.?;
+    try std.testing.expectEqual(owner.session, slot.session.?);
+    try std.testing.expectEqual(selected.identity(), slot.binding.?.identity());
+    try std.testing.expectEqual(@as(u64, 150), slot.session_expires_at);
+}
+
 pub fn run(svc: anytype, registry: anytype, clock: u64, metadata_path: []const u8, metadata_open: *bool) !void {
     const Host = struct {
         service: *const Port,
@@ -138,9 +170,28 @@ pub fn run(svc: anytype, registry: anytype, clock: u64, metadata_path: []const u
     const changed: control.pg_slot.Binding = .{ .publications = &.{"other_pub"}, .projection = @splat(8) };
     try std.testing.expectError(error.ChangefeedResynchronizationRequired, retained.Owner.open(svc, registry, &host, a, svc.id, "upload_slot", @splat(3), 0, changed, host.config, Request{}));
     try std.testing.expectError(error.PgSpoolStorageUnsupported, retained.Owner.open(svc, registry, &host, a, svc.id, "upload_slot", @splat(3), 0, selected, .{}, Request{}));
-    svc.lose_ack = true;
+    const prior = svc.proposals;
+    svc.unresolved_before_apply = true;
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, retained.Owner.open(svc, registry, &host, a, svc.id, "upload_slot", @splat(6), 0, selected, host.config, Request{}));
+    svc.unresolved_before_apply = false;
+    try std.testing.expectEqual(prior, svc.proposals);
+    svc.lose_ack = true;
+    const acquired = try retained.Owner.open(&metadata, registry, &host, a, svc.id, "upload_slot", @splat(6), 0, selected, host.config, close_context);
     svc.lose_ack = false;
+    try std.testing.expectEqual(prior + 1, svc.proposals);
+    try std.testing.expectEqual(@as(control.Id, @splat(6)), acquired.session.actor);
+    try std.testing.expectEqual(@as(u64, 2), acquired.session.fence);
+    // A matching existing actor is insufficient to resolve another
+    // admission. No new committed revision can be observed in this case.
+    svc.unresolved_before_apply = true;
+    host.clock += 1;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, retained.Owner.open(svc, registry, &host, a, svc.id, "upload_slot", @splat(6), 0, selected, host.config, Request{}));
+    var capped = host.config;
+    capped.lease_seconds -= 1;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, retained.Owner.open(&metadata, registry, &host, a, svc.id, "upload_slot", @splat(6), 0, selected, capped, close_context));
+    host.clock -= 1;
+    svc.unresolved_before_apply = false;
+    try std.testing.expectEqual(prior + 1, svc.proposals);
     try retained.releaseActor(svc, &host, a, svc.id, @splat(6), Request{});
     {
         var recovered = try svc.load(a);

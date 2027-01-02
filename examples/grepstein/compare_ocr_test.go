@@ -29,7 +29,7 @@ func TestCompareOCR(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return ocrSnapshot{ID: "doc", Name: corpusUnits, URL: "url", Fingerprint: "source", Generation: gen, Count: 25, Merge: "converged", Refresh: &extractionRefresh{"published", gen}, Raw: string(b)}
+		return ocrSnapshot{ID: "doc", Name: corpusUnits, URL: "url", Fingerprint: "source", Generation: gen, Count: 25, Merge: "converged", Refresh: &extractionRefresh{Status: "published", Requested: gen}, Raw: string(b)}
 	}
 	before := snapshot(2, 10, 12, 15, 16, 18)
 	before.Refresh = nil
@@ -129,7 +129,7 @@ func TestLegacyOCRBaseline(t *testing.T) {
 		n := 1
 		zero := 0
 		m := ocrInventory{Name: name, URL: url, ID: "doc", Generation: 1, Fingerprint: "fp", Count: 1, Route: "pdf", Failed: &zero, Attempted: &n, Incomplete: &zero, PDFDigest: hash}
-		refresh := &extractionRefresh{"published", 1}
+		refresh := &extractionRefresh{Status: "published", Requested: 1}
 		if legacy {
 			refresh.Status = "unverified"
 			m.Incomplete = nil

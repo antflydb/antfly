@@ -2150,6 +2150,9 @@ const DebertaJobCtx = struct {
     scale: f32,
     b: usize,
     head_off: usize,
+    /// The row of `Q_r`/`K_r` for each of the `2 * seq_len - 1` offsets;
+    /// null when the tables are expanded (row = offset).
+    rel_map: ?[]align(1) const i32 = null,
     err: ?anyerror = null,
 
     fn run(raw: *anyopaque) void {
@@ -2229,7 +2232,7 @@ inline fn relativeHeadBody(comptime observing: bool, ctx: *DebertaJobCtx, values
                         continue;
                     }
 
-                    const rel_idx = rel_base - ki;
+                    const rel_idx: usize = if (ctx.rel_map) |map| @intCast(map[rel_base - ki]) else rel_base - ki;
                     const k_ptr = k_block[ki_local * head_dim ..].ptr;
                     const q_r_ptr = ctx.Q_r[rel_idx * H + head_off ..].ptr;
                     const k_r_ptr = ctx.K_r[rel_idx * H + head_off ..].ptr;
@@ -2315,12 +2318,37 @@ pub fn debertaDisentangledAttentionHost(
     num_heads: usize,
     head_dim: usize,
 ) ![]f32 {
-    return relativeAttentionHostBody(false, allocator, Q, K, V, Q_r, K_r, mask, batch, seq_len, num_heads, head_dim, {});
+    return relativeAttentionHostBody(false, allocator, Q, K, V, Q_r, K_r, null, mask, batch, seq_len, num_heads, head_dim, {});
+}
+/// `debertaDisentangledAttentionHost` over compact relative tables:
+/// `rel_map` (`2 * seq_len - 1` entries) names the row of `Q_r` and `K_r`
+/// (`rel_rows` rows each) for every offset, so a table with one row per
+/// distinct bucket needs no expanded copy.
+pub fn debertaDisentangledAttentionHostMapped(
+    allocator: std.mem.Allocator,
+    Q: []const f32,
+    K: []const f32,
+    V: []const f32,
+    Q_r: []const f32,
+    K_r: []const f32,
+    rel_map: []align(1) const i32,
+    rel_rows: usize,
+    mask: []const i64,
+    batch: usize,
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+) ![]f32 {
+    if (seq_len == 0 or rel_map.len != 2 * seq_len - 1) return error.InvalidAttentionShape;
+    for (rel_map) |row| if (row < 0 or @as(usize, @intCast(row)) >= rel_rows) return error.InvalidAttentionShape;
+    const rows_expected = std.math.mul(usize, rel_rows, std.math.mul(usize, num_heads, head_dim) catch return error.InvalidAttentionShape) catch return error.InvalidAttentionShape;
+    if (Q_r.len < rows_expected or K_r.len < rows_expected) return error.InvalidAttentionShape;
+    return relativeAttentionHostBody(false, allocator, Q, K, V, Q_r, K_r, rel_map, mask, batch, seq_len, num_heads, head_dim, {});
 }
 pub fn relativeAttentionHostObserved(allocator: std.mem.Allocator, Q: []const f32, K: []const f32, V: []const f32, Q_r: []const f32, K_r: []const f32, mask: []const i64, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize, observation: ?*AttentionObservation) ![]f32 {
-    return if (observation) |out| relativeAttentionHostBody(true, allocator, Q, K, V, Q_r, K_r, mask, batch, seq_len, num_heads, head_dim, out) else relativeAttentionHostBody(false, allocator, Q, K, V, Q_r, K_r, mask, batch, seq_len, num_heads, head_dim, {});
+    return if (observation) |out| relativeAttentionHostBody(true, allocator, Q, K, V, Q_r, K_r, null, mask, batch, seq_len, num_heads, head_dim, out) else relativeAttentionHostBody(false, allocator, Q, K, V, Q_r, K_r, null, mask, batch, seq_len, num_heads, head_dim, {});
 }
-inline fn relativeAttentionHostBody(comptime observing: bool, allocator: std.mem.Allocator, Q: []const f32, K: []const f32, V: []const f32, Q_r: []const f32, K_r: []const f32, mask: []const i64, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize, observation: if (observing) *AttentionObservation else void) ![]f32 {
+inline fn relativeAttentionHostBody(comptime observing: bool, allocator: std.mem.Allocator, Q: []const f32, K: []const f32, V: []const f32, Q_r: []const f32, K_r: []const f32, rel_map: ?[]align(1) const i32, mask: []const i64, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize, observation: if (observing) *AttentionObservation else void) ![]f32 {
     if (batch == 0 or seq_len == 0) {
         return allocator.alloc(f32, 0);
     }
@@ -2333,7 +2361,7 @@ inline fn relativeAttentionHostBody(comptime observing: bool, allocator: std.mem
 
     const rel_len = std.math.sub(usize, std.math.mul(usize, seq_len, 2) catch return error.InvalidAttentionShape, 1) catch return error.InvalidAttentionShape;
     const rel_expected = std.math.mul(usize, rel_len, H) catch return error.InvalidAttentionShape;
-    if (Q_r.len < rel_expected or K_r.len < rel_expected) return error.InvalidAttentionShape;
+    if (rel_map == null and (Q_r.len < rel_expected or K_r.len < rel_expected)) return error.InvalidAttentionShape;
 
     const mask_expected = std.math.mul(usize, batch, seq_len) catch return error.InvalidAttentionShape;
     if (mask.len < mask_expected) return error.InvalidAttentionShape;
@@ -2414,6 +2442,7 @@ inline fn relativeAttentionHostBody(comptime observing: bool, allocator: std.mem
             .scale = scale,
             .b = 0,
             .head_off = 0,
+            .rel_map = rel_map,
         };
         for (0..batch) |b| {
             for (0..num_heads) |h| {
@@ -2509,6 +2538,7 @@ inline fn relativeAttentionHostBody(comptime observing: bool, allocator: std.mem
         .scale = scale,
         .b = 0,
         .head_off = 0,
+        .rel_map = rel_map,
     };
 
     var num_jobs: usize = 0;
@@ -4686,6 +4716,8 @@ test "attention disabled worker contexts retain original sizes alignments and ca
         scale: f32,
         b: usize,
         head_off: usize,
+        // The offset map of compact tables (`debertaDisentangledAttentionHostMapped`).
+        rel_map: ?[]align(1) const i32 = null,
         err: ?anyerror = null,
     };
     try std.testing.expectEqual(@sizeOf(OriginalRelative), @sizeOf(DebertaJobCtx));
@@ -5079,4 +5111,39 @@ test "causal attention block visibility keeps allowed future keys in the sliding
         const expected = [_]f32{ 3, 3, if (window == 0) @as(f32, 14) / 3 else 6 };
         for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-6);
     }
+}
+
+test "mapped disentangled attention matches the expanded relative tables" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(11);
+    const random = prng.random();
+    const seq_len = 9;
+    const heads = 2;
+    const head_dim = 8;
+    const hidden = heads * head_dim;
+    const rows = 6;
+    const values = try a.alloc(f32, 3 * seq_len * hidden + 2 * rows * hidden);
+    defer a.free(values);
+    for (values) |*value| value.* = random.float(f32) * 2 - 1;
+    const q = values[0 .. seq_len * hidden];
+    const k = values[seq_len * hidden ..][0 .. seq_len * hidden];
+    const v = values[2 * seq_len * hidden ..][0 .. seq_len * hidden];
+    const q_rows = values[3 * seq_len * hidden ..][0 .. rows * hidden];
+    const k_rows = values[3 * seq_len * hidden + rows * hidden ..][0 .. rows * hidden];
+    var map: [2 * seq_len - 1]i32 = undefined;
+    for (&map, 0..) |*row, i| row.* = @intCast(i * rows / map.len);
+    var q_expanded: [map.len * hidden]f32 = undefined;
+    var k_expanded: [map.len * hidden]f32 = undefined;
+    for (map, 0..) |row, i| {
+        const r: usize = @intCast(row);
+        @memcpy(q_expanded[i * hidden ..][0..hidden], q_rows[r * hidden ..][0..hidden]);
+        @memcpy(k_expanded[i * hidden ..][0..hidden], k_rows[r * hidden ..][0..hidden]);
+    }
+    var mask: [seq_len]i64 = @splat(1);
+    mask[seq_len - 1] = 0;
+    const expected = try debertaDisentangledAttentionHost(a, q, k, v, &q_expanded, &k_expanded, &mask, 1, seq_len, heads, head_dim);
+    defer a.free(expected);
+    const actual = try debertaDisentangledAttentionHostMapped(a, q, k, v, q_rows, k_rows, &map, rows, &mask, 1, seq_len, heads, head_dim);
+    defer a.free(actual);
+    try std.testing.expectEqualSlices(f32, expected, actual);
 }

@@ -30,6 +30,8 @@ import pytest
 import requests
 from helpers import wait_until
 from port_reservations import find_free_port
+from publication_rollout import publication_catalog_read as _publication_catalog_read
+from store_root_fixture import registered_local_incarnation
 from test_backup_restore import (
     PgwireBackupCluster,
     _admit_metadata_transition,
@@ -101,8 +103,7 @@ def _journal_client(server, psql, port):
 
 
 def _enroll_native_owner(binary, server):
-    status = requests.get(f"{server.metadata_admin_url}/metadata/v1/status", timeout=5)
-    status.raise_for_status()
+    incarnation = registered_local_incarnation(server)
     proof = subprocess.check_output(
         [
             binary,
@@ -112,7 +113,7 @@ def _enroll_native_owner(binary, server):
             "--replica-root-dir",
             str(server.replica_root),
             "--metadata-incarnation",
-            status.json()["metadata_incarnation"],
+            incarnation,
             "--node-id",
             "2",
             "--store-id",
@@ -139,6 +140,7 @@ def test_schema_validation_enrolled_owner_recovery():
         "127.0.0.1",
         0,
         auth_enabled=True,
+        enroll_store_root=False,
         data_config={"pgwire": {"enabled": True, "bind_port": port}},
     )
     sql, eventually = _journal_client(server, psql, port)
@@ -204,6 +206,7 @@ def test_journal_publication_requires_enrolled_root():
         "127.0.0.1",
         0,
         auth_enabled=True,
+        enroll_store_root=False,
         data_config={"pgwire": {"enabled": True, "bind_port": port}},
     )
     sql, eventually = _journal_client(server, psql, port)
@@ -491,25 +494,6 @@ def test_encrypted_raft_journal_publication_recovery(monkeypatch):
             assert wait_until(recovered, timeout_s=45), server.debug_logs()
 
 
-def _publication_catalog_read(url, request):
-    body = json.dumps(request).encode()
-    response = requests.post(
-        url + "/internal/v1/system-catalog",
-        data=body,
-        headers={
-            **harness.internal_service_headers(),
-            **harness.setting_authority_header(body, "admin"),
-            "Content-Type": "application/json",
-            "X-Antfly-Raft-Mutation-Remaining-Ms": "3000",
-            "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
-            "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
-        },
-        timeout=5,
-    )
-    assert response.ok, response.text
-    return response.json()
-
-
 def _check_collection_signer_recovery(server, sql, url, roots, insert, restart=None):
     ready = requests.post(
         url + "/internal/v1/catalog/store-root-readiness",
@@ -517,7 +501,9 @@ def _check_collection_signer_recovery(server, sql, url, roots, insert, restart=N
         timeout=5,
     )
     ready.raise_for_status()
-    assert ready.json()["activated_version"] >= 351
+    # Collection requires decoder 378. The terminal receipt that precedes
+    # the purge requires 379. Check both before preparing the transaction.
+    assert ready.json()["activated_version"] >= 379
 
     def read(request):
         return _publication_catalog_read(url, request)
@@ -549,7 +535,7 @@ def _check_collection_signer_recovery(server, sql, url, roots, insert, restart=N
         for root in roots:
             withheld.enter_context(_withhold_publication_signer(root))
         result = sql("ROLLBACK PREPARED 'collection_signer_recovery'")
-        # The abort decision is durable, but decoder 351 requires the
+        # The abort decision is durable, but decoder 379 requires the
         # terminal proof before metadata can hand off to collection. Never
         # replay ROLLBACK on the indeterminate pgwire result.
         assert result.returncode != 0 and "ERROR:  40003:" in result.stderr, result
@@ -710,6 +696,49 @@ def test_spool_offline_copy_and_rekey(tmp_path):
     )
     assert final["data_key_id"] == updated["data_key_id"]
     assert final["wrapping_key_id"] == "one"
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_plaintext_spool_listener_checks_protection_markers(tmp_path, backend):
+    """Exercise the separately linked listener even without pg_recvlogical."""
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    namespace = subprocess.check_output(
+        [binary, "storage", "provision-pgwire-spool", spool], text=True, timeout=15
+    ).strip()
+    server = PgwireBackupCluster(
+        binary,
+        {
+            "replication_publication": "changes",
+            "replication_spool": {"directory": str(spool), "namespace": namespace},
+        },
+        backend=backend,
+    )
+    try:
+        server.assert_processes_alive()
+        server.data_procs[0].kill()
+        server.data_procs[0].wait(timeout=15)
+
+        # Only missing markers mean plaintext. An interrupted key installation
+        # must block admission even when the configured namespace still matches.
+        lock = spool / "artifact.key.lock"
+        lock.touch(exist_ok=False)
+        offset = server.data_log_paths[0].stat().st_size
+        with pytest.raises(AssertionError):
+            server.restart_crashed_node(metadata=False, index=0, startup_timeout_s=8)
+        assert server.data_procs[0].wait(timeout=5) != 0
+        failure = server.data_log_paths[0].read_bytes()[offset:]
+        assert b"error.ArtifactKeyRequired" in failure, failure
+
+        lock.unlink()
+        server.restart_crashed_node(metadata=False, index=0)
+        server.assert_processes_alive()
+    finally:
+        server.stop()
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -1118,7 +1147,7 @@ def test_pg_recvlogical_resume_after_restart(
     if not client or not psql:
         pytest.skip("requires pg_recvlogical and psql")
     version = subprocess.check_output([client, "--version"], text=True, timeout=10)
-    clients = ("18.6", "18.7") if protected_spool else ("18.6",)
+    clients = ("18.6", "18.7")
     if version.split()[2] not in clients:
         pytest.skip(f"requires pg_recvlogical {clients}, found {version.strip()}")
 
@@ -1370,7 +1399,6 @@ def test_pg_recvlogical_resume_after_restart(
             data_voters=4 if replace_voter else 3,
             default_shards_per_table=1 if replace_voter else 3,
             repair_placements=replace_voter,
-            enroll_store_roots=replace_voter or merge_ranges,
         )
         first_owner, next_owner = 0, 1
         connection[3] = str(server.pgwire_ports[0])
@@ -1790,7 +1818,14 @@ def test_pg_recvlogical_resume_after_restart(
             content = "retained-stream-smoke"
             if quepaxa:
                 content += "-protected-quepaxa-publication"
-            insert = f"INSERT INTO smoke (id, content) VALUES (7, '{content}')"
+            # The size-based split can pick any physical document boundary,
+            # including the first two rows. Keep all pre-split keys between
+            # the later left and right probes instead of using random IDs.
+            insert = (
+                f"INSERT INTO smoke (_id, id, content) VALUES ('m-initial', 7, '{content}')"
+                if split_by_size
+                else f"INSERT INTO smoke (id, content) VALUES (7, '{content}')"
+            )
             # pgoutput text tuple field for the stored generated value of id 7.
             markers = [content.encode(), b"t\x00\x00\x00\x09314159272"]
             mixed_ingress = not (
@@ -2126,7 +2161,11 @@ def test_pg_recvlogical_resume_after_restart(
             if cross_node:
                 sql(
                     "BEGIN",
-                    "INSERT INTO smoke (id, content) VALUES (101, 'after-node-failover')",
+                    (
+                        "INSERT INTO smoke (_id, id, content) VALUES ('m-resumed', 101, 'after-node-failover')"
+                        if split_by_size
+                        else "INSERT INTO smoke (id, content) VALUES (101, 'after-node-failover')"
+                    ),
                     "COMMIT",
                     retry_uncommitted=True,
                 )

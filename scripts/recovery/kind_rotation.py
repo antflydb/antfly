@@ -22,7 +22,12 @@ import os
 from dataclasses import dataclass, replace
 from typing import Callable
 
-from recovery.kind import ROTATION_STOPS, delete_resource, rotation_inventory
+from recovery.kind import (
+    ROTATION_STOPS,
+    delete_resource,
+    rotation_inventory,
+    rotation_receipt_digest,
+)
 from recovery.rolling import digest
 from recovery.evidence import unique_fields
 
@@ -362,3 +367,38 @@ class Rotation:
         self.check_manifest(pod, self.replacement, original)
         self.check_binding(original)
         return interrupted, prepared, before, original, pod, stops
+
+
+@dataclass(frozen=True)
+class ResumedVoter:
+    """Keep the live check separate from the public restart receipt."""
+
+    rotation: Rotation
+    restart: dict
+    receipts: list
+
+    def confirm(self):
+        rotation, restart = self.rotation, self.restart
+        if (
+            restart["voter"] != rotation.voter
+            or restart["pvc_uid"] != rotation.claim
+            or len(self.receipts) != len(rotation.targets)
+            or any(row["voter"] != rotation.voter for row in self.receipts)
+            or restart["rotation_receipts_sha256"]
+            != rotation_receipt_digest(self.receipts, restart, rotation.binary)
+        ):
+            raise RuntimeError("rotation receipts changed before fleet checkpoint")
+        binding = restart["checkpoint_sha256"]
+        rotation.check_binding(binding)
+        pod = rotation.get("pod", rotation.name)
+        rotation.check_manifest(pod, rotation.replacement, binding)
+        containers = pod["status"].get("containerStatuses", [])
+        if (
+            rotation.check_pod(pod, "rotate", 0) != restart["resumed_pod_uid"]
+            or pod["status"].get("phase") != "Running"
+            or len(containers) != 1
+            or containers[0]["name"] != pod["spec"]["containers"][0]["name"]
+            or containers[0].get("ready") is not True
+            or containers[0].get("restartCount") != 0
+        ):
+            raise RuntimeError("resumed voter changed before fleet checkpoint")

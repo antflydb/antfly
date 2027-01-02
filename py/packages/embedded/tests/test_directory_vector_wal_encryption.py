@@ -20,7 +20,7 @@ import struct
 import time
 
 import pytest
-from test_file_encryption import write_ring
+from test_file_encryption import DirectoryOptions, write_ring
 
 import antfly_embedded as af
 
@@ -43,7 +43,7 @@ def test_exact_vector_wal_and_manifest_recover_across_directory_owners(
     archive_key = write_ring(tmp_path / "archive.json")
 
     def mount(name, protected):
-        opts = {"storage": af.Storage.DIRECTORY}
+        opts: DirectoryOptions = {"storage": af.Storage.DIRECTORY}
         if protected:
             opts.update(directory_owner=name, directory_keyring=write_ring(tmp_path / f"{name}.json"))
         return opts
@@ -141,7 +141,7 @@ def test_encrypted_dense_recreation_preserves_active_reader_and_frozen_generatio
     }
 
     def mount(name):
-        return dict(
+        return DirectoryOptions(
             storage=af.Storage.DIRECTORY,
             directory_owner=name,
             directory_keyring=write_ring(tmp_path / f"{name}.json"),

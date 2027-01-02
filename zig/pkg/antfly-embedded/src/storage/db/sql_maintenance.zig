@@ -17,6 +17,7 @@
 //! snapshot readers. Each invocation is bounded; a durable cursor/sketch set
 //! resumes after cancellation or restart without retaining request arenas.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const contract = @import("../../api/sql_maintenance_contract.zig");
 const catalog = @import("../../sql/catalog.zig");
 const platform = @import("antfly_platform");
@@ -28,7 +29,7 @@ fn load(comptime T: type, db: anytype, a: A, key: []const u8) !?T {
         else => return err,
     };
     if (raw.len > contract.max_bytes) return error.InvalidSqlBackendResponse;
-    return std.json.parseFromSliceLeaky(T, a, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    return record_reader.parseFromSliceLeaky(T, a, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSqlBackendResponse,
     };
@@ -55,7 +56,7 @@ fn publish(db: anytype, a: A, state: *contract.Progress, expected: ?u64, publish
         else => return err,
     };
     if (previous) |raw| {
-        const current = try std.json.parseFromSliceLeaky(contract.Progress, a, raw, .{});
+        const current = try record_reader.parseFromSliceLeaky(contract.Progress, a, raw, .{});
         if (expected == null or current.revision != expected.?) return error.MaintenanceBusy;
     } else if (expected != null) return error.MaintenanceBusy;
     if (state.cluster) |placement| {
@@ -201,7 +202,7 @@ fn cluster(db: anytype, alloc: A, a: A, request: contract.Request) ![]u8 {
     };
     if (previous) |raw| {
         if (raw.len > contract.max_bytes) return error.InvalidSqlBackendResponse;
-        const old = try std.json.parseFromSliceLeaky(contract.Progress, a, raw, .{ .allocate = .alloc_always });
+        const old = try record_reader.parseFromSliceLeaky(contract.Progress, a, raw, .{ .allocate = .alloc_always });
         try old.request.validate();
         try old.statistics.validate();
         if (old.revision == 0 or !old.statistics.identity.eql(old.identity) or old.statistics.schema_version != old.request.schema_version or !std.mem.eql(u8, &(try old.request.fingerprint(a)), &old.fingerprint)) return error.InvalidSqlBackendResponse;
@@ -327,7 +328,7 @@ pub fn execute(db: anytype, alloc: A, bytes: []const u8) ![]u8 {
     var region = std.heap.ArenaAllocator.init(budget.allocator());
     defer region.deinit();
     const a = region.allocator();
-    const request = std.json.parseFromSliceLeaky(contract.Request, a, bytes, .{}) catch |err| switch (err) {
+    const request = record_reader.parseFromSliceLeaky(contract.Request, a, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSqlParameters,
     };

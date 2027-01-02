@@ -29,6 +29,8 @@ import subprocess
 import sys
 import time
 
+from owner_build_options import add_owner_build_options, owner_build_flags
+
 ZIG = Path(__file__).resolve().parents[1]
 FAMILIES = (
     "identity",
@@ -215,12 +217,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--optimize", choices=("debug", "fast", "safe"), default="debug"
     )
-    parser.add_argument(
-        "--no-local-inference",
-        dest="local_inference",
-        action="store_false",
-        help="Build the probe with -Dlocal-inference=false.",
-    )
+    add_owner_build_options(parser)
     parser.add_argument(
         "--timeout",
         type=int,
@@ -250,7 +247,7 @@ def build_command(args):
         "lake-execution-runtime-probe-build",
         f"-Doptimize={args.optimize}",
         "-Dstrip=true",
-        *([] if args.local_inference else ["-Dlocal-inference=false"]),
+        *owner_build_flags(args),
         "-Dcpu=baseline",
         "-Dshared-image-operations=true",
         "-Dshared-lake-execution=true",

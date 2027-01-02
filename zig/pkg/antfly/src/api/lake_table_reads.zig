@@ -15,6 +15,7 @@
 
 //! Public typed rows share SQL's authorized external binding and cursor.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const catalog = @import("antfly_local_sources").sql_catalog;
 const Adapter = @import("sql/execution/execution.zig").Adapter;
 const helpers = @import("http_route_helpers.zig");
@@ -27,7 +28,7 @@ pub fn query(alloc: std.mem.Allocator, adapter: *Adapter, target: @import("antfl
     defer arena.deinit();
     const a = arena.allocator();
     const definition_bytes = try adapter.server.source.systemCatalog(a, adapter.context, .{ .resolve_many = .{ .targets = &.{target}, .include_query_definitions = true } });
-    const resolved = try std.json.parseFromSliceLeaky(@import("antfly_local_sources").system_catalog_domain.ResolvedMany, a, definition_bytes, .{ .allocate = .alloc_always });
+    const resolved = try record_reader.parseFromSliceLeaky(@import("antfly_local_sources").system_catalog_domain.ResolvedMany, a, definition_bytes, .{ .allocate = .alloc_always });
     if (resolved.tables.len != 1) return error.InvalidSqlBackendResponse;
     const current = resolved.tables[0] orelse return error.TableNotFound;
     if (current.table_id != expected_id) return error.CatalogGenerationChanged;
@@ -39,7 +40,7 @@ pub fn query(alloc: std.mem.Allocator, adapter: *Adapter, target: @import("antfl
     const table = try backend.vtable.resolve(backend.ptr, a, .{ .database = target.database, .namespace = target.namespace, .table = target.table }, .read);
     if (table.id != expected_id) return error.CatalogGenerationChanged;
     if (table.external_base_source == null) return null;
-    const native = try std.json.parseFromSliceLeaky(@import("antfly_metadata_openapi").types.RelationalRowQueryRequest, a, request.relational_query_json, .{ .parse_numbers = false });
+    const native = try record_reader.parseFromSliceLeaky(@import("antfly_metadata_openapi").types.RelationalRowQueryRequest, a, request.relational_query_json, .{ .parse_numbers = false });
     if (native.index == null and (native.lower != null or native.upper != null or native.after != null)) return error.InvalidRelationalRowsRequest;
     if (native.index != null and (native.schema_version == null or request.from.len != 0 or request.to.len != 0)) return error.InvalidRelationalRowsRequest;
     if (native.schema_version) |version| if (version != table.schema_version) return error.CatalogGenerationChanged;

@@ -15,6 +15,7 @@
 
 //! Statement-owned SQL rights layered over native credential caps and filters.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const sql = local.system_catalog_privileges;
 const catalog = local.sql_catalog;
@@ -80,10 +81,10 @@ pub fn authorize(root: *Adapter, a: A, table: catalog.Table) !void {
 }
 
 pub fn policyProof(root: *Adapter, a: A, table: catalog.Table) !?[]u8 {
-    return policyProofForPurpose(root, a, table, table.row_policy_purpose);
+    return local.api_operation.RowPolicyProofProvider.Admission.bytes(try policyProofForPurpose(root, a, table, table.row_policy_purpose));
 }
 
-fn policyProofForPurpose(root: *Adapter, a: A, table: catalog.Table, purpose: @import("../../../usermgr/mod.zig").row_policy_authority.Purpose) !?[]u8 {
+fn policyProofForPurpose(root: *Adapter, a: A, table: catalog.Table, purpose: @import("../../../usermgr/mod.zig").row_policy_authority.Purpose) !?local.api_operation.RowPolicyProofProvider.Admission {
     try authorize(root, a, table);
     const bound = root.sql_authority orelse return error.InvalidSqlBackendResponse;
     const identity = if (root.identity.*) |*value| value else return error.Forbidden;
@@ -242,7 +243,7 @@ pub const TransactionScope = struct {
             var private = request_context;
             private.setting_admin = true;
             const bytes = try server.source.systemCatalog(a, private, .{ .resolve_many = lookup });
-            const cut = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+            const cut = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
             try cut.validateAuthority(a, lookup);
             try cut.validateRelations(lookup);
             if (cut.tables.len != end - offset) return error.InvalidSqlBackendResponse;

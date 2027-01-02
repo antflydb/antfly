@@ -17,6 +17,7 @@
 //! offsets live in the receiver's fsync-before-receipt ledger, not a duplicate
 //! metadata cursor. Retrying a lost write response first reads that ledger.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const online = @import("online_merge.zig");
 const transfer = @import("antfly_local_sources").storage_db_source_artifact_transfer;
 const Context = @import("antfly_local_sources").api_operation.RequestContext;
@@ -45,7 +46,7 @@ fn call(comptime T: type, alloc: Allocator, transport: Transport, group: u64, ta
     defer alloc.free(raw);
     try context.ensureActive();
     if (raw.len > max_bytes) return error.OnlineMergeReceiptMismatch;
-    return std.json.parseFromSlice(T, alloc, raw, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSlice(T, alloc, raw, .{ .allocate = .alloc_always });
 }
 
 /// Transfers at most one MiB per invocation. Once transfer completes, each

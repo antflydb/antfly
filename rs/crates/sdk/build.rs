@@ -48,6 +48,7 @@ fn main() {
     if native {
         inject_request_admission(&mut ast);
     }
+    preserve_lookup_signatures(&mut ast);
     let mut code = prettyplease::unparse(&ast);
     inject_create_index_validation(&mut code);
     inject_create_table_validation(&mut code);
@@ -66,6 +67,58 @@ fn main() {
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let out_path = Path::new(&out_dir).join("client.rs");
     fs::write(&out_path, code).expect("failed to write generated client");
+}
+
+// Progenitor makes optional query parameters positional. Keep the previous
+// methods as thin delegates so both forms use one generated request and one
+// admission permit, including when a filter is denied.
+fn preserve_lookup_signatures(file: &mut syn::File) {
+    let mut count = 0;
+    for item in &mut file.items {
+        let syn::Item::Impl(client) = item else {
+            continue;
+        };
+        if client.trait_.is_some()
+            || !matches!(&*client.self_ty, syn::Type::Path(p) if p.path.is_ident("Client"))
+        {
+            continue;
+        }
+        let mut delegates = Vec::new();
+        for member in &mut client.items {
+            let syn::ImplItem::Fn(method) = member else {
+                continue;
+            };
+            if method.sig.ident != "lookup_key"
+                && method.sig.ident != "lookup_namespace_table_document"
+            {
+                continue;
+            }
+            let mut delegate = method.clone();
+            let filter = delegate.sig.inputs.pop().unwrap().into_value();
+            assert!(
+                matches!(filter, syn::FnArg::Typed(arg) if matches!(&*arg.pat, syn::Pat::Ident(p) if p.ident == "filter_query"))
+            );
+            let filtered = quote::format_ident!("{}_with_filter_query", method.sig.ident);
+            method.sig.ident = filtered.clone();
+            let args = delegate.sig.inputs.iter().skip(1).map(|arg| {
+                let syn::FnArg::Typed(arg) = arg else {
+                    panic!("unexpected lookup argument")
+                };
+                let syn::Pat::Ident(name) = &*arg.pat else {
+                    panic!("unnamed lookup argument")
+                };
+                &name.ident
+            });
+            delegate.block = syn::parse_quote!({ self.#filtered(#(#args,)* None).await });
+            delegate.attrs = vec![
+                syn::parse_quote!(#[doc = "Look up one document without a public field filter."]),
+            ];
+            delegates.push(syn::ImplItem::Fn(delegate));
+            count += 1;
+        }
+        client.items.extend(delegates);
+    }
+    assert_eq!(count, 2, "document lookup operations changed");
 }
 
 // Adapt the generator AST, never the generated output. Every request acquires
@@ -269,25 +322,37 @@ fn normalize_mutation_success_transport(spec: &mut serde_yaml::Value) {
 }
 
 fn inject_table_restore_policy(code: &mut String) {
-    for method in ["restore_table", "restore_namespace_table"] {
+    let table = "crate::decode_table_restore(response, body, idempotency_key.map(|key| key.as_str())).await";
+    let by_id = "crate::decode_restore_receipt(response, crate::RestoreReceipt::ById(job_id.as_str())).await";
+    let cluster = "crate::decode_restore_receipt(response, crate::RestoreReceipt::Cluster(body.backup_id.as_str(), idempotency_key.map(|key| key.as_str()))).await";
+    for (method, status, decoder) in [
+        ("restore_table", 202, table),
+        ("restore_namespace_table", 202, table),
+        ("restore", 202, cluster),
+        ("get_restore_job", 200, by_id),
+        ("cancel_restore_job", 200, by_id),
+        (
+            "list_restore_jobs",
+            200,
+            "crate::decode_restore_list(response).await",
+        ),
+    ] {
         let anchor = format!("    pub async fn {method}<'a>(");
         assert_eq!(code.matches(&anchor).count(), 1);
         let start = code.find(&anchor).unwrap();
         let end = start + code[start..].find("\n    }").expect("restore method end");
         let original = &code[start..end];
-        let send = "let url = format!(";
-        let accepted = "202u16 => ResponseValue::from_response(response).await,";
-        assert_eq!(original.matches(send).count(), 1);
-        assert_eq!(original.matches(accepted).count(), 1);
-        let rewritten = original
-            .replace(
+        let accepted = format!("{status}u16 => ResponseValue::from_response(response).await,");
+        assert_eq!(original.matches(&accepted).count(), 1, "{method}");
+        let mut rewritten = original.replace(&accepted, &format!("{status}u16 => {decoder},"));
+        if matches!(method, "restore_table" | "restore_namespace_table") {
+            let send = "let url = format!(";
+            assert_eq!(original.matches(send).count(), 1);
+            rewritten = rewritten.replace(
                 send,
                 "crate::validate_restore_policy(body)?;\n        let url = format!(",
-            )
-            .replace(
-                accepted,
-                "202u16 => crate::decode_table_restore(response, body, idempotency_key.map(|key| key.as_str())).await,",
             );
+        }
         code.replace_range(start..end, &rewritten);
     }
 }

@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"slices"
 	"sync"
+	"time"
 )
 
 // ViewerItem carries only immutable identity and revision evidence from a
@@ -37,6 +38,7 @@ type ViewerAuthorizer func(context.Context, []ViewerItem) ([]bool, error)
 // DriveViewer binds delegated credentials to the configured drive. The host
 // selects the authenticated user's connector, never the ingestion credential.
 func (c *CollaborationConnector) DriveViewer(cfg CollaborationConfig) ViewerAuthorizer {
+	refresh := make(chan struct{}, 1)
 	return func(ctx context.Context, items []ViewerItem) ([]bool, error) {
 		if len(items) > maxWindow || c == nil || cfg.Resource != "drive" {
 			return nil, ErrInvalidInput
@@ -59,14 +61,23 @@ func (c *CollaborationConnector) DriveViewer(cfg CollaborationConfig) ViewerAuth
 		default:
 			return nil, ErrInvalidInput
 		}
+		// A failed request discards the entire page. Stop its remaining
+		// provider calls without canceling other sources in the federation.
+		work, stop := context.WithCancelCause(ctx)
+		defer stop(nil)
+		// Pin one Google grant on the first eligible file in this pass.
+		// Share refresh failures too. A later recheck must resolve a new grant.
+		var googleOnce sync.Once
+		var googleClient *http.Client
+		var googleGrant driveContentGrant
+		var googleErr error
 		allowed := make([]bool, len(items))
-		errs := make([]error, len(items))
 		var wg sync.WaitGroup
 		workers := min(4, len(items))
 		for start := 0; start < workers; start++ {
 			wg.Go(func() {
 				for i := start; i < len(items); i += workers {
-					if ctx.Err() != nil {
+					if work.Err() != nil {
 						return
 					}
 					v := items[i]
@@ -79,12 +90,21 @@ func (c *CollaborationConnector) DriveViewer(cfg CollaborationConfig) ViewerAuth
 						if !googleFileID(v.FileID) || v.DriveID != cfg.SharedDriveID {
 							continue
 						}
-						err = c.checkDriveContentAccess(ctx, v.FileID, v.Revision)
+						googleOnce.Do(func() {
+							googleClient, googleGrant, googleErr = viewerDriveContentClient(work, c.HTTPClient, refresh)
+						})
+						if work.Err() != nil {
+							return
+						}
+						err = googleErr
+						if err == nil {
+							err = c.drive().checkPinnedDriveContentAccess(work, googleClient, googleGrant, v.FileID, v.Revision)
+						}
 					case ProviderMicrosoft365:
 						if !microsoftID(v.FileID) || v.DriveID != cfg.DriveID || v.ETag == "" || v.ContentRevision == "" {
 							continue
 						}
-						err = c.checkMicrosoftViewer(ctx, snapshot, v)
+						err = c.checkMicrosoftViewer(work, snapshot, v)
 					}
 					var g *GoogleHTTPError
 					var m *ProviderHTTPError
@@ -93,13 +113,14 @@ func (c *CollaborationConnector) DriveViewer(cfg CollaborationConfig) ViewerAuth
 					case err == nil:
 						allowed[i] = true
 					case errors.Is(err, ErrInvalidInput), errors.As(err, &changed):
-					case errors.As(err, &g) && g.RateLimited(), errors.As(err, &m) && m.Status == 429:
-						errs[i] = &SearchFailure{Code: "throttled"}
+					case IsRateLimited(err):
+						stop(&SearchFailure{Code: "throttled", RetryAfter: indexedCooldown(err, 429, time.Now())})
 						return
 					case errors.As(err, &g) && (g.Status == 403 || g.Status == 404):
 					case errors.As(err, &m) && (m.Status == 403 || m.Status == 404):
 					default:
-						errs[i] = err
+						stop(err)
+						return
 					}
 				}
 			})
@@ -108,10 +129,8 @@ func (c *CollaborationConnector) DriveViewer(cfg CollaborationConfig) ViewerAuth
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		for _, err := range errs {
-			if err != nil {
-				return nil, err
-			}
+		if err := context.Cause(work); err != nil {
+			return nil, err
 		}
 		return allowed, nil
 	}

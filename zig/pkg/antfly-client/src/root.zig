@@ -30,6 +30,27 @@ test "antfly client pkg compiles" {
     _ = @import("client.zig");
 }
 
+test "empty success statuses release the body without calling the union parser" {
+    const Payload = union(enum) {
+        value: u8,
+
+        pub fn parseResponse(_: std.mem.Allocator, _: u16, _: []const u8) !std.json.Parsed(@This()) {
+            return error.UnexpectedBody;
+        }
+    };
+    const allocator = std.testing.allocator;
+    for ([_]u16{ 204, 205 }) |status| {
+        var response = httpx.Response.init(allocator, status);
+        response.body = try allocator.dupe(u8, "ignored");
+        response.body_owned = true;
+        var result = try openapi.ApiResponse(Payload).fromResponse(allocator, &response);
+        defer result.deinit();
+        try std.testing.expectEqual(status, result.status_code);
+        try std.testing.expect(result.data == null and result.err_body == null);
+        try std.testing.expect(response.body == null);
+    }
+}
+
 test "artifact model client distinguishes immediate and queued changes without replay" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;

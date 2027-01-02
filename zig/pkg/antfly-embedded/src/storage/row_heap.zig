@@ -19,6 +19,7 @@
 //! MVCC/manifest ownership also protects its payload. No source lease is opened
 //! after observing a location, and physical relocation changes no row revision.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Crc32 = @import("antfly_hash").Crc32;
 const keys = @import("internal_keys.zig");
 const A = std.mem.Allocator;
@@ -28,21 +29,26 @@ pub const reference_len = 52;
 pub const key_prefix = "\x04\x01";
 pub const key_len = key_prefix.len + 16 + 8;
 pub const Generation = [16]u8;
-/// Physical view with caller-owned lifetime. Cursor adapters retain the actual
-/// backend transaction pointer, never an address of a copied facade value.
+/// A cursor already retains the backend transaction, but the caller may
+/// move or close its facade. Borrow only the get operation on that backend
+/// and keep the original dispatch for separately compiled storage owners.
 pub const Reader = struct {
+    const abi = @import("../runtime_callback_abi.zig");
     ptr: *anyopaque,
-    read: *const fn (*anyopaque, []const u8) anyerror![]const u8,
+    callback: *const fn (*anyopaque, []const u8) anyerror![]const u8,
+    dispatch: abi.CallbackDispatch,
+    read: *const fn (Reader, []const u8) anyerror![]const u8,
+
     pub fn get(self: Reader, key: []const u8) ![]const u8 {
-        return self.read(self.ptr, key);
+        return self.read(self, key);
     }
-    pub fn from(comptime T: type, ptr: *T) Reader {
+    pub fn from(comptime T: type, txn: *const T) Reader {
         const Bridge = struct {
-            fn get(raw: *anyopaque, key: []const u8) anyerror![]const u8 {
-                return (@as(*T, @ptrCast(@alignCast(raw)))).get(key);
+            fn get(reader: Reader, key: []const u8) anyerror![]const u8 {
+                return abi.Boundary(T.VTable).call("get", reader.dispatch, reader.callback, .{ reader.ptr, key });
             }
         };
-        return .{ .ptr = ptr, .read = Bridge.get };
+        return .{ .ptr = txn.ptr, .callback = txn.vtable.get, .dispatch = txn.boundary_dispatch, .read = Bridge.get };
     }
 };
 
@@ -264,7 +270,7 @@ pub fn resolveMany(a: A, reader: anytype, logical: []const []const u8, values: [
             at += 1;
         }
     };
-    std.mem.sort(Item, items, {}, Item.less);
+    stable_sort.sort(Item, items, {}, Item.less);
     const physical_keys = try a.alloc([]const u8, count);
     defer a.free(physical_keys);
     const physical_values = try a.alloc(?[]const u8, count);

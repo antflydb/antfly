@@ -15,6 +15,7 @@
 
 //! Data-only relational lifecycle contract. Physical execution stays in its owner.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const integrity = @import("contract.zig");
 const catalog_mod = @import("catalog.zig");
@@ -306,7 +307,7 @@ pub const ForeignKeyValidationRecord = struct {
             progress_len < header_len + 32 or progress_len != bytes.len - 72 - bound_len) return error.InvalidSchemaValidationJob;
         var scratch: [64 * 1024]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-        const binding = try std.json.parseFromSliceLeaky(owner_contract.Binding, fixed.allocator(), bytes[40..][0..bound_len], .{ .ignore_unknown_fields = false });
+        const binding = try record_reader.parseFromSliceLeaky(owner_contract.Binding, fixed.allocator(), bytes[40..][0..bound_len], .{ .ignore_unknown_fields = false });
         var canonical: [owner_contract.max_header]u8 = undefined;
         var writer = std.Io.Writer.fixed(&canonical);
         try std.json.Stringify.value(binding, .{}, &writer);
@@ -380,7 +381,7 @@ const ValidationWireFixture = struct {
         const Request = @import("../../../../api/distributed_txn_contract.zig").TableCommitRequest;
         const json = try std.json.Stringify.valueAlloc(a, Request{ .table_name = "rows", .relational_activation = command }, .{});
         defer a.free(json);
-        var parsed = try std.json.parseFromSlice(Request, a, json, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(Request, a, json, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         const result = parsed.value.relational_activation.?;
         try result.validation.?.validate();
@@ -390,7 +391,7 @@ const ValidationWireFixture = struct {
         // Number strings preserve full-width roots instead of rounding via f64.
         var tree = try std.json.parseFromSlice(std.json.Value, a, json, .{ .parse_numbers = false });
         defer tree.deinit();
-        var from_tree = try std.json.parseFromValue(Request, a, tree.value, .{});
+        var from_tree = try record_reader.parseFromValue(Request, a, tree.value, .{});
         defer from_tree.deinit();
         try std.testing.expectEqualDeep(command, from_tree.value.relational_activation.?);
     }

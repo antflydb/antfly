@@ -16,6 +16,7 @@
 //! Metadata owner backstop for ended API owners whose local outbox was lost.
 //! Existing scope jobs still own every actual table/participant retirement.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const boots = @import("../../../metadata/sql/relation_lifecycle/boots.zig");
 const wire = @import("../../../metadata/retirement/scope/wire.zig");
@@ -50,7 +51,7 @@ pub fn stepCatalog(alloc: std.mem.Allocator, source: anytype, group: u64, after:
         error.MixedMetadataVersions, error.SqlRelationCapabilityUnavailable, error.TableTopologyProtocolUpgradeRequired => {},
         else => err,
     };
-    const work = try std.json.parseFromSliceLeaky(boots.AbandonedTemporaryPage, a, bytes, .{});
+    const work = try record_reader.parseFromSliceLeaky(boots.AbandonedTemporaryPage, a, bytes, .{});
     if (work.next) |next| if (next <= after.*) return error.InvalidSqlBackendResponse;
     defer after.* = work.next orelse 0;
     const selected = work.target orelse return;
@@ -70,7 +71,7 @@ pub fn stepCatalog(alloc: std.mem.Allocator, source: anytype, group: u64, after:
         error.NamespaceNotFound, error.DatabaseNotFound, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ScopeRetirementChanged, error.TableTransitionActive => {},
         else => err,
     };
-    const manifest = try std.json.parseFromSliceLeaky(local.system_catalog_domain.scope_retirement.Manifest, a, prepared_bytes, .{});
+    const manifest = try record_reader.parseFromSliceLeaky(local.system_catalog_domain.scope_retirement.Manifest, a, prepared_bytes, .{});
     const namespace = manifest.scope.namespace orelse return error.InvalidScopeRetirement;
     if (manifest.metadata_group_id != group or manifest.scope.kind != .namespace or manifest.scope.database.id != reference.database_id or
         namespace.id != reference.namespace_id or namespace.sql_temporary_owner == null or !namespace.sql_temporary_owner.?.eql(reference.owner) or
@@ -90,7 +91,7 @@ pub fn stepCatalog(alloc: std.mem.Allocator, source: anytype, group: u64, after:
         error.MetadataMutationOutcomeUnknown, error.MetadataReplicationPending, error.SequenceAdmissionConflict, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ScopeRetirementChanged => {},
         else => err,
     };
-    const observed = try std.json.parseFromSliceLeaky(wire.Observation, a, reply, .{});
+    const observed = try record_reader.parseFromSliceLeaky(wire.Observation, a, reply, .{});
     const outcome = observed.outcome orelse return error.InvalidScopeRetirement;
     if (!std.mem.eql(u8, &outcome.query.nonce, &request.admission.nonce)) return error.InvalidScopeRetirement;
     try observed.requireFor(outcome.query);

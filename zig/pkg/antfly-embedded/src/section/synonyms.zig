@@ -31,6 +31,7 @@
 //! equivalent term IDs.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const fst = @import("antfly_fst");
 const roaring = @import("../encoding/roaring.zig");
@@ -114,11 +115,7 @@ pub const SynonymWriter = struct {
                 i += 1;
             }
         }
-        std.mem.sort([]const u8, sorted_terms, {}, struct {
-            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lessThan);
+        stable_sort.strings(sorted_terms);
 
         var fst_builder = try fst.Builder.init(self.alloc, .{});
         defer fst_builder.deinit();

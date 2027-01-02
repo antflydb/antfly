@@ -18,6 +18,7 @@
 //! only after the existing native visibility/retirement barrier. These helpers
 //! carry no caller authority: apply must join the frozen SQL owner itself.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 pub const types = local.sql_ast.notifications;
 const A = std.mem.Allocator;
@@ -200,7 +201,7 @@ pub fn decodeRecord(comptime T: type, a: A, raw: []const u8) !T {
     var checksum: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(json, &checksum, .{});
     if (!std.mem.eql(u8, &checksum, raw[json.len..])) return error.InvalidCatalogRecord;
-    return std.json.parseFromSliceLeaky(T, a, json, .{ .allocate = .alloc_always }) catch |err| if (err == error.OutOfMemory) err else error.InvalidCatalogRecord;
+    return record_reader.parseFromSliceLeaky(T, a, json, .{ .allocate = .alloc_always }) catch |err| if (err == error.OutOfMemory) err else error.InvalidCatalogRecord;
 }
 fn put(a: A, txn: anytype, address: []const u8, value: anytype) !void {
     const json = try std.json.Stringify.valueAlloc(a, value, .{});
@@ -461,7 +462,7 @@ pub fn validatePayload(a: A, slot: Slot, body: []const u8, comptime canonical: b
     var checksum: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(body, &checksum, .{});
     if (!std.mem.eql(u8, &checksum, &slot.checksum)) return error.InvalidCatalogRecord;
-    const payload = std.json.parseFromSliceLeaky(Payload, a, body, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidCatalogRecord;
+    const payload = record_reader.parseFromSliceLeaky(Payload, a, body, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidCatalogRecord;
     if (payload.sender_pid <= 0 or payload.events.len != slot.event_count) return error.InvalidCatalogRecord;
     var bloom: [4]u64 = @splat(0);
     var bytes: usize = 0;

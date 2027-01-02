@@ -17,6 +17,7 @@
 
 //! Canonical plan identity for a single QuePaxa data-group transition.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const group_ids = @import("antfly_local_sources").common_group_ids;
 const initial = @import("initial_placement.zig");
 const Genesis = initial.Genesis;
@@ -120,6 +121,47 @@ pub const PlanPage = struct {
     plan: ?Plan = null,
 };
 
+/// Positive, short-lived observation for a protected return. A historical
+/// null plan lookup proves neither decoder readiness nor return authority.
+pub const NativeReturnPreflight = struct {
+    group: u64,
+    predecessor_epoch: u64,
+    metadata_group: u64,
+    metadata_incarnation: [32]u8,
+    native_return_decoder: u16,
+    unreserved: bool,
+    native_return_reservation: ?[32]u8,
+
+    pub fn require(a: std.mem.Allocator, bytes: []const u8, group: u64, epoch: u64, metadata_group: u64, metadata_incarnation: [32]u8) !void {
+        try verify(a, bytes, group, epoch, metadata_group, metadata_incarnation, null);
+    }
+
+    pub fn requireReservation(a: std.mem.Allocator, bytes: []const u8, group: u64, epoch: u64, metadata_group: u64, metadata_incarnation: [32]u8, required: [32]u8) !void {
+        try verify(a, bytes, group, epoch, metadata_group, metadata_incarnation, required);
+    }
+
+    fn verify(a: std.mem.Allocator, bytes: []const u8, group: u64, epoch: u64, metadata_group: u64, metadata_incarnation: [32]u8, required: ?[32]u8) !void {
+        if (bytes.len > 4096) return error.TableTopologyProtocolUpgradeRequired;
+        const parsed = std.json.parseFromSlice(NativeReturnPreflight, a, bytes, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.TableTopologyProtocolUpgradeRequired,
+        };
+        defer parsed.deinit();
+        const proof = parsed.value;
+        if (!group_ids.isDataGroupId(group) or epoch == 0 or epoch == std.math.maxInt(u64) or
+            !group_ids.isSystemGroupId(metadata_group) or std.mem.allEqual(u8, &metadata_incarnation, 0) or
+            proof.group != group or proof.predecessor_epoch != epoch or proof.metadata_group != metadata_group or
+            !std.meta.eql(proof.metadata_incarnation, metadata_incarnation)) return error.WrongReplicaPlacement;
+        if (!proof.unreserved) return error.ConflictingSuccessorPlan;
+        if (proof.native_return_decoder < @import("topology_protocol.zig").native_return_cutover_version)
+            return error.TableTopologyProtocolUpgradeRequired;
+        if (required) |digest| {
+            const admitted = proof.native_return_reservation orelse return error.SuccessorPlanNotApplied;
+            if (!std.meta.eql(admitted, digest)) return error.ConflictingSuccessorPlan;
+        }
+    }
+};
+
 pub const Plan = struct {
     metadata_group: u64,
     metadata_incarnation: [32]u8,
@@ -139,7 +181,7 @@ pub const Plan = struct {
 
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Plan) {
         if (bytes.len > max_bytes) return error.InvalidSuccessorPlan;
-        var parsed = try std.json.parseFromSlice(Plan, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(Plan, a, bytes, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try parsed.value.validate();
         return parsed;
@@ -275,7 +317,7 @@ pub const ReadyCut = struct {
 
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !ReadyCut {
         if (bytes.len > 4096) return error.InvalidSuccessorReadiness;
-        const parsed = try std.json.parseFromSlice(ReadyCut, a, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(ReadyCut, a, bytes, .{});
         defer parsed.deinit();
         try parsed.value.validate();
         return parsed.value;
@@ -347,7 +389,7 @@ pub const Readiness = struct {
 
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Readiness) {
         if (bytes.len > max_bytes) return error.InvalidSuccessorReadiness;
-        var parsed = try std.json.parseFromSlice(Readiness, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(Readiness, a, bytes, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try parsed.value.ready.validate();
         if (parsed.value.receipts.len == 0 or parsed.value.receipts.len > 255) return error.InvalidSuccessorReadiness;

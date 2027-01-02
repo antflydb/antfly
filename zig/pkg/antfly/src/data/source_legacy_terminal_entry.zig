@@ -16,6 +16,7 @@
 //! Original terminal legacy recovery is distinct activated ordered work.
 //! It cannot choose a pending decision, acknowledge a source or prove drainage.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const descriptor = @import("../storage/kernel_owner_descriptor.zig");
 const local = @import("antfly_local_sources");
 pub const wire = local.storage_source_legacy_terminal_ordered;
@@ -80,7 +81,7 @@ pub fn decodeValue(a: std.mem.Allocator, value: std.json.Value) !Owned {
     const command_bytes = try std.json.Stringify.valueAlloc(a, value.object.get("source_legacy_terminal").?, .{});
     defer a.free(command_bytes);
     _ = try policy.decodeLegacyTerminalCommand(a, command_bytes);
-    var parsed = try std.json.parseFromValue(Entry, a, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+    var parsed = try record_reader.parseFromValue(Entry, a, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     errdefer parsed.deinit();
     try parsed.value.validate();
     return .{ .parsed = parsed };

@@ -17,6 +17,7 @@
 //! never creates a relation or grants an owner; CREATE VIEW binds it only in
 //! the actual source relation's namespace. Paths/types remain schema aliases.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const max_views = 64;
 pub const max_indexes = 16;
 pub const Declaration = struct {
@@ -47,7 +48,7 @@ pub fn parseValue(a: std.mem.Allocator, value: std.json.Value) !std.json.Parsed(
         const indexes = entry.object.get("required_indexes") orelse return error.InvalidSchemaUpdateRequest;
         if (indexes != .array or indexes.array.items.len == 0 or indexes.array.items.len > max_indexes) return error.InvalidSchemaUpdateRequest;
     }
-    var parsed = std.json.parseFromValue([]const Declaration, a, value, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSchemaUpdateRequest;
+    var parsed = record_reader.parseFromValue([]const Declaration, a, value, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSchemaUpdateRequest;
     errdefer parsed.deinit();
     try validate(parsed.value);
     return parsed;

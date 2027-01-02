@@ -16,6 +16,8 @@
 //! Catalog-owned named type binding shared by public schema admission. Only
 //! physical column annotations create dependencies; user JSON values do not.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const types = @import("../../../system_catalog/named_types.zig");
@@ -56,7 +58,7 @@ pub fn recordsForIdsLeaky(server: *http.ApiHttpServer, a: A, identity: ?http.Aut
     private.setting_admin = true;
     const bytes = try server.source.systemCatalog(a, private, .{ .sql_type_bindings = request });
     defer a.free(bytes);
-    const cut = try std.json.parseFromSliceLeaky(types.BindingsSnapshot, a, bytes, .{ .allocate = .alloc_always });
+    const cut = try record_reader.parseFromSliceLeaky(types.BindingsSnapshot, a, bytes, .{ .allocate = .alloc_always });
     try cut.validate(a, request);
     const records = try a.alloc(types.records.Record, cut.bindings.len);
     for (cut.bindings, records) |entry, *record| {
@@ -81,7 +83,7 @@ pub fn parameterDescriptorsLeaky(server: *http.ApiHttpServer, a: A, identity: ?h
         if (id) |value| try ids.append(a, value);
     }
     if (ids.items.len == 0) return input;
-    std.mem.sort(u64, ids.items, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, ids.items, {}, std.sort.asc(u64));
     var unique: usize = 0;
     for (ids.items) |id| {
         if (unique == 0 or ids.items[unique - 1] != id) {
@@ -316,7 +318,7 @@ pub fn bindDeclaredColumns(raw: *anyopaque, a: A, create: local.sql_ast.CreateTa
     var private = root.context;
     private.setting_admin = true;
     const bytes = try root.server.source.systemCatalog(a, private, .{ .sql_type_bindings = request });
-    const cut = try std.json.parseFromSliceLeaky(types.BindingsSnapshot, a, bytes, .{ .allocate = .alloc_always });
+    const cut = try record_reader.parseFromSliceLeaky(types.BindingsSnapshot, a, bytes, .{ .allocate = .alloc_always });
     try cut.validate(a, request);
     root.revision = cut.revision;
     const records = try a.alloc(types.records.Record, cut.directory.len);
@@ -381,7 +383,7 @@ pub fn bindCast(raw: *anyopaque, a: A, intent: local.sql_ast.Name) !local.sql_sc
     var private = root.context;
     private.setting_admin = true;
     const bytes = try root.server.source.systemCatalog(a, private, .{ .sql_type_snapshot = request });
-    const cut = try std.json.parseFromSliceLeaky(types.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+    const cut = try record_reader.parseFromSliceLeaky(types.Snapshot, a, bytes, .{ .allocate = .alloc_always });
     try cut.validate(a, request);
     const found = cut.found orelse return error.SqlNamedTypeNotFound;
     const scope = cut.scopes[found.scope];

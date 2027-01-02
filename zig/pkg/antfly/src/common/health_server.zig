@@ -79,9 +79,9 @@ pub const HealthServer = struct {
     metrics_cache_mutex: std.atomic.Mutex = .unlocked,
     metrics_cache_body: ?[]u8 = null,
     metrics_cache_built_at_ms: u64 = 0,
-    metrics_cache_refreshing: bool = false,
+    metrics_generation: u64 = 0,
     metrics_refresh_future: ?Io.Future(void) = null,
-    metrics_refresh_stop: std.atomic.Value(bool) = .init(false),
+    metrics_refresh_stop: Io.Event = .unset,
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -129,7 +129,6 @@ pub const HealthServer = struct {
         lockAtomic(&self.metrics_cache_mutex);
         const cached_body = self.metrics_cache_body;
         self.metrics_cache_body = null;
-        self.metrics_cache_refreshing = false;
         self.metrics_cache_mutex.unlock();
         if (cached_body) |body| std.heap.page_allocator.free(body);
         self.server.deinit();
@@ -240,6 +239,10 @@ pub const HealthServer = struct {
     fn metricsResponseCached(self: *HealthServer, ctx: *httpx.Context) !httpx.Response {
         lockAtomic(&self.metrics_cache_mutex);
         const cached = self.metrics_cache_body;
+        // Copy the identity with the bytes. A refresh may replace the
+        // cache as soon as we unlock. Never refresh on the scrape path.
+        const generation = self.metrics_generation;
+        const built_ms = self.metrics_cache_built_at_ms;
         const body_copy = if (cached) |body|
             ctx.allocator.dupe(u8, body) catch |err| {
                 self.metrics_cache_mutex.unlock();
@@ -252,7 +255,12 @@ pub const HealthServer = struct {
         if (body_copy) |body| {
             defer ctx.allocator.free(body);
             var response = try ctx.text(body);
+            errdefer response.deinit();
             try response.headers.set("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+            var buf: [20]u8 = undefined;
+            const now_ms = platform_time.monotonicNs() / std.time.ns_per_ms;
+            try response.headers.set("X-Antfly-Metrics-Generation", try std.fmt.bufPrint(&buf, "{d}", .{generation}));
+            try response.headers.set("X-Antfly-Metrics-Age-Ms", try std.fmt.bufPrint(&buf, "{d}", .{now_ms -| built_ms}));
             return response;
         }
 
@@ -261,44 +269,38 @@ pub const HealthServer = struct {
 
     fn startMetricsRefreshThread(self: *HealthServer) !void {
         if (self.metrics == null or self.metrics_refresh_future != null) return;
-        self.metrics_refresh_stop.store(false, .release);
+        self.metrics_refresh_stop.reset();
         self.metrics_refresh_future = try self.io.concurrent(metricsRefreshTask, .{self});
     }
 
     fn stopMetricsRefreshThread(self: *HealthServer) void {
-        self.metrics_refresh_stop.store(true, .release);
+        self.metrics_refresh_stop.set(self.io);
         if (self.metrics_refresh_future) |*future| {
             _ = future.await(self.io);
             self.metrics_refresh_future = null;
         }
     }
 
-    fn refreshMetricsCacheThread(self: *HealthServer) void {
-        self.refreshMetricsCacheSync() catch {
-            lockAtomic(&self.metrics_cache_mutex);
-            self.metrics_cache_refreshing = false;
-            self.metrics_cache_mutex.unlock();
-        };
-    }
-
     fn metricsRefreshTask(self: *HealthServer) void {
-        while (!self.metrics_refresh_stop.load(.acquire)) {
-            sleepRefreshInterval(self.io, &self.metrics_refresh_stop);
-            if (self.metrics_refresh_stop.load(.acquire)) return;
-            self.refreshMetricsCacheThread();
+        while (waitForRefresh(self.io, &self.metrics_refresh_stop, metrics_cache_ttl_ms)) {
+            // Keep the previous generation, including its original age, if
+            // the provider cannot render a replacement this interval.
+            self.refreshMetricsCacheSync() catch continue;
         }
     }
 
     fn refreshMetricsCacheSync(self: *HealthServer) !void {
+        // Include rendering time in the published age. A slow writer can
+        // otherwise make observations taken before a commit appear fresh.
+        const now_ms = platform_time.monotonicNs() / std.time.ns_per_ms;
         const body = try buildMetricsBody(std.heap.page_allocator, self.metrics);
         errdefer std.heap.page_allocator.free(body);
 
-        const now_ms: u64 = @intCast(@divTrunc(platform_time.monotonicNs(), std.time.ns_per_ms));
         lockAtomic(&self.metrics_cache_mutex);
         const old = self.metrics_cache_body;
         self.metrics_cache_body = body;
         self.metrics_cache_built_at_ms = now_ms;
-        self.metrics_cache_refreshing = false;
+        self.metrics_generation +%= 1;
         self.metrics_cache_mutex.unlock();
         if (old) |prev| std.heap.page_allocator.free(prev);
     }
@@ -316,12 +318,19 @@ pub const HealthServer = struct {
     }
 };
 
-fn sleepRefreshInterval(io: Io, stop: *std.atomic.Value(bool)) void {
-    const slice_ms: u64 = 100;
-    var slept_ms: u64 = 0;
-    while (slept_ms < metrics_cache_ttl_ms and !stop.load(.acquire)) : (slept_ms += slice_ms) {
-        io.sleep(Io.Duration.fromMilliseconds(@intCast(slice_ms)), .awake) catch return;
+/// Wait for a single monotonic deadline. Repeated relative sleeps accumulate
+/// scheduler delay and can nearly double the advertised sampling interval.
+fn waitForRefresh(io: Io, stop: *Io.Event, interval_ms: u64) bool {
+    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(interval_ms)) });
+    while (!stop.isSet()) {
+        if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return true;
+        stop.waitTimeout(io, .{ .deadline = deadline }) catch |err| switch (err) {
+            error.Timeout => continue, // Also covers a spurious wakeup.
+            error.Canceled => return false,
+        };
+        return false;
     }
+    return false;
 }
 
 pub const PromLabel = prometheus.PromLabel;
@@ -370,6 +379,7 @@ const FakeReady = struct {
 
 const FakeMetrics = struct {
     call_count: usize = 0,
+    observed_ms: u64 = 0,
 
     fn iface(self: *FakeMetrics) MetricsWriter {
         return .{
@@ -381,6 +391,7 @@ const FakeMetrics = struct {
     fn writeMetrics(ptr: *anyopaque, writer: *std.Io.Writer) anyerror!void {
         const self: *FakeMetrics = @ptrCast(@alignCast(ptr));
         self.call_count += 1;
+        self.observed_ms = platform_time.monotonicNs() / std.time.ns_per_ms;
         try appendPromMetric(writer, "antfly_test_metric_total", "counter", "Test metric", 42);
     }
 };
@@ -439,6 +450,17 @@ test "health server metrics returns prometheus text" {
     try testing.expectEqual(@as(usize, 1), fake.call_count);
 }
 
+test "health server metrics waits are interruptible and restart with a fresh deadline" {
+    const io = std.testing.io;
+    var stop: Io.Event = .unset;
+    try testing.expect(waitForRefresh(io, &stop, 1));
+    stop.set(io);
+    try testing.expect(!waitForRefresh(io, &stop, metrics_cache_ttl_ms));
+    try testing.expect(!waitForRefresh(io, &stop, 0));
+    stop.reset();
+    try testing.expect(waitForRefresh(io, &stop, 0));
+}
+
 test "health server metrics serves cached payload within ttl" {
     const alloc = testing.allocator;
     var fake = FakeMetrics{};
@@ -451,7 +473,16 @@ test "health server metrics serves cached payload within ttl" {
     defer resp_b.deinit();
 
     try testing.expectEqualStrings(resp_a.body.?, resp_b.body.?);
+    try testing.expectEqualStrings("1", resp_a.headers.get("X-Antfly-Metrics-Generation").?);
+    try testing.expectEqualStrings("1", resp_b.headers.get("X-Antfly-Metrics-Generation").?);
+    _ = try std.fmt.parseInt(u64, resp_b.headers.get("X-Antfly-Metrics-Age-Ms").?, 10);
     try testing.expectEqual(@as(usize, 1), fake.call_count);
+    try hs.refreshMetricsCacheSync();
+    var refreshed = try hs.executeForTest(.GET, "/metrics");
+    defer refreshed.deinit();
+    try testing.expect(hs.metrics_cache_built_at_ms <= fake.observed_ms);
+    try testing.expectEqualStrings("2", refreshed.headers.get("X-Antfly-Metrics-Generation").?);
+    try testing.expectEqualStrings("1", resp_a.headers.get("X-Antfly-Metrics-Generation").?);
 }
 
 test "health server metrics request path does not refresh stale cache" {

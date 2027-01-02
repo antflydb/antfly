@@ -17,6 +17,7 @@
 //! returned catalog through the metadata leader's existing definition CAS;
 //! computing a replacement never schedules work or mutates a local replica.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const contract = @import("contract.zig");
 const projection = @import("document.zig");
 const index_metadata = @import("../api/index_metadata.zig");
@@ -201,7 +202,7 @@ pub const checkpoints = struct {
 pub fn workDue(a: A, raw: []const u8) !?i64 {
     const Hint = struct { updated_at_millis: i64 = 0, retry_after_millis: i64 = 0, phase: []const u8 = "" };
     const Root = struct { _privacy: ?struct { coverage: Hint = .{}, scans: []const Hint = &.{} } = null };
-    var parsed = try std.json.parseFromSlice(Root, a, if (raw.len == 0) "{}" else raw, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Root, a, if (raw.len == 0) "{}" else raw, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const resource = parsed.value._privacy orelse return null;
     var due = @max(resource.coverage.updated_at_millis, resource.coverage.retry_after_millis);
@@ -418,7 +419,7 @@ pub fn reconcileIndexes(a: A, durable: []const u8, desired: []const u8) !?[]u8 {
 
 pub fn resourceVersion(a: A, raw: []const u8) !?u64 {
     const Root = struct { _privacy: ?struct { resource_version: u64 } = null };
-    var parsed = try std.json.parseFromSlice(Root, a, if (raw.len == 0) "{}" else raw, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Root, a, if (raw.len == 0) "{}" else raw, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return if (parsed.value._privacy) |resource| resource.resource_version else null;
 }
@@ -430,7 +431,7 @@ pub fn current(a: A, indexes: std.json.Value) !?std.json.Parsed(Resource) {
     // with alloc_always. The resource outlives the caller's metadata DOM.
     const encoded = try std.json.Stringify.valueAlloc(a, entry, .{});
     defer a.free(encoded);
-    const parsed = try std.json.parseFromSlice(Resource, a, encoded, .{ .allocate = .alloc_always });
+    const parsed = try record_reader.parseFromSlice(Resource, a, encoded, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try validateResourceIdentity(a, parsed.value);
     return parsed;
@@ -462,7 +463,7 @@ pub fn ownerExecution(a: A, raw: []const u8) !?projection.ExecutionOverride {
         generation: u64,
         unprotected_indexes_json: []const u8 = "",
     };
-    var parsed = try std.json.parseFromValue(Control, a, root.value.object.get(key).?, .{});
+    var parsed = try record_reader.parseFromValue(Control, a, root.value.object.get(key).?, .{});
     defer parsed.deinit();
     try validateResourceIdentity(a, parsed.value);
     return .{ .policy_version = parsed.value.policy_version, .execution = parsed.value.policy.execution };
@@ -479,7 +480,7 @@ pub fn policyBinding(a: A, raw: []const u8) ![64]u8 {
         generation: u64,
         artifact_name: []const u8,
     };
-    var parsed = try std.json.parseFromSlice(struct { _privacy: ?Control = null }, a, if (raw.len == 0) "{}" else raw, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(struct { _privacy: ?Control = null }, a, if (raw.len == 0) "{}" else raw, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const value = parsed.value._privacy orelse return @splat(0);
     if (value.resource_version == 0 or value.generation == 0 or value.policy_version.len != 64) return error.InvalidPrivacyCatalog;

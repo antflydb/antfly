@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from copy import copy
 from pathlib import Path
 from typing import Any, TypeAlias
 from urllib.parse import quote
@@ -70,6 +71,7 @@ from antfly.client_generated.models import (
     OpenAIEmbedderConfig,
     QueryResponses,
     RestoreJob,
+    RestoreJobPhase,
     RestoreJobScope,
     RestoreRequest,
     SchemaValidationState,
@@ -161,41 +163,110 @@ _CREATED_INDEX_TYPES = {
 MAX_GRAPH_HYDRATED_BINDINGS = 10_000
 
 
-def _native_restore_error(reason: str) -> AntflyResponseError:
+def _restore_admission_error(reason: str) -> AntflyResponseError:
     return AntflyResponseError(
-        f"Native restore admission is uncertain ({reason}). Reconcile the restore using the original idempotency key.",
+        f"Restore admission is uncertain ({reason}). Reconcile the restore using the original idempotency key.",
         202,
     )
 
 
-def _verify_native_restore(job: RestoreJob, policy: str, backup_id: str, key: str | None) -> None:
+def _native_restore_identity(job: RestoreJob) -> tuple[object, ...]:
+    return (
+        job.destination_primary_key_policy_id,
+        job.native_manifest_sha256,
+        job.manifest_policy_generation,
+        job.manifest_repository_id,
+        job.manifest_mldsa_key_sha256,
+        job.manifest_slhdsa_key_sha256,
+    )
+
+
+def _valid_restore_identity(job: RestoreJob) -> bool:
+    return (
+        isinstance(job.job_id, str)
+        and re.fullmatch("[1-9][0-9]{0,18}", job.job_id) is not None
+        and isinstance(job.phase, RestoreJobPhase)
+        and isinstance(job.scope, RestoreJobScope)
+        and type(job.created_at_ms) is int
+    )
+
+
+def _valid_restore_manifest(job: RestoreJob) -> bool:
+    pin = job.table_manifest_sha256
+    return isinstance(pin, Unset) or (
+        isinstance(pin, str)
+        and re.fullmatch("[0-9a-f]{64}", pin) is not None
+        and _valid_restore_identity(job)
+        and job.scope is RestoreJobScope.TABLE
+        and all(isinstance(value, Unset) for value in _native_restore_identity(job))
+    )
+
+
+def _verify_pinned_restore(
+    job: RestoreJob, policy: str | Unset, table_pin: str | Unset, backup_id: str, key: str | None
+) -> None:
     if job.destination_primary_key_policy_id != policy:
-        raise _native_restore_error("destination key policy mismatch")
+        raise _restore_admission_error("destination key policy mismatch")
     # The API returns a catalog display name, which can differ from the request path.
     if (
         job.scope is not RestoreJobScope.TABLE
         or job.backup_id != backup_id
         or not isinstance(job.job_id, str)
         or not job.job_id.strip()
-        or not isinstance(job.table_name, str)
-        or not job.table_name.strip()
+        or (isinstance(table_pin, Unset) and isinstance(job.table_name, Unset))
+        or (
+            not isinstance(job.table_name, Unset)
+            and (not isinstance(job.table_name, str) or not job.table_name.strip())
+        )
         or (key is not None and job.idempotency_key != key)
     ):
-        raise _native_restore_error("restore job identity mismatch")
+        raise _restore_admission_error("restore job identity mismatch")
+    if isinstance(table_pin, Unset) and not _valid_signed_manifest(job):
+        raise _restore_admission_error("invalid signed manifest identity")
 
+
+def _valid_signed_manifest(job: RestoreJob) -> bool:
     def valid_pin(value: object) -> bool:
         return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None and value != "0" * 64
 
     generation = job.manifest_policy_generation
     digests = (job.native_manifest_sha256, job.manifest_mldsa_key_sha256, job.manifest_slhdsa_key_sha256)
     empty = hashlib.sha256(b"").hexdigest()
+    return (
+        isinstance(job.destination_primary_key_policy_id, str)
+        and re.fullmatch("[0-9a-f]{32}", job.destination_primary_key_policy_id) is not None
+        and job.destination_primary_key_policy_id != "0" * 32
+        and type(generation) is int
+        and 0 < generation < 1 << 64
+        and valid_pin(job.manifest_repository_id)
+        and all(valid_pin(digest) and digest != empty for digest in digests)
+    )
+
+
+def _check_restore_progress(job: RestoreJob) -> None:
     if (
-        type(generation) is not int
-        or not 0 < generation < 1 << 64
-        or not valid_pin(job.manifest_repository_id)
-        or any(not valid_pin(digest) or digest == empty for digest in digests)
+        not _valid_restore_manifest(job)
+        or not _valid_restore_identity(job)
+        or (not isinstance(job.destination_primary_key_policy_id, Unset) and not _valid_signed_manifest(job))
     ):
-        raise _native_restore_error("invalid signed manifest identity")
+        raise AntflyResponseError("invalid restore job identity or manifest pins", 200)
+
+
+def verify_restore_progress(initial: RestoreJob, observed: RestoreJob) -> None:
+    """Verify a poll, cancellation or replay against the original admission. Worker attempts may change."""
+    _check_restore_progress(initial)
+    _check_restore_progress(observed)
+    if (
+        initial.job_id != observed.job_id
+        or initial.created_at_ms != observed.created_at_ms
+        or initial.backup_id != observed.backup_id
+        or initial.scope != observed.scope
+        or initial.table_name != observed.table_name
+        or initial.idempotency_key != observed.idempotency_key
+        or initial.table_manifest_sha256 != observed.table_manifest_sha256
+        or _native_restore_identity(initial) != _native_restore_identity(observed)
+    ):
+        raise AntflyResponseError("restore job identity or manifest pins changed", 200)
 
 
 def _require_graph_table_qualifier(value: object, path: str) -> None:
@@ -1589,8 +1660,9 @@ class AntflyClient:
         return result
 
     def restore_table(self, table: str, request: RestoreRequest, *, idempotency_key: str | None = None) -> RestoreJob:
-        """For encrypted document restores, supply the destination policy ID in the request."""
+        """Optionally pin a portable table manifest or select a destination policy for a native restore."""
         policy = request.destination_primary_key_policy_id
+        table_pin = request.table_manifest_sha256
         if not isinstance(policy, Unset) and (
             not isinstance(policy, str)
             or len(policy) != 32
@@ -1598,15 +1670,16 @@ class AntflyClient:
             or any(c not in "0123456789abcdef" for c in policy)
         ):
             raise ValueError("invalid destination primary key policy ID")
+        if not isinstance(table_pin, Unset):
+            if not isinstance(table_pin, str) or re.fullmatch("[0-9a-f]{64}", table_pin) is None:
+                raise ValueError("invalid table manifest SHA-256")
+            if not isinstance(policy, Unset):
+                raise ValueError("table manifest SHA-256 cannot be combined with a destination primary key policy ID")
         path = f"/db/v1/tables/{quote(table, safe='')}/restore"
-        if isinstance(policy, Unset):
-            return self._start_restore(path, request, idempotency_key)
         backup_id = request.backup_id
-        try:
-            job = self._start_restore(path, request, idempotency_key)
-        except AntflyResponseError as exc:
-            raise _native_restore_error("invalid restore job response") from exc
-        _verify_native_restore(job, policy, backup_id, idempotency_key)
+        job = self._start_restore(path, request, idempotency_key)
+        if not isinstance(policy, Unset) or not isinstance(table_pin, Unset):
+            _verify_pinned_restore(job, policy, table_pin, backup_id, idempotency_key)
         return job
 
     def restore_cluster(self, request: ClusterRestoreRequest, *, idempotency_key: str | None = None) -> RestoreJob:
@@ -1614,9 +1687,24 @@ class AntflyClient:
         return self._start_restore("/db/v1/restore", request, idempotency_key)
 
     def _start_restore(self, path: str, request: RestoreRequest | ClusterRestoreRequest, key: str | None) -> RestoreJob:
+        pin = request.table_manifest_sha256 if isinstance(request, RestoreRequest) else UNSET
         headers = {"Idempotency-Key": key} if key is not None else {}
-        body = self._request("POST", path, json=request.to_dict(), headers=headers, _expected_status=202)
-        return self._restore_job(body, 202)
+        try:
+            body = self._request("POST", path, json=request.to_dict(), headers=headers, _expected_status=202)
+            job = self._restore_job(body, 202)
+        except AntflyResponseError as exc:
+            raise _restore_admission_error("invalid restore job response") from exc
+        if job.table_manifest_sha256 != pin:
+            raise _restore_admission_error("table manifest SHA-256 mismatch")
+        return job
+
+    def get_restore_progress(self, initial: RestoreJob) -> RestoreJob:
+        """Poll once and check the result against the original accepted job."""
+        accepted = copy(initial)
+        _check_restore_progress(accepted)
+        observed = self.get_restore_job(accepted.job_id)
+        verify_restore_progress(accepted, observed)
+        return observed
 
     def get_restore_job(self, job_id: str) -> RestoreJob:
         """Observe a durable restore job without resubmitting the restore."""
@@ -1631,9 +1719,12 @@ class AntflyClient:
         if not isinstance(body, dict):
             raise AntflyResponseError("invalid restore job response", status)
         try:
-            return RestoreJob.from_dict(body)
+            job = RestoreJob.from_dict(body)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise AntflyResponseError("invalid restore job response", status) from exc
+        if not _valid_restore_manifest(job):
+            raise AntflyResponseError("invalid restore job manifest", status)
+        return job
 
     def create_table(
         self,
@@ -2094,21 +2185,48 @@ class AntflyClient:
         )
 
     @staticmethod
-    def _lookup_params(fields: list[str] | None, decrypt: bool) -> dict[str, str]:
+    def _lookup_path(table: str, key: str, database: str | None, namespace: str | None) -> str:
+        prefix = "/db/v1"
+        if database is not None or namespace is not None:
+            if not database or not namespace:
+                raise ValueError("database and namespace must be supplied together")
+            prefix += f"/databases/{quote(database, safe='')}/namespaces/{quote(namespace, safe='')}"
+        return f"{prefix}/tables/{quote(table, safe='')}/documents/{quote(key, safe='')}"
+
+    @staticmethod
+    def _lookup_params(
+        fields: list[str] | None, decrypt: bool, filter_query: dict[str, Any] | None = None
+    ) -> dict[str, str]:
         if not isinstance(decrypt, bool):
             raise TypeError("decrypt must be a boolean")
         params = {"consistency": "read_index"}
         if decrypt:
             params["decrypt"] = "true"
         if fields is not None:
-            if decrypt and (
+            if (decrypt or filter_query is not None) and (
                 not isinstance(fields, list) or not fields or any(not field.strip() or "," in field for field in fields)
             ):
-                raise ValueError("decrypted lookups require one nonempty path per field")
+                raise ValueError("managed lookups require one nonempty path per field")
             params["fields"] = ",".join(fields)
+        if filter_query is not None:
+            if not isinstance(filter_query, dict):
+                raise TypeError("filter_query must be a JSON object")
+            params["filter_query"] = json.dumps(
+                filter_query, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+            )
         return params
 
-    def get(self, table: str, key: str, *, fields: list[str] | None = None, decrypt: bool = False) -> dict[str, Any]:
+    def get(
+        self,
+        table: str,
+        key: str,
+        *,
+        fields: list[str] | None = None,
+        decrypt: bool = False,
+        filter_query: dict[str, Any] | None = None,
+        database: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
         """
         Get a single record by key.
 
@@ -2118,6 +2236,10 @@ class AntflyClient:
             fields: Optional projection with one path per list entry.
             decrypt: Request authorized protected fields on managed document tables.
                 Omitting fields requests every protected field allowed by your roles.
+            filter_query: Exact terms on public fields of a managed document.
+                A nonmatch raises AntflyNotFoundError.
+            database: Explicit database. Requires namespace.
+            namespace: Explicit namespace. Requires database.
 
         Returns:
             Record data
@@ -2127,19 +2249,27 @@ class AntflyClient:
         """
         return self._request(
             "GET",
-            f"/db/v1/tables/{quote(table, safe='')}/documents/{quote(key, safe='')}",
-            params=self._lookup_params(fields, decrypt),
+            self._lookup_path(table, key, database, namespace),
+            params=self._lookup_params(fields, decrypt, filter_query),
         )
 
     def get_with_version(
-        self, table: str, key: str, *, fields: list[str] | None = None, decrypt: bool = False
+        self,
+        table: str,
+        key: str,
+        *,
+        fields: list[str] | None = None,
+        decrypt: bool = False,
+        filter_query: dict[str, Any] | None = None,
+        database: str | None = None,
+        namespace: str | None = None,
     ) -> tuple[dict[str, Any], str]:
-        """Read a document and its exact OCC version token without coercion."""
+        """Use the same filter and scope as get and return the exact OCC version token."""
         headers: dict[str, str] = {}
         body = self._request(
             "GET",
-            f"/db/v1/tables/{quote(table, safe='')}/documents/{quote(key, safe='')}",
-            params=self._lookup_params(fields, decrypt),
+            self._lookup_path(table, key, database, namespace),
+            params=self._lookup_params(fields, decrypt, filter_query),
             _response_headers=headers,
         )
         version = headers.get("x-antfly-version")

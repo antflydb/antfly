@@ -16,6 +16,7 @@
 //! Attribute-to-sequence references, distinct from sequence OWNED BY edges.
 //! Prepared changes share the table transaction; unchanged bindings write nothing.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const bindings = local.system_catalog_column_sequences;
 const A = std.mem.Allocator;
@@ -461,7 +462,7 @@ pub fn fromSchema(a: A, table: u64, schema: std.json.Value, attributes: local.sy
         if (binding.value.owner.table_id != table or !std.mem.eql(u8, name.string, attribute.name)) return error.InvalidSequenceDefaultReferences;
         try output.append(a, Reference.fromBinding(binding.value));
     }
-    std.mem.sort(Reference, output.items, {}, struct {
+    stable_sort.sort(Reference, output.items, {}, struct {
         fn less(_: void, left: Reference, right: Reference) bool {
             return left.column_id < right.column_id;
         }

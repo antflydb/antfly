@@ -17,6 +17,7 @@
 //! Lifetime belongs to the SQL generation and admitted reader frontier, never
 //! a query-cache TTL. A binding is an identity, not SQL read authorization.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const backup = @import("../../native_backup.zig");
 const seal = @import("../../native_backup_seal.zig");
 const Cancellation = @import("antfly_cancellation").CancellationToken;
@@ -66,7 +67,7 @@ fn inspect(a: A, io: std.Io, root: []const u8, expected: Binding, physical: ?[32
     var checksum: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(raw, &checksum, .{});
     if (physical) |digest| if (!std.mem.eql(u8, &digest, &checksum)) return error.RelationPopulationChanged;
-    const manifest = std.json.parseFromSliceLeaky(Manifest, scratch, raw, .{}) catch |err| switch (err) {
+    const manifest = record_reader.parseFromSliceLeaky(Manifest, scratch, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.RelationPopulationChanged,
     };

@@ -635,6 +635,29 @@ test "transposed convolution dimensions reject arithmetic overflow" {
     try std.testing.expectEqual(@as(?usize, null), convTransposeOutputDim(maximum, maximum, maximum, .{ 0, 0 }, maximum, 0));
 }
 
+/// Scalar clip bounds, each side optional.
+pub const ScalarBounds = struct {
+    min: ?f32 = null,
+    max: ?f32 = null,
+
+    pub fn any(self: ScalarBounds) bool {
+        return self.min != null or self.max != null;
+    }
+};
+
+/// `clip(activation(clip(gate, gate_bounds)) * clip(up, up_bounds),
+/// output_bounds)`, elementwise over equal-shaped F32 rows. Each clip is
+/// `min(max(x, lo), hi)` for the sides present, as a separate clip pass
+/// computes it.
+pub const ActivationMultiplyBoundedRequest = struct {
+    gate: CT,
+    up: CT,
+    activation: DecoderRuntimeActivationKind,
+    gate_bounds: ScalarBounds = .{},
+    up_bounds: ScalarBounds = .{},
+    output_bounds: ScalarBounds = .{},
+};
+
 /// Gemma 4's parallel FFN epilogue normalizes the shared and routed branches,
 /// adds them, normalizes the sum, then adds the attention residual. Backends
 /// may execute the full chain without materializing its four intermediates.
@@ -647,6 +670,10 @@ pub const ParallelFfnPostResidualRequest = struct {
     residual: CT,
     dim: usize,
     eps: f32,
+    /// The layer's output scale, one F32 multiplying the result (the
+    /// `parallel-ffn-post-residual-scale` rewrite sets it). A backend that
+    /// does not apply it declines the request.
+    output_scale: ?CT = null,
 };
 
 /// The multi-stream hyper-connection read: normalize each of `streams`
@@ -935,14 +962,18 @@ pub const TrainingSumSquaresManyRequest = struct {
 /// `weight_bf16`). `contract`: the low-rank adjoint product
 /// `output[m, n] = op(lhs) · rhs` where `op` transposes a `[k, m]` lhs when
 /// `transpose_left`. `zero`: `output` (m·n values) is zeroed and the inputs
-/// are unused. `workspace` is the caller's vendor workspace; its size selects
+/// are unused. `input_gradient_bf16`: `output[m, k] = bf16(lhs[m, n]) ·
+/// rhs[n, k]` with a BF16 weight, the upstream rounded to BF16 into `scratch`
+/// (m·n BF16 values) first. `accumulate`: `output += lhs` over m·n values.
+/// `workspace` is the caller's vendor workspace; its size selects
 /// the GEMM algorithm, so a planned step and a direct one choose the same.
-pub const TrainingGemmKind = enum { weight_f32, weight_bf16, contract, zero };
+pub const TrainingGemmKind = enum { weight_f32, weight_bf16, contract, zero, input_gradient_bf16, accumulate };
 pub const TrainingGemmRequest = struct {
     output: CT,
     lhs: CT,
     rhs: CT,
     workspace: CT,
+    scratch: ?CT = null,
     kind: TrainingGemmKind,
     m: usize,
     n: usize,
@@ -973,6 +1004,12 @@ pub const TrainingNormsRequest = struct {
     workspace: CT,
 };
 
+/// Average each F32 tensor over the data-parallel ranks in place (the bound
+/// collective group). A rank running alone leaves the tensors unchanged.
+pub const TrainingAllReduceRequest = struct {
+    tensors: []const CT,
+};
+
 /// AdamW over parameters whose step lives on the device. `state` holds
 /// three u32 words: applied steps, whether the current step is skipped, and
 /// skipped steps. The step first checks `checks[0..check_count]` (gradient
@@ -980,6 +1017,12 @@ pub const TrainingNormsRequest = struct {
 /// updates every parameter with bias corrections derived from it, otherwise
 /// it marks the step skipped and changes no slot. Nothing is read on the
 /// host, so a recorded step serves every later step.
+///
+/// Clipping: when `max_norm > 0`, the first `norm_count` checks are gradient
+/// norms. The gate combines them as `sqrt(Σ normᵢ²)` in FP64 and, when that
+/// exceeds `max_norm`, scales every gradient by `max_norm / norm` (rounded to
+/// F32) before the update, writing the scaled gradient back, as the host
+/// clip (`training_controls.Config.clipScale` then an in-place scale) does.
 pub const TrainingAdamWStepRequest = struct {
     weights: []const CT,
     grads: []const CT,
@@ -993,10 +1036,14 @@ pub const TrainingAdamWStepRequest = struct {
     beta2: f32 = 0.999,
     eps: f32 = 1e-8,
     weight_decay: f32 = 0,
+    norm_count: usize = 0,
+    max_norm: f32 = 0,
 
     pub fn validate(self: *const TrainingAdamWStepRequest) !void {
         const n = self.weights.len;
         if (n == 0 or self.grads.len != n or self.m.len != n or self.v.len != n or self.check_count == 0) return error.InvalidTrainingGradient;
+        if (!std.math.isFinite(self.max_norm) or self.max_norm < 0 or self.norm_count > self.check_count or
+            (self.max_norm > 0 and self.norm_count == 0)) return error.InvalidOptimizerState;
     }
 };
 
@@ -1596,6 +1643,21 @@ pub const GroupedAttentionRequest = struct {
     head_major_operands: bool = false,
     // Token-major: the first key and value segments may be the backend's
     // `groupedAttentionKeysF16` rows.
+};
+
+/// A retained key or value cache kept as the F16 rows `groupedAttention`
+/// reads (`groupedAttentionKeysF16`): the last `keep` rows of `prefix`
+/// (`[prefix_rows, width]` F16, or none) followed by the first `real` rows
+/// of `rows` (token-major F32 `[n, width]`, n >= real), each F32 value
+/// converted exactly as `groupedAttentionKeysF16` converts it. Returns a new
+/// F16 `[keep, width]` tensor, or null where the backend keeps no F16 rows.
+pub const GroupedAttentionRetainF16Request = struct {
+    prefix: ?CT = null,
+    prefix_rows: usize = 0,
+    rows: CT,
+    real: usize,
+    width: usize,
+    keep: usize,
 };
 
 pub const BlockScaledFormat = enum { nvfp4, mxfp8, q8_0 };
@@ -4659,6 +4721,10 @@ pub const ComputeBackend = struct {
         embeddingPerLayerInput: ?*const fn (ctx: *anyopaque, layer: usize, hidden: CT, embeddings: CT, params: EmbeddingPerLayerParams) anyerror!?CT = null,
         packedGeluMultiply: ?*const fn (ctx: *anyopaque, input: CT, rows: usize, width: usize) anyerror!?CT = null,
         activationMultiply: ?*const fn (ctx: *anyopaque, gate: CT, up: CT, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
+        /// `clip(activation(clip(gate)) * clip(up))` with scalar bounds per
+        /// operand and on the product (a clipped gated FFN's gate and up
+        /// output clips and its down projection's input clip) in one pass.
+        activationMultiplyBounded: ?*const fn (ctx: *anyopaque, request: *const ActivationMultiplyBoundedRequest) anyerror!?CT = null,
 
         /// Y = activation(gate) * sliceLastDim(source, start, stop).
         /// Backends may fuse Gemma4 per-layer input conditioning without
@@ -5027,6 +5093,8 @@ pub const ComputeBackend = struct {
         groupedAttention: ?*const fn (ctx: *anyopaque, request: *const GroupedAttentionRequest) anyerror!?CT = null,
         /// The F16 key/value rows `groupedAttention` reads (`GroupedAttentionKeysF16`).
         groupedAttentionKeysF16: ?*const fn (ctx: *anyopaque, rows: CT) anyerror!?CT = null,
+        /// A retained F16 cache extended by new rows (`GroupedAttentionRetainF16Request`).
+        groupedAttentionRetainF16: ?*const fn (ctx: *anyopaque, request: *const GroupedAttentionRetainF16Request) anyerror!?CT = null,
         logitSoftcap: ?*const fn (ctx: *anyopaque, request: *const LogitSoftcapRequest) anyerror!?CT = null,
         /// Residual stack depth mix (`ResidualDepthMixRequest`).
         residualDepthMix: ?*const fn (ctx: *anyopaque, request: *const ResidualDepthMixRequest) anyerror!?CT = null,
@@ -5463,6 +5531,13 @@ pub const ComputeBackend = struct {
         /// The same device op accepts physical heads wider than their rotary prefix.
         mrope_strided_prefix: bool = false,
 
+        /// The most rows a model should give one prompt append (a prefill
+        /// chunk) on this backend, where that is narrower than the model's
+        /// own widest; 0 leaves the model's. A backend sets it where wider
+        /// appends stop buying throughput and their temporaries take the
+        /// memory the weights share (`metal_compute.zig`).
+        prompt_append_rows: u32 = 0,
+
         /// `mrope` with the positions on the device (`[3 * token_count]`
         /// I32, axis-major), so a recorded device frame (a CUDA graph)
         /// relaunches over new positions. Null when the backend has none.
@@ -5615,6 +5690,7 @@ pub const ComputeBackend = struct {
         trainingVocabularyLossF32: ?*const fn (ctx: *anyopaque, request: *const TrainingVocabularyLossRequest) anyerror!void = null,
         trainingNormsF32: ?*const fn (ctx: *anyopaque, request: *const TrainingNormsRequest) anyerror!void = null,
         trainingAdamWStepF32: ?*const fn (ctx: *anyopaque, request: *const TrainingAdamWStepRequest) anyerror!void = null,
+        trainingAllReduceF32: ?*const fn (ctx: *anyopaque, request: *const TrainingAllReduceRequest) anyerror!void = null,
         synchronize: ?*const fn (ctx: *anyopaque) anyerror!void = null,
 
         /// Return the argmax token id from the last row of a [rows, dim] tensor.
@@ -8259,6 +8335,11 @@ pub const ComputeBackend = struct {
         return op(self.ptr, gate, up, activation);
     }
 
+    pub fn activationMultiplyBounded(self: *const ComputeBackend, request: *const ActivationMultiplyBoundedRequest) !?CT {
+        const op = self.vtable.activationMultiplyBounded orelse return null;
+        return op(self.ptr, request);
+    }
+
     pub fn activationMultiplySliceLastDim(self: *const ComputeBackend, gate: CT, source: CT, start: usize, stop: usize, activation: DecoderRuntimeActivationKind) !?CT {
         const op = self.vtable.activationMultiplySliceLastDim orelse return null;
         return op(self.ptr, gate, source, start, stop, activation);
@@ -8623,7 +8704,8 @@ pub const ComputeBackend = struct {
 
     pub fn trainingGemmF32(self: *const ComputeBackend, request: *const TrainingGemmRequest) !void {
         const op = self.vtable.trainingGemmF32 orelse return error.DeviceTrainingUnavailable;
-        if (request.m == 0 or request.n == 0 or (request.kind != .zero and request.k == 0)) return error.InvalidShape;
+        if (request.m == 0 or request.n == 0 or (request.kind != .zero and request.kind != .accumulate and request.k == 0)) return error.InvalidShape;
+        if (request.kind == .input_gradient_bf16 and request.scratch == null) return error.InvalidShape;
         return op(self.ptr, request);
     }
 
@@ -8642,6 +8724,12 @@ pub const ComputeBackend = struct {
     pub fn trainingAdamWStepF32(self: *const ComputeBackend, request: *const TrainingAdamWStepRequest) !void {
         const op = self.vtable.trainingAdamWStepF32 orelse return error.DeviceTrainingUnavailable;
         try request.validate();
+        return op(self.ptr, request);
+    }
+
+    pub fn trainingAllReduceF32(self: *const ComputeBackend, request: *const TrainingAllReduceRequest) !void {
+        const op = self.vtable.trainingAllReduceF32 orelse return error.DeviceTrainingUnavailable;
+        if (request.tensors.len == 0) return error.InvalidTrainingGradient;
         return op(self.ptr, request);
     }
 
@@ -9741,6 +9829,13 @@ pub const ComputeBackend = struct {
     pub fn groupedAttentionKeysF16(self: *const ComputeBackend, rows: CT) !?CT {
         const op = self.vtable.groupedAttentionKeysF16 orelse return null;
         return op(self.ptr, rows);
+    }
+
+    pub fn groupedAttentionRetainF16(self: *const ComputeBackend, request: *const GroupedAttentionRetainF16Request) !?CT {
+        const op = self.vtable.groupedAttentionRetainF16 orelse return null;
+        const r = request;
+        if (r.width == 0 or r.keep == 0 or r.keep > r.prefix_rows + r.real or (r.prefix == null) != (r.prefix_rows == 0)) return error.InvalidShape;
+        return op(self.ptr, request);
     }
 
     pub fn residualDepthMix(self: *const ComputeBackend, request: *const ResidualDepthMixRequest) !?CT {

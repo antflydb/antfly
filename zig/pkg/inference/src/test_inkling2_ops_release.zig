@@ -373,6 +373,90 @@ test "Inkling 2 ops wide appends past the local window agree with narrower ones"
     for (1..suffix.len + 1) |i| try expectAgreement("step after 1,300 appended rows", results[1][i], results[0][i], vocab, 4);
 }
 
+test "Inkling 2 ops planned prefill with another sequence's steps between narrowed appends agrees with a plain prefill" {
+    try built_architectures.skipUnless(.inkling2);
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const h = try Harness.init(allocator, dir);
+    defer h.deinit();
+    const cb = h.cb();
+    const vocab = h.vocab();
+    const prompt_ops = @import("architectures/inkling2_ops_prompt.zig");
+    var plan_options = plan_mod.optionsFor(cb);
+    plan_options.adopt_foreign = true;
+    const plan = try plan_mod.PlanCompute.create(allocator, cb.*, plan_options);
+    defer plan.destroy();
+    // As a serving session interleaves them: a 1,300-token prompt whose
+    // appends narrow from 650 to 100 rows while a second sequence decodes,
+    // one planned step of it before each append.
+    var raw: [1300]u32 = undefined;
+    promptIds(&raw);
+    var ids: [raw.len]i32 = undefined;
+    for (raw, &ids) |id, *out| out.* = @intCast(id);
+    const prompt: @import("architectures/inkling2_chat.zig").Prompt = .{ .media = &.{}, .suffix = &ids, .initial_channel = null };
+    const neighbour_prompt = [_]u32{ 72, 1883, 13, 42, 977, 5, 3181, 64 };
+    const neighbour_steps = [_]u32{ 11, 29, 310, 4021, 88, 17, 2, 900 };
+    const Neighbour = struct {
+        cb: *const ops.ComputeBackend,
+        plan: *plan_mod.PlanCompute,
+        allocator: std.mem.Allocator,
+        model: *const inkling2.Model,
+        seq: *inkling2.Sequence,
+        vocab: usize,
+        logits: [neighbour_steps.len][]f32 = undefined,
+        taken: usize = 0,
+        narrowed: u32,
+
+        fn run(ctx: *anyopaque, committed: u32) anyerror!u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = committed;
+            if (self.taken < neighbour_steps.len) {
+                self.logits[self.taken] = try hostLogits(self.cb, self.allocator, try inkling2.stepPlanned(self.cb, self.plan, self.allocator, self.model, self.seq, neighbour_steps[self.taken]), self.vocab);
+                self.taken += 1;
+            }
+            return self.narrowed;
+        }
+    };
+    // The neighbour's steps without interleaving, for reference.
+    var alone: [neighbour_steps.len][]f32 = undefined;
+    var alone_count: usize = 0;
+    defer for (alone[0..alone_count]) |values| allocator.free(values);
+    {
+        var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, 32, 1, neighbour_prompt.len);
+        defer seq.deinit(cb);
+        cb.free(try inkling2.append(cb, allocator, &h.model, &seq, .{ .tokens = &neighbour_prompt }));
+        for (neighbour_steps) |id| {
+            alone[alone_count] = try hostLogits(cb, allocator, try inkling2.stepPlanned(cb, plan, allocator, &h.model, &seq, id), vocab);
+            alone_count += 1;
+        }
+    }
+    const capacity: u32 = raw.len + 2;
+    var timing: prompt_ops.Timing = .{};
+    const plain = blk: {
+        var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, 1, 650);
+        defer seq.deinit(cb);
+        break :blk try hostLogits(cb, allocator, try prompt_ops.prefill(cb, plan, allocator, &h.model, null, null, &seq, prompt, 650, &timing, null), vocab);
+    };
+    defer allocator.free(plain);
+    var neighbour_seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, 32, 1, neighbour_prompt.len);
+    defer neighbour_seq.deinit(cb);
+    cb.free(try inkling2.append(cb, allocator, &h.model, &neighbour_seq, .{ .tokens = &neighbour_prompt }));
+    var neighbour: Neighbour = .{ .cb = cb, .plan = plan, .allocator = allocator, .model = &h.model, .seq = &neighbour_seq, .vocab = vocab, .narrowed = 100 };
+    defer for (neighbour.logits[0..neighbour.taken]) |values| allocator.free(values);
+    const interleaved = blk: {
+        var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, 1, 650);
+        defer seq.deinit(cb);
+        break :blk try hostLogits(cb, allocator, try prompt_ops.prefillBetween(cb, plan, allocator, &h.model, null, null, &seq, prompt, 650, &timing, null, .{ .ctx = &neighbour, .func = Neighbour.run }), vocab);
+    };
+    defer allocator.free(interleaved);
+    // The hook runs before every append: thirteen appends of 100 rows, the
+    // first eight of them after one of the neighbour's steps each.
+    try std.testing.expectEqual(@as(usize, neighbour_steps.len), neighbour.taken);
+    try expectAgreement("prefill of 100-row appends with interleaved steps against 650-row appends", plain, interleaved, vocab, 4);
+    for (alone[0..neighbour.taken], neighbour.logits[0..neighbour.taken]) |reference, candidate|
+        try expectAgreement("neighbour step between another prompt's appends", reference, candidate, vocab, 0);
+}
+
 test "Inkling 2 ops planned prompts of 35,000 tokens run back to back on one plan" {
     try built_architectures.skipUnless(.inkling2);
     const allocator = std.testing.allocator;

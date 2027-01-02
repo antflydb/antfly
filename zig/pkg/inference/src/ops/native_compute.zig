@@ -7887,14 +7887,15 @@ fn quantizedStorageBudgetBytes(storage: *const QuantizedStorage) usize {
 /// load (`prepareReplacingLayoutsAtLoad`) into column pairs whose quant bytes
 /// are in SMMLA operand order (`Q4_0Pairs`). The repacked copy replaces the
 /// GGUF blocks: it is read from the file with plain reads, so the mapped
-/// pages are never faulted in. Embedding tables (gathered rows, including a
-/// tied head's) keep their GGUF blocks. Needs i8mm, an even column count and
-/// a whole-block row.
+/// pages are never faulted in. An untied output head (GGUF `output.weight`)
+/// is a matrix too and is repacked the same way; embedding tables (gathered
+/// rows, including a tied head's) keep their GGUF blocks. Needs i8mm, an even
+/// column count and a whole-block row.
 fn pairRepackServes(storage: *const QuantizedStorage) bool {
     if (comptime !native_aarch64_i8mm) return false;
     if (storage.packed_expert != null or storage.shape.len != 2 or storage.shape[0] <= 0 or storage.shape[1] <= 0) return false;
     const name = storage.source_name orelse return false;
-    if (!std.mem.startsWith(u8, name, "blk.")) return false;
+    if (!std.mem.startsWith(u8, name, "blk.") and !std.mem.eql(u8, name, "output.weight")) return false;
     const out_dim: usize = @intCast(storage.shape[0]);
     const in_dim: usize = @intCast(storage.shape[1]);
     if (out_dim % 2 != 0) return false;
@@ -29044,25 +29045,51 @@ fn quantizeLegacyActivationInto(
     for (0..rows) |r| {
         const input_row = input[r * in_dim ..][0..in_dim];
         for (0..row_blocks) |block_idx| {
-            const input_block = input_row[block_idx * values_per_block ..][0..values_per_block];
-            var max_abs: f32 = 0.0;
-            for (input_block) |value| max_abs = @max(max_abs, @abs(value));
+            // Whole-block vectors: the maximum is exact and every lane takes
+            // the scalar form's round-then-clamp, so the bytes are the same.
+            const V = @Vector(values_per_block, f32);
+            const block: V = input_row[block_idx * values_per_block ..][0..values_per_block].*;
+            const max_abs: f32 = @reduce(.Max, @abs(block));
             const scale = if (max_abs == 0.0) @as(f32, 1.0) else max_abs / 127.0;
-            const inv_scale = if (max_abs == 0.0) 0.0 else 1.0 / scale;
+            const inv_scale: f32 = if (max_abs == 0.0) 0.0 else 1.0 / scale;
             const q_off = (r * row_blocks + block_idx) * values_per_block;
-            const block_out = q_values[q_off..][0..values_per_block];
             input_scales[r * row_blocks + block_idx] = scale;
-            var sum: i32 = 0;
-            for (input_block, 0..) |value, i| {
-                const q = if (max_abs == 0.0)
-                    @as(i8, 0)
-                else
-                    @as(i8, @intFromFloat(@min(@max(std.math.round(value * inv_scale), -127.0), 127.0)));
-                block_out[i] = @bitCast(q);
-                sum += q;
-            }
-            input_sums[r * row_blocks + block_idx] = sum;
+            const limit: V = @splat(127.0);
+            const rounded: V = @round(block * @as(V, @splat(inv_scale)));
+            const q: @Vector(values_per_block, i8) = if (max_abs == 0.0) @splat(0) else @intFromFloat(@min(@max(rounded, -limit), limit));
+            q_values[q_off..][0..values_per_block].* = @bitCast(q);
+            input_sums[r * row_blocks + block_idx] = @reduce(.Add, @as(@Vector(values_per_block, i32), q));
         }
+    }
+}
+
+test "legacy activation quantization in block vectors gives the scalar bytes, scales and sums" {
+    const rows = 3;
+    const in_dim = 256;
+    const blocks = in_dim / 32;
+    var input: [rows * in_dim]f32 = undefined;
+    for (&input, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.71) * (if (i % 37 == 5) @as(f32, 40) else 3);
+    // A zero block and exact half-way products.
+    @memset(input[32..64], 0);
+    input[70] = 0.5;
+    var q: [rows * in_dim]u8 = undefined;
+    var scales: [rows * blocks]f32 = undefined;
+    var sums: [rows * blocks]i32 = undefined;
+    quantizeLegacyActivationInto(&input, &q, &scales, &sums, rows, in_dim, blocks);
+    for (0..rows * blocks) |b| {
+        const block = input[b * 32 ..][0..32];
+        var max_abs: f32 = 0;
+        for (block) |v| max_abs = @max(max_abs, @abs(v));
+        const scale = if (max_abs == 0) @as(f32, 1) else max_abs / 127.0;
+        const inv: f32 = if (max_abs == 0) 0 else 1.0 / scale;
+        try std.testing.expectEqual(@as(u32, @bitCast(scale)), @as(u32, @bitCast(scales[b])));
+        var sum: i32 = 0;
+        for (block, 0..) |v, i| {
+            const want: i8 = if (max_abs == 0) 0 else @intFromFloat(@min(@max(std.math.round(v * inv), -127.0), 127.0));
+            try std.testing.expectEqual(want, @as(i8, @bitCast(q[b * 32 + i])));
+            sum += want;
+        }
+        try std.testing.expectEqual(sum, sums[b]);
     }
 }
 
@@ -29391,6 +29418,9 @@ fn PairInterleaved(comptime format: PairFormat) type {
         /// Column pairs a task takes: one row 64 columns (32 and 128 were
         /// slower), several rows 16 columns.
         const one_row_group_pairs = 32;
+        const one_row_min_group_pairs = 8;
+        /// Blocks x columns below which one row stays on the caller.
+        const one_row_min_parallel_work = 8192;
         const group_pairs = 8;
 
         /// One quantized row for the one-row form.
@@ -29677,6 +29707,8 @@ fn PairInterleaved(comptime format: PairFormat) type {
             rows: usize,
             out_dim: usize,
             col_units: usize,
+            /// Column pairs a task takes.
+            width: usize,
             /// Tasks of one matrix.
             matrix_tasks: usize,
             tasks: usize,
@@ -29691,9 +29723,8 @@ fn PairInterleaved(comptime format: PairFormat) type {
                 const output = s.outputs[m];
                 const tile_index = index / s.col_units;
                 const unit = index % s.col_units;
-                const width: usize = if (s.rows == 1) one_row_group_pairs else group_pairs;
-                const first = unit * width;
-                const end = @min(s.out_dim / 2, first + width);
+                const first = unit * s.width;
+                const end = @min(s.out_dim / 2, first + s.width);
                 if (s.rows == 1) return oneRow(s.one.xdup, s.one.scales, s.pairs_x.row_blocks, rep, bias, output, first, end);
                 const first_pair = tile_index * (row_tile / 2);
                 const end_pair = @min(RowPairs.pairCount(s.rows), first_pair + row_tile / 2);
@@ -29717,16 +29748,27 @@ fn PairInterleaved(comptime format: PairFormat) type {
             }
         };
 
+        /// Column pairs a one-row task takes: 64 columns, or fewer when a
+        /// call's matrices are too small to give every worker a task.
+        fn oneRowWidth(pairs: usize, matrices: usize, max_workers: usize) usize {
+            const even = (pairs * matrices + max_workers - 1) / max_workers;
+            return @max(one_row_min_group_pairs, @min(one_row_group_pairs, even + (even & 1)));
+        }
+
         fn dispatch(io: ?std.Io, one: OneRow, pairs_x: RowPairs, reps: []const []const u8, biases: []const ?[]const f32, outputs: []const []f32, rows: usize, out_dim: usize, row_blocks: usize) !void {
-            const width: usize = if (rows == 1) one_row_group_pairs else group_pairs;
+            const max_workers: usize = @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), max_q4_k_parallel_workers);
+            const width: usize = if (rows == 1) oneRowWidth(out_dim / 2, reps.len, max_workers) else group_pairs;
             const col_units = (out_dim / 2 + width - 1) / width;
             const row_tiles = if (rows == 1) 1 else (rows + row_tile - 1) / row_tile;
             const matrix_tasks = row_tiles * col_units;
             const tasks = reps.len * matrix_tasks;
             const work = reps.len * rows * out_dim * row_blocks;
-            const max_workers: usize = @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), max_q4_k_parallel_workers);
-            const workers: usize = if (quantParallelEnabled() and work >= 2 * 8192 and tasks >= 2) @min(max_workers, tasks) else 1;
-            var shared = Shared{ .one = one, .pairs_x = pairs_x, .reps = reps, .biases = biases, .outputs = outputs, .rows = rows, .out_dim = out_dim, .col_units = col_units, .matrix_tasks = matrix_tasks, .tasks = tasks, .step = @max(1, tasks / (workers * 8)) };
+            // One row: a small matrix (Gemma 4's 256-column per-layer gate,
+            // 1,536 x 256 projection) runs on the pool too; on one core it
+            // took longer than the hand-over.
+            const min_work: usize = if (rows == 1) one_row_min_parallel_work else 2 * 8192;
+            const workers: usize = if (quantParallelEnabled() and work >= min_work and tasks >= 2) @min(max_workers, tasks) else 1;
+            var shared = Shared{ .one = one, .pairs_x = pairs_x, .reps = reps, .biases = biases, .outputs = outputs, .rows = rows, .out_dim = out_dim, .col_units = col_units, .width = width, .matrix_tasks = matrix_tasks, .tasks = tasks, .step = @max(1, tasks / (workers * 8)) };
             if (workers <= 1) {
                 for (0..tasks) |index| shared.run(index);
                 return;
@@ -29939,6 +29981,24 @@ test "Q8_0 layer matrices repacked at load give each row one expression at every
                 try std.testing.expect(@sqrt(err / norm) < 2e-2);
             }
         }
+    }
+}
+
+test "an untied output head is repacked like a layer matrix and an embedding table is not" {
+    if (!native_aarch64_i8mm) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const raw = try a.alloc(u8, 64 * (256 / 32) * 34);
+    defer a.free(raw);
+    @memset(raw, 0);
+    const shape = [_]i64{ 64, 256 };
+    for ([_]struct { name: []const u8, served: bool }{
+        .{ .name = "output.weight", .served = true },
+        .{ .name = "blk.7.ffn_down.weight", .served = true },
+        .{ .name = "token_embd.weight", .served = false },
+        .{ .name = "per_layer_token_embd.weight", .served = false },
+    }) |case| {
+        const storage = QuantizedStorage{ .allocator = a, .raw_bytes = raw, .raw_owned = false, .tensor_type = .{ .known = .Q8_0 }, .shape = &shape, .source_name = @constCast(case.name) };
+        try std.testing.expectEqual(case.served, pairRepackServes(&storage));
     }
 }
 
@@ -40364,6 +40424,10 @@ const PagedDecodeSplit = struct {
     chunk_tokens: usize,
     first_chunk: usize,
     chunks: usize,
+    /// Query heads of a KV head are split into this many parts, each its
+    /// own task: a head's record does not depend on which task computes it,
+    /// and a few long chunks of one KV head no longer leave workers idle.
+    head_parts: usize = 1,
     /// `[head][chunk]` records of `head_dim + 2` floats: maximum, sum, values.
     partials: []f32,
     next: std.atomic.Value(usize) = .init(0),
@@ -40374,7 +40438,7 @@ const PagedDecodeSplit = struct {
         fn job(raw: *anyopaque) void {
             const self: *Worker = @ptrCast(@alignCast(raw));
             const split = self.split;
-            const tasks = split.kv_heads * split.chunks;
+            const tasks = split.kv_heads * split.chunks * split.head_parts;
             while (true) {
                 const index = split.next.fetchAdd(1, .monotonic);
                 if (index >= tasks) return;
@@ -40465,13 +40529,17 @@ const PagedDecodeSplit = struct {
     }
 
     fn task(self: *const PagedDecodeSplit, comptime Element: type, index: usize) !void {
-        const kv_head = index / self.chunks;
-        const chunk = index % self.chunks;
+        const part = index % self.head_parts;
+        const kv_head = index / self.head_parts / self.chunks;
+        const chunk = index / self.head_parts % self.chunks;
         const chunk_begin = @max(self.first, (self.first_chunk + chunk) * self.chunk_tokens);
         const chunk_end = @min(self.end, (self.first_chunk + chunk + 1) * self.chunk_tokens);
         const dim = self.head_dim;
         const group = self.group;
-        for (0..group) |h| {
+        // This task's query heads of the KV head, `head_first..head_end`.
+        const head_first = part * self.group / self.head_parts;
+        const head_end = (part + 1) * self.group / self.head_parts;
+        for (head_first..head_end) |h| {
             const out = self.record(kv_head * group + h, chunk);
             out[0] = -std.math.inf(f32);
             out[1] = 0;
@@ -40487,14 +40555,16 @@ const PagedDecodeSplit = struct {
                 split: *const PagedDecodeSplit,
                 scores: *[paged_decode_max_group][paged_decode_block_tokens]f32,
                 kv_head: usize,
+                head_first: usize,
+                head_end: usize,
                 fn segment(context: @This(), first: usize, rows: []const Element, count: usize) void {
                     const split = context.split;
                     const stride = split.key_stride;
                     const base = context.kv_head * split.head_dim;
                     const keys = rows[base..];
-                    var h: usize = 0;
-                    while (h < split.group) {
-                        const heads = @min(2, split.group - h);
+                    var h: usize = context.head_first;
+                    while (h < context.head_end) {
+                        const heads = @min(2, context.head_end - h);
                         inline for (1..3) |H| if (heads == H) {
                             var queries: [H][]const f32 = undefined;
                             inline for (0..H) |i| queries[i] = split.query[(context.kv_head * split.group + h + i) * split.head_dim ..][0..split.head_dim];
@@ -40516,9 +40586,9 @@ const PagedDecodeSplit = struct {
                     }
                 }
             };
-            try self.forSegments(Element, .keys, begin, stop, Scores{ .split = self, .scores = &scores, .kv_head = kv_head });
+            try self.forSegments(Element, .keys, begin, stop, Scores{ .split = self, .scores = &scores, .kv_head = kv_head, .head_first = head_first, .head_end = head_end });
             const block_keys = stop - begin;
-            for (0..group) |h| {
+            for (head_first..head_end) |h| {
                 const out = self.record(kv_head * group + h, chunk);
                 var block_max: f32 = -std.math.inf(f32);
                 for (scores[h][0..block_keys]) |score| block_max = @max(block_max, score);
@@ -40541,13 +40611,15 @@ const PagedDecodeSplit = struct {
                 scores: *const [paged_decode_max_group][paged_decode_block_tokens]f32,
                 kv_head: usize,
                 chunk: usize,
+                head_first: usize,
+                head_end: usize,
                 fn segment(context: @This(), first: usize, rows: []const Element, count: usize) void {
                     const split = context.split;
                     const stride = split.value_stride;
                     const values = rows[context.kv_head * split.head_dim ..];
-                    var h: usize = 0;
-                    while (h < split.group) {
-                        const heads = @min(2, split.group - h);
+                    var h: usize = context.head_first;
+                    while (h < context.head_end) {
+                        const heads = @min(2, context.head_end - h);
                         inline for (1..3) |H| if (heads == H) {
                             var records: [H][]f32 = undefined;
                             var weights: [H][]const f32 = undefined;
@@ -40561,7 +40633,7 @@ const PagedDecodeSplit = struct {
                     }
                 }
             };
-            try self.forSegments(Element, .values, begin, stop, Values{ .split = self, .scores = &scores, .kv_head = kv_head, .chunk = chunk });
+            try self.forSegments(Element, .values, begin, stop, Values{ .split = self, .scores = &scores, .kv_head = kv_head, .chunk = chunk, .head_first = head_first, .head_end = head_end });
             begin = stop;
         }
     }
@@ -40621,9 +40693,20 @@ fn gqaPagedDecodeSplit(io: ?std.Io, pool: *const runtime.kv.pool.KvPool, blocks:
         .chunks = chunks,
         .partials = partials,
     };
-    const tasks = num_kv_heads * chunks;
     const work = num_heads * (span.end - span.begin) * head_dim;
-    const workers = if (work >= 64 * 1024) @max(1, @min(tasks, @min(linalg.pool.cachedCpuCount(), @min(max_workers, linalg.pool.max_workers)))) else 1;
+    const worker_cap = @min(linalg.pool.cachedCpuCount(), @min(max_workers, linalg.pool.max_workers));
+    // Few (KV head, chunk) tasks: split each KV head's query heads, at least
+    // two to a part, while every part still has a worker of its own. Each
+    // part rereads its chunk's keys and values, so a split that only spreads
+    // the same critical path over more tasks (eight chunks on ten workers)
+    // is not taken. Gemma 4 E2B has one KV head: a short cache is one chunk,
+    // which ran on one core.
+    var head_parts: usize = 1;
+    const group = num_heads / num_kv_heads;
+    while (num_kv_heads * chunks * head_parts * 2 <= worker_cap and group / (2 * head_parts) >= 2 and group % (2 * head_parts) == 0) head_parts *= 2;
+    split.head_parts = head_parts;
+    const tasks = num_kv_heads * chunks * head_parts;
+    const workers = if (work >= 64 * 1024) @max(1, @min(tasks, worker_cap)) else 1;
     var contexts: [linalg.pool.max_workers]PagedDecodeSplit.Worker = undefined;
     var jobs: [linalg.pool.max_workers]linalg.pool.Job = undefined;
     for (contexts[0..workers], jobs[0..workers]) |*context, *job| {
@@ -40739,6 +40822,9 @@ test "Native chunked paged decode matches the serial softmax and any worker coun
         try checkPagedDecodeSplit(dtype, 16, 8, 512, 700);
         // An odd head group and a head size off the sixteen-lane value tile.
         try checkPagedDecodeSplit(dtype, 12, 4, 72, 333);
+        // One KV head and few chunks: its query heads split over tasks.
+        try checkPagedDecodeSplit(dtype, 8, 1, 256, 1000);
+        try checkPagedDecodeSplit(dtype, 8, 1, 128, 200);
     }
 }
 
@@ -65188,6 +65274,10 @@ test "Native Q8 original single shared pair values scales match assigned workspa
 
 test "Native Q6 original stack and heap activation kernels consume exact assigned workspace without allocation" {
     const a = std.testing.allocator;
+    // The prepared Q6_K program, which ARM builds only on request
+    // (`kReadsGgufBlocks`).
+    const prepared_k = preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const widths = [_]usize{ 256, (q8_k_activation_stack_max_bytes / 292 + 1) * 256 };
     for (widths) |in_dim| {
         const out_dim: usize = 16;

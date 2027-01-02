@@ -17,6 +17,7 @@
 //! They contain source commitments and receipt identities, never vectors,
 //! decoded media, transcripts, or caller-provided trusted completion flags.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const chunking = @import("antfly_local_sources").chunking_mod;
 const outputs = @import("inference_chunker").outputs;
 const Allocator = std.mem.Allocator;
@@ -115,7 +116,7 @@ pub fn buildAlloc(a: Allocator, body: []const u8) !?[]u8 {
         for (rows.array.items) |row| {
             _ = transient.reset(.retain_capacity);
             const temporary = transient.allocator();
-            const value = std.json.parseFromValueLeaky(outputs.Row, temporary, row, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            const value = record_reader.parseFromValueLeaky(outputs.Row, temporary, row, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return null,
             };
@@ -139,7 +140,7 @@ pub fn buildAlloc(a: Allocator, body: []const u8) !?[]u8 {
                 if (unique.count() > 16) return null;
                 const owned = try scratch.dupe(u8, json);
                 slot.key_ptr.* = owned;
-                try reduced_rows.append(scratch, .{ .chunk_id = 0, .outputs = try std.json.parseFromSliceLeaky([]outputs.Result, scratch, owned, .{}) });
+                try reduced_rows.append(scratch, .{ .chunk_id = 0, .outputs = try record_reader.parseFromSliceLeaky([]outputs.Result, scratch, owned, .{}) });
             }
         }
         const json = try std.json.Stringify.valueAlloc(scratch, .{ .chunks = reduced_rows.items }, .{});

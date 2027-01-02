@@ -8836,6 +8836,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             deviceRouteDecline("experts", "block-scaled-shape");
             return null;
         }
+        // The kernels read one fused gate/up matrix; three separate expert
+        // matrices (Qwen4's NVFP4 checkpoint layout) are CUDA's.
+        if (request.separate_gate_up) {
+            deviceRouteDecline("experts", "block-scaled-separate-gate-up");
+            return null;
+        }
         const gate_up: metal_runtime.RoutedBlockScaledFfn.Weights = .{
             .values = ptr(request.w1) orelse return null,
             .scales = ptr(request.gate_up_scales orelse return null) orelse return null,
@@ -9011,6 +9017,19 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (offset > tensor.deviceByteLen() or bytes > tensor.deviceByteLen() - offset) return error.InvalidTensorShape;
         const view = try tensor.retainedView(offset, bytes, &.{ @intCast(request.rows), @intCast(request.cols) });
         return try self.ctFromOwnedMetalTensor(view);
+    }
+
+    /// A zeroed BF16 `[rows, cols]` tensor (stored as `.i16`, as BF16
+    /// uploads are) by one device fill: no host buffer, no upload and no
+    /// integer-bounds scan. Shapes past the i32 extent decline.
+    fn zerosBf16Op(ctx: *anyopaque, rows: u32, cols: u32) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const dims = [_]i32{ std.math.cast(i32, rows) orelse return null, std.math.cast(i32, cols) orelse return null };
+        var device = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &dims);
+        errdefer self.retireTemporaryWorkspaceValue(&device);
+        try device.fillZero();
+        return try self.ctFromOwnedMetalTensor(device);
     }
 
     fn copyElementsOp(ctx: *anyopaque, request: *const ops.CopyElementsRequest) anyerror!bool {
@@ -22445,8 +22464,27 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.retireTemporaryWorkspaceValue(&residual);
         const rows: usize = if (shared.ndim() == 2) @intCast(shared.dim(0)) else 0;
         if (rows == 0 or rows > 32) return null;
+        var scale_tensor: ?MetalTensor = null;
+        defer if (scale_tensor) |*value| self.retireTemporaryWorkspaceValue(value);
+        const output_scale: metal_runtime.ParallelFfnOutputScale = if (request.output_scale) |scalar| blk: {
+            // A model weight: read where it lives (one F32 on the device, or
+            // its host value), as the norm-add-scale entry reads it.
+            const buf = toBuf(scalar);
+            if (buf.mutable_state or buf.lazy_multiply != null or buf.integer_storage or bufHasAnyQuantizedStorage(buf)) return null;
+            if (buf.metal_tensor == null and buf.lazy_entry == null and !hasHostView(buf) and buf.native_dense_bytes == null and buf.data.len == 1) {
+                if (!std.math.isFinite(buf.data[0])) return null;
+                break :blk .{ .host = buf.data[0] };
+            }
+            scale_tensor = self.ownedMetalTensorFromCt(scalar) catch return null;
+            const resolved = &scale_tensor.?;
+            if (resolved.elemCount() != 1 or resolved.dtype != .f32) return null;
+            if (resolved.isDevice()) break :blk .{ .device = resolved.* };
+            const host = resolved.toHostSlice() catch return null;
+            if (host.len != 1 or !std.math.isFinite(host[0])) return null;
+            break :blk .{ .host = host[0] };
+        } else .none;
 
-        const result = (try metal_runtime.decoderRuntimeApplyParallelFfnPostResidualWeightDevice(
+        const result = (try metal_runtime.decoderRuntimeApplyParallelFfnPostResidualScaledDevice(
             self.provider_impl,
             shared,
             shared_weight,
@@ -22456,6 +22494,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             residual,
             request.dim,
             request.eps,
+            output_scale,
         )) orelse return null;
         return self.takeTensor(result);
     }
@@ -34753,6 +34792,22 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(output);
     }
 
+    fn activationMultiplyBoundedOp(ctx: *anyopaque, request: *const ops.ActivationMultiplyBoundedRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const gate_tensor = denseDeviceF32(request.gate) orelse return null;
+        const up_tensor = denseDeviceF32(request.up) orelse return null;
+        const output = (try metal_runtime.decoderRuntimeApplyActivationMultiplyBounded(
+            self.provider_impl,
+            gate_tensor,
+            up_tensor,
+            request.activation,
+            request.gate_bounds,
+            request.up_bounds,
+            request.output_bounds,
+        )) orelse return null;
+        return self.takeTensor(output);
+    }
+
     /// `(activation(x G^T) * rhs) P^T` for one row whose two weights are
     /// Q4_0 (the plan's `gated-rhs-projection` rewrite): two launches
     /// through the weights' linear slots, the gate's activation and
@@ -42926,6 +42981,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.patchTransformerStage = patchTransformerStageOp;
         vt.visionAttention = visionAttentionOp;
         vt.elementView = elementViewOp;
+        vt.zerosBf16 = zerosBf16Op;
         vt.indexedRowRms = indexedRowRmsOp;
         vt.copyElements = copyElementsOp;
         vt.prewarmA4bMappedLayer0 = prewarmA4bMappedLayer0Op;
@@ -42941,6 +42997,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.rope = ropeOp;
         vt.mrope = mropeOp;
         vt.mrope_strided_prefix = true;
+        // Prompt appends of 256 rows: measured on an M4 Max (Inkling 2,
+        // 3,854 tokens, plan), 256-row appends took 10.1-10.3 s to the
+        // first token at a 21.4 GB peak footprint and 512-row ones 9.4-9.6 s
+        // at 25.3 GB; 1,024 rows pushed the 36 GB machine into swap. The
+        // device's matrix tiles are full by 256 rows, and the temporaries of
+        // wider appends share the memory the weights use.
+        vt.prompt_append_rows = 256;
         vt.visionRope = visionRopeOp;
         vt.embeddingHeadPrepare = embeddingHeadPrepareOp;
         vt.visionNormRope = visionNormRopeOp;
@@ -42967,6 +43030,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // Consume packed gate/up rows on device without separate slice buffers.
         vt.packedGeluMultiply = packedGeluMultiplyOp;
         vt.activationMultiply = activationMultiplyOp;
+        vt.activationMultiplyBounded = activationMultiplyBoundedOp;
         vt.debugTimingSnapshot = debugTimingSnapshotOp;
         vt.directFamilyTimingSnapshot = directFamilyTimingSnapshotOp;
         vt.resetDebugTimingStats = resetDebugTimingStatsOp;
@@ -44701,11 +44765,17 @@ fn expectWideDecodeAttentionMatchesNative(case: WideDecodeCase) !void {
         metal_cb.decoderRuntimeSetParallelRowKernels(wide);
         defer metal_cb.decoderRuntimeSetParallelRowKernels(false);
         const before = metal_runtime_mod.runtimeMemorySnapshot(runtime);
+        const kv_group_before = metal_runtime_mod.antfly_metal_decode_runtime_gqa_kv_group_calls(runtime);
         const metal_out = try metal_cb.gqaPagedAttention(metal_q, metal_k, metal_v, null, metal_attention, 1, case.num_heads, case.num_kv_heads, case.head_dim);
         defer metal_cb.free(metal_out);
         const metal_data = try metal_cb.toFloat32(metal_out, allocator);
         defer allocator.free(metal_data);
         const after = metal_runtime_mod.runtimeMemorySnapshot(runtime);
+        // A global HD512 layer with eight query heads a key head takes the
+        // key-group stage from 512 keys.
+        const ratio = case.num_heads / case.num_kv_heads;
+        const kv_group = case.split and case.head_dim == 512 and case.sliding_window == 0 and ratio == 8 and case.total_tokens >= 512;
+        try std.testing.expectEqual(@as(u64, @intFromBool(kv_group)), metal_runtime_mod.antfly_metal_decode_runtime_gqa_kv_group_calls(runtime) - kv_group_before);
         try std.testing.expectEqual(@as(u64, @intFromBool(wide and !case.split)), after.attention_decode_wide_calls - before.attention_decode_wide_calls);
         try std.testing.expectEqual(@as(u64, @intFromBool(case.split)), after.decode_gqa_split_calls - before.decode_gqa_split_calls);
         try std.testing.expectEqual(native_data.len, metal_data.len);
@@ -44713,51 +44783,6 @@ fn expectWideDecodeAttentionMatchesNative(case: WideDecodeCase) !void {
             try std.testing.expectApproxEqAbs(expected, actual, 2e-5);
         }
     }
-
-    // The four-group stage with a group a head, then with a group reading
-    // each row once for two and for four of a key head's query heads: the
-    // same partials, so the same bits, wherever the history and the head
-    // ratio admit the stage.
-    if (!case.split) return;
-    var group_a_head: ?[]f32 = null;
-    defer if (group_a_head) |data| allocator.free(data);
-    const configured = metal_runtime_mod.antfly_metal_decode_runtime_set_gqa_shared_rows_heads(runtime, 0);
-    defer _ = metal_runtime_mod.antfly_metal_decode_runtime_set_gqa_shared_rows_heads(runtime, configured);
-    // Two heads a group is what a runtime starts with unless the environment
-    // names another count.
-    if (std.c.getenv("ANTFLY_INFERENCE_METAL_GQA_SHARED_ROWS") == null) try std.testing.expectEqual(@as(u32, 2), configured);
-    for ([_]u32{ 0, 2, 4 }) |shared_heads| {
-        _ = metal_runtime_mod.antfly_metal_decode_runtime_set_gqa_shared_rows_heads(runtime, shared_heads);
-        const before = metal_runtime_mod.antfly_metal_decode_runtime_gqa_shared_rows_calls(runtime);
-        const metal_out = try metal_cb.gqaPagedAttention(metal_q, metal_k, metal_v, null, metal_attention, 1, case.num_heads, case.num_kv_heads, case.head_dim);
-        defer metal_cb.free(metal_out);
-        const metal_data = try metal_cb.toFloat32(metal_out, allocator);
-        errdefer allocator.free(metal_data);
-        const taken = metal_runtime_mod.antfly_metal_decode_runtime_gqa_shared_rows_calls(runtime) - before;
-        const admitted = shared_heads != 0 and case.head_dim == 512 and case.sliding_window == 0 and case.total_tokens >= 8192 and
-            (case.num_heads / case.num_kv_heads) % shared_heads == 0;
-        try std.testing.expectEqual(@as(u64, @intFromBool(admitted)), taken);
-        if (group_a_head) |expected| {
-            defer allocator.free(metal_data);
-            try std.testing.expectEqualSlices(u32, @ptrCast(expected), @ptrCast(metal_data));
-        } else group_a_head = metal_data;
-    }
-}
-
-test "metal_compute: split decode attention reading a key head's rows once for its query heads keeps the wide stage's bits" {
-    if (!build_options.enable_metal) return error.SkipZigTest;
-    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
-
-    // Eight query heads over one key head and over two (four heads a key
-    // head), a history that ends on a part block, pages out of order, and a
-    // history under the stage's bound.
-    const cases = [_]WideDecodeCase{
-        .{ .num_heads = 8, .num_kv_heads = 1, .head_dim = 512, .total_tokens = 9001, .split = true, .split_pages = true },
-        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 8192, .split = true },
-        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 12_345, .split = true, .split_pages = true },
-        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 8191, .split = true },
-    };
-    for (cases) |case| try expectWideDecodeAttentionMatchesNative(case);
 }
 
 test "metal_compute: wide decode attention matches native over F16 paged KV" {
@@ -44783,36 +44808,27 @@ test "metal_compute: wide decode attention matches native over F16 paged KV" {
     for (cases) |case| try expectWideDecodeAttentionMatchesNative(case);
 }
 
-test "metal_compute: split decode attention with a SIMD group a head matches native over F16 paged KV" {
+test "metal_compute: split decode attention matches native over F16 paged KV" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
 
-    // Eight query heads over one and two key heads, at both head widths the
-    // stage is built for: a part block of keys, several splits, more blocks
-    // than splits so a split walks two, and a window that drops the oldest
-    // keys.
+    // Eight query heads over one and two key heads. The global HD512 layers
+    // take the key-group stage (eight heads a key head, from 512 keys), the
+    // shared-row stage (four heads a key head, from 2,048 keys) or a SIMD
+    // group a head (shorter histories): a part block of keys, several splits, more
+    // blocks than splits so a split walks two, pages out of order, a history
+    // that ends on a part block past 8,192 keys. The SWA HD256 layers keep a
+    // SIMD group a head, with a window that drops the oldest keys.
     const cases = [_]WideDecodeCase{
         .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 1050, .split = true },
         .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 1300, .split = true, .split_pages = true },
         .{ .num_heads = 8, .num_kv_heads = 1, .head_dim = 512, .total_tokens = 200, .split = true },
+        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 8191, .split = true },
+        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 2100, .split = true, .split_pages = true },
+        .{ .num_heads = 8, .num_kv_heads = 1, .head_dim = 512, .total_tokens = 9001, .split = true, .split_pages = true },
+        .{ .num_heads = 8, .num_kv_heads = 1, .head_dim = 512, .total_tokens = 600, .split = true },
         .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 256, .total_tokens = 1050, .sliding_window = 512, .split = true },
         .{ .num_heads = 8, .num_kv_heads = 1, .head_dim = 256, .total_tokens = 300, .sliding_window = 512, .split = true, .split_pages = true },
-    };
-    for (cases) |case| try expectWideDecodeAttentionMatchesNative(case);
-}
-
-test "metal_compute: split decode attention with four SIMD groups a head and split matches native over a long F16 history" {
-    if (!build_options.enable_metal) return error.SkipZigTest;
-    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
-
-    // From 8,192 keys a global layer's stage runs four SIMD groups a query
-    // head and split. One history ends on a part block so the last groups
-    // walk unequal counts, one has pages out of order, and one sits just
-    // under the bound and stays on the one-group stage.
-    const cases = [_]WideDecodeCase{
-        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 8192, .split = true },
-        .{ .num_heads = 8, .num_kv_heads = 1, .head_dim = 512, .total_tokens = 9001, .split = true, .split_pages = true },
-        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 8191, .split = true },
     };
     for (cases) |case| try expectWideDecodeAttentionMatchesNative(case);
 }
@@ -66296,4 +66312,32 @@ test "metal_compute: fused Q/K/V head norms match the split head norms and the n
     defer allocator.free(want_framed);
     try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want_framed)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got_device)));
     try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got_unframed)));
+}
+
+test "metal_compute: zerosBf16 fills zeros on the device over a reused dirty buffer and its views read zeros" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var store = testMetalWeightStoreInit(a);
+    defer {
+        deinitSharedNativeProvider(&store);
+        store.lazy_weights.deinit(a);
+    }
+    var compute = try MetalCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    // Dirty a buffer of the same size first, so a reused allocation would show through.
+    const ones: [8 * 64]u16 = @splat(0x3f80);
+    const dirty = (try cb.fromConstantBytes(std.mem.sliceAsBytes(&ones), .i16, &.{ 8, 64 })) orelse return error.SkipZigTest;
+    cb.free(dirty);
+    const root = (try cb.zerosBf16(8, 64)) orelse return error.TestUnexpectedResult;
+    defer cb.free(root);
+    var got: [8 * 64]u16 = undefined;
+    try MetalCompute.toBuf(root).metal_tensor.?.downloadBytesInto(std.mem.sliceAsBytes(&got));
+    try std.testing.expectEqualSlices(u16, &@as([8 * 64]u16, @splat(0)), &got);
+    const row = (try cb.elementView(&.{ .tensor = root, .first = 192, .rows = 1, .cols = 64 })).?;
+    defer cb.free(row);
+    var row_got: [64]u16 = undefined;
+    try MetalCompute.toBuf(row).metal_tensor.?.downloadBytesInto(std.mem.sliceAsBytes(&row_got));
+    try std.testing.expectEqualSlices(u16, &@as([64]u16, @splat(0)), &row_got);
 }

@@ -155,7 +155,7 @@ fn predecessorRow(a: A, reader: anytype, previous: cohort.Cohort, floor: policy.
     // Copy the exact signed bytes before asking the reader for another row.
     const value = try a.dupe(u8, raw);
     errdefer a.free(value);
-    const public = (try hybrid.retainedRootVerifier(a, reader, group, member.identity, true)) orelse return error.InvalidCheckpointVerifier;
+    const public = try hybrid.retainedRootVerifier(a, reader, group, member.identity);
     try member.verifyPq(scope, public);
     try ack.verifyEnrollment(public);
     try entry.verifyHybridRotationProofs(a, public);
@@ -182,7 +182,7 @@ fn nextRow(a: A, reader: anytype, current: successor.Current, digest: [32]u8, in
     if (!std.meta.eql(placement.identity, member.identity) or !std.meta.eql(placement.group, scope.range) or
         placement.replica_id != index + 1 or placement.reporter_incarnation != current.voters[index].reporter or placement.root_generation == 0)
         return error.StoreRootEnrollmentChanged;
-    const public = (try hybrid.retainedRootVerifier(a, reader, scope.range.metadata_group_id, member.identity, true)) orelse return error.InvalidCheckpointVerifier;
+    const public = try hybrid.retainedRootVerifier(a, reader, scope.range.metadata_group_id, member.identity);
     if (!std.mem.eql(u8, public, &current.keys[index])) return error.InvalidCheckpointVerifier;
     try installation.offer.verify(a, .{
         .scope = scope,

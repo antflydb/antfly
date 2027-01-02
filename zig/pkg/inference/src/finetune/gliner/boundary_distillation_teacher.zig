@@ -15,7 +15,8 @@
 
 //! A frozen GLiNER2.5 checkpoint as a feature-distillation teacher: the
 //! student's items are prepared with the teacher's own tokenizer and encoded
-//! with the serving DeBERTa kernels on the CPU (GEMMs on the job's `Io` thread
+//! on the CPU by the planned boundary encoder that serves native requests
+//! (`boundary_engine_device.encodeRouted`; GEMMs on the job's `Io` thread
 //! pool when one is given), and the routed final states are handed to the
 //! trainer. Word splitting and schema markers do not depend
 //! on the tokenizer, so the teacher's routes align row for row with the
@@ -24,6 +25,8 @@ const std = @import("std");
 const native = @import("../../ops/native_compute.zig");
 const processor = @import("../../pipelines/gliner_boundary_processor.zig");
 const engine = @import("../../architectures/gliner/boundary_engine.zig");
+const device_engine = @import("../../architectures/gliner/boundary_engine_device.zig");
+const plan_mod = @import("../../plan/root.zig");
 const source_mod = @import("boundary_training_source.zig");
 const trainer_mod = @import("boundary_native_trainer.zig");
 const Control = @import("../../execution_control.zig").InferenceExecutionControl;
@@ -32,6 +35,8 @@ const Allocator = std.mem.Allocator;
 pub const SourceTeacher = struct {
     source: *source_mod.Source,
     compute: native.NativeCompute,
+    /// The encoder's plans, one per microbatch shape.
+    plans: plan_mod.Cache,
     options: processor.Options,
     limits: engine.Limits,
     identity: [32]u8,
@@ -43,7 +48,7 @@ pub const SourceTeacher = struct {
     pub fn init(self: *SourceTeacher, a: Allocator, source: *source_mod.Source, options: processor.Options, limits: engine.Limits, io: ?std.Io) !void {
         if (source.config.encoder.family != .deberta or source.config.neck != .none) return error.UnsupportedBoundaryDistillationTeacher;
         const compute = if (io) |value| native.NativeCompute.initWithIo(a, &source.store, null, value) else native.NativeCompute.init(a, &source.store, null);
-        self.* = .{ .source = source, .compute = compute, .options = options, .limits = limits, .identity = undefined };
+        self.* = .{ .source = source, .compute = compute, .plans = .init(a, .{}), .options = options, .limits = limits, .identity = undefined };
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("antfly.antenna.distillation-teacher.v1\x00");
         hash.update(std.mem.asBytes(&source.identity.weight));
@@ -53,6 +58,8 @@ pub const SourceTeacher = struct {
     }
 
     pub fn deinit(self: *SourceTeacher) void {
+        // Before the backend: idle plans hold its tensors.
+        self.plans.deinit();
         self.compute.deinit();
         self.* = undefined;
     }
@@ -63,7 +70,7 @@ pub const SourceTeacher = struct {
 
     const Owned = struct {
         allocator: Allocator,
-        result: engine.Result,
+        result: device_engine.RoutedStates,
 
         fn release(raw: ?*anyopaque) void {
             const self: *Owned = @ptrCast(@alignCast(raw.?));
@@ -82,9 +89,20 @@ pub const SourceTeacher = struct {
         const cb = self.compute.computeBackend();
         const owned = try a.create(Owned);
         errdefer a.destroy(owned);
-        owned.* = .{ .allocator = a, .result = try engine.encodeNative(&cb, a, &self.source.config, &prepared, .{ .limits = self.limits, .control = control }) };
+        owned.* = .{
+            .allocator = a,
+            .result = try device_engine.encodeRouted(&cb, a, &self.source.config, &prepared, .{
+                .backend = .native,
+                .admission = self.limits,
+                // The trainer bounds its microbatches; the serving device ceiling
+                // does not apply to host memory here.
+                .max_device_bytes = std.math.maxInt(usize) / 2,
+                .max_result_download_bytes = std.math.maxInt(usize) / 2,
+                .control = control,
+            }, &self.plans),
+        };
         const result = &owned.result;
-        return .{ .text = result.text_states, .queries = result.query_states, .classifications = result.classification_states, .parents = result.parent_states, .context = owned, .release = Owned.release };
+        return .{ .text = result.text, .queries = result.queries, .classifications = result.classifications, .parents = result.parents, .context = owned, .release = Owned.release };
     }
 };
 

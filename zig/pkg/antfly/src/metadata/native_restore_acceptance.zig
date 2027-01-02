@@ -163,21 +163,12 @@ pub const Acceptance = struct {
     /// Rejoin admitted evidence with its immutable enrollment. The current
     /// store report may refer to a successor root or another reporter.
     pub fn verifyRetainedPq(self: *const Acceptance, a: std.mem.Allocator, reader: anytype, group: u64) !void {
-        if (self.metadata_group_id != group) return error.InvalidRestoreStaging;
+        if (self.metadata_group_id != group or self.native_restore_mldsa87 == null) return error.InvalidRestoreStaging;
         const claim = self.proof.identity;
-        const historical = self.native_restore_mldsa87 == null;
-        if (historical) try self.verify();
         const confirmed = proofs.lookupEnrollment(a, reader, group, claim) catch |err| switch (err) {
-            // A released receipt may predate enrollment. If its original
-            // root is recorded, that pin is authoritative even after rotation.
-            error.NotFound => {
-                if (historical and claim.pq_key_id == null) return;
-                return err;
-            },
             error.StoreRootEnrollmentChanged => return error.InvalidRestoreStaging,
             else => return err,
         };
-        if (historical) return;
         const key_id = confirmed.pq_key_id orelse return error.InvalidRestoreStaging;
         var buf: [256]u8 = undefined;
         const required = try reader.get(try enrollment.nativeRestorePqRequiredKey(&buf, group, claim.store_id, claim.root_incarnation));
@@ -189,11 +180,10 @@ pub const Acceptance = struct {
         try self.verifyPq(public);
     }
 
-    /// Old receipts keep their logical completion ID. The extended form binds
-    /// both signatures so a stored hybrid receipt cannot lose its extension
-    /// while keeping its existing completion ID.
+    /// A native SQL completion always binds both signatures. Ordinary
+    /// digest-only restore receipts never construct an Acceptance.
     pub fn completionDigest(self: *const Acceptance) !Digest {
-        const pq = &(self.native_restore_mldsa87 orelse return self.digest());
+        const pq = &(self.native_restore_mldsa87 orelse return error.InvalidRestoreStaging);
         const classical = try self.proof.commitment(try self.digest());
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly/native-restore-acceptance/hybrid-completion/v1\x00");
@@ -320,21 +310,12 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     try schema_receipt.requireLogical(17, schema_receipt.plan_digest, schema_install.scope, schema_install, descriptor, schema_receipt.installed.position.namespace);
     try std.testing.expectError(error.InvalidRestoreStaging, schema_receipt.requireLogical(17, schema_receipt.plan_digest, install.scope, install, descriptor, schema_receipt.installed.position.namespace));
     try std.testing.expectError(error.InvalidRestoreStaging, receipt.requireLogical(17, receipt.plan_digest, schema_install.scope, schema_install, descriptor, receipt.installed.position.namespace));
-    const bytes = try std.json.Stringify.valueAlloc(a, receipt, .{});
-    defer a.free(bytes);
-    var dynamic = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
-    defer dynamic.deinit();
-    const through_value = try std.json.Stringify.valueAlloc(a, dynamic.value, .{});
-    defer a.free(through_value);
-    var decoded = try std.json.parseFromSlice(Acceptance, a, through_value, .{});
-    defer decoded.deinit();
-    try decoded.value.verify();
-    try std.testing.expectEqualDeep(receipt, decoded.value);
     const owner: @import("restore_staging.zig").OwnerReceipt = .{ .group_id = receipt.group_id, .range_id = receipt.range_id, .plan_digest = receipt.plan_digest, .completion_digest = try receipt.digest(), .native_empty_acceptance = receipt };
-    const durable = try owner.encodeDurable(a);
-    defer a.free(durable);
-    try std.testing.expectEqualDeep(owner, try @import("restore_staging.zig").OwnerReceipt.decodeNative(a, durable));
-    try std.testing.expect(std.mem.indexOf(u8, durable, "native_restore_mldsa87") == null);
+    try std.testing.expectError(error.InvalidRestoreStaging, receipt.completionDigest());
+    try std.testing.expectError(error.InvalidRestoreStaging, owner.encodeDurable(a));
+    const incomplete = try std.json.Stringify.valueAlloc(a, owner, .{});
+    defer a.free(incomplete);
+    try std.testing.expectError(error.InvalidRestoreStaging, @import("restore_staging.zig").OwnerReceipt.decodeNative(a, incomplete));
 
     const pq_seed: [32]u8 = @splat(12);
     const pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
@@ -347,6 +328,16 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     try std.testing.expectError(error.InvalidGenerationPublication, hybrid.countersign(&pq_root, @splat(4)));
     try hybrid.countersign(&pq_root, key_id);
     try hybrid.verifyPq(&pq_public);
+    const bytes = try std.json.Stringify.valueAlloc(a, hybrid, .{});
+    defer a.free(bytes);
+    var dynamic = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer dynamic.deinit();
+    const through_value = try std.json.Stringify.valueAlloc(a, dynamic.value, .{});
+    defer a.free(through_value);
+    var decoded = try std.json.parseFromSlice(Acceptance, a, through_value, .{});
+    defer decoded.deinit();
+    try decoded.value.verifyPq(&pq_public);
+    try std.testing.expectEqualDeep(hybrid, decoded.value);
     try std.testing.expectEqual(try receipt.digest(), try hybrid.digest());
     const wrong_pair = try signing.MLDSA87.KeyPair.generateDeterministic(@splat(13));
     try std.testing.expectError(error.InvalidGenerationPublication, hybrid.verifyPq(&wrong_pair.public_key.toBytes()));
@@ -359,17 +350,14 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     var hybrid_owner = owner;
     hybrid_owner.native_empty_acceptance = hybrid;
     hybrid_owner.completion_digest = try hybrid.completionDigest();
-    // A valid historical receipt can still replay, but cannot initiate
-    // a new submission while a metadata group is awaiting activation.
+    // Missing countersignatures fail the same way on replay and submission.
     {
         const stages = @import("restore_staging.zig");
         var command: stages.Command = .{ .id = @splat(1), .expected_revision = 1, .action = .target_admissions_activated, .receipt = owner };
-        const legacy_bytes = try std.json.Stringify.valueAlloc(a, command, .{});
-        defer a.free(legacy_bytes);
-        var replay = try stages.parseCommand(a, legacy_bytes);
-        defer replay.deinit();
-        try std.testing.expectEqualDeep(owner, replay.value.receipt.?);
-        try std.testing.expectError(error.InvalidRestoreStaging, stages.parseSubmission(a, legacy_bytes));
+        const stripped = try std.json.Stringify.valueAlloc(a, command, .{});
+        defer a.free(stripped);
+        try std.testing.expectError(error.InvalidRestoreStaging, stages.parseCommand(a, stripped));
+        try std.testing.expectError(error.InvalidRestoreStaging, stages.parseSubmission(a, stripped));
 
         command.receipt = hybrid_owner;
         const fresh_bytes = try std.json.Stringify.valueAlloc(a, command, .{});
@@ -380,7 +368,7 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     }
     const hybrid_durable = try hybrid_owner.encodeDurable(a);
     defer a.free(hybrid_durable);
-    try std.testing.expect(hybrid_durable.len - durable.len < 6300);
+    try std.testing.expect(hybrid_durable.len - incomplete.len < 6300);
     const record = try @import("restore_staging.zig").ReceiptRecord.decode(hybrid_durable);
     const recovered = try @import("restore_staging.zig").OwnerReceipt.decodeNative(a, record.payload);
     try std.testing.expectEqualDeep(hybrid_owner, recovered);
@@ -430,8 +418,7 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     try retained.verifyRetainedPq(a, &borrowed, group);
     try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, rows, group + 1));
     try std.testing.expectError(error.NotFound, retained.verifyRetainedPq(a, Reader{ .rows = rows.rows[3..] }, group));
-    // Later enrollment must not retroactively require a countersignature.
-    try receipt.verifyRetainedPq(a, rows, group);
+    try std.testing.expectError(error.InvalidRestoreStaging, receipt.verifyRetainedPq(a, rows, group));
     // Keep the original enrollment and public key intact. A hybrid receipt
     // also needs its own activation record, even after root replacement.
     var replacement = rows.rows[0..3].*;
@@ -450,7 +437,7 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     // enrollment to a hybrid enrollment during checkpoint recovery.
     replacement[0].value = classical_bytes;
     try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
-    try receipt.verifyRetainedPq(a, Reader{ .rows = &replacement }, group);
+    try std.testing.expectError(error.InvalidRestoreStaging, receipt.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
     replacement[0].value = successor_bytes;
     try std.testing.expectError(error.InvalidRestoreStaging, receipt.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
     try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
@@ -458,11 +445,11 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     replacement[2].value = &successor_public;
     try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
     const pre_enrollment: Reader = .{ .rows = &.{} };
-    try receipt.verifyRetainedPq(a, pre_enrollment, group);
+    try std.testing.expectError(error.InvalidRestoreStaging, receipt.verifyRetainedPq(a, pre_enrollment, group));
     try std.testing.expectError(error.InvalidRestoreStaging, receipt.verifyRetainedPq(a, pre_enrollment, group + 1));
-    var damaged_receipt = receipt;
+    var damaged_receipt = hybrid;
     damaged_receipt.proof.signature[0] ^= 1;
-    try std.testing.expectError(error.InvalidGenerationPublication, damaged_receipt.verifyRetainedPq(a, pre_enrollment, group));
+    try std.testing.expectError(error.InvalidGenerationPublication, damaged_receipt.verifyRetainedPq(a, rows, group));
 
     hybrid_owner.native_empty_acceptance.?.native_restore_mldsa87 = null;
     try std.testing.expectError(error.InvalidRestoreStaging, hybrid_owner.validateNative());

@@ -655,6 +655,7 @@ pub const Store = struct {
     protection: ?protected.Protection = null,
     wal_protection: ?lsm_backend.WalProtection = null,
     read_only: bool = false,
+    backup_seal_allowed: bool = false,
     alloc: Allocator,
     storage: lsm_backend.Storage,
     root_dir: []u8,
@@ -715,6 +716,15 @@ pub const Store = struct {
 
     pub fn openScoped(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, read_only: bool, scope: ?DirectoryScope) !Store {
         return openInternal(alloc, storage, root_dir, null, if (read_only) .read_only else .writer, scope);
+    }
+
+    /// A cold capture authenticates and fences the existing prefix without
+    /// creating files, repairing tails or advancing CURRENT. The mounted
+    /// owner may delegate only rotation while holding its writer lane.
+    pub fn openScopedForBackup(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, scope: ?DirectoryScope, allow_seal: bool) !Store {
+        var store = try openInternal(alloc, storage, root_dir, null, .authoritative_read_only, scope);
+        store.backup_seal_allowed = allow_seal;
+        return store;
     }
 
     pub fn openScopedWithSegments(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, read_only: bool, authoritative: bool, scope: ?DirectoryScope) !OpenedWithSegment {
@@ -979,12 +989,19 @@ pub const Store = struct {
         return self.captureWalBoundary(.idle);
     }
 
-    pub const WalBoundary = enum { idle, drained };
+    pub const WalBoundary = enum { idle, hidden_restore, drained };
 
-    /// Only a drained writer can omit the second observation. It must still
-    /// authenticate and fence the exact active extent before publication.
+    /// A private restore or drained writer can omit the idle interval.
+    /// Both must authenticate and fence the exact active writer extent.
     pub fn captureWalBoundary(self: *Store, boundary: WalBoundary) !?frames.IdleWal {
-        const tip = self.idleWalTip() orelse return null;
+        if (boundary == .hidden_restore and self.poisoned) return error.PostingStoreRequiresReopen;
+        const tip = self.idleWalTip() orelse {
+            if (boundary == .hidden_restore and self.wal_protection != null) {
+                const floor = if (self.checkpoint) |base| base.wal_committed_bytes else 0;
+                if (self.wal_committed_bytes > floor) return error.InvalidPostingWalBoundary;
+            }
+            return null;
+        };
         if (tip.committed > max_wal_bytes) return error.PostingWalTooLarge;
         if (boundary == .idle and self.idle_observed_bytes != tip.committed) {
             self.idle_observed_bytes = tip.committed;
@@ -1033,10 +1050,19 @@ pub const Store = struct {
         current_ns: u64 = 0,
     };
 
+    pub fn sealWalForBackup(self: *Store) !bool {
+        if (self.read_only and !self.backup_seal_allowed) return false;
+        return self.sealCommittedWal(null);
+    }
+
     pub fn sealWalForCheckpointMeasured(self: *Store, timings: ?*SealTimings) !bool {
-        const clock = @import("antfly_platform").time;
         if (timings) |t| t.* = .{};
         if (self.read_only) return error.ReadOnly;
+        return self.sealCommittedWal(timings);
+    }
+
+    fn sealCommittedWal(self: *Store, timings: ?*SealTimings) !bool {
+        const clock = @import("antfly_platform").time;
         if (self.poisoned) return error.PostingStoreRequiresReopen;
         var checkpoint = self.checkpoint orelse return error.MissingPostingCheckpoint;
         const sealed_bytes = checkpoint.sealedWalBytes();
@@ -3447,7 +3473,35 @@ test "enrolled HBC posting WAL authenticates sealed extents, active snapshot cut
         try std.testing.expect(recovered.latest(9, .base) == null);
     }
     try std.testing.expectError(error.AuthenticationFailed, Store.openScoped(a, storage, cut_root, true, wrong));
+    {
+        var readonly = try Store.openScopedForBackup(a, storage, cut_root, scope, false);
+        defer readonly.deinit();
+        try std.testing.expect(!try readonly.sealWalForBackup());
+    }
+    {
+        var capture = try Store.openScopedForBackup(a, storage, cut_root, scope, true);
+        defer capture.deinit();
+        const observed = try cut.readFileAlloc(io, current_name, a, .limited(max_control_bytes + frames.manifest_overhead + 1));
+        defer a.free(observed);
+        try std.testing.expectEqualSlices(u8, current, observed);
+        try std.testing.expectError(error.ReadOnly, capture.sealWalForCheckpoint());
+        try std.testing.expectError(error.ReadOnly, capture.markAuthoritative());
+        try std.testing.expect(try capture.sealWalForBackup());
+        try std.testing.expect(!try capture.sealWalForBackup());
+        var reopened = try Store.openScopedWithSegments(a, storage, cut_root, true, true, scope);
+        defer reopened.deinit();
+        try std.testing.expectEqual(@as(u8, 2), reopened.store.checkpoint.?.sealed_wal_count);
+        try std.testing.expectEqualStrings(marker, reopened.wal.?.replay.latest(8, .base).?.payload);
+        try std.testing.expect(reopened.wal.?.replay.latest(9, .base) == null);
+        // Return this independent copy to its original cut for the missing-CURRENT checks.
+        const rotated_path = try capture.walPathAlloc(capture.wal_generation);
+        defer a.free(rotated_path);
+        try cut.deleteFile(io, std.fs.path.basename(rotated_path));
+        try cut.writeFile(io, .{ .sub_path = current_name, .data = current });
+    }
     try storage.appendFileAbsolute(a, active_path, "AFP", false);
+    try std.testing.expectError(error.PostingWalUncommittedTail, Store.openScopedForBackup(a, storage, root, scope, true));
+    try std.testing.expectEqual(@as(u64, active.len + 3), try storage.fileSize(active_path));
     try std.testing.expectError(error.PostingWalUncommittedTail, Store.openScoped(a, storage, root, true, scope));
     {
         var repaired = try Store.openScoped(a, storage, root, false, scope);

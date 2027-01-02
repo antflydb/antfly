@@ -16,6 +16,7 @@
 //! Typed named-task execution below HTTP. Reuse the same factories, quotas,
 //! secret sources and inference boundary as SQL and enrichment.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const data_uri = @import("antfly_scraping").data_uri;
 const gateway = @import("inference_gateway.zig");
@@ -647,7 +648,7 @@ pub fn planReading(a: std.mem.Allocator, view: gateway.View, target: gateway.Tar
                 const id = try target.idAlloc(a);
                 const forwarded = try audioReadingRequest(a, cfg, if (hosted) id else cfg.model orelse return error.ModelRequired, request);
                 if (hosted) {
-                    const options = try std.json.parseFromValueLeaky(@import("inference_api").AudioReadOptions, a, forwarded.object.get("audio_options").?, .{});
+                    const options = try record_reader.parseFromValueLeaky(@import("inference_api").AudioReadOptions, a, forwarded.object.get("audio_options").?, .{});
                     try transcribing.validateReadOptions(cfg, options);
                     inline for (.{ "prompt", "max_tokens" }) |field| {
                         if (forwarded.object.get(field)) |value| if (value != .null) return error.UnsupportedAudioReadCapability;

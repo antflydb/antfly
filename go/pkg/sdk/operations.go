@@ -540,34 +540,63 @@ func linearMergeRequestSize(records LinearMergeRecords, lastMergedID string, dry
 	return int64(body.Len()), nil
 }
 
-// WaitForTable polls the table status until at least one shard is ready
-// to accept writes. This is typically called after CreateTable to wait
-// for Raft leader election to complete.
+// WaitForTable waits for a visible shard and any required statement timeline.
+// Older tables and Lite omit statement_ready and use the legacy election delay.
 func (c *AntflyClient) WaitForTable(ctx context.Context, tableName string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return c.waitForTable(ctx, tableName, "", true)
+}
+
+func (c *AntflyClient) waitForTable(ctx context.Context, name, id string, requireShards bool) error {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-
-	pollCount := 0
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			pollCount++
-			if time.Now().After(deadline) {
-				return fmt.Errorf("timeout waiting for table %q shards to be ready", tableName)
+	marked := false
+	for poll := 1; ; poll++ {
+		if requireShards || poll > 1 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-ticker.C:
 			}
+		}
+		status, err := c.GetTable(ctx, name)
+		if done := ctx.Err(); done != nil {
+			return done
+		}
+		if err != nil {
+			var api *APIError
+			if errors.As(err, &api) {
+				switch api.StatusCode {
+				case 404, 408, 425, 429, 500, 502, 503, 504:
+					continue
+				default:
+					return err
+				}
+			}
+			// Preserve retries for temporary transport and admission failures.
+			continue
+		}
 
-			status, err := c.GetTable(ctx, tableName)
-			if err != nil {
+		// A pending owner cannot be replaced by an unmarked table or
+		// by a later CREATE that happens to use the same name.
+		if status.Name != name || (id != "" && status.TableId != id) {
+			return fmt.Errorf("table %q changed identity while waiting for readiness", name)
+		}
+		id = status.TableId
+		if status.StatementReady != nil {
+			if id == "" {
+				return fmt.Errorf("missing physical identity for marked table %q", name)
+			}
+			marked = true
+			if !*status.StatementReady {
 				continue
 			}
-
-			// Wait for shards to appear and leader election to propagate
-			if len(status.Shards) > 0 && pollCount >= 6 {
-				return nil
-			}
+		} else if marked {
+			return fmt.Errorf("table %q lost its statement readiness marker", name)
+		}
+		if !requireShards || (len(status.Shards) > 0 && (marked || poll >= 6)) {
+			return nil
 		}
 	}
 }
@@ -614,12 +643,16 @@ func (c *AntflyClient) LookupKey(ctx context.Context, tableName, key string) (ma
 // - Exclusions: "-_chunks.*._embedding"
 // - Special fields: "_embeddings,_summaries,_chunks"
 func (c *AntflyClient) LookupKeyWithFields(ctx context.Context, tableName, key, fields string) (map[string]any, error) {
-	return c.LookupKeyWithOptions(ctx, tableName, key, LookupKeyParams{Fields: fields})
+	if fields == "" {
+		return c.LookupKeyWithOptions(ctx, tableName, key, LookupKeyParams{})
+	}
+	return c.LookupKeyWithOptions(ctx, tableName, key, *oapi.DefaultLookupKeyParams(fields))
 }
 
 // LookupKeyWithOptions requests a projected document. Decrypt must be true
 // to read protected fields on a managed table. An empty Fields string means
-// every field authorized for this read.
+// every field authorized for this read. FilterQuery takes raw JSON for an
+// exact public-field filter on a managed document. Leave it nil to omit it.
 func (c *AntflyClient) LookupKeyWithOptions(ctx context.Context, tableName, key string, opts LookupKeyParams) (map[string]any, error) {
 	doc, _, err := c.LookupKeyWithVersionAndOptions(ctx, tableName, key, opts)
 	return doc, err
@@ -1723,16 +1756,44 @@ func (c *AntflyClient) LookupKeyWithVersionAndOptions(ctx context.Context, table
 	if opts != (LookupKeyParams{}) {
 		params = &opts
 	}
-	// The generated client serializes optional zero-value strings. Omit
-	// them so the server can distinguish no projection from fields=.
-	resp, err := c.client.LookupKey(ctx, tableName, key, params, func(_ context.Context, req *http.Request) error {
-		if params == nil {
-			return nil
-		}
+	return readLookupResponse(c.client.LookupKey(ctx, tableName, key, params, lookupQueryEditor(opts.Fields, opts.FilterQuery)))
+}
+
+// LookupNamespaceTableDocument applies the same lookup options in an explicit
+// database and namespace, including the optional raw JSON FilterQuery.
+func (c *AntflyClient) LookupNamespaceTableDocument(ctx context.Context, database, namespace, table, key string, opts LookupNamespaceTableDocumentParams) (map[string]any, error) {
+	doc, _, err := c.LookupNamespaceTableDocumentWithVersion(ctx, database, namespace, table, key, opts)
+	return doc, err
+}
+
+// LookupNamespaceTableDocumentWithVersion returns the document and its version
+// from one scoped read.
+func (c *AntflyClient) LookupNamespaceTableDocumentWithVersion(ctx context.Context, database, namespace, table, key string, opts LookupNamespaceTableDocumentParams) (map[string]any, uint64, error) {
+	if database == "" || namespace == "" {
+		return nil, 0, errors.New("document lookup requires both database and namespace")
+	}
+	var params *oapi.LookupNamespaceTableDocumentParams
+	if opts != (LookupNamespaceTableDocumentParams{}) {
+		params = &opts
+	}
+	return readLookupResponse(c.client.LookupNamespaceTableDocument(ctx, database, namespace, table, key, params, lookupQueryEditor(opts.Fields, opts.FilterQuery)))
+}
+
+func lookupQueryEditor(fields string, filter *string) oapi.RequestEditorFn {
+	return func(_ context.Context, req *http.Request) error {
 		q := req.URL.Query()
-		if opts.Fields != "" && (len(q["fields"]) != 1 || q.Get("fields") != opts.Fields) {
+		if fields != "" && (len(q["fields"]) != 1 || q.Get("fields") != fields) {
 			return errors.New("lookup field projection changed during request encoding")
 		}
+		// Never turn a present but invalid filter into an unfiltered read.
+		if filter == nil && q.Has("filter_query") {
+			return errors.New("unexpected lookup filter during request encoding")
+		}
+		if filter != nil && (*filter == "" || len(q["filter_query"]) != 1 || q.Get("filter_query") != *filter) {
+			return errors.New("lookup filter changed during request encoding")
+		}
+		// The generated client serializes optional zero-value strings.
+		// Explicitly empty fields are invalid on managed reads.
 		changed := false
 		for _, name := range []string{"fields", "artifact_view", "consistency"} {
 			if len(q[name]) == 1 && q.Get(name) == "" {
@@ -1744,7 +1805,10 @@ func (c *AntflyClient) LookupKeyWithVersionAndOptions(ctx context.Context, table
 			req.URL.RawQuery = q.Encode()
 		}
 		return nil
-	})
+	}
+}
+
+func readLookupResponse(resp *http.Response, err error) (map[string]any, uint64, error) {
 	if err != nil {
 		return nil, 0, fmt.Errorf("looking up key: %w", err)
 	}

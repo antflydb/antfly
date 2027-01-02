@@ -90,6 +90,14 @@ pub fn applyCallback(ctx: *anyopaque, record: record_mod.RecordView) !void {
 /// Preserve envelope provenance precedence after version-specific validation.
 /// DB receives one receipt rather than interpreting the wire's optional fields.
 pub fn normalizeBatch(payload: effects.BatchMutationPayload) !@import("replicated_mutation.zig").Batch {
+    if (payload.client_receipt) |receipt| {
+        try effects.validateClientReceiptPayload(&payload);
+        return .{
+            .request = payload.request,
+            .client_receipt = receipt,
+            .receipt = if (payload.ordinary_raft_entry) |entry| .{ .ordered = entry } else .none,
+        };
+    }
     if (payload.dag_authority_activation) |frame| return .{ .request = .{}, .dag_authority_activation = frame };
     if (payload.dag_authority_terminal) |frame| return .{ .request = .{}, .dag_authority_terminal = frame };
     if (payload.dag_receipt_release) |frame| return .{ .request = .{}, .dag_receipt_release = frame };
@@ -113,6 +121,20 @@ pub fn normalizeBatch(payload: effects.BatchMutationPayload) !@import("replicate
         .{ .online_source = payload.online_source_applied_index orelse return error.InvalidOnlineSourceCommand }
     else
         .none };
+}
+
+test "storage.hot_standby normalizes client receipts independently of ordered progress" {
+    const t = @import("std").testing;
+    const types = @import("types.zig");
+    const client: types.ClientReceipt = .{ .key = @splat(5), .digest = @splat(9) };
+    const ordinary = try normalizeBatch(.{ .client_receipt = client, .request = .{} });
+    try t.expectEqualDeep(client, ordinary.client_receipt.?);
+    try t.expect(ordinary.receipt == .none);
+    const position: types.OrderedApplyReceipt = .{ .term = 4, .index = 21 };
+    const ordered = try normalizeBatch(.{ .client_receipt = client, .request = .{}, .ordinary_raft_entry = position, .schema_version = 15 });
+    try t.expectEqualDeep(client, ordered.client_receipt.?);
+    try t.expectEqual(position, ordered.receipt.ordered);
+    try t.expectError(error.InvalidBatchRequest, normalizeBatch(.{ .client_receipt = client, .request = .{}, .artifact_catalog_raft_entry = position }));
 }
 
 test "normalizes every ordered provenance field" {

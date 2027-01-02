@@ -77,23 +77,17 @@ class NativePreparationTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             delete_preparation_evidence([reused], flags)
 
-    def test_delete_treatments_require_saved_work(self):
-        flags = {
-            "ANTFLY_EXPERIMENT_COALESCE_REPLAY_DELETES": "1",
-            "ANTFLY_EXPERIMENT_REUSE_DELETE_VECTORS": "1",
-        }
-        lines = [
-            "dense replay delete plan sequence=10 requested=12 unique=7",
-            "dense delete apply index=vector keys=7 vectors=7 reused_rows=40",
-        ]
+    def test_delete_reuse_requires_saved_work(self):
+        flags = {"ANTFLY_EXPERIMENT_REUSE_DELETE_VECTORS": "1"}
+        lines = ["dense delete apply index=vector keys=7 vectors=7 reused_rows=40"]
         result = delete_preparation_evidence(lines, flags)
-        self.assertEqual(5, result["deduplicated_keys"]["sum"])
         self.assertEqual(40, result["reused_vector_rows"]["sum"])
         for bad in (
             [],
-            ["dense replay delete plan requested=7 unique=7"],
-            ["dense replay delete plan requested=1 unique=2"],
-            ["dense replay delete plan requested=x unique=2"],
+            ["dense delete apply keys=7"],
+            ["dense delete apply reused_rows=0"],
+            ["dense delete apply reused_rows=-1"],
+            ["dense delete apply reused_rows=x"],
         ):
             with self.assertRaises(RuntimeError):
                 delete_preparation_evidence(bad, flags)

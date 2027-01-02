@@ -16,6 +16,7 @@
 //! Compact native owner projection. Fresh queries must not transfer or decode
 //! retained publication history just to obtain the accepted serving watermark.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const admission = @import("lake_source_admission.zig");
 const A = std.mem.Allocator;
 pub const max_bytes = 32 * 1024;
@@ -30,7 +31,7 @@ pub fn encode(a: A, view: View) ![]u8 {
 }
 pub fn parse(a: A, bytes: []const u8) !View {
     if (bytes.len > max_bytes) return error.InvalidLakeIndexLifecycle;
-    const view = try std.json.parseFromSliceLeaky(View, a, bytes, .{ .allocate = .alloc_always });
+    const view = try record_reader.parseFromSliceLeaky(View, a, bytes, .{ .allocate = .alloc_always });
     if (view.version != 1) return error.InvalidLakeIndexLifecycle;
     if (view.owner) |owner| try owner.validate();
     return view;
@@ -38,7 +39,7 @@ pub fn parse(a: A, bytes: []const u8) !View {
 /// Restored old checkpoints can lack the materialized projection. Extract the
 /// small view on the owner; never return publication history to the query node.
 pub fn fromLifecycle(a: A, bytes: []const u8) !View {
-    const state = try std.json.parseFromSliceLeaky(struct { version: u16 = 1, dropped: bool = false, source_owner: ?admission.State = null }, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    const state = try record_reader.parseFromSliceLeaky(struct { version: u16 = 1, dropped: bool = false, source_owner: ?admission.State = null }, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     if ((state.version != 1 and state.version != 2) or (state.source_owner != null and state.version != 2)) return error.InvalidLakeIndexLifecycle;
     if (state.source_owner) |owner| try owner.validate();
     return .{ .dropped = state.dropped, .owner = state.source_owner };

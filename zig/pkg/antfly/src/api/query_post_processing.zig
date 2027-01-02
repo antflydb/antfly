@@ -72,8 +72,8 @@ pub const GraphMetricScoreReader = struct {
 
 pub const RelationAggregationReader = struct {
     ctx: *anyopaque,
-    /// Runs `aggregations_json` over the documents `ids` names.
-    read: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, result: *const db_mod.types.SearchResult, ids: []const []const u8, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult,
+    /// Runs `aggregations_json` over the selected rows in relation order.
+    read: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, result: *const db_mod.types.SearchResult, rows: db_mod.types.RelationMembers.View, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult,
 };
 
 pub const GraphMetricScores = struct {
@@ -138,16 +138,17 @@ pub fn applyHitPostProcessing(
                 candidate_count = result.hits.len;
             },
             .evaluate => {
+                try local.api_query_response.checkCoordinator(&req);
                 if (relations.candidates) try result.recordRelationMembers("$candidates", result.hits);
                 if (last) {
                     // Evaluation pages its own output and reports the window.
                     try query_eval.apply(alloc, req, result, meta, runtime_cfg);
-                    return;
+                    return checkQueryDeadline(req);
                 }
                 var window = req;
                 window.offset = 0;
                 window.limit = @intCast(@min(result.hits.len, std.math.maxInt(u32)));
-                return query_eval.applyWithFinalizer(alloc, window, result, meta, runtime_cfg, RemainingHitStages{
+                try query_eval.applyWithFinalizer(alloc, window, result, meta, runtime_cfg, RemainingHitStages{
                     .alloc = alloc,
                     .req = req,
                     .meta = meta,
@@ -155,6 +156,7 @@ pub fn applyHitPostProcessing(
                     .stages = stages[position + 1 ..],
                     .windows = windows[position + 1 ..],
                 });
+                return checkQueryDeadline(req);
             },
         }
     }
@@ -221,11 +223,12 @@ fn applyGraphMetricStage(
     defer alloc.free(ids);
     for (result.hits, ids) |hit, *id| id.* = hit.id;
     // Either side of a blocking owner read can observe a new grant revision.
-    if (req.derived_release) |release| try release.revalidate();
-    var read = try reader.read(reader.ctx, result.alloc, runtime_cfg.source_table, req, result, ids);
+    try local.api_query_response.checkCoordinator(&req);
+    var read = reader.read(reader.ctx, result.alloc, runtime_cfg.source_table, req, result, ids) catch |err|
+        return local.api_query_response.coordinatorFailure(&req, err);
     defer result.alloc.free(read.scores);
     errdefer if (read.status) |*status| status.deinit(result.alloc);
-    if (req.derived_release) |release| try release.revalidate();
+    try local.api_query_response.checkCoordinator(&req);
     const blend = db_mod.graph_metric_rerank;
     const selected = try blend.selectPageAlloc(alloc, result.hits, read.scores, .{
         .base_weight = rerank.base_weight,
@@ -262,7 +265,7 @@ fn applyGraphMetricStage(
     }
     // Scoring and ordering can outlive the grant observed at owner return.
     // Until this point the old page still owns every original detail.
-    if (req.derived_release) |release| try release.revalidate();
+    try local.api_query_response.checkCoordinator(&req);
     for (result.hits) |*hit| if (hit.score_details) |*details| details.deinit(result.alloc);
     // Every hit is selected (the window is the whole result), so the moved
     // hits own all the memory the old slice held.
@@ -280,8 +283,12 @@ pub fn applyGraphPostProcessing(
     meta: *query_api.QueryResponseMeta,
     runtime_cfg: ManagedReadRuntimeConfig,
 ) !void {
-    if (req.evaluation_limit > 0 and req.evaluation_graph)
-        try @import("antfly_local_sources").functions_query_eval.apply(alloc, req, result, meta, runtime_cfg);
+    if (req.evaluation_limit > 0 and req.evaluation_graph) {
+        // Pure and empty graph expressions may not call a provider at all.
+        try local.api_query_response.checkCoordinator(&req);
+        try local.functions_query_eval.apply(alloc, req, result, meta, runtime_cfg);
+        try checkQueryDeadline(req);
+    }
     try applyRelationAggregations(alloc, req, result, meta, runtime_cfg);
 }
 
@@ -297,6 +304,7 @@ pub fn applyRelationAggregations(
     runtime_cfg: ManagedReadRuntimeConfig,
 ) !void {
     if (req.relation_aggregations_json.len == 0) return;
+    try checkQueryDeadline(req);
     const reader = runtime_cfg.relation_aggregations orelse return error.UnsupportedQueryRequest;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -319,13 +327,15 @@ pub fn applyRelationAggregations(
     var total = meta.aggregation_results.len;
     errdefer for (batches[0..ready]) |batch| db_mod.aggregations.deinitResults(alloc, batch);
     for (groups.keys(), groups.values()) |from, aggregations| {
-        const ids = try relationIdsAlloc(arena, from, result, runtime_cfg.source_table);
+        try checkQueryDeadline(req);
+        const rows = try relationRowsAlloc(arena, from, result, runtime_cfg.source_table);
         const aggregations_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = aggregations }, .{});
-        if (req.derived_release) |release| try release.revalidate();
-        const read = try reader.read(reader.ctx, alloc, runtime_cfg.source_table, req, result, ids, aggregations_json);
+        try local.api_query_response.checkCoordinator(&req);
+        const read = reader.read(reader.ctx, alloc, runtime_cfg.source_table, req, result, rows, aggregations_json) catch |err|
+            return local.api_query_response.coordinatorFailure(&req, err);
         batches[ready] = read;
         ready += 1;
-        if (req.derived_release) |release| try release.revalidate();
+        try local.api_query_response.checkCoordinator(&req);
         total = try std.math.add(usize, total, read.len);
     }
     if (total == meta.aggregation_results.len) return;
@@ -338,17 +348,17 @@ pub fn applyRelationAggregations(
         @memcpy(combined[offset..][0..batch.len], batch);
         offset += batch.len;
     }
-    if (req.derived_release) |release| try release.revalidate();
+    try local.api_query_response.checkCoordinator(&req);
     for (batches) |batch| if (batch.len > 0) alloc.free(batch);
     if (meta.aggregation_results.len > 0) alloc.free(meta.aggregation_results);
     meta.aggregation_results = combined;
 }
 
-fn relationIdsAlloc(arena: std.mem.Allocator, from: []const u8, result: *const db_mod.types.SearchResult, source_table: []const u8) ![]const []const u8 {
+fn relationRowsAlloc(arena: std.mem.Allocator, from: []const u8, result: *const db_mod.types.SearchResult, source_table: []const u8) !db_mod.types.RelationMembers.View {
     if (std.mem.eql(u8, from, "$query_results")) {
         const ids = try arena.alloc([]const u8, result.hits.len);
         for (result.hits, ids) |hit, *id| id.* = hit.id;
-        return ids;
+        return .{ .ids = ids, .artifacts = try db_mod.types.RelationMembers.artifactMask(arena, result.hits) };
     }
     if (std.mem.startsWith(u8, from, "$graph_results.")) {
         const name = from["$graph_results.".len..];
@@ -360,11 +370,13 @@ fn relationIdsAlloc(arena: std.mem.Allocator, from: []const u8, result: *const d
                 if (node.table) |table| if (!std.mem.eql(u8, table, source_table)) continue;
                 try ids.append(arena, node.key);
             }
-            return ids.items;
+            return .{ .ids = ids.items };
         }
         return error.InvalidQueryRequest;
     }
-    return result.relationMembers(from) orelse error.UnsupportedQueryRequest;
+    for (result.relation_members) |members| if (std.mem.eql(u8, members.name, from))
+        return .{ .ids = members.ids, .artifacts = members.artifacts };
+    return error.UnsupportedQueryRequest;
 }
 
 fn resolveQueryReranker(
@@ -418,7 +430,7 @@ pub fn applyReranker(
         else => return error.InvalidQueryRequest,
     };
     if (req.reranker_query_text.len == 0) return error.UnsupportedQueryRequest;
-    try checkQueryDeadline(req);
+    try local.api_query_response.checkCoordinator(&req);
 
     const output_limit = req.limit;
     const rerank_count = rerankerCandidateCount(result.hits.len, cfg.candidate_count, req.offset, output_limit);
@@ -474,22 +486,12 @@ pub fn applyReranker(
 
     var documents = try RerankerDocuments.init(alloc, rerank_count);
     defer documents.deinit();
-    // Preserve denial even when a template helper or provider adapter
-    // translates transport failures into operational errors.
-    const Gate = struct {
-        release: ?db_mod.types.SearchRequest.DerivedRelease,
-        failure: ?anyerror = null,
-
-        fn check(ptr: *anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.failure) |err| return err;
-            self.release.?.revalidate() catch |err| {
-                self.failure = err;
-                return err;
-            };
-        }
+    const Gate = local.api_query_response.ProviderAdmission;
+    var gate = Gate{
+        .release = req.derived_release,
+        .deadline_ns = req.execution_deadline_ns,
+        .cancellation = req.cancellation,
     };
-    var gate = Gate{ .release = req.derived_release };
     var render_config = rerankerRenderConfig(runtime_cfg, req, io);
     if (comptime @hasField(template_remote.RenderConfig, "fetch_guard")) {
         if (gate.release != null) render_config.fetch_guard = .{ .ptr = &gate, .check = Gate.check };
@@ -500,9 +502,7 @@ pub fn applyReranker(
     for (candidates, 0..) |hit, i| {
         if ((i & 31) == 0) try inference_context.check();
         // Custom templates may resolve remote media using protected fields.
-        if (cfg.template.len != 0) {
-            if (req.derived_release) |release| try release.revalidate();
-        }
+        if (cfg.template.len != 0) try gate.revalidate();
         const appended = documents.appendHit(req, cfg, doc_template, hit, render_config);
         if (gate.failure) |err| return err;
         if (try appended) slots[documents.initialized - 1] = i;
@@ -528,9 +528,7 @@ pub fn applyReranker(
     };
     // Admission, rendering and remote fetches may have blocked. Keep this
     // check outside provider error handling so denial cannot trigger fallback.
-    if (content.texts.len != 0) {
-        if (req.derived_release) |release| try release.revalidate();
-    }
+    try gate.revalidate();
     const scores: anyerror![]f32 = if (content.texts.len == 0)
         &.{}
     else
@@ -539,13 +537,29 @@ pub fn applyReranker(
         if (scores) |values| alloc.free(values) else |_| {}
         return err;
     }
-    // The runtime verifies successful scores before handing them back.
-    // Recheck failed attempts too, before an operational error can trigger
-    // fallback or hide a withdrawal that raced the provider response.
-    if (scores) |_| {} else |_| {
-        if (req.derived_release) |release| try release.revalidate();
-    }
-    const owned_scores = scores catch |err| switch (err) {
+    const owned_scores = scores catch |err| {
+        // An owner denial is final. Recheck failed attempts before classifying
+        // transport errors, including failures after the last provider guard.
+        if (gate.release != null and local.api_query_response.permissionFailure(err)) return err;
+        try gate.revalidate();
+        return rerankerError(&cfg, err);
+    };
+    defer alloc.free(owned_scores);
+    try checkQueryDeadline(req);
+    if (owned_scores.len != documents.initialized) return error.RerankUpstreamFailure;
+
+    const candidate_count = orderRerankedHits(req, candidates, slots[0..owned_scores.len], owned_scores);
+    meta.reranker = .{
+        .provider = cfg.provider,
+        .model = cfg.model,
+        .documents_reranked = @intCast(owned_scores.len),
+        .duration_ms = @intCast(@divTrunc(platform_time.monotonicNs() - rerank_start_ns, std.time.ns_per_ms)),
+    };
+    return candidate_count;
+}
+
+fn rerankerError(cfg: *const reranking_runtime.Config, err: anyerror) anyerror {
+    switch (err) {
         error.InvalidRateLimitPolicy,
         error.ConflictingRateLimitPolicy,
         error.ProviderTokenBudgetExceeded,
@@ -579,19 +593,7 @@ pub fn applyReranker(
                 else => error.RerankUpstreamFailure,
             };
         },
-    };
-    defer alloc.free(owned_scores);
-    try checkQueryDeadline(req);
-    if (owned_scores.len != documents.initialized) return error.RerankUpstreamFailure;
-
-    const candidate_count = orderRerankedHits(req, candidates, slots[0..owned_scores.len], owned_scores);
-    meta.reranker = .{
-        .provider = cfg.provider,
-        .model = cfg.model,
-        .documents_reranked = @intCast(owned_scores.len),
-        .duration_ms = @intCast(@divTrunc(platform_time.monotonicNs() - rerank_start_ns, std.time.ns_per_ms)),
-    };
-    return candidate_count;
+    }
 }
 
 fn orderRerankedHits(
@@ -872,7 +874,8 @@ test "artifact graph expansion rechecks score and relation owners before accepti
             return .{ .scores = try alloc.dupe(?f64, &.{0.5}) };
         }
 
-        fn aggregate(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, ids: []const []const u8, _: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
+        fn aggregate(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, rows: db_mod.types.RelationMembers.View, _: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
+            const ids = rows.ids;
             try revoke(ptr, ids);
             return &.{};
         }
@@ -919,6 +922,7 @@ test "artifact graph expansion withholds all relation aggregations on late revoc
         checks: usize = 0,
         reads: usize = 0,
         deny_at: usize,
+        second_failure: ?anyerror = null,
 
         fn check(ptr: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -926,9 +930,11 @@ test "artifact graph expansion withholds all relation aggregations on late revoc
             if (self.checks == self.deny_at) return error.Forbidden;
         }
 
-        fn aggregate(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, ids: []const []const u8, _: []const u8) anyerror![]Aggregate {
+        fn aggregate(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, rows: db_mod.types.RelationMembers.View, _: []const u8) anyerror![]Aggregate {
+            const ids = rows.ids;
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.reads += 1;
+            if (self.reads == 2) if (self.second_failure) |err| return err;
             const batch = try alloc.alloc(Aggregate, 1);
             errdefer alloc.free(batch);
             batch[0] = .{
@@ -963,11 +969,87 @@ test "artifact graph expansion withholds all relation aggregations on late revoc
         try std.testing.expectEqual(@as(usize, 1), meta.aggregation_results.len);
         try std.testing.expectEqualStrings("prior", meta.aggregation_results[0].name);
     }
+    // Keep the first batch private if the second owner failed. Withdrawal
+    // outranks a retryable failure, while an owner denial remains specific.
+    for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.RowPolicyDenied }) |failure| {
+        probe = .{ .deny_at = 4, .second_failure = failure };
+        const expected = if (failure == error.RowPolicyDenied) failure else error.Forbidden;
+        try std.testing.expectError(expected, applyRelationAggregations(alloc, req, &result, &meta, runtime));
+        try std.testing.expectEqual(@as(usize, 2), probe.reads);
+        try std.testing.expectEqual(@as(usize, 1), meta.aggregation_results.len);
+        try std.testing.expectEqualStrings("prior", meta.aggregation_results[0].name);
+    }
     probe = .{ .deny_at = 0 };
     try applyRelationAggregations(alloc, req, &result, &meta, runtime);
     try std.testing.expectEqual(@as(usize, 3), meta.aggregation_results.len);
     try std.testing.expectEqualStrings("graph", meta.aggregation_results[1].name);
     try std.testing.expectEqualStrings("page", meta.aggregation_results[2].name);
+}
+
+test "artifact graph expansion preserves scoped reranker denials and checks graph deadlines" {
+    const Probe = struct {
+        calls: usize = 0,
+        revoked: bool = false,
+        failure: anyerror = error.RowPolicyDenied,
+
+        fn grant(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.revoked) return error.Forbidden;
+        }
+        fn dense(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const []const u8) ![][]f32 {
+            return error.TestUnexpectedResult;
+        }
+        fn sparse(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const []const u8) ![]managed_embedder.SparseEmbedding {
+            return error.TestUnexpectedResult;
+        }
+        fn score(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, inputs: []const []const u8) ![]f32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expectEqual(@as(usize, 1), inputs.len);
+            try std.testing.expectEqualStrings("snippet", inputs[0]);
+            self.revoked = self.failure == error.ConnectionRefused;
+            return self.failure;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var probe = Probe{};
+    const runtime: ManagedReadRuntimeConfig = .{ .antfly_provider = .{
+        .ptr = &probe,
+        .embed_dense_texts = Probe.dense,
+        .embed_sparse_texts = Probe.sparse,
+        .rerank_texts = Probe.score,
+    } };
+    var req: db_mod.types.SearchRequest = .{
+        .reranker = .{ .provider = .antfly, .model = "test", .field = "body" },
+        .reranker_query_text = "query",
+        .derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&probe, Probe.grant),
+        .limit = 1,
+    };
+    var hits = [_]db_mod.types.SearchHit{.{ .id = @constCast("doc"), .stored_data = @constCast("{\"body\":\"snippet\"}") }};
+    var result = db_mod.types.SearchResult{ .alloc = alloc, .hits = &hits, .total_hits = 1 };
+    var meta = query_api.QueryResponseMeta{};
+    defer meta.deinit(alloc);
+    try std.testing.expectError(error.RowPolicyDenied, applyReranker(alloc, req, &result, &meta, runtime));
+    probe.failure = error.ConnectionRefused;
+    try std.testing.expectError(error.Forbidden, applyReranker(alloc, req, &result, &meta, runtime));
+    try std.testing.expect(probe.revoked and probe.calls == 2);
+    try std.testing.expect(result.hits[0].score == null and meta.reranker == null);
+
+    // An expired graph expression never reaches its input, even on an
+    // empty graph. The live callback would otherwise observe revocation.
+    try std.testing.expectError(error.Timeout, applyGraphPostProcessing(alloc, .{
+        .evaluation_limit = 1,
+        .evaluation_graph = true,
+        .execution_deadline_ns = 0,
+        .derived_release = req.derived_release,
+    }, &result, &meta, runtime));
+
+    req.derived_release = null;
+    try std.testing.expectError(error.RerankTransientFailure, applyReranker(alloc, req, &result, &meta, runtime));
+    result.hits[0].stored_data = null;
+    _ = try applyReranker(alloc, req, &result, &meta, runtime);
+    try std.testing.expectEqual(@as(u32, 0), meta.reranker.?.documents_reranked);
+    try std.testing.expectEqual(@as(usize, 3), probe.calls);
 }
 
 test "artifact graph expansion checks every remote helper in a single reranker document" {
@@ -991,5 +1073,17 @@ test "artifact graph expansion checks every remote helper in a single reranker d
     ,
         .{ .io = std.testing.io, .fetch_guard = .{ .ptr = &probe, .check = Probe.check } },
     ));
+    try std.testing.expectEqual(@as(usize, 2), probe.checks);
+
+    // An adapter may retry a translated media failure with another helper.
+    // A failed authorization must remain terminal for this admission.
+    probe = .{};
+    const Gate = local.api_query_response.ProviderAdmission;
+    var gate = Gate{ .release = db_mod.types.SearchRequest.DerivedRelease.init(&probe, Probe.check) };
+    try gate.revalidate();
+    for (0..2) |_| try std.testing.expectError(error.Forbidden, Gate.check(&gate));
+    try std.testing.expectEqual(@as(usize, 2), probe.checks);
+    var expired = Gate{ .release = gate.release, .deadline_ns = 0 };
+    try std.testing.expectError(error.Timeout, Gate.check(&expired));
     try std.testing.expectEqual(@as(usize, 2), probe.checks);
 }

@@ -16,6 +16,7 @@
 //! Public whole-table CASCADE uses the existing catalog-operation receipt and
 //! read-only recovery API. Tokens bind immutable effects, never mutable names.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const domain = local.system_catalog_domain;
@@ -51,7 +52,7 @@ fn newReceipt(a: std.mem.Allocator, token: Token, encoded: []const u8) !catalog.
 }
 fn observe(server: *http.ApiHttpServer, context: operation.RequestContext, a: std.mem.Allocator, expected: receipts.Request, result: *catalog.CatalogOperationReceipt) !void {
     const bytes = try server.source.systemCatalog(a, context, .{ .table_retirement_receipt = expected });
-    const observed = try std.json.parseFromSliceLeaky(receipts.Observation, a, bytes, .{});
+    const observed = try record_reader.parseFromSliceLeaky(receipts.Observation, a, bytes, .{});
     try observed.requireFor(expected);
     if (!observed.accepted) return;
     const head = observed.head.?;
@@ -67,7 +68,7 @@ fn observe(server: *http.ApiHttpServer, context: operation.RequestContext, a: st
         const lookup: @import("../../../metadata/schema_validation/read.zig").Lookup = .{ .group = head.lookup.group, .metadata_incarnation = head.incarnation, .table = survivor.table, .id = survivor.id, .plan_digest = survivor.digest };
         const request: @import("../../../metadata/schema_validation/receipt.zig").Request = .{ .lookup = lookup, .expected = .admission };
         const state = try server.source.systemCatalog(a, context, .{ .schema_validation_receipt_read = request });
-        const cohort = try std.json.parseFromSliceLeaky(@import("../../../metadata/schema_validation/receipt.zig").Observation, a, state, .{});
+        const cohort = try record_reader.parseFromSliceLeaky(@import("../../../metadata/schema_validation/receipt.zig").Observation, a, state, .{});
         if (!try cohort.isAcknowledged(request) or cohort.head.?.phase != .succeeded) return;
         revision = cohort.head.?.catalog_revision;
     }
@@ -86,9 +87,9 @@ pub fn recoverIfTable(server: *http.ApiHttpServer, identity: ?http.Authenticated
     const size = base64.Decoder.calcSizeForSlice(encoded) catch return error.InvalidSqlRecoveryToken;
     const bytes = try scratch.alloc(u8, size);
     base64.Decoder.decode(bytes, encoded) catch return error.InvalidSqlRecoveryToken;
-    const header = std.json.parseFromSliceLeaky(struct { version: u8, kind: catalog.CatalogOperationReceipt.Kind }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
+    const header = record_reader.parseFromSliceLeaky(struct { version: u8, kind: catalog.CatalogOperationReceipt.Kind }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
     if (header.version != 6 and header.kind != .table) return null;
-    const token = std.json.parseFromSliceLeaky(Token, scratch, bytes, .{}) catch return error.InvalidSqlRecoveryToken;
+    const token = record_reader.parseFromSliceLeaky(Token, scratch, bytes, .{}) catch return error.InvalidSqlRecoveryToken;
     try requireToken(token);
     try @import("catalog_auth.zig").authorizeTarget(server, identity, scratch, token.target);
     const owned = try a.dupe(u8, encoded);
@@ -121,7 +122,7 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
     var manifest = try @import("../../../metadata/retirement/table/manifest.zig").Owned.parse(a, bytes);
     defer manifest.deinit();
     const Source = struct { storage_mode: enum { document, relational } = .document };
-    const source: Source = if (manifest.value.root.schema_json.len != 0) try std.json.parseFromSliceLeaky(Source, a, manifest.value.root.schema_json, .{ .ignore_unknown_fields = true }) else .{};
+    const source: Source = if (manifest.value.root.schema_json.len != 0) try record_reader.parseFromSliceLeaky(Source, a, manifest.value.root.schema_json, .{ .ignore_unknown_fields = true }) else .{};
     if (source.storage_mode == .document and manifest.value.survivors.len == 0 and
         manifest.value.dependent_views.len == 0 and manifest.value.counters.len == 0) return null;
     // Dependency-bearing document sources use the same retained root and
@@ -131,7 +132,7 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
     if (server.cfg.deployment_mode == .standalone and (server.hotStandbyMutationPolicy().failover_safe_mutations_only or server.cfg.fk_generation_source == null or server.cfg.fk_generation_parent == null)) return error.UnsupportedSqlExecution;
     const io = server.sharedApiIo() orelse return error.UnsupportedSqlExecution;
     const labels = try server.source.systemCatalog(a, context, .{ .read = .{ .kind = .namespace, .database = target.database, .name = target.namespace } });
-    const scope_rows = try std.json.parseFromSliceLeaky(domain.State, a, labels, .{});
+    const scope_rows = try record_reader.parseFromSliceLeaky(domain.State, a, labels, .{});
     var namespace: ?domain.Resource = null;
     for (scope_rows.resources) |resource| if (resource.kind == .namespace and std.mem.eql(u8, resource.name, target.namespace)) {
         namespace = resource;
@@ -162,7 +163,7 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
         error.MetadataMutationOutcomeUnknown, error.OutOfMemory => return .{ .mutation_outcome = null, .catalog_receipt = result },
         else => return err,
     };
-    const accepted = std.json.parseFromSliceLeaky(receipts.Observation, a, reply, .{}) catch return .{ .mutation_outcome = null, .catalog_receipt = result };
+    const accepted = record_reader.parseFromSliceLeaky(receipts.Observation, a, reply, .{}) catch return .{ .mutation_outcome = null, .catalog_receipt = result };
     accepted.requireFor(token.request) catch return .{ .mutation_outcome = null, .catalog_receipt = result };
     if (!accepted.accepted) return .{ .mutation_outcome = null, .catalog_receipt = result };
     result.state = .pending;

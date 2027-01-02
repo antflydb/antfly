@@ -16,6 +16,7 @@
 //! Resumable full-inventory publication. Chunks build an invisible generation;
 //! only activation changes the report root and acknowledged sparse cursor.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const metadata = @import("table_manager.zig");
 const updates = @import("store_report_update.zig");
 
@@ -225,7 +226,7 @@ pub const Plan = struct {
         errdefer arena.deinit();
         const a = arena.allocator();
         const replacements = try a.dupe(updates.Publisher.Pending, prepared.replacements);
-        std.mem.sort(updates.Publisher.Pending, replacements, {}, struct {
+        stable_sort.sort(updates.Publisher.Pending, replacements, {}, struct {
             fn less(_: void, left: updates.Publisher.Pending, right: updates.Publisher.Pending) bool {
                 return left.id < right.id;
             }

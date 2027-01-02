@@ -15,6 +15,7 @@
 
 //! Ordered row effects with a leader-selected commit clock.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const descriptor = @import("../storage/kernel_owner_descriptor.zig");
 const batch_api = @import("antfly_local_sources").api_internal_batch;
 pub const required_protocol_version = @import("../common/data_raft_protocol.zig").batch_history_clock_protocol_version;
@@ -83,7 +84,7 @@ pub fn decodeValue(a: std.mem.Allocator, value: std.json.Value) !std.json.Parsed
     const owner = value.object.get("storage_owner").?;
     if (owner != .object) return error.InvalidReplicatedBatch;
     for ([_][]const u8{ "lsm_root_generation", "identity", "schema_json", "indexes_json", "initial_range", "table_storage" }) |name| if (!owner.object.contains(name)) return error.InvalidReplicatedBatch;
-    var parsed = try std.json.parseFromValue(Entry, a, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+    var parsed = try record_reader.parseFromValue(Entry, a, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;

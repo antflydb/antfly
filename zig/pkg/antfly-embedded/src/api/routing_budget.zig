@@ -14,7 +14,6 @@
 // limitations under the License.
 
 pub const std = @import("std");
-pub const platform_clock = @import("antfly_platform").clock;
 pub const platform_time = @import("antfly_platform").time;
 pub const runtime_io_abi = @import("antfly_runtime_abi").io_abi;
 
@@ -30,6 +29,15 @@ pub const RoutingBudget = struct {
 
     pub fn init(deadline_ns: ?u64) RoutingBudget {
         return .{ .deadline_ns = deadline_ns };
+    }
+
+    /// Preserve both the deadline clock and the cancellation signal when
+    /// crossing from a request to the catalog.
+    pub fn fromRequest(request: anytype) RoutingBudget {
+        const route = RouteBudget.fromRequest(request);
+        var result = route.clock;
+        result.cancellation = route.cancellation orelse .none;
+        return result;
     }
 
     pub fn initIo(deadline_ns: ?u64, io: ?std.Io) RoutingBudget {
@@ -63,7 +71,9 @@ pub const RoutingBudget = struct {
             var receiver = try borrow.receive();
             try receiver.io().sleep(.fromNanoseconds(duration_ns), .awake);
         } else {
-            platform_clock.Clock.real().sleepMs(@max(@as(u64, 1), duration_ns / std.time.ns_per_ms));
+            // A progress notification can leave a fraction of a retry
+            // interval. Preserve that remainder on the native clock too.
+            platform_time.sleepNs(duration_ns);
         }
     }
 
@@ -83,25 +93,32 @@ pub const RoutingBudget = struct {
 /// that pinned its catalog view. The returned token borrows this pair until
 /// the synchronous dispatch and all of its attempts have finished.
 pub const AdmissionCancellation = struct {
-    const Token = @import("antfly_cancellation").CancellationToken;
+    const Token = @FieldType(RoutingBudget, "cancellation");
     request: Token,
     admission: Token,
 
-    pub fn token(self: *const AdmissionCancellation) Token {
+    pub fn token(self: *const @This()) Token {
         if (self.admission.ptr == null or std.meta.eql(self.request, self.admission)) return self.request;
         if (self.request.ptr == null) return self.admission;
-        return .{ .ptr = self, .check_fn = check, .is_cancelled_fn = cancelled };
+        return .{
+            .ptr = self,
+            .check_fn = check,
+            .is_cancelled_fn = if (self.request.is_cancelled_fn != null or self.admission.is_cancelled_fn != null) cancelled else null,
+        };
     }
 
     fn check(ptr: *const anyopaque) !void {
-        const pair: *const AdmissionCancellation = @ptrCast(@alignCast(ptr));
+        const pair: *const @This() = @ptrCast(@alignCast(ptr));
         try pair.request.check();
         try pair.admission.check();
     }
 
     fn cancelled(ptr: *const anyopaque) bool {
-        const pair: *const AdmissionCancellation = @ptrCast(@alignCast(ptr));
-        return pair.request.isCancelled() or pair.admission.isCancelled();
+        const pair: *const @This() = @ptrCast(@alignCast(ptr));
+        // Another task may poll this while a renewable admission lease is
+        // in use. Only check() can perform the fallible lease checkpoint.
+        return (pair.request.is_cancelled_fn != null and pair.request.isCancelled()) or
+            (pair.admission.is_cancelled_fn != null and pair.admission.isCancelled());
     }
 };
 
@@ -137,6 +154,16 @@ pub const RouteBudget = struct {
         const remaining = deadline -| self.clock.nowNs();
         if (remaining == 0) return error.Timeout;
         return @intCast(@min(std.math.maxInt(u32), (remaining +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms));
+    }
+
+    /// A synchronous ownership boundary may renew or reject a lease. Keep
+    /// its failure reason, unlike the cheap probe used by transport threads.
+    pub fn checkpoint(self: RouteBudget) !void {
+        const token = self.routing().cancellation;
+        if (token.check_fn != null) {
+            try token.check();
+        } else if (token.isCancelled()) return error.Cancelled;
+        if (self.clock.deadline_ns) |deadline| if (self.clock.nowNs() >= deadline) return error.Timeout;
     }
 
     pub fn check(self: RouteBudget) !void {

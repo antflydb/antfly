@@ -145,6 +145,9 @@ pub const ShardWriteIdentity = struct {
     group: u64,
     id: u128,
     windowed_incarnation: ?[32]u8 = null,
+    /// Trusted ingress can restrict a request to a prior terminal outcome.
+    /// Never forwarded or encoded as part of a replicated mutation.
+    receipt_only: bool = false,
 };
 
 /// Borrowed by one synchronous public batch. Both the coordinator and the
@@ -152,6 +155,24 @@ pub const ShardWriteIdentity = struct {
 pub const BatchFailure = struct {
     error_name: ?[]const u8 = null,
     transaction_id: ?[32]u8 = null,
+};
+
+pub const CatalogTiming = @import("catalog_timing.zig");
+
+/// The owner calls notify once on the calling thread after pinning its
+/// transaction. If admission fails before the pin the caller keeps its fence.
+/// This capability is process-local and cannot be supplied in catalog JSON.
+pub const CatalogCapture = struct {
+    ctx: ?*anyopaque = null,
+    notify: ?*const fn (?*anyopaque) callconv(.c) void = null,
+
+    pub fn beforePin(self: CatalogCapture, context: RequestContext) RequestContext {
+        var admitted = context;
+        // An active callback can re-enter the metadata service. Only deadlines
+        // are safe until the caller releases its fence.
+        if (self.notify != null) admitted.cancellation = .none;
+        return admitted;
+    }
 };
 
 pub const RequestContext = struct {
@@ -176,12 +197,19 @@ pub const RequestContext = struct {
     pub fn markSQLSubmission(self: RequestContext) void {
         if (self.sql_completion_submission) |observed| observed.* = true;
     }
+    /// Local correlation only. No request pointers or client-supplied IDs.
+    write_trace_id: u128 = 0,
+    /// Optional, borrowed only by the synchronous root catalog read.
+    catalog_timing: ?*CatalogTiming = null,
     /// Incarnation attested when a pgwire portal bound its physical targets.
     /// PUT enrichment with If-None-Match: * must not update a prior declaration.
     create_artifact_only: bool = false,
     model_catalog_guard: ?[32]u8 = null,
     bound_catalog_incarnation: ?[16]u8 = null,
     batch_identity: ?ShardWriteIdentity = null,
+    /// Owned by the authenticated forwarding handler until synchronous
+    /// delivery returns. Never a user-provided or persisted authority.
+    batch_submission: ?*@import("../storage/db/types.zig").mutation_admission.Submission = null,
     batch_failure: ?*BatchFailure = null,
 
     /// Borrowed native admission observer; never decoded from request JSON.
@@ -289,6 +317,10 @@ pub const RequestContext = struct {
     admission: ?*AdmissionReservation = null,
     /// Borrowed for the duration of the operation. This is deliberately
     /// request-scoped: std.Io tasks may resume on a different worker thread.
+    /// Owned by the synchronous public batch adapter. Only the coordinator
+    /// writes this receipt. Background decisions never retain the context.
+    batch_decision: ?*?@import("../storage/db/types.zig").StatementMinimum = null,
+
     diagnostics: ?*RequestDiagnostics = null,
     /// Durable hash of an externally sourced table definition that was
     /// authorized before asynchronous restore admission.
@@ -317,7 +349,8 @@ pub const RequestContext = struct {
     /// Nonblocking transport probe. Keep explicit parent probes separate from
     /// fallible checkpoints, which can renew leases or use task-local I/O.
     pub fn isCancellationRequested(self: RequestContext) bool {
-        if (self.cancellation.isCancelled()) return true;
+        // isCancelled() otherwise falls back to the owner's check_fn.
+        if (self.cancellation.is_cancelled_fn != null and self.cancellation.isCancelled()) return true;
         self.ensureDeadlineActive() catch return true;
         return false;
     }
@@ -386,7 +419,17 @@ pub const RequestContext = struct {
 };
 
 pub const RowPolicyProofProvider = struct {
-    pub const Result = union(enum) { unhandled, handled: ?[]u8 };
+    /// A durable request must replay authorization at the exact instant
+    /// used to sign it, even if the wall clock moves before submission.
+    pub const Admission = struct {
+        proof: []u8,
+        admitted_at_seconds: i64,
+
+        pub fn bytes(value: ?Admission) ?[]u8 {
+            return if (value) |signed| signed.proof else null;
+        }
+    };
+    pub const Result = union(enum) { unhandled, handled: ?Admission };
     ptr: *const anyopaque,
     sign: *const fn (*const anyopaque, std.mem.Allocator, u64, []const u8, []const u8, ?u32, @import("../usermgr/row_policy_authority.zig").Purpose) anyerror!Result,
 };
@@ -461,6 +504,57 @@ test "request context observes cancellation before deadline" {
         .deadline_ns = 0,
     };
     try std.testing.expectError(error.Canceled, request.ensureActive());
+}
+
+test "request context observes cancellation before deadline without renewing leases in probes" {
+    const Owner = struct {
+        checks: usize = 0,
+        lost: bool = false,
+        disconnected: bool = false,
+
+        fn renew(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.checks += 1;
+            if (self.lost) return error.Forbidden;
+        }
+
+        fn probe(raw: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return self.disconnected;
+        }
+    };
+    const t = std.testing;
+    var owner = Owner{};
+    const parent = RequestContext{ .cancellation = .{ .ptr = &owner, .check_fn = Owner.renew } };
+    try t.expect(!parent.isCancellationRequested());
+    var bounded = parent;
+    bounded.deadline_ns = std.math.maxInt(u64);
+    const transport = bounded.deadlineCancellation();
+    try t.expect(!transport.isCancelled());
+    try t.expectEqual(@as(usize, 0), owner.checks);
+
+    try bounded.ensureActive();
+    owner.lost = true;
+    try t.expect(!transport.isCancelled());
+    try t.expectEqual(@as(usize, 1), owner.checks);
+    try t.expectError(error.Forbidden, transport.check());
+    try t.expectError(error.Canceled, bounded.ensureActive());
+    try t.expectEqual(@as(usize, 3), owner.checks);
+
+    owner.lost = false;
+    var expired = parent;
+    expired.deadline_ns = 0;
+    try t.expect(expired.deadlineCancellation().isCancelled());
+    try t.expectEqual(@as(usize, 3), owner.checks);
+    try t.expectError(error.DeadlineExceeded, expired.deadlineCancellation().check());
+
+    var connected = bounded;
+    connected.cancellation.is_cancelled_fn = Owner.probe;
+    const live = connected.deadlineCancellation();
+    try t.expect(!live.isCancelled());
+    owner.disconnected = true;
+    try t.expect(live.isCancelled());
+    try t.expectEqual(@as(usize, 4), owner.checks);
 }
 
 test "admission reservation releases exactly once" {

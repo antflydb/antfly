@@ -16,6 +16,7 @@
 //! Pure catalog transformations. The caller commits the returned index catalog
 //! with the existing table-definition CAS; no process-local alias state exists.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const V = std.json.Value;
 pub const key = "_index_aliases";
@@ -206,7 +207,7 @@ pub fn replay(a: A, root: V, name: []const u8, request: Request) !?Resource {
     const entries = ledger.object.get(name) orelse return null;
     if (entries != .array) return error.InvalidTableIndexMetadata;
     for (entries.array.items) |entry| {
-        const receipt = try std.json.parseFromValueLeaky(Receipt, a, entry, .{});
+        const receipt = try record_reader.parseFromValueLeaky(Receipt, a, entry, .{});
         if (!std.mem.eql(u8, receipt.request.idempotency_key, request.idempotency_key)) continue;
         if (!std.mem.eql(u8, receipt.request.index, request.index) or receipt.request.require != request.require or
             !optionalEqual(receipt.request.expected_index, request.expected_index)) return error.IndexAliasIdempotencyConflict;
@@ -328,6 +329,13 @@ pub fn configurationEqual(a: A, left: []const u8, right: []const u8) !bool {
     return std.mem.eql(u8, try std.json.Stringify.valueAlloc(s, l.value, .{}), try std.json.Stringify.valueAlloc(s, r.value, .{}));
 }
 
+/// Both replicated and standalone owners apply these checks to the expected
+/// and candidate catalogs before publication. Replay uses the admitted result.
+pub fn validateSourceMutation(out: A, before: []const u8, after: []const u8) !void {
+    try validateDefaultTextMutation(out, before, after);
+    try validateGroupedSourceMutation(out, before, after);
+}
+
 /// A default text index can contain postings for an opted-in producer
 /// without naming it. Withdrawing that routing leaves no stream to retire
 /// those members on future source updates. Check the exact expected catalog
@@ -370,16 +378,37 @@ pub fn validateDefaultTextMutation(out: A, before: []const u8, after: []const u8
     }
 }
 
-/// Only retain the names of enabled producers. Follow nested declarations
-/// just as provisioning does, excluding opaque evidence and provider data
-/// inside each enrichment declaration.
+/// Follow nested declarations just as provisioning does, excluding opaque
+/// evidence and provider data inside each enrichment declaration.
+fn visitEnrichments(a: A, value: V, receiver: anytype, comptime visit: anytype) !void {
+    switch (value) {
+        .object => |object| {
+            if (object.get("enrichments")) |entries| if (entries == .array) {
+                for (entries.array.items) |config| {
+                    if (config != .object) continue;
+                    const name = config.object.get("name") orelse continue;
+                    if (name == .string) try visit(receiver, a, name.string, config);
+                }
+            };
+            for (object.keys(), object.values()) |name, child| {
+                if (child != .object and child != .array) continue;
+                if (std.mem.eql(u8, name, "enrichments") or @import("index_metadata.zig").isOpaqueEntry(name)) continue;
+                try visitEnrichments(a, child, receiver, visit);
+            }
+        },
+        .array => |array| for (array.items) |child| try visitEnrichments(a, child, receiver, visit),
+        else => {},
+    }
+}
+
+/// Only retain the names of enabled producers.
 const DefaultTextRoutes = struct {
     routes: std.StringHashMapUnmanaged(DefaultTextProducer) = .empty,
 
     const Action = enum { collect, retain };
 
     fn visitCatalog(self: *DefaultTextRoutes, a: A, value: V, comptime action: Action) !void {
-        try self.visit(a, value, action);
+        try visitEnrichments(a, value, self, if (action == .collect) collect else retain);
         if (action == .retain and self.routes.count() == 0) return;
         // Embedding shorthand is lowered into a generated chunk enrichment
         // by storage. It has no separate declaration in the public catalog.
@@ -394,33 +423,148 @@ const DefaultTextRoutes = struct {
         }
     }
 
-    fn visit(self: *DefaultTextRoutes, a: A, value: V, comptime action: Action) !void {
-        if (action == .retain and self.routes.count() == 0) return;
-        switch (value) {
-            .object => |object| {
-                if (object.get("enrichments")) |entries| if (entries == .array) {
-                    for (entries.array.items) |config| {
-                        if (config != .object) continue;
-                        const name = config.object.get("name") orelse continue;
-                        if (name != .string) continue;
-                        if (action == .collect) {
-                            const kind = try defaultTextProducer(a, config) orelse continue;
-                            try self.routes.put(a, name.string, kind);
-                        } else {
-                            const prior = self.routes.get(name.string) orelse continue;
-                            if (try defaultTextProducer(a, config) == prior) _ = self.routes.remove(name.string);
-                        }
-                    }
-                };
-                for (object.keys(), object.values()) |name, child| {
-                    if (child != .object and child != .array) continue;
-                    if (std.mem.eql(u8, name, "enrichments") or @import("index_metadata.zig").isOpaqueEntry(name)) continue;
-                    try self.visit(a, child, action);
-                }
-            },
-            .array => |array| for (array.items) |child| try self.visit(a, child, action),
-            else => {},
+    fn collect(self: *DefaultTextRoutes, a: A, name: []const u8, config: V) !void {
+        const kind = try defaultTextProducer(a, config) orelse return;
+        try self.routes.put(a, name, kind);
+    }
+
+    fn retain(self: *DefaultTextRoutes, a: A, name: []const u8, config: V) !void {
+        const prior = self.routes.get(name) orelse return;
+        if (try defaultTextProducer(a, config) == prior) _ = self.routes.remove(name);
+    }
+};
+
+/// A grouped producer is certified by its own private-unit baseline. A
+/// surviving consumer cannot inherit a different group's already-ready
+/// baseline or exchange private units for primary rows. Check only new
+/// admissions, so previously committed metadata remains replayable.
+fn validateGroupedSourceMutation(out: A, before: []const u8, after: []const u8) !void {
+    if (before.len == 0 or after.len == 0 or std.mem.eql(u8, before, after)) return;
+    // Every group declares group_by. Escaped keys still need decoding.
+    for ([_][]const u8{ before, after }) |bytes| {
+        if (std.mem.indexOf(u8, bytes, "\"group_by\"") != null or std.mem.indexOf(u8, bytes, "\\u") != null) break;
+    } else return;
+    var arena = std.heap.ArenaAllocator.init(out);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var old = try GroupRoutes.init(a, before);
+    var next = try GroupRoutes.init(a, after);
+    if (!old.grouped and !next.grouped) return;
+
+    const PhysicalIndexes = @import("index_metadata.zig").PhysicalIndexes;
+    const incarnation = @import("index_incarnation.zig");
+    var consumers: std.StringHashMapUnmanaged(PhysicalIndexes.Entry) = .empty;
+    var previous = try PhysicalIndexes.init(old.root.object);
+    while (try previous.next()) |entry| try consumers.put(a, entry.name, entry);
+    var checked: std.StringHashMapUnmanaged(void) = .empty;
+    var current = try PhysicalIndexes.init(next.root.object);
+    while (try current.next()) |entry| {
+        const prior = consumers.get(entry.name) orelse continue;
+        if (incarnation.get(entry.config)) |fresh| if (incarnation.get(prior.config) != fresh) continue;
+        const inputs = try old.inputs(a, prior);
+        if (inputs.count() == 0) continue;
+        const retained = try next.inputs(a, entry);
+        for (inputs.keys()) |name| {
+            if (!retained.contains(name) or (try checked.getOrPut(a, name)).found_existing) continue;
+            if (!std.meta.eql(try old.identity(a, name), try next.identity(a, name))) return error.EnrichmentInUse;
         }
+    }
+}
+
+const GroupRoutes = struct {
+    const groups = @import("../storage/db/group_sources.zig");
+    const Names = std.StringArrayHashMapUnmanaged(void);
+    const Route = struct {
+        name: []const u8,
+        kind: enum { group, ordinary },
+        source_artifact_name: []const u8,
+        source: V,
+    };
+
+    root: V,
+    routes: std.StringArrayHashMapUnmanaged(Route) = .empty,
+    grouped: bool = false,
+    defaults: ?Names = null,
+
+    fn init(a: A, bytes: []const u8) !GroupRoutes {
+        var self: GroupRoutes = .{ .root = try std.json.parseFromSliceLeaky(V, a, bytes, .{}) };
+        if (self.root != .object) return error.InvalidTableIndexMetadata;
+        try visitEnrichments(a, self.root, &self, collect);
+        return self;
+    }
+
+    fn collect(self: *GroupRoutes, a: A, name: []const u8, config: V) !void {
+        const kind = config.object.get("kind") orelse V.null;
+        const grouped = kind == .string and std.mem.eql(u8, kind.string, "group");
+        const upstream = config.object.get("source_artifact_name") orelse V.null;
+        if (!grouped and (upstream != .string or upstream.string.len == 0)) return;
+        self.grouped = self.grouped or grouped;
+        try self.routes.put(a, name, .{
+            .name = name,
+            .kind = if (grouped) .group else .ordinary,
+            .source_artifact_name = if (upstream == .string) upstream.string else "",
+            .source = config.object.get("source") orelse .null,
+        });
+    }
+
+    fn identity(self: *const GroupRoutes, a: A, name: []const u8) !?groups.Digest {
+        if (!self.grouped) return null;
+        const root = @import("../storage/db/enrichment/enrichment_types.zig").groupRoot(self.routes.values(), name) orelse return null;
+        const config = try record_reader.parseFromValueLeaky(groups.Config, a, self.routes.get(root).?.source, .{ .ignore_unknown_fields = true });
+        return groups.definitionDigest(root, config);
+    }
+
+    fn inputs(self: *GroupRoutes, a: A, entry: @import("index_metadata.zig").PhysicalIndexes.Entry) !Names {
+        var names: Names = .empty;
+        if (entry.config != .object or entry.definition != .object) return names;
+        const config = entry.config.object;
+        const kind = entry.definition.object.get("type") orelse V.null;
+        if (kind == .string and (std.mem.eql(u8, kind.string, "algebraic") or std.mem.eql(u8, kind.string, "relational"))) return names;
+        if (config.get("sources")) |sources| if (sources == .array) {
+            for (sources.array.items) |source| try addSource(a, &names, source);
+        };
+        if (kind == .string and std.mem.eql(u8, kind.string, "embeddings")) {
+            if (names.count() != 0) return names;
+            if (config.get("external")) |external| if (external == .bool and external.bool) return names;
+            // The stored generator owns the embedding. Its chunk name is
+            // an output, not an input to the vector projection.
+            if (entry.stored) {
+                if (config.get("generator")) |generator| if (generator == .object) {
+                    const name = generator.object.get("embedding_name") orelse V{ .string = entry.name };
+                    if (name == .string) try names.put(a, name.string, {});
+                    return names;
+                };
+            }
+            if (config.get("embedding_name")) |name| {
+                if (name == .string) try names.put(a, name.string, {});
+            } else if (config.get("embedder")) |embedder| {
+                if (embedder == .object) try names.put(a, entry.name, {});
+            }
+            return names;
+        }
+        if (kind == .string and std.mem.eql(u8, kind.string, "graph")) {
+            if (config.get("source")) |source| try addSource(a, &names, source);
+            return names;
+        }
+        for ([_][]const u8{ "artifact_name", "chunk_name" }) |field| {
+            const name = config.get(field) orelse continue;
+            if (name == .string and name.string.len != 0) try names.put(a, name.string, {});
+        }
+        if (names.count() != 0) return names;
+        if (defaultTextConsumer(entry)) {
+            if (self.defaults == null) {
+                try addDefaultTextSources(a, self.root, &names);
+                self.defaults = names;
+            }
+            return self.defaults.?;
+        }
+        return names;
+    }
+
+    fn addSource(a: A, names: *Names, source: V) !void {
+        if (source != .object) return;
+        const name = source.object.get("artifact") orelse return;
+        if (name == .string and name.string.len != 0) try names.put(a, name.string, {});
     }
 };
 
@@ -762,7 +906,7 @@ pub fn put(a: A, bytes: []const u8, name: []const u8, request: Request, readines
     if (current == null and aliases.object.count() >= max_aliases_per_table) return error.IndexAliasReceiptCapacity;
     var previous: ?[]const u8 = null;
     if (current) |value| {
-        const resource = try std.json.parseFromValueLeaky(Resource, scratch, value, .{});
+        const resource = try record_reader.parseFromValueLeaky(Resource, scratch, value, .{});
         // Reconcile a lost response before checking the caller's old expected
         // target or today's readiness. A retry never performs a second swap.
         if (std.mem.eql(u8, resource.idempotency_key, request.idempotency_key)) {
@@ -796,7 +940,7 @@ pub fn put(a: A, bytes: []const u8, name: []const u8, request: Request, readines
         if (old.* != .array) return error.InvalidTableIndexMetadata;
         var retained = V{ .array = std.array_list.Managed(V).init(scratch) };
         for (old.array.items) |entry| {
-            const receipt = try std.json.parseFromValueLeaky(Receipt, scratch, entry, .{});
+            const receipt = try record_reader.parseFromValueLeaky(Receipt, scratch, entry, .{});
             if (now_ms -| receipt.response.swapped_at_ms <= receipt_lifetime_ms) try retained.array.append(entry);
         }
         old.* = retained;
@@ -805,7 +949,7 @@ pub fn put(a: A, bytes: []const u8, name: []const u8, request: Request, readines
     if (entries.array.items.len >= max_receipts_per_alias) return error.IndexAliasReceiptCapacity;
     const receipt = try std.json.Stringify.valueAlloc(scratch, Receipt{
         .request = request,
-        .response = try std.json.parseFromSliceLeaky(Resource, scratch, encoded, .{}),
+        .response = try record_reader.parseFromSliceLeaky(Resource, scratch, encoded, .{}),
     }, .{});
     try entries.array.append(try std.json.parseFromSliceLeaky(V, scratch, receipt, .{}));
     try ledger.object.put(scratch, name, entries);

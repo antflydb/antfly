@@ -16,6 +16,7 @@
 //! Administrator SQL for durable policies. Disabled tables retain drafts;
 //! metadata atomically enqueues successor epochs for enabled-table changes.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ast = @import("antfly_local_sources").sql_ast;
 const catalog = @import("antfly_local_sources").sql_catalog;
 const scalar = @import("antfly_local_sources").sql_scalar;
@@ -35,7 +36,7 @@ const SettingLoader = struct {
         context.setting_read_principal = scope.principal;
         const bytes = try self.server.source.systemCatalog(alloc, context, .{ .setting_snapshot = scope });
         defer alloc.free(bytes);
-        const snapshot = try std.json.parseFromSliceLeaky(settings.RawSnapshot, alloc, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(settings.RawSnapshot, alloc, bytes, .{ .allocate = .alloc_always });
         return server_mod.authorizeSqlRoleDefaults(self.server, alloc, snapshot);
     }
 };
@@ -68,7 +69,7 @@ fn bindRoles(server: *server_mod.ApiHttpServer, context: operation.RequestContex
         var private = context;
         private.setting_admin = true;
         const bytes = try server.source.systemCatalog(a, private, .{ .sql_authorization_read = request });
-        const cut = try std.json.parseFromSliceLeaky(authorization.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+        const cut = try record_reader.parseFromSliceLeaky(authorization.Snapshot, a, bytes, .{ .allocate = .alloc_always });
         try cut.validate(a, request);
         roles = cut.roles;
     }
@@ -106,7 +107,7 @@ pub fn definitionCut(server: *server_mod.ApiHttpServer, a: std.mem.Allocator, co
         error.UnsupportedOperation => try server.source.systemCatalog(a, context, .snapshot),
         else => return err,
     };
-    return request.select(try std.json.parseFromSliceLeaky(domain.State, a, bytes, .{ .allocate = .alloc_always }));
+    return request.select(try record_reader.parseFromSliceLeaky(domain.State, a, bytes, .{ .allocate = .alloc_always }));
 }
 
 fn findPolicy(state: domain.State, table_id: u64, name: []const u8) ?policies.Record {
@@ -142,7 +143,7 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
     defer arena.deinit();
     const a = arena.allocator();
     const resolved_bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = .{ .targets = &.{target}, .include_query_definitions = true, .include_source_epoch = context.bound_catalog_incarnation != null } });
-    const resolved = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, resolved_bytes, .{ .allocate = .alloc_always });
+    const resolved = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, resolved_bytes, .{ .allocate = .alloc_always });
     try context.checkCatalogIncarnation(resolved.source_epoch);
     if (resolved.tables.len != 1) return error.InvalidSqlBackendResponse;
     if (expected_id) |id| if (id != (if (resolved.tables[0]) |t| t.table_id else 0)) return error.CatalogGenerationChanged;
@@ -159,7 +160,7 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
         internal.row_policy_install_authority = true;
         internal.setting_admin = true;
         const bytes = try server.source.systemCatalog(a, internal, .{ .policy_publication_status = physical.table_id });
-        break :blk try std.json.parseFromSliceLeaky(?policies.PublicationStamp, a, bytes, .{});
+        break :blk try record_reader.parseFromSliceLeaky(?policies.PublicationStamp, a, bytes, .{});
     } else null;
     const known = if (bound) |objects| objects.policy else null;
     const state = try definitionCut(server, a, context, .{ .table_id = physical.table_id, .name = ddl.name, .id = if (known) |p| if (p.id != 0) p.id else null else null });

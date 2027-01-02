@@ -16,6 +16,9 @@ if TYPE_CHECKING:
     from ..models.query_result_base_aggregations import QueryResultBaseAggregations
     from ..models.query_result_base_evaluation import QueryResultBaseEvaluation
     from ..models.query_result_base_graph_metric_results import QueryResultBaseGraphMetricResults
+    from ..models.search_read_freshness import SearchReadFreshness
+    from ..models.search_read_observation import SearchReadObservation
+    from ..models.search_shard_read import SearchShardRead
 
 
 T = TypeVar("T", bound="QueryResult")
@@ -38,6 +41,13 @@ class QueryResult:
             complete physical generation; lake tokens retain the archive publication, metadata and accepted WAL cut, for the
             configured retention period (default five minutes; maximum one hour). Every use rechecks access, incarnation and
             recipe. Unavailable retained generations return 409.
+        consistency (SearchReadObservation | Unset):
+        freshness (SearchReadFreshness | Unset):
+        revision_token (str | Unset): Opaque lower bound for subsequent reads on this table. Does not pin storage. A
+            change in revision domain can invalidate the token.
+        shard_reads (list[SearchShardRead] | Unset): Published observations for a coordinated read across independent
+            shard revision spaces. Replaces top-level consistency and freshness. Revisions are comparable only within the
+            same shard. A scalar minimum_revision cannot describe this frontier.
         live_read (bool | Unset): True when an ordered query read live state because this deployment's storage (Lite)
             cannot retain a snapshot. No remote_snapshot is returned, so the page cannot be continued with search_after or
             search_before.
@@ -62,6 +72,10 @@ class QueryResult:
     source_ranking: QueryResultBaseSourceRanking | Unset = UNSET
     next_source_cursor: str | Unset = UNSET
     remote_snapshot: str | Unset = UNSET
+    consistency: SearchReadObservation | Unset = UNSET
+    freshness: SearchReadFreshness | Unset = UNSET
+    revision_token: str | Unset = UNSET
+    shard_reads: list[SearchShardRead] | Unset = UNSET
     live_read: bool | Unset = UNSET
     evaluation: QueryResultBaseEvaluation | Unset = UNSET
     hits: QueryHits | Unset = UNSET
@@ -89,6 +103,23 @@ class QueryResult:
         next_source_cursor = self.next_source_cursor
 
         remote_snapshot = self.remote_snapshot
+
+        consistency: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.consistency, Unset):
+            consistency = self.consistency.to_dict()
+
+        freshness: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.freshness, Unset):
+            freshness = self.freshness.to_dict()
+
+        revision_token = self.revision_token
+
+        shard_reads: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.shard_reads, Unset):
+            shard_reads = []
+            for shard_reads_item_data in self.shard_reads:
+                shard_reads_item = shard_reads_item_data.to_dict()
+                shard_reads.append(shard_reads_item)
 
         live_read = self.live_read
 
@@ -136,6 +167,14 @@ class QueryResult:
             field_dict["next_source_cursor"] = next_source_cursor
         if remote_snapshot is not UNSET:
             field_dict["remote_snapshot"] = remote_snapshot
+        if consistency is not UNSET:
+            field_dict["consistency"] = consistency
+        if freshness is not UNSET:
+            field_dict["freshness"] = freshness
+        if revision_token is not UNSET:
+            field_dict["revision_token"] = revision_token
+        if shard_reads is not UNSET:
+            field_dict["shard_reads"] = shard_reads
         if live_read is not UNSET:
             field_dict["live_read"] = live_read
         if evaluation is not UNSET:
@@ -165,6 +204,9 @@ class QueryResult:
         from ..models.query_result_base_aggregations import QueryResultBaseAggregations
         from ..models.query_result_base_evaluation import QueryResultBaseEvaluation
         from ..models.query_result_base_graph_metric_results import QueryResultBaseGraphMetricResults
+        from ..models.search_read_freshness import SearchReadFreshness
+        from ..models.search_read_observation import SearchReadObservation
+        from ..models.search_shard_read import SearchShardRead
 
         d = dict(src_dict)
         took = d.pop("took")
@@ -183,6 +225,31 @@ class QueryResult:
         next_source_cursor = d.pop("next_source_cursor", UNSET)
 
         remote_snapshot = d.pop("remote_snapshot", UNSET)
+
+        _consistency = d.pop("consistency", UNSET)
+        consistency: SearchReadObservation | Unset
+        if isinstance(_consistency, Unset):
+            consistency = UNSET
+        else:
+            consistency = SearchReadObservation.from_dict(_consistency)
+
+        _freshness = d.pop("freshness", UNSET)
+        freshness: SearchReadFreshness | Unset
+        if isinstance(_freshness, Unset):
+            freshness = UNSET
+        else:
+            freshness = SearchReadFreshness.from_dict(_freshness)
+
+        revision_token = d.pop("revision_token", UNSET)
+
+        _shard_reads = d.pop("shard_reads", UNSET)
+        shard_reads: list[SearchShardRead] | Unset = UNSET
+        if _shard_reads is not UNSET:
+            shard_reads = []
+            for shard_reads_item_data in _shard_reads:
+                shard_reads_item = SearchShardRead.from_dict(shard_reads_item_data)
+
+                shard_reads.append(shard_reads_item)
 
         live_read = d.pop("live_read", UNSET)
 
@@ -239,6 +306,10 @@ class QueryResult:
             source_ranking=source_ranking,
             next_source_cursor=next_source_cursor,
             remote_snapshot=remote_snapshot,
+            consistency=consistency,
+            freshness=freshness,
+            revision_token=revision_token,
+            shard_reads=shard_reads,
             live_read=live_read,
             evaluation=evaluation,
             hits=hits,

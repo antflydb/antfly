@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const artifacts_mod = @import("../artifacts/mod.zig");
@@ -1345,7 +1347,7 @@ pub const CatalogService = struct {
             var mutation = try api_codec.decodeMutationAlloc(self.alloc, payload);
             defer mutation.deinit(self.alloc);
             if (mutation.kind != .catalog) return error.InvalidWal;
-            var parsed = try std.json.parseFromSlice(catalog_types.CatalogUpdate, self.alloc, mutation.body orelse return error.InvalidWal, .{});
+            var parsed = try record_reader.parseFromSlice(catalog_types.CatalogUpdate, self.alloc, mutation.body orelse return error.InvalidWal, .{});
             defer parsed.deinit();
             self.store.applyCatalogUpdate(namespace, current.fence.epoch, parsed.value) catch |err| switch (err) {
                 error.PreconditionFailed => continue,
@@ -1692,7 +1694,7 @@ fn deriveHeadFullTextIndexActionsAlloc(
         });
     }
 
-    std.mem.sort(catalog_types.FullTextIndexPublicationAction, actions.items, {}, lessCatalogFullTextIndexPublicationAction);
+    stable_sort.sort(catalog_types.FullTextIndexPublicationAction, actions.items, {}, lessCatalogFullTextIndexPublicationAction);
     return try actions.toOwnedSlice(alloc);
 }
 
@@ -1729,7 +1731,7 @@ fn deriveHeadNamedArtifactActionsAlloc(
         }
     }
 
-    std.mem.sort(catalog_types.NamedArtifactPublicationAction, actions.items, {}, lessCatalogNamedArtifactPublicationAction);
+    stable_sort.sort(catalog_types.NamedArtifactPublicationAction, actions.items, {}, lessCatalogNamedArtifactPublicationAction);
     return try actions.toOwnedSlice(alloc);
 }
 
@@ -1767,7 +1769,7 @@ fn deriveHeadGraphIndexActionsAlloc(
         });
     }
 
-    std.mem.sort(catalog_types.NamedArtifactPublicationAction, actions.items, {}, lessCatalogNamedArtifactPublicationAction);
+    stable_sort.sort(catalog_types.NamedArtifactPublicationAction, actions.items, {}, lessCatalogNamedArtifactPublicationAction);
     return try actions.toOwnedSlice(alloc);
 }
 
@@ -1984,7 +1986,7 @@ fn planNamedIndexActionsAlloc(
         });
     }
 
-    std.mem.sort(publication_plan.NamedArtifactAction, actions.items, {}, lessNamedArtifactAction);
+    stable_sort.sort(publication_plan.NamedArtifactAction, actions.items, {}, lessNamedArtifactAction);
     return try actions.toOwnedSlice(alloc);
 }
 
@@ -2040,7 +2042,7 @@ fn planIndexConfigActionsAlloc(
         });
     }
 
-    std.mem.sort(catalog_types.IndexConfigPublicationStatus, actions.items, {}, lessIndexConfigPublicationStatus);
+    stable_sort.sort(catalog_types.IndexConfigPublicationStatus, actions.items, {}, lessIndexConfigPublicationStatus);
     return try actions.toOwnedSlice(alloc);
 }
 
@@ -2233,7 +2235,7 @@ fn planFullTextIndexActionsAlloc(
         });
     }
 
-    std.mem.sort(publication_plan.FullTextIndexAction, actions.items, {}, lessFullTextIndexAction);
+    stable_sort.sort(publication_plan.FullTextIndexAction, actions.items, {}, lessFullTextIndexAction);
     return try actions.toOwnedSlice(alloc);
 }
 

@@ -40,6 +40,7 @@
 //!   [quantized set]         protobuf-encoded RaBitQuantizedVectorSet
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const vec = @import("antfly_vector").vector;
 const quantizer_mod = @import("antfly_vector").quantizer;
@@ -361,9 +362,9 @@ pub const RaBitQIndex = struct {
 
         // Sort by distance (ascending for L2, descending for IP)
         if (self.metric == .inner_product) {
-            std.mem.sort(SearchHit, scored, {}, SearchHit.lessThanIP);
+            stable_sort.sort(SearchHit, scored, {}, SearchHit.lessThanIP);
         } else {
-            std.mem.sort(SearchHit, scored, {}, SearchHit.lessThanL2);
+            stable_sort.sort(SearchHit, scored, {}, SearchHit.lessThanL2);
         }
 
         // Deduplicate by doc_id, keeping best score

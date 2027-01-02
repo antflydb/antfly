@@ -16,6 +16,8 @@
 //! Authoritative all-owner readiness. The first ready shard is never a table
 //! coverage proof. Every collection revalidates the exact metadata incarnation.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const wire = @import("antfly_indexes_openapi").types;
 const metadata = @import("../../metadata/table_manager.zig");
 const tables = @import("../tables.zig");
@@ -170,7 +172,7 @@ fn collectSelected(alloc: std.mem.Allocator, source: anytype, reader: reads.Tabl
         try owners.append(temporary, owner);
     };
     if (owners.items.len == 0) return error.Unavailable;
-    std.mem.sort(*const metadata.RangeRecord, owners.items, {}, struct {
+    stable_sort.sort(*const metadata.RangeRecord, owners.items, {}, struct {
         fn less(_: void, a: *const metadata.RangeRecord, b: *const metadata.RangeRecord) bool {
             return std.mem.lessThan(u8, a.start_key, b.start_key);
         }
@@ -198,11 +200,11 @@ fn collectSelected(alloc: std.mem.Allocator, source: anytype, reader: reads.Tabl
         defer response_arena.deinit();
         const response_alloc = response_arena.allocator();
         const values = if (index_name) |selected| blk: {
-            const value = try std.json.parseFromSliceLeaky(native.Status, response_alloc, response.json, .{});
+            const value = try record_reader.parseFromSliceLeaky(native.Status, response_alloc, response.json, .{});
             const values = try response_alloc.alloc(native.NamedStatus, 1);
             values[0] = .{ .name = selected, .status = value };
             break :blk values;
-        } else (try std.json.parseFromSliceLeaky(native.Batch, response_alloc, response.json, .{})).statuses;
+        } else (try record_reader.parseFromSliceLeaky(native.Batch, response_alloc, response.json, .{})).statuses;
         if (values.len != statuses.len) return error.PreparedGenerationChanged;
         const seen = try response_alloc.alloc(bool, statuses.len);
         @memset(seen, false);
@@ -271,7 +273,7 @@ fn collectSelected(alloc: std.mem.Allocator, source: anytype, reader: reads.Tabl
 /// Standard /indexes resource envelope, with one uniform stats shape for the
 /// aggregate and individual shards. No artifact-index readiness is fabricated.
 pub fn encodeResource(alloc: std.mem.Allocator, config_json: []const u8, status_json: []const u8) ![]u8 {
-    var parsed = try std.json.parseFromSlice(wire.RelationalIndexStatus, alloc, status_json, .{});
+    var parsed = try record_reader.parseFromSlice(wire.RelationalIndexStatus, alloc, status_json, .{});
     defer parsed.deinit();
     return encodeResourceValue(alloc, config_json, parsed.value);
 }

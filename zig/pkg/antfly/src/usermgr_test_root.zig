@@ -22,5 +22,9 @@ test {
     _ = @import("usermgr/mod.zig");
 }
 
+test "usermgr.password snapshot rejects a rotation or replacement during verification" {
+    try @import("antfly_local_sources").usermgr_user_manager.checkPasswordSnapshotRevalidation();
+}
+
 /// Server fixtures retain this compilation root's source and type identity.
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};

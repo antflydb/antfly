@@ -507,6 +507,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         const run_readout_training = ctx.addRunArtifact(readout_training_test);
         run_readout_training.has_side_effects = true;
         ctx.step("test-cuda-inkling2-backward-readout", "Run native Inkling 2 vocabulary loss, decoder adjoints, and all-adapter updates").dependOn(&run_readout_training.step);
+        ctx.step("install-test-cuda-inkling2-backward-readout", "Install the Inkling 2 vocabulary loss and adjoint test binary as inkling2-backward-readout-tests (run under the GPU lock)").dependOn(&b.addInstallArtifact(readout_training_test, .{ .dest_sub_path = "inkling2-backward-readout-tests" }).step);
         const inkling_moe_root = b.createModule(.{ .root_source_file = ctx.path("src/test_cuda_inkling2_moe.zig"), .target = ctx.target, .optimize = ctx.optimize });
         var inkling_moe_imports = suite.tests.root_module.import_table.iterator();
         while (inkling_moe_imports.next()) |entry| inkling_moe_root.addImport(entry.key_ptr.*, entry.value_ptr.*);

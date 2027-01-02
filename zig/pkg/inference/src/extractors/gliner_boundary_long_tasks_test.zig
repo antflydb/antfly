@@ -287,10 +287,7 @@ fn one(cb: *const @import("../ops/ops.zig").ComputeBackend, a: Allocator, config
     options.limits.plan.max_memory_bytes = 4 * mib;
     options.limits.merge.max_input_candidates = 2048;
     options.pipeline.max_output_values = output_cap;
-    return if (cb.kind() != .native)
-        executor.executeDevice(cb, a, config, tokenizer, &request.items[0], options)
-    else
-        executor.executeNative(cb, a, config, tokenizer, &request.items[0], options);
+    return executor.executeDevice(cb, a, config, tokenizer, &request.items[0], options);
 }
 
 const Backend = enum { native, metal, cuda };

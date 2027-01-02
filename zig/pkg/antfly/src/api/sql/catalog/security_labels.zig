@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const ast = local.sql_ast;
 const catalog = local.sql_catalog;
@@ -60,7 +61,7 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
         private.sql_selinux_ingress = null;
         if (class == .procedure) {
             const bytes = try server.source.systemCatalog(a, private, .{ .sql_routine_snapshot = .{ .targets = scopes, .signature = signature } });
-            const snapshot = try std.json.parseFromSliceLeaky(@import("../../../system_catalog/routines.zig").Snapshot, a, bytes, .{});
+            const snapshot = try record_reader.parseFromSliceLeaky(@import("../../../system_catalog/routines.zig").Snapshot, a, bytes, .{});
             try snapshot.validate(.{ .targets = scopes, .signature = signature });
             read_revision = snapshot.revision;
             target = snapshot.scopes[(snapshot.found orelse return error.SqlUndefinedProcedure).scope].target;
@@ -68,7 +69,7 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
             const relations = try a.alloc(local.system_catalog_domain.RelationTarget, scopes.len);
             for (scopes, relations) |scope, *relation| relation.* = .{ .database = scope.database, .namespace = scope.namespace, .name = scope.table };
             const bytes = try server.source.systemCatalog(a, private, .{ .resolve_many = .{ .relations = relations } });
-            const resolved = try std.json.parseFromSliceLeaky(local.system_catalog_domain.ResolvedMany, a, bytes, .{});
+            const resolved = try record_reader.parseFromSliceLeaky(local.system_catalog_domain.ResolvedMany, a, bytes, .{});
             try resolved.validateRelations(.{ .relations = relations });
             read_revision = resolved.revision;
             var selected = false;
@@ -87,7 +88,7 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
         private.sql_selinux_ingress = null;
         const lookup: local.system_catalog_domain.ResolveMany = .{ .relations = &.{.{ .database = target.database, .namespace = target.namespace, .name = target.table }} };
         const bytes = try server.source.systemCatalog(a, private, .{ .resolve_many = lookup });
-        const resolved = try std.json.parseFromSliceLeaky(local.system_catalog_domain.ResolvedMany, a, bytes, .{});
+        const resolved = try record_reader.parseFromSliceLeaky(local.system_catalog_domain.ResolvedMany, a, bytes, .{});
         try resolved.validateRelations(lookup);
         const found = resolved.relations[0] orelse return error.TableNotFound;
         read_revision = resolved.revision;

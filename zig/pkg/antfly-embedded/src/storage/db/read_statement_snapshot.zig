@@ -16,12 +16,24 @@
 //! Owner-local retained visibility cut. It never crosses the native boundary.
 const Source = @import("read_session_source_types").types;
 pub const Graph = struct {
+    owner: *Source.GraphReadOwner,
     read: Source.graph_types.GraphIndex.RetainedEdgeRead,
     proof: @import("read_session_types").types.graph_snapshot.Proof,
+
+    pub fn deinit(self: *@This()) void {
+        self.read.deinit();
+        self.owner.release();
+    }
 };
 pub const Implementation = struct {
+    /// A delayed scan must use the physical owner of this local cut. A
+    /// restored copy can have the same logical frontier and schema.
+    pub fn requireOwner(self: *const @This(), store: *Source.store.DocStore) !void {
+        if (!self.read.belongsTo(store)) return error.PreparedGenerationChanged;
+    }
     read_at_ns: u64 = 0,
     graphs: []Graph = &.{},
+    text: ?Source.text_rows.Projection = null,
     graph_allocator: ?@import("std").mem.Allocator = null,
     /// Optional immutable index authority captured with the primary cut.
     /// Legacy delayed SQL readers deliberately retain only the primary path.
@@ -37,10 +49,13 @@ pub const Implementation = struct {
 
     pub fn deinit(self: *@This()) void {
         if (self.indexes) |*indexes| indexes.deinit();
-        self.read.abort();
-        for (self.graphs) |*graph| graph.read.deinit();
+        if (self.text) |text| text.deinit();
+        for (self.graphs) |*graph| graph.deinit();
         if (self.graph_allocator) |alloc| alloc.free(self.graphs);
         if (self.row_policy_lease) |*lease| lease.release();
+        // Keep the storage mount and its key dependencies through graph
+        // owner release, which may reclaim the last retired generation.
+        self.read.abort();
         self.* = undefined;
     }
 };

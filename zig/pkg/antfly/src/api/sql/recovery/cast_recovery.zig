@@ -16,6 +16,7 @@
 //! Compact recovery for callable mutations on the shared catalog outcome ring.
 //! The token binds a nonce/digest and target, never function text or authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const casts = @import("../../../system_catalog/casts.zig");
@@ -55,7 +56,7 @@ pub fn newReceipt(a: A, scratch: A, request: casts.OutcomeRequest, revision: u64
     return withToken(a, request, token);
 }
 pub fn decodeOutcome(a: A, bytes: []const u8, request: casts.OutcomeRequest, revision: u64) ?casts.Outcome {
-    const result = (std.json.parseFromSliceLeaky(?casts.Outcome, a, bytes, .{}) catch return null) orelse return null;
+    const result = (record_reader.parseFromSliceLeaky(?casts.Outcome, a, bytes, .{}) catch return null) orelse return null;
     if (result == .success) {
         const value = result.success;
         value.validate() catch return null;
@@ -75,7 +76,7 @@ fn liveDatabase(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
         error.CatalogGenerationChanged => return null,
         else => return err,
     };
-    const snapshot = try std.json.parseFromSliceLeaky(casts.Snapshot, a, bytes, .{});
+    const snapshot = try record_reader.parseFromSliceLeaky(casts.Snapshot, a, bytes, .{});
     try snapshot.validate(lookup);
     if (!std.mem.eql(u8, &snapshot.incarnation, &request.incarnation)) return null;
     const database = snapshot.database orelse return null;
@@ -101,10 +102,10 @@ pub fn recoverIfCast(server: *http.ApiHttpServer, identity: ?http.AuthenticatedI
     const size = base64.Decoder.calcSizeForSlice(encoded) catch return error.InvalidSqlRecoveryToken;
     const bytes = try scratch.alloc(u8, size);
     base64.Decoder.decode(bytes, encoded) catch return error.InvalidSqlRecoveryToken;
-    const header = std.json.parseFromSliceLeaky(struct { version: u8, kind: common.Receipt.Kind }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
+    const header = record_reader.parseFromSliceLeaky(struct { version: u8, kind: common.Receipt.Kind }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
     if (header.version != 3 and header.kind != .cast) return null;
     if (header.version != 3 or header.kind != .cast) return error.InvalidSqlRecoveryToken;
-    const token = std.json.parseFromSliceLeaky(Token, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidSqlRecoveryToken;
+    const token = record_reader.parseFromSliceLeaky(Token, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidSqlRecoveryToken;
     token.request.validate() catch return error.InvalidSqlRecoveryToken;
     try context.ensureActive();
     _ = try liveDatabase(server, identity, context, scratch, token.request);

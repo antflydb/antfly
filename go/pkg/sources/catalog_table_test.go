@@ -175,6 +175,35 @@ func TestPublisherCreatesCatalogThroughExistingTableRoute(t *testing.T) {
 	}
 }
 
+type catalogPageFailure struct {
+	CatalogTableClient
+	page []byte
+}
+
+func (c catalogPageFailure) Query(context.Context, string, []byte) ([]byte, error) {
+	return c.page, nil
+}
+
+func TestCatalogFailureDoesNotConfuseAuthorizationOrMalformedPageWithOutage(t *testing.T) {
+	for _, tc := range []struct {
+		body      string
+		temporary bool
+	}{
+		{`{"responses":[{"status":503,"error":"unavailable"}]}`, true},
+		{`{"responses":[{"status":504}]}`, true},
+		{`{"responses":[{"status":403}]}`, false},
+		{`{"responses":[{"status":503},{"status":200}]}`, false},
+		{`{"responses":[{"status":200}]}`, false},
+		{`{"responses":`, false},
+	} {
+		store := CatalogStore{Client: catalogPageFailure{page: []byte(tc.body)}}
+		records, err := store.Read(t.Context(), []string{"docs"})
+		if records != nil || err == nil || (err == ErrCatalogUnavailable) != tc.temporary {
+			t.Fatalf("catalog error classification for %q returned %v, %v", tc.body, records, err)
+		}
+	}
+}
+
 type catalogBudgetClient struct {
 	CatalogTableClient
 	budgets []int64

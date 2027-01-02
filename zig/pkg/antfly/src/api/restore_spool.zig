@@ -22,17 +22,37 @@ const std = @import("std");
 const local = @import("antfly_local_sources");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const native = local.storage_db_native_backup;
-pub const Cipher = local.storage_lite_file_cipher.FileCipher;
+const FileCipher = local.storage_lite_file_cipher.FileCipher;
 const record = local.common_secret_record;
 const FileReader = local.storage_backup_codec.FileReader;
 pub const block_bytes = 64 * 1024;
-pub const overhead = Cipher.overhead;
+pub const overhead = FileCipher.overhead;
 const record_bytes = block_bytes + overhead;
 const body_domain = "antfly/restore/spool/body/v1";
 pub const key_name = "source.spool.key";
 const key_domain = "antfly/restore/spool/key/v1";
 const key_payload_bytes = 49;
 const Envelope = record.KeyEnvelope(key_payload_bytes, error.InvalidRestoreSourceCheckpoint);
+
+/// The cipher and its public receipt move together into a spool, decoder
+/// or retained view. Child files inherit the tree's wrapping authority.
+pub const Cipher = struct {
+    file: FileCipher,
+    registration: record.KeyDependency.Registration,
+
+    pub fn deinit(self: *Cipher) void {
+        self.file.deinit();
+        self.registration.deinit();
+    }
+
+    pub fn sealAt(self: *const Cipher, io: std.Io, comptime domain: []const u8, offset: u64, binding: anytype, plaintext: []const u8, stored: []u8) !void {
+        return self.file.sealAt(io, domain, offset, binding, plaintext, stored);
+    }
+
+    pub fn openAt(self: *const Cipher, comptime domain: []const u8, offset: u64, binding: anytype, stored: []const u8, plain: []u8) !void {
+        return self.file.openAt(domain, offset, binding, stored, plain);
+    }
+};
 
 fn envelope(provider: record.KeyProvider, owner: []const u8) Envelope {
     return .{ .provider = provider, .identity = .{ .scope = key_domain, .key = owner, .revision = 1 } };
@@ -92,25 +112,31 @@ pub fn openCipher(alloc: std.mem.Allocator, io: std.Io, root: []const u8, protec
         defer alloc.free(bytes);
         var secret: [key_payload_bytes]u8 = undefined;
         defer std.crypto.secureZero(u8, &secret);
-        _ = try unlock(binding, bytes, &secret);
-        return .{ .file_id = secret[1..17].*, .key = secret[17..49].*, .suite = .aes256_gcm };
+        const dependency = try unlock(binding, bytes, &secret);
+        const registration = try dependency.register(alloc);
+        return .{
+            .file = .{ .file_id = secret[1..17].*, .key = secret[17..49].*, .suite = .aes256_gcm },
+            .registration = registration,
+        };
     }
     if (try present(io, protected_path)) return error.InvalidRestoreSourceCheckpoint;
-    var cipher = try Cipher.createWithSuite(io, .aes256_gcm);
-    errdefer cipher.deinit();
+    var cipher = try FileCipher.createWithSuite(io, .aes256_gcm);
+    defer cipher.deinit();
     var secret: [key_payload_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &secret);
     secret[0] = 2;
     secret[1..17].* = cipher.file_id;
     secret[17..49].* = cipher.key;
-    const sealed = try binding.wrap(alloc, io, &secret);
-    defer alloc.free(sealed);
+    const wrapped = try binding.wrapTracked(alloc, io, &secret);
+    defer alloc.free(wrapped.encoded);
+    var registration = try wrapped.dependency.register(alloc);
+    errdefer registration.deinit();
     const proposed = try std.fs.path.join(alloc, &.{ root, key_name ++ ".next" });
     defer alloc.free(proposed);
-    _ = try native.writeFileDurable(io, proposed, sealed);
+    _ = try native.writeFileDurable(io, proposed, wrapped.encoded);
     try std.Io.Dir.rename(.cwd(), proposed, .cwd(), key_path, io);
     try fs.syncDirPortable(io, root);
-    return cipher;
+    return .{ .file = cipher, .registration = registration };
 }
 
 pub fn requireUnprotected(alloc: std.mem.Allocator, io: std.Io, root: []const u8, protected_path: []const u8) !void {
@@ -154,9 +180,9 @@ pub const Spool = struct {
 
     /// Each staged file has its own cipher under the one wrapped tree key.
     pub fn openTreeFile(alloc: std.mem.Allocator, io: std.Io, path: []const u8, total: u64, tree: *const Cipher, identity: []const u8, read_only: bool) !Spool {
-        var cipher: Cipher = .{ .file_id = tree.file_id, .key = undefined, .suite = tree.suite };
-        errdefer cipher.deinit();
-        var derive = std.crypto.auth.hmac.sha2.HmacSha256.init(&tree.key);
+        var cipher: FileCipher = .{ .file_id = tree.file.file_id, .key = undefined, .suite = tree.file.suite };
+        defer cipher.deinit();
+        var derive = std.crypto.auth.hmac.sha2.HmacSha256.init(&tree.file.key);
         defer std.crypto.secureZero(u8, std.mem.asBytes(&derive));
         derive.update("antfly/restore/vector-file/v1\x00");
         derive.update(identity);
@@ -169,8 +195,15 @@ pub const Spool = struct {
         else
             try fs.createFilePortable(io, path, .{ .read = true, .truncate = false, .permissions = .fromMode(0o600) });
         errdefer file.close(io);
-        var spool: Spool = .{ .file = file, .io = io, .total = total, .alloc = alloc, .cipher = cipher, .buffer = buffer };
-        std.crypto.secureZero(u8, &cipher.key);
+        const registration = try tree.registration.value.register(alloc);
+        var spool: Spool = .{
+            .file = file,
+            .io = io,
+            .total = total,
+            .alloc = alloc,
+            .cipher = .{ .file = cipher, .registration = registration },
+            .buffer = buffer,
+        };
         errdefer if (spool.cipher) |*key| key.deinit();
         if (read_only) {
             const info = try file.stat(io);
@@ -239,6 +272,12 @@ pub const Spool = struct {
         try self.cipher.?.sealAt(self.io, body_domain, offset, &[0]u8{}, plain, sealed);
         try self.file.writePositionalAll(self.io, sealed, try self.physicalSize(offset));
         self.cached_block = null;
+    }
+
+    /// Borrow for one verification step. The open spool owns the lifetime
+    /// and the authenticated dependency of both data and verifier progress.
+    pub fn verifierKey(self: *const Spool) ?*const FileCipher {
+        return if (self.cipher) |*cipher| &cipher.file else null;
     }
 
     pub fn reader(self: *Spool) FileReader {

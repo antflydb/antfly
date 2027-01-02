@@ -666,6 +666,7 @@ def collect_sealed_indexes(binary, primary, owner, ring, profile, ref_prefix):
         and item.get("kind")
         not in (
             "index_repair",
+            "index_rebuild_cursor",
             "text_segment",
             "leann_graph",
             "hbc_posting_segment",

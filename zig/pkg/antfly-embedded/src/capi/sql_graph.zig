@@ -141,6 +141,13 @@ fn unavailableCommit(_: *anyopaque, _: A, _: []const cypher.backend.Mutation) !v
 }
 pub fn open(adapter: anytype, a: A, binding: catalog.graph_relation.Binding, request: catalog.Scan, owners: []const *DB, fences: []const DB.StatementReadFence) !catalog.Cursor {
     const handle = adapter.handle orelse return error.UnsupportedSqlExecution;
+    for (binding.dependencies) |table| {
+        const db = try @import("tables.zig").get(handle, table.physical_name);
+        if (db.core.identity_namespace.table_id != table.id or std.mem.indexOfScalar(*DB, owners, db) == null) return error.PreparedGenerationChanged;
+        var view = db.core.acquireSchemaView() orelse return error.PreparedGenerationChanged;
+        defer view.release();
+        if (view.version() != table.schema_version) return error.PreparedGenerationChanged;
+    }
     const self = try a.create(Cursor);
     errdefer a.destroy(self);
     const saved_owners = try a.dupe(*DB, owners);

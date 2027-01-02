@@ -16,6 +16,7 @@
 //! Bounded internal acceptance receipts. Native checkpoint evidence proves
 //! acceptance only; completion, source ACK and reclamation remain separate.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const source = @import("../metadata/source_control.zig");
 const destination = @import("source_destination_plan.zig");
@@ -88,7 +89,7 @@ pub fn accept(a: A, state: source.State, native: admission.Accepted) !@import(".
 pub fn decode(a: A, state: source.State, encoded: []const u8) !Bound {
     if (encoded.len == 0 or encoded.len > max_bytes) return error.InvalidSourceControl;
     const Raw = struct { version: u8, reservation_digest: [32]u8, manifest_digest: [32]u8, source_scope: local.storage_source_scope.Reference, checkpoint: std.json.Value };
-    var raw = std.json.parseFromSlice(Raw, a, encoded, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceControl;
+    var raw = record_reader.parseFromSlice(Raw, a, encoded, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceControl;
     defer raw.deinit();
     try requireState(state);
     if (raw.value.version != 1 or std.mem.allEqual(u8, &raw.value.reservation_digest, 0) or std.mem.allEqual(u8, &raw.value.manifest_digest, 0)) return error.InvalidSourceControl;

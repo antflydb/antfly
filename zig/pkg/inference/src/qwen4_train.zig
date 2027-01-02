@@ -281,9 +281,8 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
     var weights = try uploadHead(ctx, base.raw);
     defer weights.free(ctx);
     const batch_size: u32 = @intCast(@min(opts.batch_size, data.order.len) / world.size);
-    var trainer = try training.Trainer.initWithProjection(a, ctx, &blas, weights, width, vocab, opts.rank, batch_size, .uncapped_f32, opts.seed);
+    var trainer = try training.Trainer.initWithProjection(a, compute, &blas, weights, width, vocab, opts.rank, batch_size, .uncapped_f32, opts.seed);
     defer trainer.deinit();
-    try trainer.enablePlan(a, compute);
     var batches = try Batcher.init(a, ctx, batch_size);
     defer batches.deinit(a, ctx);
     errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
