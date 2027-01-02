@@ -390,16 +390,17 @@ def restore_identity(job, table, pin):
 
 def checked_restore_job(job, repository, table):
     restore_identity(job, table, staged_restore_pin(repository, table))
-    for field, expected in (
-        ("phase", "succeeded"),
-        ("cancel_requested", False),
-        ("published_table_count", 1),
-        ("completed_table_count", 1),
-        ("durability_pending_table_count", 0),
-    ):
+    terminal = {
+        "phase": "succeeded",
+        "cancel_requested": False,
+        "published_table_count": 1,
+        "completed_table_count": 1,
+        "durability_pending_table_count": 0,
+    }
+    for field, expected in terminal.items():
         if type(job.get(field)) is not type(expected) or job[field] != expected:
             raise ValueError(f"invalid restore {field}")
-    fields = ("job_id", "created_at_ms", "table_manifest_sha256")
+    fields = ("job_id", "created_at_ms", "table_manifest_sha256", *terminal)
     return {key: job[key] for key in fields}
 
 
@@ -531,23 +532,53 @@ def add_restore_failure_evidence(exc, binary, coordinators, receipt, repository,
     return {"job_id": job_id, **status}
 
 
-@contextmanager
-def sample_server_rss(cluster):
-    """Track concurrent totals separately from each server's individual peak."""
-    servers = {
-        process.pid: f"metadata-{node}"
+def _server_roster(cluster):
+    roster = {
+        f"metadata-{node}": process
         for node, process in enumerate(cluster.metadata_procs, 1)
     } | {
-        process.pid: f"data-{node}"
+        f"data-{node}": process
         for node, process in zip(cluster.data_node_ids, cluster.data_procs, strict=True)
     }
-    if len(servers) != len(cluster.metadata_procs) + len(cluster.data_procs):
-        raise ValueError("duplicate server PID")
-    pids = ",".join(map(str, servers))
+    if len(roster) != len(cluster.metadata_procs) + len(cluster.data_procs):
+        raise ValueError("duplicate server identity")
+    return roster
 
-    def read_servers():
+
+@contextmanager
+def sample_server_rss(cluster, *, restarting_data=False):
+    """Sample one fixed-size roster, retaining only starts and observed peaks.
+
+    A cold recovery starts with live metadata and stopped data processes.
+    Count absent data as zero until their new process handles are installed.
+    Never query the reaped PIDs, which the OS can already have reused.
+    """
+    original = _server_roster(cluster)
+    live = original.copy()
+    if restarting_data:
+        for name, process in original.items():
+            if name.startswith("data-"):
+                if process.poll() is None:
+                    raise ValueError("cold recovery requires stopped data voters")
+                del live[name]
+
+    def read_servers(*, final=False):
+        current = _server_roster(cluster)
+        if current.keys() != original.keys():
+            raise ValueError("server roster changed during RSS measurement")
+        for name, process in current.items():
+            if name not in live and process is original[name]:
+                continue
+            if live.setdefault(name, process) is not process:
+                raise ValueError("server changed during RSS measurement")
+        if final and len(live) != len(original):
+            raise ValueError("cold recovery missing restarted data voters")
+        servers = {process.pid: name for name, process in live.items()}
+        if len(servers) != len(live):
+            raise ValueError("duplicate server PID")
+        pids = ",".join(map(str, servers))
         result = subprocess.check_output(
-            ["ps", "-o", "pid=", "-o", "rss=", "-p", pids], text=True
+            ["ps", "-o", "pid=", "-o", "rss=", "-p", pids], text=True, timeout=5
         )
         samples = {}
         for line in result.splitlines():
@@ -558,7 +589,7 @@ def sample_server_rss(cluster):
         if len(samples) != len(servers):
             raise ValueError("missing server RSS sample")
         checked_bytes(samples.values())
-        return samples
+        return {name: samples.get(name, 0) for name in original}
 
     initial = read_servers()
     processes = {
@@ -577,10 +608,12 @@ def sample_server_rss(cluster):
         "server_rss_samples": 1,
         "server_rss_by_process": processes,
     }
+    if restarting_data:
+        rss["server_rss_full_samples"] = 0
     done = Event()
 
-    def observe():
-        sample = read_servers()
+    def observe(*, final=False):
+        sample = read_servers(final=final)
         total = sum(sample.values())
         previous = rss["server_rss_sampled_peak_bytes"]
         for name, size in sample.items():
@@ -590,6 +623,8 @@ def sample_server_rss(cluster):
                 process["at_server_peak_bytes"] = size
         rss["server_rss_sampled_peak_bytes"] = max(previous, total)
         rss["server_rss_samples"] += 1
+        if restarting_data and len(live) == len(original):
+            rss["server_rss_full_samples"] += 1
 
     def sample():
         while not done.wait(SERVER_RSS_INTERVAL_SECONDS):
@@ -602,7 +637,7 @@ def sample_server_rss(cluster):
         finally:
             done.set()
             worker.result()
-    observe()
+    observe(final=True)
     cluster.assert_processes_alive()
 
 
@@ -856,13 +891,14 @@ def run(args, root, report):
             report["source_verified_directory_stores"] = len(source_stores)
 
     expected_bundle = None
+    expected_manifest = None
     samples = {"afb": [], "afe": []}
     failed_samples = []
     report.update(samples=samples, failed_samples=failed_samples)
     first_pair = (args.first_archive, "afe" if args.first_archive == "afb" else "afb")
     for trial in range(args.trials):
         modes = first_pair if trial % 2 == 0 else first_pair[::-1]
-        for mode in modes:
+        for position, mode in enumerate(modes, 1):
             print(
                 f"Trial {trial + 1}/{args.trials}: {mode}", file=sys.stderr, flush=True
             )
@@ -990,6 +1026,13 @@ def run(args, root, report):
                     check_binary()
                     check_archive()
                     restore_job = checked_restore_job(job, restore_repository, restored)
+                    # Both formats rebase the same bundle to the same table.
+                    # A valid job for a different manifest is not a paired sample.
+                    manifest = restore_job["table_manifest_sha256"]
+                    if expected_manifest is None:
+                        expected_manifest = manifest
+                    elif manifest != expected_manifest:
+                        raise ValueError("paired restores staged different manifests")
                     if cluster.backend == "raft":
                         assert wait_until(
                             lambda: cluster.refresh_table_identity(restored),
@@ -1014,10 +1057,11 @@ def run(args, root, report):
                         recovery_key.unlink()
                     shutil.rmtree(restore_repository)
                     check_binary()
-                    started = time.monotonic()
-                    cluster.restart_crashed_nodes(metadata=False, indices=range(3))
-                    assert replicated(cluster, restored) == topology
-                    cold_recovery_seconds = time.monotonic() - started
+                    with sample_server_rss(cluster, restarting_data=True) as cold_rss:
+                        started = time.monotonic()
+                        cluster.restart_crashed_nodes(metadata=False, indices=range(3))
+                        assert replicated(cluster, restored) == topology
+                        cold_recovery_seconds = time.monotonic() - started
                     fixture.verify(cluster, topology)
                     check_binary()
                     verified_replica_rows = args.rows * len(cluster.data_procs)
@@ -1031,6 +1075,7 @@ def run(args, root, report):
                         )
                 sample = {
                     "trial": trial + 1,
+                    "sequence": 2 * trial + position,
                     "archive_bytes": size,
                     **evidence,
                     "export": export,
@@ -1038,6 +1083,7 @@ def run(args, root, report):
                     "restore": restore | server_rss,
                     "restore_job": restore_job,
                     "cold_recovery_seconds": cold_recovery_seconds,
+                    "cold_recovery_server_rss": cold_rss,
                     "verified_replica_rows": verified_replica_rows,
                 }
                 if protect_restore:
@@ -1059,6 +1105,7 @@ def run(args, root, report):
     report["archive_operation_costs"] = archive_operation_costs(
         samples, args.rows, args.value_bytes
     )
+    report["status"] = "completed"
 
 
 def stop_data_voters(cluster):
@@ -1164,18 +1211,23 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
-    with (
-        tempfile.TemporaryDirectory(dir=args.work_dir) as directory,
-        pytest.MonkeyPatch.context() as patch,
-    ):
-        _isolate_owner_workspace(patch, Path(directory))
-        report = {}
-        try:
-            with redirect_stdout(sys.stderr):
-                run(args, Path(directory), report)
-        finally:
-            if report:
-                print(json.dumps(report, indent=2))
+    report = {}
+    try:
+        with (
+            tempfile.TemporaryDirectory(dir=args.work_dir) as directory,
+            pytest.MonkeyPatch.context() as patch,
+            redirect_stdout(sys.stderr),
+        ):
+            _isolate_owner_workspace(patch, Path(directory))
+            run(args, Path(directory), report)
+    except BaseException:
+        # Retain partial evidence without approving a failed run or cleanup.
+        if report:
+            report["status"] = "failed"
+        raise
+    finally:
+        if report:
+            print(json.dumps(report, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":
