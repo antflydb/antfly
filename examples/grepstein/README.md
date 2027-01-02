@@ -1109,6 +1109,65 @@ without full replacement writes. The qualification and load improvements here do
 not implement that engine feature.
 
 
+## Hand off sealed PDF batches to Antfly Cloud
+
+Use this option with a Cloud importer advertising GCS `append_manifest_version: 1`.
+Grepstein prepares immutable objects, assigns stable IDs and page windows, and
+qualifies results. Cloud owns scheduled discovery, conditional inserts and
+checkpoints. Antfly reads each PDF from GCS and runs the destination's native
+extraction and indexing pipeline. The preparation host can go offline once
+the selected manifests have been enqueued.
+
+1. Create or select the private candidate table using the intended extraction,
+   recovery, token, rendering and index settings. Save the response from
+   `GET /tables/{table}/artifacts` and the native table ID. Use a GCS connection
+   that can read and list `objects/sha256/` in the prepared bucket. Only trusted
+   publishers should be able to add objects to the feed.
+2. Finish and audit any outstanding local submission. Stop local writers before
+   enabling the Cloud job. Keep the current public alias unchanged. Use one
+   dedicated feed per destination, separate from general archive listings.
+3. Prepare and seal a private PDF publication in its own state directory.
+   Run the following commands from the prepared machine with your Cloud user
+   access token in `GREPSTEIN_CLOUD_TOKEN`. Use `--accepted-state` for prior
+   sealed states when checking for renamed duplicates. Reuse canonical IDs
+   across all releases.
+
+```sh
+set -- --state ./release-08 --feed candidate --bucket "$BUCKET" \
+  --connection "$GCS_CONNECTION_ID" --table "$TABLE" --table-id "$TABLE_ID" \
+  --artifacts ./artifacts.json --artifact document_units_v1 --max-pages 500 \
+  --accepted-state ./sample
+./grepstein cloud-append "$@"
+# Inspect the generated plan and destination. Create the schedule once.
+./grepstein cloud-jobs --plan ./release-08/cloud-append.json \
+  --jobs-url "$CLOUD_API/api/v1/organizations/$ORG/cloud/instances/$INSTANCE/import-jobs"
+# This uploads the sealed manifest with create-only GCS semantics.
+./grepstein cloud-append "$@" --enqueue
+```
+
+The plan command is offline. Enqueue uses Application Default Credentials and
+checks the saved job, batch digest and sealed digest of each accepted state again. It writes
+`objects/sha256/feeds/<feed>/<sha256>.ndjson` and a local
+`cloud-append-receipt.json`. Repeating it verifies an existing object. Only
+enqueue reviewed publications. Never watch the whole originals prefix. The
+first protocol accepts at most 1,000 PDF rows and 8 MiB per manifest. Keep
+each window at its original generation. Split oversized batches during
+preparation. One table has one scheduled import owner.
+
+Check the Cloud job every five minutes. A run at `awaiting_extraction` has
+observed the batch and will check it again. While a sampled row remains pending,
+Cloud can defer the full audit for up to 30 minutes. An unchanged document retains
+its existing extraction. A different row at the same ID, a missing reserved
+manifest, an unexpected receipt or changed pipeline needs investigation.
+The binding includes the public OCR routing digest on runtimes that return
+it. Keep private provider options fixed during import. A paused schedule must
+be investigated and resumed explicitly.
+A terminal OCR warning has its own record and page diagnostic. Check those
+against the originals. Import completion grants no permission to promote.
+Continue comparing literal evidence, search results, citations, coverage,
+review decisions and latency before switching the alias. Retain the previous
+generation for rollback.
+
 ## Grow the qualified table without repeating sample OCR
 
 See [ingestion throughput](benchmarks/ingestion-throughput.md) for five-minute

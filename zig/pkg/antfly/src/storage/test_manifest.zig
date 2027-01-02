@@ -59,6 +59,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_group_source_debt;
     _ = @import("antfly_local_sources").storage_db_group_source_identity;
     _ = @import("antfly_local_sources").storage_db_group_source_index;
+    _ = @import("antfly_local_sources").storage_db_group_source_mutations;
     _ = @import("antfly_local_sources").storage_db_group_source_lease_test;
     _ = @import("antfly_local_sources").storage_db_group_source_owner_identity;
     _ = @import("antfly_local_sources").storage_db_group_source_propagation_test;
@@ -515,9 +516,12 @@ comptime {
     _ = @import("antfly_local_sources").storage_lite_redo_differential_test;
     _ = @import("antfly_local_sources").storage_lite_docstore;
     _ = @import("antfly_local_sources").storage_lite_embedded_catalog;
+    _ = @import("antfly_local_sources").storage_lite_managed_candidates;
     _ = @import("antfly_local_sources").storage_lite_file_cipher;
     _ = @import("antfly_local_sources").storage_lite_protected_column_schema;
     _ = @import("antfly_local_sources").storage_lite_protected_column_values;
+    _ = @import("antfly_local_sources").storage_lite_protected_copy;
+    _ = @import("antfly_local_sources").storage_lite_protected_document_filter;
     _ = @import("antfly_local_sources").storage_lite_protected_documents;
     _ = @import("antfly_local_sources").storage_lite_index_storage;
     _ = @import("antfly_local_sources").storage_lite_artifact_source;
@@ -724,6 +728,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_source_proof_batch;
     _ = @import("antfly_local_sources").storage_projection_seal;
     _ = @import("antfly_local_sources").storage_retained_frame;
+    _ = @import("retained_receipt.zig");
     _ = @import("antfly_local_sources").storage_verified_retained_frame;
     _ = @import("antfly_local_sources").storage_db_native_query_cut;
     _ = @import("antfly_local_sources").storage_db_native_query_cut_contract;
