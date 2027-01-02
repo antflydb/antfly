@@ -172,6 +172,7 @@ pub const Planned = struct {
     pub fn init(a: A, raw: *const ops.ComputeBackend) !Planned {
         var options = plan_mod.optionsFor(raw);
         options.adopt_foreign = true;
+        options.earlier_by_order = true;
         // The host reads the logits and the transaction's norms mid-step,
         // so the segments run unframed, allocating from the backend as the
         // direct step does.

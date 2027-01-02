@@ -231,6 +231,7 @@ pub const Owner = struct {
                 // resident batch (`plan_frames`).
                 var options = plan_mod.optionsFor(&self.cb);
                 options.adopt_foreign = true;
+                options.earlier_by_order = true;
                 options.frames = limits.plan_frames;
                 options.resident_batch_frames = limits.plan_frames;
                 options.device_arena = false;

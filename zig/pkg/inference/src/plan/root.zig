@@ -642,6 +642,7 @@ test "plan compute overhead of a small training-shaped step" {
     const steps: usize = platform.env.getenvUsize("ANTFLY_PLAN_OVERHEAD_STEPS") orelse 2000;
     var options_plan = optionsFor(&native.cb);
     options_plan.adopt_foreign = true;
+    options_plan.earlier_by_order = true;
     options_plan.frames = false;
     options_plan.device_arena = false;
     options_plan.profile = stats_requested();

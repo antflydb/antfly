@@ -650,6 +650,13 @@ pub const Options = struct {
     /// a request loads) then reads the same calls each time, so one recorded
     /// plan guides them all and its frames can relaunch.
     foreign_by_order: bool = false,
+    /// Name a plan tensor made by an earlier forward by the order this
+    /// forward first reads it, not by its id. A training step replaces its
+    /// weights, moments and accumulators every step; by id each step's calls
+    /// differ from the last and no recording guides them. Segments of such
+    /// a plan never relaunch (two forwards may read different tensors under
+    /// one name).
+    earlier_by_order: bool = false,
     /// Defer an optional entry nothing has answered yet as if it will answer
     /// (instead of ending the segment to ask it), and plan the device memory
     /// of a key's first forward. The first forward then makes the calls and
@@ -762,6 +769,9 @@ pub const PlanCompute = struct {
     nodes: std.ArrayList(*Node) = .empty,
     /// Freed handles kept for reuse (`destroyHandle`).
     spare_handles: std.ArrayList(*Handle) = .empty,
+    /// This forward's read order of tensors earlier forwards made
+    /// (`Options.earlier_by_order`), by handle id.
+    earlier_order: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// Owns pending nodes and their argument copies; reset per segment.
     arena: std.heap.ArenaAllocator,
     scratch: std.heap.ArenaAllocator,
@@ -984,6 +994,7 @@ pub const PlanCompute = struct {
         self.foreign_roles.deinit(allocator);
         for (self.spare_handles.items) |handle| allocator.destroy(handle);
         self.spare_handles.deinit(allocator);
+        self.earlier_order.deinit(allocator);
         self.trace.deinit(allocator);
         self.guide_copy.deinit(allocator);
         self.nodes.deinit(allocator);
@@ -1368,6 +1379,7 @@ pub const PlanCompute = struct {
             if (self.guide != null and self.replayRegions() and !self.replay_programs.contains(request.key)) self.startReplayRecorder();
         }
         self.epoch_base = self.next_id;
+        self.earlier_order.clearRetainingCapacity();
         self.segment_ordinal = 0;
         self.frame_declined = false;
         // A backend that plans device allocations frames only forwards that
@@ -2529,6 +2541,7 @@ pub const PlanCompute = struct {
     /// a decode step; uploads, which run before the frame, may take
     /// anything. A rewrite runs the same way each time its calls do.
     fn segmentStatic(self: *PlanCompute, nodes: []*Node) bool {
+        if (self.options.earlier_by_order) return false;
         if (self.guide == null or !self.guide_ok) {
             if (relaunchDiagEnabled() and self.relaunch_diag_logged < 8) {
                 self.relaunch_diag_logged += 1;
@@ -3404,6 +3417,17 @@ pub const PlanCompute = struct {
         return handle;
     }
 
+    /// `localId`, or with `earlier_by_order` the read order of a tensor an
+    /// earlier forward made.
+    fn signatureId(self: *PlanCompute, handle: *const Handle) u64 {
+        if (self.options.earlier_by_order and self.key != null and handle.id < self.epoch_base and !handle.persistent and !handle.fixed_identity) {
+            const entry = self.earlier_order.getOrPut(self.allocator, handle.id) catch return handle.id;
+            if (!entry.found_existing) entry.value_ptr.* = self.earlier_order.count() - 1;
+            return @as(u64, entry.value_ptr.*) | (@as(u64, 1) << 61);
+        }
+        return self.localId(handle);
+    }
+
     /// A stable name for a tensor inside one forward's call signature.
     fn localId(self: *const PlanCompute, handle: *const Handle) u64 {
         if (handle.persistent or handle.fixed_identity) return handle.id;
@@ -3829,10 +3853,10 @@ fn hashShapeOperand(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
 /// the entry's nth parameter after the backend pointer.
 fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime op: Op, comptime path: []const u8, comptime T: type, value: T) Error!void {
     switch (comptime paramKind(T)) {
-        .tensor => hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(value)))),
-        .opt_tensor => if (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
-        .tensors => for (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))),
-        .opt_tensors => for (value) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
+        .tensor => hasher.update(std.mem.asBytes(&self.signatureId(try self.operandHandle(value)))),
+        .opt_tensor => if (value) |tensor| hasher.update(std.mem.asBytes(&self.signatureId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
+        .tensors => for (value) |tensor| hasher.update(std.mem.asBytes(&self.signatureId(try self.operandHandle(tensor)))),
+        .opt_tensors => for (value) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.signatureId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
         .plain => if (comptime isPlainStruct(T)) {
             // Field by field only where a field can stand for a step value;
             // otherwise the same bytes in one update (`hashPlain`).
